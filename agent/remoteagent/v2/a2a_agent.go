@@ -724,11 +724,25 @@ func cleanupRemoteTask(ctx context.Context, cfg A2AConfig, card *a2a.AgentCard, 
 
 func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error) {
 	events := ctx.Session().Events()
+	// A user event with no parts answers nothing. A run with a state delta
+	// and no message ends the session with one (runner.WithStateDelta), as do
+	// a REST run with only a state delta and a session state update, so the
+	// user's reply to the remote task, if any, comes before it. adk-python
+	// reads only the last event
+	// (_create_a2a_request_for_user_function_response), so such an event
+	// keeps the task from resuming there.
+	last := events.Len() - 1
+	for ; last >= 0; last-- {
+		ev := events.At(last)
+		if ev.Author != "user" || (ev.Content != nil && len(ev.Content.Parts) > 0) {
+			break
+		}
+	}
 	// Resume path: do not rewrite function responses to text. A single user
 	// event can mix peer and local tool answers (parallel tool merge); Python's
 	// preserve_as_resume forbids flattening any FR when any other stays as data.
 	// IsolationScope prevents sibling-scope function calls from leaking TaskID/contextID.
-	if userFnCall := getUserFunctionCallAt(events, events.Len()-1, ctx.Agent().Name(), ctx.IsolationScope()); userFnCall != nil {
+	if userFnCall := getUserFunctionCallAt(events, last, ctx.Agent().Name(), ctx.IsolationScope()); userFnCall != nil {
 		event := userFnCall.response
 		parts, err := convertParts(ctx, cfg, event, nil)
 		if err != nil {

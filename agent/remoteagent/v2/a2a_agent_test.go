@@ -1598,6 +1598,80 @@ func TestRemoteAgent_ScopedMessage_InputRequiredResume(t *testing.T) {
 	}
 }
 
+// A run with a state delta and no message ends the session with a user event
+// that has no content, and a REST run with only a state delta ends it with
+// one whose content has no parts. The reply before either must still go back
+// on the input-required task; a user message after the reply is a new turn
+// instead.
+func TestRemoteAgent_InputRequiredResume_PastUserEventWithoutContent(t *testing.T) {
+	const remoteName = "remote-agent"
+	tests := []struct {
+		name       string
+		last       func() *session.Event
+		wantResume bool
+	}{
+		{
+			name: "user event without content",
+			last: func() *session.Event {
+				ev := newEventFromParts("user")
+				ev.Actions.StateDelta["test_state"] = "must_change"
+				return ev
+			},
+			wantResume: true,
+		},
+		{
+			name: "user event without parts",
+			last: func() *session.Event {
+				ev := newEventFromParts("user")
+				ev.Content = &genai.Content{Role: genai.RoleUser}
+				ev.Actions.StateDelta["test_state"] = "must_change"
+				return ev
+			},
+			wantResume: true,
+		},
+		{
+			name: "user message",
+			last: func() *session.Event {
+				return newEventFromParts("user", genai.NewPartFromText("never mind"))
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			taskID := a2a.NewTaskID()
+			call := newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: "ask_user"}})
+			call.CustomMetadata = adka2a.ToCustomMetadata(taskID, "ctx-resume")
+			answer := newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-1", Name: "ask_user", Response: map[string]any{"answer": "blue"},
+			}})
+
+			ictx := newScopedCtx(t, remoteName, "", nil, call, answer, tc.last())
+			msg, err := newMessage(ictx, A2AConfig{})
+			if err != nil {
+				t.Fatalf("newMessage() error = %v", err)
+			}
+			if !tc.wantResume {
+				if msg.TaskID != "" {
+					t.Errorf("TaskID = %q, want none for a new turn", msg.TaskID)
+				}
+				return
+			}
+			if msg.TaskID != taskID {
+				t.Errorf("TaskID = %q, want %q", msg.TaskID, taskID)
+			}
+			if msg.ContextID != "ctx-resume" {
+				t.Errorf("ContextID = %q, want %q", msg.ContextID, "ctx-resume")
+			}
+			if len(msg.Parts) != 1 {
+				t.Fatalf("len(message.Parts) = %d, want 1, the reply", len(msg.Parts))
+			}
+			if meta := msg.Parts[0].Metadata; meta == nil || meta[adka2a.ToA2AMetaKey("type")] != "function_response" {
+				t.Errorf("message.Parts[0].Metadata = %v, want the reply sent as a function response", meta)
+			}
+		})
+	}
+}
+
 // A scoped invocation with no seeded UserContent should still surface its own
 // in-scope history rather than producing an empty message.
 func TestRemoteAgent_ScopedMessage_NoUserContentUsesScopedHistory(t *testing.T) {
