@@ -419,7 +419,11 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// type there for a thinking block with empty text, so without
 		// raw_event the part reloads without it and replays as a
 		// redacted_thinking block instead of a thinking block.
-		contentHasPartMetadata(event.Content)
+		contentHasPartMetadata(event.Content) ||
+		// SessionEvent has no column for a workflow agent's checkpoint either,
+		// and adk-python keeps it in raw_event only.
+		event.Actions.AgentState != nil ||
+		event.Actions.EndOfAgent
 }
 
 // contentHasPartMetadata reports whether any part of the content carries
