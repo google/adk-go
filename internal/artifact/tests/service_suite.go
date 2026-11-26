@@ -582,8 +582,8 @@ func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, s
 		metadata map[string]any
 	}{
 		{genai.NewPartFromBytes([]byte("v1"), "text/plain"), nil},
-		{genai.NewPartFromBytes([]byte("v2"), "image/png"), map[string]any{"version": "v2", "count": 2}},
-		{genai.NewPartFromText("v3"), map[string]any{"version": "v3", "enabled": true}},
+		{genai.NewPartFromBytes([]byte("v2"), "image/png"), map[string]any{"version": "v2", "count": "2"}},
+		{genai.NewPartFromText("v3"), map[string]any{"version": "v3", "enabled": "true"}},
 	} {
 		wantVersion := int64(i)
 		got, err := srv.Save(ctx, &artifact.SaveRequest{
