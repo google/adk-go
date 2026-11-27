@@ -12,12 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package preloadmemorytool provides a tool that automatically preloads memory
-// for the current user at the start of each LLM request.
+// Package preloadmemorytool provides a request-processing tool that
+// automatically searches long-term memory for the current user at the start of
+// each LLM request.
 //
-// Unlike loadmemorytool which is called explicitly by the model, this tool
-// runs automatically for each LLM request and injects relevant memory context
-// into the system instructions.
+// Unlike [google.golang.org/adk/v2/tool/loadmemorytool], which exposes a
+// function declaration for the model to call explicitly, [New] registers no
+// function declaration: its ProcessRequest method runs before each model call
+// of an invocation, queries [google.golang.org/adk/v2/agent.Context.SearchMemory]
+// with the user's current text, and appends matching past conversations inside
+// a <PAST_CONVERSATIONS> block on the request's system instruction. Using it
+// requires a [google.golang.org/adk/v2/memory.Service] on
+// [google.golang.org/adk/v2/runner.Config] (MemoryService) whenever an
+// invocation carries non-empty user text.
 package preloadmemorytool
 
 import (
@@ -31,11 +38,14 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+// preloadInstructions is the block ProcessRequest appends to the system
+// instruction. Its trailing newline is part of the text the model receives.
 const preloadInstructions = `The following content is from your previous conversations with the user.
 They may be useful for answering the user's current query.
 <PAST_CONVERSATIONS>
 %s
-</PAST_CONVERSATIONS>`
+</PAST_CONVERSATIONS>
+`
 
 // preloadMemoryTool is a tool that preloads the memory for the current user.
 // It is automatically executed for each LLM request and will not be called
@@ -45,7 +55,25 @@ type preloadMemoryTool struct {
 	description string
 }
 
-// New creates a new preloadMemoryTool.
+// New returns a preload_memory tool that searches memory before each LLM
+// request and appends matching past conversations to the system instruction.
+//
+// The returned tool exposes no FunctionDeclaration and is never invoked
+// directly by the model. Before each model call, ProcessRequest joins all
+// non-empty Text parts of ctx.UserContent() with single spaces to build the
+// query; when ctx.UserContent() is nil or yields an empty query, ProcessRequest
+// returns nil without calling ctx.SearchMemory. Otherwise ProcessRequest calls
+// ctx.SearchMemory(ctx, query) and returns a wrapped error (ending the run) if
+// the search fails or no memory service is configured on the runner.
+//
+// Matching entries have their non-empty, non-thought text parts joined with
+// spaces; entries without extracted text are skipped before formatting
+// timestamps or authors. When at least one entry yields text, ProcessRequest
+// appends a <PAST_CONVERSATIONS> block containing optional "Time: <RFC3339>"
+// lines and "<Author>: <text>" lines to req.Config.SystemInstruction.
+//
+// The returned tool holds no mutable state and is safe for concurrent use
+// across goroutines and invocations.
 func New() *preloadMemoryTool {
 	return &preloadMemoryTool{
 		name:        "preload_memory",

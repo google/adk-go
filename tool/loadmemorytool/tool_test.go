@@ -170,6 +170,40 @@ func TestLoadMemoryTool_ProcessRequest(t *testing.T) {
 	}
 }
 
+// TestLoadMemoryTool_RunWithoutQuery checks the error a call without query
+// gets, which the flow sends the model as the function response's "error":
+// the mandatory-parameter text that names the missing argument and asks the
+// model to retry with it.
+func TestLoadMemoryTool_RunWithoutQuery(t *testing.T) {
+	tc := createToolContext(t, &mockMemory{})
+
+	_, err := loadmemorytool.New().Run(tc, map[string]any{})
+
+	const want = "Invoking `load_memory()` failed as the following mandatory input parameters are not present:\nquery\n" +
+		"You could retry calling this tool, but it is IMPORTANT for you to provide all the mandatory parameters."
+	if err == nil || err.Error() != want {
+		t.Errorf("Run() error = %v, want %q", err, want)
+	}
+}
+
+// TestLoadMemoryTool_ProcessRequestInstruction checks the whole system
+// instruction: the paragraph "\nYou have memory. ...\n", leading and trailing
+// newline included, appended after a blank line.
+func TestLoadMemoryTool_ProcessRequestInstruction(t *testing.T) {
+	tc := createToolContext(t, &mockMemory{})
+	req := &model.LLMRequest{Config: &genai.GenerateContentConfig{SystemInstruction: genai.NewContentFromText("X", genai.RoleUser)}}
+
+	if err := loadmemorytool.New().(toolinternal.RequestProcessor).ProcessRequest(tc, req); err != nil {
+		t.Fatalf("ProcessRequest() error = %v", err)
+	}
+
+	const want = "X\n\n\nYou have memory. You can use it to answer questions. If any questions need\n" +
+		"you to look up the memory, you should call load_memory function with a query.\n"
+	if got := req.Config.SystemInstruction.Parts[0].Text; got != want {
+		t.Errorf("system instruction = %q, want %q", got, want)
+	}
+}
+
 func createToolContext(t *testing.T, mem *mockMemory) agent.Context {
 	t.Helper()
 

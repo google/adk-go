@@ -391,6 +391,27 @@ func TestPreloadMemoryTool_ProcessRequest(t *testing.T) {
 	}
 }
 
+// TestPreloadMemoryTool_ProcessRequestBlock checks the whole block, which ends
+// with a newline after </PAST_CONVERSATIONS>.
+func TestPreloadMemoryTool_ProcessRequestBlock(t *testing.T) {
+	mem := &mockMemory{memories: []memory.Entry{{Author: "user", Content: genai.NewContentFromText("Hello world", genai.RoleUser)}}}
+	tc := createToolContext(t, mem, genai.NewContentFromText("test", genai.RoleUser))
+	req := &model.LLMRequest{}
+
+	if err := preloadmemorytool.New().ProcessRequest(tc, req); err != nil {
+		t.Fatalf("ProcessRequest() error = %v", err)
+	}
+
+	const want = "The following content is from your previous conversations with the user.\n" +
+		"They may be useful for answering the user's current query.\n" +
+		"<PAST_CONVERSATIONS>\n" +
+		"user: Hello world\n" +
+		"</PAST_CONVERSATIONS>\n"
+	if got := req.Config.SystemInstruction.Parts[0].Text; got != want {
+		t.Errorf("system instruction = %q, want %q", got, want)
+	}
+}
+
 func createToolContext(t *testing.T, mem *mockMemory, userContent *genai.Content) agent.Context {
 	t.Helper()
 

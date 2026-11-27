@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -87,6 +88,15 @@ func NewCallbackPanicError(callback, toolName string, value any, stack []byte) *
 }
 
 func (e *PanicError) Error() string { return e.msg }
+
+// MissingArgsText is the text for a call of the tool named toolName without
+// the mandatory arguments named in missing, one name per line in the order
+// given. The model reads it to retry the call with every mandatory argument.
+func MissingArgsText(toolName string, missing []string) string {
+	return fmt.Sprintf("Invoking `%s()` failed as the following mandatory input parameters are not present:\n%s\n"+
+		"You could retry calling this tool, but it is IMPORTANT for you to provide all the mandatory parameters.",
+		toolName, strings.Join(missing, "\n"))
+}
 
 // ModelErrorText is the text a failed call of the tool named toolName may show
 // the model, and whether err turned out to be a recovered panic. A recovered

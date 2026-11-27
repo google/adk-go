@@ -18,6 +18,7 @@
 package loadmemorytool
 
 import (
+	"errors"
 	"fmt"
 
 	"google.golang.org/genai"
@@ -30,8 +31,13 @@ import (
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
-const memoryInstructions = `You have memory. You can use it to answer questions. If any questions need
-you to look up the memory, you should call load_memory function with a query.`
+// memoryInstructions is the paragraph ProcessRequest appends to the system
+// instruction. Its leading and trailing newlines are part of the text the
+// model receives.
+const memoryInstructions = `
+You have memory. You can use it to answer questions. If any questions need
+you to look up the memory, you should call load_memory function with a query.
+`
 
 type loadMemoryTool struct {
 	name        string
@@ -79,7 +85,9 @@ func (t *loadMemoryTool) Declaration() *genai.FunctionDeclaration {
 	}
 }
 
-// Run executes the tool with the provided context and arguments.
+// Run executes the tool with the provided context and arguments. A call
+// without query fails with the mandatory-parameter text that names query, which
+// the flow sends the model as the function response's error.
 func (t *loadMemoryTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	m, ok := args.(map[string]any)
 	if !ok {
@@ -88,7 +96,7 @@ func (t *loadMemoryTool) Run(toolCtx agent.Context, args any) (map[string]any, e
 
 	queryRaw, exists := m["query"]
 	if !exists {
-		return nil, fmt.Errorf("missing required parameter: query")
+		return nil, errors.New(toolinternal.MissingArgsText(t.name, []string{"query"}))
 	}
 
 	query, ok := queryRaw.(string)
