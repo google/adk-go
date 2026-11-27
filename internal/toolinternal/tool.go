@@ -92,6 +92,19 @@ func newPanicError(redacted string, value any, stack []byte) *PanicError {
 	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted}
 }
 
+// NewPluginPanicError returns the error for the value a plugin's callback
+// panicked with, recovered at the stack given. callback is the kind of
+// callback, such as "BeforeRunCallback".
+//
+// A plugin's callback is not tied to one tool, so the message names the plugin
+// instead. It is still a *PanicError, because a plugin runs for a sub-agent
+// call as well: agenttool starts its sub-runner with the parent's plugins, so
+// the error reaches the parent's flow as a tool error, and ModelErrorText has
+// to recognize it there.
+func NewPluginPanicError(pluginName, callback string, value any, stack []byte) *PanicError {
+	return &PanicError{msg: fmt.Sprintf("plugin %q panicked in %s: %v\nstack: %s", pluginName, callback, value, stack)}
+}
+
 func (e *PanicError) Error() string { return e.msg }
 
 // Redacted returns the error for the same panic with a message that carries
