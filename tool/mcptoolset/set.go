@@ -57,6 +57,9 @@ type MetadataProvider func(ctx agent.Context) (map[string]any, error)
 // MCP session is created lazily on the first request to LLM.
 // New returns an error if neither Transport nor Endpoint is provided.
 //
+// The returned toolset implements [ResourceToolset] for reading the server's
+// resources.
+//
 // The returned toolset implements [io.Closer]. Callers must close it when it
 // is no longer in use. Close waits for ongoing connection setup and MCP
 // operations to finish, and is safe to call concurrently or more than once.

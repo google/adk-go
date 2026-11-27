@@ -40,6 +40,14 @@ type MCPClient interface {
 	ListTools(context.Context) ([]*mcp.Tool, error)
 }
 
+// resourceClient extends sessionClient with MCP resource listing and reading
+// without altering the exported MCPClient interface.
+type resourceClient interface {
+	sessionClient
+	listResources(ctx context.Context) ([]*mcp.Resource, error)
+	readResource(ctx context.Context, uri string) ([]*mcp.ResourceContents, error)
+}
+
 // connectionRefresher wraps an MCP client/transport and handles automatic reconnection.
 // It implements MCPClient and transparently retries operations after reconnecting
 // when the underlying session fails.
@@ -172,6 +180,60 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 	return tools, nil
 }
 
+func (c *connectionRefresher) listResources(ctx context.Context) ([]*mcp.Resource, error) {
+	var resources []*mcp.Resource
+	cursor := ""
+	hasReconnected := false
+
+	for {
+		attempt := 0
+		resp, reconnected, err := withRetry(ctx, c, func(session *mcp.ClientSession) (*mcp.ListResourcesResult, error) {
+			reqCursor := cursor
+			if attempt > 0 {
+				reqCursor = ""
+			}
+			attempt++
+			return session.ListResources(ctx, &mcp.ListResourcesParams{Cursor: reqCursor})
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to list resources from MCP server: %w", err)
+		}
+		if reconnected {
+			if hasReconnected {
+				return nil, fmt.Errorf("failed to list resources from MCP server: connection lost again after reconnection")
+			}
+			// On reconnection, restart pagination from scratch per MCP spec.
+			hasReconnected = true
+			cursor = ""
+			resources = nil
+			continue
+		}
+		if resp == nil {
+			break
+		}
+		resources = append(resources, resp.Resources...)
+		if resp.NextCursor == "" {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+
+	return resources, nil
+}
+
+func (c *connectionRefresher) readResource(ctx context.Context, uri string) ([]*mcp.ResourceContents, error) {
+	res, _, err := withRetry(ctx, c, func(session *mcp.ClientSession) (*mcp.ReadResourceResult, error) {
+		return session.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if res == nil || len(res.Contents) == 0 {
+		return []*mcp.ResourceContents{}, nil
+	}
+	return res.Contents, nil
+}
+
 // withRetry executes fn with the current session, and if it fails, attempts to refresh
 // the connection and retry once. Returns the result, whether a reconnection occurred, and any error.
 func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (_ T, _ bool, err error) {
@@ -288,7 +350,10 @@ func (c *connectionRefresher) disconnected() bool {
 	return c.session == nil
 }
 
-var _ MCPClient = (*connectionRefresher)(nil)
+var (
+	_ MCPClient      = (*connectionRefresher)(nil)
+	_ resourceClient = (*connectionRefresher)(nil)
+)
 
 // Bounds on the sessions a credentialSessions keeps. Variables so tests can
 // shrink them.
@@ -493,6 +558,24 @@ func (p *credentialSessions) ListTools(ctx context.Context) (tools []*mcp.Tool, 
 	return s.conn.ListTools(ctx)
 }
 
+func (p *credentialSessions) listResources(ctx context.Context) (resources []*mcp.Resource, err error) {
+	s, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { p.release(s, err) }()
+	return s.conn.listResources(ctx)
+}
+
+func (p *credentialSessions) readResource(ctx context.Context, uri string) (contents []*mcp.ResourceContents, err error) {
+	s, err := p.acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { p.release(s, err) }()
+	return s.conn.readResource(ctx, uri)
+}
+
 // Close closes every session, waiting for connection setup and MCP operations
 // in progress, as [connectionRefresher.Close] does. It is safe to call
 // concurrently or more than once, and every call returns the first one's
@@ -517,7 +600,10 @@ func (p *credentialSessions) Close() error {
 	return p.closeErr
 }
 
-var _ MCPClient = (*credentialSessions)(nil)
+var (
+	_ MCPClient      = (*credentialSessions)(nil)
+	_ resourceClient = (*credentialSessions)(nil)
+)
 
 // identityOnlyContext returns a context that carries the ADK identity of ctx
 // and no other value, and is canceled when ctx is until stop is called.
