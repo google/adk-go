@@ -259,7 +259,7 @@ func (m *MockModel) GenerateStream(ctx context.Context, req *model.LLMRequest) i
 	}
 }
 
-// Name implements llm.Model.
+// Name implements model.LLM.
 func (m *MockModel) Name() string {
 	return "mock"
 }
@@ -267,6 +267,11 @@ func (m *MockModel) Name() string {
 // GetGoogleLLMVariant returns the backend the model reports.
 func (m *MockModel) GetGoogleLLMVariant() genai.Backend {
 	return m.Backend
+}
+
+// Capabilities implements model.LLM.
+func (m *MockModel) Capabilities() model.Capabilities {
+	return model.Capabilities{}
 }
 
 var _ model.LLM = (*MockModel)(nil)

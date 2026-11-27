@@ -447,6 +447,10 @@ func (m *anthropicModel) GenAIProvider() genaiprovider.Name {
 	return "anthropic"
 }
 
+func (m *anthropicModel) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
 func (m *anthropicModel) logger() *slog.Logger {
 	if m.cfgLogger != nil {
 		return m.cfgLogger
