@@ -1271,15 +1271,14 @@ type responseWithEventID struct {
 // generateContent wraps the LLM call with tracing and logging.
 // The generate_content span should cover only calls to LLM. Plugins and callbacks should be outside of this span.
 func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, useStream bool) iter.Seq2[*responseWithEventID, error] {
+	backend := googlellm.GetGoogleLLMVariant(m)
 	params := telemetry.GenerateContentParams{
 		ModelName:    m.Name(),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
-		Backend:      googlellm.GetGoogleLLMVariant(m),
+		Backend:      backend,
+		Provider:     genaiprovider.Resolve(m, backend),
 		Stream:       useStream,
-	}
-	if r, ok := m.(genaiprovider.Reporter); ok {
-		params.Provider = string(r.GenAIProvider())
 	}
 	response := func(r *responseWithEventID) (*model.LLMResponse, string) { return r.LLMResponse, r.eventID }
 	return telemetry.InstrumentGenerateContent(ctx, params, response, func(spanCtx context.Context) iter.Seq2[*responseWithEventID, error] {

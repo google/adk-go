@@ -278,7 +278,7 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 	text := func(n int32) *genai.ModalityTokenCount {
 		return &genai.ModalityTokenCount{Modality: genai.MediaModalityText, TokenCount: n}
 	}
-	streamed := GenerateContentParams{ModelName: "gemini-x", Backend: genai.BackendGeminiAPI, Request: &model.LLMRequest{}, Stream: true}
+	streamed := GenerateContentParams{ModelName: "gemini-x", Backend: genai.BackendGeminiAPI, Provider: "gcp.gemini", Request: &model.LLMRequest{}, Stream: true}
 	notStreamed := streamed
 	notStreamed.Stream = false
 	noRequestModel := notStreamed
@@ -289,7 +289,6 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		params    GenerateContentParams
-		env       map[string]string
 		steps     []modelStep
 		stopAfter int
 		// provider defaults to gcp.gemini.
@@ -466,9 +465,8 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 			reasoning: unknown(10),
 		},
 		{
-			name:           "no backend",
-			params:         GenerateContentParams{ModelName: "gemini-x", Request: &model.LLMRequest{}},
-			env:            map[string]string{"GOOGLE_GENAI_USE_ENTERPRISE": "true"},
+			name:           "unknown provider",
+			params:         GenerateContentParams{ModelName: "gemini-x", Provider: "unknown", Request: &model.LLMRequest{}},
 			steps:          []modelStep{{resp: &model.LLMResponse{FinishReason: genai.FinishReasonStop}}},
 			provider:       "unknown",
 			histogramAttrs: []attribute.KeyValue{responseModel},
@@ -476,9 +474,6 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for k, v := range tc.env {
-				t.Setenv(k, v)
-			}
 			setupTestTracer(t)
 			reader := setupTestMeter(t)
 			generate(t, tc.params, tc.stopAfter, tc.steps...)
@@ -860,7 +855,7 @@ func TestInstrumentGenerateContent_ChunkTimingValues(t *testing.T) {
 	setupTestTracer(t)
 	reader := setupTestMeter(t)
 	const wait = 50 * time.Millisecond
-	params := GenerateContentParams{ModelName: "m", Backend: genai.BackendGeminiAPI, Request: &model.LLMRequest{}, Stream: true}
+	params := GenerateContentParams{ModelName: "m", Backend: genai.BackendGeminiAPI, Provider: "gcp.gemini", Request: &model.LLMRequest{}, Stream: true}
 
 	generate(t, params, 0,
 		modelStep{resp: &model.LLMResponse{Partial: true, Content: genai.NewContentFromText("a", genai.RoleModel), ModelVersion: "m-001"}, delay: wait},

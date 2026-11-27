@@ -20,15 +20,18 @@ import (
 
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/model"
 )
 
-// Resolve is the provider a model call reports: the one the model reports,
-// else named by the model name, else by the provider segment of an Apigee
-// path, else by the call's backend, else unknown.
-func Resolve(reported, modelName string, backend genai.Backend) string {
-	if reported != "" {
-		return reported
+// Resolve is the gen_ai.provider.name of a call to m on backend: the one m
+// reports when it is a [Reporter], else named by the model name, else by the
+// provider segment of an Apigee path, else by the backend, else unknown.
+func Resolve(m model.LLM, backend genai.Backend) string {
+	if r, ok := m.(Reporter); ok {
+		return string(r.GenAIProvider())
 	}
+	modelName := m.Name()
 	name := bareModelName(modelName)
 	if !strings.HasPrefix(name, "gemini-") {
 		if anthropicModel.MatchString(name) {
@@ -43,20 +46,17 @@ func Resolve(reported, modelName string, backend genai.Backend) string {
 			return apigeeProviders[segment]
 		}
 	}
-	if backend == genai.BackendEnterprise {
-		backend = genai.BackendVertexAI
-	}
-	if provider, ok := ForBackend(backend); ok {
+	if provider, ok := forBackend(backend); ok {
 		return provider
 	}
 	return "unknown"
 }
 
-// ForBackend is the provider that serves a Google backend, and whether it
-// can be named. Naming the wrong provider is worse than naming none.
-func ForBackend(backend genai.Backend) (string, bool) {
+// forBackend is the provider that serves a Google backend, and whether it can
+// be named. Naming the wrong provider is worse than naming none.
+func forBackend(backend genai.Backend) (string, bool) {
 	switch backend {
-	case genai.BackendVertexAI:
+	case genai.BackendVertexAI, genai.BackendEnterprise:
 		return semconv.GenAISystemGCPVertexAI.Value.AsString(), true
 	case genai.BackendGeminiAPI:
 		return semconv.GenAISystemGCPGemini.Value.AsString(), true

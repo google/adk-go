@@ -14,18 +14,7 @@
 
 package telemetry
 
-import (
-	"go.opentelemetry.io/otel/attribute"
-	"google.golang.org/genai"
-
-	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
-)
+import "go.opentelemetry.io/otel/attribute"
 
 // genAIProviderName supersedes gen_ai.system in semantic conventions >1.36.
 var genAIProviderName = attribute.Key("gen_ai.provider.name")
-
-// providerName is the gen_ai.provider.name a model call's span, log record and
-// metrics report.
-func providerName(reported, modelName string, backend genai.Backend) attribute.KeyValue {
-	return genAIProviderName.String(genaiprovider.Resolve(reported, modelName, backend))
-}

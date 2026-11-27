@@ -15,15 +15,34 @@
 package genaiprovider_test
 
 import (
+	"context"
 	"fmt"
+	"iter"
 	"testing"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
+	"google.golang.org/adk/v2/model"
 )
 
-// Cases from https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/tests/unittests/telemetry/test_spans.py#L2208-L2302
+// fakeModel is a model.LLM known only by its name.
+type fakeModel struct{ name string }
+
+func (m fakeModel) Name() string                   { return m.name }
+func (fakeModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (fakeModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(func(*model.LLMResponse, error) bool) {}
+}
+
+// reportingModel is a model that reports its own provider.
+type reportingModel struct {
+	fakeModel
+	provider genaiprovider.Name
+}
+
+func (m reportingModel) GenAIProvider() genaiprovider.Name { return m.provider }
+
 func TestResolve(t *testing.T) {
 	for _, tc := range []struct {
 		model   string
@@ -63,14 +82,15 @@ func TestResolve(t *testing.T) {
 		{"apigee/v1/gemini-2.5-flash", genai.BackendUnspecified, "unknown"},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.model, tc.backend), func(t *testing.T) {
-			if got := genaiprovider.Resolve("", tc.model, tc.backend); got != tc.want {
-				t.Errorf("Resolve(\"\", %q, %v) = %q, want %q", tc.model, tc.backend, got, tc.want)
+			if got := genaiprovider.Resolve(fakeModel{tc.model}, tc.backend); got != tc.want {
+				t.Errorf("Resolve(%q, %v) = %q, want %q", tc.model, tc.backend, got, tc.want)
 			}
 		})
 	}
 }
 
-func TestResolve_Reported(t *testing.T) {
+// A model that reports its provider wins over its name and the backend.
+func TestResolve_Reporter(t *testing.T) {
 	for _, tc := range []struct {
 		model   string
 		backend genai.Backend
@@ -79,8 +99,9 @@ func TestResolve_Reported(t *testing.T) {
 		{"gemini-2.0-flash", genai.BackendGeminiAPI},
 		{"apigee/openai/gpt-4o", genai.BackendUnspecified},
 	} {
-		if got := genaiprovider.Resolve("gcp.vertex_ai", tc.model, tc.backend); got != "gcp.vertex_ai" {
-			t.Errorf("Resolve(%q, %q, %v) = %q, want the reported gcp.vertex_ai", "gcp.vertex_ai", tc.model, tc.backend, got)
+		m := reportingModel{fakeModel: fakeModel{tc.model}, provider: "gcp.vertex_ai"}
+		if got := genaiprovider.Resolve(m, tc.backend); got != "gcp.vertex_ai" {
+			t.Errorf("Resolve(%q reporting gcp.vertex_ai, %v) = %q, want gcp.vertex_ai", tc.model, tc.backend, got)
 		}
 	}
 }
