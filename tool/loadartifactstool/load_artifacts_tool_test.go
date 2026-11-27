@@ -15,6 +15,8 @@
 package loadartifactstool_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -849,6 +851,97 @@ func TestLoadArtifactsTool_ProcessRequest_LoadError(t *testing.T) {
 				t.Errorf("errors.Is(err, fs.ErrNotExist) = false, want true, got: %v", err)
 			}
 		})
+	}
+}
+
+// TestLoadArtifactsTool_ProcessRequest_SafePartConversions checks that loaded
+// artifacts reach the model in a form Gemini accepts: inline images pass
+// through, DOCX becomes its paragraph text, text-like data becomes text, and
+// other binary data and unreadable DOCX become a placeholder naming the
+// artifact. The stored artifacts are left unchanged.
+func TestLoadArtifactsTool_ProcessRequest_SafePartConversions(t *testing.T) {
+	var docx bytes.Buffer
+	zw := zip.NewWriter(&docx)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatalf("Create(word/document.xml) error = %v", err)
+	}
+	if _, err := w.Write([]byte(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:t>Hello DOCX</w:t></w:p></w:body></w:document>`)); err != nil {
+		t.Fatalf("Write(word/document.xml) error = %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	const docxMIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	stored := []struct {
+		name string
+		part *genai.Part
+	}{
+		{"photo.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "image/png")},
+		{"doc.docx", genai.NewPartFromBytes(docx.Bytes(), docxMIME)},
+		{"data.csv", genai.NewPartFromBytes([]byte("col1,col2\n1,2\n"), "application/csv")},
+		{"notes.zip", genai.NewPartFromBytes([]byte("\x00\x01zipbin"), "application/zip")},
+		{"broken.docx", genai.NewPartFromBytes([]byte("\x00\x01not a zip"), docxMIME)},
+	}
+	tc := createToolContext(t)
+	var names []string
+	for _, a := range stored {
+		if _, err := tc.Artifacts().Save(t.Context(), a.name, &genai.Part{InlineData: &genai.Blob{MIMEType: a.part.InlineData.MIMEType, Data: slices.Clone(a.part.InlineData.Data)}}); err != nil {
+			t.Fatalf("Save(%s) error = %v", a.name, err)
+		}
+		names = append(names, a.name)
+	}
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{{
+			Role:  genai.RoleUser,
+			Parts: []*genai.Part{genai.NewPartFromFunctionResponse("load_artifacts", map[string]any{"artifact_names": names})},
+		}},
+	}
+
+	if err := loadartifactstool.New().(toolinternal.RequestProcessor).ProcessRequest(tc, req); err != nil {
+		t.Fatalf("ProcessRequest() error = %v", err)
+	}
+
+	loaded := func(name string, part *genai.Part) *genai.Content {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("Artifact " + name + " is:"), part}}
+	}
+	want := []*genai.Content{
+		loaded("photo.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "image/png")),
+		loaded("doc.docx", genai.NewPartFromText("Hello DOCX")),
+		loaded("data.csv", genai.NewPartFromText("col1,col2\n1,2\n")),
+		loaded("notes.zip", genai.NewPartFromText("[Binary artifact: notes.zip, type: application/zip, size: 0.0 KB. Content cannot be displayed inline.]")),
+		loaded("broken.docx", genai.NewPartFromText("[Binary artifact: broken.docx, type: "+docxMIME+", size: 0.0 KB. Content cannot be displayed inline.]")),
+	}
+	if diff := cmp.Diff(want, req.Contents[1:]); diff != "" {
+		t.Errorf("appended contents mismatch (-want +got):\n%s", diff)
+	}
+	versionReq := &model.LLMRequest{
+		Contents: []*genai.Content{{
+			Role: genai.RoleUser,
+			Parts: []*genai.Part{genai.NewPartFromFunctionResponse("load_artifacts", map[string]any{
+				"artifact_names": []string{"data.csv", "notes.zip"},
+				"version":        0,
+			})},
+		}},
+	}
+	if err := loadartifactstool.New().(toolinternal.RequestProcessor).ProcessRequest(tc, versionReq); err != nil {
+		t.Fatalf("ProcessRequest(version=0) error = %v", err)
+	}
+	wantVersioned := []*genai.Content{
+		{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("Artifact data.csv (version 0) is:"), genai.NewPartFromText("col1,col2\n1,2\n")}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("Artifact notes.zip (version 0) is:"), genai.NewPartFromText("[Binary artifact: notes.zip, type: application/zip, size: 0.0 KB. Content cannot be displayed inline.]")}},
+	}
+	if diff := cmp.Diff(wantVersioned, versionReq.Contents[1:]); diff != "" {
+		t.Errorf("versioned appended contents mismatch (-want +got):\n%s", diff)
+	}
+	for _, a := range stored {
+		resp, err := tc.Artifacts().Load(t.Context(), a.name)
+		if err != nil {
+			t.Fatalf("Load(%s) error = %v", a.name, err)
+		}
+		if diff := cmp.Diff(a.part, resp.Part); diff != "" {
+			t.Errorf("stored %s changed (-want +got):\n%s", a.name, diff)
+		}
 	}
 }
 

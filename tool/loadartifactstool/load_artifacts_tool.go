@@ -15,6 +15,13 @@
 // Package loadartifactstool defines a tool for loading artifacts.
 // This tool informs the model about available artifacts and provides their content when
 // requested by the model through a function call.
+//
+// A loaded artifact reaches the model in a form Gemini accepts as inline data:
+// images, audio, video and PDF pass through unchanged; a DOCX document becomes
+// its paragraph text; text-like data (text/*, CSV, JSON, XML, SVG, or a .csv,
+// .txt, .json or .xml name) becomes UTF-8 text; any other inline data becomes
+// a placeholder naming the artifact, its type and its size. The stored
+// artifact is not changed.
 package loadartifactstool
 
 import (
@@ -33,6 +40,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
+	"google.golang.org/adk/v2/internal/artifactsafe"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -451,6 +459,9 @@ func redactFor(name string, err error) error {
 	return r
 }
 
+// loadIndividualArtifact loads item and returns it after the artifact header,
+// converted by artifactsafe.SafePartForLLM so that inline data Gemini does not
+// accept reaches the model as text or a placeholder.
 func (t *artifactsTool) loadIndividualArtifact(ctx context.Context, artifactsService agent.Artifacts, item loadItem) (*genai.Content, error) {
 	artifactName, version := item.Name, item.Version
 	if version != nil {
@@ -461,7 +472,7 @@ func (t *artifactsTool) loadIndividualArtifact(ctx context.Context, artifactsSer
 		return &genai.Content{
 			Parts: []*genai.Part{
 				genai.NewPartFromText(fmt.Sprintf("Artifact %s (version %d) is:", artifactName, *version)),
-				resp.Part,
+				artifactsafe.SafePartForLLM(resp.Part, artifactName),
 			},
 			Role: genai.RoleUser,
 		}, nil
@@ -473,7 +484,7 @@ func (t *artifactsTool) loadIndividualArtifact(ctx context.Context, artifactsSer
 	return &genai.Content{
 		Parts: []*genai.Part{
 			genai.NewPartFromText("Artifact " + artifactName + " is:"),
-			resp.Part,
+			artifactsafe.SafePartForLLM(resp.Part, artifactName),
 		},
 		Role: genai.RoleUser,
 	}, nil
