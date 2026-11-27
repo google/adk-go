@@ -172,6 +172,57 @@ func resolveInside(base, target string) (string, error) {
 	return realTarget, nil
 }
 
+// ResolvePathInside resolves target against base (relative or absolute) and
+// verifies that the canonical target stays inside canonical base.
+//
+// Returns fs.ErrInvalid when base is empty or base or target contains a NUL
+// byte. Returns ErrNotValidRelativePath for drive-relative paths (C:foo) and
+// ErrSymlinkInRelativePath when the canonical target escapes canonical base.
+func ResolvePathInside(base, target string) (string, error) {
+	if base == "" {
+		return "", fmt.Errorf("%w: base path is empty", fs.ErrInvalid)
+	}
+	if strings.Contains(base, "\x00") || strings.Contains(target, "\x00") {
+		return "", fmt.Errorf("%w: path contains null byte", fs.ErrInvalid)
+	}
+
+	absBase := base
+	if !filepath.IsAbs(absBase) {
+		var err error
+		absBase, err = filepath.Abs(absBase)
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve base path: %w", err)
+		}
+	}
+
+	realBase, err := followLinks(absBase)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve links in base: %w", err)
+	}
+
+	var candidate string
+	switch {
+	case filepath.IsAbs(target):
+		candidate = filepath.FromSlash(target)
+	case filepath.VolumeName(target) != "":
+		return "", fmt.Errorf("%w: drive-relative path", ErrNotValidRelativePath)
+	case target != "" && os.IsPathSeparator(target[0]):
+		candidate = filepath.VolumeName(realBase) + filepath.FromSlash(target)
+	default:
+		candidate = realBase + string(filepath.Separator) + filepath.FromSlash(target)
+	}
+
+	realTarget, err := followLinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve links: %w", err)
+	}
+	rel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || (rel != "." && !filepath.IsLocal(rel)) {
+		return "", fmt.Errorf("%w: path resolves outside base directory", ErrSymlinkInRelativePath)
+	}
+	return realTarget, nil
+}
+
 // maxLinkFollows bounds the number of links followed on one path, as
 // filepath.EvalSymlinks does, so a link loop is an error rather than a hang.
 const maxLinkFollows = 255
