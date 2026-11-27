@@ -943,6 +943,65 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 	}
 }
 
+// TestContentsRequestProcessor_ADKFrameworkEventsAreFiltered pins that a
+// function call or response named adk_framework is ADK bookkeeping and never
+// reaches the model.
+func TestContentsRequestProcessor_ADKFrameworkEventsAreFiltered(t *testing.T) {
+	t.Parallel()
+	before := genai.NewContentFromText("before", genai.RoleUser)
+	testCases := []struct {
+		name   string
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name: "call and user response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: before}},
+				{Author: "testAgent", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{ID: "fw-1", Name: "adk_framework", Args: map[string]any{"k": "v"}},
+				}}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "fw-1", Name: "adk_framework", Response: map[string]any{"ok": true}},
+				}}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("after", genai.RoleUser)}},
+			},
+			want: []*genai.Content{before, genai.NewContentFromText("after", genai.RoleUser)},
+		},
+		{
+			// Another agent's response would otherwise reach the model as a
+			// "For context:" content.
+			name: "response from another agent",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: before}},
+				{Author: "otherAgent", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "fw-2", Name: "adk_framework", Response: map[string]any{"ok": true}},
+				}}}}},
+			},
+			want: []*genai.Content{before},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := utils.Must(llmagent.New(llmagent.Config{Name: "testAgent", Model: &testModel{}}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:   a,
+				Session: &fakeSession{events: tc.events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestContentsRequestProcessor(t *testing.T) {
 	const agentName = "testAgent"
 	testModel := &testModel{}

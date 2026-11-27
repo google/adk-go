@@ -1014,12 +1014,18 @@ func stringify(v any) string {
 	return string(s)
 }
 
-// requestEUCFunctionCallName is a special function to handle credential
-// request.
 const (
+	// requestEUCFunctionCallName is a special function to handle credential
+	// request.
 	requestEUCFunctionCallName = "adk_request_credential"
+	// adkFrameworkFunctionCallName names the function calls and responses
+	// ADK exchanges with itself, which the model never sees.
+	adkFrameworkFunctionCallName = "adk_framework"
 )
 
+// shouldExcludeEvent reports whether ev is an internal exchange left out of
+// the model's history: a credential request, a tool confirmation or an
+// adk_framework call, or the response to one.
 func shouldExcludeEvent(ev *session.Event) bool {
 	c := utils.Content(ev)
 	if c == nil {
@@ -1034,13 +1040,13 @@ func shouldExcludeEvent(ev *session.Event) bool {
 		}
 		if p.FunctionCall != nil {
 			switch p.FunctionCall.Name {
-			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName:
+			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName, adkFrameworkFunctionCallName:
 				return true
 			}
 		}
 		if p.FunctionResponse != nil {
 			switch p.FunctionResponse.Name {
-			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName:
+			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName, adkFrameworkFunctionCallName:
 				return true
 			}
 		}
