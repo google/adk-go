@@ -914,13 +914,16 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				}
 			}
 
-			if pluginManager != nil {
+			// The plugin manager in ctx is this runner's own, or for a sub-runner
+			// that agenttool starts without plugins, the calling run's. Either
+			// way, its OnEventCallback sees every event this runner yields.
+			if eventPlugins := plugininternal.FromContext(ctx); eventPlugins != nil {
 				// Captured before the plugin runs. A plugin that mutates the
 				// event in place has already overwritten this field by the time
 				// the callback returns, so reading it afterwards reads the
 				// plugin's value rather than the framework's.
 				record := event.Actions.Compaction
-				modifiedEvent, err := pluginManager.RunOnEventCallback(ctx, event)
+				modifiedEvent, err := eventPlugins.RunOnEventCallback(ctx, event)
 				if err != nil {
 					if !yield(nil, err) {
 						return
@@ -1223,12 +1226,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 			}
 
-			if r.pluginManager != nil {
+			if eventPlugins := plugininternal.FromContext(iCtx); eventPlugins != nil {
 				// Captured before the plugin runs: one that mutates the event in
 				// place has already overwritten this field by the time the callback
 				// returns.
 				record := event.Actions.Compaction
-				modifiedEvent, pluginErr := r.pluginManager.RunOnEventCallback(iCtx, event)
+				modifiedEvent, pluginErr := eventPlugins.RunOnEventCallback(iCtx, event)
 				if pluginErr != nil {
 					if !yield(nil, pluginErr) {
 						return

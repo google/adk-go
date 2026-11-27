@@ -18,6 +18,7 @@
 package agenttool
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -48,6 +49,7 @@ var _ toolinternal.SkipSummarizationResultDisplayer = (*agentTool)(nil)
 type agentTool struct {
 	agent             agent.Agent
 	skipSummarization bool
+	disablePlugins    bool
 }
 
 // Config holds the configuration for an agent tool.
@@ -55,10 +57,19 @@ type Config struct {
 	// SkipSummarization, if true, will cause the agent to skip summarization
 	// after the sub-agent finishes execution.
 	SkipSummarization bool
+
+	// DisablePlugins, if true, runs the wrapped agent without the plugins of
+	// the calling runner. By default the nested run inherits them: their
+	// agent, model, tool and OnEventCallback hooks also see the wrapped agent,
+	// its model calls, its tools and its events, while the calling runner keeps
+	// its run-level callbacks and closes its plugins. With DisablePlugins set,
+	// the calling runner's BeforeToolCallback and AfterToolCallback still run
+	// around the agent tool call itself.
+	DisablePlugins bool
 }
 
 // New creates a new agent tool.
-// If cfg is nil, skipSummarization defaults to false.
+// If cfg is nil, SkipSummarization and DisablePlugins default to false.
 func New(agent agent.Agent, cfg *Config) tool.Tool {
 	if cfg == nil {
 		return &agentTool{
@@ -69,6 +80,7 @@ func New(agent agent.Agent, cfg *Config) tool.Tool {
 	return &agentTool{
 		agent:             agent,
 		skipSummarization: cfg.SkipSummarization,
+		disablePlugins:    cfg.DisablePlugins,
 	}
 }
 
@@ -192,9 +204,14 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	// TODO(dpasiukevich): verify agent loop termination.
-	// Only this sub-runner keeps the calling run's plugins, so they also see
-	// the sub-agent's agents, models and tools.
-	eventCh := r.Run(plugininternal.WithInheritedPlugins(toolCtx), subSession.Session.UserID(), subSession.Session.ID(), content, agent.RunConfig{
+	// Unless DisablePlugins is set, only this sub-runner keeps the calling
+	// run's plugins, so they also see the sub-agent's agents, models, tools
+	// and events.
+	var runCtx context.Context = toolCtx
+	if !t.disablePlugins {
+		runCtx = plugininternal.WithInheritedPlugins(toolCtx)
+	}
+	eventCh := r.Run(runCtx, subSession.Session.UserID(), subSession.Session.ID(), content, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 		MaxLLMCalls:   maxLLMCalls,
 	})

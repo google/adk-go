@@ -31,6 +31,7 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	imemory "google.golang.org/adk/v2/internal/memory"
+	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
@@ -209,12 +210,15 @@ func (r *Runner) runNode(
 			}
 		}
 
-		if pluginManager != nil {
+		// The plugin manager in ictx is this runner's own, or for a
+		// sub-runner that agenttool starts without plugins, the calling run's.
+		// Either way, its OnEventCallback sees every event this runner yields.
+		if eventPlugins := plugininternal.FromContext(ictx); eventPlugins != nil {
 			// Captured before the plugin runs: one that mutates the event in
 			// place has already overwritten this field by the time the callback
 			// returns.
 			record := event.Actions.Compaction
-			modifiedEvent, perr := pluginManager.RunOnEventCallback(ictx, event)
+			modifiedEvent, perr := eventPlugins.RunOnEventCallback(ictx, event)
 			if perr != nil {
 				if !yield(nil, perr) {
 					return
