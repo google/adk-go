@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -30,9 +29,14 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+// timeValueType is time.Time, named here rather than taken from deepCopy's
+// timeType, so that the harness does not depend on the code it checks.
+var timeValueType = reflect.TypeFor[time.Time]()
+
 // referenceClone and referenceDeepCopy are the allocate-per-value reflective
 // copy that deepCopy and copyContent replace, kept as the oracle for the
-// equivalence tests below.
+// equivalence tests below. Like deepCopy, it copies a time.Time by value;
+// TestCloneTime checks that rule on its own.
 func referenceClone[M any](src M) M {
 	val := reflect.ValueOf(src)
 	if val.Kind() == reflect.Pointer && val.IsNil() {
@@ -55,6 +59,10 @@ func referenceDeepCopy(src, dst reflect.Value) {
 	switch src.Kind() {
 	case reflect.Struct:
 		t := src.Type()
+		if t == timeValueType {
+			dst.Set(src)
+			return
+		}
 		for i := range src.NumField() {
 			if !t.Field(i).IsExported() {
 				panic(fmt.Sprintf("deepCopy: unexported field %q in type %q", t.Field(i).Name, t.Name()))
@@ -100,9 +108,10 @@ func referenceDeepCopy(src, dst reflect.Value) {
 // filler sets every field reachable from a value to a non-zero value:
 // pointers point to filled values, slices get two filled elements and spare
 // capacity, maps get two entries, interfaces hold a map (so sharing is
-// observable) and funcs are non-nil. Each recursive type is entered at most
-// twice on a path. Struct fields holding pointers, slices or maps to values
-// the copy panics on are left nil and recorded in skipped.
+// observable), funcs are non-nil and a time.Time gets a distinct instant in a
+// fixed zone. Each recursive type is entered at most twice on a path. Struct
+// fields holding pointers, slices or maps to values the copy panics on are
+// left nil and recorded in skipped.
 type filler struct {
 	n       int
 	stack   map[reflect.Type]int
@@ -172,6 +181,11 @@ func (f *filler) fill(v reflect.Value) bool {
 			v.Set(m)
 		}
 	case reflect.Struct:
+		if t == timeValueType {
+			zone := time.FixedZone("filler", 3600)
+			v.Set(reflect.ValueOf(time.Date(2026, time.November, 1, 0, 0, f.next(), 0, zone)))
+			return true
+		}
 		for i := range t.NumField() {
 			name := t.String() + "." + t.Field(i).Name
 			ft := t.Field(i).Type
@@ -189,9 +203,9 @@ func (f *filler) fill(v reflect.Value) bool {
 
 // copyPanics reports whether the copy panics on a value of type t: whether t
 // holds, itself or in a struct-typed field at any depth, a struct with an
-// unexported field.
+// unexported field other than time.Time.
 func copyPanics(t reflect.Type) bool {
-	if t.Kind() != reflect.Struct {
+	if t.Kind() != reflect.Struct || t == timeValueType {
 		return false
 	}
 	for field := range t.Fields() {
@@ -204,8 +218,9 @@ func copyPanics(t reflect.Type) bool {
 
 // structFields lists "Type.Field" for every field of every struct type
 // reachable from t through pointers, slices, arrays, maps and struct fields.
+// It does not enter time.Time, which the filler sets as a whole.
 func structFields(t reflect.Type, seen map[reflect.Type]bool, out map[string]bool) {
-	if seen[t] {
+	if seen[t] || t == timeValueType {
 		return
 	}
 	seen[t] = true
@@ -225,8 +240,7 @@ func structFields(t reflect.Type, seen map[reflect.Type]bool, out map[string]boo
 
 // fillAll returns a value of type T with every reachable field set, including
 // fields a later genai release adds, and fails the test if any field is left
-// unset other than those in wantSkipped and the fields of genai.Interval and
-// time types, which only a skipped field reaches.
+// unset other than those in wantSkipped.
 func fillAll[T any](t *testing.T, wantSkipped map[string]bool) *T {
 	t.Helper()
 	f := newFiller()
@@ -238,17 +252,12 @@ func fillAll[T any](t *testing.T, wantSkipped map[string]bool) *T {
 	all := map[string]bool{}
 	structFields(reflect.TypeFor[T](), map[reflect.Type]bool{}, all)
 	for name := range all {
-		if !f.filled[name] && !f.skipped[name] && !strings.HasPrefix(name, "genai.Interval.") && !strings.HasPrefix(name, "time.") {
+		if !f.filled[name] && !f.skipped[name] {
 			t.Errorf("field %s was not set by the filler", name)
 		}
 	}
 	return v
 }
-
-// genai.Interval holds time.Time, whose fields are unexported, so the copy
-// panics on a config with GoogleSearch.TimeRangeFilter set;
-// TestCloneGenerateContentConfigPanicsLikeReference covers that path.
-var configSkipped = map[string]bool{"genai.GoogleSearch.TimeRangeFilter": true}
 
 // representativeGenerateContentConfigs returns hand-written configs: what
 // agents set in practice, plus nil and empty values, nil elements, spare
@@ -562,6 +571,11 @@ func mutate(v reflect.Value) {
 			v.SetMapIndex(k, reflect.Zero(v.Type().Elem()))
 		}
 	case reflect.Struct:
+		// A time.Time's fields are unexported; move the instant instead.
+		if v.Type() == timeValueType {
+			v.Set(reflect.ValueOf(v.Interface().(time.Time).Add(time.Second)))
+			return
+		}
 		for _, field := range v.Fields() {
 			mutate(field)
 		}
@@ -605,7 +619,7 @@ func TestCloneGenerateContentConfigMatchesReference(t *testing.T) {
 		})
 	}
 	t.Run("every field set", func(t *testing.T) {
-		checkCopy(t, fillAll[genai.GenerateContentConfig](t, configSkipped), CloneGenerateContentConfig)
+		checkCopy(t, fillAll[genai.GenerateContentConfig](t, map[string]bool{}), CloneGenerateContentConfig)
 	})
 	for _, n := range []int{0, 5, 20} {
 		t.Run(fmt.Sprintf("benchmark config fds=%d", n), func(t *testing.T) {
@@ -690,10 +704,10 @@ func TestIsZeroPartCoversEveryField(t *testing.T) {
 
 // TestBasicRequestProcessorIsolatesConfig checks through the request
 // processor that editing req.Config leaves the agent's GenerateContentConfig
-// as it was, and the other way round, for a config with every field set that
-// the copy accepts (see configSkipped).
+// as it was, and the other way round, for a config with every field set,
+// GoogleSearch.TimeRangeFilter included.
 func TestBasicRequestProcessorIsolatesConfig(t *testing.T) {
-	agentCfg := fillAll[genai.GenerateContentConfig](t, configSkipped)
+	agentCfg := fillAll[genai.GenerateContentConfig](t, map[string]bool{})
 	requestConfig := newConfigRequester(t, agentCfg)
 
 	agentSnapshot := referenceClone(agentCfg)
@@ -731,23 +745,24 @@ func newConfigRequester(t *testing.T, cfg *genai.GenerateContentConfig) func() *
 	}
 }
 
-// TestCloneGenerateContentConfigPanicsLikeReference pins the one input the
-// copy cannot handle: genai.Interval holds time.Time, whose fields are
-// unexported, so a config with GoogleSearch.TimeRangeFilter set panics with
-// the same message as the reference.
-func TestCloneGenerateContentConfigPanicsLikeReference(t *testing.T) {
-	cfg := &genai.GenerateContentConfig{Tools: []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{
-		TimeRangeFilter: &genai.Interval{StartTime: time.Unix(0, 0), EndTime: time.Unix(60, 0)},
-	}}}}
+// TestClonePanicsLikeReference pins that clone still panics, with the same
+// message as the reference, on a struct with unexported fields other than
+// time.Time. No genai config holds one, so the struct is made up.
+func TestClonePanicsLikeReference(t *testing.T) {
+	type withUnexported struct {
+		When time.Time
+		note string
+	}
+	src := &struct{ Inner *withUnexported }{Inner: &withUnexported{When: time.Unix(60, 0), note: "x"}}
 	recovered := func(f func()) (r any) {
 		defer func() { r = recover() }()
 		f()
 		return nil
 	}
-	want := recovered(func() { referenceClone(cfg) })
-	got := recovered(func() { CloneGenerateContentConfig(cfg) })
+	want := recovered(func() { referenceClone(src) })
+	got := recovered(func() { clone(src) })
 	if want == nil || got != want {
-		t.Errorf("CloneGenerateContentConfig panicked with %v, want %v", got, want)
+		t.Errorf("clone panicked with %v, want %v", got, want)
 	}
 }
 

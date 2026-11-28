@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -158,14 +159,17 @@ func canonicalizeHeaders(h http.Header) http.Header {
 // same copy basicRequestProcessor makes for every agent request: pointers,
 // slices, maps, and struct fields are copied recursively, while values held in
 // interface-typed fields, such as HTTPOptions.ExtraBody entries or
-// ResponseJsonSchema, remain shared with cfg. Like clone, it panics on a
-// struct with unexported fields.
+// ResponseJsonSchema, remain shared with cfg. A time.Time, such as those of a
+// Google Search TimeRangeFilter, is copied by value. It is the only struct
+// with unexported fields that a config holds outside an interface, so no
+// config makes the copy panic.
 func CloneGenerateContentConfig(cfg *genai.GenerateContentConfig) *genai.GenerateContentConfig {
 	return clone(cfg)
 }
 
 // clone returns a deep copy of the src.
-// NOTE: this does not work for types with unexported fields.
+// NOTE: this panics on a struct with unexported fields that it walks into,
+// other than a time.Time. A value held in an interface is not walked.
 func clone[M any](src M) M {
 	val := reflect.ValueOf(src)
 
@@ -199,7 +203,8 @@ func clone[M any](src M) M {
 // either the zero value of src's type or a shallow copy of src. Structs,
 // pointers, slices and maps are copied recursively; values of every other
 // kind, including interfaces and arrays, are assigned, so what an interface
-// holds stays shared.
+// holds stays shared. A time.Time is assigned too: its fields are
+// unexported, and the time package intends it to be copied by value.
 //
 // It writes into dst in place and copies slices of assigned kinds, such as
 // []byte, with one reflect.Copy, so it allocates only the pointers, slices
@@ -209,6 +214,9 @@ func deepCopy(src, dst reflect.Value) {
 	case reflect.Struct:
 		// Assign every field, then replace the ones that need a deep copy.
 		dst.Set(src)
+		if src.Type() == timeType {
+			return
+		}
 		for i := range src.NumField() {
 			// dst is settable, so its field is settable exactly when the
 			// field is exported.
@@ -275,6 +283,12 @@ func deepCopy(src, dst reflect.Value) {
 		dst.Set(src)
 	}
 }
+
+// timeType is the one struct type with unexported fields that deepCopy
+// assigns rather than walks. It is also the only one a GenerateContentConfig
+// holds outside an interface: genai.Interval, in GoogleSearch.TimeRangeFilter,
+// holds two. TestCloneTime pins the rule.
+var timeType = reflect.TypeFor[time.Time]()
 
 // assignedKind reports whether deepCopy copies values of kind k by plain
 // assignment.
