@@ -20,7 +20,6 @@ import (
 	"iter"
 	"log"
 	"maps"
-	"reflect"
 	"slices"
 
 	"google.golang.org/genai"
@@ -263,7 +262,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 
 	var contents []*genai.Content
 	for _, ev := range filtered {
-		content, err := clone(utils.Content(ev))
+		content, err := copyContent(utils.Content(ev))
 		if err != nil {
 			return nil, fmt.Errorf("clone event content: %w", err)
 		}
@@ -273,7 +272,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 
 		content.Parts = slices.DeleteFunc(content.Parts, func(p *genai.Part) bool {
 			// gemini 3 in streaming returns a last response with an empty part. We need to filter it out.
-			if p == nil || reflect.ValueOf(*p).IsZero() {
+			if p == nil || isZeroPart(p) {
 				return true
 			}
 			// The live audio cache records its blobs as artifact:// refs that
@@ -350,7 +349,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 				orphanedIDs = append(orphanedIDs, part.FunctionResponse.ID)
 				cleaned := *part
 				cleaned.FunctionResponse = nil
-				if reflect.ValueOf(cleaned).IsZero() {
+				if isZeroPart(&cleaned) {
 					continue
 				}
 				part = &cleaned
@@ -1152,4 +1151,85 @@ func cloneEvent(e *session.Event) *session.Event {
 	}
 
 	return newEvent
+}
+
+// copyContent isolates content using the same depth limit as clone. Common
+// text and media parts are copied without reflection.
+func copyContent(c *genai.Content) (*genai.Content, error) {
+	if c == nil {
+		return nil, nil
+	}
+	out := *c
+	if c.Parts != nil {
+		out.Parts = make([]*genai.Part, len(c.Parts), cap(c.Parts))
+		for i, p := range c.Parts {
+			// The content pointer, struct and Parts slice precede each part.
+			part, err := copyPart(p, 3)
+			if err != nil {
+				return nil, err
+			}
+			out.Parts[i] = part
+		}
+	}
+	return &out, nil
+}
+
+func copyPart(p *genai.Part, depth int) (*genai.Part, error) {
+	if p == nil {
+		return nil, nil
+	}
+	if p.FunctionCall != nil || p.FunctionResponse != nil || p.MediaResolution != nil ||
+		p.CodeExecutionResult != nil || p.ExecutableCode != nil || p.VideoMetadata != nil ||
+		p.ToolCall != nil || p.ToolResponse != nil || p.PartMetadata != nil ||
+		p.AudioTranscription != nil || p.SpeechMetadata != nil {
+		return cloneAtDepth(p, depth)
+	}
+	// TestCopyPartCoversEveryField catches reference fields added to genai.Part
+	// that need a copy here or the recursive path above.
+	out := *p
+	out.ThoughtSignature = cloneSlice(p.ThoughtSignature)
+	if p.InlineData != nil {
+		blob := *p.InlineData
+		blob.Data = cloneSlice(blob.Data)
+		out.InlineData = &blob
+	}
+	if p.FileData != nil {
+		fd := *p.FileData
+		out.FileData = &fd
+	}
+	return &out, nil
+}
+
+// cloneSlice copies s into a new slice of the same length and capacity, and
+// keeps nil and empty apart.
+func cloneSlice[S ~[]E, E any](s S) S {
+	if s == nil {
+		return nil
+	}
+	out := make(S, len(s), cap(s))
+	copy(out, s)
+	return out
+}
+
+// isZeroPart reports whether reflect.ValueOf(*p).IsZero() would, without
+// reflection. TestIsZeroPartCoversEveryField fails when genai.Part gains a
+// field this list does not name.
+func isZeroPart(p *genai.Part) bool {
+	return p.Text == "" &&
+		!p.Thought &&
+		p.ThoughtSignature == nil &&
+		p.InlineData == nil &&
+		p.FileData == nil &&
+		p.FunctionCall == nil &&
+		p.FunctionResponse == nil &&
+		p.ToolCall == nil &&
+		p.ToolResponse == nil &&
+		p.ExecutableCode == nil &&
+		p.CodeExecutionResult == nil &&
+		p.VideoMetadata == nil &&
+		p.MediaResolution == nil &&
+		p.AudioTranscription == nil &&
+		p.SpeechMetadata == nil &&
+		p.MediaProcessing == "" &&
+		p.PartMetadata == nil
 }

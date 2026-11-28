@@ -33,6 +33,8 @@ type cloneErrorModel struct{ called bool }
 
 func (*cloneErrorModel) Name() string { return "clone-error-test" }
 
+func (*cloneErrorModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *cloneErrorModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
 	m.called = true
 	return func(func(*model.LLMResponse, error) bool) {}

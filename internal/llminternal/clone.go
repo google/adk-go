@@ -26,12 +26,17 @@ import (
 // Inside an empty interface, values with unexported fields are preserved as an
 // independent json.RawMessage instead of retaining references to private state.
 // Other concrete types are preserved. Functions, channels, and unsafe pointers
-// are retained as-is. Unsupported types and excessive nesting return an error.
+// are retained as-is. Values that cannot be copied or exceed the reflection
+// recursion limit return an error.
 func clone[M any](src M) (M, error) {
+	return cloneAtDepth(src, 0)
+}
+
+func cloneAtDepth[M any](src M, depth int) (M, error) {
 	var dst M
 	// Agent requests copy more deeply than adk-python to isolate callback edits
 	// to nested configuration and history payloads.
-	if err := deepCopy(reflect.ValueOf(&src).Elem(), reflect.ValueOf(&dst).Elem(), 0); err != nil {
+	if err := deepCopy(reflect.ValueOf(&src).Elem(), reflect.ValueOf(&dst).Elem(), depth); err != nil {
 		var zero M
 		return zero, err
 	}
@@ -68,12 +73,16 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			dst.Set(src)
 			return nil
 		}
+		dst.Set(src)
 		for i := range src.NumField() {
 			if !t.Field(i).IsExported() {
 				return fmt.Errorf("%w %q in type %v", errCloneUnexported, t.Field(i).Name, t)
 			}
-			if err := deepCopy(src.Field(i), dst.Field(i), depth+1); err != nil {
-				return err
+			field := dst.Field(i)
+			if !assignedKind(field.Kind()) || depth == maxCloneDepth {
+				if err := deepCopy(src.Field(i), field, depth+1); err != nil {
+					return err
+				}
 			}
 		}
 	case reflect.Interface:
@@ -101,6 +110,10 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			}
 			dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Cap()))
 		}
+		if assignedKind(src.Type().Elem().Kind()) && depth < maxCloneDepth {
+			reflect.Copy(dst, src)
+			return nil
+		}
 		for i := range src.Len() {
 			if err := deepCopy(src.Index(i), dst.Index(i), depth+1); err != nil {
 				return err
@@ -110,22 +123,35 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 		if src.IsNil() {
 			return nil
 		}
-		dst.Set(reflect.MakeMapWithSize(src.Type(), src.Len()))
+		t := src.Type()
+		m := reflect.MakeMapWithSize(t, src.Len())
+		key, val := reflect.New(t.Key()).Elem(), reflect.New(t.Elem()).Elem()
+		atLimit := depth == maxCloneDepth
+		deepKey := !assignedKind(t.Key().Kind()) || atLimit
+		deepVal := !assignedKind(t.Elem().Kind()) || atLimit
 		for it := src.MapRange(); it.Next(); {
-			key, value := it.Key(), it.Value()
-			keyCopy := reflect.New(key.Type()).Elem()
-			if err := deepCopy(key, keyCopy, depth+1); err != nil {
-				return err
+			if deepKey {
+				key.SetZero()
+				if err := deepCopy(it.Key(), key, depth+1); err != nil {
+					return err
+				}
+			} else {
+				key.SetIterKey(it)
 			}
-			if !keyCopy.Comparable() {
-				return fmt.Errorf("cloned map key of type %v is not comparable", key.Type())
+			if !key.Comparable() {
+				return fmt.Errorf("cloned map key of type %v is not comparable", t.Key())
 			}
-			valCopy := reflect.New(value.Type()).Elem()
-			if err := deepCopy(value, valCopy, depth+1); err != nil {
-				return err
+			if deepVal {
+				val.SetZero()
+				if err := deepCopy(it.Value(), val, depth+1); err != nil {
+					return err
+				}
+			} else {
+				val.SetIterValue(it)
 			}
-			dst.SetMapIndex(keyCopy, valCopy)
+			m.SetMapIndex(key, val)
 		}
+		dst.Set(m)
 	case reflect.Pointer:
 		if src.IsNil() {
 			return nil
@@ -139,4 +165,13 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 		dst.Set(src)
 	}
 	return nil
+}
+
+// assignedKind reports whether deepCopy copies values of kind k by assignment.
+func assignedKind(k reflect.Kind) bool {
+	switch k {
+	case reflect.Struct, reflect.Slice, reflect.Map, reflect.Pointer, reflect.Interface, reflect.Array:
+		return false
+	}
+	return true
 }

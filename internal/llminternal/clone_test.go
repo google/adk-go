@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -392,4 +393,49 @@ func TestCloneOpaqueJSONErrors(t *testing.T) {
 			t.Errorf("clone() error = %v, want non-comparable key error", err)
 		}
 	})
+}
+
+func TestDeepCopyDepthBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		value    any
+		children bool
+	}{
+		{name: "scalar", value: 1},
+		{name: "time", value: time.Unix(0, 0)},
+		{name: "empty struct", value: struct{}{}},
+		{name: "empty array", value: [0]byte{}},
+		{name: "empty slice", value: []byte{}},
+		{name: "nil slice", value: []byte(nil)},
+		{name: "empty map", value: map[string]int{}},
+		{name: "nil map", value: map[string]int(nil)},
+		{name: "nil pointer", value: (*int)(nil)},
+		{name: "struct", value: struct{ N int }{1}, children: true},
+		{name: "byte array", value: [1]byte{1}, children: true},
+		{name: "byte slice", value: []byte{1}, children: true},
+		{name: "map", value: map[string]int{"key": 1}, children: true},
+		{name: "pointer", value: new(1), children: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Pin the existing 1024-step boundary even when children can be
+			// assigned or copied in bulk without another reflective call.
+			for _, depth := range []int{1023, 1024} {
+				src := reflect.ValueOf(tc.value)
+				dst := reflect.New(src.Type()).Elem()
+				err := deepCopy(src, dst, depth)
+				if tc.children && depth == 1024 {
+					if !errors.Is(err, errCloneDepth) {
+						t.Fatalf("copy at depth %d did not reject children beyond the limit", depth)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(dst.Interface(), tc.value) {
+					t.Fatal("copy changed a value within the depth limit")
+				}
+			}
+		})
+	}
 }
