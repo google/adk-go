@@ -137,7 +137,17 @@ func (m *apigeeModel) Capabilities() model.Capabilities {
 	}
 }
 
-var _ model.LLM = (*apigeeModel)(nil)
+// GetGoogleLLMVariant returns the backend the proxy serves, the Gemini API or
+// Vertex AI. The flow reads it to shape the request for that backend, for
+// example to drop display names, which the Gemini API rejects.
+func (m *apigeeModel) GetGoogleLLMVariant() genai.Backend {
+	return googlellm.GetGoogleLLMVariant(m.delegate)
+}
+
+var (
+	_ model.LLM           = (*apigeeModel)(nil)
+	_ googlellm.GoogleLLM = (*apigeeModel)(nil)
+)
 
 // GenerateContent calls the underlying model.
 func (m *apigeeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {

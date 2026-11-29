@@ -25,6 +25,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -446,4 +450,90 @@ func TestApigeeModel_Capabilities(t *testing.T) {
 			t.Errorf("(*apigeeModel)(nil).Capabilities() = %+v, want zero value", got)
 		}
 	})
+}
+
+func TestApigeeModel_GetGoogleLLMVariant(t *testing.T) {
+	tests := []struct {
+		modelName   string
+		useVertexAI string
+		want        genai.Backend
+	}{
+		{modelName: "apigee/gemini/gemini-2.5-flash", want: genai.BackendGeminiAPI},
+		{modelName: "apigee/vertex_ai/gemini-2.5-flash", want: genai.BackendVertexAI},
+		{modelName: "apigee/gemini-2.5-flash", want: genai.BackendGeminiAPI},
+		{modelName: "apigee/gemini-2.5-flash", useVertexAI: "true", want: genai.BackendVertexAI},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelName+"_"+tt.useVertexAI, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, tt.useVertexAI)
+			t.Setenv(projectEnvVar, "test-project")
+			t.Setenv(locationEnvVar, "test-location")
+			m, err := NewModel(t.Context(), tt.modelName, WithProxyURL(proxyURL), WithHTTPClient(&http.Client{}))
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+			if got := googlellm.GetGoogleLLMVariant(m); got != tt.want {
+				t.Errorf("GetGoogleLLMVariant() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAgentRequestDisplayNames runs an agent whose user message carries an
+// image with a display name. The flow removes display names for a model on
+// the Gemini API, which refuses them, and keeps them for Vertex AI.
+func TestAgentRequestDisplayNames(t *testing.T) {
+	tests := []struct {
+		modelName string
+		want      bool
+	}{
+		{modelName: "apigee/gemini/gemini-2.5-flash", want: false},
+		{modelName: "apigee/vertex_ai/gemini-2.5-flash", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelName, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, "")
+			t.Setenv(projectEnvVar, "test-project")
+			t.Setenv(locationEnvVar, "test-location")
+			var bodies []string
+			client := newTestClient(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				bodies = append(bodies, string(body))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"a cat"}]}}]}`)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+				}, nil
+			})
+			m, err := NewModel(t.Context(), tt.modelName, WithProxyURL(proxyURL), WithHTTPClient(client))
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+			a, err := llmagent.New(llmagent.Config{Name: "image_agent", Model: m})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r := testutil.NewTestAgentRunner(t, a)
+			msg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+				{Text: "What is in this image?"},
+				{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}, DisplayName: "cat.png"}},
+			}}
+
+			if _, err := testutil.CollectEvents(r.RunContentWithConfig(t, "session", msg, agent.RunConfig{})); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+
+			if len(bodies) != 1 {
+				t.Fatalf("got %d requests, want 1", len(bodies))
+			}
+			if got := strings.Contains(bodies[0], `"displayName":"cat.png"`); got != tt.want {
+				t.Errorf("request carries the display name = %t, want %t; body: %s", got, tt.want, bodies[0])
+			}
+		})
+	}
 }
