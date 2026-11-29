@@ -160,9 +160,7 @@ func canonicalizeHeaders(h http.Header) http.Header {
 // slices, maps, and struct fields are copied recursively, while values held in
 // interface-typed fields, such as HTTPOptions.ExtraBody entries or
 // ResponseJsonSchema, remain shared with cfg. A time.Time, such as those of a
-// Google Search TimeRangeFilter, is copied by value. It is the only struct
-// with unexported fields that a config holds outside an interface, so no
-// config makes the copy panic.
+// Google Search TimeRangeFilter, is copied by value.
 func CloneGenerateContentConfig(cfg *genai.GenerateContentConfig) *genai.GenerateContentConfig {
 	return clone(cfg)
 }
@@ -285,9 +283,7 @@ func deepCopy(src, dst reflect.Value) {
 }
 
 // timeType is the one struct type with unexported fields that deepCopy
-// assigns rather than walks. It is also the only one a GenerateContentConfig
-// holds outside an interface: genai.Interval, in GoogleSearch.TimeRangeFilter,
-// holds two. TestCloneTime pins the rule.
+// assigns rather than walks.
 var timeType = reflect.TypeFor[time.Time]()
 
 // assignedKind reports whether deepCopy copies values of kind k by plain
