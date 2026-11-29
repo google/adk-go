@@ -204,7 +204,7 @@ func TestResolveToolReferenceMcpToolsetStdioOptIn(t *testing.T) {
 // TestResolveToolReferenceMcpToolsetNonStringArgs reproduces the bug where a
 // non-string element in the McpToolset "args" or "tool_filter" lists triggered
 // an unchecked type assertion that panicked and killed the process. The factory
-// must now return a descriptive error instead of crashing.
+// must report the field, index, and type without echoing the value.
 func TestResolveToolReferenceMcpToolsetNonStringArgs(t *testing.T) {
 	t.Setenv("ADK_ALLOW_CONFIG_STDIO_MCP_SERVERS", "1")
 
@@ -228,12 +228,12 @@ func TestResolveToolReferenceMcpToolsetNonStringArgs(t *testing.T) {
 		{
 			name:    "non-string in server args",
 			args:    newArgs([]any{"a", 1, 2}, []any{"a"}),
-			wantErr: "server_params.args[1]",
+			wantErr: "server_params.args[1]: expected string, got int",
 		},
 		{
 			name:    "non-string in tool filter",
 			args:    newArgs([]any{"a"}, []any{true}),
-			wantErr: "tool_filter[0]",
+			wantErr: "tool_filter[0]: expected string, got bool",
 		},
 		{
 			name:    "all strings is valid",
@@ -256,11 +256,8 @@ func TestResolveToolReferenceMcpToolsetNonStringArgs(t *testing.T) {
 				}
 				return
 			}
-			if err == nil {
-				t.Fatalf("ResolveToolReference(McpToolset) succeeded, want error containing %q", tc.wantErr)
-			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("ResolveToolReference(McpToolset) = %v, want error containing %q", err, tc.wantErr)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Errorf("ResolveToolReference(McpToolset) should return exactly %q", tc.wantErr)
 			}
 		})
 	}
