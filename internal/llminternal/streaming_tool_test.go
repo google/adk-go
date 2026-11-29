@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 type mockLiveSession struct {
@@ -651,4 +652,247 @@ func TestHandleFunctionCalls_NoArgsReachOnToolErrorForNonFunctionTool(t *testing
 	if diff := cmp.Diff(map[string]any{}, gotArgs); diff != "" {
 		t.Errorf("on-tool-error args mismatch (-want +got):\n%s", diff)
 	}
+}
+
+type staticToolset struct {
+	tools []tool.Tool
+}
+
+func (s *staticToolset) Name() string { return "static" }
+
+func (s *staticToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	return s.tools, nil
+}
+
+func TestHandleFunctionCalls_LiveStreamingConfirmation(t *testing.T) {
+	type Args struct {
+		Value string `json:"value"`
+	}
+
+	newInvCtx := func(t *testing.T) agent.InvocationContext {
+		return icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+	}
+
+	newCallResp := func(toolName string) *model.LLMResponse {
+		return &model.LLMResponse{
+			Content: &genai.Content{
+				Role: "model",
+				Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{
+						ID:   "call_1",
+						Name: toolName,
+						Args: map[string]any{"value": "hello"},
+					},
+				}},
+			},
+		}
+	}
+
+	t.Run("functiontool confirmation required stops before starting stream", func(t *testing.T) {
+		handlerRan := false
+		st, err := functiontool.NewStreaming(functiontool.Config{
+			Name:                "gated_stream",
+			Description:         "requires confirmation",
+			RequireConfirmation: true,
+		}, func(ctx agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				handlerRan = true
+				yield(args.Value, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		liveSess := newLiveSessionImpl()
+		liveSess.activeTools = make(map[string][]activeTask)
+
+		mergedEvent, err := (&Flow{}).handleFunctionCalls(
+			newInvCtx(t),
+			map[string]tool.Tool{st.Name(): st},
+			newCallResp(st.Name()),
+			nil,
+			liveSess,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		respPart := mergedEvent.LLMResponse.Content.Parts[0].FunctionResponse
+		errMsg, ok := respPart.Response["error"].(string)
+		if !ok || !strings.Contains(errMsg, tool.ErrConfirmationRequired.Error()) {
+			t.Fatalf("FunctionResponse = %v, want error containing %q", respPart.Response, tool.ErrConfirmationRequired)
+		}
+		if _, hasStatus := respPart.Response["status"]; hasStatus {
+			t.Errorf("FunctionResponse unexpectedly reported pending status: %v", respPart.Response)
+		}
+		if !mergedEvent.Actions.SkipSummarization {
+			t.Errorf("SkipSummarization = false, want true")
+		}
+		if _, ok := mergedEvent.Actions.RequestedToolConfirmations["call_1"]; !ok {
+			t.Errorf("RequestedToolConfirmations missing call_1: %v", mergedEvent.Actions.RequestedToolConfirmations)
+		}
+		if handlerRan {
+			t.Errorf("streaming handler ran without confirmation")
+		}
+		liveSess.mu.Lock()
+		active := len(liveSess.activeTools[st.Name()])
+		liveSess.mu.Unlock()
+		if active != 0 {
+			t.Errorf("active streaming tools = %d, want 0", active)
+		}
+	})
+
+	t.Run("functiontool confirmation rejected stops before starting stream", func(t *testing.T) {
+		handlerRan := false
+		st, err := functiontool.NewStreaming(functiontool.Config{
+			Name:                "gated_stream",
+			Description:         "requires confirmation",
+			RequireConfirmation: true,
+		}, func(ctx agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				handlerRan = true
+				yield(args.Value, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mergedEvent, err := (&Flow{}).handleFunctionCalls(
+			newInvCtx(t),
+			map[string]tool.Tool{st.Name(): st},
+			newCallResp(st.Name()),
+			map[string]*toolconfirmation.ToolConfirmation{
+				"call_1": {Confirmed: false},
+			},
+			&mockLiveSession{},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		respPart := mergedEvent.LLMResponse.Content.Parts[0].FunctionResponse
+		errMsg, ok := respPart.Response["error"].(string)
+		if !ok || !strings.Contains(errMsg, tool.ErrConfirmationRejected.Error()) {
+			t.Fatalf("FunctionResponse = %v, want error containing %q", respPart.Response, tool.ErrConfirmationRejected)
+		}
+		if handlerRan {
+			t.Errorf("streaming handler ran after rejection")
+		}
+	})
+
+	t.Run("functiontool confirmation approved runs stream and evaluates provider once", func(t *testing.T) {
+		providerCalls := 0
+		st, err := functiontool.NewStreaming(functiontool.Config{
+			Name:        "provider_stream",
+			Description: "provider gated",
+			RequireConfirmationProvider: func(Args) bool {
+				providerCalls++
+				return false
+			},
+		}, func(ctx agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				yield("ok:"+args.Value, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gotChunk := make(chan string, 1)
+		liveSess := &mockLiveSession{sendFunc: func(req agent.LiveRequest) error {
+			if req.Content != nil && len(req.Content.Parts) > 0 {
+				gotChunk <- req.Content.Parts[0].Text
+			}
+			return nil
+		}}
+
+		mergedEvent, err := (&Flow{}).handleFunctionCalls(
+			newInvCtx(t),
+			map[string]tool.Tool{st.Name(): st},
+			newCallResp(st.Name()),
+			nil,
+			liveSess,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		respPart := mergedEvent.LLMResponse.Content.Parts[0].FunctionResponse
+		if got, _ := respPart.Response["status"].(string); got != "The function is running asynchronously and the results are pending." {
+			t.Fatalf("FunctionResponse = %v, want pending status", respPart.Response)
+		}
+		select {
+		case chunk := <-gotChunk:
+			if chunk != "Function provider_stream returned: ok:hello" {
+				t.Errorf("streamed chunk = %q, want %q", chunk, "Function provider_stream returned: ok:hello")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for streamed chunk")
+		}
+		if providerCalls != 1 {
+			t.Errorf("RequireConfirmationProvider called %d times, want 1", providerCalls)
+		}
+	})
+
+	t.Run("tool.WithConfirmation wrapper stops gated stream before launch", func(t *testing.T) {
+		handlerRan := false
+		base, err := functiontool.NewStreaming(functiontool.Config{
+			Name:        "wrapped_stream",
+			Description: "wrapped with confirmation",
+		}, func(ctx agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				handlerRan = true
+				yield(args.Value, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wrappedTools, err := tool.WithConfirmation(&staticToolset{tools: []tool.Tool{base}}, true, nil).Tools(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wrapped := wrappedTools[0]
+
+		liveSess := newLiveSessionImpl()
+		liveSess.activeTools = make(map[string][]activeTask)
+
+		mergedEvent, err := (&Flow{}).handleFunctionCalls(
+			newInvCtx(t),
+			map[string]tool.Tool{wrapped.Name(): wrapped},
+			newCallResp(wrapped.Name()),
+			nil,
+			liveSess,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		respPart := mergedEvent.LLMResponse.Content.Parts[0].FunctionResponse
+		errMsg, ok := respPart.Response["error"].(string)
+		if !ok || !strings.Contains(errMsg, tool.ErrConfirmationRequired.Error()) {
+			t.Fatalf("FunctionResponse = %v, want error containing %q", respPart.Response, tool.ErrConfirmationRequired)
+		}
+		if !mergedEvent.Actions.SkipSummarization {
+			t.Errorf("SkipSummarization = false, want true")
+		}
+		if _, ok := mergedEvent.Actions.RequestedToolConfirmations["call_1"]; !ok {
+			t.Errorf("RequestedToolConfirmations missing call_1: %v", mergedEvent.Actions.RequestedToolConfirmations)
+		}
+		if handlerRan {
+			t.Errorf("wrapped streaming handler ran without confirmation")
+		}
+		liveSess.mu.Lock()
+		active := len(liveSess.activeTools[wrapped.Name()])
+		liveSess.mu.Unlock()
+		if active != 0 {
+			t.Errorf("active streaming tools = %d, want 0", active)
+		}
+	})
 }
