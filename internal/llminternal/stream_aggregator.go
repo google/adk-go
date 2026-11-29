@@ -142,12 +142,12 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 	}
 	fc := part.FunctionCall
 	// As in adk-python, a chunk is part of a streamed call when it carries
-	// partial arguments or any WillContinue value, or when it continues an open
-	// call without arguments of its own. The chunk closing a call sets
-	// WillContinue to false, or omits it, and must close the call right away:
-	// left open, the next streamed call would take it over.
+	// partial arguments or any WillContinue value, or when a call is open and
+	// the chunk has no arguments of its own (nil or empty). The chunk closing a
+	// call sets WillContinue to false, or omits it, and must close the call
+	// right away: left open, the next streamed call would take it over.
 	streamOpen := s.currentFunctionName != ""
-	if fc.PartialArgs != nil || fc.WillContinue != nil || (streamOpen && fc.Name == "" && fc.Args == nil) {
+	if fc.PartialArgs != nil || fc.WillContinue != nil || (streamOpen && len(fc.Args) == 0) {
 		// A new named call while another is open closes the open one first.
 		if fc.Name != "" && streamOpen && fc.Name != s.currentFunctionName {
 			s.flushTextBufferToSequence()

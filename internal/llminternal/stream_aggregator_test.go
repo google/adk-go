@@ -1947,24 +1947,16 @@ func BenchmarkStreamingResponseAggregator(b *testing.B) {
 	}
 }
 
-// A streamed call ends with a chunk that carries neither a name nor partial
-// arguments, only WillContinue false. The call must be complete at that point,
-// so a second streamed call that follows does not overwrite it.
-func TestStreamedFunctionCallsBackToBack(t *testing.T) {
-	calls := []*genai.FunctionCall{
-		{Name: "get_weather", ID: "fc_1", WillContinue: new(true)},
-		{PartialArgs: []*genai.PartialArg{{JsonPath: "$.city", StringValue: "Paris"}}, WillContinue: new(true)},
-		{WillContinue: new(false)},
-		{Name: "get_time", ID: "fc_2", WillContinue: new(true)},
-		{PartialArgs: []*genai.PartialArg{{JsonPath: "$.zone", StringValue: "CET"}}, WillContinue: new(true)},
-		{WillContinue: new(false)},
-	}
+// aggregateParts sends each part as its own streamed chunk, the last one with
+// FinishReasonStop, and returns the parts of the aggregated final response.
+func aggregateParts(t *testing.T, parts []*genai.Part) []*genai.Part {
+	t.Helper()
 	aggregator := llminternal.NewStreamingResponseAggregator()
-	for i, call := range calls {
+	for i, part := range parts {
 		chunk := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
-			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: call}}},
+			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}},
 		}}}
-		if i == len(calls)-1 {
+		if i == len(parts)-1 {
 			chunk.Candidates[0].FinishReason = genai.FinishReasonStop
 		}
 		for _, err := range aggregator.ProcessResponse(t.Context(), chunk) {
@@ -1973,14 +1965,99 @@ func TestStreamedFunctionCallsBackToBack(t *testing.T) {
 			}
 		}
 	}
-	final := aggregator.Close()
+	return aggregator.Close().Content.Parts
+}
 
-	var got []*genai.FunctionCall
-	for _, p := range final.Content.Parts {
+func functionCallsOf(parts []*genai.Part) []*genai.FunctionCall {
+	var calls []*genai.FunctionCall
+	for _, p := range parts {
 		if p.FunctionCall != nil {
-			got = append(got, p.FunctionCall)
+			calls = append(calls, p.FunctionCall)
 		}
 	}
+	return calls
+}
+
+func fcPart(fc *genai.FunctionCall) *genai.Part { return &genai.Part{FunctionCall: fc} }
+
+func partialArg(path, value string) *genai.FunctionCall {
+	return &genai.FunctionCall{PartialArgs: []*genai.PartialArg{{JsonPath: path, StringValue: value}}, WillContinue: new(true)}
+}
+
+// endChunks are the forms of the chunk that closes a streamed call. Vertex
+// usually omits WillContinue on it, since proto3 JSON drops a false bool, and
+// genai decodes "args":{} to an empty, non-nil map.
+var endChunks = []struct {
+	name string
+	end  func(callName string) *genai.FunctionCall
+}{
+	{"WillContinue false", func(string) *genai.FunctionCall { return &genai.FunctionCall{WillContinue: new(false)} }},
+	{"WillContinue omitted", func(string) *genai.FunctionCall { return &genai.FunctionCall{} }},
+	{"empty Args", func(string) *genai.FunctionCall { return &genai.FunctionCall{Args: map[string]any{}} }},
+	{"repeated name", func(callName string) *genai.FunctionCall { return &genai.FunctionCall{Name: callName} }},
+}
+
+// A streamed call ends with a chunk that carries no partial arguments. The call
+// must be complete at that point, so a second streamed call that follows,
+// whether to another tool or the same one, does not merge into it.
+func TestStreamedFunctionCallsBackToBack(t *testing.T) {
+	for _, ec := range endChunks {
+		for _, second := range []struct{ name, path, value string }{
+			{"get_time", "$.zone", "CET"},
+			{"get_weather", "$.city", "Rome"},
+		} {
+			t.Run(ec.name+"/then "+second.name, func(t *testing.T) {
+				parts := []*genai.Part{
+					fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+					fcPart(partialArg("$.city", "Paris")),
+					fcPart(ec.end("get_weather")),
+					fcPart(&genai.FunctionCall{Name: second.name, ID: "fc_2", WillContinue: new(true)}),
+					fcPart(partialArg(second.path, second.value)),
+					fcPart(ec.end(second.name)),
+				}
+				want := []*genai.FunctionCall{
+					{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+					{Name: second.name, ID: "fc_2", Args: map[string]any{second.path[2:]: second.value}},
+				}
+				if diff := cmp.Diff(want, functionCallsOf(aggregateParts(t, parts))); diff != "" {
+					t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+// Text the model writes after a streamed call has ended must follow the call,
+// as it did in the stream.
+func TestStreamedFunctionCallKeepsOrderWithLaterText(t *testing.T) {
+	for _, ec := range endChunks {
+		t.Run(ec.name, func(t *testing.T) {
+			got := aggregateParts(t, []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+				fcPart(partialArg("$.city", "Paris")),
+				fcPart(ec.end("get_weather")),
+				{Text: "Checking now."},
+			})
+			if n := len(got); n != 2 {
+				t.Fatalf("got %d parts, want 2: %+v", n, got)
+			}
+			if got[0].FunctionCall == nil || got[1].Text != "Checking now." {
+				t.Errorf("parts out of order: [0]=%+v [1]=%+v, want call then text", got[0], got[1])
+			}
+		})
+	}
+}
+
+// A streamed call to another tool that starts while a call is still open, with
+// no end chunk in between, closes the open call first.
+func TestNewStreamedFunctionCallClosesOpenCall(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "fc_2", WillContinue: new(true)}),
+		fcPart(partialArg("$.zone", "CET")),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+	}))
 	want := []*genai.FunctionCall{
 		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
 		{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}},
@@ -1990,31 +2067,20 @@ func TestStreamedFunctionCallsBackToBack(t *testing.T) {
 	}
 }
 
-// Text the model writes after a streamed call has ended must follow the call,
-// as it did in the stream.
-func TestStreamedFunctionCallKeepsOrderWithLaterText(t *testing.T) {
-	parts := []*genai.Part{
-		{FunctionCall: &genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}},
-		{FunctionCall: &genai.FunctionCall{PartialArgs: []*genai.PartialArg{{JsonPath: "$.city", StringValue: "Paris"}}, WillContinue: new(true)}},
-		{FunctionCall: &genai.FunctionCall{WillContinue: new(false)}},
-		{Text: "Checking now."},
+// A complete, non-streamed call that arrives while a streamed call is open
+// closes the open call first, so each keeps its own arguments and the order of
+// the stream.
+func TestNonStreamedFunctionCallClosesOpenCall(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}}),
+	}))
+	want := []*genai.FunctionCall{
+		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+		{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}},
 	}
-	aggregator := llminternal.NewStreamingResponseAggregator()
-	for i, part := range parts {
-		chunk := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
-			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}},
-		}}}
-		for _, err := range aggregator.ProcessResponse(t.Context(), chunk) {
-			if err != nil {
-				t.Fatalf("chunk %d: %v", i, err)
-			}
-		}
-	}
-	final := aggregator.Close()
-	if n := len(final.Content.Parts); n != 2 {
-		t.Fatalf("got %d parts, want 2: %+v", n, final.Content.Parts)
-	}
-	if final.Content.Parts[0].FunctionCall == nil || final.Content.Parts[1].Text != "Checking now." {
-		t.Errorf("parts out of order: [0]=%+v [1]=%+v, want call then text", final.Content.Parts[0], final.Content.Parts[1])
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
 	}
 }
