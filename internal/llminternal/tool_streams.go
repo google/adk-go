@@ -50,13 +50,19 @@ func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
 // Registration completes synchronously before start returns so an immediate
 // cancelAllFor call finds the stream even before its goroutine is scheduled.
 func (ts *toolStreams) start(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	ts.startStream(toolCtx, streamTool.Name(), func(runCtx agent.Context) iter.Seq2[string, error] {
+		return recoverStreamPanic(streamTool, runCtx, args)
+	})
+}
+
+func (ts *toolStreams) startStream(toolCtx agent.Context, toolName string, runStream func(agent.Context) iter.Seq2[string, error]) {
 	cancelCtx, cancel := toolCtx.WithAgentCancel()
 	cancelToolCtx := &cancelledToolContext{
 		Context:   toolCtx,
 		cancelCtx: cancelCtx,
 	}
-	stream := ts.register(streamTool.Name(), cancel)
-	go ts.run(stream, cancelToolCtx, streamTool, args)
+	stream := ts.register(toolName, cancel)
+	go ts.runStream(stream, cancelToolCtx, toolName, runStream)
 }
 
 func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
@@ -104,18 +110,24 @@ func (ts *toolStreams) cancelAllFor(toolName string) bool {
 }
 
 func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	ts.runStream(stream, toolCtx, streamTool.Name(), func(runCtx agent.Context) iter.Seq2[string, error] {
+		return recoverStreamPanic(streamTool, runCtx, args)
+	})
+}
+
+func (ts *toolStreams) runStream(stream *toolStream, toolCtx agent.Context, toolName string, runStream func(agent.Context) iter.Seq2[string, error]) {
 	defer ts.finish(stream)
 	if toolCtx.Err() != nil {
 		return
 	}
-	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
+	for chunk, err := range runStream(toolCtx) {
 		select {
 		case <-toolCtx.Done():
 			return
 		default:
 		}
 		if err != nil {
-			fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+			fmt.Printf("Error in streaming tool %s: %v\n", toolName, err) //nolint:forbidigo // pre-slog call site
 			return
 		}
 		if ts.sendFn == nil {
@@ -125,12 +137,12 @@ func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool
 			Role: "user",
 			Parts: []*genai.Part{
 				{
-					Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+					Text: fmt.Sprintf("Function %s returned: %s", toolName, chunk),
 				},
 			},
 		}
 		if err := ts.sendFn(agent.LiveRequest{Content: updatedContent}); err != nil {
-			fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+			fmt.Printf("Failed to send content from streaming tool %s: %v\n", toolName, err) //nolint:forbidigo // pre-slog call site
 			return
 		}
 	}
@@ -152,6 +164,12 @@ func collectStream(toolCtx agent.Context, streamTool toolinternal.StreamingFunct
 // recoverStreamPanic returns the stream of streamTool with a panic in it turned
 // into the error a panicking streaming function tool yields.
 func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.Context, args any) iter.Seq2[string, error] {
+	return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+		streamTool.RunStream(toolCtx, args)(yield)
+	})
+}
+
+func recoverStreamIterPanic(toolName string, run func(yield func(string, error) bool)) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
 		canYield := true
@@ -166,10 +184,10 @@ func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx a
 				if !canYield {
 					panic(r)
 				}
-				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
+				yield("", toolinternal.NewPanicError(toolName, r, debug.Stack()))
 			}
 		}()
-		streamTool.RunStream(toolCtx, args)(yield)
+		run(yield)
 	}
 }
 

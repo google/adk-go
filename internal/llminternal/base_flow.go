@@ -941,7 +941,7 @@ func (f *Flow) executeFunctionCall(
 				}
 			}
 		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, args, streams)
+			result, toolRunErr = f.callStreamingTool(toolCallCtx, toolCtx, confirmation, streamTool, fnCall.ID, args, streams)
 		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 			err := newToolNotFoundError(fnCall.Name, toolNames)
 			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -1084,6 +1084,20 @@ func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step fun
 	return step()
 }
 
+// recoverPrepareStreamPanic runs a streaming tool's synchronous preparation
+// step and turns a panic in it into a toolinternal.PanicError recorded on the
+// active tool span.
+func recoverPrepareStreamPanic(toolCtx agent.Context, toolName string, step func() (func(agent.Context) iter.Seq2[string, error], error)) (start func(agent.Context) iter.Seq2[string, error], err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := toolinternal.NewPanicError(toolName, r, debug.Stack())
+			telemetry.RecordPanic(trace.SpanFromContext(toolCtx), panicErr)
+			start, err = nil, panicErr
+		}
+	}()
+	return step()
+}
+
 func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any) (map[string]any, error) {
 	return recoverToolPanic(toolCtx, tool.Name(), "BeforeTool", func() (map[string]any, error) {
 		if pluginManager := pluginManagerFromContext(toolCtx); pluginManager != nil {
@@ -1107,7 +1121,7 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
-func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any, streams *toolStreams) (map[string]any, error) {
+func (f *Flow) callStreamingTool(toolCallCtx agent.InvocationContext, toolCtx agent.Context, confirmation *toolconfirmation.ToolConfirmation, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, streams *toolStreams) (map[string]any, error) {
 	// A streaming tool goes through the same callback pipeline as a plain
 	// function tool, in live mode and outside it, as it does in adk-python.
 	// A callback that answers the call or fails it keeps the stream from starting.
@@ -1127,6 +1141,22 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	// args, or an after-tool callback that edits them, never shares a map with
 	// the background goroutine.
 	streamArgs := cloneArgs(args)
+	runStream := func(runCtx agent.Context) iter.Seq2[string, error] {
+		return recoverStreamPanic(streamTool, runCtx, streamArgs)
+	}
+	if preparer, ok := streamTool.(toolinternal.StreamingToolPreparer); ok {
+		start, prepErr := recoverPrepareStreamPanic(toolCtx, streamTool.Name(), func() (func(agent.Context) iter.Seq2[string, error], error) {
+			return preparer.PrepareStream(toolCtx, streamArgs)
+		})
+		if prepErr != nil {
+			return f.finishToolCall(toolCtx, streamTool, args, nil, prepErr)
+		}
+		runStream = func(runCtx agent.Context) iter.Seq2[string, error] {
+			return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+				start(runCtx)(yield)
+			})
+		}
+	}
 	// The after-tool callbacks see the pending-result placeholder the model
 	// gets, and one that fails the call stops the stream before it starts.
 	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
@@ -1135,7 +1165,10 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 		return map[string]any{"error": errText}, cbErr
 	}
-	streams.start(toolCtx, streamTool, streamArgs)
+	// Give the background stream its own EventActions so writes
+	// inside the goroutine cannot race with ev.Actions in the caller.
+	bgToolCtx := agent.NewToolContext(toolCallCtx, callID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
+	streams.startStream(bgToolCtx, streamTool.Name(), runStream)
 	return response, nil
 }
 
