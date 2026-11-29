@@ -1662,18 +1662,38 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						// A callback answered the call, so the tool never runs.
 						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
 					case liveSess != nil:
-						cancelCtx, cancel := toolCtx.WithAgentCancel()
-						cancelToolCtx := &cancelledToolContext{
-							Context:   toolCtx,
-							cancelCtx: cancelCtx,
-						}
-						liveImpl, _ := liveSess.(*liveSessionImpl)
 						// The stream outlives this call, so it gets its own copy
 						// of the arguments: the before-tool callbacks' rewrites
 						// reach it, but a callback that keeps args, or an
 						// after-tool callback that edits them, never shares a
 						// map with the background goroutine.
 						streamArgs := cloneArgs(args)
+						startStream := func(runCtx agent.Context) iter.Seq2[string, error] {
+							return recoverStreamPanic(streamTool, runCtx, streamArgs)
+						}
+						if preparer, ok := curTool.(toolinternal.StreamingToolPreparer); ok {
+							start, prepErr := recoverPrepareStreamPanic(toolCtx, streamTool.Name(), func() (func(agent.Context) iter.Seq2[string, error], error) {
+								return preparer.PrepareStream(toolCtx, streamArgs)
+							})
+							if prepErr != nil {
+								result = f.finishToolCall(toolCtx, streamTool, args, nil, prepErr)
+								break
+							}
+							startStream = func(runCtx agent.Context) iter.Seq2[string, error] {
+								return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+									start(runCtx)(yield)
+								})
+							}
+						}
+						// Give the background stream its own EventActions so writes
+						// inside the goroutine cannot race with ev.Actions below.
+						bgToolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
+						cancelCtx, cancel := bgToolCtx.WithAgentCancel()
+						cancelToolCtx := &cancelledToolContext{
+							Context:   bgToolCtx,
+							cancelCtx: cancelCtx,
+						}
+						liveImpl, _ := liveSess.(*liveSessionImpl)
 						// Registering before the after-tool callbacks run keeps a
 						// stop_streaming call from the same batch able to find
 						// this one, as it was before the callbacks ran here.
@@ -1712,7 +1732,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								}
 								cancel()
 							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
+							for chunk, err := range startStream(cancelToolCtx) {
 								select {
 								case <-cancelCtx.Done():
 									return
@@ -1893,9 +1913,29 @@ func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step fun
 	return step()
 }
 
+// recoverPrepareStreamPanic runs a streaming tool's synchronous preparation
+// step and turns a panic in it into a toolinternal.PanicError recorded on the
+// active tool span.
+func recoverPrepareStreamPanic(toolCtx agent.Context, toolName string, step func() (func(agent.Context) iter.Seq2[string, error], error)) (start func(agent.Context) iter.Seq2[string, error], err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := toolinternal.NewPanicError(toolName, r, debug.Stack())
+			telemetry.RecordPanic(trace.SpanFromContext(toolCtx), panicErr)
+			start, err = nil, panicErr
+		}
+	}()
+	return step()
+}
+
 // recoverStreamPanic returns the stream of streamTool with a panic in it turned
 // into the error a panicking streaming function tool yields.
 func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.Context, args any) iter.Seq2[string, error] {
+	return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+		streamTool.RunStream(toolCtx, args)(yield)
+	})
+}
+
+func recoverStreamIterPanic(toolName string, run func(yield func(string, error) bool)) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
 		canYield := true
@@ -1910,10 +1950,10 @@ func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx a
 				if !canYield {
 					panic(r)
 				}
-				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
+				yield("", toolinternal.NewPanicError(toolName, r, debug.Stack()))
 			}
 		}()
-		streamTool.RunStream(toolCtx, args)(yield)
+		run(yield)
 	}
 }
 
