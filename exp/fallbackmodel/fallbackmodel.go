@@ -102,6 +102,11 @@ type Config struct {
 	// [model.Capabilities.AcceptsOutputSchemaAndTools] and a backup does not,
 	// the backup is sent an output schema alongside tools.
 	//
+	// The labels and HTTP options of agent.RunConfig are filtered for every
+	// model, so that a model whose connector drops them does not refuse the
+	// request: a backup from model/anthropicmodel or model/openaimodel means
+	// none of the run's labels reach the primary either.
+	//
 	// adk-python also accepts model names here. To build a model from a name,
 	// call [model.NewLLM] first.
 	Models []model.LLM
@@ -208,6 +213,37 @@ func (m *fallbackModel) GetGoogleLLMVariant() genai.Backend {
 func (m *fallbackModel) GenAIProvider() genaiprovider.Name {
 	primary := m.models[0]
 	return genaiprovider.Name(genaiprovider.Resolve(primary, googlellm.GetGoogleLLMVariant(primary)))
+}
+
+// RunHTTPOptions returns the fields of a run's HTTP options that every model
+// keeps, as [model.RunHTTPOptionsFilter] asks of a model that wraps others. The
+// flow merges the run's options into the request once, before it is known
+// which model will serve it, so a field one model refuses is dropped for all of
+// them. A model that does not implement the filter keeps every field.
+func (m *fallbackModel) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	for _, delegate := range m.models {
+		if opts == nil {
+			return nil
+		}
+		if f, ok := delegate.(model.RunHTTPOptionsFilter); ok {
+			opts = f.RunHTTPOptions(opts)
+		}
+	}
+	return opts
+}
+
+// RunLabels returns the run labels that every model keeps, as
+// [model.RunLabelsFilter] asks of a model that wraps others. Like
+// [fallbackModel.RunHTTPOptions], a label one model refuses is dropped for all
+// of them, so a Gemini primary with a Claude backup sends none of the run's
+// labels.
+func (m *fallbackModel) RunLabels(labels map[string]string) map[string]string {
+	for _, delegate := range m.models {
+		if f, ok := delegate.(model.RunLabelsFilter); ok {
+			labels = f.RunLabels(labels)
+		}
+	}
+	return labels
 }
 
 // GenerateContent calls each model in turn until one succeeds, and yields what

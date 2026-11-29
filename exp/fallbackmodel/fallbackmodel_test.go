@@ -1117,3 +1117,105 @@ func TestConcurrentCalls(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// filteringLLM keeps only the run labels and HTTP headers it is told to keep,
+// as a connector that implements the run filters does.
+type filteringLLM struct {
+	*fakeLLM
+	keepLabel  string
+	keepHeader string
+}
+
+func (f *filteringLLM) RunLabels(labels map[string]string) map[string]string {
+	v, ok := labels[f.keepLabel]
+	if !ok {
+		return nil
+	}
+	return map[string]string{f.keepLabel: v}
+}
+
+func (f *filteringLLM) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	v := opts.Headers.Get(f.keepHeader)
+	if v == "" {
+		return nil
+	}
+	h := http.Header{}
+	h.Set(f.keepHeader, v)
+	return &genai.HTTPOptions{Headers: h}
+}
+
+func TestRunFiltersKeepWhatEveryModelAccepts(t *testing.T) {
+	labels := map[string]string{"a": "1", "b": "2"}
+	headers := http.Header{}
+	headers.Set("X-A", "1")
+	headers.Set("X-B", "2")
+	opts := &genai.HTTPOptions{Headers: headers}
+
+	tests := []struct {
+		name        string
+		models      []model.LLM
+		wantLabels  map[string]string
+		wantHeaders http.Header
+	}{
+		{
+			name:        "no model filters",
+			models:      llms(healthy("primary"), healthy("backup")),
+			wantLabels:  labels,
+			wantHeaders: headers,
+		},
+		{
+			name: "a backup filters",
+			models: []model.LLM{
+				healthy("primary"),
+				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"},
+			},
+			wantLabels:  map[string]string{"a": "1"},
+			wantHeaders: http.Header{"X-A": {"1"}},
+		},
+		{
+			name: "two models filter apart",
+			models: []model.LLM{
+				&filteringLLM{fakeLLM: healthy("primary"), keepLabel: "a", keepHeader: "X-A"},
+				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "b", keepHeader: "X-B"},
+			},
+		},
+		{
+			// The backup's filter is not called with nil options.
+			name: "the primary keeps nothing",
+			models: []model.LLM{
+				&filteringLLM{fakeLLM: healthy("primary"), keepLabel: "c", keepHeader: "X-C"},
+				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newModel(t, Config{Models: tt.models})
+			labelsFilter, ok := m.(model.RunLabelsFilter)
+			if !ok {
+				t.Fatal("the fallback model is not a model.RunLabelsFilter")
+			}
+			optsFilter, ok := m.(model.RunHTTPOptionsFilter)
+			if !ok {
+				t.Fatal("the fallback model is not a model.RunHTTPOptionsFilter")
+			}
+
+			if diff := cmp.Diff(tt.wantLabels, labelsFilter.RunLabels(labels)); diff != "" {
+				t.Errorf("RunLabels() mismatch (-want +got):\n%s", diff)
+			}
+			got := optsFilter.RunHTTPOptions(opts)
+			if tt.wantHeaders == nil {
+				if got != nil {
+					t.Errorf("RunHTTPOptions() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("RunHTTPOptions() = nil, want headers %v", tt.wantHeaders)
+			}
+			if diff := cmp.Diff(tt.wantHeaders, got.Headers); diff != "" {
+				t.Errorf("RunHTTPOptions() headers mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
