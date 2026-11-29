@@ -15,6 +15,7 @@
 package sqlitememory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/pydanticjson"
 	"google.golang.org/adk/v2/memory"
 )
 
@@ -75,8 +77,8 @@ func (s *store) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*m
 		if err := rows.Scan(&rowID, &sessionID, &eventID, &author, &timestamp, &contentJSON); err != nil {
 			return nil, errors.New("sqlitememory: read matching event row")
 		}
-		var content genai.Content
-		if err := json.Unmarshal(contentJSON, &content); err != nil {
+		content, err := decodeContent(contentJSON)
+		if err != nil {
 			return nil, errors.New("sqlitememory: decode stored event content")
 		}
 		content.Parts = slices.DeleteFunc(content.Parts, func(part *genai.Part) bool {
@@ -85,7 +87,7 @@ func (s *store) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*m
 		seconds, fraction := math.Modf(timestamp)
 		response.Memories = append(response.Memories, memory.Entry{
 			ID:             strconv.FormatInt(rowID, 10),
-			Content:        &content,
+			Content:        content,
 			Author:         author,
 			Timestamp:      time.Unix(int64(seconds), int64(math.Round(fraction*1e9))).UTC(),
 			CustomMetadata: map[string]any{"session_id": sessionID, "event_id": eventID},
@@ -95,6 +97,29 @@ func (s *store) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*m
 		return nil, fmt.Errorf("sqlitememory: read matching events: %w", err)
 	}
 	return response, nil
+}
+
+// decodeContent decodes a stored event's content. adk-python stores it with
+// pydantic's snake_case keys and URL-safe base64, which genai's Go types do
+// not decode, so both are normalized first. Numbers stay as written.
+func decodeContent(data []byte) (*genai.Content, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	v = pydanticjson.CamelizeKeys(v)
+	pydanticjson.StdBase64Fields(v)
+	normalized, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var content genai.Content
+	if err := json.Unmarshal(normalized, &content); err != nil {
+		return nil, err
+	}
+	return &content, nil
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)

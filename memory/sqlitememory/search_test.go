@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/memory"
@@ -208,6 +209,12 @@ func TestSearchMemoryEmptyAndErrors(t *testing.T) {
 	if got, err := s.SearchMemory(t.Context(), request); err == nil || got != nil {
 		t.Error("search accepted malformed event content")
 	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET content_json = '{"parts":"oolong"}'`); err != nil {
+		t.Fatalf("write mistyped event content: %v", err)
+	}
+	if got, err := s.SearchMemory(t.Context(), request); err == nil || got != nil {
+		t.Error("search accepted event content that is not a genai.Content")
+	}
 	const invalidTimestamp = "invalid timestamp value"
 	if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET timestamp = ?`, invalidTimestamp); err != nil {
 		t.Fatalf("write malformed timestamp: %v", err)
@@ -269,4 +276,31 @@ func searchEntries(t *testing.T, s memory.Service, query string) []memory.Entry 
 		t.Fatalf("SearchMemory: %v", err)
 	}
 	return response.Memories
+}
+
+func TestSearchMemoryReadsContentStoredByPython(t *testing.T) {
+	db := openDB(t, filepath.Join(t.TempDir(), "memory.db"))
+	s := newTestStore(t, Config{DB: db})
+	// adk-python's SqliteMemoryService stores model_dump_json output: snake_case
+	// keys and URL-safe base64. Keys inside args are tool data and stay as is.
+	const stored = `{"parts":[{"text":"here is my cat"},{"inline_data":{"data":"-__-","mime_type":"image/png"}},{"function_call":{"args":{"user_id":3},"name":"lookup"},"thought_signature":"--8="}],"role":"model"}`
+	if _, err := db.ExecContext(t.Context(), `
+INSERT INTO memory_events (app_name, user_id, session_id, event_id, author, timestamp, content_json, search_text)
+VALUES ('app', 'user', 'session', 'event', 'agent', 1767268800.0, ?, 'here is my cat')`, stored); err != nil {
+		t.Fatalf("insert Python row: %v", err)
+	}
+
+	entries := searchEntries(t, s, "cat")
+
+	if len(entries) != 1 {
+		t.Fatalf("SearchMemory returned %d entries, want 1", len(entries))
+	}
+	want := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+		{Text: "here is my cat"},
+		{InlineData: &genai.Blob{Data: []byte{0xfb, 0xff, 0xfe}, MIMEType: "image/png"}},
+		{FunctionCall: &genai.FunctionCall{Name: "lookup", Args: map[string]any{"user_id": float64(3)}}, ThoughtSignature: []byte{0xfb, 0xef}},
+	}}
+	if diff := cmp.Diff(want, entries[0].Content); diff != "" {
+		t.Errorf("content mismatch (-want +got):\n%s", diff)
+	}
 }
