@@ -26,11 +26,64 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 )
+
+func TestSearchMemoryContentEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name, fts, contentJSON string
+	}{
+		{
+			name: "Python FTS", fts: "on",
+			contentJSON: `{"parts":[{"text":"here is my cat"},{"inline_data":{"data":"-_8=","mime_type":"image/png"},"thought_signature":"_w=="},{"function_call":{"args":{"user_id":"cat","data":"-_8="},"name":"lookup"}},{"function_response":{"name":"lookup","response":{"inline_data":{"data":"-_8="},"inlineData":{"data":"-_8="}}}},{"text":"reasoning","thought":true}],"role":"user"}`,
+		},
+		{name: "Go LIKE", fts: "off"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openDB(t, filepath.Join(t.TempDir(), "memory.db"))
+			s := newTestStore(t, Config{DB: db, FTS: tc.fts})
+			wantParts := []*genai.Part{
+				{Text: "here is my cat"},
+				{InlineData: &genai.Blob{Data: []byte{251, 255}, MIMEType: "image/png"}, ThoughtSignature: []byte{255}},
+				{FunctionCall: &genai.FunctionCall{Name: "lookup", Args: map[string]any{"user_id": "cat", "data": "-_8="}}},
+				{FunctionResponse: &genai.FunctionResponse{Name: "lookup", Response: map[string]any{
+					"inline_data": map[string]any{"data": "-_8="},
+					"inlineData":  map[string]any{"data": "-_8="},
+				}}},
+			}
+			if tc.contentJSON != "" {
+				if _, err := db.ExecContext(t.Context(), `
+					INSERT INTO memory_events (app_name, user_id, session_id, event_id, author, timestamp, content_json, search_text)
+					VALUES ('app', 'user', 'session', 'first', 'user', 1, ?, 'here is my cat')`, tc.contentJSON); err != nil {
+					t.Fatal("insert stored event")
+				}
+			} else {
+				event := textEvent("first", "here is my cat")
+				event.Content.Parts = append(slices.Clone(wantParts), &genai.Part{Text: "reasoning", Thought: true})
+				addEvents(t, s, &memory.AddEventsRequest{
+					AppName: "app", UserID: "user", SessionID: "session", Events: []*session.Event{event},
+				})
+			}
+			entries := searchEntries(t, s, "cat")
+			if len(entries) != 1 {
+				t.Fatalf("search returned %d results, want 1", len(entries))
+			}
+			got := entries[0].Content
+			if got == nil || got.Role != "user" || len(got.Parts) != 4 {
+				t.Fatal("search did not return the role and four visible parts")
+			}
+			for i, name := range []string{"text", "inline data and signature", "function call", "function response"} {
+				if !cmp.Equal(got.Parts[i], wantParts[i]) {
+					t.Errorf("search did not preserve the %s part", name)
+				}
+			}
+		})
+	}
+}
 
 func TestSearchMemoryAfterReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "memory.db")
@@ -201,12 +254,14 @@ func TestSearchMemoryEmptyAndErrors(t *testing.T) {
 	addEvents(t, s, &memory.AddEventsRequest{
 		AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "oolong")},
 	})
-	if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET content_json = '{'`); err != nil {
-		t.Fatalf("write malformed event content: %v", err)
-	}
 	request := &memory.SearchRequest{AppName: "app", UserID: "user", Query: "oolong"}
-	if got, err := s.SearchMemory(t.Context(), request); err == nil || got != nil {
-		t.Error("search accepted malformed event content")
+	for _, malformed := range []string{`{`, `{} {}`, `{"parts":[{"inlineData":{"data":"!"}}]}`} {
+		if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET content_json = ?`, malformed); err != nil {
+			t.Fatalf("write malformed event content: %v", err)
+		}
+		if got, err := s.SearchMemory(t.Context(), request); err == nil || got != nil {
+			t.Error("search accepted malformed event content")
+		}
 	}
 	const invalidTimestamp = "invalid timestamp value"
 	if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET timestamp = ?`, invalidTimestamp); err != nil {

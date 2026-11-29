@@ -23,9 +23,10 @@ import (
 	"reflect"
 	"strings"
 	"time"
-	"unicode"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/genaijson"
 )
 
 // ErrRemote marks a failure the agent reported in the stream itself, as
@@ -122,10 +123,7 @@ func decodeLine(line []byte) (*Event, error) {
 		if err != nil {
 			return nil, fmt.Errorf("agentengine: decoding content: %w", err)
 		}
-		// genai's JSON tags are camelCase, but servers emit snake_case keys,
-		// so normalize before decoding.
-		c = camelizeKeys(c)
-		stdBase64Fields(c)
+		c = genaijson.NormalizeContent(c)
 		stringDurations(c, reflect.TypeFor[genai.Content]())
 		b, err := json.Marshal(c)
 		if err != nil {
@@ -168,107 +166,6 @@ func stringField(raw map[string]any, keys ...string) string {
 	return ""
 }
 
-// userKeyFields hold map-valued genai fields whose keys are user data (tool
-// arguments and results, part metadata) and must reach the caller unchanged.
-var userKeyFields = map[string]bool{"args": true, "response": true, "partMetadata": true}
-
-// camelizeKeys renames snake_case object keys to the lowerCamelCase names in
-// genai's JSON tags. Both the adk-go server (helper.ConvertSnake) and Python
-// agents (model_dump_json without by_alias) emit snake_case keys. camelCase
-// input passes through unchanged. Values of userKeyFields are copied without
-// descending into them.
-func camelizeKeys(v any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		for k, val := range v {
-			k = snakeToCamel(k)
-			if userKeyFields[k] {
-				out[k] = val
-				continue
-			}
-			out[k] = camelizeKeys(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(v))
-		for i, val := range v {
-			out[i] = camelizeKeys(val)
-		}
-		return out
-	default:
-		return v
-	}
-}
-
-func snakeToCamel(s string) string {
-	if !strings.Contains(s, "_") {
-		return s
-	}
-	var b strings.Builder
-	upper := false
-	for _, r := range s {
-		if r == '_' {
-			upper = b.Len() > 0
-			continue
-		}
-		if upper {
-			r = unicode.ToUpper(r)
-			upper = false
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// stdBase64Fields rewrites every bytes field under content to standard
-// base64 in place: thoughtSignature, and data inside an inlineData object,
-// at any depth (a function response carries its own media parts). Pydantic
-// emits bytes as URL-safe base64, while encoding/json decodes []byte only
-// from standard base64, so a Python agent's value would otherwise fail the
-// whole line. User-data maps are skipped: they must reach the caller as
-// written. content must be a value returned by camelizeKeys, which the caller
-// owns.
-func stdBase64Fields(v any) {
-	switch v := v.(type) {
-	case map[string]any:
-		for k, val := range v {
-			if userKeyFields[k] {
-				continue
-			}
-			switch k {
-			case "thoughtSignature":
-				if s, ok := val.(string); ok {
-					v[k] = stdBase64(s)
-				}
-			case "inlineData":
-				if blob, ok := val.(map[string]any); ok {
-					if s, ok := blob["data"].(string); ok {
-						blob["data"] = stdBase64(s)
-					}
-				}
-			}
-			stdBase64Fields(val)
-		}
-	case []any:
-		for _, val := range v {
-			stdBase64Fields(val)
-		}
-	}
-}
-
-// stdBase64 converts URL-safe base64 to the standard alphabet and restores
-// missing padding. Standard padded input is returned unchanged.
-func stdBase64(s string) string {
-	if strings.ContainsAny(s, "-_") {
-		s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
-	}
-	if r := len(s) % 4; r != 0 {
-		s += strings.Repeat("=", 4-r)
-	}
-	return s
-}
-
 var durationType = reflect.TypeFor[time.Duration]()
 
 // stringDurations rewrites in place each number under v that genai decodes
@@ -279,7 +176,7 @@ var durationType = reflect.TypeFor[time.Duration]()
 // conversion is exact. Any other number, such as a fraction or an exponent,
 // is left for genai to reject. t is the Go type v decodes into. Map-typed
 // fields hold user data and are left alone. v must be a value returned by
-// camelizeKeys, which the caller owns.
+// genaijson.NormalizeContent, which the caller owns.
 func stringDurations(v any, t reflect.Type) {
 	for t.Kind() == reflect.Pointer {
 		t = t.Elem()

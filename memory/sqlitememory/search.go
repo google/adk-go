@@ -15,6 +15,7 @@
 package sqlitememory
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/genaijson"
 	"google.golang.org/adk/v2/memory"
 )
 
@@ -76,7 +78,7 @@ func (s *store) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*m
 			return nil, errors.New("sqlitememory: read matching event row")
 		}
 		var content genai.Content
-		if err := json.Unmarshal(contentJSON, &content); err != nil {
+		if err := decodeStoredContent(contentJSON, &content); err != nil {
 			return nil, errors.New("sqlitememory: decode stored event content")
 		}
 		content.Parts = slices.DeleteFunc(content.Parts, func(part *genai.Part) bool {
@@ -95,6 +97,25 @@ func (s *store) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*m
 		return nil, fmt.Errorf("sqlitememory: read matching events: %w", err)
 	}
 	return response, nil
+}
+
+func decodeStoredContent(data []byte, content *genai.Content) error {
+	// Normalize on read to preserve stored encodings and the fallback IDs hashed from them.
+	// Decode only a single JSON value, as json.Unmarshal did before normalization.
+	if !json.Valid(data) {
+		return errors.New("invalid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return err
+	}
+	normalized, err := json.Marshal(genaijson.NormalizeContent(value))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(normalized, content)
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
