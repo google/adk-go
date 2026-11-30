@@ -89,6 +89,7 @@ func captureStdout(t *testing.T, f func()) string {
 	if err != nil {
 		t.Fatalf("os.Pipe() error = %v", err)
 	}
+	defer func() { _ = r.Close() }()
 	old := os.Stdout
 	os.Stdout = w
 	defer func() { os.Stdout = old }()
@@ -138,7 +139,7 @@ func (agentNameContext) AgentName() string { return "test_agent" }
 func TestBeforeModelSkipsNilSystemInstructionParts(t *testing.T) {
 	p := &loggingPlugin{name: "test"}
 	req := &model.LLMRequest{Config: &genai.GenerateContentConfig{
-		SystemInstruction: &genai.Content{Parts: []*genai.Part{nil, {Text: "be brief"}, nil}},
+		SystemInstruction: &genai.Content{Parts: []*genai.Part{nil, {Text: "be "}, nil, {Text: "brief"}, nil}},
 	}}
 
 	out := captureStdout(t, func() {

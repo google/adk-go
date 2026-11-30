@@ -28,13 +28,14 @@ import (
 
 // TestConsolePrintsEventWithNilParts pins that a nil entry in an event's
 // Content.Parts, as a callback or a non-genai model backend can produce, is
-// skipped when the console prints the event rather than ending the process.
+// skipped when the console prints the event rather than ending the process,
+// and the text parts around it are still joined.
 func TestConsolePrintsEventWithNilParts(t *testing.T) {
 	a, err := llmagent.New(llmagent.Config{
 		Name: "nilparts",
 		BeforeAgentCallbacks: []agent.BeforeAgentCallback{
 			func(agent.Context) (*genai.Content, error) {
-				return &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{nil, {Text: "hello"}, nil}}, nil
+				return &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{nil, {Text: "hel"}, nil, {Text: "lo"}, nil}}, nil
 			},
 		},
 	})
