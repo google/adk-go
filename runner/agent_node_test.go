@@ -62,6 +62,12 @@ func interruptEvent(ids ...string) *session.Event {
 	return ev
 }
 
+// inInvocation sets ev's invocation ID to id and returns ev.
+func inInvocation(id string, ev *session.Event) *session.Event {
+	ev.InvocationID = id
+	return ev
+}
+
 // answerEvent is a past user turn that already answered ids.
 func answerEvent(ids ...string) *session.Event {
 	ev := &session.Event{}
@@ -176,6 +182,17 @@ func TestAnsweredInterrupts(t *testing.T) {
 			sess:        sessionOf(interruptEvent("call-1"), interruptEvent("call-2")),
 			userContent: userTurn(responsePart("call-1"), responsePart("call-3")),
 			want:        map[string]bool{"call-1": true},
+		},
+		{
+			// A rewind removed the turn that raised call-1, so answering
+			// it resumes nothing.
+			name: "interrupt removed by a rewind",
+			sess: sessionOf(
+				inInvocation("inv-1", interruptEvent("call-1")),
+				&session.Event{InvocationID: "inv-rewind", Actions: session.EventActions{RewindBeforeInvocationID: "inv-1"}},
+			),
+			userContent: userTurn(responsePart("call-1")),
+			want:        map[string]bool{},
 		},
 		{
 			name:        "parallel interrupts answered together",

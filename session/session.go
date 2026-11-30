@@ -367,6 +367,14 @@ type EventActions struct {
 	// The agent is escalating to a higher level agent.
 	Escalate bool `json:"escalate,omitempty"`
 
+	// RewindBeforeInvocationID, when non-empty, marks the event as a session
+	// rewind: the session's state and artifacts go back to what they were
+	// before the first event of the named invocation. Events stay in the
+	// session, but prompt assembly, context compaction and workflow resume
+	// treat the rewind event and every event from the start of that
+	// invocation up to it as removed. Empty means the event is not a rewind.
+	RewindBeforeInvocationID string `json:"rewindBeforeInvocationId,omitempty"`
+
 	// Compaction, when non-nil, marks this event as a context-compaction
 	// summary standing in for a contiguous range of earlier events.
 	//

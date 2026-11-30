@@ -285,6 +285,7 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 			RequestedAuthConfigs:       maps.Clone(event.Actions.RequestedAuthConfigs),
 			TransferToAgent:            event.Actions.TransferToAgent,
 			Escalate:                   event.Actions.Escalate,
+			RewindBeforeInvocationID:   event.Actions.RewindBeforeInvocationID,
 			SkipSummarization:          event.Actions.SkipSummarization,
 			Compaction:                 event.Actions.Compaction.clone(),
 		},

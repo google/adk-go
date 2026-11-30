@@ -222,6 +222,14 @@ func TestSubScheduler_RehydrateCache_InvocationScope(t *testing.T) {
 			wantHit: false,
 		},
 		{
+			name: "output removed by a rewind ignored",
+			events: sliceEvents{
+				event("test-invocation-id", "rewound"),
+				{InvocationID: "rewind", Actions: session.EventActions{RewindBeforeInvocationID: "test-invocation-id"}},
+			},
+			wantHit: false,
+		},
+		{
 			name:      "current invocation wins over prior",
 			events:    sliceEvents{event("prev-invocation", "stale"), event("test-invocation-id", "fresh")},
 			wantHit:   true,

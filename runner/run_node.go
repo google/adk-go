@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"slices"
 
 	"google.golang.org/genai"
 
@@ -362,13 +363,11 @@ func buildResumeResponses(msg *genai.Content, state *workflow.RunState, sess ses
 // the interrupts still awaiting a human answer.
 func openLongRunningCallIDs(sess session.Session) map[string]struct{} {
 	open := map[string]struct{}{}
-	if sess == nil {
+	if sess == nil || sess.Events() == nil {
 		return open
 	}
 	answered := map[string]struct{}{}
-	events := sess.Events()
-	for i := range events.Len() {
-		ev := events.At(i)
+	for _, ev := range utils.ApplyRewinds(slices.Collect(sess.Events().All())) {
 		for _, id := range ev.LongRunningToolIDs {
 			open[id] = struct{}{}
 		}
@@ -458,12 +457,10 @@ func resolveInvocationID(sess session.Session, msg *genai.Content) (id string, s
 // carries a FunctionCall with the given id, or nil. Go analog of
 // adk-python functions.find_event_by_function_call_id (reverse scan).
 func findEventByFunctionCallID(sess session.Session, id string) *session.Event {
-	if sess == nil || id == "" {
+	if sess == nil || sess.Events() == nil || id == "" {
 		return nil
 	}
-	events := sess.Events()
-	for i := events.Len() - 1; i >= 0; i-- {
-		ev := events.At(i)
+	for _, ev := range slices.Backward(utils.ApplyRewinds(slices.Collect(sess.Events().All()))) {
 		if ev == nil {
 			continue
 		}

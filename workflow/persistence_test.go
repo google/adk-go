@@ -28,6 +28,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -782,6 +783,42 @@ func TestCollectNodeOutputs_OutputForAttributesAncestors(t *testing.T) {
 	}
 	if got, want := outputs["outer"], "delegated"; got != want {
 		t.Errorf("outputs[outer] = %#v, want %q (ancestor not attributed)", got, want)
+	}
+}
+
+// A rewind removes the output a node recorded in the rewound invocation, so
+// resume does not feed it to the node's successors.
+func TestCollectNodeOutputs_SkipsRewoundOutput(t *testing.T) {
+	nodes := map[string]Node{"talky": newDummyNode("talky")}
+	kept := &session.Event{InvocationID: "inv-1", Output: "kept", NodeInfo: &session.NodeInfo{Path: "talky"}}
+	rewound := &session.Event{InvocationID: "inv-2", Output: "rewound", NodeInfo: &session.NodeInfo{Path: "talky"}}
+	rewind := &session.Event{InvocationID: "rewind", Actions: session.EventActions{RewindBeforeInvocationID: "inv-2"}}
+
+	outputs, _ := collectNodeOutputs(sliceEvents{kept, rewound, rewind}, nodes, "", "")
+
+	if got, want := outputs["talky"], "kept"; got != want {
+		t.Errorf("outputs[talky] = %#v, want %q", got, want)
+	}
+}
+
+// An answer that a rewind removed does not resolve the interrupt it
+// answered, so the node stays paused on it.
+func TestScanHistory_SkipsRewoundAnswer(t *testing.T) {
+	nodes := map[string]Node{"asker": newDummyNode("asker")}
+	ask := &session.Event{InvocationID: "inv-1", LongRunningToolIDs: []string{"int-1"}, NodeInfo: &session.NodeInfo{Path: "asker"}}
+	answer := &session.Event{InvocationID: "inv-2", Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "int-1", Name: "ask", Response: map[string]any{"ok": true}}},
+	}}}}
+	rewind := &session.Event{InvocationID: "rewind", Actions: session.EventActions{RewindBeforeInvocationID: "inv-2"}}
+
+	scans := scanHistory(sliceEvents{ask, answer, rewind}, nodes, "", "")
+
+	s := scans["asker"]
+	if s == nil {
+		t.Fatal("scanHistory() has no state for asker")
+	}
+	if _, ok := s.resolved["int-1"]; ok {
+		t.Errorf("scanHistory() resolved int-1 = %v, want it unresolved", s.resolved["int-1"])
 	}
 }
 

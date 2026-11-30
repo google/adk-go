@@ -21,6 +21,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1406,6 +1407,77 @@ func TestChatCoordinator_ResumesUnresolvedTaskFC(t *testing.T) {
 	}
 	if !sawTaskSuccessFR {
 		t.Error("expected the task agent's finish_task success FR to appear during the resume turn")
+	}
+}
+
+// A task call whose invocation a rewind removed is not dispatched again on
+// the next user turn: the task agent does not run, and the coordinator
+// answers the turn itself.
+func TestChatCoordinator_RewoundTaskFCIsNotResumed(t *testing.T) {
+	t.Parallel()
+	const (
+		coordName = "coord"
+		taskName  = "doer"
+	)
+	taskLLM := &scriptedLLM{
+		turns: []*model.LLMResponse{{
+			Content: fcContent("finish-1", "finish_task", map[string]any{"result": "answered"}),
+		}},
+	}
+	taskAgent := makeLLMAgent(t, taskName,
+		withMode(llmagent.ModeTask),
+		func(c *llmagent.Config) { c.Model = taskLLM },
+	)
+	coordLLM := &scriptedLLM{
+		turns: []*model.LLMResponse{{Content: genai.NewContentFromText("fresh reply", "model")}},
+	}
+	coord, err := llmagent.New(llmagent.Config{
+		Name:      coordName,
+		Model:     coordLLM,
+		Mode:      llmagent.ModeChat,
+		SubAgents: []agent.Agent{taskAgent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := session.InMemoryService()
+	createResp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pendingFCEvent := session.NewEvent(t.Context(), "inv-prior")
+	pendingFCEvent.Author = coordName
+	pendingFCEvent.LLMResponse = model.LLMResponse{
+		Content: fcContent("fc-rewound-1", taskName, map[string]any{"q": "leftover"}),
+	}
+	rewind := session.NewEvent(t.Context(), "inv-rewind")
+	rewind.Author = "user"
+	rewind.Actions.RewindBeforeInvocationID = "inv-prior"
+	for _, ev := range []*session.Event{pendingFCEvent, rewind} {
+		if err := svc.AppendEvent(t.Context(), createResp.Session, ev); err != nil {
+			t.Fatalf("AppendEvent(): %v", err)
+		}
+	}
+
+	r, err := runner.New(runner.Config{Agent: coord, SessionService: svc, AppName: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var authors []string
+	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("hello again", "user"), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("runner.Run: %v", err)
+		}
+		if ev != nil {
+			authors = append(authors, ev.Author)
+		}
+	}
+	if slices.Contains(authors, taskName) {
+		t.Errorf("event authors = %v, want no event from the task agent %q", authors, taskName)
+	}
+	if !slices.Contains(authors, coordName) {
+		t.Errorf("event authors = %v, want a reply from %q", authors, coordName)
 	}
 }
 
