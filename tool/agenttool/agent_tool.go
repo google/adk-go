@@ -107,6 +107,12 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
+//
+// When the agent, or for an agent that is not an LLM agent its last
+// sub-agent (resolved recursively), has an OutputSchema, the agent's text is
+// parsed as JSON and validated against it. A JSON object is the result as it
+// is; any other value the schema allows, such as an array, a scalar or null,
+// is under "result".
 func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	margs, ok := args.(map[string]any)
 	if !ok {
@@ -264,7 +270,9 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	var outputSchema *genai.Schema
-	if llmAgent, ok := t.agent.(llminternal.Agent); ok && llmAgent != nil {
+	// The same lookup as the task tool's declaration: an LLM agent's own
+	// schema, or the last sub-agent's of any other agent.
+	if llmAgent := workflowinternal.OutputLLMAgent(t.agent); llmAgent != nil {
 		subState := llminternal.Reveal(llmAgent)
 		// A sub-agent that saved its reply as OutputArtifact returns the
 		// artifact reference as text, which is not the schema's JSON.
@@ -313,14 +321,24 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		if strings.TrimSpace(joined) == "" {
 			return map[string]any{"result": ""}, nil
 		}
-		parsedOutput, err := utils.ValidateOutputSchema(joined, outputSchema)
-		if err != nil {
-			return nil, fmt.Errorf("output validation failed for sub-agent %s: %w", t.agent.Name(), err)
-		}
-		return parsedOutput, nil
+		return t.parseSchemaOutput(joined, outputSchema)
 	}
 
 	return map[string]any{"result": strings.Join(textParts, "\n")}, nil
+}
+
+// parseSchemaOutput parses and validates the reply of a sub-agent that has an
+// output schema. A JSON object is the result as it is; any other value the
+// schema allows is under "result".
+func (t *agentTool) parseSchemaOutput(outputText string, schema *genai.Schema) (map[string]any, error) {
+	v, err := utils.ValidateOutputSchemaValue(outputText, schema)
+	if err != nil {
+		return nil, fmt.Errorf("output validation failed for sub-agent %s: %w", t.agent.Name(), err)
+	}
+	if m, ok := v.(map[string]any); ok {
+		return m, nil
+	}
+	return map[string]any{"result": v}, nil
 }
 
 // ProcessRequest adds the agent tool's function declaration to the LLM request.

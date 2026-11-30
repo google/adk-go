@@ -136,3 +136,37 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 	}
 	return outputMap, nil
 }
+
+// ValidateOutputSchemaValue parses output as JSON and validates the value
+// against schema. Unlike ValidateOutputSchema, the value may be of any type
+// the schema allows: an object, an array, a scalar, or null for a nullable
+// schema. A schema without a type but with properties or required keys is
+// an object schema. It returns the decoded value (a map[string]any, []any or
+// scalar), or an error when schema is nil, output is not valid JSON, or the
+// value does not conform to schema. The error never quotes the value. It
+// does not modify schema.
+func ValidateOutputSchemaValue(output string, schema *genai.Schema) (any, error) {
+	if schema == nil {
+		return nil, fmt.Errorf("schema cannot be nil")
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(output), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse output JSON: %w", err)
+	}
+
+	target := schema
+	if schema.Type == "" && (len(schema.Properties) > 0 || len(schema.Required) > 0) {
+		s := *schema
+		s.Type = genai.TypeObject
+		target = &s
+	}
+
+	ok, err := matchType(parsed, target, false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("output type mismatch, expected schema type %s, got value of type %T", target.Type, parsed)
+	}
+	return parsed, nil
+}
