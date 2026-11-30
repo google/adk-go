@@ -558,7 +558,7 @@ ${TRAILER_KEY}: ${main_sha}
 EOF
 
   cat >"${body_file}" <<EOF
-Nightly sync of \`${MAIN_BRANCH}\` (\`${last_synced:0:9}..${main_sha:0:9}\`, ${commit_count} commit(s)) into \`${V3_BRANCH}\`.
+Weekly sync of \`${MAIN_BRANCH}\` (\`${last_synced:0:9}..${main_sha:0:9}\`, ${commit_count} commit(s)) into \`${V3_BRANCH}\`.
 
 ${commit_list}
 
