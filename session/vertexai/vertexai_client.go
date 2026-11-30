@@ -412,7 +412,12 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// Context cache state has no column either. Without it the next
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.
-		event.CacheMetadata != nil
+		event.CacheMetadata != nil ||
+		// Nor do an agent's end-of-agent marker and state, which a resumed
+		// invocation is rebuilt from. An empty state counts: it marks an agent
+		// that started.
+		event.Actions.EndOfAgent != nil ||
+		event.Actions.AgentState != nil
 }
 
 // eventToRawEvent serializes a session.Event into a structpb.Struct for

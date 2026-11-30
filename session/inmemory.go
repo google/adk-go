@@ -269,8 +269,8 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 	// Only StateDelta comes from the trim above; every other field below is
 	// read off event. The canonical record is not a mirror of the one
 	// appendEvent stored locally — it clones Compaction, ArtifactDelta,
-	// RequestedToolConfirmations and RequestedAuthConfigs where the local record
-	// aliases them.
+	// RequestedToolConfirmations, RequestedAuthConfigs, EndOfAgent and
+	// AgentState where the local record aliases them.
 	eventCopy := &Event{
 		ID:             event.ID,
 		InvocationID:   event.InvocationID,
@@ -285,6 +285,8 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 			RequestedAuthConfigs:       maps.Clone(event.Actions.RequestedAuthConfigs),
 			TransferToAgent:            event.Actions.TransferToAgent,
 			Escalate:                   event.Actions.Escalate,
+			EndOfAgent:                 cloneBoolPtr(event.Actions.EndOfAgent),
+			AgentState:                 maps.Clone(event.Actions.AgentState),
 			SkipSummarization:          event.Actions.SkipSummarization,
 			Compaction:                 event.Actions.Compaction.clone(),
 		},
@@ -531,3 +533,12 @@ func copySessionWithoutStateAndEvents(sess *session) *session {
 }
 
 var _ Service = (*inMemoryService)(nil)
+
+// cloneBoolPtr returns a pointer to a copy of *p, or nil for a nil p.
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
