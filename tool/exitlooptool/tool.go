@@ -23,7 +23,11 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 )
 
-func exitLoop(ctx agent.Context, myArgs struct{}) (map[string]string, error) {
+// exitLoop returns no result: after-tool callbacks see nil, and the flow
+// answers the call with {"result": null}. Its map[string]any result type
+// declares the response as an object with values of any type, which that
+// answer satisfies.
+func exitLoop(ctx agent.Context, myArgs struct{}) (map[string]any, error) {
 	ctx.Actions().Escalate = true
 	ctx.Actions().SkipSummarization = true
 	return nil, nil
