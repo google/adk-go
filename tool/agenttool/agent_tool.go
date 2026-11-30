@@ -107,6 +107,8 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
+// Only the nested run's non-partial events count: the result comes from the
+// last of them that has content, and partial streaming chunks are ignored.
 func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	margs, ok := args.(map[string]any)
 	if !ok {
@@ -232,18 +234,21 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		if err != nil {
 			return nil, fmt.Errorf("error during execution of sub-agent %s: %w", t.agent.Name(), err)
 		}
+		// The nested run streams, so it yields partial chunks before each
+		// aggregated event. A chunk is never committed to the nested session:
+		// its content, error fields and call IDs are fragments that the
+		// aggregated event replaces, or that a failed stream leaves behind.
+		if event.Partial {
+			continue
+		}
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
 			return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), event.ErrorCode, event.ErrorMessage)
 		}
-		// Partial chunks carry IDs the flow never acts on; a streamed call
-		// gets its final ID only on the aggregated event.
-		if !event.Partial {
-			for _, id := range event.LongRunningToolIDs {
-				pendingIDs[id] = true
-			}
-			for _, fr := range utils.FunctionResponses(event.LLMResponse.Content) {
-				delete(pendingIDs, fr.ID)
-			}
+		for _, id := range event.LongRunningToolIDs {
+			pendingIDs[id] = true
+		}
+		for _, fr := range utils.FunctionResponses(event.LLMResponse.Content) {
+			delete(pendingIDs, fr.ID)
 		}
 		if event.LLMResponse.Content != nil {
 			lastEvent = event
