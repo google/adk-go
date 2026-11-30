@@ -120,25 +120,28 @@ func (s *inMemoryService) Get(ctx context.Context, req *GetRequest) (*GetRespons
 		events = nil
 	}
 
-	copiedSession.events = make([]*Event, 0, len(events))
-	for _, event := range events {
-		// Test every event rather than searching for a cut point: events are
-		// kept in append order, which need not be timestamp order, so a
-		// binary search over it could keep events from before req.After and
-		// drop ones at or after it.
-		if !req.After.IsZero() && event.Timestamp.Before(req.After) {
+	// Keep the events at or after req.After, then the last NumRecentEvents of
+	// those, as adk-python's in-memory service and the database and Vertex AI
+	// backends do. Trimming first could return fewer than NumRecentEvents
+	// events while more at or after req.After exist. Every event is tested
+	// rather than searched for a cut point: events are kept in append order,
+	// which need not be timestamp order, so a binary search could keep events
+	// from before req.After and drop ones at or after it.
+	//
+	// Scan from the newest event and stop once there are enough, so that Get
+	// neither copies nor keeps reachable events it does not return.
+	limit := len(events)
+	if req.NumRecentEvents > 0 {
+		limit = min(limit, req.NumRecentEvents)
+	}
+	copiedSession.events = make([]*Event, 0, limit)
+	for i := len(events) - 1; i >= 0 && len(copiedSession.events) < limit; i-- {
+		if !req.After.IsZero() && events[i].Timestamp.Before(req.After) {
 			continue
 		}
-		copiedSession.events = append(copiedSession.events, event)
+		copiedSession.events = append(copiedSession.events, events[i])
 	}
-	// Filter by After first, then keep the last NumRecentEvents of what is
-	// left, as adk-python's in-memory service and the database and Vertex AI
-	// backends do. Trimming first could return fewer than NumRecentEvents
-	// events while more at or after req.After exist.
-	if req.NumRecentEvents > 0 {
-		start := max(len(copiedSession.events)-req.NumRecentEvents, 0)
-		copiedSession.events = copiedSession.events[start:]
-	}
+	slices.Reverse(copiedSession.events)
 
 	return &GetResponse{
 		Session: copiedSession,
