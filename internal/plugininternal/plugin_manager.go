@@ -92,7 +92,7 @@ func (pm *PluginManager) RunOnUserMessageCallback(cctx agent.InvocationContext, 
 		if callback != nil {
 			newContent, err := callback(cctx, userMessage)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "on_user_message_callback", err)
 			}
 			if newContent != nil {
 				return newContent, nil // Early exit
@@ -109,7 +109,7 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 		if callback != nil {
 			newContent, err := callback(cctx)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "before_run_callback", err)
 			}
 			if newContent != nil {
 				return newContent, nil // Early exit
@@ -136,7 +136,7 @@ func (pm *PluginManager) RunOnEventCallback(cctx agent.InvocationContext, event 
 		if callback != nil {
 			newEvent, err := callback(cctx, event)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "on_event_callback", err)
 			}
 			if newEvent != nil {
 				return newEvent, nil // Early exit
@@ -153,7 +153,7 @@ func (pm *PluginManager) RunBeforeAgentCallback(cctx agent.Context) (*genai.Cont
 		if callback != nil {
 			newContent, err := callback(cctx)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "before_agent_callback", err)
 			}
 			if newContent != nil {
 				return newContent, nil // Early exit
@@ -170,7 +170,7 @@ func (pm *PluginManager) RunAfterAgentCallback(cctx agent.Context) (*genai.Conte
 		if callback != nil {
 			newContent, err := callback(cctx)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "after_agent_callback", err)
 			}
 			if newContent != nil {
 				return newContent, nil // Early exit
@@ -261,7 +261,7 @@ func (pm *PluginManager) RunBeforeModelCallback(cctx agent.Context, llmRequest *
 		if callback != nil {
 			newResponse, err := callback(cctx, llmRequest)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "before_model_callback", err)
 			}
 			if newResponse != nil {
 				return newResponse, nil // Early exit
@@ -278,7 +278,7 @@ func (pm *PluginManager) RunAfterModelCallback(cctx agent.Context, llmResponse *
 		if callback != nil {
 			newResponse, err := callback(cctx, llmResponse, llmResponseError)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "after_model_callback", err)
 			}
 			if newResponse != nil {
 				return newResponse, nil // Early exit
@@ -295,7 +295,7 @@ func (pm *PluginManager) RunOnModelErrorCallback(cctx agent.Context, llmRequest 
 		if callback != nil {
 			newResponse, err := callback(cctx, llmRequest, llmResponseError)
 			if err != nil {
-				return nil, err
+				return nil, callbackError(plugin, "on_model_error_callback", err)
 			}
 			if newResponse != nil {
 				return newResponse, nil // Early exit
@@ -303,6 +303,13 @@ func (pm *PluginManager) RunOnModelErrorCallback(cctx agent.Context, llmRequest 
 		}
 	}
 	return nil, nil
+}
+
+// callbackError wraps err, which p's callback named callback returned, with
+// the plugin and callback names, so a caller can tell which plugin failed.
+// The cause stays reachable through errors.Is and errors.As.
+func callbackError(p *plugin.Plugin, callback string, err error) error {
+	return fmt.Errorf("Error in plugin '%s' during '%s' callback: %w", p.Name(), callback, err) //nolint:staticcheck // ST1005: the text is the one every ADK runtime reports, and tests match it
 }
 
 // Close calls the CloseFunc on all registered plugins.

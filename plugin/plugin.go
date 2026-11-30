@@ -15,6 +15,15 @@
 // Package plugin provides lifecycle hooks that observe and intercept an agent
 // run, exposing Before*/After* callbacks for the run, agent, model, and tool
 // stages.
+//
+// An error a callback returns reaches the caller of the run wrapped as
+// `Error in plugin '<plugin name>' during '<callback name>' callback: <error text>`,
+// where the callback name is the snake_case name of the callback
+// (`before_run_callback`, `on_event_callback`, `before_model_callback`, ...).
+// The wrapper unwraps to the callback's error, so [errors.Is] and [errors.As]
+// still find it; comparing with `==` does not. The tool callbacks
+// (`BeforeToolCallback`, `AfterToolCallback`, `OnToolErrorCallback`) are not
+// wrapped, and neither are the notification callbacks, which return nothing.
 package plugin
 
 import (
