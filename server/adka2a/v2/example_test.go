@@ -15,10 +15,12 @@
 package adka2a_test
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/runner"
@@ -51,4 +53,29 @@ func ExampleNewExecutor_jsonRPCHandler() {
 	mux := http.NewServeMux()
 	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(agentCard))
 	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(requestHandler))
+}
+
+func ExampleToGenAIPartsWithConfig() {
+	part := a2a.NewTextPart("Describe this image.")
+	part.SetMeta("source", "upload-form")
+
+	// The Gemini API accepts part metadata, so it is kept.
+	gemini, err := adka2a.ToGenAIPartsWithConfig([]*a2a.Part{part}, adka2a.ToGenAIConfig{Backend: genai.BackendGeminiAPI})
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Printf("Gemini API: %q %v\n", gemini[0].Text, gemini[0].PartMetadata)
+
+	// Vertex AI rejects part metadata, so it is dropped; the text is kept.
+	vertex, err := adka2a.ToGenAIPartsWithConfig([]*a2a.Part{part}, adka2a.ToGenAIConfig{Backend: genai.BackendVertexAI})
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Printf("Vertex AI: %q %v\n", vertex[0].Text, vertex[0].PartMetadata == nil)
+
+	// Output:
+	// Gemini API: "Describe this image." map[source:upload-form]
+	// Vertex AI: "Describe this image." true
 }

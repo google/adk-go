@@ -94,18 +94,29 @@ func IsPartialFlagSet(meta map[string]any) bool {
 	return v2.IsPartialFlagSet(meta)
 }
 
-// ToA2APart converts the provided genai part to A2A equivalent. Long running tool IDs are used for attaching metadata to
-// the relevant data parts.
+// ToA2APart converts the provided genai part to its A2A equivalent. Long
+// running tool IDs are used for attaching metadata to the relevant data parts.
+//
+// The result is nil, with a nil error, when the part is dropped: an inline
+// blob whose Data is nil. A blob whose Data is empty but not nil is kept.
+// Callers must check the result for nil before using it. It returns a
+// non-nil error for a nil part or a malformed media control value or data
+// blob.
 func ToA2APart(part *genai.Part, longRunningToolIDs []string) (a2a.Part, error) {
 	v1p, err := v2.ToA2APart(part, longRunningToolIDs)
 	if err != nil {
 		return nil, err
 	}
+	if v1p == nil {
+		return nil, nil
+	}
 	return a2av0.FromV1Part(v1p), nil
 }
 
-// ToA2AParts converts the provided genai parts to A2A equivalents. Long running tool IDs are used for attaching metadata to
-// the relevant data parts.
+// ToA2AParts converts the provided genai parts to A2A equivalents. Long
+// running tool IDs are used for attaching metadata to the relevant data
+// parts. A dropped part (see ToA2APart) is left out of the result, so the
+// result can be shorter than parts; it never contains nil.
 func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]a2a.Part, error) {
 	v1ps, err := v2.ToA2AParts(parts, longRunningToolIDs)
 	if err != nil {
@@ -118,18 +129,37 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]a2a.Part, e
 	return result, nil
 }
 
-// ToGenAIPart converts the provided A2A part to a genai equivalent.
+// ToGenAIPart converts the provided A2A part to a genai equivalent. The
+// result is nil, with a nil error, when the A2A part carries nothing to
+// convert: no file bytes and no URL, no data value, or no content at all.
+// Callers must check the result for nil before using it. A nil part is an
+// error. The result has no PartMetadata; use ToGenAIPartsWithConfig to keep
+// it for the Gemini API.
 func ToGenAIPart(part a2a.Part) (*genai.Part, error) {
 	return v2.ToGenAIPart(a2av0.ToV1Part(part))
 }
 
-// ToGenAIParts converts the provided A2A parts to genai equivalents.
+// ToGenAIParts converts the provided A2A parts to genai equivalents. Parts
+// that carry nothing to convert (see ToGenAIPart) are left out of the result,
+// which never contains nil.
 func ToGenAIParts(parts []a2a.Part) ([]*genai.Part, error) {
+	return ToGenAIPartsWithConfig(parts, ToGenAIConfig{})
+}
+
+// ToGenAIConfig configures ToGenAIPartsWithConfig.
+//
+// EXPERIMENTAL: ToGenAIConfig is experimental; its API and behavior may change or be removed in a later version.
+type ToGenAIConfig = v2.ToGenAIConfig
+
+// ToGenAIPartsWithConfig is ToGenAIParts with an explicit configuration.
+//
+// EXPERIMENTAL: ToGenAIPartsWithConfig is experimental; its API and behavior may change or be removed in a later version.
+func ToGenAIPartsWithConfig(parts []a2a.Part, cfg ToGenAIConfig) ([]*genai.Part, error) {
 	v1ps := make([]*v2a2a.Part, len(parts))
 	for i, p := range parts {
 		v1ps[i] = a2av0.ToV1Part(p)
 	}
-	return v2.ToGenAIParts(v1ps)
+	return v2.ToGenAIPartsWithConfig(v1ps, cfg)
 }
 
 // WithoutPartialArtifacts returns a slice of artifacts without partial artifacts.

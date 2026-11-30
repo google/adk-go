@@ -268,6 +268,8 @@ func presentAsUserMessage(ctx agent.InvocationContext, agentEvent *session.Event
 // (history path), function responses whose IDs are not in the set are rewritten
 // as text. A nil remoteFCIDs skips rewrite entirely (resume path), matching
 // Python's preserve_as_resume rule that forbids mixing data FR with flattened text.
+// A part the default converter drops (adka2a.ToA2APart returns nil) is left
+// out of the request.
 func convertParts(ctx agent.InvocationContext, cfg A2AConfig, event *session.Event, remoteFCIDs map[string]struct{}) ([]*a2a.Part, error) {
 	parts := make([]*a2a.Part, 0, len(event.Content.Parts))
 	for _, part := range event.Content.Parts {
@@ -296,6 +298,9 @@ func convertParts(ctx agent.InvocationContext, cfg A2AConfig, event *session.Eve
 		converted, err := adka2a.ToA2APart(part, event.LongRunningToolIDs)
 		if err != nil {
 			return nil, fmt.Errorf("event part conversion failed: %w", err)
+		}
+		if converted == nil {
+			continue
 		}
 		parts = append(parts, converted)
 	}

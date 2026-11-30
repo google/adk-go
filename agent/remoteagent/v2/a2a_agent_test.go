@@ -1155,6 +1155,45 @@ func TestRemoteAgent_RequestPayload(t *testing.T) {
 	}
 }
 
+func TestRemoteAgent_SkipsDroppedParts(t *testing.T) {
+	received := make(chan *a2a.Message, 1)
+	replay := newA2AEventReplay(t, []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok"))})
+	server := startA2AServer(&mockA2AExecutor{
+		executeFn: func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+			received <- execCtx.Message
+			return replay.Execute(ctx, execCtx)
+		},
+	})
+	defer server.Close()
+	userEvent := newEventFromParts("user",
+		&genai.Part{Text: "a"},
+		&genai.Part{InlineData: &genai.Blob{MIMEType: "image/png"}},
+		&genai.Part{Text: "b"},
+	)
+	ictx := newInvocationContext(t, []*session.Event{userEvent})
+
+	if _, err := runAndCollect(ictx, newA2ARemoteAgent(t, "remote", server)); err != nil {
+		t.Fatalf("agent.Run() error = %v", err)
+	}
+
+	var got *a2a.Message
+	select {
+	case got = <-received:
+	default:
+		t.Fatal("the peer received no message")
+	}
+	var gotTexts []string
+	for _, p := range got.Parts {
+		if p == nil {
+			t.Fatalf("the peer received a nil part in %v", got.Parts)
+		}
+		gotTexts = append(gotTexts, p.Text())
+	}
+	if diff := cmp.Diff([]string{"a", "b"}, gotTexts); diff != "" {
+		t.Errorf("the peer received unexpected parts (-want +got):\n%s", diff)
+	}
+}
+
 func TestRemoteAgent_EmptyResultForEmptySession(t *testing.T) {
 	ictx := newInvocationContext(t, []*session.Event{})
 
