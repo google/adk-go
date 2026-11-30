@@ -197,3 +197,46 @@ func TestResolvePathInside_DriveRelativeWindows(t *testing.T) {
 		t.Fatalf("ResolvePathInside(%q, \"C:foo.txt\") = (%q, %v), want ErrNotValidRelativePath", base, got, err)
 	}
 }
+
+func TestVolumeAllowed(t *testing.T) {
+	tests := []struct {
+		name    string
+		vol     string
+		allowed []string
+		want    bool
+	}{
+		{name: "empty_volume_unix", vol: "", allowed: []string{"", ""}, want: true},
+		{name: "matching_drive_exact", vol: "C:", allowed: []string{"C:", "C:"}, want: true},
+		{name: "matching_drive_case_insensitive", vol: "c:", allowed: []string{"C:", "D:"}, want: true},
+		{name: "matching_second_allowed_volume", vol: "D:", allowed: []string{"C:", "D:"}, want: true},
+		{name: "foreign_drive", vol: "E:", allowed: []string{"C:", "D:"}, want: false},
+		{name: "unc_rejected_for_local_base", vol: `\\203.0.113.5\share`, allowed: []string{"C:", "C:"}, want: false},
+		{name: "extended_unc_rejected_for_local_base", vol: `\\?\UNC\203.0.113.5\share`, allowed: []string{"C:", "C:"}, want: false},
+		{name: "matching_unc_case_insensitive", vol: `\\FILESERVER\ws`, allowed: []string{`\\fileserver\ws`}, want: true},
+		{name: "foreign_unc_rejected_for_unc_base", vol: `\\203.0.113.5\share`, allowed: []string{`\\fileserver\ws`}, want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := volumeAllowed(tc.vol, tc.allowed...); got != tc.want {
+				t.Errorf("volumeAllowed(%q, %v) = %v, want %v", tc.vol, tc.allowed, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolvePathInside_RejectsForeignVolumeWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("UNC and foreign-volume paths apply only on Windows")
+	}
+	base := t.TempDir()
+	for _, target := range []string{
+		`\\203.0.113.5\share\secret.txt`,
+		"//203.0.113.5/share/secret.txt",
+		`\\?\UNC\203.0.113.5\share\secret.txt`,
+	} {
+		if got, err := ResolvePathInside(base, target); !errors.Is(err, ErrSymlinkInRelativePath) {
+			t.Errorf("ResolvePathInside(%q, %q) = (%q, %v), want ErrSymlinkInRelativePath", base, target, got, err)
+		}
+	}
+}

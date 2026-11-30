@@ -29,9 +29,16 @@ import (
 	"google.golang.org/adk/v2/environment"
 )
 
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+	t.Setenv("TEMP", dir)
+}
+
 func TestLocalEnvironment_UninitializedGuard(t *testing.T) {
 	tmpRoot := t.TempDir()
-	t.Setenv("TMPDIR", tmpRoot)
+	setTempDir(t, tmpRoot)
 
 	const wantMsg = "`working_dir` is not set. Call initialize() first."
 
@@ -92,7 +99,7 @@ func TestLocalEnvironment_UninitializedGuard(t *testing.T) {
 
 func TestLocalEnvironment_AutoCreatedLifecycle(t *testing.T) {
 	tmpRoot := t.TempDir()
-	t.Setenv("TMPDIR", tmpRoot)
+	setTempDir(t, tmpRoot)
 
 	ctx := context.Background()
 	env := environment.NewLocal(environment.LocalConfig{})
@@ -216,7 +223,7 @@ func TestLocalEnvironment_ExplicitWorkingDirAndRelativePath(t *testing.T) {
 
 func TestLocalEnvironment_ConcurrentLifecycleAndWriteFile(t *testing.T) {
 	tmpRoot := t.TempDir()
-	t.Setenv("TMPDIR", tmpRoot)
+	setTempDir(t, tmpRoot)
 
 	ctx := context.Background()
 	env := environment.NewLocal(environment.LocalConfig{})

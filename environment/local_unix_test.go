@@ -262,9 +262,12 @@ func TestLocalEnvironment_ExecuteTimeoutAndCancellation(t *testing.T) {
 		}
 	})
 
-	// A detached setsid child holding pipes open past both 5s grace windows is abandoned cleanly.
+	// A detached setsid child holding pipes open past both 5s grace windows is abandoned cleanly,
+	// and the session leader stays unreaped through the SIGTERM grace window so its PID/PGID
+	// cannot be reused before group SIGKILL runs.
 	t.Run("escaped_setsid_descendant_abandons_pipes", func(t *testing.T) {
 		pidFile := filepath.Join(wsDir, "detached.pid")
+		leaderPIDFile := filepath.Join(wsDir, "leader.pid")
 		t.Cleanup(func() {
 			raw, err := os.ReadFile(pidFile)
 			if err != nil {
@@ -280,17 +283,53 @@ func TestLocalEnvironment_ExecuteTimeoutAndCancellation(t *testing.T) {
 
 		var cmdStr string
 		if _, err := exec.LookPath("setsid"); err == nil {
-			cmdStr = "setsid sh -c 'echo $$ > detached.pid; printf held; exec sleep 60' </dev/null &"
+			cmdStr = "echo $$ > leader.pid; setsid sh -c 'echo $$ > detached.pid; printf held; exec sleep 60' </dev/null &"
 		} else {
 			t.Skip("setsid is not available to create a detached session")
 		}
 
-		res, err := env.Execute(ctx, cmdStr, new(100*time.Millisecond))
-		if err != nil {
-			t.Fatalf("Execute(escaped setsid) error = %v, want nil", err)
+		type execOut struct {
+			res environment.ExecutionResult
+			err error
 		}
-		if !res.TimedOut || res.Stdout != "" || res.Stderr != "" {
-			t.Errorf("Execute(escaped setsid) = %+v, want TimedOut=true Stdout=\"\" Stderr=\"\"", res)
+		doneCh := make(chan execOut, 1)
+		go func() {
+			r, e := env.Execute(ctx, cmdStr, new(100*time.Millisecond))
+			doneCh <- execOut{res: r, err: e}
+		}()
+
+		var leaderPID int
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(leaderPIDFile); err == nil {
+				if p, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && p > 1 {
+					leaderPID = p
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		if leaderPID == 0 {
+			t.Errorf("leader.pid was not written before deadline")
+		} else {
+			time.Sleep(500 * time.Millisecond)
+			if err := syscall.Kill(leaderPID, 0); err != nil {
+				t.Errorf("leader PID %d reaped during SIGTERM grace window before SIGKILL: kill(0) = %v", leaderPID, err)
+			}
+		}
+
+		out := <-doneCh
+		if out.err != nil {
+			t.Fatalf("Execute(escaped setsid) error = %v, want nil", out.err)
+		}
+		if !out.res.TimedOut || out.res.Stdout != "" || out.res.Stderr != "" {
+			t.Errorf("Execute(escaped setsid) = %+v, want TimedOut=true Stdout=\"\" Stderr=\"\"", out.res)
+		}
+		if leaderPID > 0 {
+			if err := syscall.Kill(leaderPID, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("leader PID %d still exists after Execute returned: kill(0) = %v, want ESRCH", leaderPID, err)
+			}
 		}
 	})
 }

@@ -23,7 +23,7 @@ import (
 var (
 	// ErrNotInitialized is returned by LocalEnvironment when WorkingDir,
 	// Execute, ReadFile, or WriteFile is called while working_dir is unset
-	// before Initialize.
+	// (before Initialize or after Close on an auto-created workspace).
 	ErrNotInitialized = errors.New("`working_dir` is not set. Call initialize() first.") //nolint:staticcheck // ST1005: tool responses show this text to the model as written
 
 	// ErrPathEscapes is wrapped by LocalEnvironment errors when a resolved

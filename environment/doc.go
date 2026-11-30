@@ -34,7 +34,7 @@
 //
 // [Environment.Execute] reports a command that ran, including one that
 // exited non-zero or timed out, as an [ExecutionResult] with a nil error. It
-// returns an error when the environment is not initialized, the command
-// cannot start, or the context ends first. Other implementations, such as a
-// remote sandbox, implement the same interface.
+// returns an error when the environment has no working directory set
+// ([ErrNotInitialized]), the command cannot start, or the context ends first.
+// Other implementations, such as a remote sandbox, implement the same interface.
 package environment

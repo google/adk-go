@@ -200,19 +200,25 @@ func ResolvePathInside(base, target string) (string, error) {
 		return "", fmt.Errorf("cannot resolve links in base: %w", err)
 	}
 
+	absBaseVol := filepath.VolumeName(filepath.FromSlash(absBase))
+	realBaseVol := filepath.VolumeName(realBase)
+
 	var candidate string
 	switch {
 	case filepath.IsAbs(target):
 		candidate = filepath.FromSlash(target)
+		if !volumeAllowed(filepath.VolumeName(candidate), absBaseVol, realBaseVol) {
+			return "", fmt.Errorf("%w: path resolves outside base directory", ErrSymlinkInRelativePath)
+		}
 	case filepath.VolumeName(target) != "":
 		return "", fmt.Errorf("%w: drive-relative path", ErrNotValidRelativePath)
 	case target != "" && os.IsPathSeparator(target[0]):
-		candidate = filepath.VolumeName(realBase) + filepath.FromSlash(target)
+		candidate = realBaseVol + filepath.FromSlash(target)
 	default:
 		candidate = realBase + string(filepath.Separator) + filepath.FromSlash(target)
 	}
 
-	realTarget, err := followLinks(candidate)
+	realTarget, err := followLinks(candidate, absBaseVol, realBaseVol)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve links: %w", err)
 	}
@@ -221,6 +227,18 @@ func ResolvePathInside(base, target string) (string, error) {
 		return "", fmt.Errorf("%w: path resolves outside base directory", ErrSymlinkInRelativePath)
 	}
 	return realTarget, nil
+}
+
+func volumeAllowed(vol string, allowed ...string) bool {
+	if vol == "" {
+		return true
+	}
+	for _, a := range allowed {
+		if a != "" && strings.EqualFold(vol, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxLinkFollows bounds the number of links followed on one path, as
@@ -253,7 +271,7 @@ const maxLinkFollows = 255
 //     be opened through it). The ".." behind a missing component is thus
 //     applied as text, as Windows resolves it; on Linux the operating system
 //     would report the missing component instead.
-func followLinks(p string) (string, error) {
+func followLinks(p string, allowedVols ...string) (string, error) {
 	sep := string(filepath.Separator)
 	vol := filepath.VolumeName(p)
 	cur := vol + sep
@@ -300,6 +318,9 @@ func followLinks(p string) (string, error) {
 		switch {
 		case filepath.IsAbs(dest):
 			vol := filepath.VolumeName(dest)
+			if len(allowedVols) > 0 && !volumeAllowed(vol, allowedVols...) {
+				return "", fmt.Errorf("%w: link resolves to foreign volume", ErrSymlinkInRelativePath)
+			}
 			cur = vol + sep
 			dest = dest[len(vol):]
 		case dest != "" && os.IsPathSeparator(dest[0]):

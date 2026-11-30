@@ -129,13 +129,13 @@ func (x *shellRun) startReaper() {
 
 func (x *shellRun) terminateProcessGroup(ctx context.Context) (ExecutionResult, error) {
 	signalExecution(x.cmd, false)
-	x.startReaper()
 
 	firstTimer := time.NewTimer(terminateGrace)
 	defer firstTimer.Stop()
-	done := x.awaitBoth(firstTimer.C)
+	done := x.awaitGrace(firstTimer.C)
 	if !done {
 		signalExecution(x.cmd, true)
+		x.startReaper()
 		secondTimer := time.NewTimer(terminateGrace)
 		defer secondTimer.Stop()
 		done = x.awaitBoth(secondTimer.C)
@@ -170,6 +170,21 @@ func (x *shellRun) terminateProcessGroup(ctx context.Context) (ExecutionResult, 
 		Stderr:   utils.DecodeUTF8(x.stderr.Bytes()),
 		TimedOut: true,
 	}, nil
+}
+
+// awaitGrace waits for pipes to drain before starting the process reaper so the
+// session leader stays unreaped (pinning its PID/PGID against reuse) if the
+// grace window expires while a descendant still holds the pipes open.
+func (x *shellRun) awaitGrace(deadline <-chan time.Time) bool {
+	if !x.reaping {
+		select {
+		case <-x.readersDone:
+			x.startReaper()
+		case <-deadline:
+			return false
+		}
+	}
+	return x.awaitBoth(deadline)
 }
 
 func (x *shellRun) awaitBoth(deadline <-chan time.Time) bool {
