@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -708,7 +709,7 @@ func (c *commonContext) ToolConfirmation() *toolconfirmation.ToolConfirmation {
 // until the user responds.
 func (c *commonContext) RequestConfirmation(hint string, payload any) error {
 	if c.functionCallID == "" {
-		return fmt.Errorf("error function call id not set when requesting confirmation for tool")
+		return errNoFunctionCallID
 	}
 	if c.actions.RequestedToolConfirmations == nil {
 		c.actions.RequestedToolConfirmations = make(map[string]toolconfirmation.ToolConfirmation)
@@ -841,3 +842,7 @@ func NewCleanToolContextTestOnly(ctx Context, functionCallID string, actions *se
 	}
 	return res, nil
 }
+
+// errNoFunctionCallID is returned by RequestConfirmation from a context that
+// was not built for a tool call.
+var errNoFunctionCallID = errors.New("RequestConfirmation requires a function call ID; it can only be used in a tool context")
