@@ -478,6 +478,12 @@ func TestApigeeModel_GetGoogleLLMVariant(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nil_receiver", func(t *testing.T) {
+		var nilModel *apigeeModel
+		if got := googlellm.GetGoogleLLMVariant(nilModel); got != genai.BackendUnspecified {
+			t.Errorf("GetGoogleLLMVariant((*apigeeModel)(nil)) = %v, want %v", got, genai.BackendUnspecified)
+		}
+	})
 }
 
 // TestAgentRequestDisplayNames runs an agent whose user message carries an

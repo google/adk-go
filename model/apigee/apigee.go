@@ -141,6 +141,9 @@ func (m *apigeeModel) Capabilities() model.Capabilities {
 // Vertex AI. The flow reads it to shape the request for that backend, for
 // example to drop display names, which the Gemini API rejects.
 func (m *apigeeModel) GetGoogleLLMVariant() genai.Backend {
+	if m == nil {
+		return genai.BackendUnspecified
+	}
 	return googlellm.GetGoogleLLMVariant(m.delegate)
 }
 
