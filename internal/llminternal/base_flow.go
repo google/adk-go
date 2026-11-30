@@ -805,6 +805,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					// An event that carries only a transcription or a session
+					// resumption update is not a model turn of the connection,
+					// so it carries no live session id.
+					if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted && (ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
+						ev.LiveSessionID = ""
+					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {
@@ -859,6 +865,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 						if respEv != nil {
+							// The response event belongs to the connection that
+							// sent the calls; a non-live run sets no id.
+							respEv.LiveSessionID = ev.LiveSessionID
 							if !sess.pushEvent(respEv) {
 								cleanup()
 								return
