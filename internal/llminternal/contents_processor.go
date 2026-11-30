@@ -845,6 +845,12 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		if isEmptyEvent(event) {
 			continue
 		}
+		// Excluded internal exchanges are dropped from the assembled history,
+		// so they cannot start the turn either: anchoring on one would cut off
+		// the visible input before it.
+		if shouldExcludeEvent(event) {
+			continue
+		}
 		// An event discarded by foreign conversion cannot start a visible
 		// turn: keep searching so it does not slice out the preceding input.
 		if isOtherAgentReply(agentName, event) && !compactioninternal.HasUsableSummary(event) && ConvertForeignEvent(event) == nil {

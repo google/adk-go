@@ -948,11 +948,14 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 // reaches the model.
 func TestContentsRequestProcessor_ADKFrameworkEventsAreFiltered(t *testing.T) {
 	t.Parallel()
+	earlier := genai.NewContentFromText("earlier", genai.RoleUser)
+	earlierReply := genai.NewContentFromText("earlier reply", genai.RoleModel)
 	before := genai.NewContentFromText("before", genai.RoleUser)
 	testCases := []struct {
-		name   string
-		events []*session.Event
-		want   []*genai.Content
+		name            string
+		includeContents llmagent.IncludeContents
+		events          []*session.Event
+		want            []*genai.Content
 	}{
 		{
 			name: "call and user response",
@@ -980,11 +983,46 @@ func TestContentsRequestProcessor_ADKFrameworkEventsAreFiltered(t *testing.T) {
 			},
 			want: []*genai.Content{before},
 		},
+		{
+			// In IncludeContentsNone mode, an excluded event from another agent
+			// must not anchor the current turn and drop the user input before it.
+			name:            "include contents none skips response from another agent",
+			includeContents: llmagent.IncludeContentsNone,
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: earlier}},
+				{Author: "testAgent", LLMResponse: model.LLMResponse{Content: earlierReply}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: before}},
+				{Author: "otherAgent", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "fw-2", Name: "adk_framework", Response: map[string]any{"ok": true}},
+				}}}}},
+			},
+			want: []*genai.Content{before},
+		},
+		{
+			name:            "include contents none skips call from another agent and user response",
+			includeContents: llmagent.IncludeContentsNone,
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: earlier}},
+				{Author: "testAgent", LLMResponse: model.LLMResponse{Content: earlierReply}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: before}},
+				{Author: "otherAgent", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{ID: "fw-3", Name: "adk_framework", Args: map[string]any{"k": "v"}},
+				}}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "fw-3", Name: "adk_framework", Response: map[string]any{"ok": true}},
+				}}}}},
+			},
+			want: []*genai.Content{before},
+		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			a := utils.Must(llmagent.New(llmagent.Config{Name: "testAgent", Model: &testModel{}}))
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name:            "testAgent",
+				Model:           &testModel{},
+				IncludeContents: tc.includeContents,
+			}))
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 				Agent:   a,
 				Session: &fakeSession{events: tc.events},
