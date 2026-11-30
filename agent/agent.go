@@ -48,7 +48,16 @@ type Agent interface {
 	Description() string
 	Run(InvocationContext) iter.Seq2[*session.Event, error]
 	SubAgents() []Agent
+
+	// FindAgent searches the agent tree for an agent with the given name.
+	// It returns the agent itself on an exact name match; otherwise, it
+	// delegates to the inner FindSubAgent. A type that embeds Agent MUST override
+	// FindAgent to return itself on an exact name match and delegate to the inner
+	// FindSubAgent otherwise, preserving identity.
 	FindAgent(name string) Agent
+
+	// FindSubAgent searches the agent's descendants (depth-first, pre-order)
+	// for an agent with the given name. It excludes the agent itself.
 	FindSubAgent(name string) Agent
 
 	internal() *agent
