@@ -107,9 +107,8 @@ func New(cfg Config) (tool.Toolset, error) {
 			// The capability inferred from ElicitationHandler alone covers only
 			// form mode; URL mode must be declared explicitly. RootsV2 preserves
 			// the default roots capability, which setting Capabilities would
-			// otherwise disable. RootsV2 is deprecated as of the 2026-07-28
-			// revision (SEP-2577) but remains the only field that carries
-			// ListChanged, so it stays until the SDK offers a replacement.
+			// otherwise disable. RootsV2 explicitly advertises support for
+			// notifications when the roots list changes.
 			Capabilities: &mcp.ClientCapabilities{
 				Elicitation: &mcp.ElicitationCapabilities{
 					Form: &mcp.FormElicitationCapabilities{},
@@ -510,19 +509,26 @@ type Config struct {
 	// server, including URL-mode elicitations that servers use for
 	// out-of-band interactions such as auth challenges. Setting it makes the
 	// client advertise the elicitation capability for both form and URL mode.
-	// There is no way to advertise one mode alone, so the handler must service
-	// both: a handler that rejects URL mode makes the server re-request input
-	// until the retry budget is spent. Set the handler in a custom Client's
+	// The handler must service both modes. Set it in a custom Client's
 	// mcp.ClientOptions to declare a narrower capability.
 	//
-	// For URL mode the handler must not return until the out-of-band
-	// interaction has completed: nothing waits for the server's
-	// notifications/elicitation/complete notification on its behalf, and the
-	// call is retried as soon as the handler returns. A handler that returns
-	// early makes the server re-request input until the retry budget is spent.
+	// A successful result is returned to the server. On protocol version
+	// 2026-07-28, the SDK retries the tool call with it as an input response;
+	// on 2025-11-25, it answers the server's elicitation/create request.
+	// The server decides how to handle an accepted, declined or canceled
+	// result. A handler error ends the call without retrying on 2026-07-28;
+	// on 2025-11-25, it is sent as an error response to the server.
+	// Nothing waits for URL-mode completion on the handler's behalf.
 	// A server that reports the URL through the CodeURLElicitationRequired
 	// (-32042) error code rather than through an elicitation request is not
 	// handled at all.
+	//
+	// The handler's context is not necessarily the tool call's context. On
+	// 2025-11-25 it is not canceled by canceling the call or closing the
+	// toolset, and Close waits for the handler to return. Any wait must have
+	// its own timeout. Context values do not identify the current invocation;
+	// without Auth they may belong to the invocation that opened the shared
+	// session. Set Auth to use separate sessions for each user's credentials.
 	//
 	// ElicitRequest.Params.URL arrives unprompted from the server and carries
 	// no scheme restriction, so the handler must validate it before it opens
@@ -542,6 +548,11 @@ type Config struct {
 	// be set, since a completion notification cannot arrive unless an
 	// elicitation was created first. Like ElicitationHandler, it must be safe
 	// for concurrent use.
+	// Notifications require a session that supports server notifications,
+	// such as HTTP with protocol version 2025-11-25. HTTP sessions using
+	// 2026-07-28 have no standalone stream for these notifications.
+	// Unlike adk-python's general message_handler, this callback only handles
+	// elicitation completion.
 	//
 	// It can only be set when Client is nil; for a custom Client, set the
 	// handler in the client's mcp.ClientOptions instead.
