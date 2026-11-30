@@ -15,6 +15,7 @@
 package functiontool
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"reflect"
@@ -34,7 +35,9 @@ import (
 // StreamingFunc represents a Go function that streams results.
 type StreamingFunc[TArgs any] func(agent.Context, TArgs) iter.Seq2[string, error]
 
-// NewStreaming creates a new streaming tool.
+// NewStreaming creates a new streaming tool. It handles a call's arguments
+// as [New] does, except that a call with missing mandatory arguments yields
+// an error that names them instead of a result.
 func NewStreaming[TArgs any](cfg Config, handler StreamingFunc[TArgs]) (tool.Tool, error) {
 	var zeroArgs TArgs
 	argsType := reflect.TypeOf(zeroArgs)
@@ -149,6 +152,11 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 		m, ok := args.(map[string]any)
 		if !ok {
 			yield("", fmt.Errorf("unexpected args type, got: %T", args))
+			return
+		}
+		m, missing := prepareArgs(schemaOf(f.inputSchema), m)
+		if len(missing) > 0 {
+			yield("", errors.New(missingArgsText(f.Name(), missing)))
 			return
 		}
 		input, err := typeutil.ConvertToWithJSONSchema[map[string]any, TArgs](m, f.inputSchema)

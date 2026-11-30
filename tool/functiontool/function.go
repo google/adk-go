@@ -82,6 +82,17 @@ var ErrInvalidArgument = errors.New("invalid argument")
 
 // New creates a new tool with a name, description, and the provided handler.
 // Input schema is automatically inferred from the input and output types.
+//
+// When the model calls the tool, the tool handles the call's arguments before
+// the handler runs. If the input schema forbids properties it does not
+// declare, as the schema inferred for a struct TArgs does, it drops every
+// argument the schema does not declare. If an argument the schema requires
+// is missing, the handler does not run, and the call is answered with an
+// "error" result that names the missing parameters, so that the model can
+// call again; in a schema inferred from a struct, a field whose json tag has
+// omitempty or omitzero is not required. The remaining arguments are then
+// validated against the schema and converted to TArgs, and a value the
+// schema refuses fails the call with the validation error.
 func New[TArgs, TResults any](cfg Config, handler Func[TArgs, TResults]) (tool.Tool, error) {
 	// TODO: How can we improve UX for functions that does not require an argument, returns a simple type value, or returns a no result?
 	// https://github.com/modelcontextprotocol/go-sdk/discussions/37
@@ -199,6 +210,10 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 	m, ok := args.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("unexpected args type, got: %T", args)
+	}
+	m, missing := prepareArgs(schemaOf(f.inputSchema), m)
+	if len(missing) > 0 {
+		return map[string]any{"error": missingArgsText(f.Name(), missing)}, nil
 	}
 	input, err := typeutil.ConvertToWithJSONSchema[map[string]any, TArgs](m, f.inputSchema)
 	if err != nil {

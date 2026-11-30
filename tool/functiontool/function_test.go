@@ -1358,3 +1358,140 @@ func TestFunctionTool_PanicRecovery(t *testing.T) {
 		}
 	}
 }
+
+type abArgs struct {
+	A string `json:"a"`
+	B int    `json:"b"`
+}
+
+func TestFunctionTool_DropsUndeclaredArgsForStructAndPreservesForMap(t *testing.T) {
+	byValue, err := functiontool.New(functiontool.Config{Name: "by_value"},
+		func(_ agent.Context, a abArgs) (abArgs, error) { return a, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	byPointer, err := functiontool.New(functiontool.Config{Name: "by_pointer"},
+		func(_ agent.Context, a *abArgs) (abArgs, error) { return *a, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	streaming, err := functiontool.NewStreaming(functiontool.Config{Name: "streaming"},
+		func(_ agent.Context, a abArgs) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) { yield(fmt.Sprintf("%s:%d", a.A, a.B), nil) }
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapTool, err := functiontool.New(functiontool.Config{Name: "map_tool"},
+		func(_ agent.Context, m map[string]int) (map[string]int, error) {
+			return map[string]int{"sum": m["x"] + m["extra"]}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"a": "hi", "b": float64(7)}
+
+	for _, tl := range []tool.Tool{byValue, byPointer} {
+		t.Run(tl.Name(), func(t *testing.T) {
+			in := map[string]any{"a": "hi", "b": 7, "unexpected_param": "dropped"}
+			got, err := tl.(toolinternal.FunctionTool).Run(createToolContext(t), in)
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+			}
+			if in["unexpected_param"] != "dropped" {
+				t.Errorf("the caller's args lost unexpected_param: %v", in)
+			}
+		})
+	}
+	t.Run("streaming", func(t *testing.T) {
+		in := map[string]any{"a": "hi", "b": 7, "unexpected_param": "dropped"}
+		var got []string
+		for chunk, err := range streaming.(toolinternal.StreamingFunctionTool).RunStream(createToolContext(t), in) {
+			if err != nil {
+				t.Fatalf("RunStream() error = %v", err)
+			}
+			got = append(got, chunk)
+		}
+		if diff := cmp.Diff([]string{"hi:7"}, got); diff != "" {
+			t.Errorf("RunStream() mismatch (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("map", func(t *testing.T) {
+		got, err := mapTool.(toolinternal.FunctionTool).Run(createToolContext(t), map[string]any{"x": 7, "extra": 9})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if diff := cmp.Diff(map[string]any{"sum": float64(16)}, got); diff != "" {
+			t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+type mandatoryArgs struct {
+	ZFirst    string `json:"z_first"`
+	ASecond   int    `json:"a_second"`
+	Optional  string `json:"optional,omitempty"`
+	Coalesced int    `json:"coalesced,omitzero"`
+}
+
+func TestFunctionTool_MissingMandatoryArgsAreAResult(t *testing.T) {
+	const wantText = "Invoking `my_tool()` failed as the following mandatory input parameters are not present:\nz_first\na_second\nYou could retry calling this tool, but it is IMPORTANT for you to provide all the mandatory parameters."
+	ran := false
+	ft, err := functiontool.New(functiontool.Config{Name: "my_tool", RequireConfirmation: true},
+		func(agent.Context, mandatoryArgs) (string, error) { ran = true; return "ok", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := functiontool.NewStreaming(functiontool.Config{Name: "my_tool", RequireConfirmation: true},
+		func(agent.Context, mandatoryArgs) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) { ran = true; yield("ok", nil) }
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"unexpected": 1}
+
+	got, err := ft.(toolinternal.FunctionTool).Run(createToolContext(t), args)
+	if err != nil {
+		t.Fatalf("Run() error = %v, want the result map", err)
+	}
+	if diff := cmp.Diff(map[string]any{"error": wantText}, got); diff != "" {
+		t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+	}
+	var errs []string
+	for chunk, err := range st.(toolinternal.StreamingFunctionTool).RunStream(createToolContext(t), args) {
+		if err == nil {
+			t.Errorf("RunStream() yielded %q, want only the error", chunk)
+			continue
+		}
+		errs = append(errs, err.Error())
+	}
+	if diff := cmp.Diff([]string{wantText}, errs); diff != "" {
+		t.Errorf("RunStream() errors mismatch (-want +got):\n%s", diff)
+	}
+	if ran {
+		t.Error("a handler ran although mandatory arguments were missing")
+	}
+}
+
+// TestFunctionTool_NullArgsStillFailValidation checks that a JSON null for
+// the arguments is refused by the schema, not reported as missing arguments.
+func TestFunctionTool_NullArgsStillFailValidation(t *testing.T) {
+	ft, err := functiontool.New(functiontool.Config{Name: "my_tool"},
+		func(agent.Context, mandatoryArgs) (string, error) { return "ok", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := ft.(toolinternal.FunctionTool).Run(createToolContext(t), map[string]any(nil))
+
+	if err == nil {
+		t.Fatalf("Run(nil map) = %v, want a validation error", got)
+	}
+	if strings.Contains(err.Error(), "mandatory input parameters") {
+		t.Errorf("Run(nil map) error = %q, want the validator's error", err)
+	}
+}

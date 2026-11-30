@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -146,6 +147,10 @@ func newTool[TArgs any](b *bigQuery, name, description string, run func(agent.Co
 		return nil, fmt.Errorf("bigquerytoolset: inferring the input schema of %s: %w", name, err)
 	}
 	defaulted := b.applyDefaults(schema)
+	resolved, err := schema.Resolve(nil)
+	if err != nil {
+		return nil, fmt.Errorf("bigquerytoolset: resolving the input schema of %s: %w", name, err)
+	}
 
 	inner, err := functiontool.New(functiontool.Config{
 		Name:        name,
@@ -164,15 +169,21 @@ func newTool[TArgs any](b *bigQuery, name, description string, run func(agent.Co
 	if err != nil {
 		return nil, err
 	}
-	return &nullDefaultsTool{FunctionTool: inner.(toolinternal.FunctionTool), defaulted: defaulted}, nil
+	return &nullDefaultsTool{FunctionTool: inner.(toolinternal.FunctionTool), defaulted: defaulted, schema: resolved}, nil
 }
 
 // nullDefaultsTool treats a null argument that has a configured default like
 // an omitted one, as adk-python's BigQueryTool does. The declaration still
 // says string, so validation rejects the null unless it is dropped first.
+//
+// It also refuses a call that leaves out a required argument or passes one the
+// tool does not declare, with the input schema's validation error, where a
+// plain function tool drops the undeclared argument and answers a missing one
+// with an error result.
 type nullDefaultsTool struct {
 	toolinternal.FunctionTool
 	defaulted []string
+	schema    *jsonschema.Resolved
 }
 
 // ProcessRequest registers t rather than the wrapped tool, because the LLM
@@ -181,7 +192,8 @@ func (t *nullDefaultsTool) ProcessRequest(_ agent.Context, req *model.LLMRequest
 	return toolutils.PackTool(req, t)
 }
 
-// Run drops null defaulted arguments and runs the wrapped tool.
+// Run drops null defaulted arguments, validates the rest against the input
+// schema and runs the wrapped tool.
 func (t *nullDefaultsTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	m, ok := args.(map[string]any)
 	if !ok {
@@ -192,6 +204,9 @@ func (t *nullDefaultsTool) Run(ctx agent.Context, args any) (map[string]any, err
 		if v, ok := cleaned[arg]; ok && v == nil {
 			delete(cleaned, arg)
 		}
+	}
+	if err := typeutil.ValidateWithJSONSchema(cleaned, t.schema); err != nil {
+		return nil, err
 	}
 	return t.FunctionTool.Run(ctx, cleaned)
 }
