@@ -60,6 +60,14 @@ type Config struct {
 
 // New creates a new agent tool.
 // If cfg is nil, skipSummarization defaults to false.
+//
+// Each call runs agent in a nested run on a new in-memory session. The
+// session has the calling context's app name (the agent's name when that is
+// empty) and user ID, and starts with the calling context's state, including
+// changes earlier steps of the turn have not committed yet, without keys that
+// start with "_adk" or "temp:". State changes the nested run makes on its
+// non-partial events, other than temp: keys, are written to the calling
+// context's state in event order.
 func New(agent agent.Agent, cfg *Config) tool.Tool {
 	if cfg == nil {
 		return &agentTool{
@@ -177,12 +185,30 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		return nil, fmt.Errorf("failed to create runner for agent %s: %w", t.agent.Name(), err)
 	}
 
+	// The nested session starts with the caller's state as the caller sees it,
+	// including changes this turn has made but not committed. ADK-internal
+	// keys stay with the caller, and temp: keys belong to the caller's
+	// invocation.
 	stateMap := make(map[string]any)
-
-	for k, v := range toolCtx.State().All() {
-		// Filter out adk internal states.
-		if !strings.HasPrefix(k, "_adk") {
+	seed := func(k string, v any) {
+		if !strings.HasPrefix(k, "_adk") && !strings.HasPrefix(k, session.KeyPrefixTemp) {
 			stateMap[k] = v
+		}
+	}
+	var seedState session.ReadonlyState
+	if st := toolCtx.State(); st != nil {
+		seedState = st
+	} else if ro := toolCtx.ReadonlyState(); ro != nil {
+		seedState = ro
+	}
+	if seedState != nil {
+		for k, v := range seedState.All() {
+			seed(k, v)
+		}
+	}
+	if actions := toolCtx.Actions(); actions != nil {
+		for k, v := range actions.StateDelta {
+			seed(k, v)
 		}
 	}
 
@@ -231,6 +257,11 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	for event, err := range eventCh {
 		if err != nil {
 			return nil, fmt.Errorf("error during execution of sub-agent %s: %w", t.agent.Name(), err)
+		}
+		if !event.Partial {
+			if err := t.forwardStateDelta(toolCtx, event.Actions.StateDelta); err != nil {
+				return nil, err
+			}
 		}
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
 			return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), event.ErrorCode, event.ErrorMessage)
@@ -321,6 +352,33 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	return map[string]any{"result": strings.Join(textParts, "\n")}, nil
+}
+
+// forwardStateDelta writes the state changes of a non-partial nested event to
+// the calling context's state, in sorted key order. temp: keys belong to the
+// nested invocation and are not forwarded. Partial events are never passed
+// here: their delta is the step's shared, not yet committed one.
+func (t *agentTool) forwardStateDelta(toolCtx agent.Context, delta map[string]any) error {
+	var keys []string
+	for k := range delta {
+		if !strings.HasPrefix(k, session.KeyPrefixTemp) {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	st := toolCtx.State()
+	if st == nil {
+		return fmt.Errorf("failed to forward state delta from sub-agent %s: parent tool context state is nil", t.agent.Name())
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if err := st.Set(k, delta[k]); err != nil {
+			return fmt.Errorf("failed to forward state key %q from sub-agent %s: %w", k, t.agent.Name(), err)
+		}
+	}
+	return nil
 }
 
 // ProcessRequest adds the agent tool's function declaration to the LLM request.
