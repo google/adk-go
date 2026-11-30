@@ -526,7 +526,11 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
 		}
 
-		iCtx, isIContext := ctx.(*icontext.InvocationContext)
+		iCtx, _ := ctx.(*icontext.InvocationContext)
+		var resumeHandle string
+		if iCtx != nil {
+			resumeHandle = iCtx.LiveSessionResumptionHandle()
+		}
 
 		policy := f.reconnect
 		if policy == nil {
@@ -590,21 +594,22 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			if connectConfig.SessionResumption != nil {
 				connectConfig.SessionResumption = new(*connectConfig.SessionResumption)
 			}
-			if isIContext {
-				handle := iCtx.LiveSessionResumptionHandle()
-				if handle != "" {
-					if connectConfig.SessionResumption == nil {
-						connectConfig.SessionResumption = &genai.SessionResumptionConfig{}
-					}
-					connectConfig.SessionResumption.Handle = handle
-					if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
-						connectConfig.SessionResumption.Transparent = true
-					}
+			if resumeHandle != "" {
+				if connectConfig.SessionResumption == nil {
+					connectConfig.SessionResumption = &genai.SessionResumptionConfig{}
+				}
+				connectConfig.SessionResumption.Handle = resumeHandle
+				if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
+					connectConfig.SessionResumption.Transparent = true
 				}
 			}
 			connectReq := *nreq
 			connectReq.LiveConnectConfig = &connectConfig
 
+			if tornDown(liveCtx, sess) {
+				sess.setFinalError(ctx.Err())
+				return
+			}
 			connCtx, cancelConn := context.WithCancel(liveCtx)
 			liveConn, err := connect(connCtx, &connectReq)
 			if err == nil && liveConn == nil {
@@ -637,14 +642,14 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				stopClose()
 				cancelConn()
 				closeConn()
-				// Snapshot this connection's handle on the flow goroutine.
-				// The next dial reads the invocation's handle; the old
-				// reader cannot overwrite it after a reconnect.
-				handleMu.Lock()
-				if latestHandle != "" {
-					iCtx.SetLiveSessionResumptionHandle(latestHandle)
-				}
-				handleMu.Unlock()
+			}
+			finish := func(err error) {
+				cleanup()
+				sess.setFinalError(err)
+			}
+			if tornDown(liveCtx, sess) {
+				finish(ctx.Err())
+				return
 			}
 
 			eventsChan := make(chan *session.Event)
@@ -663,12 +668,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			resuming := connectConfig.SessionResumption != nil && connectConfig.SessionResumption.Handle != ""
 			if len(nreq.Contents) > 0 && !resuming {
 				if err := liveConn.SendHistory(connCtx, nreq.Contents); err != nil {
-					if !tornDown(liveCtx, sess) {
-						sess.setFinalError(err)
-					} else {
-						sess.setFinalError(ctx.Err())
+					if tornDown(liveCtx, sess) {
+						err = ctx.Err()
 					}
-					cleanup()
+					finish(err)
 					return
 				}
 			}
@@ -684,7 +687,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return
 					}
 					if resp != nil {
-						if isIContext && resp.SessionResumptionHandle != "" {
+						if resp.SessionResumptionHandle != "" {
 							// Save the handle before forwarding: a send
 							// failure can reconnect while the event is still
 							// waiting behind a pending tool response.
@@ -780,6 +783,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					if iCtx != nil && ev.LLMResponse.SessionResumptionHandle != "" {
+						iCtx.SetLiveSessionResumptionHandle(ev.LLMResponse.SessionResumptionHandle)
+					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {
@@ -814,8 +820,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						if flushUser || flushModel {
 							flushedEvents, err := sess.audioMgr.FlushCaches(ctx, flushUser, flushModel)
 							if err != nil {
-								sess.setFinalError(err)
-								cleanup()
+								finish(err)
 								return
 							}
 							for _, fev := range flushedEvents {
@@ -829,8 +834,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					if len(fnCalls) > 0 {
 						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
 						if err != nil {
-							sess.setFinalError(err)
-							cleanup()
+							finish(err)
 							return
 						}
 						if respEv != nil {
@@ -862,8 +866,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					pendingSend = nil
 				case ce := <-errChan:
 					if tornDown(liveCtx, sess) {
-						sess.setFinalError(ctx.Err())
-						cleanup()
+						finish(ctx.Err())
 						return
 					}
 					if isResumable(ce.err) {
@@ -886,15 +889,13 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						reconnect = true
 						break // Break the select
 					}
-					sess.setFinalError(ce.err)
-					cleanup()
+					finish(ce.err)
 					return
 				case <-sess.done:
 					cleanup()
 					return
 				case <-ctx.Done():
-					sess.setFinalError(ctx.Err())
-					cleanup()
+					finish(ctx.Err())
 					return
 				}
 				if reconnect {
@@ -902,12 +903,15 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 			}
 
-			// Cleanup before reconnecting
+			// A handle can arrive while the flow is blocked on a consumer or
+			// tool response. Carry it into the next dial without changing the
+			// invocation's handle after event delivery or teardown.
 			cleanup()
-
-			if !reconnect {
-				break
+			handleMu.Lock()
+			if latestHandle != "" {
+				resumeHandle = latestHandle
 			}
+			handleMu.Unlock()
 			isReconnect = true
 		}
 	}()

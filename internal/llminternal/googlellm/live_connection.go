@@ -16,6 +16,7 @@ package googlellm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -42,15 +43,36 @@ type LiveConnection struct {
 // modelName is the bound model's name, which determines Gemini's live routing
 // even when a request processor has rewritten req.Model.
 func ConnectLive(ctx context.Context, client *genai.Client, modelName string, req *model.LLMRequest) (model.LiveConnection, error) {
+	if client == nil || client.Live == nil {
+		return nil, errors.New("Gemini live client is not configured")
+	}
+	if req == nil {
+		return nil, errors.New("Gemini live request is nil")
+	}
 	var cfg genai.LiveConnectConfig
 	if req.LiveConnectConfig != nil {
 		cfg = *req.LiveConnectConfig
 	}
 	if req.Config != nil {
-		cfg.SystemInstruction = req.Config.SystemInstruction
-		cfg.Tools = req.Config.Tools
+		if req.Config.SystemInstruction != nil {
+			cfg.SystemInstruction = req.Config.SystemInstruction
+		}
+		if req.Config.Tools != nil {
+			cfg.Tools = req.Config.Tools
+		}
+	}
+	// The SDK does not use ctx for the WebSocket dial. Avoid starting an
+	// already canceled dial and close any session returned after cancellation.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	session, err := client.Live.Connect(ctx, modelName, &cfg)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if session != nil {
+			_ = session.Close()
+		}
+		return nil, ctxErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -247,10 +269,21 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 }
 
 // Receive streams responses until a read fails or the consumer stops.
+// Canceling an active read closes the connection to release the SDK read.
 func (c *LiveConnection) Receive(ctx context.Context) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
+		if err := ctx.Err(); err != nil {
+			yield(nil, err)
+			return
+		}
+		stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+		defer stop()
 		for {
 			resp, err := c.Recv(ctx)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				yield(nil, ctxErr)
+				return
+			}
 			if !yield(resp, err) || err != nil {
 				return
 			}

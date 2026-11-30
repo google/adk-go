@@ -15,7 +15,9 @@
 package googlellm_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -638,5 +640,55 @@ func TestLiveConnectionRecvKeepsUsageOnBufferedTurnComplete(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Recv sequence mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLiveConnectionReceiveCancellation(t *testing.T) {
+	conn, peerFrames := connectFakeLive(t, genai.BackendGeminiAPI, "gemini-live-test")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// An iterator started with an already canceled context must report that
+	// error without beginning a read or closing the connection.
+	preCanceled := make(chan error, 1)
+	go func(readCtx context.Context) {
+		for _, err := range conn.Receive(readCtx) {
+			preCanceled <- err
+			return
+		}
+		preCanceled <- errors.New("receive ended without a result")
+	}(ctx)
+	select {
+	case err := <-preCanceled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Receive error = %v, want context canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Receive began reading despite a canceled context")
+	}
+
+	ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		for _, err := range conn.Receive(ctx) {
+			if err != nil {
+				result <- err
+				return
+			}
+		}
+		result <- errors.New("receive ended without a result")
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Receive error = %v, want context deadline exceeded", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Receive remained blocked after its deadline")
+	}
+	select {
+	case <-peerFrames:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the peer did not observe the connection close")
 	}
 }

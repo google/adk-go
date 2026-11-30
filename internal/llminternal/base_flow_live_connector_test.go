@@ -45,11 +45,16 @@ func (m *flowLiveConnector) Connect(ctx context.Context, req *model.LLMRequest) 
 
 type flowLiveConnection struct {
 	historyErr error
+	history    func()
+	close      func()
 	send       func(context.Context, *genai.Content) error
 	receive    func(context.Context, func(*model.LLMResponse, error) bool)
 }
 
 func (c *flowLiveConnection) SendHistory(context.Context, []*genai.Content) error {
+	if c.history != nil {
+		c.history()
+	}
 	return c.historyErr
 }
 
@@ -63,7 +68,12 @@ func (c *flowLiveConnection) Receive(ctx context.Context) iter.Seq2[*model.LLMRe
 	return func(yield func(*model.LLMResponse, error) bool) { c.receive(ctx, yield) }
 }
 
-func (*flowLiveConnection) Close() error { return nil }
+func (c *flowLiveConnection) Close() error {
+	if c.close != nil {
+		c.close()
+	}
+	return nil
+}
 
 func TestRunLiveRetainsHandleBehindPendingToolResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -262,5 +272,186 @@ func TestRunLiveSendBeforeEventsOnTerminalError(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestRunLivePublishesHandleBeforeClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const handle = "updated-handle"
+		releaseClose := make(chan struct{})
+		defer close(releaseClose)
+		conn := &flowLiveConnection{
+			close: func() { <-releaseClose },
+			receive: func(ctx context.Context, yield func(*model.LLMResponse, error) bool) {
+				if yield(&model.LLMResponse{SessionResumptionHandle: handle}, nil) {
+					<-ctx.Done()
+				}
+			},
+		}
+		f := &Flow{Model: &flowLiveConnector{connect: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+			return conn, nil
+		}}}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sess.Close() }()
+		for ev, err := range seq {
+			if err != nil || ev.LLMResponse.SessionResumptionHandle != handle {
+				t.Fatalf("expected the resumption event, got error %v", err)
+			}
+			if err := sess.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The provider is still closing: a handle delivered to the caller
+		// must already be recorded, independent of asynchronous teardown.
+		if got := ctx.(*icontext.InvocationContext).LiveSessionResumptionHandle(); got != handle {
+			t.Error("invocation did not retain the delivered resumption handle")
+		}
+	})
+}
+
+func TestRunLiveCloseDuringStartup(t *testing.T) {
+	for _, closeDuring := range []string{"preprocess", "connect"} {
+		t.Run(closeDuring, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				proceed := make(chan struct{})
+				conn := &flowLiveConnection{
+					history: func() { t.Error("SendHistory called after the session closed") },
+					receive: func(context.Context, func(*model.LLMResponse, error) bool) {
+						t.Error("Receive called after the session closed")
+					},
+				}
+				closed := make(chan struct{})
+				conn.close = func() { close(closed) }
+				preprocess := func(_ agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+					return func(func(*session.Event, error) bool) {
+						req.Contents = genai.Text("history")
+						if closeDuring == "preprocess" {
+							<-proceed
+						}
+					}
+				}
+				f := &Flow{
+					Model: &flowLiveConnector{connect: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+						if closeDuring == "preprocess" {
+							t.Error("Connect called after the session closed")
+						} else {
+							<-proceed
+						}
+						return conn, nil
+					}},
+					RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{preprocess},
+				}
+				ctx, cancel := newLiveInvocationContext(t)
+				defer cancel()
+				sess, _, err := f.RunLive(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if err := sess.Close(); err != nil {
+					t.Fatal(err)
+				}
+				close(proceed)
+				synctest.Wait()
+				if closeDuring == "connect" {
+					select {
+					case <-closed:
+					default:
+						t.Error("late connection was not closed")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestRunLiveClosesConnectionBeforeReportingError(t *testing.T) {
+	for _, stage := range []string{"history", "receive"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				closed := make(chan struct{})
+				release := make(chan struct{})
+				wantErr := errors.New("provider failure")
+				conn := &flowLiveConnection{
+					close: func() {
+						<-release
+						close(closed)
+					},
+					receive: func(ctx context.Context, yield func(*model.LLMResponse, error) bool) {
+						if stage == "receive" {
+							yield(nil, wantErr)
+						} else {
+							<-ctx.Done()
+						}
+					},
+				}
+				f := &Flow{Model: &flowLiveConnector{connect: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+					return conn, nil
+				}}}
+				if stage == "history" {
+					conn.historyErr = wantErr
+					f.RequestProcessors = []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+						func(_ agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+							req.Contents = genai.Text("history")
+							return func(func(*session.Event, error) bool) {}
+						},
+					}
+				}
+				ctx, cancel := newLiveInvocationContext(t)
+				defer cancel()
+				sess, seq, err := f.RunLive(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = sess.Close() }()
+				synctest.Wait()
+				go func() {
+					n := 0
+					for ev, err := range seq {
+						n++
+						if ev != nil || !errors.Is(err, wantErr) {
+							t.Errorf("expected only the terminal error, got event=%t, error=%v", ev != nil, err)
+						}
+						select {
+						case <-closed:
+						default:
+							t.Error("terminal error delivered before provider Close returned")
+						}
+					}
+					if n != 1 {
+						t.Errorf("iterator yielded %d results, want 1", n)
+					}
+				}()
+				synctest.Wait()
+				close(release)
+				synctest.Wait()
+			})
+		})
+	}
+}
+
+func TestRunLiveLegacyModelWithoutClient(t *testing.T) {
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	f := &Flow{Model: &fakeLiveModel{}}
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	n := 0
+	for ev, err := range seq {
+		n++
+		if ev != nil || err == nil || !strings.Contains(err.Error(), "live client is not configured") {
+			t.Errorf("expected a missing-client error, got event=%t, error=%v", ev != nil, err)
+		}
+	}
+	if n != 1 {
+		t.Errorf("iterator yielded %d results, want 1", n)
 	}
 }

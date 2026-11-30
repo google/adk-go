@@ -17,6 +17,7 @@ package context
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -62,7 +63,7 @@ func TestWithContext(t *testing.T) {
 	if got.Value(key) != val {
 		t.Errorf("WithContext() did not update context")
 	}
-	if diff := cmp.Diff(inv, got, cmp.AllowUnexported(InvocationContext{}), cmpopts.IgnoreFields(InvocationContext{}, "Context")); diff != "" {
+	if diff := cmp.Diff(inv, got, cmp.AllowUnexported(InvocationContext{}), cmpopts.IgnoreFields(InvocationContext{}, "Context", "liveHandleMu")); diff != "" {
 		t.Errorf("WithContext() mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -114,5 +115,36 @@ func TestInvocationContext_LiveSessionResumptionHandle(t *testing.T) {
 	iCtx.SetLiveSessionResumptionHandle("test-handle")
 	if iCtx.LiveSessionResumptionHandle() != "test-handle" {
 		t.Errorf("expected test-handle, got %q", iCtx.LiveSessionResumptionHandle())
+	}
+}
+
+func TestInvocationContextClonesLiveHandleWhileUpdating(t *testing.T) {
+	ctx := t.Context()
+	inv := NewInvocationContext(ctx, InvocationContextParams{LiveSessionResumptionHandle: "initial"}).(*InvocationContext)
+	var group sync.WaitGroup
+	group.Go(func() {
+		for range 100 {
+			inv.SetLiveSessionResumptionHandle("updated")
+		}
+	})
+	for range 100 {
+		if got := inv.LiveSessionResumptionHandle(); got != "initial" && got != "updated" {
+			t.Error("invalid handle during publication")
+		}
+		snapshots := []agent.InvocationContext{
+			inv.WithContext(ctx),
+			inv.WithICDelta(&agent.InvocationContextDelta{Context: &ctx}),
+		}
+		for _, snapshot := range snapshots {
+			child := snapshot.(*InvocationContext)
+			if got := child.LiveSessionResumptionHandle(); got != "initial" && got != "updated" {
+				t.Error("copy did not capture the invocation's handle")
+			}
+			child.SetLiveSessionResumptionHandle("child")
+		}
+	}
+	group.Wait()
+	if got := inv.LiveSessionResumptionHandle(); got != "updated" {
+		t.Error("changing a copied context's handle affected the original invocation")
 	}
 }

@@ -17,6 +17,7 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -661,7 +662,7 @@ func TestModel_NoSideEffects(t *testing.T) {
 }
 
 func TestModel_ConnectPreservesLiveSetup(t *testing.T) {
-	frames := make(chan []byte, 2)
+	frames := make(chan []byte, 3)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var upgrader websocket.Upgrader
 		socket, err := upgrader.Upgrade(w, r, nil)
@@ -725,6 +726,127 @@ func TestModel_ConnectPreservesLiveSetup(t *testing.T) {
 	}
 	if req.LiveConnectConfig.SystemInstruction != nil || len(req.LiveConnectConfig.Tools) != 0 {
 		t.Error("Connect modified the caller's live config")
+	}
+
+	// Generation options alone must not clear settings supplied explicitly in
+	// the live config. This must send the same frame as the request above.
+	req.LiveConnectConfig = &legacyConfig
+	req.Config = &genai.GenerateContentConfig{Temperature: new(float32)}
+	conn, err = llm.(model.LiveConnector).Connect(ctx, req)
+	if err != nil {
+		t.Fatalf("model Connect with live-only tools and instruction failed: %v", err)
+	}
+	_ = conn.Close()
+	if got := <-frames; !cmp.Equal(got, want) {
+		t.Error("generation options changed explicit live tools or system instruction")
+	}
+}
+
+func TestModel_ConnectRejectsMissingInputs(t *testing.T) {
+	client, err := genai.NewClient(t.Context(), &genai.ClientConfig{
+		Backend: genai.BackendGeminiAPI, APIKey: "unused",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		llm  *geminiModel
+		req  *model.LLMRequest
+	}{
+		{name: "nil model", req: &model.LLMRequest{}},
+		{name: "nil client", llm: &geminiModel{}, req: &model.LLMRequest{}},
+		{name: "nil live client", llm: &geminiModel{client: &genai.Client{}}, req: &model.LLMRequest{}},
+		{name: "nil request", llm: &geminiModel{client: client}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var connector model.LiveConnector = tc.llm
+			conn, err := connector.Connect(t.Context(), tc.req)
+			if conn != nil || err == nil {
+				t.Errorf("Connect = connection %t, error %v; want nil connection and an error", conn != nil, err)
+			}
+		})
+	}
+}
+
+func TestModel_ConnectCancellation(t *testing.T) {
+	for _, duringSetup := range []bool{false, true} {
+		name := "before dial"
+		if duringSetup {
+			name = "during setup"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reachedServer := make(chan struct{}, 1)
+			socketClosed := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reachedServer <- struct{}{}
+				if !duringSetup {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				var upgrader websocket.Upgrader
+				socket, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					t.Error("upgrading the live test socket failed")
+					return
+				}
+				defer func() { _ = socket.Close() }()
+				if err := socket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+					t.Error("setting the live socket deadline failed")
+					return
+				}
+				if _, _, err := socket.ReadMessage(); err != nil {
+					t.Error("reading the live setup frame failed")
+					return
+				}
+				cancel() // The SDK will still finish the setup handshake.
+				if err := socket.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
+					t.Error("writing live setup completion failed")
+					return
+				}
+				_, _, err = socket.ReadMessage()
+				socketClosed <- err
+			}))
+			defer server.Close()
+
+			llm, err := NewModel(t.Context(), "gemini-live-test", &genai.ClientConfig{
+				Backend:     genai.BackendGeminiAPI,
+				APIKey:      "fakekey",
+				HTTPOptions: genai.HTTPOptions{BaseURL: strings.Replace(server.URL, "http://", "ws://", 1)},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !duringSetup {
+				cancel()
+			}
+			conn, err := llm.(model.LiveConnector).Connect(ctx, &model.LLMRequest{})
+			if conn != nil {
+				_ = conn.Close()
+				t.Error("Connect returned a connection despite cancellation")
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("Connect error = %v, want context canceled", err)
+			}
+			if !duringSetup {
+				select {
+				case <-reachedServer:
+					t.Error("an already canceled Connect reached the server")
+				default:
+				}
+				return
+			}
+			select {
+			case err := <-socketClosed:
+				if ne, ok := errors.AsType[net.Error](err); err == nil || (ok && ne.Timeout()) {
+					t.Errorf("the canceled connection was not closed: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Error("the server did not observe the canceled connection close")
+			}
+		})
 	}
 }
 

@@ -16,6 +16,7 @@ package context
 
 import (
 	"context"
+	"sync"
 
 	"google.golang.org/genai"
 
@@ -59,6 +60,8 @@ type InvocationContext struct {
 	adkcontext.Marker
 
 	params InvocationContextParams
+	// Guards only params.LiveSessionResumptionHandle, which can be read during live teardown.
+	liveHandleMu sync.RWMutex
 }
 
 func (c *InvocationContext) Artifacts() agent.Artifacts {
@@ -108,19 +111,23 @@ func (c *InvocationContext) Ended() bool {
 // LiveSessionResumptionHandle returns the active live session's resumption handle.
 // This handle is used to reconnect and resume a bidirectional streaming session with the model.
 func (c *InvocationContext) LiveSessionResumptionHandle() string {
+	c.liveHandleMu.RLock()
+	defer c.liveHandleMu.RUnlock()
 	return c.params.LiveSessionResumptionHandle
 }
 
 // SetLiveSessionResumptionHandle stores the latest resumption handle received from the model.
 // This allows subsequent reconnection attempts in the live loop to resume the same session state.
 func (c *InvocationContext) SetLiveSessionResumptionHandle(handle string) {
+	c.liveHandleMu.Lock()
+	defer c.liveHandleMu.Unlock()
 	c.params.LiveSessionResumptionHandle = handle
 }
 
 func (c *InvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
-	newCtx := *c
+	newCtx := c.clone()
 	newCtx.Context = ctx
-	return &newCtx
+	return newCtx
 }
 
 // Value implements context.Context. It returns this invocation's [agent.Identity]
@@ -167,7 +174,7 @@ func (c *InvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.I
 	if d == nil {
 		return c
 	}
-	res := *c
+	res := c.clone()
 	if d.UserContent != nil {
 		res.params.UserContent = *d.UserContent
 	}
@@ -184,7 +191,13 @@ func (c *InvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.I
 		res.params.IsolationScope = *d.IsolationScope
 	}
 
-	return &res
+	return res
+}
+
+func (c *InvocationContext) clone() *InvocationContext {
+	c.liveHandleMu.RLock()
+	defer c.liveHandleMu.RUnlock()
+	return &InvocationContext{Context: c.Context, params: c.params}
 }
 
 // Asserted rather than left to the [adkcontext.Marker] embed: a type whose only

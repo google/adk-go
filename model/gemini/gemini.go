@@ -61,6 +61,7 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -497,6 +498,9 @@ func (m *geminiModel) GetGoogleLLMVariant() genai.Backend {
 }
 
 func (m *geminiModel) Connect(ctx context.Context, req *model.LLMRequest) (model.LiveConnection, error) {
+	if m == nil {
+		return nil, errors.New("Gemini model is nil")
+	}
 	return googlellm.ConnectLive(ctx, m.client, m.name, req)
 }
 
