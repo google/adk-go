@@ -51,7 +51,7 @@ type Frontmatter struct {
 
 // frontmatterYAML keeps the public Frontmatter representation stable while
 // accepting both the specification's scalar allowed-tools value and the YAML
-// sequence accepted by earlier ADK Go releases. allowed_tools is read only when
+// sequence form. allowed_tools is read only when
 // no allowed-tools key is decoded, as adk-python's Frontmatter does: an
 // allowed-tools key with a null value still shadows allowed_tools, and an
 // allowed_tools value next to an allowed-tools key is neither read nor
