@@ -53,19 +53,36 @@ func listSkills(ctx agent.Context, _ ListSkillsArgs, source skill.Source) (*List
 	return &ListSkillsResult{SkillsXML: SkillsToXML(skills)}, nil
 }
 
+// SkillsToXML formats the skills catalog that list_skills returns and the
+// toolset puts into the system instruction: an <available_skills> element
+// holding, for each frontmatter in order, a <skill> element with its name and
+// description. With no frontmatters it returns
+// "<available_skills>\n</available_skills>". Names and descriptions are
+// HTML-escaped, with ' written as &#x27; and " as &quot;.
 func SkillsToXML(frontmatters []*skill.Frontmatter) string {
 	var sb strings.Builder
 	sb.WriteString("<available_skills>\n")
 	for _, fm := range frontmatters {
 		sb.WriteString("<skill>\n")
 		sb.WriteString("<name>\n")
-		sb.WriteString(html.EscapeString(fm.Name))
+		sb.WriteString(escapeCatalogText(fm.Name))
 		sb.WriteString("\n</name>\n")
 		sb.WriteString("<description>\n")
-		sb.WriteString(html.EscapeString(fm.Description))
+		sb.WriteString(escapeCatalogText(fm.Description))
 		sb.WriteString("\n</description>\n")
 		sb.WriteString("</skill>\n")
 	}
 	sb.WriteString("</available_skills>")
 	return sb.String()
+}
+
+// catalogQuoteEntities rewrites the quote references of html.EscapeString
+// into &#x27; and &quot;. Any "&#39;" or "&#34;" present in the
+// input was already escaped to "&amp;#39;" or "&amp;#34;", so only the quotes
+// html.EscapeString produced are rewritten.
+var catalogQuoteEntities = strings.NewReplacer("&#39;", "&#x27;", "&#34;", "&quot;")
+
+// escapeCatalogText HTML-escapes s for the skills catalog.
+func escapeCatalogText(s string) string {
+	return catalogQuoteEntities.Replace(html.EscapeString(s))
 }
