@@ -22,6 +22,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/codeexecutor"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -76,6 +77,8 @@ type State struct {
 
 	OutputKey      string
 	OutputArtifact string
+
+	CodeExecutor codeexecutor.CodeExecutor
 
 	// LiveModeInjection guards the single live-mode tool injection an agent
 	// receives. Its lifetime follows the agent rather than a global cache.
