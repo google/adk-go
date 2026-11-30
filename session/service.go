@@ -44,14 +44,40 @@ var ErrNotFound = errors.New("session not found")
 // Service is a session storage service.
 //
 // It provides a set of methods for managing sessions and events.
+//
+// A session is identified by its app name, user ID and session ID together:
+// sessions with one session ID under two users, or two apps, are two
+// sessions. An empty app name is an error. An empty user ID names the user
+// "", a user like any other, in every implementation in this module except
+// session/vertexai, whose Create, Get and Delete return an error for it
+// because Agent Engine requires a user ID.
+//
+// How a session ID is normalized depends on the implementation, and the
+// documentation of each says what it does. [InMemoryService] strips
+// surrounding white space. session/database keeps the ID as given.
 type Service interface {
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
+	// Get returns the session the request names.
+	//
+	// When storage holds no such session, including for an empty
+	// GetRequest.SessionID and for a session of another user, Get returns an
+	// error wrapping [ErrNotFound]. session/vertexai rejects an empty session
+	// ID as invalid instead, with an error that does not wrap ErrNotFound.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
 	// List returns the sessions that match the request, ordered by last update
 	// time ascending, so the last session is the most recently active one.
 	// Sessions with equal update times are ordered by user ID, then by session
 	// ID.
+	//
+	// A request with an empty [ListRequest.UserID] lists the sessions of every
+	// user of the app, unless [ListRequest.FilterEmptyUserID] is true, in which
+	// case it lists only the sessions of the user "".
 	List(context.Context, *ListRequest) (*ListResponse, error)
+	// Delete removes the session the request names, with its events. App and
+	// user state stay. Deleting a session that does not exist, including for
+	// an empty DeleteRequest.SessionID and a session of another user, does
+	// nothing and returns nil. session/vertexai rejects an empty session ID
+	// as invalid instead.
 	Delete(context.Context, *DeleteRequest) error
 	// AppendEvent is used to append an event to a session, and remove temporary state keys from the event.
 	//
@@ -82,6 +108,13 @@ type Service interface {
 }
 
 // InMemoryService returns an in-memory implementation of the session service.
+//
+// An empty app name is an error, and an empty user ID is the user "". Create,
+// Get and Delete strip surrounding white space from the session ID, removing
+// Unicode white space and U+001C to U+001F, and use the stripped ID: Create
+// generates an ID when the stripped one is empty. Get and Delete look an ID
+// that is empty after stripping up like any other, so Get returns an error
+// wrapping [ErrNotFound] and Delete returns nil.
 func InMemoryService() Service {
 	return &inMemoryService{
 		appState:  make(map[string]stateMap),
@@ -132,7 +165,13 @@ type GetResponse struct {
 // ListRequest represents a request to list sessions.
 type ListRequest struct {
 	AppName string
-	UserID  string
+	// UserID selects the user whose sessions are listed. An empty UserID lists
+	// the sessions of every user of AppName, unless FilterEmptyUserID is true.
+	UserID string
+	// FilterEmptyUserID makes an empty UserID name the user "": List returns
+	// only the sessions whose user ID is "". It has no effect when UserID is
+	// not empty. Optional: if false, an empty UserID lists every user.
+	FilterEmptyUserID bool
 }
 
 // ListResponse represents a response from [Service.List].

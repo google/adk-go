@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"rsc.io/omap"
 	"rsc.io/ordered"
@@ -43,12 +44,15 @@ type inMemoryService struct {
 	appState  map[string]stateMap
 }
 
+// Create stores a new session. The user ID "" is a user like any other. The
+// session ID is stripped of surrounding whitespace, and an ID that is empty
+// after stripping is generated.
 func (s *inMemoryService) Create(ctx context.Context, req *CreateRequest) (*CreateResponse, error) {
-	if req.AppName == "" || req.UserID == "" {
-		return nil, fmt.Errorf("app_name and user_id are required, got app_name: %q, user_id: %q", req.AppName, req.UserID)
+	if req.AppName == "" {
+		return nil, fmt.Errorf("app_name is required, got app_name: %q", req.AppName)
 	}
 
-	sessionID := req.SessionID
+	sessionID := stripSessionID(req.SessionID)
 	if sessionID == "" {
 		sessionID = platform.NewUUID(ctx)
 	}
@@ -64,7 +68,7 @@ func (s *inMemoryService) Create(ctx context.Context, req *CreateRequest) (*Crea
 	defer s.mu.Unlock()
 
 	if _, ok := s.sessions.Get(encodedKey); ok {
-		return nil, fmt.Errorf("session %s already exists", req.SessionID)
+		return nil, fmt.Errorf("session %s already exists", sessionID)
 	}
 
 	state := req.State
@@ -92,10 +96,13 @@ func (s *inMemoryService) Create(ctx context.Context, req *CreateRequest) (*Crea
 	}, nil
 }
 
+// Get returns a copy of the stored session. The session ID is stripped of
+// surrounding whitespace, and one that is empty after stripping names no
+// session, so Get reports it as not found.
 func (s *inMemoryService) Get(ctx context.Context, req *GetRequest) (*GetResponse, error) {
-	appName, userID, sessionID := req.AppName, req.UserID, req.SessionID
-	if appName == "" || userID == "" || sessionID == "" {
-		return nil, fmt.Errorf("app_name, user_id, session_id are required, got app_name: %q, user_id: %q, session_id: %q", appName, userID, sessionID)
+	appName, userID, sessionID := req.AppName, req.UserID, stripSessionID(req.SessionID)
+	if appName == "" {
+		return nil, fmt.Errorf("app_name is required, got app_name: %q", appName)
 	}
 
 	s.mu.RLock()
@@ -156,10 +163,13 @@ func (s *inMemoryService) List(ctx context.Context, req *ListRequest) (*ListResp
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	// An empty userID lists every user unless FilterEmptyUserID makes it name
+	// the user "".
+	allUsers := userID == "" && !req.FilterEmptyUserID
 	lo := id{appName: appName, userID: userID}.Encode()
 
 	var hi string
-	if userID == "" {
+	if allUsers {
 		hi = id{appName: appName + "\x00"}.Encode()
 	} else {
 		hi = id{appName: appName, userID: userID + "\x00"}.Encode()
@@ -195,10 +205,13 @@ func compareByLastUpdate(a, b Session) int {
 	)
 }
 
+// Delete removes the stored session. The session ID is stripped of surrounding
+// whitespace; deleting a session that does not exist, including one whose ID is
+// empty after stripping, does nothing and returns nil.
 func (s *inMemoryService) Delete(ctx context.Context, req *DeleteRequest) error {
-	appName, userID, sessionID := req.AppName, req.UserID, req.SessionID
-	if appName == "" || userID == "" || sessionID == "" {
-		return fmt.Errorf("app_name, user_id, session_id are required, got app_name: %q, user_id: %q, session_id: %q", appName, userID, sessionID)
+	appName, userID, sessionID := req.AppName, req.UserID, stripSessionID(req.SessionID)
+	if appName == "" {
+		return fmt.Errorf("app_name is required, got app_name: %q", appName)
 	}
 
 	s.mu.Lock()
@@ -528,6 +541,14 @@ func copySessionWithoutStateAndEvents(sess *session) *session {
 		},
 		updatedAt: sess.updatedAt,
 	}
+}
+
+// stripSessionID removes Unicode white space and U+001C to U+001F, which
+// strings.TrimSpace keeps, from both ends of id.
+func stripSessionID(id string) string {
+	return strings.TrimFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+	})
 }
 
 var _ Service = (*inMemoryService)(nil)

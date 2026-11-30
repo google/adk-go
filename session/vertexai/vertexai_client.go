@@ -230,7 +230,7 @@ func (c *vertexAiClient) listSessions(ctx context.Context, req *session.ListRequ
 	rpcReq := &aiplatformpb.ListSessionsRequest{
 		Parent: vertexaiutil.AgentEngineResource(&aeData),
 	}
-	if req.UserID != "" {
+	if req.UserID != "" || req.FilterEmptyUserID {
 		rpcReq.Filter = "userId=" + quoteFilterLiteral(req.UserID)
 	}
 	it := c.rpcClient.ListSessions(ctx, rpcReq)

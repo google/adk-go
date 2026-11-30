@@ -49,6 +49,8 @@ type fakeSessions struct {
 	// listEvents counts ListEvents RPCs, so a test can tell whether Get read
 	// the session's events.
 	listEvents atomic.Int32
+	// listFilter is the filter of the last ListSessions RPC.
+	listFilter atomic.Pointer[string]
 }
 
 func (f *fakeSessions) GetSession(_ context.Context, req *aiplatformpb.GetSessionRequest) (*aiplatformpb.Session, error) {
@@ -89,6 +91,13 @@ func (f *fakeSessions) AppendEvent(_ context.Context, req *aiplatformpb.AppendEv
 	default:
 		return nil, status.Errorf(codes.NotFound, "Session %s not found.", req.GetName())
 	}
+}
+
+// ListSessions records the request's filter and lists no session.
+func (f *fakeSessions) ListSessions(_ context.Context, req *aiplatformpb.ListSessionsRequest) (*aiplatformpb.ListSessionsResponse, error) {
+	filter := req.GetFilter()
+	f.listFilter.Store(&filter)
+	return &aiplatformpb.ListSessionsResponse{}, nil
 }
 
 func (f *fakeSessions) DeleteSession(_ context.Context, req *aiplatformpb.DeleteSessionRequest) (*longrunningpb.Operation, error) {

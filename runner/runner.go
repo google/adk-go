@@ -636,8 +636,9 @@ func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID strin
 	if err == nil {
 		return getResp.Session, nil
 	}
-	// Services reject an empty ID in Get with a validation error, not
-	// ErrNotFound. Create generates an ID for it.
+	// The in-memory and database services report an empty ID as
+	// ErrNotFound; others, Vertex AI among them, reject it with a validation
+	// error. Create generates an ID for it either way.
 	if !r.autoCreateSession || (sessionID != "" && !errors.Is(err, session.ErrNotFound)) {
 		return nil, err
 	}
