@@ -655,6 +655,18 @@ func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID strin
 // Run runs the agent for the given user input, yielding events from agents.
 // For each user message it finds the proper agent within an agent tree to
 // continue the conversation within the session.
+//
+// A caller that breaks from the range loop at a non-partial event leaves
+// that event stored in the session. The yield of the node that produced the
+// event returns false, so a node that returns when its yield returns false,
+// as every node and agent in adk-go does, does not go on: an LlmAgent, or an
+// LlmAgent in a graph workflow, does not start the tools that the event's
+// function call names. A custom node that ignores the result of its yield
+// goes on. Run returns after every node it started has ended. A partial
+// event is not stored and is not waited for, so the node that produced it
+// keeps going until its next event or until it sees that its context is
+// done. A branch of a parallel agent (package parallelagent) may still start
+// the tool that the function call of the event it produced names.
 func (r *Runner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
 	return telemetry.InstrumentInvocation(ctx, r.rootAgent, sessionID, func(ctx context.Context) iter.Seq2[*session.Event, error] {
 		return r.run(ctx, userID, sessionID, msg, cfg, opts...)
