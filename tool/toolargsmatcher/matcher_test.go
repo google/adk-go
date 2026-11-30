@@ -28,6 +28,12 @@ import (
 	"google.golang.org/adk/v2/tool/toolargsmatcher"
 )
 
+type (
+	definedBool   bool
+	definedInt    int
+	definedString string
+)
+
 func TestValuesEqual(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -35,9 +41,29 @@ func TestValuesEqual(t *testing.T) {
 		want             bool
 	}{
 		{"int and float", 1, 1.0, true},
+		{"int8 and float", int8(1), 1.0, true},
+		{"int16 and float", int16(1), 1.0, true},
+		{"int32 and float", int32(1), 1.0, true},
 		{"int64 and float", int64(1), 1.0, true},
+		{"uint and float", uint(1), 1.0, true},
 		{"uint8 and float", uint8(1), 1.0, true},
+		{"uint16 and float", uint16(1), 1.0, true},
+		{"uint32 and float", uint32(1), 1.0, true},
+		{"uint64 and float", uint64(1), 1.0, true},
+		{"float32 and float64", float32(1.5), 1.5, true},
 		{"json.Number and int", json.Number("1.0"), 1, true},
+		{"json.Number decimal and float64", json.Number("0.1"), 0.1, true},
+		{"json.Number price and float64", json.Number("19.99"), 19.99, true},
+		{"json.Number large int", json.Number("9007199254740993"), int64(9007199254740993), true},
+		{"json.Number large int vs float64", json.Number("9007199254740993"), 9007199254740992.0, false},
+		{"invalid json.Number vs zero", json.Number("abc"), 0, false},
+		{"invalid json.Number vs string", json.Number("abc"), "abc", false},
+		{"invalid json.Number vs itself", json.Number("abc"), json.Number("abc"), false},
+		{"defined bool", definedBool(true), true, true},
+		{"defined int", definedInt(5), 5.0, true},
+		{"time.Duration and int", time.Duration(5), 5, true},
+		{"defined string", definedString("a"), "a", true},
+		{"defined string slice", []definedString{"a"}, []string{"a"}, true},
 		{"nil and nil", nil, nil, true},
 		{"strings", "a", "a", true},
 		{"slices", []any{1.0, "b"}, []any{1, "b"}, true},
@@ -49,8 +75,12 @@ func TestValuesEqual(t *testing.T) {
 		{"NaN", math.NaN(), math.NaN(), false},
 		{"case differs", "a", "A", false},
 		{"slice lengths", []any{1}, []any{1, 2}, false},
+		{"slice vs scalar", []any{1}, 5, false},
+		{"slice vs string", []any{97}, "a", false},
 		{"missing key is not nil", map[string]any{"a": nil}, map[string]any{"b": nil}, false},
+		{"typed map missing key", map[string]string{"a": "x"}, map[string]string{"b": "x"}, false},
 		{"map lengths", map[string]any{"a": 1}, map[string]any{"a": 1, "b": 2}, false},
+		{"string-keyed map vs int-keyed map", map[string]any{"1": 1}, map[int]any{1: 1}, false},
 		{"large integer", int64(9007199254740993), 9007199254740992.0, false},
 		{"slice elements differ", []any{1, 2}, []any{1, 3}, false},
 		{"typed slice elements differ", []int{1, 2}, []int{1, 3}, false},
@@ -112,8 +142,15 @@ func TestCasefold_FullFoldingAndTrimmedWhitespace(t *testing.T) {
 	}{
 		{"  Hello ", "hello", true},
 		{"Straße", "STRASSE", true},
+		{"ᏣᎳᎩ", "ꮳꮃꭹ", true},
+		{"Ꮳꮃꭹ", "ꮳꮃꭹ", true},
+		{"\xff", "\xfe", false},
+		{"\xff", "\ufffd", false},
+		{"\xffᏣ", "\xffꮳ", true},
+		{"\xffᏣ", "\xfeꮳ", false},
 		{"\x1chello\x1f", "hello", true},
 		{"\u00a0a\u3000", "A", true},
+		{definedString("  Hello "), "hello", true},
 		{1, 1.0, true},
 		{"a", "b", false},
 		{"x", 1, false},
@@ -139,6 +176,10 @@ func TestNumeric_Match(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pow53, err := toolargsmatcher.NewNumeric(float64(1 << 53))
+	if err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name             string
 		m                toolargsmatcher.ArgMatcher
@@ -148,7 +189,12 @@ func TestNumeric_Match(t *testing.T) {
 		{"within tolerance", half, 1, 1.5, true},
 		{"outside tolerance", half, 1, 1.6, false},
 		{"int64", half, 1, int64(1), true},
+		{"defined int", half, definedInt(1), 1.4, true},
 		{"zero tolerance", zero, 1, 1.0, true},
+		{"zero tolerance json.Number decimal", zero, json.Number("0.1"), 0.1, true},
+		{"zero tolerance large int differs by one", zero, int64(1<<53 + 1), int64(1 << 53), false},
+		{"exact diff exceeds float64 tolerance", pow53, int64(1<<53 + 1), int64(0), false},
+		{"exact diff equals float64 tolerance", pow53, int64(1 << 53), int64(0), true},
 		{"booleans", half, true, true, false},
 		{"strings", half, "1", "1", false},
 		{"nil", half, 1, nil, false},
@@ -182,6 +228,7 @@ func TestContains_SubstringAndEqualityFallback(t *testing.T) {
 		want             bool
 	}{
 		{"york", "new york city", true},
+		{definedString("york"), "new york city", true},
 		{"", "abc", true},
 		{1, 1.0, true},
 		{"New", "new york", false},
@@ -429,5 +476,148 @@ func TestNewMatchResult(t *testing.T) {
 	}
 	if got, want := toolargsmatcher.NewMatchResult(false, ""), (toolargsmatcher.MatchResult{}); got != want {
 		t.Errorf("NewMatchResult(false) = %+v, want %+v", got, want)
+	}
+}
+
+func TestToolArgsMatcher_DeterministicErrorPropagates(t *testing.T) {
+	errBoom := errors.New("boom")
+	m := toolargsmatcher.ToolArgsMatcher{
+		DefaultMatcher: funcMatcher{
+			deterministic: true,
+			fn: func(context.Context, string, string, any, any) (toolargsmatcher.MatchResult, error) {
+				return toolargsmatcher.MatchResult{}, errBoom
+			},
+		},
+	}
+	got, err := m.Match(t.Context(), "tool", map[string]any{"a": 1}, map[string]any{"a": 1}, false)
+	if !errors.Is(err, errBoom) || got.Matched || got.PerArg != nil {
+		t.Errorf("Match() = %+v, %v; want zero result and errBoom", got, err)
+	}
+}
+
+func TestToolArgsMatcher_ScoreIsDeterministicAcrossRuns(t *testing.T) {
+	scores := map[string]float64{"a": 0.1, "b": 0.2, "c": 0.3}
+	m := toolargsmatcher.ToolArgsMatcher{
+		DefaultMatcher: funcMatcher{
+			deterministic: true,
+			fn: func(_ context.Context, _, argName string, _, _ any) (toolargsmatcher.MatchResult, error) {
+				return toolargsmatcher.MatchResult{Matched: true, Score: scores[argName]}, nil
+			},
+		},
+	}
+	args := map[string]any{"a": 1, "b": 1, "c": 1}
+	first, err := m.Match(t.Context(), "tool", args, args, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 200 {
+		got, err := m.Match(t.Context(), "tool", args, args, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Score != first.Score {
+			t.Fatalf("Match().Score varied across identical calls: got %.17g, want %.17g", got.Score, first.Score)
+		}
+	}
+}
+
+func TestValuesEqual_SelfReferentialValues(t *testing.T) {
+	a := make([]any, 1)
+	a[0] = a
+	b := make([]any, 1)
+	b[0] = b
+	if !toolargsmatcher.ValuesEqual(a, b) {
+		t.Errorf("ValuesEqual(cyclic slice a, cyclic slice b) = false, want true")
+	}
+
+	c := []any{nil, 1}
+	c[0] = c
+	d := []any{nil, 2}
+	d[0] = d
+	if toolargsmatcher.ValuesEqual(c, d) {
+		t.Errorf("ValuesEqual(cyclic slice c, different cyclic slice d) = true, want false")
+	}
+
+	m1 := map[string]any{}
+	m1["self"] = m1
+	m2 := map[string]any{}
+	m2["self"] = m2
+	if !toolargsmatcher.ValuesEqual(m1, m2) {
+		t.Errorf("ValuesEqual(cyclic map m1, cyclic map m2) = false, want true")
+	}
+
+	type node map[string]any
+	n1 := node{}
+	n1["self"] = n1
+	if !toolargsmatcher.ValuesEqual(n1, m2) {
+		t.Errorf("ValuesEqual(cyclic typed map n1, cyclic map m2) = false, want true")
+	}
+
+	s := make([]any, 1)
+	arr := [1]any{s}
+	s[0] = arr
+	if !toolargsmatcher.ValuesEqual(arr, s) {
+		t.Errorf("ValuesEqual(out-of-phase array, cyclic slice) = false, want true")
+	}
+	if !toolargsmatcher.ValuesEqual(s, arr) {
+		t.Errorf("ValuesEqual(cyclic slice, out-of-phase array) = false, want true")
+	}
+
+	sDiff := make([]any, 2)
+	arrDiff := [2]any{sDiff, 1}
+	sDiff[0] = arrDiff
+	sDiff[1] = 2
+	if toolargsmatcher.ValuesEqual(arrDiff, sDiff) {
+		t.Errorf("ValuesEqual(unequal out-of-phase array, cyclic slice) = true, want false")
+	}
+
+	var grid [1][2]any
+	grid[0] = [2]any{[2]any{"A", "B"}, "C"}
+	sOuter := grid[:]
+	sInner := grid[0][:]
+	rhs := []any{[2]any{[2]any{"A", "B"}, "C"}, "C"}
+	if toolargsmatcher.ValuesEqual([]any{sOuter, sInner}, []any{rhs[:1], rhs}) {
+		t.Errorf("ValuesEqual(aliased backing slices of different types) = true, want false")
+	}
+}
+
+func TestToolArgsMatcher_NonDeterministicPanicReturnsErrorAndCancelsSiblings(t *testing.T) {
+	block := make(chan struct{})
+	var canceled, exited atomic.Int32
+	nonDet := funcMatcher{
+		deterministic: false,
+		fn: func(ctx context.Context, _, argName string, _, _ any) (toolargsmatcher.MatchResult, error) {
+			defer exited.Add(1)
+			if argName == "a" {
+				panic("matcher crashed")
+			}
+			select {
+			case <-ctx.Done():
+				canceled.Add(1)
+				return toolargsmatcher.MatchResult{}, ctx.Err()
+			case <-block:
+				return toolargsmatcher.NewMatchResult(true, ""), nil
+			}
+		},
+	}
+	m := toolargsmatcher.ToolArgsMatcher{DefaultMatcher: nonDet}
+	done := make(chan struct{})
+	var got toolargsmatcher.ToolMatchResult
+	var err error
+	go func() {
+		defer close(done)
+		got, err = m.Match(t.Context(), "tool", map[string]any{"a": "x", "b": "x"}, map[string]any{"a": "y", "b": "y"}, false)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(block)
+		t.Fatal("Match() did not return after a sibling panicked")
+	}
+	if err == nil || got.PerArg != nil || got.Matched {
+		t.Errorf("Match() = %+v, %v; want zero result and non-nil error", got, err)
+	}
+	if canceled.Load() != 1 || exited.Load() != 2 {
+		t.Errorf("canceled, exited = %d, %d; want 1, 2", canceled.Load(), exited.Load())
 	}
 }

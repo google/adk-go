@@ -23,9 +23,11 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/cases"
 )
@@ -109,9 +111,12 @@ type ArgMatcher interface {
 // values.
 //
 // Untyped nil equals only nil. A bool equals only a bool, so true never
-// equals 1. Numbers of any Go integer or float type, and json.Number, compare
-// by exact numeric value: 1 equals 1.0, +Inf equals +Inf, and NaN equals
-// nothing. Strings compare byte for byte. Slices and arrays, including typed
+// equals 1. Numbers of any Go integer or float type compare by exact numeric
+// value: 1 equals 1.0, +Inf equals +Inf, and NaN equals nothing. A json.Number
+// integer compares by exact value; a json.Number with a decimal point or
+// exponent is parsed as a float64 so it matches the same JSON number decoded as
+// float64. Strings compare byte for byte. Defined bool, numeric and string
+// types compare by their underlying kind. Slices and arrays, including typed
 // ones such as []string, compare element by element, and maps with string
 // keys, including typed ones such as map[string]string, compare entry by
 // entry; both must have equal lengths. Any other type, such as a struct or a
@@ -119,41 +124,138 @@ type ArgMatcher interface {
 //
 // EXPERIMENTAL: ValuesEqual is experimental; its API and behavior may change or be removed in a later version.
 func ValuesEqual(expected, actual any) bool {
+	return valuesEqual(expected, actual, sidePos{}, sidePos{}, nil)
+}
+
+// sidePos identifies a container position for cycle detection: a slice or map
+// pointer and type, or an array reached from one via a path of indices or map
+// keys.
+type sidePos struct {
+	ptr     uintptr
+	rootTyp reflect.Type
+	typ     reflect.Type
+	n       int
+	path    string
+}
+
+type visit struct {
+	left, right sidePos
+}
+
+func markVisited(visited map[visit]bool, left, right sidePos) (map[visit]bool, bool) {
+	key := visit{left: left, right: right}
+	if visited[key] {
+		return visited, true
+	}
+	if visited == nil {
+		visited = make(map[visit]bool)
+	}
+	visited[key] = true
+	return visited, false
+}
+
+func arrayChildPos(parent sidePos, child any, idx int) sidePos {
+	if parent.ptr == 0 {
+		return sidePos{}
+	}
+	rv := reflect.ValueOf(child)
+	if rv.Kind() != reflect.Array {
+		return sidePos{}
+	}
+	return sidePos{
+		ptr:     parent.ptr,
+		rootTyp: parent.rootTyp,
+		typ:     rv.Type(),
+		n:       rv.Len(),
+		path:    parent.path + "[" + strconv.Itoa(idx) + "]",
+	}
+}
+
+func mapArrayChildPos(parent sidePos, child any, key string) sidePos {
+	if parent.ptr == 0 {
+		return sidePos{}
+	}
+	rv := reflect.ValueOf(child)
+	if rv.Kind() != reflect.Array {
+		return sidePos{}
+	}
+	return sidePos{
+		ptr:     parent.ptr,
+		rootTyp: parent.rootTyp,
+		typ:     rv.Type(),
+		n:       rv.Len(),
+		path:    "m:" + strconv.Quote(key),
+	}
+}
+
+func valuesEqual(expected, actual any, leftPos, rightPos sidePos, visited map[visit]bool) bool {
 	if expected == nil || actual == nil {
 		return expected == nil && actual == nil
 	}
-	if eb, ok := expected.(bool); ok {
-		ab, ok := actual.(bool)
+	if eb, ok := toBool(expected); ok {
+		ab, ok := toBool(actual)
 		return ok && eb == ab
 	}
 	if en, ok := toNumber(expected); ok {
 		an, ok := toNumber(actual)
 		return ok && en.equal(an)
 	}
-	if es, ok := expected.(string); ok {
-		as, ok := actual.(string)
+	if es, ok := toString(expected); ok {
+		as, ok := toString(actual)
 		return ok && es == as
 	}
 	switch e := expected.(type) {
 	case []any:
 		if a, ok := actual.([]any); ok {
-			return slices.EqualFunc(e, a, ValuesEqual)
+			return anySlicesEqual(e, a, visited)
 		}
 	case map[string]any:
 		if a, ok := actual.(map[string]any); ok {
-			return mapsEqual(e, a)
+			return mapsEqual(e, a, visited)
 		}
 	}
-	return reflectEqual(reflect.ValueOf(expected), reflect.ValueOf(actual))
+	return reflectEqual(reflect.ValueOf(expected), reflect.ValueOf(actual), leftPos, rightPos, visited)
 }
 
-func mapsEqual(e, a map[string]any) bool {
+func anySlicesEqual(e, a []any, visited map[visit]bool) bool {
 	if len(e) != len(a) {
 		return false
 	}
+	if len(e) == 0 {
+		return true
+	}
+	ev, av := reflect.ValueOf(e), reflect.ValueOf(a)
+	ePos := sidePos{ptr: ev.Pointer(), rootTyp: ev.Type(), typ: ev.Type(), n: len(e)}
+	aPos := sidePos{ptr: av.Pointer(), rootTyp: av.Type(), typ: av.Type(), n: len(a)}
+	visited, seen := markVisited(visited, ePos, aPos)
+	if seen {
+		return true
+	}
+	for i := range e {
+		if !valuesEqual(e[i], a[i], arrayChildPos(ePos, e[i], i), arrayChildPos(aPos, a[i], i), visited) {
+			return false
+		}
+	}
+	return true
+}
+
+func mapsEqual(e, a map[string]any, visited map[visit]bool) bool {
+	if len(e) != len(a) {
+		return false
+	}
+	if len(e) == 0 {
+		return true
+	}
+	ev, av := reflect.ValueOf(e), reflect.ValueOf(a)
+	ePos := sidePos{ptr: ev.Pointer(), rootTyp: ev.Type(), typ: ev.Type(), n: len(e)}
+	aPos := sidePos{ptr: av.Pointer(), rootTyp: av.Type(), typ: av.Type(), n: len(a)}
+	visited, seen := markVisited(visited, ePos, aPos)
+	if seen {
+		return true
+	}
 	for k, ev := range e {
 		av, ok := a[k]
-		if !ok || !ValuesEqual(ev, av) {
+		if !ok || !valuesEqual(ev, av, mapArrayChildPos(ePos, ev, k), mapArrayChildPos(aPos, av, k), visited) {
 			return false
 		}
 	}
@@ -162,7 +264,7 @@ func mapsEqual(e, a map[string]any) bool {
 
 // reflectEqual compares typed slices, arrays and string-keyed maps, such as
 // []string or map[string]int, element by element.
-func reflectEqual(e, a reflect.Value) bool {
+func reflectEqual(e, a reflect.Value, leftPos, rightPos sidePos, visited map[visit]bool) bool {
 	switch e.Kind() {
 	case reflect.Slice, reflect.Array:
 		if a.Kind() != reflect.Slice && a.Kind() != reflect.Array {
@@ -171,8 +273,27 @@ func reflectEqual(e, a reflect.Value) bool {
 		if e.Len() != a.Len() {
 			return false
 		}
+		if e.Len() == 0 {
+			return true
+		}
+		ePos := leftPos
+		if e.Kind() == reflect.Slice {
+			ePos = sidePos{ptr: e.Pointer(), rootTyp: e.Type(), typ: e.Type(), n: e.Len()}
+		}
+		aPos := rightPos
+		if a.Kind() == reflect.Slice {
+			aPos = sidePos{ptr: a.Pointer(), rootTyp: a.Type(), typ: a.Type(), n: a.Len()}
+		}
+		if ePos.ptr != 0 && aPos.ptr != 0 {
+			var seen bool
+			visited, seen = markVisited(visited, ePos, aPos)
+			if seen {
+				return true
+			}
+		}
 		for i := range e.Len() {
-			if !ValuesEqual(e.Index(i).Interface(), a.Index(i).Interface()) {
+			ei, ai := e.Index(i).Interface(), a.Index(i).Interface()
+			if !valuesEqual(ei, ai, arrayChildPos(ePos, ei, i), arrayChildPos(aPos, ai, i), visited) {
 				return false
 			}
 		}
@@ -184,16 +305,53 @@ func reflectEqual(e, a reflect.Value) bool {
 		if e.Len() != a.Len() {
 			return false
 		}
+		if e.Len() == 0 {
+			return true
+		}
+		ePos := sidePos{ptr: e.Pointer(), rootTyp: e.Type(), typ: e.Type(), n: e.Len()}
+		aPos := sidePos{ptr: a.Pointer(), rootTyp: a.Type(), typ: a.Type(), n: a.Len()}
+		visited, seen := markVisited(visited, ePos, aPos)
+		if seen {
+			return true
+		}
 		iter := e.MapRange()
 		for iter.Next() {
-			av := a.MapIndex(reflect.ValueOf(iter.Key().String()).Convert(a.Type().Key()))
-			if !av.IsValid() || !ValuesEqual(iter.Value().Interface(), av.Interface()) {
+			k := iter.Key().String()
+			av := a.MapIndex(reflect.ValueOf(k).Convert(a.Type().Key()))
+			if !av.IsValid() {
+				return false
+			}
+			ev, ai := iter.Value().Interface(), av.Interface()
+			if !valuesEqual(ev, ai, mapArrayChildPos(ePos, ev, k), mapArrayChildPos(aPos, ai, k), visited) {
 				return false
 			}
 		}
 		return true
 	}
 	return false
+}
+
+func toBool(v any) (bool, bool) {
+	if b, ok := v.(bool); ok {
+		return b, true
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.Bool {
+		return rv.Bool(), true
+	}
+	return false, false
+}
+
+func toString(v any) (string, bool) {
+	if s, ok := v.(string); ok {
+		return s, true
+	}
+	if _, ok := v.(json.Number); ok {
+		return "", false
+	}
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.String {
+		return rv.String(), true
+	}
+	return "", false
 }
 
 // number is a numeric value: an exact rational, or an infinity or NaN.
@@ -209,16 +367,8 @@ func (n number) equal(o number) bool {
 	return n.rat.Cmp(o.rat) == 0
 }
 
-func (n number) float() float64 {
-	if n.rat == nil {
-		return n.special
-	}
-	f, _ := n.rat.Float64()
-	return f
-}
-
-// toNumber converts a Go integer, float or json.Number to a number. It
-// reports false for every other type, booleans included.
+// toNumber converts a Go integer, float, defined numeric type or json.Number
+// to a number. It reports false for every other type, booleans included.
 func toNumber(v any) (number, bool) {
 	switch x := v.(type) {
 	case int:
@@ -246,13 +396,46 @@ func toNumber(v any) (number, bool) {
 	case float64:
 		return floatNumber(x), true
 	case json.Number:
-		r, ok := new(big.Rat).SetString(string(x))
-		if !ok {
-			return number{}, false
-		}
-		return number{rat: r}, true
+		return parseJSONNumber(string(x))
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return number{rat: new(big.Rat).SetInt64(rv.Int())}, true
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return number{rat: new(big.Rat).SetUint64(rv.Uint())}, true
+	case reflect.Float32, reflect.Float64:
+		return floatNumber(rv.Float()), true
 	}
 	return number{}, false
+}
+
+func parseJSONNumber(s string) (number, bool) {
+	if s == "" {
+		return number{}, false
+	}
+	hasFloat := false
+	for i := range len(s) {
+		switch c := s[i]; {
+		case c >= '0' && c <= '9', c == '+', c == '-':
+		case c == '.', c == 'e', c == 'E':
+			hasFloat = true
+		default:
+			return number{}, false
+		}
+	}
+	if hasFloat {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return number{}, false
+		}
+		return floatNumber(f), true
+	}
+	i, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return number{}, false
+	}
+	return number{rat: new(big.Rat).SetInt(i)}, true
 }
 
 func floatNumber(f float64) number {
@@ -277,8 +460,8 @@ type casefoldMatcher struct{}
 func (casefoldMatcher) Type() string          { return "casefold" }
 func (casefoldMatcher) IsDeterministic() bool { return true }
 func (casefoldMatcher) Match(_ context.Context, _, _ string, expected, actual any) (MatchResult, error) {
-	e, eok := expected.(string)
-	a, aok := actual.(string)
+	e, eok := toString(expected)
+	a, aok := toString(actual)
 	if eok && aok {
 		return NewMatchResult(foldString(e) == foldString(a), ""), nil
 	}
@@ -289,7 +472,46 @@ func (casefoldMatcher) Match(_ context.Context, _, _ string, expected, actual an
 // from both ends of s and applies Unicode full case folding. A cases.Caser is
 // stateful, so each call builds its own.
 func foldString(s string) string {
-	return cases.Fold().String(strings.TrimFunc(s, isSpaceOrSeparator))
+	folded := cases.Fold().String(strings.TrimFunc(s, isSpaceOrSeparator))
+	return foldCherokeeString(folded)
+}
+
+// foldCherokeeString maps lowercase Cherokee letters to their uppercase
+// case-fold targets while preserving invalid UTF-8 bytes verbatim.
+func foldCherokeeString(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		mapped := foldCherokee(r)
+		if mapped != r {
+			if b.Len() == 0 {
+				b.Grow(len(s))
+				b.WriteString(s[:i])
+			}
+			b.WriteRune(mapped)
+		} else if b.Len() > 0 {
+			b.WriteString(s[i : i+size])
+		}
+		i += size
+	}
+	if b.Len() == 0 {
+		return s
+	}
+	return b.String()
+}
+
+// foldCherokee maps lowercase Cherokee letters to their uppercase case-fold
+// targets because golang.org/x/text/cases.Fold swaps Cherokee case instead of
+// folding both cases together.
+func foldCherokee(r rune) rune {
+	switch {
+	case r >= 0x13F8 && r <= 0x13FD:
+		return r - 8
+	case r >= 0xAB70 && r <= 0xABBF:
+		return r - (0xAB70 - 0x13A0)
+	default:
+		return r
+	}
 }
 
 func isSpaceOrSeparator(r rune) bool {
@@ -301,8 +523,8 @@ type containsMatcher struct{}
 func (containsMatcher) Type() string          { return "contains" }
 func (containsMatcher) IsDeterministic() bool { return true }
 func (containsMatcher) Match(_ context.Context, _, _ string, expected, actual any) (MatchResult, error) {
-	e, eok := expected.(string)
-	a, aok := actual.(string)
+	e, eok := toString(expected)
+	a, aok := toString(actual)
 	if eok && aok {
 		return NewMatchResult(strings.Contains(a, e), ""), nil
 	}
@@ -331,10 +553,17 @@ func (m numericMatcher) Match(_ context.Context, _, _ string, expected, actual a
 		return NewMatchResult(false, ""), nil
 	}
 	if e.rat != nil && a.rat != nil {
-		diff, _ := new(big.Rat).Abs(new(big.Rat).Sub(e.rat, a.rat)).Float64()
-		return NewMatchResult(diff <= m.tolerance, ""), nil
+		if math.IsInf(m.tolerance, 1) {
+			return NewMatchResult(true, ""), nil
+		}
+		diff := new(big.Rat).Abs(new(big.Rat).Sub(e.rat, a.rat))
+		tol := new(big.Rat).SetFloat64(m.tolerance)
+		return NewMatchResult(diff.Cmp(tol) <= 0, ""), nil
 	}
-	return NewMatchResult(math.Abs(e.float()-a.float()) <= m.tolerance, ""), nil
+	if e.rat == nil && a.rat == nil {
+		return NewMatchResult(math.Abs(e.special-a.special) <= m.tolerance, ""), nil
+	}
+	return NewMatchResult(math.IsInf(m.tolerance, 1), ""), nil
 }
 
 // Exact returns the built-in "exact" matcher, which matches when
@@ -448,10 +677,10 @@ func checkScore(am ArgMatcher, argName string, r MatchResult) error {
 // match, the non-deterministic comparisons are skipped and left out of PerArg
 // and Score. Use it when only Matched is needed.
 //
-// When a matcher returns an error, Match cancels the context of the
-// comparisons still running, waits for them to return, and returns the first
-// error. A matcher Score outside [0, 1] or NaN is reported as an error
-// wrapping [ErrInvalidConfig].
+// When a matcher returns an error, or a non-deterministic matcher panics,
+// Match cancels the context of the comparisons still running, waits for them
+// to return, and returns the first error. A matcher Score outside [0, 1] or
+// NaN is reported as an error wrapping [ErrInvalidConfig].
 //
 // EXPERIMENTAL: ToolArgsMatcher.Match is experimental; its API and behavior may change or be removed in a later version.
 func (m *ToolArgsMatcher) Match(ctx context.Context, toolName string, expected, actual map[string]any, shortCircuit bool) (ToolMatchResult, error) {
@@ -512,7 +741,11 @@ func (m *ToolArgsMatcher) Match(ctx context.Context, toolName string, expected, 
 
 	out := ToolMatchResult{Matched: extraOK, PerArg: results}
 	var sum float64
-	for _, r := range results {
+	for _, name := range names {
+		r, ok := results[name]
+		if !ok {
+			continue
+		}
 		out.Matched = out.Matched && r.Matched
 		sum += r.Score
 	}
@@ -526,8 +759,8 @@ func (m *ToolArgsMatcher) Match(ctx context.Context, toolName string, expected, 
 }
 
 // matchConcurrently compares the named arguments concurrently. On the first
-// error it cancels the comparisons still running, waits for all of them, and
-// returns that error.
+// error or panic it cancels the comparisons still running, waits for all of
+// them, and returns that error.
 func (m *ToolArgsMatcher) matchConcurrently(ctx context.Context, toolName string, names []string, expected, actual map[string]any) ([]MatchResult, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -537,20 +770,28 @@ func (m *ToolArgsMatcher) matchConcurrently(ctx context.Context, toolName string
 		mu       sync.Mutex
 		firstErr error
 	)
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
 	for i, name := range names {
 		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					recordErr(fmt.Errorf("matcher for argument %q panicked: %v", name, p))
+				}
+			}()
 			am := m.matcherFor(name)
 			r, err := am.Match(ctx, toolName, name, expected[name], actual[name])
 			if err == nil {
 				err = checkScore(am, name, r)
 			}
 			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = err
-					cancel()
-				}
-				mu.Unlock()
+				recordErr(err)
 				return
 			}
 			results[i] = r
