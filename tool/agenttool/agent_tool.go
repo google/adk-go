@@ -224,9 +224,9 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	})
 
 	var lastEvent *session.Event
-	// Long-running calls that are never answered before the run ends (e.g. a
-	// tool confirmation) leave the sub-agent paused. Its session is discarded,
-	// so the pause can never be resumed.
+	// Long-running calls and input requests that are never answered before
+	// the run ends (e.g. a tool confirmation) leave the sub-agent paused. Its
+	// session is discarded, so the pause can never be resumed.
 	pendingIDs := map[string]bool{}
 	for event, err := range eventCh {
 		if err != nil {
@@ -240,6 +240,12 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		if !event.Partial {
 			for _, id := range event.LongRunningToolIDs {
 				pendingIDs[id] = true
+			}
+			// A request for user input pauses the sub-agent like a
+			// long-running call, and its answer is a function response with
+			// the interrupt ID.
+			if event.RequestedInput != nil && event.RequestedInput.InterruptID != "" {
+				pendingIDs[event.RequestedInput.InterruptID] = true
 			}
 			for _, fr := range utils.FunctionResponses(event.LLMResponse.Content) {
 				delete(pendingIDs, fr.ID)
