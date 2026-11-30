@@ -249,7 +249,10 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 			lastErrorCode = event.ErrorCode
 		}
 		// Partial chunks carry IDs the flow never acts on; a streamed call
-		// gets its final ID only on the aggregated event.
+		// gets its final ID only on the aggregated event. Only a non-partial
+		// event without an ErrorCode or ErrorMessage is a final answer
+		// candidate, so a streamed reply cut off by an error does not surface
+		// partial chunks as a successful result.
 		if !event.Partial {
 			for _, id := range event.LongRunningToolIDs {
 				pendingIDs[id] = true
@@ -257,9 +260,9 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 			for _, fr := range utils.FunctionResponses(event.LLMResponse.Content) {
 				delete(pendingIDs, fr.ID)
 			}
-		}
-		if event.LLMResponse.Content != nil {
-			lastEvent = event
+			if event.LLMResponse.Content != nil && event.ErrorCode == "" && event.ErrorMessage == "" {
+				lastEvent = event
+			}
 		}
 	}
 

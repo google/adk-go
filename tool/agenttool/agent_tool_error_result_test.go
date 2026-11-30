@@ -15,8 +15,10 @@
 package agenttool_test
 
 import (
+	"context"
 	"errors"
 	"iter"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -25,10 +27,12 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/agenttool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 func newErrorTestAgent(t *testing.T, cfg llmagent.Config) agent.Agent {
@@ -360,6 +364,189 @@ func TestAgentTool_SubAgentErrorEventDirectRun(t *testing.T) {
 		}
 		if !errors.Is(runErr, sentinel) {
 			t.Fatalf("Run() error = %v, want errors.Is(..., sentinel)", runErr)
+		}
+	})
+}
+
+type scriptedResponseModel struct {
+	mu    sync.Mutex
+	calls [][]*model.LLMResponse
+}
+
+func (m *scriptedResponseModel) Name() string { return "scripted-response-model" }
+
+func (m *scriptedResponseModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *scriptedResponseModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.mu.Lock()
+		if len(m.calls) == 0 {
+			m.mu.Unlock()
+			yield(nil, errors.New("scriptedResponseModel: out of calls"))
+			return
+		}
+		resps := m.calls[0]
+		m.calls = m.calls[1:]
+		m.mu.Unlock()
+		for _, r := range resps {
+			if !yield(r, nil) {
+				return
+			}
+		}
+	}
+}
+
+func TestAgentTool_StreamedErrorCutoff(t *testing.T) {
+	partialText := &genai.Content{
+		Role:  genai.RoleModel,
+		Parts: []*genai.Part{{Text: "Step 1: obtain the "}},
+	}
+	t.Run("safety_code_only_returns_error", func(t *testing.T) {
+		child := newErrorTestAgent(t, llmagent.Config{
+			Name: "writer",
+			Model: &scriptedResponseModel{
+				calls: [][]*model.LLMResponse{{
+					{
+						Content: partialText,
+						Partial: true,
+					},
+					{
+						Content:      partialText,
+						FinishReason: genai.FinishReasonSafety,
+						ErrorCode:    "SAFETY",
+					},
+				}},
+			},
+		})
+
+		tl := agenttool.New(child, nil).(runnableAgentTool)
+		res, _, _, runErr := runToolInParentRunner(t, tl)
+		if res != nil {
+			t.Errorf("Run() result = %v, want nil", res)
+		}
+		const wantErr = `error from sub-agent "writer" (code: "SAFETY", message: "")`
+		if runErr == nil || runErr.Error() != wantErr {
+			t.Fatalf("Run() error = %v, want %q", runErr, wantErr)
+		}
+	})
+
+	t.Run("safety_with_message_returns_error_message", func(t *testing.T) {
+		child := newErrorTestAgent(t, llmagent.Config{
+			Name: "writer",
+			Model: &scriptedResponseModel{
+				calls: [][]*model.LLMResponse{{
+					{
+						Content: partialText,
+						Partial: true,
+					},
+					{
+						Content:      partialText,
+						FinishReason: genai.FinishReasonSafety,
+						ErrorCode:    "SAFETY",
+						ErrorMessage: "Response blocked for safety",
+					},
+				}},
+			},
+		})
+
+		tl := agenttool.New(child, nil).(runnableAgentTool)
+		res, _, _, runErr := runToolInParentRunner(t, tl)
+		if runErr != nil {
+			t.Fatalf("Run() error = %v, want nil", runErr)
+		}
+		want := map[string]any{"result": "Response blocked for safety"}
+		if diff := cmp.Diff(want, res); diff != "" {
+			t.Errorf("Run() result diff (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestAgentTool_OutputSchemaWhitespaceOnlyFallsBackToEarlierError(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type:       "OBJECT",
+		Properties: map[string]*genai.Schema{"ok": {Type: "BOOLEAN"}},
+		Required:   []string{"ok"},
+	}
+
+	type stepArgs struct{}
+	type stepResult struct {
+		Status string `json:"status"`
+	}
+	stepTool, err := functiontool.New(functiontool.Config{
+		Name:        "step",
+		Description: "runs one intermediate step",
+	}, func(agent.Context, stepArgs) (stepResult, error) {
+		return stepResult{Status: "done"}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+
+	t.Run("earlier_error_message_returned", func(t *testing.T) {
+		child := newErrorTestAgent(t, llmagent.Config{
+			Name:         "structured",
+			OutputSchema: outputSchema,
+			Tools:        []tool.Tool{stepTool},
+			Model: &scriptedResponseModel{
+				calls: [][]*model.LLMResponse{
+					{{
+						Content:      callTurn("c1", "step", map[string]any{}),
+						FinishReason: genai.FinishReasonOther,
+						ErrorMessage: "upstream warning",
+					}},
+					{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "  \n"}},
+						},
+						FinishReason: genai.FinishReasonMaxTokens,
+					}},
+				},
+			},
+		})
+
+		tl := agenttool.New(child, nil).(runnableAgentTool)
+		res, _, _, runErr := runToolInParentRunner(t, tl)
+		if runErr != nil {
+			t.Fatalf("Run() error = %v, want nil", runErr)
+		}
+		want := map[string]any{"result": "upstream warning"}
+		if diff := cmp.Diff(want, res); diff != "" {
+			t.Errorf("Run() result diff (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("earlier_error_code_only_returns_error", func(t *testing.T) {
+		child := newErrorTestAgent(t, llmagent.Config{
+			Name:         "structured",
+			OutputSchema: outputSchema,
+			Tools:        []tool.Tool{stepTool},
+			Model: &scriptedResponseModel{
+				calls: [][]*model.LLMResponse{
+					{{
+						Content:      callTurn("c1", "step", map[string]any{}),
+						FinishReason: genai.FinishReasonOther,
+						ErrorCode:    "UPSTREAM_CODE",
+					}},
+					{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "  \n"}},
+						},
+						FinishReason: genai.FinishReasonMaxTokens,
+					}},
+				},
+			},
+		})
+
+		tl := agenttool.New(child, nil).(runnableAgentTool)
+		res, _, _, runErr := runToolInParentRunner(t, tl)
+		if res != nil {
+			t.Errorf("Run() result = %v, want nil", res)
+		}
+		const wantErr = `error from sub-agent "structured" (code: "UPSTREAM_CODE", message: "")`
+		if runErr == nil || runErr.Error() != wantErr {
+			t.Fatalf("Run() error = %v, want %q", runErr, wantErr)
 		}
 	})
 }
