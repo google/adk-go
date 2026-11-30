@@ -1593,8 +1593,17 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
 	tasks := make([]func(context.Context), len(fnCalls))
+	// Orders the calls by call index for the calls of a sequential tool (see
+	// tool.SequentialRunner and callTool). It does not order State. A batch of
+	// one gets an order too, so that its call does not keep the place of an
+	// enclosing batch.
+	order := adkcontext.NewCallOrder(len(fnCalls))
 	for i, fnCall := range fnCalls {
 		tasks[i] = func(taskCtx context.Context) {
+			// Deferred so that every return path, including an early return
+			// without a response and a panic, releases the later calls.
+			defer order.Finish(i)
+			taskCtx = adkcontext.WithCallPlace(taskCtx, order, i)
 			sctx, span := telemetry.StartExecuteToolSpan(taskCtx, telemetry.StartExecuteToolSpanParams{
 				ToolName: fnCall.Name,
 				Args:     fnCall.Args,
@@ -1880,7 +1889,21 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
+// callTool runs one call of a function tool: the before-tool callbacks, then
+// the tool, the on-tool-error callbacks on an error, and the after-tool
+// callbacks.
+//
+// When the tool is a tool.SequentialRunner that answers true, callTool first
+// waits until every earlier call of the batch has returned. If the call's
+// context ends first, the call is answered with the wait's error, and neither
+// the callbacks nor the tool run.
 func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+	if s, ok := tool.(interface{ RunsSequentially() bool }); ok && s.RunsSequentially() {
+		if err := adkcontext.AwaitEarlierCalls(toolCtx); err != nil {
+			errText, _ := toolinternal.ModelErrorText(tool.Name(), fmt.Errorf("wait for earlier function calls: %w", err))
+			return map[string]any{"error": errText}
+		}
+	}
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {

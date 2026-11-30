@@ -46,6 +46,45 @@ type Tool interface {
 	IsLongRunning() bool
 }
 
+// SequentialRunner is implemented by a tool that wants each of its calls to
+// start only after the calls before it in the same model turn have returned.
+// ADK runs the calls of one model turn concurrently, and State has no
+// ordering. A tool whose calls must see the writes of the earlier calls of
+// their turn, such as one that reads a key and writes a value computed from
+// it while its sibling calls write the same key, declares itself sequential,
+// whether or not it guards the update with a lock of its own. A lock keeps
+// each read-modify-write atomic but does not order the calls: the later call
+// in the model's response can take the lock first, and the event that merges
+// the turn's responses then stores that call's value, so two calls that each
+// add one to a counter leave it one higher, not two.
+//
+// Before a sequential call's callbacks and the tool run, the flow waits until
+// every earlier call of the turn has returned, whether those calls are
+// sequential or not. The wait happens before any code of the tool, so a lock
+// the tool takes cannot be held across it. If the call's context is done
+// first, the call is answered with the error "wait for earlier function
+// calls: context deadline exceeded" (or "... context canceled"), and neither
+// its callbacks nor the tool run. With the default task runner (see
+// platform.TaskRunner) the call's context is the run's context. So when the
+// run's context ends during the wait, that answer reaches neither the model
+// nor the session: the run ends with the context's error, and the session
+// keeps the model's function calls without their responses. Otherwise, under
+// a run context that never ends, the wait ends only when the earlier calls
+// return.
+//
+// No call of a turn, sequential or not, may wait for something that a later
+// sequential call of the same turn does: the sequential call waits for the
+// earlier call first, so both wait until the context ends. Only calls of a
+// tool run through ADK's function-call path are sequenced; the calls of a
+// streaming tool are not.
+//
+// tool.WithConfirmation keeps the value of the tools it wraps.
+type SequentialRunner interface {
+	// RunsSequentially reports whether the tool's calls are sequential. It must
+	// return the same value on every call and be safe for concurrent use.
+	RunsSequentially() bool
+}
+
 // Toolset is an interface for a collection of tools. It allows grouping
 // related tools together and providing them to an agent.
 type Toolset interface {
@@ -117,6 +156,14 @@ func (f *filteredToolset) Tools(ctx agent.ReadonlyContext) ([]Tool, error) {
 	return filtered, nil
 }
 
+// runsSequentially reports what t's RunsSequentially answers, and false when t
+// is not a SequentialRunner. A tool wrapper forwards the method through it,
+// because the flow looks for it on the tool it dispatches to.
+func runsSequentially(t Tool) bool {
+	s, ok := t.(SequentialRunner)
+	return ok && s.RunsSequentially()
+}
+
 // ConfirmationProvider defines a function that dynamically determines whether
 // a specific tool execution requires user confirmation.
 //
@@ -134,6 +181,8 @@ type ConfirmationProvider func(toolName string, toolInput any) bool
 // FunctionDeclaration and a RunStream method. Tools the flow never executes
 // itself, such as the model-side built-ins in tool/geminitool, cannot be
 // confirmed and are included in the returned Toolset without modification.
+//
+// A wrapped tool keeps the RunsSequentially answer of the tool it wraps.
 //
 // EXPERIMENTAL: WithConfirmation is experimental and not currently in scope for the v1.0 API.
 func WithConfirmation(ts Toolset, requireConfirmation bool, requireConfirmationProvider ConfirmationProvider) Toolset {
@@ -257,6 +306,8 @@ func (t *confirmationTool) ProcessRequest(ctx agent.Context, req *model.LLMReque
 	}
 	return toolutils.PackTool(req, t)
 }
+
+func (t *confirmationTool) RunsSequentially() bool { return runsSequentially(t.runnableTool) }
 
 func (t *confirmationTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	// Check for Human-in-the-Loop confirmation.
