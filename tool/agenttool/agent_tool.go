@@ -107,8 +107,9 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
-// Only the nested run's non-partial events count: the result comes from the
-// last of them that has content, and partial streaming chunks are ignored.
+// Only the nested run's non-partial events produce a result: the result comes
+// from the last of them that has content, while partial streaming chunks are
+// ignored unless the run ends without a closing non-partial event.
 func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	margs, ok := args.(map[string]any)
 	if !ok {
@@ -225,7 +226,11 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		Labels:        labels,
 	})
 
-	var lastEvent *session.Event
+	var (
+		lastEvent              *session.Event
+		lastPartialError       *session.Event
+		unclosedPartialContent bool
+	)
 	// Long-running calls that are never answered before the run ends (e.g. a
 	// tool confirmation) leave the sub-agent paused. Its session is discarded,
 	// so the pause can never be resumed.
@@ -237,10 +242,19 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		// The nested run streams, so it yields partial chunks before each
 		// aggregated event. A chunk is never committed to the nested session:
 		// its content, error fields and call IDs are fragments that the
-		// aggregated event replaces, or that a failed stream leaves behind.
+		// aggregated event replaces. Record partial errors and content only as
+		// a fallback if the stream ends without a closing non-partial event.
 		if event.Partial {
+			if event.ErrorCode != "" || event.ErrorMessage != "" {
+				lastPartialError = event
+			}
+			if event.LLMResponse.Content != nil {
+				unclosedPartialContent = true
+			}
 			continue
 		}
+		lastPartialError = nil
+		unclosedPartialContent = false
 		if event.ErrorCode != "" || event.ErrorMessage != "" {
 			return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), event.ErrorCode, event.ErrorMessage)
 		}
@@ -255,6 +269,10 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		}
 	}
 
+	if lastPartialError != nil {
+		return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), lastPartialError.ErrorCode, lastPartialError.ErrorMessage)
+	}
+
 	if len(pendingIDs) > 0 {
 		// The parent model must see this error, so don't end its turn here,
 		// whatever set SkipSummarization on this call.
@@ -265,7 +283,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	if lastEvent == nil {
-		return map[string]any{"result": ""}, nil
+		return t.emptyResult(unclosedPartialContent)
 	}
 
 	var outputSchema *genai.Schema
@@ -307,7 +325,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	// validates the empty text against the schema when the reply has parts,
 	// and raises.
 	if len(textParts) == 0 {
-		return map[string]any{"result": ""}, nil
+		return t.emptyResult(unclosedPartialContent)
 	}
 	if outputSchema != nil {
 		// Reassemble JSON fragments from answer text, the way LlmAgent
@@ -316,7 +334,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		// to parse.
 		joined := strings.Join(textParts, "")
 		if strings.TrimSpace(joined) == "" {
-			return map[string]any{"result": ""}, nil
+			return t.emptyResult(unclosedPartialContent)
 		}
 		parsedOutput, err := utils.ValidateOutputSchema(joined, outputSchema)
 		if err != nil {
@@ -326,6 +344,16 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	return map[string]any{"result": strings.Join(textParts, "\n")}, nil
+}
+
+// emptyResult returns an empty tool result when the nested run ended cleanly,
+// or an error when it left unclosed partial streaming chunks without a final
+// non-partial event.
+func (t *agentTool) emptyResult(unclosedPartialContent bool) (map[string]any, error) {
+	if unclosedPartialContent {
+		return nil, fmt.Errorf("sub-agent %q ended on unclosed partial streaming chunks without a final event", t.agent.Name())
+	}
+	return map[string]any{"result": ""}, nil
 }
 
 // ProcessRequest adds the agent tool's function declaration to the LLM request.

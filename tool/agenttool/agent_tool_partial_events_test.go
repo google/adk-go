@@ -16,6 +16,7 @@ package agenttool_test
 
 import (
 	"iter"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -112,6 +113,15 @@ func TestAgentTool_PartialEventsAreIgnored(t *testing.T) {
 			},
 			want: map[string]any{"result": "hello"},
 		},
+		{
+			name: "empty_partial_event_returns_empty_result",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, true, func(*session.Event) {}),
+				}
+			},
+			want: map[string]any{"result": ""},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,6 +133,137 @@ func TestAgentTool_PartialEventsAreIgnored(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, res); diff != "" {
 				t.Errorf("Run() result diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAgentTool_UnclosedPartialStreamReturnsError(t *testing.T) {
+	tests := []struct {
+		name         string
+		events       func(ctx agent.InvocationContext) []*session.Event
+		wantErrParts []string
+	}{
+		{
+			name: "partial_only_error_message",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.ErrorMessage = "backend quota exceeded"
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, `message: "backend quota exceeded"`},
+		},
+		{
+			name: "partial_only_error_code",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.ErrorCode = "UNAVAILABLE"
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, `code: "UNAVAILABLE"`},
+		},
+		{
+			name: "partial_content_then_partial_error",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("partial ", genai.RoleModel)
+					}),
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.ErrorCode = "UNAVAILABLE"
+						ev.ErrorMessage = "upstream stream reset"
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, `code: "UNAVAILABLE"`, `message: "upstream stream reset"`},
+		},
+		{
+			name: "trailing_partial_error_after_committed_reply",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, false, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("step 1 committed", genai.RoleModel)
+					}),
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.ErrorCode = "UNAVAILABLE"
+						ev.ErrorMessage = "upstream stream reset"
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, `code: "UNAVAILABLE"`, `message: "upstream stream reset"`},
+		},
+		{
+			name: "partial_only_content",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("Hello", genai.RoleModel)
+					}),
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("Hello world", genai.RoleModel)
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, "partial"},
+		},
+		{
+			name: "partial_content_after_state_only_non_partial_event",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, false, func(ev *session.Event) {
+						ev.Actions.StateDelta = map[string]any{"k": "v"}
+					}),
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("Hello", genai.RoleModel)
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, "partial"},
+		},
+		{
+			name: "partial_content_after_function_response_event",
+			events: func(ctx agent.InvocationContext) []*session.Event {
+				return []*session.Event{
+					streamerEvent(ctx, false, func(ev *session.Event) {
+						ev.Content = &genai.Content{
+							Role: genai.RoleUser,
+							Parts: []*genai.Part{{
+								FunctionResponse: &genai.FunctionResponse{
+									ID:       "call_1",
+									Name:     "lookup",
+									Response: map[string]any{"ok": true},
+								},
+							}},
+						}
+					}),
+					streamerEvent(ctx, true, func(ev *session.Event) {
+						ev.Content = genai.NewContentFromText("Hello", genai.RoleModel)
+					}),
+				}
+			},
+			wantErrParts: []string{`sub-agent "streamer"`, "partial"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tl := agenttool.New(eventsAgent(t, tc.events), nil).(runnableAgentTool)
+
+			res, _, _, err := runToolInParentRunner(t, tl)
+			if err == nil {
+				t.Fatalf("Run() = (%v, nil), want error containing %v", res, tc.wantErrParts)
+			}
+			if res != nil {
+				t.Errorf("Run() result = %v, want nil on error", res)
+			}
+			for _, want := range tc.wantErrParts {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("Run() error = %q, want it to contain %q", err.Error(), want)
+				}
 			}
 		})
 	}
