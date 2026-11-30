@@ -96,6 +96,9 @@ type Events interface {
 	At(i int) *Event
 }
 
+// BEGIN_GENERATED_CODE: Event
+// Do not edit, code generation overwrites it.
+
 // Event represents an interaction in a conversation between agents and users.
 // It is used to store the content of the conversation, as well as
 // the actions taken by the agents like function calls, etc.
@@ -153,6 +156,11 @@ type Event struct {
 	NodeInfo *NodeInfo `json:"nodeInfo,omitempty"`
 }
 
+// END_GENERATED_CODE: Event
+
+// BEGIN_GENERATED_CODE: NodeInfo
+// Do not edit, code generation overwrites it.
+
 // NodeInfo carries the per-event metadata identifying which node in
 // a workflow activation emitted it.
 type NodeInfo struct {
@@ -176,6 +184,8 @@ type NodeInfo struct {
 	// re-emitting a duplicate. Mirrors adk-python's node_info.output_for.
 	OutputFor []string `json:"outputFor,omitempty"`
 }
+
+// END_GENERATED_CODE: NodeInfo
 
 // Name returns the node's name: the last segment of n.Path with its
 // "@<run id>" suffix removed. A segment is split at its last "@", so an
@@ -240,6 +250,9 @@ func splitRunID(segment string) (name, runID string, hasRunID bool) {
 	return segment[:i], segment[i+1:], true
 }
 
+// BEGIN_GENERATED_CODE: RequestInput
+// Do not edit, code generation overwrites it.
+
 // RequestInput describes a single human-in-the-loop prompt emitted
 // by a workflow node. It travels on Event.RequestedInput from the
 // node, through the scheduler, out to the UI surface; the matching
@@ -278,6 +291,8 @@ type RequestInput struct {
 	// Carried through opaquely; the engine does not interpret it.
 	Payload any `json:"payload,omitempty"`
 }
+
+// END_GENERATED_CODE: RequestInput
 
 // IsFinalResponse returns whether the event is the final response of an agent.
 //
@@ -336,6 +351,9 @@ func NewEvent(ctx context.Context, invocationID string) *Event {
 	}
 }
 
+// BEGIN_GENERATED_CODE: EventActions
+// Do not edit, code generation overwrites it.
+
 // EventActions represent the actions attached to an event.
 type EventActions struct {
 	// Set by agent.Context implementation.
@@ -378,6 +396,8 @@ type EventActions struct {
 	// turn gets to make about the conversation it is running in.
 	Compaction *EventCompaction `json:"compaction,omitempty"`
 }
+
+// END_GENERATED_CODE: EventActions
 
 // MarshalJSON omits StateDelta and ArtifactDelta when they are nil and writes
 // an empty object when they are allocated but empty.
@@ -423,6 +443,9 @@ func nilOrRef[M ~map[K]V, K comparable, V any](m M) *M {
 	}
 	return &m
 }
+
+// BEGIN_GENERATED_CODE: EventCompaction
+// Do not edit, code generation overwrites it.
 
 // EventCompaction records that a contiguous range of session [Event]s has been
 // replaced by a single piece of CompactedContent, typically a model-generated
@@ -475,6 +498,8 @@ type EventCompaction struct {
 	ExcludedEvents []EventRef `json:"excludedEvents,omitempty"`
 }
 
+// END_GENERATED_CODE: EventCompaction
+
 // clone returns a deep copy, or nil for a nil receiver.
 //
 // A stored compaction decides which events every future prompt drops, so of all
@@ -502,6 +527,9 @@ func (c *EventCompaction) clone() *EventCompaction {
 	return &out
 }
 
+// BEGIN_GENERATED_CODE: EventRef
+// Do not edit, code generation overwrites it.
+
 // EventRef identifies a stored event by fields that survive a storage round
 // trip, for a record that has to refer to an event it does not contain.
 //
@@ -513,6 +541,8 @@ type EventRef struct {
 	InvocationID string    `json:"invocationId"`
 	Timestamp    time.Time `json:"timestamp"`
 }
+
+// END_GENERATED_CODE: EventRef
 
 // Prefixes for defining session's state scopes
 //
