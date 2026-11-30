@@ -25,6 +25,12 @@ type State struct {
 	AgentType Type
 	Config    any
 
+	// IsSingleTurn reports whether an agent that is not an LLM agent is
+	// delegated to in single-turn mode: a parent LLM agent calls it through a
+	// single-turn agent tool and does not offer it as a transfer_to_agent
+	// target.
+	IsSingleTurn bool
+
 	// OnBeforeAgentCallbackEvent, if set, is called with the event produced by
 	// the before-agent callbacks, before it is yielded. It lets an agent type
 	// give a short-circuit response the same handling as one from its own run.

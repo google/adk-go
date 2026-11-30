@@ -185,14 +185,7 @@ func installTaskTools(a *llmAgent) error {
 	}
 
 	for _, sub := range a.SubAgents() {
-		subInternal, ok := sub.(llminternal.Agent)
-		if !ok {
-			continue
-		}
-		subState := llminternal.Reveal(subInternal)
-		// A sub-agent that declares no mode is a chat peer, reached via
-		// transfer_to_agent rather than through a tool on the parent.
-		switch llminternal.ResolveMode(subState.Mode, llminternal.ModeChat) {
+		switch subAgentMode(sub) {
 		case llminternal.ModeSingleTurn:
 			t, err := workflowinternal.NewSingleTurnTool(sub)
 			if err != nil {
@@ -215,6 +208,21 @@ func installTaskTools(a *llmAgent) error {
 	}
 
 	return nil
+}
+
+// subAgentMode returns how a parent LLM agent delegates to sub. A sub-agent
+// that declares no mode is a chat peer, reached via transfer_to_agent rather
+// than through a tool on the parent. An agent of another type is a chat peer
+// unless its internal state marks it single-turn.
+func subAgentMode(sub agent.Agent) llminternal.Mode {
+	subInternal, ok := sub.(llminternal.Agent)
+	if !ok {
+		if llminternal.IsSingleTurnModeAgent(sub) {
+			return llminternal.ModeSingleTurn
+		}
+		return llminternal.ModeChat
+	}
+	return llminternal.ResolveMode(llminternal.Reveal(subInternal).Mode, llminternal.ModeChat)
 }
 
 // Config of the LLMAgent.

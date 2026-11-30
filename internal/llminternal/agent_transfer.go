@@ -25,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
@@ -237,13 +238,32 @@ func transferTargets(curAgent, parent agent.Agent) []agent.Agent {
 func isUntransferableMode(a agent.Agent) bool {
 	llmA := asLLMAgent(a)
 	if llmA == nil {
-		return false
+		return IsSingleTurnModeAgent(a)
 	}
 	switch llmA.internal().Mode {
 	case ModeTask, ModeSingleTurn:
 		return true
 	}
 	return false
+}
+
+// IsSingleTurnModeAgent reports whether a is delegated to in single-turn mode:
+// an LLM agent whose Mode is ModeSingleTurn, or another agent whose internal
+// state sets IsSingleTurn.
+func IsSingleTurnModeAgent(a agent.Agent) bool {
+	if a == nil {
+		return false
+	}
+	if llmA, ok := a.(Agent); ok {
+		s := llmA.internal()
+		return s != nil && s.Mode == ModeSingleTurn
+	}
+	ia, ok := a.(agentinternal.Agent)
+	if !ok {
+		return false
+	}
+	s := agentinternal.Reveal(ia)
+	return s != nil && s.IsSingleTurn
 }
 
 func asLLMAgent(agent agent.Agent) Agent {
