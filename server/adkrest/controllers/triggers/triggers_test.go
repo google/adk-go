@@ -86,7 +86,7 @@ func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
 			r := newRetriableRunner(ControllerConfig{
 				SessionService: sessions,
 				AgentLoader:    agent.NewSingleLoader(a),
-				// Exactly enough retries, so the retry limit is pinned too.
+				// Exactly enough retries for the last attempt to run.
 				TriggerConfig: TriggerConfig{MaxRetries: len(tt.attempts) - 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
 			})
 
@@ -123,6 +123,46 @@ func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
 				t.Errorf("session agent events mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestRunAgentFailsWhenEveryAttemptIsThrottled pins the retry limit from
+// above: once retries run out, RunAgent returns the last rate-limit error and
+// no events, after exactly MaxRetries+1 attempts.
+func TestRunAgentFailsWhenEveryAttemptIsThrottled(t *testing.T) {
+	const maxRetries = 2
+	throttled := errors.New("429 Too Many Requests")
+	attempts := 0
+	a, err := agent.New(agent.Config{
+		Name: "test-agent",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				attempts++
+				if !yield(&session.Event{ID: "partial"}, nil) {
+					return
+				}
+				yield(nil, throttled)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	r := newRetriableRunner(ControllerConfig{
+		SessionService: session.InMemoryService(),
+		AgentLoader:    agent.NewSingleLoader(a),
+		TriggerConfig:  TriggerConfig{MaxRetries: maxRetries, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+	})
+
+	events, err := r.RunAgent(context.Background(), "test-agent", "user", "hi")
+	if !errors.Is(err, throttled) {
+		t.Errorf("RunAgent() error = %v, want %v", err, throttled)
+	}
+	if events != nil {
+		t.Errorf("RunAgent() events = %v, want nil", eventIDs(events))
+	}
+	if attempts != maxRetries+1 {
+		t.Errorf("attempts = %d, want %d", attempts, maxRetries+1)
 	}
 }
 
