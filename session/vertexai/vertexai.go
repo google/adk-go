@@ -45,7 +45,12 @@ type VertexAIServiceConfig struct {
 	ReasoningEngine string
 }
 
-// NewSessionService returns VertextAiSessionService implementation.
+// NewSessionService returns a [session.Service] that stores sessions in the
+// Vertex AI Agent Engine runtime cfg names.
+//
+// A Create of a taken session ID returns Agent Engine's error, an
+// INVALID_ARGUMENT that says the session already exists, and does not wrap
+// [session.ErrAlreadyExists].
 func NewSessionService(ctx context.Context, cfg VertexAIServiceConfig, opts ...option.ClientOption) (session.Service, error) {
 	client, err := newVertexAiClient(ctx, cfg.Location, cfg.ProjectID, cfg.ReasoningEngine, opts...)
 	if err != nil {

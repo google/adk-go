@@ -54,6 +54,10 @@
 //
 //	CREATE INDEX idx_events_app_user_session_ts_id
 //	    ON events (app_name, user_id, session_id, timestamp DESC);
+//
+// A Create of a taken session ID returns an error wrapping
+// [session.ErrAlreadyExists] that reads "session <id> already exists: …",
+// followed by the driver's error, and writes nothing.
 package database
 
 import (
@@ -158,6 +162,9 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 		return nil, err
 	}
 
+	// insertFailed reports that the session row was not inserted; the cause
+	// is then checked below, outside the rolled-back transaction.
+	var insertFailed bool
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		appDelta, userDelta, sessionState := extractStateDeltas(req.State)
 
@@ -205,6 +212,7 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 		createdSession.State = sessionState
 
 		if err := tx.Create(createdSession).Error; err != nil {
+			insertFailed = true
 			return fmt.Errorf("error creating session on database: %w", err)
 		}
 
@@ -212,6 +220,12 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 		val.updatedAt = createdSession.UpdateTime
 		return nil
 	})
+	// Each driver reports a taken primary key with its own error, so a failed
+	// insert is a duplicate when the session is there once the transaction
+	// has rolled back. This also covers a concurrent Create of the same ID.
+	if insertFailed && s.sessionExists(ctx, req.AppName, req.UserID, sessionID) {
+		return nil, fmt.Errorf("session %s %w: %w", sessionID, session.ErrAlreadyExists, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -219,6 +233,15 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 	return &session.CreateResponse{
 		Session: val,
 	}, nil
+}
+
+// sessionExists reports whether the session (appName, userID, sessionID) is
+// stored. A failed lookup reports false.
+func (s *databaseService) sessionExists(ctx context.Context, appName, userID, sessionID string) bool {
+	err := s.db.WithContext(ctx).
+		Where("app_name = ? AND user_id = ? AND id = ?", appName, userID, sessionID).
+		Take(&storageSession{}).Error
+	return err == nil
 }
 
 // Get retrieves a single session from the database using its composite primary key.

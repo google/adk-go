@@ -41,10 +41,35 @@ import (
 // as fmt.Errorf("%w: …: %w", session.ErrNotFound, err).
 var ErrNotFound = errors.New("session not found")
 
+// ErrAlreadyExists reports that [Service.Create] was asked to create a
+// session whose ID is already taken by a stored session of the same app and
+// user:
+//
+//	if errors.Is(err, session.ErrAlreadyExists) { … }
+//
+// When Create returns it, storage is unchanged: the stored session, and the
+// app and user state the request's State would have written, stay as they
+// were. [InMemoryService] and session/database wrap it. The error of
+// [InMemoryService] reads "session <id> already exists", and that of
+// session/database reads the same, followed by the database driver's error.
+// session/vertexai does not wrap it: Agent Engine answers a taken ID with
+// INVALID_ARGUMENT, and Create returns that error as it is.
+var ErrAlreadyExists = errors.New("already exists")
+
 // Service is a session storage service.
 //
 // It provides a set of methods for managing sessions and events.
 type Service interface {
+	// Create stores a new session for the request's app and user, with the
+	// initial state CreateRequest.State, and returns it.
+	//
+	// When CreateRequest.SessionID is empty, Create generates an ID
+	// (session/vertexai has Agent Engine assign one), which the returned
+	// session's ID reports. When a session with the ID already exists for
+	// the app and user, Create returns an error and storage is unchanged.
+	// The error wraps [ErrAlreadyExists] in every implementation in this
+	// module except session/vertexai, which returns Agent Engine's error
+	// without the sentinel.
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
 	Get(context.Context, *GetRequest) (*GetResponse, error)
 	// List returns the sessions that match the request, ordered by last update
@@ -82,6 +107,9 @@ type Service interface {
 }
 
 // InMemoryService returns an in-memory implementation of the session service.
+//
+// A Create of a taken session ID returns an error wrapping
+// [ErrAlreadyExists] that reads "session <id> already exists".
 func InMemoryService() Service {
 	return &inMemoryService{
 		appState:  make(map[string]stateMap),
