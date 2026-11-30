@@ -187,6 +187,12 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 
 	result, err := fn(session)
 	if err != nil {
+		if _, ok := errors.AsType[*statusError](err); ok {
+			// The SDK keeps the session after a transport error. Close it so
+			// the next call reconnects, as it would after an HTTP error status.
+			_ = session.Close()
+			return zero, false, err
+		}
 		if !shouldRefreshConnection(err) {
 			return zero, false, err
 		}

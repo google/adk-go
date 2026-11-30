@@ -1,0 +1,226 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcptoolset_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/oauth2"
+
+	"google.golang.org/adk/v2/agent"
+	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/tool/mcptoolset"
+)
+
+// forbiddingServer serves the weather tool, except that it answers with
+// status, contentType and body while forbid returns true for a request.
+type forbiddingServer struct {
+	mcp         http.Handler
+	mu          sync.Mutex
+	forbid      func(*http.Request) bool
+	status      int
+	contentType string
+	body        string
+	sessions    atomic.Int32
+}
+
+func newForbiddingServer(t *testing.T, status int, contentType, body string) (*forbiddingServer, string) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"},
+		&mcp.ServerOptions{SupportedProtocolVersions: []string{"2025-11-25"}})
+	mcp.AddTool(server, &mcp.Tool{Name: "get_weather", Description: "returns weather in the given city"}, weatherFunc)
+	s := &forbiddingServer{
+		mcp:         mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil),
+		status:      status,
+		contentType: contentType,
+		body:        body,
+	}
+	hs := httptest.NewServer(s)
+	t.Cleanup(hs.Close)
+	return s, hs.URL
+}
+
+func (s *forbiddingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	forbid := s.forbid
+	s.mu.Unlock()
+	if forbid != nil && forbid(r) {
+		w.Header().Set("Content-Type", s.contentType)
+		w.WriteHeader(s.status)
+		_, _ = io.WriteString(w, s.body)
+		return
+	}
+	if r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") == "" {
+		s.sessions.Add(1)
+	}
+	s.mcp.ServeHTTP(w, r)
+}
+
+func (s *forbiddingServer) setForbid(f func(*http.Request) bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.forbid = f
+}
+
+func isPOST(r *http.Request) bool { return r.Method == http.MethodPost }
+
+func weatherTool(t *testing.T, cfg mcptoolset.Config) (toolinternal.FunctionTool, agent.Context) {
+	t.Helper()
+	ts, err := mcptoolset.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ts.(io.Closer).Close() })
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	tools, err := ts.Tools(icontext.NewReadonlyContext(invCtx))
+	if err != nil {
+		t.Fatalf("Tools() error = %v", err)
+	}
+	return tools[0].(toolinternal.FunctionTool), agent.NewToolContext(invCtx, "", nil, nil)
+}
+
+func TestForbiddenToolCall(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+		wantErr     string
+		newSession  bool
+	}{
+		{
+			name:        "403 with text body",
+			status:      http.StatusForbidden,
+			contentType: "text/plain",
+			body:        "denied by policy\n",
+			wantErr:     "HTTP 403 Forbidden: denied by policy",
+			newSession:  true,
+		},
+		{
+			name:        "401 with JSON body",
+			status:      http.StatusUnauthorized,
+			contentType: "application/json",
+			body:        `{"error":"token expired"}`,
+			wantErr:     `HTTP 401 Unauthorized: {"error":"token expired"}`,
+			newSession:  true,
+		},
+		{
+			name:        "long body",
+			status:      http.StatusForbidden,
+			contentType: "text/plain",
+			body:        strings.Repeat("x", 2000),
+			wantErr:     "HTTP 403 Forbidden: " + strings.Repeat("x", 1000),
+			newSession:  true,
+		},
+		{
+			name:        "JSON-RPC error body",
+			status:      http.StatusForbidden,
+			contentType: "application/json",
+			body:        `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"denied by policy"}}`,
+			wantErr:     "denied by policy: rejected by transport: Forbidden",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, url := newForbiddingServer(t, tc.status, tc.contentType, tc.body)
+			weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url})
+
+			s.setForbid(isPOST)
+			_, err := weather.Run(ctx, map[string]any{"city": "Paris"})
+			if err == nil || !strings.HasSuffix(err.Error(), tc.wantErr) {
+				t.Errorf("Run() error = %v, want it to end with %q", err, tc.wantErr)
+			}
+
+			s.setForbid(nil)
+			before := s.sessions.Load()
+			if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err != nil {
+				t.Fatalf("Run() after refusal error = %v", err)
+			}
+			if got := s.sessions.Load() > before; got != tc.newSession {
+				t.Errorf("new session after refusal = %v, want %v", got, tc.newSession)
+			}
+		})
+	}
+}
+
+func TestForbiddenConnect(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	s.setForbid(isPOST)
+	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ts.(io.Closer).Close() }()
+	ctx := icontext.NewReadonlyContext(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{}))
+	_, err = ts.Tools(ctx)
+	if want := "HTTP 403 Forbidden: denied by policy"; err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("Tools() error = %v, want it to end with %q", err, want)
+	}
+}
+
+func TestForbiddenStreamGET(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	var gets atomic.Int32
+	s.setForbid(func(r *http.Request) bool {
+		if r.Method != http.MethodGet {
+			return false
+		}
+		gets.Add(1)
+		return true
+	})
+	weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url})
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if gets.Load() == 0 {
+		t.Fatal("client sent no stream GET")
+	}
+}
+
+func TestForbiddenWithOAuthHandler(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	s.setForbid(isPOST)
+	h := &failingOAuthHandler{err: errors.New("authorization failed")}
+	ts, err := mcptoolset.New(mcptoolset.Config{
+		Transport: &mcp.StreamableClientTransport{Endpoint: url, OAuthHandler: h},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ts.(io.Closer).Close() }()
+	ctx := icontext.NewReadonlyContext(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{}))
+	if _, err := ts.Tools(ctx); !errors.Is(err, h.err) {
+		t.Errorf("Tools() error = %v, want %v", err, h.err)
+	}
+}
+
+type failingOAuthHandler struct{ err error }
+
+func (h *failingOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, error) {
+	return nil, nil
+}
+
+func (h *failingOAuthHandler) Authorize(context.Context, *http.Request, *http.Response) error {
+	return h.err
+}
