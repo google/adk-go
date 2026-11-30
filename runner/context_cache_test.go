@@ -43,6 +43,7 @@ import (
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/session/database"
 )
 
@@ -843,5 +844,117 @@ func TestNew_CopiesContextCache(t *testing.T) {
 
 	if creates, _ := api.snapshot(); creates != 1 {
 		t.Errorf("caches created = %d after the caller raised its MinTokens, want 1 from the runner's own copy", creates)
+	}
+}
+
+type stubCompactionSummarizer struct {
+	text         string
+	promptTokens int32
+}
+
+func (s stubCompactionSummarizer) SummarizeEvents(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	if len(events) == 0 {
+		return compaction.SummarizeResult{}, nil
+	}
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText(s.text, genai.RoleModel),
+		Usage:   &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: s.promptTokens},
+	}, nil
+}
+
+func TestRunner_ContextCacheInvalidatesAndSettlesOnCompaction(t *testing.T) {
+	api := &cachingGeminiAPI{}
+	r, sessionService := newCachingRunnerWith(t, Config{
+		Agent:          cachingAgent(t, api, llmagent.Config{}),
+		SessionService: session.InMemoryService(),
+		ContextCache:   &model.ContextCacheConfig{MinTokens: 1000},
+		Compaction: &compaction.Config{
+			CompactionInterval: 2,
+			OverlapSize:        0,
+			Summarizer: stubCompactionSummarizer{
+				text:         "Summary of turns 1 and 2.",
+				promptTokens: 42,
+			},
+		},
+	})
+
+	wantLive := [][]string{
+		nil,
+		{"cachedContents/1"},
+		nil,
+		{"cachedContents/2"},
+	}
+	for turn := 1; turn <= 4; turn++ {
+		if err := runTurn(t, r, turn); err != nil {
+			t.Fatalf("turn %d failed: %v", turn, err)
+		}
+		checkCachesMatchSession(t, api, sessionService, turn)
+		if diff := cmp.Diff(wantLive[turn-1], api.liveCaches()); diff != "" {
+			t.Errorf("after turn %d liveCaches() mismatch (-want +got):\n%s", turn, diff)
+		}
+	}
+
+	creates, generates := api.snapshot()
+	if creates != 2 {
+		t.Fatalf("caches created = %d, want 2", creates)
+	}
+	if len(generates) != 4 {
+		t.Fatalf("generateContent calls = %d, want 4", len(generates))
+	}
+
+	wantCache := []string{"", "cachedContents/1", "", "cachedContents/2"}
+	wantInstruction := []bool{true, false, true, false}
+	wantContents := []int{1, 1, 2, 1}
+	for i, sent := range generates {
+		gotCache, _ := sent["cachedContent"].(string)
+		if gotCache != wantCache[i] {
+			t.Errorf("turn %d cachedContent = %q, want %q", i+1, gotCache, wantCache[i])
+		}
+		_, hasInstruction := sent["systemInstruction"]
+		if hasInstruction != wantInstruction[i] {
+			t.Errorf("turn %d sent systemInstruction = %v, want %v", i+1, hasInstruction, wantInstruction[i])
+		}
+		contents, _ := sent["contents"].([]any)
+		if len(contents) != wantContents[i] {
+			t.Errorf("turn %d sent %d contents, want %d", i+1, len(contents), wantContents[i])
+		}
+	}
+
+	stored := storedCacheMetadata(t, sessionService)
+	if len(stored) != 4 {
+		t.Fatalf("assistant events with cache state = %d, want 4", len(stored))
+	}
+	if stored[0].Active() || stored[0].ContentsCount != 0 {
+		t.Errorf("turn 1 CacheMetadata = %+v, want inactive with ContentsCount 0", stored[0])
+	}
+	if stored[1].CacheName != "cachedContents/1" || stored[1].InvocationsUsed != 1 || stored[1].ContentsCount != 2 {
+		t.Errorf("turn 2 CacheMetadata = %+v, want cachedContents/1 InvocationsUsed=1 ContentsCount=2", stored[1])
+	}
+	if stored[2].Active() || stored[2].ContentsCount != 1 {
+		t.Errorf("turn 3 CacheMetadata = %+v, want inactive with ContentsCount 1", stored[2])
+	}
+	if stored[3].CacheName != "cachedContents/2" || stored[3].InvocationsUsed != 1 || stored[3].ContentsCount != 3 {
+		t.Errorf("turn 4 CacheMetadata = %+v, want cachedContents/2 InvocationsUsed=1 ContentsCount=3", stored[3])
+	}
+
+	api.mu.Lock()
+	secondCreate := api.createBodies[1]
+	api.mu.Unlock()
+
+	cachedContents, _ := secondCreate["contents"].([]any)
+	if len(cachedContents) != 3 {
+		t.Fatalf("second cache creation contents length = %d, want 3", len(cachedContents))
+	}
+	firstCached, _ := cachedContents[0].(map[string]any)
+	if gotRole, _ := firstCached["role"].(string); gotRole != "model" {
+		t.Errorf("second cache creation contents[0].role = %q, want %q", gotRole, "model")
+	}
+	parts, _ := firstCached["parts"].([]any)
+	if len(parts) != 1 {
+		t.Fatalf("second cache creation contents[0].parts length = %d, want 1", len(parts))
+	}
+	part0, _ := parts[0].(map[string]any)
+	if gotText, _ := part0["text"].(string); gotText != "Summary of turns 1 and 2." {
+		t.Errorf("second cache creation contents[0].parts[0].text = %q, want %q", gotText, "Summary of turns 1 and 2.")
 	}
 }
