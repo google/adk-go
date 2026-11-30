@@ -96,9 +96,13 @@ A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
 parsed out of a title — or while a backport pull request for it is open. Close
 that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A branch
-left behind by a run that died does not suppress anything: the next run replays
-it.
+queued again, which is how you regenerate a backport that went stale. A
+`backport/v1/pr-<n>` branch with no open pull request — its pull request was
+closed, a run died before opening one, or someone finishing a conflict by hand
+has not opened it yet — is skipped with a warning rather than failing the run.
+Open its pull request if the branch holds a finished backport, delete the
+branch to have the PR replayed, or drop `v1-needed` from the original if it
+does not need a backport after all.
 
 Backport PRs get the usual CI, because `go.yml` runs on every pull request
 whatever its base branch, and `apidiff.yml` lists `v1` among the base branches
@@ -247,7 +251,11 @@ information on using pull requests.
     associated. If a relevant issue doesn't exist, please create one first, then
     reference it from the PR description with `Closes: #<number>` or
     `Related: #<number>`. Describe the problem and the solution in the PR
-    description as well, following the structure of our issue templates.
+    description as well, following the structure of our issue templates. For
+    the release notes to link the issue a PR fixes, the merged commit message
+    must also end with a line such as `Fixes #<number>`. On a single-commit PR,
+    end your commit message with it. On a PR with several commits, the
+    maintainer who merges moves it to the end of the squash message.
 -   Small, focused PRs. Keep changes minimal—one concern per PR.
 -   Library code must not write diagnostics to stdout, stderr, the standard
     `log` package's logger or `slog`'s default logger, and `golangci-lint`
@@ -259,7 +267,9 @@ information on using pull requests.
     title, and in the commit subject too on a single-commit PR, where that is
     what lands instead. Release tooling reads the landed subject to pick the
     next version and build the release notes, and silently skips anything with
-    no recognized type.
+    no recognized type. The `Require conventional subject` check flags a title
+    or subject that release tooling would skip. It accepts the types listed in
+    `.github/release-please-config.json`, plus `revert`.
 -   If the change alters behavior for anyone already on the current release, say
     so in the description: what differs, and who is affected. This includes bug
     fixes, since a fix that alters an observable result is still a behavior
@@ -279,7 +289,7 @@ First install the `golangci-lint` version CI pins. A newer release reports
 findings CI does not, which reads as a failure you did not cause:
 
 ```bash
-go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.3.1
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 ```
 
 Then set up the Go workspace and run every module:

@@ -16,12 +16,15 @@ package responses
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"time"
 
 	"github.com/openai/openai-go/v3"
 	oairesponses "github.com/openai/openai-go/v3/responses"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal"
@@ -41,6 +44,21 @@ type Model struct {
 // Name returns the model name a request is sent with when it does not name
 // one itself.
 func (m *Model) Name() string { return m.name }
+
+func (m *Model) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
+// RunHTTPOptions returns the fields of a run's HTTP options the Responses
+// endpoint accepts; see shared.RunHTTPOptions.
+func (m *Model) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	return shared.RunHTTPOptions(opts)
+}
+
+// RunLabels returns no labels, because the Responses API has no request
+// labels. The agent flow therefore merges none of a run's labels into a
+// request (see agent.RunConfig.Labels).
+func (m *Model) RunLabels(map[string]string) map[string]string { return nil }
 
 // GenerateContent converts a generic LLMRequest into an OpenAI-specific request,
 // then calls the OpenAI API. It handles both streaming and non-streaming responses.
@@ -82,6 +100,7 @@ func (m *Model) generate(ctx context.Context, params oairesponses.ResponseNewPar
 			yield(nil, err)
 			return
 		}
+		traceInvalidUsage(ctx, resp.Usage)
 		llmResp := converters.Genai2LLMResponse(genaiResp)
 		attachMetadata(llmResp, resp)
 		attachFinishSignal(llmResp, resp, false)
@@ -170,6 +189,8 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 		}
 
 		final := aggregator.Close()
+		var completedContent *genai.Content
+		var terminalConversionErr error
 		if !shared.CarriesContent(final) && term.seen {
 			// The deltas contributed nothing that survived aggregation, but the
 			// terminal event can still hold the whole turn: a batched message,
@@ -196,10 +217,14 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 			// it as a delta. Keep the aggregate if the snapshot is unusable or
 			// omits content that was already streamed.
 			if genaiResp, err := convertResponse(term.resp); err == nil {
-				content := genaiResp.Candidates[0].Content
-				if shared.CompletedContentSupersedes(final.Content, content) {
-					final.Content = content
+				completedContent = genaiResp.Candidates[0].Content
+				// If the snapshot preserves the streamed content, use it before
+				// adoption so additional calls do not borrow streamed arguments.
+				if shared.CompletedContentSupersedes(final.Content, completedContent) {
+					final.Content = completedContent
 				}
+			} else {
+				terminalConversionErr = err
 			}
 		}
 		if final == nil {
@@ -210,7 +235,27 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 			yield(nil, err)
 			return
 		}
-		finalizeStreamResponse(final, term)
+		// Retry after adoption: when the snapshot restates the call's ID and
+		// arguments, correcting an item-ID fallback can make it supersede.
+		if shared.CompletedContentSupersedes(final.Content, completedContent) {
+			final.Content = completedContent
+		}
+		// Record only recovered failures; errors returned above belong to the
+		// caller. Classify them without retaining provider-controlled error text.
+		var errorType string
+		switch {
+		case errors.Is(terminalConversionErr, shared.ErrUnsupportedOutputItemType):
+			errorType = "unsupported_output_item"
+		case errors.Is(terminalConversionErr, shared.ErrUnsupportedMessageContentType):
+			errorType = "unsupported_message_content"
+		case errors.Is(terminalConversionErr, shared.ErrFunctionCallArgs):
+			errorType = "invalid_function_call_arguments"
+		}
+		if errorType != "" {
+			trace.SpanFromContext(ctx).AddEvent("openai.terminal_response_conversion_failed",
+				trace.WithAttributes(attribute.String("error.type", errorType)))
+		}
+		finalizeStreamResponse(ctx, final, term)
 		yield(final, nil)
 	}
 }
@@ -468,11 +513,11 @@ func restoreUnstated(part *genai.Part, streamed *genai.FunctionCall, argsUsable,
 // OpenAI response is in reach — hence the fields copied here, which are what
 // let a streamed turn report what the same turn reports unstreamed. An erroring
 // stream never arrives: the error ends the turn in place of TurnComplete.
-func finalizeStreamResponse(final *model.LLMResponse, term terminalEvent) {
+func finalizeStreamResponse(ctx context.Context, final *model.LLMResponse, term terminalEvent) {
 	final.TurnComplete = true
 	if term.resp != nil {
 		attachMetadata(final, term.resp)
-		final.ModelVersion = string(term.resp.Model)
+		final.ModelVersion = term.resp.Model
 	}
 	if !term.seen {
 		// The model never said why it stopped, and finishReason would read that
@@ -484,6 +529,7 @@ func finalizeStreamResponse(final *model.LLMResponse, term terminalEvent) {
 	}
 	// term.seen implies term.resp != nil.
 	final.UsageMetadata = convertUsage(term.resp.Usage)
+	traceInvalidUsage(ctx, term.resp.Usage)
 	final.FinishReason = finishReason(term.resp, term.incomplete)
 	final.LogprobsResult = logprobsFor(term.resp, shared.AnswerText(final.Content))
 	attachFinishSignal(final, term.resp, term.incomplete)

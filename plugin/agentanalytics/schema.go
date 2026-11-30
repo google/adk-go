@@ -16,6 +16,7 @@ package agentanalytics
 
 import (
 	"bytes"
+	"strings"
 
 	bq "cloud.google.com/go/bigquery"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -75,8 +76,8 @@ func EventsSchema() bq.Schema {
 	}
 }
 
-// ArrowSchema returns the Arrow schema for the events table.
-func ArrowSchema() *arrow.Schema {
+// arrowSchema returns the Arrow schema for the events table.
+func arrowSchema() *arrow.Schema {
 	return arrow.NewSchema(
 		[]arrow.Field{
 			{Name: timestampField, Type: arrow.FixedWidthTypes.Timestamp_us, Nullable: false},
@@ -161,9 +162,9 @@ func projectEventsSchema(denied map[string]struct{}) bq.Schema {
 	return projected
 }
 
-// projectArrowSchema returns ArrowSchema without the columns in denied.
+// projectArrowSchema returns arrowSchema without the columns in denied.
 func projectArrowSchema(denied map[string]struct{}) *arrow.Schema {
-	schema := ArrowSchema()
+	schema := arrowSchema()
 	if len(denied) == 0 {
 		return schema
 	}
@@ -174,11 +175,6 @@ func projectArrowSchema(denied map[string]struct{}) *arrow.Schema {
 		}
 	}
 	return arrow.NewSchema(fields, nil)
-}
-
-// SerializedArrowSchema returns the serialized Arrow schema for the events table.
-func SerializedArrowSchema() ([]byte, error) {
-	return serializeArrowSchema(ArrowSchema())
 }
 
 func serializeArrowSchema(schema *arrow.Schema) ([]byte, error) {
@@ -193,8 +189,8 @@ func serializeArrowSchema(schema *arrow.Schema) ([]byte, error) {
 
 // upgradeTableSchema compares an existing BigQuery table schema with the
 // desired schema, preserving existing column order and appending any missing
-// fields (or nested RECORD sub-fields). It returns the merged schema and
-// whether any additions were needed.
+// fields (or nested RECORD sub-fields) as NULLABLE. It returns the merged
+// schema and whether any additions were needed.
 func upgradeTableSchema(existing, desired bq.Schema) (bq.Schema, bool, error) {
 	return mergeSchemaFields(existing, desired, "")
 }
@@ -202,26 +198,31 @@ func upgradeTableSchema(existing, desired bq.Schema) (bq.Schema, bool, error) {
 func mergeSchemaFields(existing, desired bq.Schema, prefix string) (bq.Schema, bool, error) {
 	existingByName := make(map[string]*bq.FieldSchema, len(existing))
 	for _, f := range existing {
-		existingByName[f.Name] = f
+		existingByName[strings.ToLower(f.Name)] = f
 	}
 	var newFields bq.Schema
 	updatedRecords := make(map[string]*bq.FieldSchema)
 
 	for _, df := range desired {
-		ef, ok := existingByName[df.Name]
+		key := strings.ToLower(df.Name)
+		ef, ok := existingByName[key]
 		if !ok {
-			newFields = append(newFields, df)
+			newFields = append(newFields, cloneNullableFieldSchema(df))
 			continue
 		}
 		fieldPath := df.Name
 		if prefix != "" {
 			fieldPath = prefix + "." + df.Name
 		}
-		if ef.Type != df.Type || ef.Required != df.Required || ef.Repeated != df.Repeated {
+		if ef.Type != df.Type || (ef.Required && !df.Required) || ef.Repeated != df.Repeated {
 			return nil, false, &schemaMismatchError{
-				field:   fieldPath,
-				gotType: ef.Type, gotReq: ef.Required, gotRep: ef.Repeated,
-				wantType: df.Type, wantReq: df.Required, wantRep: df.Repeated,
+				field:    fieldPath,
+				gotType:  ef.Type,
+				gotReq:   ef.Required,
+				gotRep:   ef.Repeated,
+				wantType: df.Type,
+				wantReq:  df.Required,
+				wantRep:  df.Repeated,
 			}
 		}
 		if df.Type == bq.RecordFieldType && len(df.Schema) > 0 {
@@ -232,7 +233,7 @@ func mergeSchemaFields(existing, desired bq.Schema, prefix string) (bq.Schema, b
 			if subChanged {
 				clone := *ef
 				clone.Schema = mergedSub
-				updatedRecords[df.Name] = &clone
+				updatedRecords[key] = &clone
 			}
 		}
 	}
@@ -243,7 +244,7 @@ func mergeSchemaFields(existing, desired bq.Schema, prefix string) (bq.Schema, b
 
 	merged := make(bq.Schema, 0, len(existing)+len(newFields))
 	for _, ef := range existing {
-		if updated, ok := updatedRecords[ef.Name]; ok {
+		if updated, ok := updatedRecords[strings.ToLower(ef.Name)]; ok {
 			merged = append(merged, updated)
 		} else {
 			merged = append(merged, ef)
@@ -251,6 +252,18 @@ func mergeSchemaFields(existing, desired bq.Schema, prefix string) (bq.Schema, b
 	}
 	merged = append(merged, newFields...)
 	return merged, true, nil
+}
+
+func cloneNullableFieldSchema(f *bq.FieldSchema) *bq.FieldSchema {
+	cloned := *f
+	cloned.Required = false
+	if len(f.Schema) > 0 {
+		cloned.Schema = make(bq.Schema, len(f.Schema))
+		for i, sf := range f.Schema {
+			cloned.Schema[i] = cloneNullableFieldSchema(sf)
+		}
+	}
+	return &cloned
 }
 
 type schemaMismatchError struct {

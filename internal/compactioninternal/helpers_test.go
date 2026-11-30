@@ -24,6 +24,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
@@ -106,6 +107,13 @@ func confirmationEvent(id, invocationID string, ts int, callID string) *session.
 	return ev
 }
 
+// withAuthRequest attaches a credential request for callID to ev. A tool puts
+// the request on its own response for that call.
+func withAuthRequest(ev *session.Event, callID string) *session.Event {
+	ev.Actions.RequestedAuthConfigs = map[string]toolauth.Config{callID: {}}
+	return ev
+}
+
 // compactionEvent builds a stored compaction event: it sits at timestamp ts in
 // the stream and covers the inclusive range [start, end].
 // compactionEvent builds a stored record covering [start, end] except for
@@ -161,6 +169,8 @@ type fakeModel struct {
 }
 
 func (m *fakeModel) Name() string { return "fake-model" }
+
+func (*fakeModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *fakeModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.requests = append(m.requests, req)

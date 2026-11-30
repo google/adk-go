@@ -37,7 +37,9 @@ var (
 	ErrMultipleCandidatesNotSupported = errors.New("openai: multiple candidates per request are not supported")
 	// ErrPenaltiesNotSupported is returned when frequency/presence penalties are used with the Responses API, which does not support them.
 	ErrPenaltiesNotSupported = errors.New("openai: frequency/presence penalties are not supported")
-	// ErrLabelsNotSupported is returned when request labels are used, which is not supported.
+	// ErrLabelsNotSupported is returned when the request carries a label other than
+	// the ADK agent-name label (adk_agent_name), which is ignored, or an empty
+	// non-nil labels map. Neither OpenAI API has request labels.
 	ErrLabelsNotSupported = errors.New("openai: request labels are not supported")
 	// ErrSafetySettingsNotSupported is returned when Gemini safety settings are used, which is not supported.
 	ErrSafetySettingsNotSupported = errors.New("openai: gemini safety settings are not supported")
@@ -57,11 +59,9 @@ var (
 	// URI, leaving nothing to name the media.
 	ErrMediaURIRequired = errors.New("openai: file data part is missing a uri")
 	// ErrMediaOnAssistantTurn is returned when a replayed assistant turn
-	// carries media. The Responses endpoint replays a prior assistant turn as
-	// "output_text" items, which have no field for an image or a file, so
-	// media there is refused rather than dropped on the way out. Chat
-	// Completions does not return it yet: it refuses all media with an
-	// unsupported content part error until its emitter lands.
+	// carries media on either the Responses or Chat Completions endpoint.
+	// Neither endpoint's assistant message representation can carry an image
+	// or a file, so media there is refused rather than silently dropped.
 	ErrMediaOnAssistantTurn = errors.New("openai: media on a replayed assistant turn is not supported")
 	// ErrUnsupportedConfigField is returned when a generation config field has no equivalent on the selected API; the message names it.
 	ErrUnsupportedConfigField = errors.New("openai: unsupported generation config field")
