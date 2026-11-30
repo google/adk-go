@@ -49,7 +49,9 @@ type inMemoryService struct {
 	artifacts omap.Map[string, *artifactEntry]
 }
 
-// InMemoryService returns a new in-memory artifact service.
+// InMemoryService returns a new in-memory artifact service. Load reports a
+// version that holds the rewind marker (see [IsRewindTombstone]) as not
+// found.
 func InMemoryService() Service {
 	return &inMemoryService{}
 }
@@ -282,6 +284,11 @@ func (s *inMemoryService) resolve(appName, userID, sessionID, fileName string, v
 		}
 
 		if !isArtifactRef(entry.part) {
+			// A version holding the rewind marker loads as absent; earlier
+			// versions still load.
+			if IsRewindTombstone(entry.part) {
+				return nil, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
+			}
 			return entry, nil
 		}
 
