@@ -22,6 +22,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -188,7 +189,7 @@ func (s *nodeScanState) addInterrupt(id string) {
 // share it. Empty invocationID disables the filter (scan all history).
 // Mirrors adk-python _reconstruct_node_states' invocation_id gate.
 func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string) (*RunState, error) {
-	if sess == nil {
+	if sess == nil || sess.Events() == nil {
 		return nil, nil
 	}
 	nodesByName := buildNodesByName(w.graph)
@@ -202,7 +203,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 	// re-entry node's input: every node's cached output, the set of
 	// nodes that ran, and the workflow's seed input.
 	nodeOutputs, completed := collectNodeOutputs(events, nodesByName, invocationID, w.name)
-	workflowInput := firstUserInput(events, invocationID)
+	workflowInput := firstUserSeed(events, invocationID)
 
 	// Stage 3: turn each interrupted node's scan into a NodeState.
 	state, err := w.buildRunState(scans, nodesByName, nodeOutputs, workflowInput)
@@ -214,7 +215,11 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 	}
 	// Restore completed predecessors as well as interrupted nodes. Join
 	// barriers consult Nodes, not the completed set used to skip replayed
-	// successors, and need the predecessors' outputs after a resume.
+	// successors, and need the predecessors' outputs after a resume. Start
+	// carries the workflow's seed, which a join with Start as a predecessor
+	// reads.
+	state.Nodes[Start.Name()] = &NodeState{Status: NodeCompleted, Input: workflowInput}
+	completed[Start.Name()] = true
 	for name, output := range nodeOutputs {
 		if _, exists := state.Nodes[name]; !exists {
 			ns := &NodeState{Status: NodeCompleted, Output: output}
@@ -614,44 +619,32 @@ func (w *Workflow) predecessorInput(node Node, nodeOutputs map[string]any, workf
 	}
 	for _, e := range incoming {
 		if e.From.Name() == Start.Name() {
-			return workflowInput, Start.Name()
+			return w.graph.startSeedFor(workflowInput, node), Start.Name()
 		}
 	}
 	return nodeOutputs[incoming[0].From.Name()], incoming[0].From.Name()
 }
 
-// firstUserInput returns the seed workflow input: the text of the
-// first user event in history (the original prompt), used as the
-// START successor's input on re-entry. Resume turns (user
-// FunctionResponses) are skipped. When invocationID is non-empty, only
-// that invocation's user events are considered, so the seed is the
-// current run's prompt rather than an earlier run's.
-func firstUserInput(events session.Events, invocationID string) any {
+// firstUserSeed returns the seed workflow input: the START seed built
+// from the first user event in history (the original prompt), used as
+// the START successor's input on re-entry. Resume turns (user
+// FunctionResponses) and user events without parts are skipped. When
+// invocationID is non-empty, only that invocation's user events are
+// considered, so the seed is the current run's prompt rather than an
+// earlier run's. Returns nil when no such event exists.
+func firstUserSeed(events session.Events, invocationID string) any {
 	for i := range events.Len() {
 		ev := events.At(i)
-		if ev == nil || ev.Author != "user" || ev.Content == nil {
+		if ev == nil || ev.Author != "user" || ev.Content == nil || len(ev.Content.Parts) == 0 {
 			continue
 		}
 		if invocationID != "" && ev.InvocationID != invocationID {
 			continue
 		}
-		var text strings.Builder
-		hasFR := false
-		for _, p := range ev.Content.Parts {
-			if p == nil {
-				continue
-			}
-			if p.FunctionResponse != nil {
-				hasFR = true
-			}
-			text.WriteString(p.Text)
-		}
-		if hasFR {
+		if len(utils.FunctionResponses(ev.Content)) > 0 {
 			continue
 		}
-		if text.String() != "" {
-			return text.String()
-		}
+		return newStartSeed(ev.Content)
 	}
 	return nil
 }

@@ -1166,7 +1166,7 @@ func appendSuccessor(out []successor, g *graph, state *RunState, target Node, in
 	if _, isJoin := target.(*JoinNode); !isJoin {
 		return append(out, successor{
 			node:        target,
-			input:       input,
+			input:       g.startSeedFor(input, target),
 			triggeredBy: triggeredBy,
 			branch:      parentBranch,
 		})
@@ -1188,7 +1188,8 @@ func appendSuccessor(out []successor, g *graph, state *RunState, target Node, in
 // recorded Output for every predecessor of target. Returns
 // (nil, false) if any predecessor is not yet NodeCompleted; a
 // predecessor that completed without an output contributes a nil
-// value (same as the absence the predecessor itself emitted).
+// value (same as the absence the predecessor itself emitted). START
+// contributes the workflow's seed as resolved by graph.startSeedFor.
 func aggregatePredecessorOutputs(g *graph, state *RunState, target Node) (map[string]any, bool) {
 	predEdges := g.predecessorsOf(target)
 	aggregated := make(map[string]any, len(predEdges))
@@ -1197,6 +1198,12 @@ func aggregatePredecessorOutputs(g *graph, state *RunState, target Node) (map[st
 		ns := state.Nodes[name]
 		if ns == nil || ns.Status != NodeCompleted {
 			return nil, false
+		}
+		if edge.From == Start {
+			// START carries the workflow's seed in its Input; it has
+			// no output of its own.
+			aggregated[name] = g.startSeedFor(ns.Input, target)
+			continue
 		}
 		aggregated[name] = ns.Output
 	}

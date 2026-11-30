@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
@@ -705,5 +706,163 @@ func TestWorkflowWithNoEdgesRunsToCompletion(t *testing.T) {
 				t.Errorf("Run() yielded %d events, want none: %+v", len(events), events)
 			}
 		})
+	}
+}
+
+// inputLog records, per node name, every input a node ran with. Nodes
+// of one workflow run on their own goroutines.
+type inputLog struct {
+	mu     sync.Mutex
+	inputs map[string][]any
+}
+
+func (l *inputLog) record(name string, in any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.inputs == nil {
+		l.inputs = map[string][]any{}
+	}
+	l.inputs[name] = append(l.inputs[name], in)
+}
+
+func (l *inputLog) recorded() map[string][]any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string][]any, len(l.inputs))
+	for name, in := range l.inputs {
+		out[name] = append([]any(nil), in...)
+	}
+	return out
+}
+
+// newLoggingNode returns a custom BaseNode embedder that records its
+// input in log and emits nothing.
+func newLoggingNode(name string, cfg NodeConfig, log *inputLog) Node {
+	return &hitlNode{
+		BaseNode: NewBaseNode(name, "", cfg),
+		run: func(_ agent.Context, input any, _ func(*session.Event, error) bool) {
+			log.record(name, input)
+		},
+	}
+}
+
+func TestWorkflow_StartSeed_ContentOnlyForContentTypedSuccessors(t *testing.T) {
+	log := &inputLog{}
+	type stateParams struct {
+		NodeInput *genai.Content
+	}
+	fromState, err := NewFunctionNodeFromState("from_state", func(_ agent.InvocationContext, p stateParams) (any, error) {
+		log.record("from_state", p.NodeInput)
+		return nil, nil
+	}, NodeConfig{})
+	if err != nil {
+		t.Fatalf("NewFunctionNodeFromState: %v", err)
+	}
+	successors := []Node{
+		NewFunctionNode("function", func(_ agent.Context, in *genai.Content) (any, error) {
+			log.record("function", in)
+			return nil, nil
+		}, NodeConfig{}),
+		NewFunctionNode("function_value", func(_ agent.Context, in genai.Content) (any, error) {
+			log.record("function_value", in)
+			return nil, nil
+		}, NodeConfig{}),
+		NewEmittingFunctionNode("emitting", func(_ agent.Context, in *genai.Content, _ func(*session.Event) error) (any, error) {
+			log.record("emitting", in)
+			return nil, nil
+		}, NodeConfig{}),
+		NewDynamicNode("dynamic", func(_ agent.Context, in *genai.Content, _ func(*session.Event) error) (any, error) {
+			log.record("dynamic", in)
+			return nil, nil
+		}, NodeConfig{}),
+		fromState,
+		newLoggingNode("custom_content", NodeConfig{ContentInput: true}, log),
+		NewFunctionNode("function_any", func(_ agent.Context, in any) (any, error) {
+			log.record("function_any", in)
+			return nil, nil
+		}, NodeConfig{}),
+		newLoggingNode("custom_text", NodeConfig{}, log),
+	}
+	var edges []Edge
+	for _, n := range successors {
+		edges = append(edges, Edge{From: Start, To: n})
+	}
+	w := mustNew(t, edges)
+	mockCtx := newMockCtx(t)
+	mockCtx.sess = fakeSession{events: sliceEvents{}}
+	mockCtx.userContent = &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "hello"}, nil, {Text: " world"}}}
+
+	drain(t, w.Run(mockCtx))
+
+	content := &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "hello"}, nil, {Text: " world"}}}
+	want := map[string][]any{
+		"function":       {content},
+		"function_value": {*content},
+		"emitting":       {content},
+		"dynamic":        {content},
+		"from_state":     {content},
+		"custom_content": {content},
+		"function_any":   {"hello world"},
+		"custom_text":    {"hello world"},
+	}
+	if diff := cmp.Diff(want, log.recorded()); diff != "" {
+		t.Errorf("inputs from Start (-want +got):\n%s", diff)
+	}
+}
+
+// A JoinNode after Start receives the message text as START's entry.
+func TestWorkflow_StartSeed_JoinNodeReceivesText(t *testing.T) {
+	join := NewJoinNode("join")
+	w := mustNew(t, []Edge{{From: Start, To: join}})
+	mockCtx := newMockCtx(t)
+	mockCtx.userContent = &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "hello"}}}
+
+	events := drain(t, w.Run(mockCtx))
+
+	if len(events) != 1 {
+		t.Fatalf("Run yielded %d events, want 1", len(events))
+	}
+	if diff := cmp.Diff(map[string]any{"START": "hello"}, events[0].Output); diff != "" {
+		t.Errorf("join output (-want +got):\n%s", diff)
+	}
+}
+
+func TestWorkflow_JoinWithStartAndPausedPredecessor_Resume(t *testing.T) {
+	asker := newHitlNode("asker", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+		yield(NewRequestInputEvent(ctx, session.RequestInput{InterruptID: "approval"}), nil)
+	})
+	join := NewJoinNode("join")
+	w := mustNew(t, []Edge{
+		{From: Start, To: join},
+		{From: Start, To: asker},
+		{From: asker, To: join},
+	})
+
+	turn1 := newMockCtx(t)
+	invID := turn1.InvocationID()
+	userEvent := &session.Event{Author: "user", InvocationID: invID}
+	userEvent.Content = &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "hello"}}}
+	turn1.userContent = userEvent.Content
+	history := append(sliceEvents{userEvent}, drain(t, w.Run(turn1))...)
+
+	answer := genai.NewContentFromFunctionResponse(WorkflowInputFunctionCallName, map[string]any{"result": "approved"}, genai.RoleUser)
+	answer.Parts[0].FunctionResponse.ID = "approval"
+	answerEvent := &session.Event{Author: "user", InvocationID: invID}
+	answerEvent.Content = answer
+	history = append(history, answerEvent)
+
+	state, err := w.ReconstructRunState(fakeSession{events: history}, invID)
+	if err != nil {
+		t.Fatalf("ReconstructRunState: %v", err)
+	}
+	turn2 := newMockCtx(t)
+	turn2.userContent = answer
+	events := drain(t, w.Resume(agent.Promote(turn2), state, map[string]any{"approval": "approved"}))
+	if len(events) != 1 {
+		t.Fatalf("Resume yielded %d events, want 1 (the join output)", len(events))
+	}
+	want := map[string]any{"START": "hello", "asker": "approved"}
+	if diff := cmp.Diff(want, events[0].Output); diff != "" {
+		t.Errorf("join output (-want +got):\n%s", diff)
 	}
 }
