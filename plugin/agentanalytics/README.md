@@ -11,8 +11,8 @@ checkpoints, compactions, and workflow node events, and streams them
 asynchronously to BigQuery through the BigQuery Storage Write API.
 
 This package lives in its own Go module
-(`google.golang.org/adk/plugin/agentanalytics`) so BigQuery, Cloud Storage, and
-Apache Arrow dependencies remain opt-in for `google.golang.org/adk/v2` users.
+(`google.golang.org/adk/plugin/agentanalytics`) so BigQuery and Apache Arrow
+dependencies remain opt-in for `google.golang.org/adk/v2` users.
 
 ## Requirements and Installation
 
@@ -23,11 +23,18 @@ See [go.mod](go.mod) for the minimum supported Go and
 go get google.golang.org/adk/plugin/agentanalytics
 ```
 
+This README documents the API on `main` (queued for the next release after
+`v0.1.0`). The Quick Start below compiles against `v0.1.0`, while newer fields
+such as `Config.CreateEvalViews` and `DropStats.RowErrorDrops` in later
+examples target `main`.
+
 ## Quick Start
 
-Construct the plugin with `NewBigQueryAgentAnalyticsPlugin`, register it in
-`runner.PluginConfig.Plugins`, and call `Close` during application shutdown so
-queued events are flushed before exit:
+Ensure the destination BigQuery dataset (such as `"agent_analytics"`) already
+exists -- the plugin creates the table inside that dataset, not the dataset
+itself. Construct the plugin with `NewBigQueryAgentAnalyticsPlugin`, register
+it in `runner.PluginConfig.Plugins`, and call the returned shutdown function
+(`Close`) during application shutdown so queued events are flushed before exit:
 
 ```go
 package example
@@ -43,7 +50,7 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-func newRunnerWithAnalytics(ctx context.Context, rootAgent agent.Agent) (*runner.Runner, func() error, error) {
+func newRunnerWithAnalytics(ctx context.Context, rootAgent agent.Agent) (r *runner.Runner, closeAnalytics func() error, err error) {
 	bqPlugin, err := agentanalytics.NewBigQueryAgentAnalyticsPlugin(
 		ctx,
 		"my-gcp-project",
@@ -54,7 +61,7 @@ func newRunnerWithAnalytics(ctx context.Context, rootAgent agent.Agent) (*runner
 		return nil, nil, err
 	}
 
-	r, err := runner.New(runner.Config{
+	r, err = runner.New(runner.Config{
 		AppName:        "my-app",
 		Agent:          rootAgent,
 		SessionService: session.InMemoryService(),
@@ -82,7 +89,9 @@ analytics tracking.
 
 The zero value of `agentanalytics.Config` has `Enabled: false`, which constructs
 a disabled no-op plugin. Always start custom configuration from
-`agentanalytics.DefaultConfig()`:
+`agentanalytics.DefaultConfig()`. This snippet and the `DropStats` snippet below
+are function-body fragments reusing the Quick Start imports and targeting `main`
+(the upcoming release after `v0.1.0`):
 
 ```go
 cfg := agentanalytics.DefaultConfig()
@@ -112,21 +121,31 @@ permission -- use `NewBigQueryAgentAnalyticsPluginWithClients`.
 
 ### 17-Column BigQuery Schema (`EventsSchema`, Version 2)
 
-- **Automatic setup and additive upgrades:** On construction, the plugin
-  verifies or creates the destination BigQuery table with the 17-column
+- **Automatic setup and additive upgrades:** On construction (when a non-nil
+  `*bigquery.Client` is available), the plugin verifies or creates the
+  destination BigQuery table inside the existing dataset using the 17-column
   `EventsSchema()` (`timestamp`, `event_id`, `event_type`, `agent`,
   `session_id`, `invocation_id`, `user_id`, `trace_id`, `span_id`,
   `parent_span_id`, `content`, `content_parts`, `attributes`, `latency_ms`,
-  `status`, `error_message`, and `is_truncated`), labeled with
-  `adk_schema_version="2"` (`SchemaVersion`).
+  `status`, `error_message`, and `is_truncated`), or a smaller projection when
+  `Config.PayloadColumnDenylist` omits optional columns. The
+  `adk_schema_version="2"` (`SchemaVersion`) table label is set on table
+  creation and additive schema upgrades (startup skips a label-only update when
+  all columns already match). Passing a `nil` `*bigquery.Client` to
+  `NewBigQueryAgentAnalyticsPluginWithClients` skips table setup and schema
+  upgrades.
 - **Partitioning and clustering:** Newly created tables are partitioned by UTC
   day on `timestamp` and clustered by `event_type`, `agent`, and `user_id` by
   default (`Config.ClusteringFields`).
 - **Schema controls:** Existing tables receive additive column upgrades unless
-  `Config.DisableSchemaUpgrade` is set. Optional payload columns (`content`,
-  `content_parts`, `attributes`, `latency_ms`) can be omitted via
-  `Config.PayloadColumnDenylist`. Startup status hooks are available through
-  `Config.OnSchemaReady` and `Config.OnSchemaError`.
+  `Config.DisableSchemaUpgrade` is set. When `Config.DisableSchemaUpgrade` is
+  true or a `nil` `*bigquery.Client` is passed to
+  `NewBigQueryAgentAnalyticsPluginWithClients`, apply additive column upgrades
+  to existing tables before upgrading to a release that writes new columns;
+  otherwise BigQuery Storage Write API appends fail and drop rows. Optional
+  payload columns (`content`, `content_parts`, `attributes`, `latency_ms`) can
+  be omitted via `Config.PayloadColumnDenylist`. Startup status hooks are
+  available through `Config.OnSchemaReady` and `Config.OnSchemaError`.
 
 ### Pre-Built Per-Event and Evaluation Views
 
@@ -152,7 +171,10 @@ permission -- use `NewBigQueryAgentAnalyticsPluginWithClients`.
   suffixes), `"temp:"`-prefixed keys, URI and `Authorization` credentials,
   sensitive keys inside embedded JSON/text, `error_message`, and declared Go
   types whose type name matches a sensitive key. Separately, `STATE_DELTA`
-  rows strip `"temp:"` keys unconditionally (even when redaction is disabled).
+  rows drop top-level `"temp:"` keys from `attributes.state_delta`
+  unconditionally (even when redaction is disabled), while the session state
+  snapshot (`attributes.session_metadata.state`) on the same row still follows
+  ordinary redaction.
 - **Truncation and formatting:** String payloads default to
   `Config.MaxContentLen` (`512000` runes); set
   `Config.CaptureFullMessageContent: true` (or `MaxContentLen: -1`) to lift
@@ -173,31 +195,38 @@ permission -- use `NewBigQueryAgentAnalyticsPluginWithClients`.
   batch flush time.
 - Offloaded parts are recorded as BigQuery `ObjectRef` entries in
   `content_parts` (with `Config.ConnectionID` as the authorizer when set).
-  Upload parallelism, timeouts, and queued memory are bounded by
-  `Config.GCSMaxConcurrentUploads` (default 8), `Config.GCSUploadTimeout`
-  (default 10s), and `Config.GCSMaxPendingUploadBytes` (default 256 MiB).
+  Upload parallelism, timeouts, and payload bytes reserved for pending Cloud
+  Storage uploads are bounded by `Config.GCSMaxConcurrentUploads` (default 8),
+  `Config.GCSUploadTimeout` (default 10s), and `Config.GCSMaxPendingUploadBytes`
+  (default 256 MiB); when reserving bytes would exceed that limit, the part is
+  not uploaded and falls back as if upload failed (keeping text parts inline).
 
 ### Delivery, `DropStats`, and `Close` Shutdown Semantics
 
 - **Asynchronous batching and delivery:** Events are queued and flushed in
   batches (`BatchSize`: 100, `BatchFlushIntv`: 1s, `QueueMaxSize`: 10000) with
   automatic Write API request splitting, exponential retry backoff
-  (`Config.RetryConfig`), per-row `RowErrors` isolation, and best-effort
-  run-end flushing (opt out via `Config.DisableFlushOnRunEnd`). Enable
+  (`Config.RetryConfig`), conditional per-row `RowErrors` isolation (when
+  `AppendRowsResponse.RowErrors` reports in-range rejections without
+  `AppendResult` alongside a nil or `InvalidArgument` status, and not after an
+  ambiguous send under `Config.ExactlyOnceDelivery`), and best-effort run-end
+  flushing (opt out via `Config.DisableFlushOnRunEnd`). Enable
   `Config.ExactlyOnceDelivery` to write through a COMMITTED stream with
   explicit offsets.
 - **Idempotent shutdown:** Calling `Close()` on the returned `*plugin.Plugin`
-  is safe across concurrent and repeated calls. Shutdown runs once, waits for
-  any in-flight background write (up to `Config.ShutdownTimeout`, default 10s),
-  and then drains queued events with a fresh `ShutdownTimeout` write budget
-  (plus up to half a `ShutdownTimeout` for queued Cloud Storage uploads), so
-  `Close()` can block for up to roughly 2x `ShutdownTimeout` without Cloud
-  Storage offloading and up to roughly 2.5x `ShutdownTimeout` with Cloud
-  Storage offloading. It recovers cleanup-step panics as errors so later
-  cleanup steps still run, and returns the cached error result on every call.
+  is safe across concurrent and repeated calls. Shutdown runs once: it cancels
+  and waits for any in-flight startup view creation (and `Config.OnSchemaReady`
+  callback), waits for any in-flight background write (up to
+  `Config.ShutdownTimeout`, default 10s), drains queued events with a fresh
+  `ShutdownTimeout` write budget (plus up to half a `ShutdownTimeout` for
+  queued Cloud Storage uploads), and closes owned clients, so flush and drain
+  alone can block for up to roughly 2x `ShutdownTimeout` without Cloud Storage
+  offloading and up to roughly 2.5x `ShutdownTimeout` with Cloud Storage
+  offloading. It recovers cleanup-step panics as errors so later cleanup steps
+  still run, and returns the cached error result on every call.
 - **Pipeline observability:** Use `AsBigQueryAgentAnalyticsPlugin` before or
   after `Close()` to inspect cumulative `DropStats` (`QueueFullDrops`,
-  `AppendFailureDrops`, `RowErrorDrops`, `FormatterFailureDrops`,
+  `AppendFailureDrops`, `RowErrorDrops` on `main`, `FormatterFailureDrops`,
   `ShutdownDrops`, and `TotalDrops`):
 
 ```go
@@ -220,12 +249,22 @@ This package writes to the same table schema version (`SchemaVersion` `"2"`,
 recorded in the `adk_schema_version` table label, while per-row
 `attributes.adk.schema_version` is `"1"`) and uses the same `event_type` names
 as `adk-python`'s BigQuery Agent Analytics plugin so Go and Python agents can
-share one events table. Intentional behavioral differences
-from `adk-python` -- including streaming `LLM_RESPONSE` aggregation, inferred
-`AGENT_ERROR`/`INVOCATION_ERROR` rows, `function_call_id` correlation, Cloud
-Storage metadata details, and `DropStats` fields -- are documented in
-[doc.go](doc.go) and on
-[pkg.go.dev](https://pkg.go.dev/google.golang.org/adk/plugin/agentanalytics).
+share one events table. Key cross-language details to note:
+
+- **OpenTelemetry invocation `parent_span_id` linkage:** When a run starts
+  inside an active OpenTelemetry span (for example, with an active
+  `TracerProvider`), invocation-span rows inherit that `trace_id` and link
+  `parent_span_id` to the enclosing OpenTelemetry span so separate invocations
+  sharing one request span stay distinct. Because that enclosing span has no
+  row in the BigQuery table, SQL root-row queries should not rely solely on
+  `parent_span_id IS NULL`.
+- **Full behavioral-differences reference:** See [doc.go](doc.go) (also
+  rendered on
+  [pkg.go.dev](https://pkg.go.dev/google.golang.org/adk/plugin/agentanalytics))
+  for the complete compatibility guide and intentional behavioral differences
+  from `adk-python`, including streaming `LLM_RESPONSE` aggregation, inferred
+  `AGENT_ERROR`/`INVOCATION_ERROR` rows, `function_call_id` correlation, Cloud
+  Storage metadata details, and `DropStats` fields.
 
 ## Documentation and License
 
