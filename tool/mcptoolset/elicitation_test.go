@@ -157,8 +157,8 @@ func TestCloseWaitsForMultiRoundTripElicitation(t *testing.T) {
 		<-canceled
 		synctest.Wait()
 		select {
-		case <-closed:
-			t.Fatal("Close returned before the elicitation handler finished")
+		case err := <-closed:
+			t.Fatalf("Close returned before the elicitation handler finished: %v", err)
 		default:
 		}
 		releaseOnce.Do(func() { close(release) })
