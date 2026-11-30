@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/readablejson"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -1088,13 +1089,11 @@ func buildTaskInputUserContent(events []*session.Event, isolationScope string, i
 			if fc.ID != isolationScope || len(fc.Args) == 0 {
 				continue
 			}
-			// Render args as JSON — the same shape an LLM would emit.
-			text, err := json.Marshal(fc.Args)
-			var argText string
+			// Render args as readable JSON text: the task agent's model reads
+			// non-ASCII and HTML characters as they are, not as \u escapes.
+			argText, err := readablejson.Encode(fc.Args)
 			if err != nil {
 				argText = fmt.Sprint(fc.Args)
-			} else {
-				argText = string(text)
 			}
 			parts := []*genai.Part{{Text: argText}}
 			if isSingleTurn {

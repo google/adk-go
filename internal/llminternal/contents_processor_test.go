@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -835,10 +836,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 		},
 	}
 
-	argsJSON, err := json.Marshal(args)
-	if err != nil {
-		t.Fatalf("marshal args: %v", err)
-	}
+	const argsJSON = `{"goal": "summarize"}`
 
 	t.Run("task mode prepends FC args without nudge", func(t *testing.T) {
 		taskAgent := utils.Must(llmagent.New(llmagent.Config{
@@ -858,7 +856,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 			}
 		}
 		want := []*genai.Content{
-			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: string(argsJSON)}}},
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: argsJSON}}},
 			genai.NewContentFromText("working on it", "model"),
 		}
 		if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
@@ -887,7 +885,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 		wantLeading := &genai.Content{
 			Role: genai.RoleUser,
 			Parts: []*genai.Part{
-				{Text: string(argsJSON)},
+				{Text: argsJSON},
 				{Text: llminternal.SingleTurnNudge},
 			},
 		}
@@ -939,6 +937,124 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 		genai.NewContentFromText("ack", "model"),
 	}
 	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestContentsRequestProcessor_TaskInputArgsFallbacks pins what a scoped
+// agent receives when the delegating call's arguments do not give JSON text:
+// arguments JSON cannot encode are written with fmt.Sprint and the request
+// goes on; non-finite floats are written as NaN, Infinity and -Infinity; and
+// empty arguments fall back to the invocation's user content.
+func TestContentsRequestProcessor_TaskInputArgsFallbacks(t *testing.T) {
+	t.Parallel()
+	const fcID = "fc-task"
+	userInput := genai.NewContentFromText("do the thing", genai.RoleUser)
+	testCases := []struct {
+		name string
+		args map[string]any
+		want []*genai.Content
+	}{
+		{
+			name: "arguments JSON cannot encode",
+			args: map[string]any{"c": complex(1, 2)},
+			want: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "map[c:(1+2i)]"}}}},
+		},
+		{
+			name: "non-finite floats",
+			args: map[string]any{"k": "v", "x": math.NaN(), "y": math.Inf(1), "z": math.Inf(-1)},
+			want: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: `{"k": "v", "x": NaN, "y": Infinity, "z": -Infinity}`}}}},
+		},
+		{
+			name: "empty arguments",
+			args: map[string]any{},
+			want: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "do the thing"}}}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{{
+				Author: "coord",
+				LLMResponse: model.LLMResponse{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: fcID, Name: "taskAgent", Args: tc.args}}},
+				}},
+			}}
+			taskAgent := utils.Must(llmagent.New(llmagent.Config{
+				Name:  "taskAgent",
+				Model: &testModel{},
+				Mode:  llmagent.ModeTask,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:          taskAgent,
+				IsolationScope: fcID,
+				UserContent:    userInput,
+				Session:        &fakeSession{events: events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestContentsRequestProcessor_TaskInputReadableJSON pins the text of a
+// scoped agent's task input: the delegating call's arguments with ", " and
+// ": " separators, no HTML escaping, literal non-ASCII text, typed Go values
+// formatted like their generic JSON form, and keys in sorted order.
+func TestContentsRequestProcessor_TaskInputReadableJSON(t *testing.T) {
+	t.Parallel()
+	const fcID = "fc-json"
+	events := []*session.Event{
+		{
+			Author: "coord",
+			LLMResponse: model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+						ID:   fcID,
+						Name: "taskAgent",
+						Args: map[string]any{
+							"b_html":   "a < b & c > d",
+							"a_utf8":   "שלום & 北京",
+							"c_nested": map[string]any{"z": 1, "a": []any{"x<y", true, nil, 2.5}},
+							"d_typed":  []string{"a < b", "c"},
+						},
+					}}},
+				},
+			},
+		},
+	}
+	taskAgent := utils.Must(llmagent.New(llmagent.Config{
+		Name:  "taskAgent",
+		Model: &testModel{},
+		Mode:  llmagent.ModeTask,
+	}))
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:          taskAgent,
+		IsolationScope: fcID,
+		Session:        &fakeSession{events: events},
+	})
+	req := &model.LLMRequest{}
+	for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+		if err != nil {
+			t.Fatalf("ContentsRequestProcessor() error = %v", err)
+		}
+	}
+	want := []*genai.Content{{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			Text: `{"a_utf8": "שלום & 北京", "b_html": "a < b & c > d", "c_nested": {"a": ["x<y", true, null, 2.5], "z": 1}, "d_typed": ["a < b", "c"]}`,
+		}},
+	}}
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
