@@ -15,122 +15,31 @@
 package compactioninternal
 
 import (
-	"fmt"
-	"slices"
 	"time"
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/summaryevent"
 	"google.golang.org/adk/v2/internal/utils"
-	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
 
-// newSummaryEvent builds the event that carries a summary: it names the events
-// the summary replaces, derives the bounding box over them, and applies the
-// authorship a stored summary needs.
-//
-// The returned event carries no ID, invocation ID or timestamp. Those are
-// assigned when it is appended, and the invocation ID is deliberately fresh
-// rather than one belonging to a covered turn, because sliding-window selection
-// counts invocations.
-//
-// Only prose parts of summary survive into the stored event. Whatever a
-// summarizer returns is replayed into later prompts as though the framework had
-// produced it, so a function call it invented or was tricked into emitting
-// cannot ride along, and a thought is not something the model chose to say.
-//
-// events must be non-empty and hold no nil element, and summary must be
-// non-nil and hold prose. usage may be nil. Bad input is an error rather than
-// a silently broken event, because a compaction that stands for nothing still
-// costs a model call and still leaves the prompt as large as it was.
+// newSummaryEvent builds the event that carries a summary of events with
+// [summaryevent.Build], and names the events of all inside its range that the
+// summary does not stand for. Its input rules and errors are Build's.
 func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage *genai.GenerateContentResponseUsageMetadata) (*session.Event, error) {
-	if len(events) == 0 {
-		return nil, fmt.Errorf("cannot summarize an empty event list")
+	ev, err := summaryevent.Build(events, summary, usage)
+	if err != nil {
+		return nil, err
 	}
-	// An empty summary is rejected, not just a nil one. Recording a compaction
-	// whose content says nothing deletes the covered turns from every future
-	// prompt and puts nothing in their place, which is worse than not
-	// compacting at all.
-	if !hasProse(summary) {
-		return nil, fmt.Errorf("summary content is empty, so compacting would delete the covered events and replace them with nothing")
-	}
-	// The window arrives from window selection rather than from a literal, and
-	// the snapshot handed to a summarizer preserves nil elements, so a nil here
-	// is an input to reject rather than a panic to hand back from the middle of
-	// a turn whose tools have already run.
-	for i, ev := range events {
-		if ev == nil {
-			return nil, fmt.Errorf("events[%d] is nil", i)
-		}
-	}
-	// The bounding box over the window, taken as a true minimum and maximum
-	// rather than as its first and last element.
-	//
-	// A stored event list is in append order, and a timestamp is stamped when
-	// an event is created, so two invocations in flight on one session leave
-	// the list non-monotonic with a single clock and no skew. Requiring the
-	// window to be sorted rejected exactly those sessions, and because nothing
-	// was then recorded the same window was re-selected and re-rejected on
-	// every later turn: two overlapping invocations were enough to stop a
-	// session compacting for good.
-	//
-	// Widening the box to the true span is safe now that the covered set names
-	// its events. It could not be done while coverage was the interval itself,
-	// because stretching the interval past the window's own endpoints would
-	// swallow events that were never summarized.
-	start, end := events[0].Timestamp, events[0].Timestamp
-	for _, ev := range events[1:] {
-		if ev.Timestamp.Before(start) {
-			start = ev.Timestamp
-		}
-		if ev.Timestamp.After(end) {
-			end = ev.Timestamp
-		}
-	}
+	c := ev.Actions.Compaction
+	c.ExcludedEvents = holes(events, all, c.StartTimestamp, c.EndTimestamp)
+	return ev, nil
+}
 
-	// Only prose survives into the stored summary. Whatever the summarizer
-	// returns is injected into later prompts verbatim, so a non-text part
-	// reaches the model as if the framework had produced it. A hallucinated or
-	// maliciously supplied FunctionCall would arrive unpaired, and a model may
-	// act on it. A summary is prose by definition, so anything else is dropped.
-	//
-	// A surviving part is copied whole rather than rebuilt from its text, so
-	// metadata that belongs with the prose travels with it.
-	//
-	// The thought signature is the exception, and it is dropped. A signature is
-	// a handle on one model's own reasoning within one exchange, meant to be
-	// handed back to that model on a later turn of the same exchange. This
-	// content is not going back to the summarizer: it becomes the agent's prior
-	// context, read by a different model on a different call, where the handle
-	// means nothing.
-	//
-	// Carrying it is not free either. Re-recording the end-to-end test with and
-	// without this line, the first request after a compaction went from 5,208
-	// bytes on the wire to 1,883, and the whole cassette from 45,757 to 37,149,
-	// on the path whose purpose is making prompts smaller. The signatures the
-	// agent replays for its own earlier turns are untouched: those go back to
-	// the model that issued them, which is what a signature is for.
-	content := genai.Content{Role: "model"}
-	for _, p := range summary.Parts {
-		if !utils.IsProsePart(p) {
-			continue
-		}
-		part := *p
-		part.ThoughtSignature = nil
-		content.Parts = append(content.Parts, &part)
-	}
-	if len(content.Parts) == 0 {
-		return nil, fmt.Errorf("summary content holds no prose, so compacting would delete the covered events and replace them with nothing")
-	}
-
-	// The summary inherits the branch and isolation scope of what it covers.
-	// Without them it carries Branch "" and IsolationScope "", which every
-	// branch filter admits and which makes it visible outside the scope its
-	// source events belonged to, leaking scoped content across the boundary the
-	// filters exist to enforce.
-	branch, scope := events[0].Branch, events[0].IsolationScope
-
+// holes returns the in-range non-compaction events of all, inside [start,
+// end], that events does not cover. events holds no nil element.
+func holes(events, all []*session.Event, start, end time.Time) []session.EventRef {
 	// The holes: events inside the range that this summary does not stand in
 	// for, because window selection filtered them out. Everything else in the
 	// range is covered, so the common case, a window with no holes in it,
@@ -206,32 +115,7 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 		seen[k] = struct{}{}
 		excluded = append(excluded, session.EventRef{InvocationID: ev.InvocationID, Timestamp: ev.Timestamp})
 	}
-
-	return &session.Event{
-		// Authored as "user" because a summary is injected context rather than
-		// something the agent said. It is re-authored as "model" when
-		// materialized into a prompt, so the model reads it as prior context.
-		Author:         "user",
-		Branch:         branch,
-		IsolationScope: scope,
-		Actions: session.EventActions{
-			Compaction: &session.EventCompaction{
-				StartTimestamp:   start,
-				EndTimestamp:     end,
-				CompactedContent: &content,
-				ExcludedEvents:   excluded,
-			},
-		},
-		LLMResponse: model.LLMResponse{UsageMetadata: usage},
-	}, nil
-}
-
-// hasProse reports whether c carries at least one prose part.
-func hasProse(c *genai.Content) bool {
-	if c == nil {
-		return false
-	}
-	return slices.ContainsFunc(c.Parts, utils.IsProsePart)
+	return excluded
 }
 
 // SanitizeSummary strips anything from a compaction record that must not reach

@@ -22,8 +22,8 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/summaryevent"
 	"google.golang.org/adk/v2/internal/telemetry"
-	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -195,7 +195,7 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 	if err != nil {
 		summary = nil
 	} else {
-		summary = stamp(ctx, summary)
+		summary = summaryevent.Stamp(ctx, summary)
 	}
 	if err != nil {
 		finish(err, "")
@@ -207,29 +207,6 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 		return nil, func(error, string) {}, nil
 	}
 	return summary, finish, nil
-}
-
-// stamp fills in the identity fields a [Summarizer] leaves blank, so the
-// returned event is ready to append.
-//
-// The invocation ID is deliberately fresh rather than borrowed from the covered
-// turns: sliding-window selection counts invocations, and reusing a covered one
-// would skew the next window. Both the ID and the timestamp come from
-// [platform], so a test that installs providers keeps deterministic output.
-func stamp(ctx context.Context, ev *session.Event) *session.Event {
-	if ev == nil {
-		return nil
-	}
-	if ev.ID == "" {
-		ev.ID = platform.NewUUID(ctx)
-	}
-	if ev.InvocationID == "" {
-		ev.InvocationID = "e-" + platform.NewUUID(ctx)
-	}
-	if ev.Timestamp.IsZero() {
-		ev.Timestamp = platform.Now(ctx)
-	}
-	return ev
 }
 
 // collect materializes a session's events into a slice.
