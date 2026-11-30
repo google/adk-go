@@ -412,7 +412,12 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// Context cache state has no column either. Without it the next
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.
-		event.CacheMetadata != nil
+		event.CacheMetadata != nil ||
+		// The EventActions message has no field for a transfer reason. The
+		// whole event then goes out as raw_event, which also keeps
+		// TransferToAgent; an event with a transfer and no reason still loses
+		// its transfer.
+		event.Actions.TransferReason != ""
 }
 
 // eventToRawEvent serializes a session.Event into a structpb.Struct for

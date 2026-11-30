@@ -98,6 +98,10 @@ var casesWithoutReplay = map[string]string{
 	// ListEvents RPC is sent, by TestGet_excludeEvents_skipsListEvents in
 	// notfound_test.go.
 	"Test_vertexaiService_Get_exclude_events": "notfound_test.go",
+	// Pinned offline against the in-process fake backend, through appendEvent
+	// and listSessionEvents, by TestVertexAiClient_ReloadedTransferEventKeepsReason
+	// in transfer_reason_test.go.
+	"Test_vertexaiService_AppendEvent_transfer_reason_round_trips": "transfer_reason_test.go",
 }
 
 func Test_vertexaiService_AppendEvent_StructuralValidation(t *testing.T) {

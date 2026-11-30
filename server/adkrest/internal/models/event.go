@@ -34,6 +34,7 @@ type EventActions struct {
 	Escalate                   bool                                         `json:"escalate,omitempty"`
 	SkipSummarization          bool                                         `json:"skipSummarization,omitempty"`
 	TransferToAgent            string                                       `json:"transferToAgent,omitempty"`
+	TransferReason             string                                       `json:"transferReason,omitempty"`
 	RequestedToolConfirmations map[string]toolconfirmation.ToolConfirmation `json:"requestedToolConfirmations,omitempty"`
 	RequestedAuthConfigs       authConfigs                                  `json:"requestedAuthConfigs,omitempty"`
 	Compaction                 *session.EventCompaction                     `json:"compaction,omitempty"`
@@ -138,6 +139,7 @@ func ToSessionEvent(event Event) (*session.Event, error) {
 			Escalate:                   event.Actions.Escalate,
 			SkipSummarization:          event.Actions.SkipSummarization,
 			TransferToAgent:            event.Actions.TransferToAgent,
+			TransferReason:             event.Actions.TransferReason,
 			RequestedToolConfirmations: event.Actions.RequestedToolConfirmations,
 			// Actions.Compaction is deliberately not mapped inbound. A
 			// compaction record tells prompt assembly to drop a span of history
@@ -191,6 +193,7 @@ func FromSessionEvent(event session.Event) Event {
 			Escalate:                   event.Actions.Escalate,
 			SkipSummarization:          event.Actions.SkipSummarization,
 			TransferToAgent:            event.Actions.TransferToAgent,
+			TransferReason:             event.Actions.TransferReason,
 			RequestedToolConfirmations: event.Actions.RequestedToolConfirmations,
 			RequestedAuthConfigs:       event.Actions.RequestedAuthConfigs,
 			Compaction:                 event.Actions.Compaction,
