@@ -347,3 +347,42 @@ func TestInMemoryService_ReviewRepro(t *testing.T) {
 		t.Errorf("MediaResolution.Level = %v, want %v", got, genai.PartMediaResolutionLevelMediaResolutionLow)
 	}
 }
+
+func TestInMemoryService_SaveLoadEmptyText(t *testing.T) {
+	for _, fileName := range []string{"empty.txt", "user:empty.txt"} {
+		t.Run(fileName, func(t *testing.T) {
+			srv := artifact.InMemoryService()
+			saved, err := srv.Save(t.Context(), &artifact.SaveRequest{
+				AppName: "app", UserID: "u", SessionID: "s", FileName: fileName, Part: genai.NewPartFromText(""),
+			})
+			if err != nil {
+				t.Fatalf("Save() failed: %v", err)
+			}
+			if saved.Version != 0 {
+				t.Errorf("Save() version = %d, want 0", saved.Version)
+			}
+
+			for _, version := range []*int64{nil, new(int64(0))} {
+				loaded, err := srv.Load(t.Context(), &artifact.LoadRequest{
+					AppName: "app", UserID: "u", SessionID: "s", FileName: fileName, Version: version,
+				})
+				if err != nil {
+					t.Fatalf("Load(Version: %v) failed: %v", version, err)
+				}
+				if diff := cmp.Diff(&genai.Part{Text: ""}, loaded.Part); diff != "" {
+					t.Errorf("Load(Version: %v) part mismatch (-want +got):\n%s", version, diff)
+				}
+			}
+
+			got, err := srv.GetArtifactVersion(t.Context(), &artifact.GetArtifactVersionRequest{
+				AppName: "app", UserID: "u", SessionID: "s", FileName: fileName, Version: new(int64(0)),
+			})
+			if err != nil {
+				t.Fatalf("GetArtifactVersion() failed: %v", err)
+			}
+			if got.ArtifactVersion.MimeType != "text/plain" {
+				t.Errorf("GetArtifactVersion().MimeType = %q, want %q", got.ArtifactVersion.MimeType, "text/plain")
+			}
+		})
+	}
+}

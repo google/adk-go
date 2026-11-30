@@ -22,6 +22,7 @@ package artifact
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -92,16 +93,21 @@ func validateRequiredStrings(fields []requiredField) []string {
 	return missingFields
 }
 
-// Validate checks if the struct is valid or if it is missing fields.
+// Validate checks if the struct is valid or if it is missing fields. The part
+// must carry text or inline data, or have no field set: genai.Part cannot tell
+// empty text from unset text, so the services in this module store a part
+// with no field set as empty text. A part with any other field set and
+// neither text nor inline data, such as file data alone, is refused.
 func (req *SaveRequest) Validate() error {
 	return req.validate(false)
 }
 
-// validate is the shared request validation, with allowRef tolerating an
-// artifact reference part. Every Service calls Validate() (allowRef false),
-// which rejects a part that is neither text nor inline data; this is a shared
-// contract that backends such as GCS rely on. Only the in-memory service
-// understands references, so it is the sole caller that sets allowRef.
+// validate is the shared request validation, with allowRef tolerating a file
+// data part, an artifact reference or external data. Validate() (allowRef
+// false) accepts a part with text, a part with inline data, or a part with no
+// field set, and rejects every other part: the shared contract of services
+// that do not store file data, such as GCS. Only the in-memory service stores
+// file data, so it is the sole caller that sets allowRef.
 func (req *SaveRequest) validate(allowRef bool) error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -124,10 +130,12 @@ func (req *SaveRequest) validate(allowRef bool) error {
 		return fmt.Errorf("invalid save request: missing required fields: %s", strings.Join(missingFields, ", "))
 	}
 
-	// A reference part carries neither Part.Text nor Part.InlineData; only the
-	// in-memory service accepts one, so the content rule tolerates it there and
-	// stays strict for every other caller.
-	if req.Part.Text == "" && req.Part.InlineData == nil && !(allowRef && isArtifactRef(req.Part)) {
+	// File data, an artifact reference or external data, carries neither
+	// Part.Text nor Part.InlineData; only the in-memory service stores it, so
+	// the content rule tolerates it there and stays strict for every other
+	// caller. A part whose every field is zero is empty text: genai.Part cannot
+	// tell Text "" from an unset Text.
+	if req.Part.Text == "" && req.Part.InlineData == nil && !(allowRef && req.Part.FileData != nil) && !reflect.ValueOf(*req.Part).IsZero() {
 		return fmt.Errorf("invalid save request: Part.InlineData or Part.Text has to be set")
 	}
 

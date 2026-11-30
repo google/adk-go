@@ -22,6 +22,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/artifact"
@@ -389,5 +390,58 @@ func TestInMemoryArtifactVersionReferenceMimeType(t *testing.T) {
 	}
 	if got := loaded.Part.InlineData.MIMEType; got != "image/png" {
 		t.Errorf("Load(alias).Part.InlineData.MIMEType = %q, want %q", got, "image/png")
+	}
+}
+
+// TestInMemoryArtifactService_ExternalFileData checks that the in-memory
+// service stores file data that is not an artifact:// reference, loads it back
+// as file data and reports its media type.
+func TestInMemoryArtifactService_ExternalFileData(t *testing.T) {
+	ctx := context.Background()
+	testCases := []struct {
+		name         string
+		uri, mime    string
+		wantMimeType string
+	}{
+		{name: "empty URI", uri: "", mime: "text/plain", wantMimeType: "text/plain"},
+		{name: "gs URI", uri: "gs://my-bucket/file.pdf", mime: "application/pdf", wantMimeType: "application/pdf"},
+		{name: "empty URI with a binary MIME type", uri: "", mime: "application/octet-stream", wantMimeType: "application/octet-stream"},
+		{name: "gs URI without a MIME type", uri: "gs://my-bucket/file.bin", mime: "", wantMimeType: ""},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := artifact.InMemoryService()
+			saved, err := svc.Save(ctx, &artifact.SaveRequest{
+				AppName: "app", UserID: "user", SessionID: "s", FileName: "external",
+				Part: &genai.Part{FileData: &genai.FileData{FileURI: tc.uri, MIMEType: tc.mime}},
+			})
+			if err != nil {
+				t.Fatalf("Save(external) failed: %v", err)
+			}
+			if saved.Version != 0 {
+				t.Errorf("Save(external).Version = %d, want 0", saved.Version)
+			}
+
+			loaded, err := svc.Load(ctx, &artifact.LoadRequest{
+				AppName: "app", UserID: "user", SessionID: "s", FileName: "external",
+			})
+			if err != nil {
+				t.Fatalf("Load(external) failed: %v", err)
+			}
+			want := &genai.Part{FileData: &genai.FileData{FileURI: tc.uri, MIMEType: tc.mime}}
+			if diff := cmp.Diff(want, loaded.Part); diff != "" {
+				t.Errorf("Load(external).Part mismatch (-want +got):\n%s", diff)
+			}
+
+			got, err := svc.GetArtifactVersion(ctx, &artifact.GetArtifactVersionRequest{
+				AppName: "app", UserID: "user", SessionID: "s", FileName: "external",
+			})
+			if err != nil {
+				t.Fatalf("GetArtifactVersion(external) failed: %v", err)
+			}
+			if got.ArtifactVersion.MimeType != tc.wantMimeType {
+				t.Errorf("GetArtifactVersion(external).MimeType = %q, want %q", got.ArtifactVersion.MimeType, tc.wantMimeType)
+			}
+		})
 	}
 }

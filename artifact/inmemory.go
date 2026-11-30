@@ -49,7 +49,10 @@ type inMemoryService struct {
 	artifacts omap.Map[string, *artifactEntry]
 }
 
-// InMemoryService returns a new in-memory artifact service.
+// InMemoryService returns a new in-memory artifact service. It stores text,
+// inline data and file data. File data whose URI uses the artifact:// scheme
+// is a reference, which Load follows; other file data is stored and loaded as
+// it is.
 func InMemoryService() Service {
 	return &inMemoryService{}
 }
@@ -150,9 +153,10 @@ func (s *inMemoryService) delete(appName, userID, sessionID, fileName string, ve
 
 // Save implements [artifact.Service]
 func (s *inMemoryService) Save(ctx context.Context, req *SaveRequest) (*SaveResponse, error) {
-	// Allow artifact reference parts, which carry neither text nor inline data
-	// and are only understood by this service; the scope check below re-validates
-	// that a reference stays within the caller's app/user/session.
+	// Allow file data parts, which carry neither text nor inline data and are
+	// only stored by this service: external file data is kept as is, and the
+	// scope check below re-validates that a reference stays within the caller's
+	// app/user/session.
 	if err := req.validate(true); err != nil {
 		return nil, fmt.Errorf("request validation failed: %w", err)
 	}
@@ -413,14 +417,16 @@ func (s *inMemoryService) GetArtifactVersion(ctx context.Context, req *GetArtifa
 	if userScoped {
 		canonicalURI = fmt.Sprintf("memory://apps/%s/users/%s/artifacts/%s/versions/%d", escapedAppName, escapedUserID, escapedFileName, version)
 	}
-	// Report the media type the same way adk-python's in-memory service does:
-	// inline data carries its own, text is text/plain, and a reference has no
-	// media type until it is loaded.
+	// Inline data and external file data carry their own media type, text
+	// (empty text included) is text/plain, and a reference has no media type
+	// until it is loaded.
 	var mimeType string
 	switch {
 	case entry.part.InlineData != nil:
 		mimeType = entry.part.InlineData.MIMEType
-	case entry.part.Text != "":
+	case entry.part.FileData != nil && !isArtifactRef(entry.part):
+		mimeType = entry.part.FileData.MIMEType
+	case !isArtifactRef(entry.part):
 		mimeType = "text/plain"
 	}
 
