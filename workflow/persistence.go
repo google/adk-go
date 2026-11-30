@@ -126,9 +126,14 @@ type nodeScanState struct {
 	// loop-back routing), and a repeated answer to one of them resumes
 	// nothing.
 	consumed map[string]struct{}
-	branch   string
-	finished bool
-	failed   bool
+	// branch is the node's branch on resume: that of its first own event
+	// of the invocation, then of its later own output or outcome events.
+	// A descendant's interrupt supplies it only while branchKnown is
+	// false, that is, for a node with no own event.
+	branch      string
+	branchKnown bool
+	finished    bool
+	failed      bool
 }
 
 // consumeResolved marks every answered interrupt as consumed. Called
@@ -309,6 +314,9 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		}
 		if own := ownEventNodeName(ev, nodesByName); own != "" {
 			sf := scanFor(own)
+			if !sf.branchKnown {
+				sf.branch, sf.branchKnown = ev.Branch, true
+			}
 			_, hasOutput := childEventOutput(ev)
 			if hasOutput || ev.CustomMetadata[workflowNodeCompletedKey] == true {
 				sf.branch = ev.Branch
@@ -332,7 +340,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 			s.reopen(id)
 			s.addInterrupt(id)
 			s.finished = false
-			if s.branch == "" {
+			if !s.branchKnown && s.branch == "" {
 				s.branch = ev.Branch
 			}
 			interruptOwner[id] = owner
