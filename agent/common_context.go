@@ -725,6 +725,13 @@ func (c *commonContext) RequestConfirmation(hint string, payload any) error {
 	return nil
 }
 
+// RenderUIWidget implements [UIWidgetRenderer]. A context without event
+// actions, such as one built by NewContext or Promote, returns
+// ErrUnsupportedContext.
+func (c *commonContext) RenderUIWidget(widget session.UIWidget) error {
+	return appendUIWidget(c.actions, widget)
+}
+
 func (c *commonContext) InvocationContext() InvocationContext {
 	return c.invocationContext
 }

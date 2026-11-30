@@ -269,8 +269,8 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 	// Only StateDelta comes from the trim above; every other field below is
 	// read off event. The canonical record is not a mirror of the one
 	// appendEvent stored locally — it clones Compaction, ArtifactDelta,
-	// RequestedToolConfirmations and RequestedAuthConfigs where the local record
-	// aliases them.
+	// RequestedToolConfirmations, RequestedAuthConfigs and RenderUIWidgets where
+	// the local record aliases them.
 	eventCopy := &Event{
 		ID:             event.ID,
 		InvocationID:   event.InvocationID,
@@ -287,6 +287,7 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 			Escalate:                   event.Actions.Escalate,
 			SkipSummarization:          event.Actions.SkipSummarization,
 			Compaction:                 event.Actions.Compaction.clone(),
+			RenderUIWidgets:            cloneUIWidgets(event.Actions.RenderUIWidgets),
 		},
 		LongRunningToolIDs: slices.Clone(event.LongRunningToolIDs),
 		Routes:             slices.Clone(event.Routes),

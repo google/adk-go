@@ -168,6 +168,11 @@ func (c *callbackContextWrapper) RequestConfirmation(hint string, payload any) e
 	return fmt.Errorf("RequestConfirmation() is not supported for callback context")
 }
 
+// RenderUIWidget implements [UIWidgetRenderer].
+func (c *callbackContextWrapper) RenderUIWidget(widget session.UIWidget) error {
+	return RenderUIWidget(c.context, widget)
+}
+
 // SearchMemory implements [Context].
 func (c *callbackContextWrapper) SearchMemory(ctx context.Context, query string) (*memory.SearchResponse, error) {
 	//  SearchMemory() does not make any sense for a callback context
