@@ -201,28 +201,24 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 
 // artifactText renders a loaded artifact for an instruction. A text artifact
 // can come back as inline data rather than as Text: gcsartifact stores a text
-// Part as a text/plain object and loads it back as bytes. Inline data goes
-// through the checks of adk-python's as_safe_part_for_llm
-// (load_artifacts_tool.py), which its _artifact_to_text calls, in the same
-// order:
+// Part as a text/plain object and loads it back as bytes. The checks run in
+// this order:
 //
-//  1. Inline data whose MIME type Gemini accepts inline (image/*, audio/*,
+//  1. A part without InlineData renders as its Text. FileData parts are
+//     such parts.
+//  2. Inline data whose MIME type Gemini accepts inline (image/*, audio/*,
 //     video/*, application/pdf, apart from the SVG and XML image types) is
-//     never decoded, whatever the artifact's name.
-//  2. Otherwise it is decoded when its MIME type is text/* or one of
-//     adk-python's _TEXT_LIKE_MIME_TYPES, or its name has a .csv, .txt, .json
-//     or .xml extension.
-//
-// Where this differs from adk-python:
-//   - Inline data of the first kind renders as an empty string, as before.
-//     adk-python's _artifact_to_text falls back to str(part) there, which
-//     writes the Part's field dump, raw bytes included, into the instruction.
-//   - Other binary data renders as an empty string too, where adk-python
-//     renders a placeholder that describes it, and DOCX text is not
-//     extracted. Neither is ported here.
-//   - Invalid UTF-8 becomes one U+FFFD per run of invalid bytes, as
-//     strings.ToValidUTF8 does, where Python's errors='replace' can give one
-//     per byte.
+//     never decoded, whatever the artifact's name, and renders as the part's
+//     Text.
+//  3. Inline data with nil Data renders as "[Artifact: <name>, type: <mime>.
+//     No inline data was provided.]", with an empty MIME type shown as
+//     application/octet-stream. A non-nil empty Data goes on to the next step.
+//  4. Data is decoded when its MIME type is text/* or one of the text-like
+//     types (application/csv, application/json, application/xml and the SVG
+//     and XML types), or its name has a .csv, .txt, .json or .xml extension.
+//     Invalid UTF-8 becomes one U+FFFD per run of invalid bytes.
+//  5. Other binary data renders as the part's Text, which is "" for raw
+//     bytes, so the bytes never reach the instruction.
 func artifactText(name string, part *genai.Part) string {
 	if part.InlineData == nil {
 		return part.Text
@@ -230,6 +226,12 @@ func artifactText(name string, part *genai.Part) string {
 	mimeType := normalizeMIMEType(part.InlineData.MIMEType)
 	if isGeminiInlineMIMEType(mimeType) {
 		return part.Text
+	}
+	if part.InlineData.Data == nil {
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+		return fmt.Sprintf("[Artifact: %s, type: %s. No inline data was provided.]", name, mimeType)
 	}
 	if isTextLikeMIMEType(mimeType) || hasTextFileExtension(name) {
 		return strings.ToValidUTF8(string(part.InlineData.Data), "\uFFFD")
