@@ -102,7 +102,7 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 			params:        params,
 			response:      response,
 			span:          span,
-			details:       operationDetails{span: span},
+			details:       newOperationDetails(ctx, span),
 			metrics:       newClientInference(params, start),
 			fallbackStart: fallbackStart,
 			result:        generateContentResult{RequestModel: params.ModelName},
