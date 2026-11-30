@@ -1104,3 +1104,402 @@ func TestCustomPromptTemplateIsUsedVerbatim(t *testing.T) {
 		t.Errorf("default template leaked into a custom one\nprompt:\n%s", prompt)
 	}
 }
+
+func TestLLMSummarizerSkipsCredentialRequestEvents(t *testing.T) {
+	t.Parallel()
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("summary")}}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: "HIST:\n" + ConversationHistoryPlaceholder,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+
+	events := []*session.Event{
+		textEvent("e1", "inv1", 1, "Read my mail"),
+		newEvent("e2", "inv1", 2, "model", &genai.Part{
+			FunctionCall: &genai.FunctionCall{
+				ID:   "adk-1",
+				Name: "adk_request_credential",
+				Args: map[string]any{
+					"function_call_id": "call_1",
+					"auth_config": map[string]any{
+						"exchangedAuthCredential": map[string]any{
+							"oauth2": map[string]any{
+								"codeVerifier": "pkce-verifier",
+							},
+						},
+					},
+				},
+			},
+		}),
+		newEvent("e3", "inv1", 3, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:   "adk-1",
+				Name: "adk_request_credential",
+				Response: map[string]any{
+					"auth_response_uri": "https://example.com/callback?code=auth-code",
+					"access_token":      "granted-token",
+				},
+			},
+		}),
+		modelTextEvent("e4", "inv1", 4, "Here is your mail."),
+	}
+
+	res, err := s.SummarizeEvents(t.Context(), events)
+	if err != nil {
+		t.Fatalf("SummarizeEvents() error = %v", err)
+	}
+	if len(m.requests) != 1 {
+		t.Fatalf("model received %d requests, want 1", len(m.requests))
+	}
+
+	gotPrompt := m.requests[0].Contents[0].Parts[0].Text
+	wantPrompt := "HIST:\nuser: Read my mail\nmodel: Here is your mail."
+	if diff := cmp.Diff(wantPrompt, gotPrompt); diff != "" {
+		t.Errorf("prompt mismatch (-want +got):\n%s", diff)
+	}
+	for _, secret := range []string{"pkce-verifier", "auth-code", "granted-token", "adk_request_credential"} {
+		if strings.Contains(gotPrompt, secret) {
+			t.Errorf("prompt leaked credential token %q", secret)
+		}
+	}
+	if res.Content == nil || len(res.Content.Parts) != 1 || res.Content.Parts[0].Text != "summary" {
+		t.Errorf("SummarizeEvents() content = %v, want summary text %q", res.Content, "summary")
+	}
+}
+
+func TestLLMSummarizerSkipsCredentialRequestEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		template   string
+		events     []*session.Event
+		wantPrompt string
+	}{
+		{
+			name:     "mixed text and credential call in one event",
+			template: "HIST:\n" + ConversationHistoryPlaceholder,
+			events: []*session.Event{
+				textEvent("e1", "inv1", 1, "hi"),
+				newEvent("e2", "inv1", 2, "model",
+					&genai.Part{Text: "authorizing pkce-verifier"},
+					&genai.Part{
+						FunctionCall: &genai.FunctionCall{
+							Name: "adk_request_credential",
+							Args: map[string]any{"code_verifier": "pkce-verifier"},
+						},
+					},
+				),
+				modelTextEvent("e3", "inv1", 3, "done"),
+			},
+			wantPrompt: "HIST:\nuser: hi\nmodel: done",
+		},
+		{
+			name:     "mixed text and credential response in one event",
+			template: "HIST:\n" + ConversationHistoryPlaceholder,
+			events: []*session.Event{
+				textEvent("e1", "inv1", 1, "hi"),
+				newEvent("e2", "inv1", 2, "user",
+					&genai.Part{Text: "token granted-token"},
+					&genai.Part{
+						FunctionResponse: &genai.FunctionResponse{
+							Name:     "adk_request_credential",
+							Response: map[string]any{"access_token": "granted-token"},
+						},
+					},
+				),
+				modelTextEvent("e3", "inv1", 3, "done"),
+			},
+			wantPrompt: "HIST:\nuser: hi\nmodel: done",
+		},
+		{
+			name:     "all-auth window sends empty history",
+			template: "HIST:<" + ConversationHistoryPlaceholder + ">",
+			events: []*session.Event{
+				newEvent("e1", "inv1", 1, "model", &genai.Part{
+					FunctionCall: &genai.FunctionCall{
+						ID:   "adk-1",
+						Name: "adk_request_credential",
+						Args: map[string]any{"code_verifier": "pkce-verifier"},
+					},
+				}),
+				newEvent("e2", "inv1", 2, "user", &genai.Part{
+					FunctionResponse: &genai.FunctionResponse{
+						ID:       "adk-1",
+						Name:     "adk_request_credential",
+						Response: map[string]any{"access_token": "granted-token"},
+					},
+				}),
+			},
+			wantPrompt: "HIST:<>",
+		},
+		{
+			name:     "non-auth toolconfirmation and adk_framework remain visible",
+			template: "HIST:\n" + ConversationHistoryPlaceholder,
+			events: []*session.Event{
+				newEvent("e1", "inv1", 1, "model", &genai.Part{
+					FunctionCall: &genai.FunctionCall{Name: "adk_request_confirmation"},
+				}),
+				newEvent("e2", "inv1", 2, "model", &genai.Part{
+					FunctionCall: &genai.FunctionCall{Name: "adk_framework"},
+				}),
+			},
+			wantPrompt: "HIST:\nmodel called tool: adk_request_confirmation()\nmodel called tool: adk_framework()",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("summary")}}
+			s, err := NewLLMSummarizer(LLMSummarizerConfig{
+				Model:          m,
+				PromptTemplate: tc.template,
+			})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+			if _, err := s.SummarizeEvents(t.Context(), tc.events); err != nil {
+				t.Fatalf("SummarizeEvents() error = %v", err)
+			}
+			if len(m.requests) != 1 {
+				t.Fatalf("model received %d requests, want 1", len(m.requests))
+			}
+			gotPrompt := m.requests[0].Contents[0].Parts[0].Text
+			if diff := cmp.Diff(tc.wantPrompt, gotPrompt); diff != "" {
+				t.Errorf("prompt mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("oversized transcript shrink pass ignores auth event parts and long author", func(t *testing.T) {
+		t.Parallel()
+		m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("summary")}}
+		s, err := NewLLMSummarizer(LLMSummarizerConfig{
+			Model:               m,
+			PromptTemplate:      ConversationHistoryPlaceholder,
+			MaxToolContentChars: -1,
+			MaxTranscriptChars:  400,
+		})
+		if err != nil {
+			t.Fatalf("NewLLMSummarizer() error = %v", err)
+		}
+
+		longAuthor := strings.Repeat("a", 300)
+		authEvent := func(id string, ts int) *session.Event {
+			return newEvent(id, "inv1", ts, longAuthor,
+				&genai.Part{Text: "auth note"},
+				&genai.Part{FunctionCall: &genai.FunctionCall{Name: "adk_request_credential", Args: map[string]any{"k": "v"}}},
+				&genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "adk_request_credential", Response: map[string]any{"k": "v"}}},
+			)
+		}
+		events := []*session.Event{
+			textEvent("u1", "inv1", 1, strings.Repeat("x", 300)),
+			textEvent("u2", "inv1", 2, strings.Repeat("x", 300)),
+			authEvent("a1", 3),
+			authEvent("a2", 4),
+			authEvent("a3", 5),
+			authEvent("a4", 6),
+			authEvent("a5", 7),
+			authEvent("a6", 8),
+		}
+
+		if _, err := s.SummarizeEvents(t.Context(), events); err != nil {
+			t.Fatalf("SummarizeEvents() error = %v, want nil", err)
+		}
+		if len(m.requests) != 1 {
+			t.Fatalf("model received %d requests, want 1", len(m.requests))
+		}
+		prompt := m.requests[0].Contents[0].Parts[0].Text
+		if gotRunes := utf8.RuneCountInString(prompt); gotRunes > 400 {
+			t.Errorf("prompt rune count = %d, want <= 400", gotRunes)
+		}
+		if !strings.Contains(prompt, "... [truncated ") {
+			t.Errorf("prompt was not shrunk with truncation marker")
+		}
+		if !strings.HasPrefix(prompt, "user: ") {
+			t.Errorf("prompt does not start with ordinary user turn")
+		}
+		if strings.Contains(prompt, "aaa") {
+			t.Errorf("prompt leaked omitted auth event author")
+		}
+		if strings.Contains(prompt, "adk_request_credential") {
+			t.Errorf("prompt leaked adk_request_credential")
+		}
+	})
+}
+
+func TestLLMSummarizerNormalizesResultRoleWithoutMutatingResponse(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		respRole string
+	}{
+		{name: "empty role", respRole: ""},
+		{name: "user role", respRole: "user"},
+		{name: "model role", respRole: "model"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resp := &model.LLMResponse{
+				Content: &genai.Content{
+					Role:  tc.respRole,
+					Parts: []*genai.Part{{Text: "summary"}},
+				},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:     11,
+					CandidatesTokenCount: 7,
+				},
+			}
+			m := &fakeModel{responses: []*model.LLMResponse{resp}}
+			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m})
+			if err != nil {
+				t.Fatalf("NewLLMSummarizer() error = %v", err)
+			}
+
+			res, err := s.SummarizeEvents(t.Context(), []*session.Event{textEvent("e1", "inv1", 1, "hello")})
+			if err != nil {
+				t.Fatalf("SummarizeEvents() error = %v", err)
+			}
+			if res.Content == nil {
+				t.Fatal("SummarizeEvents() Content = nil, want non-nil")
+			}
+			if res.Content.Role != "model" {
+				t.Errorf("res.Content.Role = %q, want %q", res.Content.Role, "model")
+			}
+			if len(res.Content.Parts) != 1 || res.Content.Parts[0].Text != "summary" {
+				t.Errorf("res.Content.Parts = %v, want single text part %q", res.Content.Parts, "summary")
+			}
+			if res.Usage == nil {
+				t.Fatal("SummarizeEvents() Usage = nil, want non-nil")
+			}
+			if res.Usage.PromptTokenCount != 11 {
+				t.Errorf("res.Usage.PromptTokenCount = %d, want 11", res.Usage.PromptTokenCount)
+			}
+			if res.Usage.CandidatesTokenCount != 7 {
+				t.Errorf("res.Usage.CandidatesTokenCount = %d, want 7", res.Usage.CandidatesTokenCount)
+			}
+			if resp.Content.Role != tc.respRole {
+				t.Errorf("resp.Content.Role mutated to %q, want original %q", resp.Content.Role, tc.respRole)
+			}
+		})
+	}
+}
+
+type recordedModelCall struct {
+	req    *model.LLMRequest
+	stream bool
+}
+
+type recordingStreamModel struct {
+	calls     []recordedModelCall
+	responses []*model.LLMResponse
+}
+
+func (m *recordingStreamModel) Name() string { return "fake-model" }
+
+func (m *recordingStreamModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *recordingStreamModel) GenerateContent(_ context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	m.calls = append(m.calls, recordedModelCall{req: req, stream: stream})
+	return func(yield func(*model.LLMResponse, error) bool) {
+		for _, r := range m.responses {
+			if !yield(r, nil) {
+				return
+			}
+		}
+	}
+}
+
+var _ model.LLM = (*recordingStreamModel)(nil)
+
+func TestLLMSummarizerCustomTemplateWithJSONBraces(t *testing.T) {
+	t.Parallel()
+
+	m := &recordingStreamModel{responses: []*model.LLMResponse{summaryResponse("summary")}}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: "{\"schema\": \"v1\"}\n" + ConversationHistoryPlaceholder,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+
+	res, err := s.SummarizeEvents(t.Context(), []*session.Event{textEvent("e1", "inv1", 1, "hello")})
+	if err != nil {
+		t.Fatalf("SummarizeEvents() error = %v", err)
+	}
+	if res.Content == nil || len(res.Content.Parts) != 1 || res.Content.Parts[0].Text != "summary" {
+		t.Errorf("SummarizeEvents() content = %v, want %q", res.Content, "summary")
+	}
+	if len(m.calls) != 1 {
+		t.Fatalf("model received %d calls, want 1", len(m.calls))
+	}
+	if m.calls[0].stream {
+		t.Errorf("GenerateContent() stream = true, want false")
+	}
+	if m.calls[0].req.Model != "fake-model" {
+		t.Errorf("req.Model = %q, want %q", m.calls[0].req.Model, "fake-model")
+	}
+	if len(m.calls[0].req.Contents) != 1 {
+		t.Fatalf("len(req.Contents) = %d, want 1", len(m.calls[0].req.Contents))
+	}
+	if m.calls[0].req.Contents[0].Role != "user" {
+		t.Errorf("req.Contents[0].Role = %q, want %q", m.calls[0].req.Contents[0].Role, "user")
+	}
+	if len(m.calls[0].req.Contents[0].Parts) != 1 {
+		t.Fatalf("len(req.Contents[0].Parts) = %d, want 1", len(m.calls[0].req.Contents[0].Parts))
+	}
+	wantPrompt := "{\"schema\": \"v1\"}\nuser: hello"
+	if gotPrompt := m.calls[0].req.Contents[0].Parts[0].Text; gotPrompt != wantPrompt {
+		t.Errorf("prompt = %q, want %q", gotPrompt, wantPrompt)
+	}
+}
+
+func TestLLMSummarizerSkipsEmptyEventsAndOrdersMultiFieldPart(t *testing.T) {
+	t.Parallel()
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("summary")}}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: "HIST:\n" + ConversationHistoryPlaceholder,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+
+	events := []*session.Event{
+		nil,
+		{Author: "user"},
+		{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{}}}},
+		textEvent("e0", "inv1", 1, ""),
+		newEvent("e1", "inv1", 2, "model", &genai.Part{
+			Text:             "Checking",
+			FunctionCall:     &genai.FunctionCall{Name: "search", Args: map[string]any{"q": "go"}},
+			FunctionResponse: &genai.FunctionResponse{Name: "cache", Response: map[string]any{"hit": true}},
+		}),
+	}
+
+	res, err := s.SummarizeEvents(t.Context(), events)
+	if err != nil {
+		t.Fatalf("SummarizeEvents() error = %v", err)
+	}
+	if res.Content == nil || len(res.Content.Parts) != 1 || res.Content.Parts[0].Text != "summary" {
+		t.Errorf("SummarizeEvents() content = %v, want %q", res.Content, "summary")
+	}
+	if len(m.requests) != 1 {
+		t.Fatalf("model received %d requests, want 1", len(m.requests))
+	}
+	wantPrompt := "HIST:\nmodel: Checking\nmodel called tool: search({q: go})\nTool response from cache: {hit: true}"
+	gotPrompt := m.requests[0].Contents[0].Parts[0].Text
+	if diff := cmp.Diff(wantPrompt, gotPrompt); diff != "" {
+		t.Errorf("prompt mismatch (-want +got):\n%s", diff)
+	}
+}

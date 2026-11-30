@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 // ConversationHistoryPlaceholder is the token an [LLMSummarizer] prompt
@@ -161,13 +162,21 @@ type LLMSummarizerConfig struct {
 // LLMSummarizer is the default [Summarizer]. It renders the events as a
 // labeled transcript and asks a model to summarize them.
 //
+// An LLMSummarizer must be constructed with [NewLLMSummarizer]; its zero value
+// is unusable. It is safe for concurrent use by multiple goroutines when the
+// configured [model.LLM] is safe for concurrent GenerateContent calls.
+//
 // The transcript carries text, agent thoughts, function calls and function
 // responses. Thoughts and tool traffic are included because they hold the
 // reasoning and the evidence gathered so far, which a text-only summary would
 // silently lose. Tool arguments and responses are truncated so compaction does
 // not inflate the very context it exists to shrink, and thoughts belonging to
 // an earlier compaction event are skipped so a previous summary's reasoning
-// does not leak into the next one.
+// does not leak into the next one. Any event carrying a
+// [toolauth.RequestCredentialFunctionCallName] ("adk_request_credential")
+// function call or function response is omitted in full from the transcript so
+// end-user credentials, OAuth verifiers and authorization codes do not enter
+// the summarization prompt or the stored summary.
 type LLMSummarizer struct {
 	model               model.LLM
 	promptTemplate      string
@@ -179,7 +188,17 @@ type LLMSummarizer struct {
 
 var _ Summarizer = (*LLMSummarizer)(nil)
 
-// NewLLMSummarizer creates an [LLMSummarizer].
+// NewLLMSummarizer validates cfg and returns an [LLMSummarizer].
+//
+// NewLLMSummarizer returns an error if cfg.Model is nil or if a non-empty
+// cfg.PromptTemplate does not contain [ConversationHistoryPlaceholder].
+//
+// Of cfg.GenerateContentConfig, the summarizer keeps only SafetySettings,
+// Temperature, TopP, TopK, Seed, HTTPOptions and Labels, and drops every other
+// field. It does not copy what those fields refer to: it shares the caller's
+// slices, maps and pointers, and each summarization reads their values at the
+// time of the call. The caller must not modify cfg.GenerateContentConfig, or
+// anything it points to, after NewLLMSummarizer returns.
 func NewLLMSummarizer(cfg LLMSummarizerConfig) (*LLMSummarizer, error) {
 	if cfg.Model == nil {
 		return nil, fmt.Errorf("LLMSummarizerConfig.Model is required")
@@ -210,6 +229,19 @@ func NewLLMSummarizer(cfg LLMSummarizerConfig) (*LLMSummarizer, error) {
 }
 
 // SummarizeEvents implements [Summarizer].
+//
+// When events is empty, SummarizeEvents returns a zero [SummarizeResult] and nil
+// error without calling the model. When events is non-empty, SummarizeEvents
+// renders the transcript and calls the model even if every event in the slice
+// is omitted (for example, when every event is a credential-request event),
+// substituting an empty history for [ConversationHistoryPlaceholder].
+//
+// On success, [SummarizeResult.Content] is non-nil and always has Role set to
+// [genai.RoleModel] ("model"); when the model's response carries a different
+// role, the [genai.Content] is shallow-copied so the model's
+// [model.LLMResponse.Content] is never mutated. Empty, content-less or
+// incomplete (a non-empty FinishReason other than [genai.FinishReasonStop])
+// model responses return a non-nil error rather than a nil-content decline.
 func (s *LLMSummarizer) SummarizeEvents(ctx context.Context, events []*session.Event) (SummarizeResult, error) {
 	if len(events) == 0 {
 		return SummarizeResult{}, nil
@@ -269,7 +301,13 @@ func (s *LLMSummarizer) SummarizeEvents(ctx context.Context, events []*session.E
 		if finishReason != "" && finishReason != genai.FinishReasonStop {
 			return SummarizeResult{Usage: resp.UsageMetadata}, fmt.Errorf("summarizer stopped before finishing (finish reason %q), so the summary is incomplete", finishReason)
 		}
-		return SummarizeResult{Content: resp.Content, Usage: resp.UsageMetadata}, nil
+		content := resp.Content
+		if content.Role != genai.RoleModel {
+			copied := *content
+			copied.Role = genai.RoleModel
+			content = &copied
+		}
+		return SummarizeResult{Content: content, Usage: resp.UsageMetadata}, nil
 	}
 
 	// Nothing usable came back. This is a failure, not a decision to skip.
@@ -301,6 +339,27 @@ func hasText(c *genai.Content) bool {
 	return false
 }
 
+// isAuthEvent reports whether c carries a credential-request function call or
+// response, whose payload holds end-user authentication material rather than
+// conversation history.
+func isAuthEvent(c *genai.Content) bool {
+	if c == nil {
+		return false
+	}
+	for _, p := range c.Parts {
+		if p == nil {
+			continue
+		}
+		if p.FunctionCall != nil && p.FunctionCall.Name == toolauth.RequestCredentialFunctionCallName {
+			return true
+		}
+		if p.FunctionResponse != nil && p.FunctionResponse.Name == toolauth.RequestCredentialFunctionCallName {
+			return true
+		}
+	}
+	return false
+}
+
 // formatEvents renders events as one labeled line per part.
 //
 // Content that did not come from the framework -- model text and, especially,
@@ -313,7 +372,7 @@ func (s *LLMSummarizer) formatEvents(events []*session.Event, cap int) string {
 	var lines []string
 	for _, ev := range events {
 		content := utils.Content(ev)
-		if content == nil || len(content.Parts) == 0 {
+		if content == nil || len(content.Parts) == 0 || isAuthEvent(content) {
 			continue
 		}
 		isCompaction := ev.Actions.Compaction != nil
@@ -600,7 +659,7 @@ func countRenderedParts(events []*session.Event) int {
 	n := 0
 	for _, ev := range events {
 		content := utils.Content(ev)
-		if content == nil {
+		if content == nil || isAuthEvent(content) {
 			continue
 		}
 		for _, p := range content.Parts {
@@ -636,7 +695,10 @@ func (s *LLMSummarizer) GetGoogleLLMVariant() genai.Backend {
 func (s *LLMSummarizer) perPartOverhead(events []*session.Event) int {
 	longest := 0
 	for _, ev := range events {
-		if ev != nil && len(ev.Author) > longest {
+		if ev == nil || isAuthEvent(utils.Content(ev)) {
+			continue
+		}
+		if len(ev.Author) > longest {
 			longest = len(ev.Author)
 		}
 	}
