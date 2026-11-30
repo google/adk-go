@@ -377,6 +377,16 @@ type Config struct {
 	// Typical uses cases are:
 	// - Extracts agent reply for later use, such as in tools, callbacks, etc.
 	// - Connects agents to coordinate with each other.
+	//
+	// The stored value is the agent's final text: the non-thought text parts of
+	// its final response, joined. When the agent streams text and calls tools
+	// in one run, it is the text of every non-partial event of the agent in
+	// that run, joined, so text spoken before a tool call is kept. An agent
+	// with an output schema stores only its final text.
+	//
+	// A task agent (Mode is ModeTask) stores the result of its finish_task call
+	// when it runs as a node. Its text turns are not stored, and nothing is
+	// stored when it runs through Run or RunLive.
 	OutputKey string
 
 	// OutputArtifact is an optional artifact filename under which the agent's
@@ -543,9 +553,12 @@ func (a *llmAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 	}
 
 	return func(yield func(*session.Event, error) bool) {
+		output := ""
 		for ev, err := range f.Run(ctx) {
-			if err == nil {
-				if saveErr := a.maybeSaveOutput(ctx, ev); saveErr != nil {
+			if err == nil && !a.SavedOutputArtifact(ev) {
+				a.maybeSaveOutputToState(ev)
+				output = a.maybeAccumulateOutput(ev, output)
+				if saveErr := a.maybeSaveOutputToArtifact(ctx, ev); saveErr != nil {
 					yield(nil, saveErr)
 					return
 				}
@@ -592,9 +605,11 @@ func (a *llmAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter
 	}
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
+		output := ""
 		for ev, err := range innerIter {
 			if err == nil {
 				a.maybeSaveOutputToState(ev)
+				output = a.maybeAccumulateOutput(ev, output)
 			}
 			if !yield(ev, err) {
 				return
@@ -728,6 +743,36 @@ func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event 
 	contentCopy.Parts = kept
 	event.Content = &contentCopy
 	return nil
+}
+
+// maybeAccumulateOutput appends the text of event to output, the text this
+// agent has given in the current run so far, writes the total to state under
+// OutputKey, and returns it. The total replaces what maybeSaveOutputToState
+// wrote for the same event. A model turn that streams text and then calls a
+// tool ends in an event with both, which is not a final response, so without
+// this its text would never reach state. Partial events, thought parts, the
+// events of other agents, a task agent and an agent with an output schema are
+// left out.
+func (a *llmAgent) maybeAccumulateOutput(event *session.Event, output string) string {
+	if event == nil || a.OutputKey == "" || llminternal.Reveal(a).Mode == llminternal.ModeTask ||
+		a.OutputSchema != nil || event.Author != a.Name() || event.Partial || event.Content == nil {
+		return output
+	}
+	var sb strings.Builder
+	for _, part := range event.Content.Parts {
+		if part != nil && !part.Thought {
+			sb.WriteString(part.Text)
+		}
+	}
+	if sb.Len() == 0 {
+		return output
+	}
+	output += sb.String()
+	if event.Actions.StateDelta == nil {
+		event.Actions.StateDelta = make(map[string]any)
+	}
+	event.Actions.StateDelta[a.OutputKey] = output
+	return output
 }
 
 // FindAgent finds a sub-agent by name.
