@@ -21,25 +21,31 @@ import (
 	"log"
 	"slices"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	"google.golang.org/adk/v2/tool/toolutils"
 )
 
 // CompactionRequestProcessor runs token-threshold tail-retention compaction
 // before the conversation history is assembled for a model call.
 //
 // It must sit before [ContentsRequestProcessor] in the chain: the summary it
-// appends only shrinks this request if contents are built afterwards.
+// appends only shrinks this request if contents are built afterwards. It must
+// also sit after the instructions and tools processors, whose output it reads
+// for its estimate.
 //
 // Unlike the runner's post-invocation sliding-window pass, this runs mid-turn,
 // so it can react to a single long-running invocation that inflates the prompt
-// rather than waiting for the turn to finish. It leaves the request itself
-// untouched and emits no events.
-func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+// rather than waiting for the turn to finish. It reads the system instruction
+// on the request and the tools on the flow for its estimate, but leaves the
+// request itself untouched and emits no events.
+func CompactionRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		rt := compactionctx.FromContext(ctx)
 		if !rt.Enabled() {
@@ -80,7 +86,7 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 			InvocationID:   ctx.InvocationID(),
 			Branch:         ctx.Branch(),
 			IsolationScope: ctx.IsolationScope(),
-		}, promptTokenEstimator(ctx), rt.GateFor(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope()))
+		}, promptTokenEstimator(ctx), promptPreambleEstimator(req, f), rt.GateFor(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope()))
 		if err != nil {
 			degrade(ctx, "token-threshold", err)
 			return
@@ -213,6 +219,39 @@ func degrade(ctx context.Context, stage string, err error) {
 // a bookkeeping failure that is the right way round.
 func compactionFailure(stage string, err error) error {
 	return fmt.Errorf("%w: %s: %v", compaction.ErrCompaction, stage, err)
+}
+
+// promptPreambleEstimator returns a [compactioninternal.PreambleCounter] that
+// approximates the system instruction on req and the declarations of the
+// function tools on f.
+//
+// It reads the tools from f because the declarations reach req only after every
+// request processor has run. What tools and toolsets add to req at that point,
+// such as a skills catalog appended to the instruction, is not counted, and
+// neither are the declarations that later processors add (agent transfer,
+// output schema).
+//
+// adk-python estimates the contents alone (src/google/adk/apps/compaction.py,
+// _estimate_prompt_token_count). This diverges because a prompt with many tools
+// or a long instruction can then outgrow the threshold before any model
+// response reports a count.
+func promptPreambleEstimator(req *model.LLMRequest, f *Flow) compactioninternal.PreambleCounter {
+	return func() int {
+		var instruction *genai.Content
+		if req != nil && req.Config != nil {
+			instruction = req.Config.SystemInstruction
+		}
+		var decls []*genai.FunctionDeclaration
+		if f != nil {
+			for _, t := range f.Tools {
+				// The interface PackTool takes, so streaming tools count too.
+				if ft, ok := t.(toolutils.Tool); ok {
+					decls = append(decls, ft.Declaration())
+				}
+			}
+		}
+		return compactioninternal.EstimateTokensFromPreamble(instruction, decls)
+	}
 }
 
 // promptTokenEstimator returns a [compactioninternal.TokenCounter] that approximates

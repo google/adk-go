@@ -37,6 +37,13 @@ import (
 // means the count could not be determined, which suppresses compaction.
 type TokenCounter func(events []*session.Event) int
 
+// PreambleCounter estimates the prompt tokens that sit outside the contents,
+// such as the system instruction and the tool declarations.
+//
+// It is consulted only when no event visible to the turn carries an observed
+// prompt token count, because an observed count already includes them.
+type PreambleCounter func() int
+
 // TurnScope describes the turn a tail-retention pass is running inside.
 //
 // Everything a compaction needs to know about "who is asking": which
@@ -93,7 +100,7 @@ type ProgressGate interface {
 // which is what lets it react to a single long turn rather than waiting for the
 // turn to end. Callers must run it before assembling contents so the fresh
 // summary is reflected in the request.
-func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Session, scope TurnScope, estimate TokenCounter, progress ProgressGate) (*session.Event, Finish, error) {
+func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Session, scope TurnScope, estimate TokenCounter, preamble PreambleCounter, progress ProgressGate) (*session.Event, Finish, error) {
 	noop := func(error, string) {}
 	if !HasTailRetention(cfg) {
 		return nil, noop, nil
@@ -106,7 +113,7 @@ func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Ses
 	}
 
 	events := collect(sess)
-	tokens, ok := promptTokenCount(events, scope, estimate)
+	tokens, ok := promptTokenCount(events, scope, estimate, preamble)
 	if !ok {
 		return nil, noop, nil
 	}
@@ -235,16 +242,17 @@ func jsonChars(v map[string]any) int {
 }
 
 // promptTokenCount returns the most recently observed prompt token count in
-// events, falling back to estimate when no event reports one.
+// events, falling back to estimate plus preamble when no event reports one.
 //
 // The observed count is preferred because it is what the model actually
 // charged for the last call, which accounts for the system instruction, tool
 // declarations and non-text parts that a character count cannot see. The
-// estimate only matters before the first model response of a session.
+// estimate only matters before the first model response of a session. A nil
+// preamble counts nothing outside the contents.
 //
 // The second result is false when no count could be determined, which callers
 // treat as "do not compact yet".
-func promptTokenCount(events []*session.Event, scope TurnScope, estimate TokenCounter) (int, bool) {
+func promptTokenCount(events []*session.Event, scope TurnScope, estimate TokenCounter, preamble PreambleCounter) (int, bool) {
 	for i, event := range slices.Backward(events) {
 		// Only what this turn can see. The count is read to decide whether this
 		// turn's prompt is too large, and that prompt is assembled with the
@@ -281,10 +289,18 @@ func promptTokenCount(events []*session.Event, scope TurnScope, estimate TokenCo
 	if estimate == nil {
 		return 0, false
 	}
-	if tokens := estimate(events); tokens > 0 {
-		return tokens, true
+	tokens := estimate(events)
+	if tokens <= 0 {
+		return 0, false
 	}
-	return 0, false
+	// Nothing has measured the system instruction or the tool declarations
+	// yet, and for an agent with many tools or a long instruction they can
+	// outweigh the history. Only this path adds them: a reported count above
+	// already includes them, so adding them there would count them twice.
+	if preamble != nil {
+		tokens += preamble()
+	}
+	return tokens, true
 }
 
 // EstimateTokensFromContents returns a crude token estimate for contents, by
@@ -297,9 +313,9 @@ func promptTokenCount(events []*session.Event, scope TurnScope, estimate TokenCo
 // It counts only text parts, so it under-counts a prompt dominated by inline
 // data, and it sees nothing outside contents -- notably not the system
 // instruction or tool declarations, which for an agent with many tools or a
-// large skills catalog can dominate. It is therefore a floor, not an
-// estimate, and is consulted only until the first model response reports a real
-// prompt token count.
+// large skills catalog can dominate. [EstimateTokensFromPreamble] estimates
+// those separately. It is consulted only until the first model response
+// reports a real prompt token count.
 func EstimateTokensFromContents(contents []*genai.Content) int {
 	chars := 0
 	for _, content := range contents {
@@ -327,6 +343,24 @@ func EstimateTokensFromContents(contents []*genai.Content) int {
 		return 0
 	}
 	return chars / charsPerToken
+}
+
+// EstimateTokensFromPreamble returns a crude token estimate for the part of a
+// prompt that sits outside its contents: the system instruction, which may be
+// nil, and the function declarations, counted as their JSON length.
+func EstimateTokensFromPreamble(instruction *genai.Content, decls []*genai.FunctionDeclaration) int {
+	chars := 0
+	for _, decl := range decls {
+		if decl == nil {
+			continue
+		}
+		b, err := json.Marshal(decl)
+		if err != nil {
+			continue
+		}
+		chars += utf8.RuneCount(b)
+	}
+	return EstimateTokensFromContents([]*genai.Content{instruction}) + chars/charsPerToken
 }
 
 // selectTailRetentionWindow returns the events a tail-retention compaction

@@ -96,7 +96,9 @@ var (
 		instructionsRequestProcessor,
 		identityRequestProcessor,
 		// Compaction must run before contentsRequestProcessor so a summary it
-		// appends is reflected in the history assembled for this very request.
+		// appends is reflected in the history assembled for this very request,
+		// and after the tools and instructions processors, whose output its
+		// token estimate reads.
 		CompactionRequestProcessor,
 		ContentsRequestProcessor,
 		// The same position as in adk-python's single flow. The model fingerprints

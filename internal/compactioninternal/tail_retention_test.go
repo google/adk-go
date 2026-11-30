@@ -16,6 +16,7 @@ package compactioninternal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -217,6 +218,7 @@ func TestPromptTokenCount(t *testing.T) {
 		name     string
 		events   []*session.Event
 		estimate TokenCounter
+		preamble PreambleCounter
 		want     int
 		wantOK   bool
 	}{
@@ -258,14 +260,87 @@ func TestPromptTokenCount(t *testing.T) {
 			want:   900,
 			wantOK: true,
 		},
+		{
+			name:     "preamble added to the estimate when nothing reported a count",
+			events:   []*session.Event{textEvent("a", "inv1", 1, "q1")},
+			estimate: func([]*session.Event) int { return 123 },
+			preamble: func() int { return 50 },
+			want:     173,
+			wantOK:   true,
+		},
+		{
+			name: "preamble not added to an observed count, which already includes it",
+			events: []*session.Event{
+				withUsage(modelTextEvent("a", "inv1", 1, "a1"), 500),
+				textEvent("b", "inv2", 2, "q2"),
+			},
+			estimate: func([]*session.Event) int { return 10 },
+			preamble: func() int { return 50 },
+			want:     510,
+			wantOK:   true,
+		},
+		{
+			name:     "preamble alone is not a count",
+			events:   []*session.Event{textEvent("a", "inv1", 1, "q1")},
+			estimate: func([]*session.Event) int { return 0 },
+			preamble: func() int { return 50 },
+			want:     0,
+			wantOK:   false,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, ok := promptTokenCount(tc.events, TurnScope{}, tc.estimate)
+			got, ok := promptTokenCount(tc.events, TurnScope{}, tc.estimate, tc.preamble)
 			if got != tc.want || ok != tc.wantOK {
 				t.Errorf("promptTokenCount() = (%d, TurnScope{}, %t), want (%d, %t)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestEstimateTokensFromPreamble(t *testing.T) {
+	t.Parallel()
+
+	decl := &genai.FunctionDeclaration{Name: "lookup", Description: strings.Repeat("d", 100)}
+	declJSON, err := json.Marshal(decl)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		instruction *genai.Content
+		decls       []*genai.FunctionDeclaration
+		want        int
+	}{
+		{
+			name: "nothing",
+			want: 0,
+		},
+		{
+			name:        "instruction only",
+			instruction: genai.NewContentFromText(strings.Repeat("x", 400), "user"),
+			want:        100,
+		},
+		{
+			name:  "declarations as JSON, nil skipped",
+			decls: []*genai.FunctionDeclaration{decl, nil, decl},
+			want:  2 * len(declJSON) / 4,
+		},
+		{
+			name:        "instruction and declarations",
+			instruction: genai.NewContentFromText(strings.Repeat("x", 400), "user"),
+			decls:       []*genai.FunctionDeclaration{decl},
+			want:        100 + len(declJSON)/4,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := EstimateTokensFromPreamble(tc.instruction, tc.decls); got != tc.want {
+				t.Errorf("EstimateTokensFromPreamble() = %d, want %d", got, tc.want)
 			}
 		})
 	}
@@ -621,7 +696,7 @@ func TestPromptTokenCountAddsEventsSinceTheLastReport(t *testing.T) {
 		return n / 4
 	}
 
-	got, ok := promptTokenCount(events, TurnScope{}, estimate)
+	got, ok := promptTokenCount(events, TurnScope{}, estimate, nil)
 	if !ok {
 		t.Fatal("promptTokenCount() reported nothing")
 	}
@@ -832,7 +907,7 @@ func TestPromptTokenCountIgnoresOtherBranches(t *testing.T) {
 		withUsage(onBranch(modelTextEvent("sibling", "inv2", 2, "huge"), "parent.other"), 200000),
 	}
 
-	got, ok := promptTokenCount(events, TurnScope{Branch: "parent.child"}, nil)
+	got, ok := promptTokenCount(events, TurnScope{Branch: "parent.child"}, nil, nil)
 	if !ok {
 		t.Fatal("promptTokenCount() found no count at all")
 	}
@@ -855,7 +930,7 @@ func TestPromptTokenCountIgnoresOtherIsolationScopes(t *testing.T) {
 		withUsage(scoped(modelTextEvent("other", "inv2", 2, "huge"), "task-b"), 200000),
 	}
 
-	got, ok := promptTokenCount(events, TurnScope{IsolationScope: "task-a"}, nil)
+	got, ok := promptTokenCount(events, TurnScope{IsolationScope: "task-a"}, nil, nil)
 	if !ok {
 		t.Fatal("promptTokenCount() found no count at all")
 	}
@@ -902,7 +977,7 @@ func TestTailRetentionDoesNotRecordADiscardedSummary(t *testing.T) {
 			}
 			gate := &recordingGate{allow: true}
 			summary, finish, err := TailRetention(context.Background(), cfg,
-				&staticSession{events: events}, TurnScope{}, nil, gate)
+				&staticSession{events: events}, TurnScope{}, nil, nil, gate)
 			if err != nil || summary == nil {
 				t.Fatalf("TailRetention() = %v, %v, want a summary", summary, err)
 			}
@@ -982,7 +1057,7 @@ func TestTailRetentionClosesTheGateOnlyWhenTryingAgainIsPointless(t *testing.T) 
 		gate := &recordingGate{allow: true}
 		cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: sum}
 		_, finish, err := TailRetention(context.Background(), cfg, &staticSession{events: events},
-			TurnScope{}, nil, gate)
+			TurnScope{}, nil, nil, gate)
 		if err == nil && finishWith != nil {
 			finishWith(finish)
 		}
@@ -1113,7 +1188,7 @@ func TestTailRetentionEmptyWindowIsNotYetNotNever(t *testing.T) {
 	cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 4, Summarizer: &fakeSummarizer{summary: "s"}}
 
 	summary, _, err := TailRetention(context.Background(), cfg, &staticSession{events: events},
-		TurnScope{}, nil, gate)
+		TurnScope{}, nil, nil, gate)
 	if err != nil || summary != nil {
 		t.Fatalf("TailRetention() = %v, %v, want no summary and no error", summary, err)
 	}
