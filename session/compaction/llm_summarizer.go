@@ -558,33 +558,36 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 		return transcript, nil
 	}
 
-	// Second pass with a per-part cap derived from the budget, so a few large
-	// parts are shrunk rather than the whole window being refused.
-	//
-	// The cap leaves room for the suffix truncateTo appends, because a part
-	// only slightly over the cap comes back longer than it went in. Without
-	// that room a window of many small parts grows under the pass that exists
-	// to shrink it, and is then refused with a size larger than the transcript
-	// this function had already rendered.
+	// Estimate a tighter per-part cap, reserving room for labels, separators
+	// and truncation markers before measuring the rendered result.
 	if parts := countRenderedParts(events); parts > 0 {
-		// The per-part room has to cover what formatEvents wraps around the
-		// value, not just the suffix truncateTo appends: the author label, the
-		// ": " after it, and the newline strings.Join puts between lines. A
-		// fixed reservation missed those, so the pass overshot by roughly the
-		// author length on every part, and because that overshoot does not
-		// scale with the budget, raising MaxTranscriptChars never rescued it. An
-		// all-default summarizer refused 110 events of 3,000 characters at
-		// 200,089 against its own 200,000 limit.
-		//
-		// A negative MaxToolContentChars means truncation is disabled, so there
-		// is no existing cap to be below. Comparing against it directly meant no
-		// positive cap ever satisfied the condition and the pass was skipped in
-		// exactly the configuration that most needs it: the window was refused
-		// instead of shrunk, and since selection is size-capped the same window
-		// was refused on every later turn and compaction stopped for good.
-		if cap := s.maxTranscriptChars/parts - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
-			if shrunk := s.formatEvents(events, cap); utf8.RuneCountInString(shrunk) < size {
-				transcript, size = shrunk, utf8.RuneCountInString(shrunk)
+		cap := s.maxTranscriptChars/parts - s.perPartOverhead(events)
+		if s.maxToolContentChars > 0 {
+			cap = min(cap, s.maxToolContentChars-1)
+		}
+		if cap > 0 {
+			tryCap := func(cap int) bool {
+				shrunk := s.formatEvents(events, cap)
+				n := utf8.RuneCountInString(shrunk)
+				fits := n <= s.maxTranscriptChars
+				if fits || n < size {
+					transcript, size = shrunk, n
+				}
+				return fits
+			}
+			if !tryCap(cap) {
+				// Escapes and longer labels can exceed the estimate. Probe
+				// smaller caps, then retain more text when it fits. The size
+				// is not strictly monotonic because of truncation markers, so
+				// only replace a measured fit with another measured fit.
+				for lo, hi := 0, cap; hi-lo > 1; {
+					mid := lo + (hi-lo)/2
+					if tryCap(mid) {
+						lo = mid
+					} else {
+						hi = mid
+					}
+				}
 			}
 		}
 	}
