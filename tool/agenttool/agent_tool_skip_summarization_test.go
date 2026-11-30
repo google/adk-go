@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -80,6 +81,17 @@ func (m *replyModel) GenerateContent(context.Context, *model.LLMRequest, bool) i
 	}
 }
 
+// panickingModel panics when asked to generate content.
+type panickingModel struct{}
+
+func (panickingModel) Name() string                     { return "panicking-model" }
+func (panickingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (panickingModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(func(*model.LLMResponse, error) bool) {
+		panic("model crashed")
+	}
+}
+
 func newSkipTestAgent(t *testing.T, cfg llmagent.Config) agent.Agent {
 	t.Helper()
 	a, err := llmagent.New(cfg)
@@ -109,10 +121,27 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 		})
 	}
 
+	panickingChild := func(t *testing.T) agent.Agent {
+		child, err := agent.New(agent.Config{
+			Name:        "bad_child",
+			Description: "panicking child",
+			Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(func(*session.Event, error) bool) {
+					panic("sub-agent crashed")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New() error = %v", err)
+		}
+		return child
+	}
+
 	tests := []struct {
 		name              string
 		cfg               *agenttool.Config
 		presetBeforeTool  bool
+		args              map[string]any
 		makeChild         func(t *testing.T) agent.Agent
 		wantErrRespSubstr string
 	}{
@@ -164,13 +193,59 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 			makeChild:         invalidJSONChild,
 			wantErrRespSubstr: "output validation failed for sub-agent bad_child:",
 		},
+		{
+			name:              "callback_preset_cleared_on_invalid_args",
+			cfg:               &agenttool.Config{SkipSummarization: false},
+			presetBeforeTool:  true,
+			args:              map[string]any{"wrong": "go"},
+			makeChild:         invalidJSONChild,
+			wantErrRespSubstr: "missing required argument 'request' for agent bad_child",
+		},
+		{
+			name:              "panicking_child",
+			cfg:               &agenttool.Config{SkipSummarization: true},
+			makeChild:         panickingChild,
+			wantErrRespSubstr: "failed with an internal error.",
+		},
+		{
+			name:              "panicking_child_with_callback_preset",
+			cfg:               &agenttool.Config{SkipSummarization: false},
+			presetBeforeTool:  true,
+			makeChild:         panickingChild,
+			wantErrRespSubstr: "failed with an internal error.",
+		},
+		{
+			name: "panicking_sequential_child",
+			cfg:  &agenttool.Config{SkipSummarization: true},
+			makeChild: func(t *testing.T) agent.Agent {
+				inner := newSkipTestAgent(t, llmagent.Config{
+					Name:  "inner_llm",
+					Model: panickingModel{},
+				})
+				seq, err := sequentialagent.New(sequentialagent.Config{
+					AgentConfig: agent.Config{
+						Name:      "bad_child",
+						SubAgents: []agent.Agent{inner},
+					},
+				})
+				if err != nil {
+					t.Fatalf("sequentialagent.New() error = %v", err)
+				}
+				return seq
+			},
+			wantErrRespSubstr: "failed with an internal error.",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var toolErrCalls atomic.Int32
+			callArgs := tc.args
+			if callArgs == nil {
+				callArgs = map[string]any{"request": "go"}
+			}
 			parentModel := &requestCountingModel{scriptedTurnModel: scriptedTurnModel{turns: []*genai.Content{
-				callTurn("call_1", "bad_child", map[string]any{"request": "go"}),
+				callTurn("call_1", "bad_child", callArgs),
 				genai.NewContentFromText("recovered from tool error", genai.RoleModel),
 			}}}
 			var beforeToolCbs []llmagent.BeforeToolCallback
@@ -205,6 +280,7 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 
 			var lastText string
 			var funcResp map[string]any
+			var funcRespSkip bool
 			for ev, runErr := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
 				if runErr != nil {
 					t.Fatalf("Runner.Run() error = %v", runErr)
@@ -215,6 +291,7 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 				for _, p := range ev.Content.Parts {
 					if p.FunctionResponse != nil && p.FunctionResponse.Name == "bad_child" {
 						funcResp = p.FunctionResponse.Response
+						funcRespSkip = ev.Actions.SkipSummarization
 					}
 					if p.Text != "" {
 						lastText = p.Text
@@ -222,6 +299,9 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 				}
 			}
 
+			if funcRespSkip {
+				t.Error("function response event Actions.SkipSummarization = true, want false")
+			}
 			if got := parentModel.callCount(); got != 2 {
 				t.Fatalf("parent model calls = %d, want 2 so the tool error reaches the parent model", got)
 			}
@@ -234,6 +314,114 @@ func TestAgentTool_SkipSummarizationErrorsReachCallingModel(t *testing.T) {
 			}
 			if lastText != "recovered from tool error" {
 				t.Errorf("last text = %q, want %q", lastText, "recovered from tool error")
+			}
+		})
+	}
+}
+
+// A failing call clears SkipSummarization before OnToolErrorCallbacks run,
+// so a fallback map goes to the calling model unless the callback sets
+// SkipSummarization again.
+func TestAgentTool_SkipSummarizationOnToolErrorRecovery(t *testing.T) {
+	summarySchema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"summary": {Type: genai.TypeString}},
+		Required:   []string{"summary"},
+	}
+	tests := []struct {
+		name           string
+		reenableSkip   bool
+		wantModelCalls int
+		wantSkip       bool
+		wantLastText   string
+	}{
+		{
+			name:           "clears_flag_by_default",
+			reenableSkip:   false,
+			wantModelCalls: 2,
+			wantSkip:       false,
+			wantLastText:   "model summarized fallback",
+		},
+		{
+			name:           "callback_can_reenable",
+			reenableSkip:   true,
+			wantModelCalls: 1,
+			wantSkip:       true,
+			wantLastText:   "service unavailable",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			child := newSkipTestAgent(t, llmagent.Config{
+				Name:         "bad_child",
+				Description:  "structured child",
+				OutputSchema: summarySchema,
+				Model: &replyModel{responses: []*model.LLMResponse{{
+					Content:      genai.NewContentFromText("not valid json", genai.RoleModel),
+					FinishReason: genai.FinishReasonStop,
+				}}},
+			})
+			parentModel := &requestCountingModel{scriptedTurnModel: scriptedTurnModel{turns: []*genai.Content{
+				callTurn("call_1", "bad_child", map[string]any{"request": "go"}),
+				genai.NewContentFromText("model summarized fallback", genai.RoleModel),
+			}}}
+			var skipSeenInCallback bool
+			parent := newSkipTestAgent(t, llmagent.Config{
+				Name:        "skip_root",
+				Description: "parent agent",
+				Model:       parentModel,
+				Tools:       []tool.Tool{agenttool.New(child, &agenttool.Config{SkipSummarization: true})},
+				OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{
+					func(tctx agent.Context, _ tool.Tool, _ map[string]any, _ error) (map[string]any, error) {
+						skipSeenInCallback = tctx.Actions().SkipSummarization
+						if tc.reenableSkip {
+							tctx.Actions().SkipSummarization = true
+						}
+						return map[string]any{"result": "service unavailable"}, nil
+					},
+				},
+			})
+			r, err := runner.New(runner.Config{
+				AppName:           "app",
+				Agent:             parent,
+				SessionService:    session.InMemoryService(),
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			var funcRespSkip bool
+			var lastText string
+			for ev, runErr := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+				if runErr != nil {
+					t.Fatalf("Runner.Run() error = %v", runErr)
+				}
+				if ev.Content == nil {
+					continue
+				}
+				for _, p := range ev.Content.Parts {
+					if p.FunctionResponse != nil && p.FunctionResponse.Name == "bad_child" {
+						funcRespSkip = ev.Actions.SkipSummarization
+					}
+					if p.Text != "" {
+						lastText = p.Text
+					}
+				}
+			}
+
+			if skipSeenInCallback {
+				t.Error("SkipSummarization in OnToolErrorCallback = true, want false")
+			}
+			if funcRespSkip != tc.wantSkip {
+				t.Errorf("function response SkipSummarization = %v, want %v", funcRespSkip, tc.wantSkip)
+			}
+			if got := parentModel.callCount(); got != tc.wantModelCalls {
+				t.Errorf("parent model calls = %d, want %d", got, tc.wantModelCalls)
+			}
+			if lastText != tc.wantLastText {
+				t.Errorf("last text = %q, want %q", lastText, tc.wantLastText)
 			}
 		})
 	}

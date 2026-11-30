@@ -57,6 +57,9 @@ type Config struct {
 	// tool's response, without another call to its model, when the call
 	// succeeds. A call that fails clears SkipSummarization on the calling
 	// tool context, whatever set it, so the calling model sees the error.
+	// An OnToolErrorCallback or AfterToolCallback that recovers from a
+	// failure can set SkipSummarization on the tool context again if its
+	// replacement response should end the turn directly.
 	SkipSummarization bool
 }
 
@@ -109,22 +112,33 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
-func (t *agentTool) Run(toolCtx agent.Context, args any) (_ map[string]any, retErr error) {
+func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
+	succeeded := false
 	// SkipSummarization ends the calling agent's turn without sending the
-	// tool response to its model, so it is set only on a result, and cleared
-	// on an error so that the calling model sees every failure.
+	// tool response to its model, so it is set only on a normal result and
+	// cleared on any returned error or panic so the calling model sees every
+	// failure.
 	defer func() {
 		actions := toolCtx.Actions()
 		if actions == nil {
 			return
 		}
-		if retErr != nil {
+		if !succeeded {
 			actions.SkipSummarization = false
 		} else if t.skipSummarization {
 			actions.SkipSummarization = true
 		}
 	}()
 
+	res, err := t.run(toolCtx, args)
+	if err != nil {
+		return res, err
+	}
+	succeeded = true
+	return res, nil
+}
+
+func (t *agentTool) run(toolCtx agent.Context, args any) (map[string]any, error) {
 	margs, ok := args.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("agentTool expects map[string]any arguments, got %T", args)
