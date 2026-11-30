@@ -348,7 +348,8 @@ func (s *inMemoryService) List(ctx context.Context, req *ListRequest) (*ListResp
 	return &ListResponse{FileNames: filenames}, nil
 }
 
-// Versions implements [artifact.Service] and returns an error if no versions are found.
+// Versions implements [artifact.Service]. It returns the versions in ascending
+// order, and an error if no versions are found.
 func (s *inMemoryService) Versions(ctx context.Context, req *VersionsRequest) (*VersionsResponse, error) {
 	err := req.Validate()
 	if err != nil {
@@ -372,6 +373,8 @@ func (s *inMemoryService) Versions(ctx context.Context, req *VersionsRequest) (*
 	if len(versions) == 0 {
 		return nil, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
 	}
+	// Keys sort newest first, so the scan yields descending versions.
+	slices.Reverse(versions)
 	return &VersionsResponse{Versions: versions}, nil
 }
 
