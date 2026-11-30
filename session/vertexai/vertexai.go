@@ -45,7 +45,15 @@ type VertexAIServiceConfig struct {
 	ReasoningEngine string
 }
 
-// NewSessionService returns VertextAiSessionService implementation.
+// NewSessionService returns a [session.Service] that stores sessions in the
+// Vertex AI Agent Engine runtime cfg names.
+//
+// A session ID must be a short ID matching ^[A-Za-z0-9_-]+$, or a resource
+// name ending in "/sessions/<id>", which is reduced to <id>; a resource name
+// of another reasoning engine is an error. Create, Get, Delete and
+// AppendEvent return an error for any other ID, the empty one included in
+// Get, Delete and AppendEvent, before any request is sent. Create with an
+// empty session ID has Agent Engine assign one.
 func NewSessionService(ctx context.Context, cfg VertexAIServiceConfig, opts ...option.ClientOption) (session.Service, error) {
 	client, err := newVertexAiClient(ctx, cfg.Location, cfg.ProjectID, cfg.ReasoningEngine, opts...)
 	if err != nil {
@@ -59,6 +67,16 @@ func (s *vertexAiService) Create(ctx context.Context, req *session.CreateRequest
 	if req.AppName == "" || req.UserID == "" {
 		return nil, fmt.Errorf("app_name and user_id are required, got app_name: %q, user_id: %q", req.AppName, req.UserID)
 	}
+	// Without an ID Agent Engine assigns one, so only a given ID is checked.
+	if req.SessionID != "" {
+		id, err := s.client.resolveSessionID(req.AppName, req.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		r := *req
+		r.SessionID = id
+		req = &r
+	}
 	sess, err := s.client.createSession(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create session: %w", err)
@@ -70,6 +88,13 @@ func (s *vertexAiService) Get(ctx context.Context, req *session.GetRequest) (*se
 	if req.AppName == "" || req.UserID == "" || req.SessionID == "" {
 		return nil, fmt.Errorf("app_name, user_id and session_id are required, got app_name: %q, user_id: %q, session_id: %q", req.AppName, req.UserID, req.SessionID)
 	}
+	id, err := s.client.resolveSessionID(req.AppName, req.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	r := *req
+	r.SessionID = id
+	req = &r
 
 	// gCtx will be canceled if either function returns an error
 	g, gCtx := errgroup.WithContext(ctx)
@@ -131,7 +156,13 @@ func (s *vertexAiService) Delete(ctx context.Context, req *session.DeleteRequest
 	if req.AppName == "" || req.UserID == "" || req.SessionID == "" {
 		return fmt.Errorf("app_name, user_id and session_id are required, got app_name: %q, user_id: %q, session_id: %q", req.AppName, req.UserID, req.SessionID)
 	}
-	err := s.client.deleteSession(ctx, req)
+	id, err := s.client.resolveSessionID(req.AppName, req.SessionID)
+	if err != nil {
+		return err
+	}
+	r := *req
+	r.SessionID = id
+	err = s.client.deleteSession(ctx, &r)
 	if err != nil {
 		return fmt.Errorf("failed to delete session: %w", err)
 	}
@@ -139,8 +170,14 @@ func (s *vertexAiService) Delete(ctx context.Context, req *session.DeleteRequest
 }
 
 func (s *vertexAiService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	if sess == nil {
+		return fmt.Errorf("session is nil")
+	}
 	if sess.ID() == "" || event == nil {
 		return fmt.Errorf("session_id and event are required, got session_id: %q, event_id: %t", sess.ID(), event == nil)
+	}
+	if err := checkSessionID(sess.ID()); err != nil {
+		return err
 	}
 	// temp: keys are scoped to the current invocation and must not reach storage.
 	// The local session below still receives the untrimmed event, which is what

@@ -46,12 +46,23 @@ type fakeSessions struct {
 	// appends counts AppendEvent RPCs, so a test can tell a backend error
 	// apart from a local short-circuit that never reached the server.
 	appends atomic.Int32
-	// listEvents counts ListEvents RPCs, so a test can tell whether Get read
-	// the session's events.
+	// gets and listEvents count GetSession and ListEvents RPCs, so a test can
+	// tell which reads a Get sent.
+	gets       atomic.Int32
 	listEvents atomic.Int32
+	// deleteName is the resource name of the last DeleteSession RPC.
+	deleteName atomic.Pointer[string]
+}
+
+func (f *fakeSessions) lastDeleteName() string {
+	if p := f.deleteName.Load(); p != nil {
+		return *p
+	}
+	return ""
 }
 
 func (f *fakeSessions) GetSession(_ context.Context, req *aiplatformpb.GetSessionRequest) (*aiplatformpb.Session, error) {
+	f.gets.Add(1)
 	switch {
 	case strings.HasSuffix(req.GetName(), "/sessions/owned"):
 		return &aiplatformpb.Session{Name: req.GetName(), UserId: "user1", UpdateTime: timestamppb.Now()}, nil
@@ -93,6 +104,8 @@ func (f *fakeSessions) AppendEvent(_ context.Context, req *aiplatformpb.AppendEv
 
 func (f *fakeSessions) DeleteSession(_ context.Context, req *aiplatformpb.DeleteSessionRequest) (*longrunningpb.Operation, error) {
 	f.deletes.Add(1)
+	name := req.GetName()
+	f.deleteName.Store(&name)
 	done, _ := anypb.New(&emptypb.Empty{})
 	// Done:true with a nil Result makes lro.Wait fail with "unsupported result type".
 	return &longrunningpb.Operation{
