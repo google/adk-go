@@ -279,6 +279,102 @@ func TestContentsRequestProcessor_CompactionKeepsToolPairing(t *testing.T) {
 	}
 }
 
+// TestContentsRequestProcessor_CompactionRecoversLongRunningAfterReusedOrdinaryCall
+// covers a paused long-running tool whose call ID is reused by a completed
+// ordinary tool before compaction, then resumed afterwards.
+func TestContentsRequestProcessor_CompactionRecoversLongRunningAfterReusedOrdinaryCall(t *testing.T) {
+	t.Parallel()
+
+	const agentName = "testAgent"
+
+	lrCall := &session.Event{
+		Author:    agentName,
+		Timestamp: compactionAt(2),
+		LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role:  "model",
+			Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_0", Name: "long_job"}}},
+		}},
+		LongRunningToolIDs: []string{"call_0"},
+	}
+	lrPlaceholder := &session.Event{
+		Author:    "user",
+		Timestamp: compactionAt(3),
+		LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role:  "user",
+			Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_0", Name: "long_job", Response: map[string]any{"status": "pending"}}}},
+		}},
+	}
+	syncCall := &session.Event{
+		Author:    agentName,
+		Timestamp: compactionAt(5),
+		LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role:  "model",
+			Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_0", Name: "get_time"}}},
+		}},
+	}
+	syncResp := &session.Event{
+		Author:    "user",
+		Timestamp: compactionAt(6),
+		LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role:  "user",
+			Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_0", Name: "get_time", Response: map[string]any{"time": "12:00"}}}},
+		}},
+	}
+	lrDone := &session.Event{
+		Author:    "user",
+		Timestamp: compactionAt(9),
+		LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role:  "user",
+			Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_0", Name: "long_job", Response: map[string]any{"status": "done"}}}},
+		}},
+	}
+
+	events := []*session.Event{
+		compactionTextEvent("user", 1, "start the job"),
+		lrCall,
+		lrPlaceholder,
+		compactionTextEvent("user", 4, "what time is it?"),
+		syncCall,
+		syncResp,
+		compactionTextEvent(agentName, 7, "it is 12:00"),
+		compactionSummaryEvent(8, 1, 7, "Earlier: started long_job and answered the time."),
+		lrDone,
+	}
+
+	ctx := compactionInvocationCtx(t, agentName, events, true)
+
+	req := &model.LLMRequest{}
+	for ev, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+		if ev != nil {
+			t.Fatal("ContentsRequestProcessor generated an unexpected event")
+		}
+		if err != nil {
+			t.Fatalf("ContentsRequestProcessor failed: %v", err)
+		}
+	}
+
+	var sawLRCall, sawLRResponse bool
+	for _, c := range req.Contents {
+		for _, p := range c.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.ID == "call_0" && p.FunctionCall.Name == "long_job" {
+				sawLRCall = true
+			}
+			if p.FunctionResponse != nil && p.FunctionResponse.ID == "call_0" && p.FunctionResponse.Name == "long_job" {
+				if !sawLRCall {
+					t.Error("long_job function response appears before its call was recovered")
+				}
+				sawLRResponse = true
+			}
+		}
+	}
+	if !sawLRCall {
+		t.Errorf("compacted long_job call was not recovered; contents: %v", req.Contents)
+	}
+	if !sawLRResponse {
+		t.Errorf("surviving long_job response is missing; contents: %v", req.Contents)
+	}
+}
+
 // TestContentsRequestProcessor_CompactionIgnoredWhenNotConfigured checks that a
 // compaction record found in a session is inert unless the run has compaction
 // configured.

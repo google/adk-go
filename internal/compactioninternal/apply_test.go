@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 func TestApply(t *testing.T) {
@@ -1725,5 +1726,247 @@ func TestApplySkipsSiblingReinjectionWhenOlderSiblingResponseSurvived(t *testing
 	want := []string{"s1", "call", "sibPh", "doneLR"}
 	if diff := cmp.Diff(want, ids(Apply(events))); diff != "" {
 		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyRecoversLongRunningCallAfterCompletedOrdinaryCallReusedID(t *testing.T) {
+	t.Parallel()
+
+	// Once a later ordinary call has received its own response, it is closed and
+	// does not claim further responses with that ID. A surviving result still
+	// recovers the latest earlier long-running call that used the ID.
+	oldLR := callEvent("oldLR", "inv1", 2, "shared")
+	oldLR.LongRunningToolIDs = []string{"shared"}
+
+	oldLR1 := callEvent("oldLR1", "inv1", 1, "shared")
+	oldLR1.LongRunningToolIDs = []string{"shared"}
+	oldLR2 := callEvent("oldLR2", "inv2", 3, "shared")
+	oldLR2.LongRunningToolIDs = []string{"shared"}
+
+	parallelLR := multiCallEvent("parallelLR", "inv1", 2, "shared", "sib")
+	parallelLR.LongRunningToolIDs = []string{"shared"}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "completed ordinary call inside compacted window",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				callEvent("laterSync", "inv2", 4, "shared"),
+				responseEvent("laterResp", "inv2", 5, "shared"),
+				compactionEvent("s1", 6, 1, 5, "summary"),
+				responseEvent("lrDone", "inv3", 7, "shared"),
+			},
+			want: []string{"s1", "oldLR", "lrDone"},
+		},
+		{
+			name: "recovers latest earlier long-running call when two preceded completed ordinary call",
+			events: []*session.Event{
+				oldLR1,
+				responseEvent("ph1", "inv1", 2, "shared"),
+				oldLR2,
+				responseEvent("ph2", "inv2", 4, "shared"),
+				callEvent("laterSync", "inv3", 5, "shared"),
+				responseEvent("laterResp", "inv3", 6, "shared"),
+				compactionEvent("s1", 7, 1, 6, "summary"),
+				responseEvent("lrDone", "inv4", 8, "shared"),
+			},
+			want: []string{"s1", "oldLR2", "lrDone"},
+		},
+		{
+			name: "completed ordinary call surviving after compaction",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				callEvent("laterSync", "inv2", 5, "shared"),
+				responseEvent("laterResp", "inv2", 6, "shared"),
+				responseEvent("lrDone", "inv3", 7, "shared"),
+			},
+			want: []string{"s1", "laterSync", "laterResp", "oldLR", "lrDone"},
+		},
+		{
+			name: "surviving long-running call not duplicated after compacted ordinary call",
+			events: []*session.Event{
+				oldLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				callEvent("laterSync", "inv2", 4, "shared"),
+				responseEvent("laterResp", "inv2", 5, "shared"),
+				compactionEvent("s1", 6, 3, 5, "summary"),
+				responseEvent("lrDone", "inv3", 7, "shared"),
+			},
+			want: []string{"oldLR", "s1", "lrDone"},
+		},
+		{
+			name: "parallel long-running call restores compacted sibling after completed ordinary call",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				parallelLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				responseEvent("sibResp", "inv1", 4, "sib"),
+				callEvent("laterSync", "inv2", 5, "shared"),
+				responseEvent("laterResp", "inv2", 6, "shared"),
+				compactionEvent("s1", 7, 1, 6, "summary"),
+				responseEvent("lrDone", "inv3", 8, "shared"),
+			},
+			want: []string{"s1", "parallelLR", "sibResp", "lrDone"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if diff := cmp.Diff(tc.want, ids(Apply(tc.events))); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestApplyOrdinaryCallPausedForAuthOrConfirmationKeepsRerunResponse(t *testing.T) {
+	t.Parallel()
+
+	oldLR := callEvent("oldLR", "inv1", 2, "call_0")
+	oldLR.LongRunningToolIDs = []string{"call_0"}
+
+	confPh := responseEvent("confPh", "inv2", 6, "call_0")
+	confPh.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
+		"call_0": {Hint: "approve?"},
+	}
+
+	oldSibLR := callEvent("oldSibLR", "inv1", 1, "sib")
+	oldSibLR.LongRunningToolIDs = []string{"sib"}
+	parallelLR := multiCallEvent("parallelLR", "inv2", 4, "lr1", "sib")
+	parallelLR.LongRunningToolIDs = []string{"lr1"}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "auth-paused ordinary call claims its rerun response without recovering earlier long-running call",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "call_0"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				callEvent("laterAuthCall", "inv2", 5, "call_0"),
+				withAuthRequest(responseEvent("authPh", "inv2", 6, "call_0"), "call_0"),
+				responseEvent("authRerunDone", "inv2", 7, "call_0"),
+			},
+			want: []string{"s1", "laterAuthCall", "authPh", "authRerunDone"},
+		},
+		{
+			name: "confirmation-paused ordinary call claims rerun response and closes before later long-running result",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "call_0"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				callEvent("laterConfCall", "inv2", 5, "call_0"),
+				confPh,
+				responseEvent("confRerunDone", "inv2", 7, "call_0"),
+				responseEvent("lrDone", "inv3", 8, "call_0"),
+			},
+			want: []string{"s1", "laterConfCall", "confPh", "confRerunDone", "oldLR", "lrDone"},
+		},
+		{
+			name: "separate confirmation event reopens ordinary call for its rerun response",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "call_0"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				callEvent("laterConfCall", "inv2", 5, "call_0"),
+				responseEvent("plainPh", "inv2", 6, "call_0"),
+				confirmationEvent("confirmReq", "inv2", 7, "call_0"),
+				responseEvent("confRerunDone", "inv2", 8, "call_0"),
+			},
+			want: []string{"s1", "laterConfCall", "plainPh", "confirmReq", "confRerunDone"},
+		},
+		{
+			name: "auth-paused ordinary sibling keeps its real rerun result over stale placeholder",
+			events: []*session.Event{
+				oldSibLR,
+				responseEvent("oldSibPh", "inv1", 2, "sib"),
+				responseEvent("oldSibDone", "inv1", 3, "sib"),
+				parallelLR,
+				responseEvent("phLR1", "inv2", 5, "lr1"),
+				withAuthRequest(responseEvent("sibAuthPh", "inv2", 6, "sib"), "sib"),
+				responseEvent("sibRealDone", "inv2", 7, "sib"),
+				compactionEvent("s1", 8, 1, 7, "summary"),
+				responseEvent("doneLR1", "inv3", 9, "lr1"),
+			},
+			want: []string{"s1", "parallelLR", "sibRealDone", "doneLR1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if diff := cmp.Diff(tc.want, ids(Apply(tc.events))); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestApplyDuplicateOrdinaryCallIDsInOneEventKeepsAllOwnResponses(t *testing.T) {
+	t.Parallel()
+
+	oldLR := callEvent("oldLR", "inv1", 2, "shared")
+	oldLR.LongRunningToolIDs = []string{"shared"}
+
+	dupResp := newEvent("dupResp", "inv2", 6, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "shared", Name: "tool_shared", Response: map[string]any{"n": 1}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "shared", Name: "tool_shared", Response: map[string]any{"n": 2}}},
+	)
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "two ordinary calls sharing one ID claim both matching response parts",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				multiCallEvent("dupSync", "inv2", 5, "shared", "shared"),
+				dupResp,
+			},
+			want: []string{"s1", "dupSync", "dupResp"},
+		},
+		{
+			name: "later long-running result still recovers earlier long-running call once both ordinary calls finish",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				oldLR,
+				responseEvent("ph", "inv1", 3, "shared"),
+				compactionEvent("s1", 4, 1, 3, "summary"),
+				multiCallEvent("dupSync", "inv2", 5, "shared", "shared"),
+				dupResp,
+				responseEvent("lrDone", "inv3", 7, "shared"),
+			},
+			want: []string{"s1", "dupSync", "dupResp", "oldLR", "lrDone"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if diff := cmp.Diff(tc.want, ids(Apply(tc.events))); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

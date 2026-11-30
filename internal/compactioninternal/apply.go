@@ -223,8 +223,12 @@ func coveredBy(i int, ev *session.Event, k keptRange) bool {
 // be orphaned, which breaks the call/response pairing prompt assembly requires.
 //
 // A response belongs to the call event that issued the latest call with its ID
-// among the events before it in sourceEvents (the pre-substitution list).
-// Call IDs can be reused across invocations, so ownership is decided per call
+// among the events before it in sourceEvents (the pre-substitution list) that
+// can still accept a response. An ordinary call accepts one response per call
+// part it issued (plus any rerun triggered by a confirmation or credential
+// request) and is then closed; a further response with the same ID falls back
+// to the latest earlier long-running call with that ID if one exists. Call IDs
+// can be reused across invocations, so ownership is decided per call
 // occurrence, an event and a call ID together, and never by the ID alone. A
 // response with an empty ID, or with no earlier call with its ID, has no owner
 // and is left where it is.
@@ -245,8 +249,10 @@ func coveredBy(i int, ev *session.Event, k keptRange) bool {
 // The one way a response outlives its call is a second response for the same
 // call ID arriving after the window, which is exactly the long-running pattern:
 // a placeholder response closes the pair, the pair is compacted, and the real
-// result lands later. The check applies to the owner: a later ordinary call
-// that reuses a long-running call's ID owns the responses that follow it.
+// result lands later. The check applies to the owner: an unanswered later
+// ordinary call that reuses a long-running call's ID owns its response, while
+// an already-answered ordinary call leaves subsequent responses for the earlier
+// long-running call.
 //
 // An unmatched response with no long-running call is a genuine inconsistency,
 // and it is left alone rather than guessed at. Recovering it would invent a call
@@ -343,22 +349,65 @@ type callOwnership struct {
 
 // scanCallOwnership resolves, in one pass over sourceEvents, which call event
 // each function response answers: the latest earlier event that issued a call
-// with the response's ID. present holds the surviving events. Empty IDs, nil
-// events and responses with no earlier call are skipped, and the input is not
-// modified.
+// with the response's ID, falling back to the latest earlier long-running call
+// with that ID once all ordinary call obligations on that event (including
+// confirmation or credential reruns) have been answered. present holds the
+// surviving events. Empty IDs, nil events and responses with no earlier call
+// are skipped, and the input is not modified.
 func scanCallOwnership(sourceEvents []*session.Event, present map[*session.Event]struct{}) callOwnership {
 	own := callOwnership{
 		owner:     make(map[eventCallKey]*session.Event),
 		responses: make(map[eventCallKey]occurrenceResponses),
 	}
-	latestCall := make(map[string]*session.Event)
+	type activeCall struct {
+		ev          *session.Event
+		longRunning bool
+		pending     int
+	}
+	latestCall := make(map[string]activeCall)
+	latestLongRunning := make(map[string]*session.Event)
+	reopen := func(id string, ev *session.Event) {
+		if id == "" {
+			return
+		}
+		cur, ok := latestCall[id]
+		if !ok || cur.longRunning || cur.ev == ev {
+			return
+		}
+		if cur.pending > 0 {
+			answeredHere := false
+			for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
+				if resp.ID == id {
+					answeredHere = true
+					break
+				}
+			}
+			if !answeredHere {
+				return
+			}
+		}
+		cur.pending++
+		latestCall[id] = cur
+	}
 	for _, ev := range sourceEvents {
+		if ev == nil {
+			continue
+		}
 		// Responses first: a response answers a call from an earlier event, so a
 		// call in the same event comes after it and must not claim it.
 		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			callEv, ok := latestCall[resp.ID]
+			cur, ok := latestCall[resp.ID]
 			if !ok {
 				continue
+			}
+			callEv := cur.ev
+			switch {
+			case cur.longRunning:
+			case cur.pending > 0:
+				cur.pending--
+				latestCall[resp.ID] = cur
+			case latestLongRunning[resp.ID] != nil:
+				callEv = latestLongRunning[resp.ID]
 			}
 			key := eventCallKey{ev: callEv, id: resp.ID}
 			occ := own.responses[key]
@@ -372,8 +421,34 @@ func scanCallOwnership(sourceEvents []*session.Event, present map[*session.Event
 			own.responses[key] = occ
 		}
 		for _, call := range utils.FunctionCalls(utils.Content(ev)) {
-			if call.ID != "" {
-				latestCall[call.ID] = ev
+			if call.ID == "" {
+				continue
+			}
+			lr := slices.Contains(ev.LongRunningToolIDs, call.ID)
+			if cur, ok := latestCall[call.ID]; ok && cur.ev == ev {
+				if !lr {
+					cur.pending++
+					latestCall[call.ID] = cur
+				}
+				continue
+			}
+			pending := 0
+			if !lr {
+				pending = 1
+			}
+			latestCall[call.ID] = activeCall{ev: ev, longRunning: lr, pending: pending}
+			if lr {
+				latestLongRunning[call.ID] = ev
+			}
+		}
+		// Confirmation and credential requests pause an ordinary call after its
+		// placeholder response so a rerun response can follow for the same ID.
+		for id := range ev.Actions.RequestedToolConfirmations {
+			reopen(id, ev)
+		}
+		for id := range ev.Actions.RequestedAuthConfigs {
+			if _, dup := ev.Actions.RequestedToolConfirmations[id]; !dup {
+				reopen(id, ev)
 			}
 		}
 	}
