@@ -23,12 +23,15 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 )
 
 // toolProcessor populates f.Tools on every step by re-evaluating each
 // Toolset. Toolsets may return different tools based on session state that
 // was modified by an earlier step in the same Run(), so the tool list must
 // be rebuilt before each model call rather than being cached across steps.
+// With f.Tools it records the step's groups (f.ownToolCount, f.toolsetTools)
+// for processToolRequests. On a listing error it changes none of them.
 func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		llmAgent, ok := ctx.Agent().(Agent)
@@ -36,7 +39,9 @@ func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) 
 			yield(nil, fmt.Errorf("agent %v is not an LLMAgent", ctx.Agent().Name()))
 			return
 		}
-		tools := slices.Clip(Reveal(llmAgent).Tools)
+		own := Reveal(llmAgent).Tools
+		tools := slices.Clip(own)
+		groups := make([][]tool.Tool, 0, len(Reveal(llmAgent).Toolsets))
 		for _, toolSet := range Reveal(llmAgent).Toolsets {
 			tsTools, err := toolSet.Tools(icontext.NewReadonlyContext(ctx))
 			if err != nil {
@@ -45,7 +50,10 @@ func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) 
 			}
 
 			tools = append(tools, tsTools...)
+			groups = append(groups, tsTools)
 		}
 		f.Tools = tools
+		f.ownToolCount = len(own)
+		f.toolsetTools = groups
 	}
 }
