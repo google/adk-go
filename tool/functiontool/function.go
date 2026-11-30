@@ -71,6 +71,11 @@ type Config struct {
 	// where ToolArgs is the input type of your go function
 	// Returning true means confirmation is required.
 	RequireConfirmationProvider any
+
+	// ResponseScheduling is copied onto every function response of the tool.
+	// See tool.ResponseScheduler. The zero value sets none. It applies to tools
+	// built with New and with NewStreaming.
+	ResponseScheduling genai.FunctionResponseScheduling
 }
 
 // Func represents a Go function that can be wrapped in a tool.
@@ -155,6 +160,11 @@ func (f *functionTool[TArgs, TResults]) Name() string {
 // IsLongRunning implements tool.Tool.
 func (f *functionTool[TArgs, TResults]) IsLongRunning() bool {
 	return f.cfg.IsLongRunning
+}
+
+// ResponseScheduling implements tool.ResponseScheduler.
+func (f *functionTool[TArgs, TResults]) ResponseScheduling() genai.FunctionResponseScheduling {
+	return f.cfg.ResponseScheduling
 }
 
 // ProcessRequest packs the function tool's declaration into the LLM request.

@@ -99,6 +99,11 @@ func (f *streamingFunctionTool[TArgs]) IsLongRunning() bool {
 	return f.cfg.IsLongRunning
 }
 
+// ResponseScheduling implements tool.ResponseScheduler.
+func (f *streamingFunctionTool[TArgs]) ResponseScheduling() genai.FunctionResponseScheduling {
+	return f.cfg.ResponseScheduling
+}
+
 // ProcessRequest packs the function tool's declaration into the LLM request.
 func (f *streamingFunctionTool[TArgs]) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, f)

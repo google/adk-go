@@ -1729,9 +1729,10 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 			parts := []*genai.Part{
 				{
 					FunctionResponse: &genai.FunctionResponse{
-						ID:       fnCall.ID,
-						Name:     fnCall.Name,
-						Response: result,
+						ID:         fnCall.ID,
+						Name:       fnCall.Name,
+						Response:   result,
+						Scheduling: responseScheduling(curTool),
 					},
 				},
 			}
@@ -1927,6 +1928,15 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 		return map[string]any{"error": errText}
 	}
 	return response
+}
+
+// responseScheduling returns the scheduling t asks for on its function
+// responses, or "" when t is nil or not a tool.ResponseScheduler.
+func responseScheduling(t tool.Tool) genai.FunctionResponseScheduling {
+	if s, ok := t.(tool.ResponseScheduler); ok {
+		return s.ResponseScheduling()
+	}
+	return ""
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks

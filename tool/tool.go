@@ -46,6 +46,23 @@ type Tool interface {
 	IsLongRunning() bool
 }
 
+// ResponseScheduler is implemented by a tool that asks the model to treat its
+// function responses in a particular way. The LLM flow copies the value onto
+// the Scheduling field of every genai.FunctionResponse it builds for the tool,
+// whatever produced the result: the tool, a before-tool, after-tool or
+// on-tool-error callback, or the confirmation gate. An empty value means unset:
+// the field stays empty and is omitted from the response's JSON.
+//
+// Only models that support asynchronous function calling read the value (the
+// Gemini Live API); others ignore it.
+//
+// tool.WithConfirmation keeps the value of the tools it wraps.
+type ResponseScheduler interface {
+	// ResponseScheduling returns the tool's scheduling, or "" for none. It must
+	// return the same value on every call and be safe for concurrent use.
+	ResponseScheduling() genai.FunctionResponseScheduling
+}
+
 // Toolset is an interface for a collection of tools. It allows grouping
 // related tools together and providing them to an agent.
 type Toolset interface {
@@ -117,6 +134,16 @@ func (f *filteredToolset) Tools(ctx agent.ReadonlyContext) ([]Tool, error) {
 	return filtered, nil
 }
 
+// responseScheduling reports what t's ResponseScheduling answers, and "" when
+// t is not a ResponseScheduler. A tool wrapper forwards the method through it,
+// because the flow looks for it on the tool it dispatches to.
+func responseScheduling(t Tool) genai.FunctionResponseScheduling {
+	if s, ok := t.(ResponseScheduler); ok {
+		return s.ResponseScheduling()
+	}
+	return ""
+}
+
 // ConfirmationProvider defines a function that dynamically determines whether
 // a specific tool execution requires user confirmation.
 //
@@ -134,6 +161,8 @@ type ConfirmationProvider func(toolName string, toolInput any) bool
 // FunctionDeclaration and a RunStream method. Tools the flow never executes
 // itself, such as the model-side built-ins in tool/geminitool, cannot be
 // confirmed and are included in the returned Toolset without modification.
+//
+// A wrapped tool keeps the ResponseScheduling answer of the tool it wraps.
 //
 // EXPERIMENTAL: WithConfirmation is experimental and not currently in scope for the v1.0 API.
 func WithConfirmation(ts Toolset, requireConfirmation bool, requireConfirmationProvider ConfirmationProvider) Toolset {
@@ -258,6 +287,10 @@ func (t *confirmationTool) ProcessRequest(ctx agent.Context, req *model.LLMReque
 	return toolutils.PackTool(req, t)
 }
 
+func (t *confirmationTool) ResponseScheduling() genai.FunctionResponseScheduling {
+	return responseScheduling(t.runnableTool)
+}
+
 func (t *confirmationTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	// Check for Human-in-the-Loop confirmation.
 	if err := confirmCall(ctx, t, args, t.requireConfirmation, t.provider); err != nil {
@@ -297,6 +330,10 @@ func (t *confirmationStreamingTool) ProcessRequest(ctx agent.Context, req *model
 		}
 	}
 	return toolutils.PackTool(req, t)
+}
+
+func (t *confirmationStreamingTool) ResponseScheduling() genai.FunctionResponseScheduling {
+	return responseScheduling(t.streamingRunnableTool)
 }
 
 func (t *confirmationStreamingTool) RunStream(ctx agent.Context, args any) iter.Seq2[string, error] {
