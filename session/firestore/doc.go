@@ -160,7 +160,8 @@
 // document ID before applying [session.GetRequest.NumRecentEvents], so the tail
 // window reflects insertion order even when multiple events share a timestamp.
 // A positive NumRecentEvents therefore still reads every event matching
-// [session.GetRequest.After].
+// [session.GetRequest.After]. With [session.GetRequest.ExcludeEvents] set, Get
+// reads no events, only the session, app and user state documents.
 //
 // # Document Size Limit
 //

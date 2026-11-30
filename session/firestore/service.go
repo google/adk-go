@@ -382,8 +382,9 @@ func (s *firestoreService) Create(ctx context.Context, req *session.CreateReques
 }
 
 // Get retrieves a session and its events from Firestore, applying optional
-// After and NumRecentEvents filters. If the session does not exist, Get returns
-// an error wrapping [session.ErrNotFound].
+// After and NumRecentEvents filters. With ExcludeEvents set, Get reads no
+// events and returns the session with its state only. If the session does not
+// exist, Get returns an error wrapping [session.ErrNotFound].
 func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
 	if req == nil {
 		return nil, errors.New("firestore: get request must not be nil")
@@ -432,14 +433,16 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
-	g.Go(func() error {
-		docs, qErr := query.Documents(gctx).GetAll()
-		if qErr != nil {
-			return fmt.Errorf("fetching events for session %q: %w", req.SessionID, qErr)
-		}
-		eventDocs = docs
-		return nil
-	})
+	if !req.ExcludeEvents {
+		g.Go(func() error {
+			docs, qErr := query.Documents(gctx).GetAll()
+			if qErr != nil {
+				return fmt.Errorf("fetching events for session %q: %w", req.SessionID, qErr)
+			}
+			eventDocs = docs
+			return nil
+		})
+	}
 	g.Go(func() error {
 		snap, aErr := appRef.Get(gctx)
 		if aErr != nil && status.Code(aErr) != codes.NotFound {

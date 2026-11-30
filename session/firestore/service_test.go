@@ -993,6 +993,31 @@ func TestFirestoreService_ValidationAndStorageErrors(t *testing.T) {
 	}
 }
 
+func TestFirestoreService_Get_ExcludeEventsSkipsEventsQuery(t *testing.T) {
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := svc.AppendEvent(ctx, created.Session, &session.Event{ID: "e1", Author: "user", Timestamp: time.Now()}); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	// The only query Get makes reads the events, so a failing query shows
+	// whether ExcludeEvents still reads them.
+	srv.mu.Lock()
+	srv.failNextQuery = status.Error(codes.PermissionDenied, "events query denied")
+	srv.mu.Unlock()
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s1", ExcludeEvents: true})
+	if err != nil {
+		t.Fatalf("Get(ExcludeEvents) error = %v, want no events query", err)
+	}
+	if n := got.Session.Events().Len(); n != 0 {
+		t.Errorf("Get(ExcludeEvents) events len = %d, want 0", n)
+	}
+}
+
 func TestFirestoreService_Get_NumRecentEventsReturnsMostRecentTail(t *testing.T) {
 	ctx := t.Context()
 	svc, _ := newTestService(t, Config{})
