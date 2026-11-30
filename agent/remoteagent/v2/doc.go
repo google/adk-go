@@ -35,9 +35,9 @@
 //     before it sends anything and fails the run with [ErrInvalidAgentCard].
 //
 // A built-in provider keeps the first card that passed every check, so a
-// public card is fetched once, and shares it with every later call. A URL
-// card fetched with the credential of [A2AConfig.Auth] is fetched on each
-// invocation and not kept. A failed resolution keeps nothing.
+// public card is fetched once, and returns an independent copy of it to every
+// later call. A URL card fetched with the credential of [A2AConfig.Auth] is
+// fetched on each invocation and not kept. A failed resolution keeps nothing.
 //
 // Error messages show URLs without their userinfo, query and fragment.
 //

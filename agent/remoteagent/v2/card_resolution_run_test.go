@@ -427,3 +427,85 @@ func TestRemoteAgent_CustomProviderReceivesInvocationContext(t *testing.T) {
 		})
 	}
 }
+
+// TestRemoteAgent_AllowsGRPCFileCards pins that local file cards whose first
+// interface is a scheme-less host:port gRPC target are accepted by the RPC URL
+// check (both standalone and alongside an HTTP+JSON interface), while malformed
+// gRPC targets remain rejected with ErrInvalidAgentCard.
+func TestRemoteAgent_AllowsGRPCFileCards(t *testing.T) {
+	dir := t.TempDir()
+	cardFile := func(name string, ifaces ...*a2a.AgentInterface) string {
+		path := filepath.Join(dir, name)
+		writeCardFile(t, path, &a2a.AgentCard{Name: name, SupportedInterfaces: ifaces})
+		return path
+	}
+	tests := []struct {
+		name    string
+		ifaces  []*a2a.AgentInterface
+		wantErr bool
+	}{
+		{
+			name: "GRPC host:port followed by HTTP+JSON",
+			ifaces: []*a2a.AgentInterface{
+				a2a.NewAgentInterface("127.0.0.1:9000", a2a.TransportProtocolGRPC),
+				a2a.NewAgentInterface("http://127.0.0.1:9001", a2a.TransportProtocolHTTPJSON),
+			},
+		},
+		{
+			name:   "GRPC IPv4 host:port only",
+			ifaces: []*a2a.AgentInterface{a2a.NewAgentInterface("127.0.0.1:9000", a2a.TransportProtocolGRPC)},
+		},
+		{
+			name:   "GRPC IPv6 host:port only",
+			ifaces: []*a2a.AgentInterface{a2a.NewAgentInterface("[::1]:9000", a2a.TransportProtocolGRPC)},
+		},
+		{
+			name:   "GRPC hostname:port only",
+			ifaces: []*a2a.AgentInterface{a2a.NewAgentInterface("agent.internal:443", a2a.TransportProtocolGRPC)},
+		},
+		{
+			name:    "GRPC missing host",
+			ifaces:  []*a2a.AgentInterface{a2a.NewAgentInterface(":9000", a2a.TransportProtocolGRPC)},
+			wantErr: true,
+		},
+		{
+			name:    "GRPC zero port",
+			ifaces:  []*a2a.AgentInterface{a2a.NewAgentInterface("127.0.0.1:0", a2a.TransportProtocolGRPC)},
+			wantErr: true,
+		},
+		{
+			name:    "GRPC non-numeric port",
+			ifaces:  []*a2a.AgentInterface{a2a.NewAgentInterface("127.0.0.1:grpc", a2a.TransportProtocolGRPC)},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			spy := &spyClientProvider{}
+			remoteAgent, err := NewA2A(A2AConfig{
+				Name:              "a2a",
+				AgentCardProvider: NewAgentCardProvider(cardFile(strings.ReplaceAll(tt.name, " ", "_")+".json", tt.ifaces...)),
+				ClientProvider:    spy.provide,
+			})
+			if err != nil {
+				t.Fatalf("NewA2A() error = %v", err)
+			}
+			_, err = runHello(t, remoteAgent)
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidAgentCard) {
+					t.Errorf("Run() error = %v, want %v", err, ErrInvalidAgentCard)
+				}
+				if got := spy.calls.Load(); got != 0 {
+					t.Errorf("ClientProvider calls = %d, want 0", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Errorf("Run() error = %v, want nil", err)
+			}
+			if got := spy.calls.Load(); got != 1 {
+				t.Errorf("ClientProvider calls = %d, want 1", got)
+			}
+		})
+	}
+}

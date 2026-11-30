@@ -37,25 +37,34 @@ type CardResolution struct {
 type cardResolutionKey struct{}
 
 // cardResolutionCollector serializes reports, so a custom provider that calls
-// several built-in providers on goroutines of its own does not race on out.
+// several built-in providers on goroutines of its own does not race, and
+// ignores reports arriving after the caller has collected the result.
 type cardResolutionCollector struct {
-	mu  sync.Mutex
-	out *CardResolution
+	mu     sync.Mutex
+	res    CardResolution
+	closed bool
 }
 
-// WithCardResolution returns ctx carrying a collector that writes each
-// [ReportCardResolution] made on the returned context, or a context derived
-// from it, to out. The last report wins. Read out only after the provider
-// that received the context has returned. Like [WithCardFetchClient], it is a
-// context value because the provider is built before, and independently of,
-// the agent that calls it.
-func WithCardResolution(ctx context.Context, out *CardResolution) context.Context {
-	return context.WithValue(ctx, cardResolutionKey{}, &cardResolutionCollector{out: out})
+// WithCardResolution returns a derived context carrying a collector that
+// records each [ReportCardResolution] made on it, along with a finish function
+// that reads the last recorded report and seals the collector so later reports
+// are ignored. Like [WithCardFetchClient], it is a context value because the
+// provider is built before, and independently of, the agent that calls it.
+func WithCardResolution(ctx context.Context) (context.Context, func() CardResolution) {
+	c := &cardResolutionCollector{}
+	take := func() CardResolution {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.closed = true
+		return c.res
+	}
+	return context.WithValue(ctx, cardResolutionKey{}, c), take
 }
 
 // ReportCardResolution writes r to the collector ctx carries. It does nothing
-// when ctx carries none, so a caller that does not ask how a card was obtained
-// pays nothing.
+// when ctx carries none or the collector has already been sealed, so a caller
+// that does not ask how a card was obtained pays nothing and late background
+// calls cannot race with the caller.
 func ReportCardResolution(ctx context.Context, r CardResolution) {
 	c, ok := ctx.Value(cardResolutionKey{}).(*cardResolutionCollector)
 	if !ok {
@@ -63,5 +72,8 @@ func ReportCardResolution(ctx context.Context, r CardResolution) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	*c.out = r
+	if c.closed {
+		return
+	}
+	c.res = r
 }

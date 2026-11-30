@@ -64,15 +64,15 @@ type A2ARemoteTaskCleanupCallback func(ctx context.Context, card *a2a.AgentCard,
 
 // AgentCardProvider resolves an agent card on each agent invocation.
 // Use [NewAgentCardProvider] to create a provider from a URL or file path.
-// Callers that want lazy/cached resolution should implement caching within the provider function.
 //
 // The built-in providers, from [NewAgentCardProvider] and
 // [NewAgentCardProviderWithFetcher], keep the first card that passed their
-// checks and names a usable RPC URL, and return it to later calls. They may
-// return a card without a usable RPC URL, which they do not keep; the agent
-// built by [NewA2A] refuses such a card before it sends anything. A provider of
-// your own does its own caching, and its card is used as given unless it
-// returns a card a built-in provider resolved with the context it received.
+// checks and names a usable RPC URL, and return an independent copy of it to
+// later calls. They may return a card without a usable RPC URL, which they do
+// not keep; the agent built by [NewA2A] refuses such a card before it sends
+// anything. A provider of your own does its own caching, and its card is used
+// as given unless it returns a card a built-in provider resolved with the
+// context it received.
 type AgentCardProvider func(ctx context.Context) (*a2a.AgentCard, error)
 
 // ErrUnsupportedCardSource is returned by the [AgentCardProvider] that
@@ -248,13 +248,13 @@ func isLoopbackHost(hostname string) bool {
 // where it points.
 //
 // The provider keeps the first card that passed those checks and names a
-// usable RPC URL, so a public card is fetched once, and returns it to every
-// later call. A call from an agent with Auth set is per invocation for a URL
-// source: it fetches with the credential and neither reads nor fills the kept
-// card. The provider does not refuse a card for lacking a usable RPC URL when
-// nothing else is wrong with it: it returns that card without keeping it, and
-// the agent built by [NewA2A] fails its run with [ErrInvalidAgentCard] before
-// any request.
+// usable RPC URL, so a public card is fetched once, and returns an independent
+// copy of it to every later call. A call from an agent with Auth set is per
+// invocation for a URL source: it fetches with the credential and neither
+// reads nor fills the kept card. The provider does not refuse a card for
+// lacking a usable RPC URL when nothing else is wrong with it: it returns that
+// card without keeping it, and the agent built by [NewA2A] fails its run with
+// [ErrInvalidAgentCard] before any request.
 //
 // A blank source, a URL without a host and a card file that is not valid JSON
 // return errors wrapping [ErrInvalidAgentCard]. No error shows the userinfo,
@@ -600,12 +600,13 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 		// cleanup issues. It is built before the card is resolved because the
 		// card fetch is authenticated too.
 		sendCtx := authSendContext(ctx, cfg, a.cardClient)
-		// The provider reports through res whether a source supplied the
-		// card. Its context stays an agent.InvocationContext, which the Auth
-		// doc lets a custom provider type-assert.
-		var res iremoteagent.CardResolution
-		resolveCtx := reattachInvocation(sendCtx, iremoteagent.WithCardResolution(sendCtx, &res))
+		// The provider reports through the collector whether a source supplied
+		// the card. Its context stays an agent.InvocationContext, which the
+		// Auth doc lets a custom provider type-assert.
+		resolveCtx, takeResolution := iremoteagent.WithCardResolution(sendCtx)
+		resolveCtx = reattachInvocation(sendCtx, resolveCtx)
 		card, err := iremoteagent.ResolveAgentCard(resolveCtx, a.serverConfig)
+		res := takeResolution()
 		if err != nil {
 			yield(nil, fmt.Errorf("agent card resolution failed: %w", err))
 			return

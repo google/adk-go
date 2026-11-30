@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
+	"net"
 	"net/url"
 	"os"
 	"slices"
@@ -84,11 +86,12 @@ var ErrInvalidAgentCard = errors.New("invalid agent card")
 //     sentence first, because the RPC URL is checked first.
 //  7. Keeps the card when the call is not per invocation and the card names
 //     a usable RPC URL: the first JSONRPC interface, else the first interface,
-//     whose URL has a scheme and a host. When concurrent first calls race, all
-//     of them return the one card kept. It returns a card without a usable
-//     RPC URL without keeping it: the remote agent built with [NewA2A] refuses
-//     such a card before it sends anything, and a caller that builds a client
-//     from the card itself must check it the same way.
+//     whose URL has a scheme and a host (or a host:port target for a GRPC
+//     interface). When concurrent first calls race, all of them return copies
+//     of the one card kept. It returns a card without a usable RPC URL without
+//     keeping it: the remote agent built with [NewA2A] refuses such a card
+//     before it sends anything, and a caller that builds a client from the
+//     card itself must check it the same way.
 //
 // A call is per invocation when the source is a URL and the agent calling the
 // provider has Auth set, so the fetch carries the invocation's credential.
@@ -96,7 +99,7 @@ var ErrInvalidAgentCard = errors.New("invalid agent card")
 // then.
 //
 // A failed call keeps nothing, so the next call resolves again. The kept card
-// is never refreshed, and it is shared: callers must not modify it.
+// is never refreshed, and each call returns an independent copy of it.
 //
 // No error the provider returns shows the userinfo, query or fragment of the
 // source or of a card URL, in its own text or in the text of a cause it wraps;
@@ -132,7 +135,7 @@ func (p *cardProvider) resolve(ctx context.Context) (*a2a.AgentCard, error) {
 	shared := !perInvocation(ctx, isFile)
 	if card := p.stored.Load(); shared && card != nil {
 		iremoteagent.ReportCardResolution(ctx, iremoteagent.CardResolution{FromSource: true, Shared: true, FromNetwork: !isFile})
-		return card, nil
+		return cloneAgentCard(card), nil
 	}
 
 	var card *a2a.AgentCard
@@ -147,9 +150,11 @@ func (p *cardProvider) resolve(ctx context.Context) (*a2a.AgentCard, error) {
 
 	stored := false
 	if shared && validateCardRPCURL(card) == nil {
-		if !p.stored.CompareAndSwap(nil, card) {
-			card = p.stored.Load()
+		snapshot := cloneAgentCard(card)
+		if !p.stored.CompareAndSwap(nil, snapshot) {
+			snapshot = p.stored.Load()
 		}
+		card = cloneAgentCard(snapshot)
 		stored = true
 	}
 	iremoteagent.ReportCardResolution(ctx, iremoteagent.CardResolution{FromSource: true, Shared: stored, FromNetwork: !isFile})
@@ -219,12 +224,16 @@ func perInvocation(ctx context.Context, isFile bool) bool {
 }
 
 // validateCardRPCURL checks that card names an RPC URL with a scheme and a
-// host. A nil card names no RPC URL. Its errors
-// wrap ErrInvalidAgentCard.
+// host, or a valid host:port target when the chosen interface uses GRPC. A nil
+// card names no RPC URL. Its errors wrap ErrInvalidAgentCard.
 func validateCardRPCURL(card *a2a.AgentCard) error {
-	raw := rpcURL(card)
-	if raw == "" {
+	iface := rpcInterface(card)
+	if iface == nil || iface.URL == "" {
 		return fmt.Errorf("%w: Agent card must have a valid URL for RPC communication", ErrInvalidAgentCard)
+	}
+	raw := iface.URL
+	if iface.ProtocolBinding == a2a.TransportProtocolGRPC && isHostPort(raw) {
+		return nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -236,24 +245,42 @@ func validateCardRPCURL(card *a2a.AgentCard) error {
 	return nil
 }
 
-// rpcURL returns the URL of card's first JSONRPC interface, even when that URL
-// is empty, else the URL of its first interface, else "". A nil interface is
-// skipped.
-func rpcURL(card *a2a.AgentCard) string {
+// isHostPort reports whether raw is a scheme-less host:port endpoint with a
+// non-empty host and a numeric TCP/UDP port in 1..65535.
+func isHostPort(raw string) bool {
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host == "" || portStr == "" {
+		return false
+	}
+	if strings.ContainsAny(host, "/?#@ \t\r\n") {
+		return false
+	}
+	for _, r := range portStr {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(portStr)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+// rpcInterface returns card's first JSONRPC interface, even when its URL is
+// empty, else its first non-nil interface, else nil.
+func rpcInterface(card *a2a.AgentCard) *a2a.AgentInterface {
 	if card == nil {
-		return ""
+		return nil
 	}
 	for _, iface := range card.SupportedInterfaces {
 		if iface != nil && iface.ProtocolBinding == a2a.TransportProtocolJSONRPC {
-			return iface.URL
+			return iface
 		}
 	}
 	for _, iface := range card.SupportedInterfaces {
 		if iface != nil {
-			return iface.URL
+			return iface
 		}
 	}
-	return ""
+	return nil
 }
 
 // unparsableURL stands in for a URL net/url cannot parse, whose parts cannot
@@ -283,19 +310,20 @@ func describeURL(raw string) string {
 }
 
 // redactCause returns cause as a *redactedError (auth.go) whose text is the
-// cause's text with two rules applied to the URLs it knows: every string in
-// known, and the URL of every *url.Error in the cause's chain.
+// cause's text with three rules applied to the URLs it knows: every string in
+// known, and every *url.Error in the cause's chain.
 //
-//  1. Each of those URLs, as is or quoted, is shown as describeURL shows it.
-//  2. The password, raw query and fragment of those URLs are then removed
-//     where they stand alone: where neither the character before nor the
-//     character after is a letter or a digit. An occurrence inside a longer
-//     word stays, so a short secret such as "e" does not cut letters out of
-//     the rest of the text. Every rendering of a URL bounds these parts with
-//     punctuation, so rule 2 still removes them from a rendering rule 1 does
-//     not match. Longer secrets are removed before shorter ones, so a
-//     secret inside a longer one (a password "a" in a query "a=SECRET")
-//     cannot break the longer one's match.
+//  1. A parse *url.Error whose URL cannot be parsed is replaced with a fixed
+//     message so net/url's detail text cannot quote substrings of unparsed
+//     userinfo or query components.
+//  2. Each known URL, as is or quoted, is shown as describeURL shows it.
+//  3. The userinfo, raw query, individual query parameters and values, and
+//     fragment of those URLs are then removed where they stand alone: where
+//     neither the character before nor the character after is a letter or a
+//     digit. An occurrence inside a longer word stays, so a short secret such
+//     as "e" does not cut letters out of the rest of the text. Longer secrets
+//     are removed before shorter ones, so a secret inside a longer one (a
+//     password "a" in a query "a=SECRET") cannot break the longer one's match.
 //
 // Its Unwrap returns cause, so errors.Is and errors.As reach it. It returns
 // nil for a nil cause.
@@ -303,8 +331,18 @@ func redactCause(cause error, known ...string) error {
 	if cause == nil {
 		return nil
 	}
-	urls := append(slices.Clone(known), chainURLs(cause)...)
+	urlErrs := chainURLErrors(cause)
+	urls := slices.Clone(known)
 	msg := cause.Error()
+	for _, ue := range urlErrs {
+		urls = append(urls, ue.URL)
+		if ue.Op == "parse" {
+			if _, err := url.Parse(ue.URL); err != nil {
+				fixed := fmt.Sprintf("parse %q: invalid URL", unparsableURL)
+				msg = strings.ReplaceAll(msg, ue.Error(), fixed)
+			}
+		}
+	}
 	var secrets []string
 	for _, raw := range urls {
 		if raw == "" {
@@ -353,16 +391,16 @@ func isAlphanumeric(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// chainURLs returns the URL of every *url.Error in err's chain.
-func chainURLs(err error) []string {
-	var urls []string
+// chainURLErrors returns every *url.Error in err's unwrap chain.
+func chainURLErrors(err error) []*url.Error {
+	var errs []*url.Error
 	var walk func(error)
 	walk = func(err error) {
 		if err == nil {
 			return
 		}
 		if urlErr, ok := err.(*url.Error); ok {
-			urls = append(urls, urlErr.URL)
+			errs = append(errs, urlErr)
 		}
 		switch u := err.(type) {
 		case interface{ Unwrap() error }:
@@ -374,24 +412,177 @@ func chainURLs(err error) []string {
 		}
 	}
 	walk(err)
-	return urls
+	return errs
 }
 
-// urlSecrets returns the non-empty password, raw query and fragment of raw,
-// or nothing when raw does not parse.
+// urlSecrets returns the non-empty userinfo, raw query, individual query
+// parameters and values, and fragment of raw, or nothing when raw does not
+// parse.
 func urlSecrets(raw string) []string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil
 	}
 	var secrets []string
-	if password, ok := u.User.Password(); ok && password != "" {
-		secrets = append(secrets, password)
+	if u.User != nil {
+		if userinfo := u.User.String(); userinfo != "" {
+			secrets = append(secrets, userinfo)
+		}
+		if password, ok := u.User.Password(); ok && password != "" {
+			secrets = append(secrets, password)
+		}
+		if username := u.User.Username(); username != "" {
+			secrets = append(secrets, username)
+		}
 	}
 	for _, s := range []string{u.RawQuery, u.Fragment, u.EscapedFragment()} {
 		if s != "" {
 			secrets = append(secrets, s)
 		}
 	}
+	if u.RawQuery != "" {
+		for pair := range strings.SplitSeq(u.RawQuery, "&") {
+			if pair == "" {
+				continue
+			}
+			secrets = append(secrets, pair)
+			if _, val, ok := strings.Cut(pair, "="); ok && val != "" {
+				secrets = append(secrets, val)
+				if decoded, err := url.QueryUnescape(val); err == nil && decoded != "" && decoded != val {
+					secrets = append(secrets, decoded)
+				}
+			}
+		}
+	}
 	return secrets
+}
+
+// cloneAgentCard returns a deep copy of src so callers sharing a cached card
+// provider receive independent values and cannot race on or corrupt the cache.
+func cloneAgentCard(src *a2a.AgentCard) *a2a.AgentCard {
+	if src == nil {
+		return nil
+	}
+	dst := *src
+	if src.SupportedInterfaces != nil {
+		dst.SupportedInterfaces = make([]*a2a.AgentInterface, len(src.SupportedInterfaces))
+		for i, iface := range src.SupportedInterfaces {
+			if iface != nil {
+				cp := *iface
+				dst.SupportedInterfaces[i] = &cp
+			}
+		}
+	}
+	if src.Capabilities.Extensions != nil {
+		dst.Capabilities.Extensions = make([]a2a.AgentExtension, len(src.Capabilities.Extensions))
+		for i, ext := range src.Capabilities.Extensions {
+			ext.Params = cloneAnyMap(ext.Params)
+			dst.Capabilities.Extensions[i] = ext
+		}
+	}
+	dst.DefaultInputModes = slices.Clone(src.DefaultInputModes)
+	dst.DefaultOutputModes = slices.Clone(src.DefaultOutputModes)
+	if src.Provider != nil {
+		cp := *src.Provider
+		dst.Provider = &cp
+	}
+	dst.SecurityRequirements = cloneSecurityRequirements(src.SecurityRequirements)
+	dst.SecuritySchemes = cloneSecuritySchemes(src.SecuritySchemes)
+	if src.Signatures != nil {
+		dst.Signatures = make([]a2a.AgentCardSignature, len(src.Signatures))
+		for i, sig := range src.Signatures {
+			sig.Header = cloneAnyMap(sig.Header)
+			dst.Signatures[i] = sig
+		}
+	}
+	if src.Skills != nil {
+		dst.Skills = make([]a2a.AgentSkill, len(src.Skills))
+		for i, skill := range src.Skills {
+			skill.Examples = slices.Clone(skill.Examples)
+			skill.InputModes = slices.Clone(skill.InputModes)
+			skill.OutputModes = slices.Clone(skill.OutputModes)
+			skill.SecurityRequirements = cloneSecurityRequirements(skill.SecurityRequirements)
+			skill.Tags = slices.Clone(skill.Tags)
+			dst.Skills[i] = skill
+		}
+	}
+	return &dst
+}
+
+func cloneSecurityRequirements(src a2a.SecurityRequirementsOptions) a2a.SecurityRequirementsOptions {
+	if src == nil {
+		return nil
+	}
+	dst := make(a2a.SecurityRequirementsOptions, len(src))
+	for i, req := range src {
+		if req == nil {
+			continue
+		}
+		cp := make(a2a.SecurityRequirements, len(req))
+		for name, scopes := range req {
+			cp[name] = slices.Clone(scopes)
+		}
+		dst[i] = cp
+	}
+	return dst
+}
+
+func cloneSecuritySchemes(src a2a.NamedSecuritySchemes) a2a.NamedSecuritySchemes {
+	if src == nil {
+		return nil
+	}
+	dst := make(a2a.NamedSecuritySchemes, len(src))
+	for name, scheme := range src {
+		if oauth, ok := scheme.(a2a.OAuth2SecurityScheme); ok {
+			switch flow := oauth.Flows.(type) {
+			case a2a.AuthorizationCodeOAuthFlow:
+				flow.Scopes = maps.Clone(flow.Scopes)
+				oauth.Flows = flow
+			case a2a.ClientCredentialsOAuthFlow:
+				flow.Scopes = maps.Clone(flow.Scopes)
+				oauth.Flows = flow
+			case a2a.ImplicitOAuthFlow:
+				flow.Scopes = maps.Clone(flow.Scopes)
+				oauth.Flows = flow
+			case a2a.PasswordOAuthFlow:
+				flow.Scopes = maps.Clone(flow.Scopes)
+				oauth.Flows = flow
+			case a2a.DeviceCodeOAuthFlow:
+				flow.Scopes = maps.Clone(flow.Scopes)
+				oauth.Flows = flow
+			}
+			scheme = oauth
+		}
+		dst[name] = scheme
+	}
+	return dst
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneAny(v)
+	}
+	return dst
+}
+
+func cloneAny(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(x)
+	case []any:
+		if x == nil {
+			return nil
+		}
+		out := make([]any, len(x))
+		for i, elem := range x {
+			out[i] = cloneAny(elem)
+		}
+		return out
+	default:
+		return v
+	}
 }

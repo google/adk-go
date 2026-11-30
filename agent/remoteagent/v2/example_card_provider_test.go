@@ -31,9 +31,11 @@ func ExampleNewAgentCardProvider() {
 	// A peer on a loopback address publishes its card at the well-known path.
 	// The card names an interface on the peer's own origin, so it passes the
 	// provider's checks and an agent can send to it.
+	var requests int
 	server := httptest.NewUnstartedServer(nil)
 	base := "http://" + server.Listener.Addr().String()
 	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
 		_ = json.NewEncoder(w).Encode(&a2a.AgentCard{
 			Name:                "currency_agent",
 			Description:         "Converts currencies",
@@ -54,7 +56,7 @@ func ExampleNewAgentCardProvider() {
 
 	// The provider keeps the card: a second call makes no request.
 	again, _ := provider(ctx)
-	fmt.Println("same card:", again == card)
+	fmt.Println("same name:", again.Name == card.Name, "requests:", requests)
 
 	// A plain-http source on a public host is refused before any request.
 	_, err = remoteagent.NewAgentCardProvider("http://agents.example.com/agent.json?api_key=SECRET")(ctx)
@@ -68,7 +70,7 @@ func ExampleNewAgentCardProvider() {
 
 	// Output:
 	// currency_agent - Converts currencies
-	// same card: true
+	// same name: true requests: 1
 	// true
 	// untrusted agent card interface: Agent card URL must use https, or http on a loopback host: http://agents.example.com/agent.json
 }

@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -427,8 +428,11 @@ func TestNewAgentCardProvider_CachesValidatedCardAndRetriesFailures(t *testing.T
 		if err1 != nil || err2 != nil {
 			t.Fatalf("provider() errors = %v, %v; want nil, nil", err1, err2)
 		}
-		if card1 != card2 {
-			t.Errorf("provider() returned %p then %p, want the same card", card1, card2)
+		if card1 == card2 {
+			t.Errorf("provider() returned the same pointer %p twice, want independent copies", card1)
+		}
+		if !reflect.DeepEqual(card1, card2) {
+			t.Errorf("provider() returned different cards %+v vs %+v", card1, card2)
 		}
 		if got := f.count(); got != 1 {
 			t.Errorf("fetches = %d, want 1", got)
@@ -561,9 +565,9 @@ func TestNewAgentCardProvider_CachesValidatedCardAndRetriesFailures(t *testing.T
 	t.Run("concurrent first calls share one card", func(t *testing.T) {
 		var fetches atomic.Int32
 		fetch := func(context.Context, string) (*a2a.AgentCard, error) {
-			fetches.Add(1)
+			n := fetches.Add(1)
 			time.Sleep(5 * time.Millisecond)
-			return jsonRPCCard("c", "https://example.com/rpc"), nil
+			return jsonRPCCard(fmt.Sprintf("c-%d", n), "https://example.com/rpc"), nil
 		}
 		provider := NewAgentCardProviderWithFetcher(source, fetch)
 
@@ -584,12 +588,15 @@ func TestNewAgentCardProvider_CachesValidatedCardAndRetriesFailures(t *testing.T
 		later, err := provider(t.Context())
 
 		for i, card := range cards {
-			if card == nil || card != cards[0] {
-				t.Errorf("cards[%d] = %p, want %p", i, card, cards[0])
+			if card == nil || !reflect.DeepEqual(card, cards[0]) {
+				t.Errorf("cards[%d] = %+v, want %+v", i, card, cards[0])
+			}
+			if i > 0 && card == cards[0] {
+				t.Errorf("cards[%d] aliases cards[0] (%p), want independent copies", i, card)
 			}
 		}
-		if err != nil || later != cards[0] {
-			t.Errorf("later provider() = %p, %v; want %p, nil", later, err, cards[0])
+		if err != nil || !reflect.DeepEqual(later, cards[0]) || later == cards[0] {
+			t.Errorf("later provider() = %+v (%p), %v; want equal copy of %+v (%p), nil", later, later, err, cards[0], cards[0])
 		}
 		if got := fetches.Load(); got != before {
 			t.Errorf("fetches after the first calls = %d, want %d", got, before)
@@ -803,8 +810,8 @@ func TestNewAgentCardProvider_AuthenticatedRunLeavesSharedCardAlone(t *testing.T
 	}
 	later, err := provider(t.Context())
 
-	if err != nil || later != shared {
-		t.Errorf("provider() after the run = %p, %v; want the shared card %p", later, err, shared)
+	if err != nil || !reflect.DeepEqual(later, shared) {
+		t.Errorf("provider() after the run = %+v, %v; want equal to %+v", later, err, shared)
 	}
 	if !slices.Equal(peer.cardRequests(), []string{"", "Bearer tok"}) {
 		t.Errorf("card request Authorization headers = %q, want %q", peer.cardRequests(), []string{"", "Bearer tok"})

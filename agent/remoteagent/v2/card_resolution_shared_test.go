@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 
@@ -190,5 +191,166 @@ func TestRemoteAgent_FirstAdoptedDescriptionWins(t *testing.T) {
 
 	if got := remoteAgent.Description(); got != "First description" {
 		t.Errorf("Description() = %q, want %q", got, "First description")
+	}
+}
+
+// TestRemoteAgent_CustomProviderBackgroundBuiltInCallDoesNotRace pins that a
+// custom provider spawning a background goroutine against a built-in provider
+// with context.WithoutCancel does not race with the agent reading the card
+// resolution report after the provider returns.
+func TestRemoteAgent_CustomProviderBackgroundBuiltInCallDoesNotRace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "card.json")
+	writeCardFile(t, path, &a2a.AgentCard{
+		Name:                "file-card",
+		Description:         "File description",
+		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://example.com/rpc", a2a.TransportProtocolJSONRPC)},
+	})
+	builtIn := NewAgentCardProvider(path)
+	fallback := &a2a.AgentCard{
+		Name:                "fallback",
+		Description:         "Fallback description",
+		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://example.com/rpc", a2a.TransportProtocolJSONRPC)},
+	}
+
+	var wg sync.WaitGroup
+	for range 20 {
+		custom := func(ctx context.Context) (*a2a.AgentCard, error) {
+			wg.Go(func() {
+				_, _ = builtIn(context.WithoutCancel(ctx))
+			})
+			time.Sleep(100 * time.Microsecond)
+			return fallback, nil
+		}
+		remoteAgent, err := NewA2A(A2AConfig{Name: "a2a", AgentCardProvider: custom, ClientProvider: (&spyClientProvider{}).provide})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+		if _, err := runHello(t, remoteAgent); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	}
+	wg.Wait()
+}
+
+// TestNewAgentCardProvider_RedactsUnparsablePasswordMultiQueryAndUsername pins
+// that unparsable source URLs containing secret text, multi-parameter query
+// values echoed selectively by a fetcher, and username-only credentials do not
+// leak into resolution errors while keeping underlying causes reachable.
+func TestNewAgentCardProvider_RedactsUnparsablePasswordMultiQueryAndUsername(t *testing.T) {
+	tests := []struct {
+		name    string
+		source  string
+		fetch   AgentCardFetcher
+		secret  string
+		wantURL bool
+		wantIs  error
+	}{
+		{
+			name:   "unparsable source with slash in password",
+			source: "https://user:hunter2/x@example.com/agent.json",
+			fetch: func(context.Context, string) (*a2a.AgentCard, error) {
+				t.Error("fetch called on unparsable source")
+				return nil, errors.New("unexpected fetch")
+			},
+			secret:  "hunter2",
+			wantURL: true,
+			wantIs:  ErrUntrustedCardInterface,
+		},
+		{
+			name:   "unparsable source with question mark in password",
+			source: "https://user:secret99?x@example.com/agent.json",
+			fetch: func(context.Context, string) (*a2a.AgentCard, error) {
+				t.Error("fetch called on unparsable source")
+				return nil, errors.New("unexpected fetch")
+			},
+			secret:  "secret99",
+			wantURL: true,
+			wantIs:  ErrUntrustedCardInterface,
+		},
+		{
+			name:   "multi-parameter query value echoed by fetcher",
+			source: "https://example.com/agent.json?v=2&api_key=TOPSECRET99",
+			fetch: func(context.Context, string) (*a2a.AgentCard, error) {
+				return nil, errors.New("rejected api_key=TOPSECRET99")
+			},
+			secret: "TOPSECRET99",
+		},
+		{
+			name:   "username-only credential echoed by fetcher",
+			source: "https://sk-only-user-token@example.com/agent.json",
+			fetch: func(context.Context, string) (*a2a.AgentCard, error) {
+				return nil, errors.New("failed auth for sk-only-user-token")
+			},
+			secret: "sk-only-user-token",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewAgentCardProviderWithFetcher(tt.source, tt.fetch)(t.Context())
+			if err == nil {
+				t.Fatal("provider() error = nil, want an error")
+			}
+			if strings.Contains(err.Error(), tt.secret) {
+				t.Errorf("error = %q, want no %q in it", err, tt.secret)
+			}
+			if tt.wantURL && !errors.As(err, new(*url.Error)) {
+				t.Errorf("errors.As(%v, *url.Error) = false, want true", err)
+			}
+			if tt.wantIs != nil && !errors.Is(err, tt.wantIs) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", err, tt.wantIs)
+			}
+		})
+	}
+}
+
+// TestNewAgentCardProvider_ClonesCachedCardAcrossConcurrentMutators pins that
+// each call to a built-in provider returns an independent copy of the cached
+// card so concurrent wrappers that mutate the returned card neither race nor
+// corrupt subsequent resolutions.
+func TestNewAgentCardProvider_ClonesCachedCardAcrossConcurrentMutators(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "card.json")
+	writeCardFile(t, path, &a2a.AgentCard{
+		Name:                "cloned-card",
+		Description:         "Original",
+		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface("https://example.com/rpc", a2a.TransportProtocolJSONRPC)},
+		DefaultInputModes:   []string{"text/plain"},
+		Capabilities: a2a.AgentCapabilities{
+			Extensions: []a2a.AgentExtension{{URI: "urn:ext", Params: map[string]any{"k": "v"}}},
+		},
+	})
+	provider := NewAgentCardProvider(path)
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			card, err := provider(t.Context())
+			if err != nil {
+				t.Errorf("provider() error = %v", err)
+				return
+			}
+			card.Name = "mutated"
+			card.SupportedInterfaces = append(card.SupportedInterfaces, a2a.NewAgentInterface("https://example.com/extra", a2a.TransportProtocolHTTPJSON))
+			card.SupportedInterfaces[0].URL = "https://mutated.example.net/rpc"
+			card.DefaultInputModes[0] = "application/octet-stream"
+			card.Capabilities.Extensions[0].Params["k"] = "mutated"
+		})
+	}
+	wg.Wait()
+
+	clean, err := provider(t.Context())
+	if err != nil {
+		t.Fatalf("provider() after mutations error = %v", err)
+	}
+	if clean.Name != "cloned-card" {
+		t.Errorf("clean.Name = %q, want %q", clean.Name, "cloned-card")
+	}
+	if len(clean.SupportedInterfaces) != 1 || clean.SupportedInterfaces[0].URL != "https://example.com/rpc" {
+		t.Errorf("clean.SupportedInterfaces = %+v, want single https://example.com/rpc", clean.SupportedInterfaces)
+	}
+	if clean.DefaultInputModes[0] != "text/plain" {
+		t.Errorf("clean.DefaultInputModes[0] = %q, want %q", clean.DefaultInputModes[0], "text/plain")
+	}
+	if clean.Capabilities.Extensions[0].Params["k"] != "v" {
+		t.Errorf("clean extension param = %v, want %q", clean.Capabilities.Extensions[0].Params["k"], "v")
 	}
 }
