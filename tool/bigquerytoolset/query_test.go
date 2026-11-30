@@ -812,7 +812,8 @@ func TestExecuteSQL_KMSKeyName(t *testing.T) {
 				t.Errorf("requests mismatch (-want +got):\n%s", diff)
 			}
 			bodies := f.requestBodies()
-			if _, ok := bodies[0].(map[string]any)["configuration"].(map[string]any)["destinationEncryptionConfiguration"]; ok {
+			dryRunConfig := bodies[0].(map[string]any)["configuration"].(map[string]any)
+			if _, ok := dryRunConfig["query"].(map[string]any)["destinationEncryptionConfiguration"]; ok {
 				t.Errorf("dry run sets destinationEncryptionConfiguration")
 			}
 			gotKey := bodies[len(bodies)-1].(map[string]any)["destinationEncryptionConfiguration"]
