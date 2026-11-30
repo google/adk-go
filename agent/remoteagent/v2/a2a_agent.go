@@ -15,17 +15,17 @@
 package remoteagent
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -65,6 +65,14 @@ type A2ARemoteTaskCleanupCallback func(ctx context.Context, card *a2a.AgentCard,
 // AgentCardProvider resolves an agent card on each agent invocation.
 // Use [NewAgentCardProvider] to create a provider from a URL or file path.
 // Callers that want lazy/cached resolution should implement caching within the provider function.
+//
+// The built-in providers, from [NewAgentCardProvider] and
+// [NewAgentCardProviderWithFetcher], keep the first card that passed their
+// checks and names a usable RPC URL, and return it to later calls. They may
+// return a card without a usable RPC URL, which they do not keep; the agent
+// built by [NewA2A] refuses such a card before it sends anything. A provider of
+// your own does its own caching, and its card is used as given unless it
+// returns a card a built-in provider resolved with the context it received.
 type AgentCardProvider func(ctx context.Context) (*a2a.AgentCard, error)
 
 // ErrUnsupportedCardSource is returned by the [AgentCardProvider] that
@@ -99,11 +107,16 @@ func classifyCardSource(source string) (isFile bool, err error) {
 	if u.Scheme == "http" || u.Scheme == "https" {
 		return false, nil
 	}
-	return false, fmt.Errorf("%w %q: scheme %q is not supported, use http(s):// or a file path", ErrUnsupportedCardSource, source, u.Scheme)
+	return false, fmt.Errorf("%w %s: scheme %q is not supported, use http(s):// or a file path", ErrUnsupportedCardSource, describeURL(source), u.Scheme)
 }
 
-// ErrUntrustedCardInterface is returned when a fetched agent card declares an
-// interface URL that does not share the origin it was fetched from.
+// ErrUntrustedCardInterface is returned, wrapped, when a card is refused for
+// where it points: a card source URL that is neither https nor http on a
+// loopback host, and a fetched agent card that declares an interface URL that
+// is not https or loopback http, does not parse, or does not share the origin
+// it was fetched from. A card that is refused for that and also names no
+// usable RPC URL wraps both ErrUntrustedCardInterface and
+// [ErrInvalidAgentCard].
 var ErrUntrustedCardInterface = errors.New("untrusted agent card interface")
 
 // validateCardInterfaceOrigins constrains where a card fetched over the
@@ -140,7 +153,7 @@ var ErrUntrustedCardInterface = errors.New("untrusted agent card interface")
 func validateCardInterfaceOrigins(card *a2a.AgentCard, source string) error {
 	sourceURL, err := url.Parse(source)
 	if err != nil {
-		return fmt.Errorf("%w: invalid agent card source URL %q: %w", ErrUntrustedCardInterface, source, err)
+		return fmt.Errorf("%w: Invalid agent card source URL: %s, error: %w", ErrUntrustedCardInterface, describeURL(source), redactCause(err, source))
 	}
 	sourceScheme, sourceHost, sourcePort := urlOrigin(sourceURL)
 
@@ -150,10 +163,10 @@ func validateCardInterfaceOrigins(card *a2a.AgentCard, source string) error {
 		}
 		ifaceURL, err := url.Parse(iface.URL)
 		if err != nil {
-			return fmt.Errorf("%w: invalid interface URL %q in agent card: %w", ErrUntrustedCardInterface, iface.URL, err)
+			return fmt.Errorf("%w: Invalid RPC URL in agent card: %s, error: %w", ErrUntrustedCardInterface, describeURL(iface.URL), redactCause(err, iface.URL))
 		}
 		if ifaceURL.Scheme != "https" && !isLoopbackHost(ifaceURL.Hostname()) {
-			return fmt.Errorf("%w: interface URL %q must use https, or http on a loopback host", ErrUntrustedCardInterface, iface.URL)
+			return fmt.Errorf("%w: Agent card RPC URL must use https, or http on a loopback host: %s", ErrUntrustedCardInterface, describeURL(iface.URL))
 		}
 		ifaceScheme, ifaceHost, ifacePort := urlOrigin(ifaceURL)
 		// A Google API's mTLS host counts as its plain host, as in
@@ -163,7 +176,8 @@ func validateCardInterfaceOrigins(card *a2a.AgentCard, source string) error {
 		// one. This takes the mTLS names of hosts that have one.
 		sameHost := ifaceHost == sourceHost || googlemtls.Twins(ifaceURL.Hostname(), sourceURL.Hostname())
 		if ifaceScheme != sourceScheme || !sameHost || ifacePort != sourcePort {
-			return fmt.Errorf("%w: interface URL %q does not share the origin of the configured agent card source (%q)", ErrUntrustedCardInterface, iface.URL, source)
+			return fmt.Errorf("%w: Agent card RPC URL must have the same origin as the location the card was fetched from (%s): %s",
+				ErrUntrustedCardInterface, describeURL(source), describeURL(iface.URL))
 		}
 	}
 	return nil
@@ -216,72 +230,82 @@ func isLoopbackHost(hostname string) bool {
 }
 
 // NewAgentCardProvider creates an [AgentCardProvider] that resolves an agent card from the given source.
-// The source can be an http(s) URL or a local file path. A source carrying any
-// other scheme, such as "file://", is rejected rather than read as a path.
+// The source can be an http(s) URL or a local file path; surrounding whitespace
+// is ignored. A source carrying any other scheme, such as "file://", is
+// rejected rather than read as a path.
+//
+// A URL source is fetched with the a2a-go resolver and opts. A URL with no
+// path or the root path is fetched at /.well-known/agent-card.json; any other
+// path is fetched as given. When the agent calling the provider has
+// [A2AConfig.Auth] set, the fetch carries its credential.
+//
+// The provider behaves as [NewAgentCardProviderWithFetcher] describes, in this
+// order: a URL source that is neither https nor http on a loopback host is
+// refused before any request, with or without Auth; then the card is fetched
+// or read; then a fetched card whose interface URLs are not https or loopback
+// http, or not on the source's origin, is refused, with the RPC URL check's
+// verdict first when the card fails both. A file card is not checked for
+// where it points.
+//
+// The provider keeps the first card that passed those checks and names a
+// usable RPC URL, so a public card is fetched once, and returns it to every
+// later call. A call from an agent with Auth set is per invocation for a URL
+// source: it fetches with the credential and neither reads nor fills the kept
+// card. The provider does not refuse a card for lacking a usable RPC URL when
+// nothing else is wrong with it: it returns that card without keeping it, and
+// the agent built by [NewA2A] fails its run with [ErrInvalidAgentCard] before
+// any request.
+//
+// A blank source, a URL without a host and a card file that is not valid JSON
+// return errors wrapping [ErrInvalidAgentCard]. No error shows the userinfo,
+// query or fragment of a URL.
 func NewAgentCardProvider(source string, opts ...agentcard.ResolveOption) AgentCardProvider {
-	return func(ctx context.Context) (*a2a.AgentCard, error) {
-		isFile, err := classifyCardSource(source)
-		if err != nil {
-			return nil, err
+	return NewAgentCardProviderWithFetcher(source, func(ctx context.Context, cardURL string) (*a2a.AgentCard, error) {
+		resolver := agentcard.DefaultResolver
+		if client := iremoteagent.CardFetchClientFrom(ctx); client != nil {
+			resolver = agentcard.NewResolver(client)
 		}
-		if !isFile {
-			resolver := agentcard.DefaultResolver
-			if client := iremoteagent.CardFetchClientFrom(ctx); client != nil {
-				// The fetch carries the credential, so the scheme is checked
-				// before it goes out rather than with the card's interfaces
-				// afterwards. adk-python orders the two checks the same way.
-				if err := requireSecureCardSource(source); err != nil {
-					return nil, err
-				}
-				resolver = agentcard.NewResolver(client)
-			}
-			card, err := resolver.Resolve(ctx, source, opts...)
-			if err != nil {
-				return nil, fmt.Errorf("failed to fetch an agent card: %w", err)
-			}
-			if err := validateCardInterfaceOrigins(card, source); err != nil {
-				return nil, err
-			}
-			return card, nil
-		}
-
-		fileBytes, err := os.ReadFile(source)
-		if err != nil {
-			return nil, fmt.Errorf("failed to read agent card from %q: %w", source, err)
-		}
-
-		var card a2a.AgentCard
-		if err := json.Unmarshal(fileBytes, &card); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal an agent card: %w", err)
-		}
-		return &card, nil
-	}
+		return resolver.Resolve(ctx, cardURL, opts...)
+	})
 }
 
-// requireSecureCardSource refuses to send a credential to a card source that is
-// neither https nor a loopback host, the same rule validateCardInterfaceOrigins
-// applies to the interfaces the card names.
+// requireSecureCardSource refuses a card source URL that is neither https nor
+// http on a loopback host, before any request goes out, the same rule
+// validateCardInterfaceOrigins applies to the interfaces the card names.
+// It applies to every URL source, because the fetch may carry the
+// invocation's credential.
 func requireSecureCardSource(source string) error {
 	u, err := url.Parse(source)
 	if err != nil {
-		return fmt.Errorf("%w: invalid agent card source URL %q: %w", ErrUntrustedCardInterface, source, err)
+		return fmt.Errorf("%w: Invalid agent card source URL: %s, error: %w", ErrUntrustedCardInterface, describeURL(source), redactCause(err, source))
 	}
 	if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
-		return fmt.Errorf("%w: agent card source %q must use https, or http on a loopback host, when A2AConfig.Auth is set", ErrUntrustedCardInterface, source)
+		return fmt.Errorf("%w: Agent card URL must use https, or http on a loopback host: %s", ErrUntrustedCardInterface, describeURL(source))
 	}
 	return nil
 }
 
 // A2AConfig is used to describe and configure a remote agent.
 type A2AConfig struct {
-	Name        string
+	Name string
+	// Description of the agent's capability. When empty, the agent's
+	// description is the description of AgentCard (from construction) or of
+	// the card a source resolves to (from its first resolution; file sources
+	// only). A configured description always wins.
 	Description string
 
 	// AgentCard is a static agent card. Either AgentCard or AgentCardProvider must be set.
+	// It is used as given: nothing is fetched and the card is not checked.
+	// Its description becomes the agent's when Description is empty.
 	AgentCard *a2a.AgentCard
 	// AgentCardProvider resolves an agent card on each agent invocation.
 	// Use [NewAgentCardProvider] to create a provider from a URL or file path.
 	// Either AgentCard or AgentCardProvider must be set.
+	//
+	// When a built-in provider supplies the card, the run fails with an error
+	// wrapping [ErrInvalidAgentCard] before any request if the card names no
+	// usable RPC URL: the first JSONRPC interface, else the first interface,
+	// whose URL has a scheme and a host.
 	AgentCardProvider AgentCardProvider
 
 	// BeforeAgentCallbacks are called sequentially before the agent starts its
@@ -363,9 +387,11 @@ type A2AConfig struct {
 	// Auth, when set, resolves an end-user credential and applies it to every
 	// A2A call this agent makes: the message send, the CancelTask the run loop
 	// issues when it exits before a terminal event, and the agent card fetch
-	// when the card comes from NewAgentCardProvider with a URL. A card fetched
-	// by a provider of your own is not covered. It cannot be combined with a
-	// custom ClientProvider; set one or the other.
+	// when the card comes from NewAgentCardProvider with a URL. Such a fetch
+	// is made on every invocation and its card is not kept, because it was
+	// fetched with the invocation's credential. A card fetched by a provider
+	// of your own is not covered. It cannot be combined with a custom
+	// ClientProvider; set one or the other.
 	//
 	// The credential decides where it goes, through its own Apply, as it does
 	// for the field of the same name on mcptoolset.Config — a bare
@@ -392,8 +418,8 @@ type A2AConfig struct {
 	// controls, and a card naming an http:// interface sends it in cleartext,
 	// which is logged once per interface. A redirect that leaves the card's
 	// host, or downgrades its scheme, is refused, because the credential would
-	// follow it, and a card fetch that carries the credential must use https
-	// or a loopback host. A *.googleapis.com host and its .mtls.googleapis.com
+	// follow it, and a card source URL must use https or a loopback host, with
+	// or without Auth. A *.googleapis.com host and its .mtls.googleapis.com
 	// name count as one host there, between https URLs.
 	//
 	// The provider is called once per invocation and its credential reused for
@@ -448,6 +474,11 @@ type A2AConfig struct {
 // multi-region *.us.rep and *.eu.rep hosts, which have no such name. The
 // agent card fetch does the same only with Auth: without it the fetch
 // presents no certificate.
+//
+// When cfg.Description is empty, the agent's description is the description of
+// cfg.AgentCard, and otherwise the description of the first card a built-in
+// file-source provider resolves to and keeps, from that run on. Description()
+// may be read concurrently with runs.
 func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	if cfg.AgentCard == nil && cfg.AgentCardProvider == nil {
 		return nil, fmt.Errorf("either AgentCard or AgentCardProvider must be provided")
@@ -486,7 +517,7 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	}
 	agent, err := agent.New(agent.Config{
 		Name:                 cfg.Name,
-		Description:          cfg.Description,
+		Description:          cmp.Or(cfg.Description, cardDescription(cfg.AgentCard)),
 		BeforeAgentCallbacks: cfg.BeforeAgentCallbacks,
 		AfterAgentCallbacks:  cfg.AfterAgentCallbacks,
 		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
@@ -504,6 +535,7 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	state := agentinternal.Reveal(internalAgent)
 	state.AgentType = agentinternal.TypeRemoteAgent
 	state.Config = iremoteagent.RemoteAgentState{A2A: remoteAgent.serverConfig}
+	state.DescriptionFallback = remoteAgent.currentAdoptedDescription
 
 	return agent, nil
 }
@@ -516,6 +548,48 @@ type a2aAgent struct {
 	// is reported once per agent rather than once per invocation, and a card
 	// that later names a different one is reported again.
 	warnedCleartext sync.Map
+	// adopted holds the description taken from a source's card, nil until
+	// one is adopted. It is set at most once, by compare-and-swap, because
+	// concurrent invocations adopt while parents read Description().
+	adopted atomic.Pointer[string]
+}
+
+// cardDescription returns the description of card, or "" for a nil card.
+func cardDescription(card *a2a.AgentCard) string {
+	if card == nil {
+		return ""
+	}
+	return card.Description
+}
+
+// adoptDescription stores the description card lends the agent, as reported by
+// r, unless one is stored already. The first adoption wins: a description is
+// adopted only while the agent has none.
+func (a *a2aAgent) adoptDescription(card *a2a.AgentCard, r iremoteagent.CardResolution) {
+	if text, ok := adoptable(card, r); ok {
+		a.adopted.CompareAndSwap(nil, &text)
+	}
+}
+
+// currentAdoptedDescription returns the adopted description, or "" when none
+// is adopted. It is safe for concurrent use with adoptDescription.
+func (a *a2aAgent) currentAdoptedDescription() string {
+	if text := a.adopted.Load(); text != nil {
+		return *text
+	}
+	return ""
+}
+
+// adoptable returns the description card lends the agent: its non-empty
+// description when a built-in provider keeps the card (so it passed every
+// check) and read it from a file. A URL card's description is text the peer
+// controls, which must not reach the model unfenced, so it is not adopted.
+func adoptable(card *a2a.AgentCard, r iremoteagent.CardResolution) (string, bool) {
+	if !r.Shared || r.FromNetwork {
+		return "", false
+	}
+	text := cardDescription(card)
+	return text, text != ""
 }
 
 func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*session.Event, error] {
@@ -524,13 +598,27 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 		// the auth transport can resolve a credential for it: the card fetch,
 		// the message send below, and the cleanup CancelTask the deferred
 		// cleanup issues. It is built before the card is resolved because the
-		// card fetch is authenticated too, as adk-python does.
+		// card fetch is authenticated too.
 		sendCtx := authSendContext(ctx, cfg, a.cardClient)
-		card, err := iremoteagent.ResolveAgentCard(sendCtx, a.serverConfig)
+		// The provider reports through res whether a source supplied the
+		// card. Its context stays an agent.InvocationContext, which the Auth
+		// doc lets a custom provider type-assert.
+		var res iremoteagent.CardResolution
+		resolveCtx := reattachInvocation(sendCtx, iremoteagent.WithCardResolution(sendCtx, &res))
+		card, err := iremoteagent.ResolveAgentCard(resolveCtx, a.serverConfig)
 		if err != nil {
 			yield(nil, fmt.Errorf("agent card resolution failed: %w", err))
 			return
 		}
+		// A static card, or one from a custom provider that delegated to no
+		// built-in provider, is used as given.
+		if res.FromSource {
+			if err := validateCardRPCURL(card); err != nil {
+				yield(nil, fmt.Errorf("agent card resolution failed: %w", err))
+				return
+			}
+		}
+		a.adoptDescription(card, res)
 		if cfg.Auth != nil {
 			// Only a fetched card is checked at resolution time, so a static,
 			// file-sourced or caller-provided one reaches here unvalidated.

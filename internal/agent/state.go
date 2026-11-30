@@ -29,6 +29,11 @@ type State struct {
 	// the before-agent callbacks, before it is yielded. It lets an agent type
 	// give a short-circuit response the same handling as one from its own run.
 	OnBeforeAgentCallbackEvent func(*session.Event)
+
+	// DescriptionFallback, if set, is consulted by Description() when the
+	// configured description is empty. It is set before the agent is returned
+	// from its constructor and must be safe for concurrent use.
+	DescriptionFallback func() string
 }
 
 type Type string

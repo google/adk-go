@@ -61,14 +61,54 @@ type A2ARemoteTaskCleanupCallback func(ctx context.Context, card *a2a.AgentCard,
 
 // A2AConfig is used to describe and configure a remote agent.
 type A2AConfig struct {
-	Name        string
+	Name string
+	// Description of the agent's capability. When empty, the agent's
+	// description is the description of AgentCard (from construction) or of
+	// the card AgentCardSource resolves to (from its first resolution; file
+	// sources only). A configured description always wins.
 	Description string
 
-	// AgentCardSource can be either an http(s) URL or a local file path. If a2a.AgentCard
-	// is not provided, the source is used to resolve the card during the first agent invocation.
-	AgentCard       *a2a.AgentCard
+	// AgentCard is a static agent card. Either AgentCard or AgentCardSource
+	// must be set; when both are, AgentCard is used. It is used as given:
+	// nothing is fetched and the card is not checked. Its description becomes
+	// the agent's when Description is empty.
+	AgentCard *a2a.AgentCard
+	// AgentCardSource is an http(s) URL or a local file path. When AgentCard
+	// is nil, the card is resolved from it at the first agent invocation,
+	// with the checks of [v2.NewAgentCardProviderWithFetcher]:
+	//
+	//   - A URL source that is neither https nor http on a loopback host is
+	//     refused before any request, with an error wrapping
+	//     [v2.ErrUntrustedCardInterface].
+	//   - A URL source is fetched with the a2a-go v0.3 resolver and
+	//     CardResolveOptions, and the card is read in the A2A 0.3 format. A
+	//     fetched card is refused, with [v2.ErrUntrustedCardInterface], when
+	//     any of its interface URLs is not https or loopback http, or not on
+	//     the source's origin.
+	//   - A file source is read as an A2A 1.0 agent card, whose addresses are
+	//     in supportedInterfaces; a file in the A2A 0.3 format whose only
+	//     address is the top-level url names no interface and is refused as
+	//     the next item says. A file card is not checked for where it points.
+	//   - A run fails before any request, with an error wrapping
+	//     [v2.ErrInvalidAgentCard], when the card names no usable RPC URL:
+	//     the first JSONRPC interface, else the first interface, whose URL
+	//     has a scheme and a host.
+	//
+	// The agent keeps the first card that passed those checks and uses it for
+	// every later run, so a card is fetched or read once; a failed resolution
+	// keeps nothing and the next run resolves again. Resolution errors show
+	// URLs without userinfo, query and fragment, and use the wording of the
+	// other ADK languages. A run returns a resolution failure as an error that
+	// starts with "agent card resolution failed: ".
+	//
+	// This package has no field for a card provider of your own. To talk to a
+	// peer that publishes its card over plain http on a host that is not
+	// loopback, resolve the card yourself and pass it as AgentCard, or move to
+	// google.golang.org/adk/v2/agent/remoteagent/v2 and set an
+	// AgentCardProvider of your own.
 	AgentCardSource string
-	// CardResolveOptions can be used to provide a set of agencard.Resolver configurations.
+	// CardResolveOptions configure the a2a-go v0.3 resolver that fetches a URL
+	// AgentCardSource, such as its path and request headers.
 	CardResolveOptions []agentcard.ResolveOption
 
 	// BeforeAgentCallbacks are called sequentially before the agent starts its
@@ -121,6 +161,13 @@ type A2AConfig struct {
 
 // NewA2A creates a remote A2A agent. A2A (Agent-To-Agent) protocol is used for communication with an
 // agent which can run in a different process or on a different host.
+//
+// The agent is built by the remoteagent/v2 package's NewA2A. When
+// cfg.Description is empty, the agent's description is the description of
+// cfg.AgentCard, and otherwise the description of the first card
+// cfg.AgentCardSource resolves to and the agent keeps, when that source is a
+// file, from that run on. A card source is resolved and checked as
+// [A2AConfig.AgentCardSource] describes.
 func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	if cfg.AgentCard == nil && cfg.AgentCardSource == "" {
 		return nil, fmt.Errorf("either AgentCard or AgentCardSource must be provided")
@@ -163,15 +210,14 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	if cfg.AgentCard != nil {
 		v1Cfg.AgentCard = a2av0.ToV1AgentCard(cfg.AgentCard)
 	} else if cfg.AgentCardSource != "" {
-		source := cfg.AgentCardSource
 		resolveOpts := cfg.CardResolveOptions
-		v1Cfg.AgentCardProvider = func(ctx context.Context) (*a2av2.AgentCard, error) {
-			v0Card, err := agentcard.DefaultResolver.Resolve(ctx, source, resolveOpts...)
+		v1Cfg.AgentCardProvider = v2.NewAgentCardProviderWithFetcher(cfg.AgentCardSource, func(ctx context.Context, cardURL string) (*a2av2.AgentCard, error) {
+			v0Card, err := agentcard.DefaultResolver.Resolve(ctx, cardURL, resolveOpts...)
 			if err != nil {
 				return nil, err
 			}
 			return a2av0.ToV1AgentCard(v0Card), nil
-		}
+		})
 	}
 
 	if cfg.MessageSendConfig != nil {

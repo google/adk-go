@@ -164,7 +164,10 @@ func (a *agent) Name() string {
 }
 
 func (a *agent) Description() string {
-	return a.description
+	if a.description != "" || a.DescriptionFallback == nil {
+		return a.description
+	}
+	return a.DescriptionFallback()
 }
 
 func (a *agent) SubAgents() []Agent {
