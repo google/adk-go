@@ -397,6 +397,13 @@ func (s *scheduler) dispatch(act pendingActivation) {
 // concurrency cap. Mirrors the RUNNING check in adk-python's
 // Workflow._schedule_ready_nodes, which retries inside the node
 // runner, so a node waiting for a retry there is still RUNNING.
+//
+// adk-python also holds back a node that is WAITING on an interrupt,
+// and gets the held trigger back on resume, when it replays the
+// workflow from the start. Go resumes from RunState without replay,
+// so a held activation would be lost; a paused node takes its next
+// activation instead, and that activation's own interrupt reaches
+// RunState.
 func (s *scheduler) isBusy(name string) bool {
 	if _, ok := s.runsByName[name]; ok {
 		return true
@@ -427,8 +434,8 @@ func (s *scheduler) releaseDeferred(name string) {
 // startNode is the unguarded core of scheduleResumedNode: it
 // creates the per-node context, registers bookkeeping, and
 // launches the runner goroutine. Always honors the call; the
-// concurrency-cap check is done by scheduleResumedNode (the
-// public entry point) before reaching here.
+// busy and concurrency-cap checks are done by scheduleResumedNode
+// and dispatch before reaching here.
 func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any) {
 	name := n.Name()
 
@@ -599,7 +606,8 @@ func (s *scheduler) echoesCancellation(err error) bool {
 // Also drops the pendingQueue so queued (NodePending) activations
 // do not start after cancellation. Their NodeState is left as
 // NodePending — the surrounding RunState snapshot preserves the
-// fact that they were ready-but-not-yet-started.
+// fact that they were ready-but-not-yet-started. Deferred
+// activations are not released while the run drains.
 //
 // cancelAll runs only on the consumer goroutine.
 func (s *scheduler) cancelAll() {

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -334,6 +335,82 @@ func TestScheduler_DeferredActivationsKeepArrivalOrder(t *testing.T) {
 		inputs, _ := c.snapshot()
 		if diff := cmp.Diff([]any{"A", "B", "A:c"}, inputs); diff != "" {
 			t.Errorf("c's inputs in start order mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// TestScheduler_DeferredActivationDroppedWhenRunFails fails c's first
+// activation, with no retry, while a second activation of c is
+// deferred. The run fails, so the deferred activation must not start.
+func TestScheduler_DeferredActivationDroppedWhenRunFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		boom := errors.New("boom")
+		releaseC := make(chan struct{})
+		a := newTrackedNode("a", NodeConfig{}, fixedOutput("A", "go"))
+		b := newTrackedNode("b", NodeConfig{}, fixedOutput("B", "go"))
+		c := newTrackedNode("c", NodeConfig{}, func(any) (any, []string, error) { return nil, nil, boom })
+		c.gateFor = gateFirstCall(releaseC)
+		w := mustNew(t, []Edge{
+			{From: Start, To: a},
+			{From: Start, To: b},
+			{From: a, To: c, Route: StringRoute("go")},
+			{From: b, To: c, Route: StringRoute("go")},
+		})
+
+		wait := startWorkflow(t, w)
+		synctest.Wait() // c's first activation is parked; its second is deferred
+		close(releaseC)
+		if _, err := wait(); !errors.Is(err, boom) {
+			t.Fatalf("workflow error = %v, want %v", err, boom)
+		}
+
+		if inputs, _ := c.snapshot(); len(inputs) != 1 {
+			t.Errorf("c ran %d times (inputs %v), want 1: the run failed", len(inputs), inputs)
+		}
+	})
+}
+
+// TestScheduler_InterruptedNodeTakesDeferredActivation pauses c's
+// first activation on an interrupt while a second activation of c
+// waits. Workflow resume has no replay to recover a held trigger, so
+// the second activation runs once the first has completed, and its
+// interrupt is asked as well.
+func TestScheduler_InterruptedNodeTakesDeferredActivation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		releaseB := make(chan struct{})
+		c := NewDynamicNode("c", func(ctx agent.Context, in any, emit func(*session.Event) error) (any, error) {
+			return ResumeOrRequestInput(ctx, emit, session.RequestInput{InterruptID: fmt.Sprintf("approve-%v", in), Message: "approve"})
+		}, NodeConfig{})
+		a := newTrackedNode("a", NodeConfig{}, fixedOutput("A", "go"))
+		b := newTrackedNode("b", NodeConfig{}, fixedOutput("B", "go"))
+		b.gateFor = gateFirstCall(releaseB)
+		w := mustNew(t, []Edge{
+			{From: Start, To: a},
+			{From: Start, To: b},
+			{From: a, To: c, Route: StringRoute("go")},
+			{From: b, To: c, Route: StringRoute("go")},
+		})
+
+		var interrupts []string
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for ev, err := range w.Run(newSeededMockCtx(t)) {
+				if err != nil {
+					t.Errorf("workflow error: %v", err)
+				}
+				if ev != nil {
+					interrupts = append(interrupts, ev.LongRunningToolIDs...)
+				}
+			}
+		}()
+		synctest.Wait() // c is paused on its interrupt; b is parked
+		close(releaseB) // b triggers c again
+		<-done
+
+		slices.Sort(interrupts)
+		if diff := cmp.Diff([]string{"approve-A", "approve-B"}, slices.Compact(interrupts)); diff != "" {
+			t.Errorf("interrupts asked mismatch (-want +got):\n%s", diff)
 		}
 	})
 }
