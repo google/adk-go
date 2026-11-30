@@ -15,6 +15,7 @@
 package googlellm
 
 import (
+	"context"
 	"regexp"
 	"strconv"
 	"strings"
@@ -23,6 +24,25 @@ import (
 
 	"google.golang.org/adk/v2/model"
 )
+
+type managedAgentKey struct{}
+
+// ContextWithManagedAgent returns a copy of ctx marked as executing on behalf
+// of a ManagedAgent so server-side Gemini built-in tools can attach their
+// declarations when LLMRequest.Model is empty.
+func ContextWithManagedAgent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, managedAgentKey{}, true)
+}
+
+// IsManagedAgentContext reports whether ctx carries the ManagedAgent marker set
+// by ContextWithManagedAgent. It returns false when ctx is nil or unmarked.
+func IsManagedAgentContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	ok, _ := ctx.Value(managedAgentKey{}).(bool)
+	return ok
+}
 
 var geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
 
