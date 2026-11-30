@@ -1794,7 +1794,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 		}
 	}
 	platform.RunTasks(ctx, tasks)
-	mergedEvent, err = mergeParallelFunctionResponseEvents(fnResponseEvents)
+	mergedEvent, err = mergeParallelResponses(ctx, fnResponseEvents)
 	if err != nil {
 		return mergedEvent, err
 	}
