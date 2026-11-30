@@ -18,6 +18,8 @@ import (
 	"errors"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/model"
 )
 
 // ErrLLMCallsLimitExceeded is returned when an invocation makes more model
@@ -149,4 +151,15 @@ type RunConfig struct {
 	// the connector. Labels other than "adk_agent_name" set on that agent's
 	// own GenerateContentConfig still make the connector return an error.
 	Labels *map[string]string
+
+	// ServiceTier selects the serving capacity tier for the model calls of
+	// this run. Leave it empty to use the backend's default tier.
+	//
+	// Only models that call the Gemini Interactions API apply a serving tier.
+	// Other models ignore the field without error.
+	//
+	// ServiceTierDeferred cannot be combined with StreamingModeSSE: an LLM
+	// agent run with both ends with an error before it builds or sends a model
+	// request.
+	ServiceTier model.ServiceTier
 }

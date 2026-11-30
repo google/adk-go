@@ -89,6 +89,9 @@ type Flow struct {
 
 var (
 	DefaultRequestProcessors = []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+		// First, so a run config that cannot be served fails before any other
+		// processor does work or calls a model.
+		serviceTierRequestProcessor,
 		basicRequestProcessor,
 		toolProcessor,
 		authPreprocessor,
