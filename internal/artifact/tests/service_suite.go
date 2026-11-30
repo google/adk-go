@@ -47,6 +47,13 @@ func TestArtifactService(t *testing.T, name string, factory func(t *testing.T) (
 		}
 		testArtifactService_Empty(ctx, t, srv, name)
 	})
+	t.Run(fmt.Sprintf("Test%sArtifactService_PathSafety", name), func(t *testing.T) {
+		srv, err := factory(t)
+		if err != nil {
+			t.Fatalf("Failed to set up service: %v", err)
+		}
+		testArtifactService_PathSafety(t, srv)
+	})
 	t.Run(fmt.Sprintf("Test%sArtifactService_UserScoped", name), func(t *testing.T) {
 		ctx := t.Context()
 		// Create the service using the factory for this sub-test

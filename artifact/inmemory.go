@@ -16,7 +16,6 @@ package artifact
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io/fs"
 	"iter"
@@ -162,7 +161,7 @@ func (s *inMemoryService) Save(ctx context.Context, req *SaveRequest) (*SaveResp
 		if !ok {
 			// Do not echo the URI: it carries app, user, session, and file
 			// identifiers, which are caller data.
-			return nil, errors.New("invalid artifact reference URI")
+			return nil, invalidInput("invalid artifact reference URI")
 		}
 		// Check the caller's session before the user-scope rewrite, so the scope
 		// is validated against the caller, matching Load's per-hop rule.
@@ -289,7 +288,7 @@ func (s *inMemoryService) resolve(appName, userID, sessionID, fileName string, v
 		if !ok {
 			// Do not echo the URI: it carries app, user, session, and file
 			// identifiers, which are caller data.
-			return nil, errors.New("invalid artifact reference URI")
+			return nil, invalidInput("invalid artifact reference URI")
 		}
 		if err := validateArtifactReferenceScope(appName, userID, sessionID, parsed); err != nil {
 			return nil, fmt.Errorf("invalid artifact reference: %w", err)
@@ -297,7 +296,7 @@ func (s *inMemoryService) resolve(appName, userID, sessionID, fileName string, v
 
 		remainingDepth--
 		if remainingDepth < 0 {
-			return nil, fmt.Errorf("artifact reference resolution exceeded maximum depth of %d", maxArtifactRefDepth)
+			return nil, invalidInput(fmt.Sprintf("artifact reference resolution exceeded maximum depth of %d", maxArtifactRefDepth))
 		}
 
 		// Follow the reference: the next hop is validated against the session it

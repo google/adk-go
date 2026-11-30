@@ -21,6 +21,7 @@ package artifact
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -54,6 +55,43 @@ type Service interface {
 	// GetArtifactVersion gets the metadata for a specific version of an artifact.
 	// If req.Version is nil, metadata for the latest version is returned.
 	GetArtifactVersion(ctx context.Context, req *GetArtifactVersionRequest) (*GetArtifactVersionResponse, error)
+}
+
+// ErrInputValidation classifies an artifact request or an artifact reference
+// that carries invalid input: a missing or malformed app name, user ID,
+// session ID or file name, an unsupported part, or an artifact:// reference
+// that is malformed, leaves the caller's scope or is followed too deep. The
+// Validate methods of the request types, [ValidatePathSegment] and the
+// in-memory service wrap it, so callers test for it with [errors.Is]. The
+// messages never echo the caller's values.
+var ErrInputValidation = errors.New("invalid input")
+
+// validationError carries a message and wraps ErrInputValidation without
+// changing the message: Error returns msg byte for byte.
+type validationError struct {
+	msg string
+	err error
+}
+
+func (e *validationError) Error() string { return e.msg }
+func (e *validationError) Unwrap() error { return e.err }
+
+// invalidInput returns an error with the text msg that wraps
+// ErrInputValidation.
+func invalidInput(msg string) error {
+	return &validationError{msg: msg, err: ErrInputValidation}
+}
+
+// validateIDs path-checks the app name, the user ID and the session ID with
+// [ValidatePathSegment], in that order.
+func validateIDs(appName, userID, sessionID string) error {
+	if err := ValidatePathSegment(appName, "app_name"); err != nil {
+		return err
+	}
+	if err := ValidatePathSegment(userID, "user_id"); err != nil {
+		return err
+	}
+	return ValidatePathSegment(sessionID, "session_id")
 }
 
 // requiredField is an internal type to use on validate operations
@@ -92,7 +130,10 @@ func validateRequiredStrings(fields []requiredField) []string {
 	return missingFields
 }
 
-// Validate checks if the struct is valid or if it is missing fields.
+// Validate checks the request: AppName, UserID, SessionID, FileName and Part
+// are required, the IDs are checked with [ValidatePathSegment] in that order,
+// the part must carry text or inline data, and the file name must not contain
+// a path separator. Every error wraps [ErrInputValidation].
 func (req *SaveRequest) Validate() error {
 	return req.validate(false)
 }
@@ -121,14 +162,18 @@ func (req *SaveRequest) validate(allowRef bool) error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid save request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid save request: missing required fields: %s", strings.Join(missingFields, ", ")))
+	}
+
+	if err := validateIDs(req.AppName, req.UserID, req.SessionID); err != nil {
+		return err
 	}
 
 	// A reference part carries neither Part.Text nor Part.InlineData; only the
 	// in-memory service accepts one, so the content rule tolerates it there and
 	// stays strict for every other caller.
 	if req.Part.Text == "" && req.Part.InlineData == nil && !(allowRef && isArtifactRef(req.Part)) {
-		return fmt.Errorf("invalid save request: Part.InlineData or Part.Text has to be set")
+		return invalidInput("invalid save request: Part.InlineData or Part.Text has to be set")
 	}
 
 	// Validate that FileName doesn't contain path separators
@@ -138,9 +183,12 @@ func (req *SaveRequest) validate(allowRef bool) error {
 	return nil
 }
 
+// validateFileName returns an error wrapping [ErrInputValidation] when name
+// contains a path separator ("/" or "\"). The error text does not contain
+// name.
 func validateFileName(name string) error {
 	if strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		return fmt.Errorf("invalid name: filename cannot contain path separators")
+		return invalidInput("invalid name: filename cannot contain path separators")
 	}
 	return nil
 }
@@ -160,7 +208,7 @@ type LoadRequest struct {
 	Version *int64
 }
 
-// Validate checks if the struct is valid or if it is missing fields.
+// Validate has the same field rules as [SaveRequest.Validate], without the part.
 func (req *LoadRequest) Validate() error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -175,7 +223,11 @@ func (req *LoadRequest) Validate() error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid load request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid load request: missing required fields: %s", strings.Join(missingFields, ", ")))
+	}
+
+	if err := validateIDs(req.AppName, req.UserID, req.SessionID); err != nil {
+		return err
 	}
 
 	// Validate that FileName doesn't contain path separators
@@ -202,7 +254,7 @@ type DeleteRequest struct {
 	Version *int64
 }
 
-// Validate checks if the struct is valid or if it is missing fields.
+// Validate has the same field rules as [SaveRequest.Validate], without the part.
 func (req *DeleteRequest) Validate() error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -217,7 +269,11 @@ func (req *DeleteRequest) Validate() error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid delete request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid delete request: missing required fields: %s", strings.Join(missingFields, ", ")))
+	}
+
+	if err := validateIDs(req.AppName, req.UserID, req.SessionID); err != nil {
+		return err
 	}
 
 	// Validate that FileName doesn't contain path separators
@@ -233,7 +289,9 @@ type ListRequest struct {
 	AppName, UserID, SessionID string
 }
 
-// Validate checks if the struct is valid or if it is missing a field.
+// Validate checks the request: AppName, UserID and SessionID are required and
+// are checked with [ValidatePathSegment] in that order. Every error wraps
+// [ErrInputValidation].
 func (req *ListRequest) Validate() error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -247,9 +305,9 @@ func (req *ListRequest) Validate() error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid list request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid list request: missing required fields: %s", strings.Join(missingFields, ", ")))
 	}
-	return nil
+	return validateIDs(req.AppName, req.UserID, req.SessionID)
 }
 
 // ListResponse is the return type of [Service.List].
@@ -262,7 +320,7 @@ type VersionsRequest struct {
 	AppName, UserID, SessionID, FileName string
 }
 
-// Validate checks if the struct is valid or if its missing field
+// Validate has the same field rules as [SaveRequest.Validate], without the part.
 func (req *VersionsRequest) Validate() error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -277,7 +335,11 @@ func (req *VersionsRequest) Validate() error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid versions request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid versions request: missing required fields: %s", strings.Join(missingFields, ", ")))
+	}
+
+	if err := validateIDs(req.AppName, req.UserID, req.SessionID); err != nil {
+		return err
 	}
 
 	// Validate that FileName doesn't contain path separators
@@ -328,7 +390,7 @@ type GetArtifactVersionRequest struct {
 	Version *int64
 }
 
-// Validate checks if the struct is valid or if it is missing a field.
+// Validate has the same field rules as [SaveRequest.Validate], without the part.
 func (req *GetArtifactVersionRequest) Validate() error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -343,7 +405,11 @@ func (req *GetArtifactVersionRequest) Validate() error {
 
 	// If the slice has any items, it means fields were missing.
 	if len(missingFields) > 0 {
-		return fmt.Errorf("invalid get artifact version request: missing required fields: %s", strings.Join(missingFields, ", "))
+		return invalidInput(fmt.Sprintf("invalid get artifact version request: missing required fields: %s", strings.Join(missingFields, ", ")))
+	}
+
+	if err := validateIDs(req.AppName, req.UserID, req.SessionID); err != nil {
+		return err
 	}
 
 	// Validate that FileName doesn't contain path separators
