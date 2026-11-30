@@ -128,3 +128,58 @@ func TestCompletedContentSupersedes(t *testing.T) {
 		})
 	}
 }
+
+// TestCompletedContentSupersedes_NilAggregate checks that a nil aggregate
+// Content counts as one with no streamed text or function calls.
+//
+// Fails when CompletedContentSupersedes reads the parts of a nil aggregate:
+// the call panics.
+func TestCompletedContentSupersedes_NilAggregate(t *testing.T) {
+	tests := []struct {
+		name      string
+		completed *genai.Content
+		want      bool
+	}{
+		{
+			name:      "nil completed",
+			completed: nil,
+			want:      false,
+		},
+		{
+			name: "thought only completed",
+			completed: &genai.Content{
+				Role:  genai.RoleModel,
+				Parts: []*genai.Part{{Text: "thinking", Thought: true}},
+			},
+			want: false,
+		},
+		{
+			name: "visible text completed",
+			completed: &genai.Content{
+				Role:  genai.RoleModel,
+				Parts: []*genai.Part{{Text: "hello"}},
+			},
+			want: true,
+		},
+		{
+			name: "function call completed",
+			completed: &genai.Content{
+				Role:  genai.RoleModel,
+				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "f", ID: "c1"}}},
+			},
+			want: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("CompletedContentSupersedes(nil, completed) panicked: %v", r)
+				}
+			}()
+			if got := CompletedContentSupersedes(nil, tc.completed); got != tc.want {
+				t.Errorf("CompletedContentSupersedes() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

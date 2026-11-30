@@ -135,15 +135,17 @@ func CompletedContentSupersedes(aggregate, completed *genai.Content) bool {
 	var aggregateText, completedText strings.Builder
 	var aggregateCalls, completedCalls []*genai.FunctionCall
 	usable := false
-	for _, part := range aggregate.Parts {
-		if part == nil {
-			continue
-		}
-		if part.Text != "" && !part.Thought {
-			aggregateText.WriteString(part.Text)
-		}
-		if part.FunctionCall != nil {
-			aggregateCalls = append(aggregateCalls, part.FunctionCall)
+	if aggregate != nil {
+		for _, part := range aggregate.Parts {
+			if part == nil {
+				continue
+			}
+			if part.Text != "" && !part.Thought {
+				aggregateText.WriteString(part.Text)
+			}
+			if part.FunctionCall != nil {
+				aggregateCalls = append(aggregateCalls, part.FunctionCall)
+			}
 		}
 	}
 	for _, part := range completed.Parts {
