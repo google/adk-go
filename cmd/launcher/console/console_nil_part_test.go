@@ -49,7 +49,7 @@ func TestConsolePrintsEventWithNilParts(t *testing.T) {
 
 	out := runConsole(t, config, "hi\n")
 
-	if !strings.Contains(out, "Agent -> hello") {
-		t.Errorf("console output = %q, want it to contain %q", out, "Agent -> hello")
+	if want := "Agent -> hello\n"; !strings.Contains(out, want) {
+		t.Errorf("console output = %q, want it to contain %q", out, want)
 	}
 }
