@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/session"
@@ -585,6 +586,654 @@ func TestProcessStateVariable_SystemicErrorPropagates(t *testing.T) {
 		_, err := replaceMatch(ctx, invocationSource{ctx}, "{systemic_error?}")
 		if err == nil || !errors.Is(err, errDatabaseFailure) {
 			t.Fatalf("expected systemic error to propagate even for optional key, got: %v", err)
+		}
+	})
+}
+
+// TestInjectSessionState_ToolContext checks that a tool's context reads
+// placeholders from the invocation's live session state, including a value the
+// tool wrote through State() just before.
+func TestInjectSessionState_ToolContext(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+		State:     map[string]any{"user_name": "Foo"},
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Session: createResp.Session})
+	toolCtx := agent.NewToolContext(ic, "", nil, nil)
+	if err := toolCtx.State().Set("written_by_tool", "Bar"); err != nil {
+		t.Fatalf("State().Set() error = %v", err)
+	}
+
+	got, err := func() (got string, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("InjectContextState() panicked on a tool context: %v", r)
+			}
+		}()
+		return InjectContextState(toolCtx, "Hello {user_name} and {written_by_tool}! {missing?}")
+	}()
+	if err != nil {
+		t.Fatalf("InjectContextState() error = %v", err)
+	}
+	if want := "Hello Foo and Bar! "; got != want {
+		t.Errorf("InjectContextState() = %q, want %q", got, want)
+	}
+}
+
+func callNoPanic(t *testing.T, label string, fn func() (string, error)) (got string, err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("%s panicked: %v", label, r)
+		}
+	}()
+	return fn()
+}
+
+type mockNamedContext struct {
+	agent.ContextMock
+	state session.ReadonlyState
+	name  string
+}
+
+func (m *mockNamedContext) AgentName() string {
+	return m.name
+}
+
+func (m *mockNamedContext) ReadonlyState() session.ReadonlyState {
+	return m.state
+}
+
+type mockAgentOnlyContext struct {
+	agent.ContextMock
+	state session.ReadonlyState
+	ag    agent.Agent
+}
+
+func (m *mockAgentOnlyContext) Agent() agent.Agent {
+	return m.ag
+}
+
+func (m *mockAgentOnlyContext) ReadonlyState() session.ReadonlyState {
+	return m.state
+}
+
+type strictNamedContext struct {
+	agent.StrictContextMock
+	state session.ReadonlyState
+	name  string
+}
+
+func (m *strictNamedContext) AgentName() string {
+	return m.name
+}
+
+func (m *strictNamedContext) ReadonlyState() session.ReadonlyState {
+	return m.state
+}
+
+type strictStateOnlyContext struct {
+	agent.StrictContextMock
+	state session.ReadonlyState
+}
+
+func (m *strictStateOnlyContext) ReadonlyState() session.ReadonlyState {
+	return m.state
+}
+
+type markedContextWrapper struct {
+	agent.Context
+	adkcontext.Marker
+}
+
+func (m *markedContextWrapper) Value(key any) any {
+	if m == nil || m.Context == nil {
+		return nil
+	}
+	return m.Context.Value(key)
+}
+
+func TestInjectSessionState_MissingStateKeyErrorIncludesKeyAndAgent(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+		State:     map[string]any{"user_name": "Ada"},
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	t.Run("named agent invocation and callback context", func(t *testing.T) {
+		ag, err := agent.New(agent.Config{Name: "researcher"})
+		if err != nil {
+			t.Fatalf("agent.New() error = %v", err)
+		}
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Agent:   ag,
+			Session: createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+		roIC := icontext.NewReadonlyContext(ic).(*icontext.ReadonlyContext)
+		roCb := icontext.NewReadonlyContext(cbCtx).(*icontext.ReadonlyContext)
+
+		calls := []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState(ic)", fn: func() (string, error) { return InjectSessionState(ic, "Hello {missing_key}!") }},
+			{name: "InjectContextState(cbCtx)", fn: func() (string, error) { return InjectContextState(cbCtx, "Hello {missing_key}!") }},
+			{name: "InjectSessionState(ReadonlyContext(ic))", fn: func() (string, error) { return InjectSessionState(roIC.InvocationContext, "Hello {missing_key}!") }},
+			{name: "InjectSessionState(ReadonlyContext(cbCtx))", fn: func() (string, error) { return InjectSessionState(roCb.InvocationContext, "Hello {missing_key}!") }},
+		}
+		const wantErr = "context variable \"missing_key\" not found in agent \"researcher\": state key does not exist"
+		for _, c := range calls {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("nil agent invocation, callback, and tool contexts", func(t *testing.T) {
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Session: createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+		roCb := icontext.NewReadonlyContext(cbCtx).(*icontext.ReadonlyContext)
+		toolCtx := agent.NewToolContext(ic, "", nil, nil)
+
+		calls := []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState(ic)", fn: func() (string, error) { return InjectSessionState(ic, "Hello {missing_key}!") }},
+			{name: "InjectContextState(cbCtx)", fn: func() (string, error) { return InjectContextState(cbCtx, "Hello {missing_key}!") }},
+			{name: "InjectSessionState(ReadonlyContext(cbCtx))", fn: func() (string, error) { return InjectSessionState(roCb.InvocationContext, "Hello {missing_key}!") }},
+			{name: "InjectContextState(toolCtx)", fn: func() (string, error) { return InjectContextState(toolCtx, "Hello {missing_key}!") }},
+		}
+		const wantErr = "context variable \"missing_key\" not found: state key does not exist"
+		for _, c := range calls {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("nil session contexts and readonly tool context", func(t *testing.T) {
+		icNoSession := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+		cbNoSession := agent.NewCallbackContextWithArtifactTracking(icNoSession, nil)
+		toolNoSession := agent.NewToolContext(icNoSession, "", nil, nil)
+
+		nilSessionCalls := []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState(icNoSession)", fn: func() (string, error) { return InjectSessionState(icNoSession, "{name}") }},
+			{name: "InjectContextState(cbNoSession)", fn: func() (string, error) { return InjectContextState(cbNoSession, "{name}") }},
+			{name: "InjectSessionState(cbNoSession)", fn: func() (string, error) { return InjectSessionState(cbNoSession, "{name}") }},
+			{name: "InjectContextState(toolNoSession)", fn: func() (string, error) { return InjectContextState(toolNoSession, "{name}") }},
+			{name: "InjectSessionState(toolNoSession)", fn: func() (string, error) { return InjectSessionState(toolNoSession, "{name}") }},
+		}
+		for _, c := range nilSessionCalls {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if err == nil || !strings.Contains(err.Error(), "session state is not available") {
+				t.Errorf("%s err = %v, want substring %q", c.name, err, "session state is not available")
+			}
+		}
+
+		icWithSession := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Session: createResp.Session,
+		})
+		toolCtx := agent.NewToolContext(icWithSession, "", nil, nil)
+		roTool := icontext.NewReadonlyContext(toolCtx).(*icontext.ReadonlyContext)
+		got, err := callNoPanic(t, "InjectSessionState(ReadonlyContext(toolCtx))", func() (string, error) {
+			return InjectSessionState(roTool.InvocationContext, "Hello {user_name}!")
+		})
+		if err != nil {
+			t.Fatalf("InjectSessionState(ReadonlyContext(toolCtx)) error = %v", err)
+		}
+		if want := "Hello Ada!"; got != want {
+			t.Errorf("InjectSessionState(ReadonlyContext(toolCtx)) = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("ContextMock overridden AgentName", func(t *testing.T) {
+		mockCtx := &mockNamedContext{
+			state: &errorMockState{},
+			name:  "mock_agent",
+		}
+		const wantErr = "context variable \"missing_key\" not found in agent \"mock_agent\": state key does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectContextState(mockCtx)", fn: func() (string, error) { return InjectContextState(mockCtx, "{missing_key}") }},
+			{name: "InjectSessionState(mockCtx)", fn: func() (string, error) { return InjectSessionState(mockCtx, "{missing_key}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("ContextMock overridden Agent with empty AgentName", func(t *testing.T) {
+		ag, err := agent.New(agent.Config{Name: "mock_agent_struct"})
+		if err != nil {
+			t.Fatalf("agent.New() error = %v", err)
+		}
+		mockCtx := &mockAgentOnlyContext{
+			state: &errorMockState{},
+			ag:    ag,
+		}
+		const wantErr = "context variable \"missing_key\" not found in agent \"mock_agent_struct\": state key does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectContextState(mockCtx)", fn: func() (string, error) { return InjectContextState(mockCtx, "{missing_key}") }},
+			{name: "InjectSessionState(mockCtx)", fn: func() (string, error) { return InjectSessionState(mockCtx, "{missing_key}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("StrictContextMock with and without AgentName", func(t *testing.T) {
+		strictNamed := &strictNamedContext{
+			StrictContextMock: agent.NewStrictContextMock(t.Context()),
+			state:             &errorMockState{},
+			name:              "strict_agent",
+		}
+		const wantNamedErr = "context variable \"missing_key\" not found in agent \"strict_agent\": state key does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectContextState(strictNamed)", fn: func() (string, error) { return InjectContextState(strictNamed, "{missing_key}") }},
+			{name: "InjectSessionState(strictNamed)", fn: func() (string, error) { return InjectSessionState(strictNamed, "{missing_key}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantNamedErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantNamedErr)
+			}
+		}
+
+		strictUnnamed := &strictStateOnlyContext{
+			StrictContextMock: agent.NewStrictContextMock(t.Context()),
+			state:             &errorMockState{},
+		}
+		const wantUnnamedErr = "context variable \"missing_key\" not found: state key does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectContextState(strictUnnamed)", fn: func() (string, error) { return InjectContextState(strictUnnamed, "{missing_key}") }},
+			{name: "InjectSessionState(strictUnnamed)", fn: func() (string, error) { return InjectSessionState(strictUnnamed, "{missing_key}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantUnnamedErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantUnnamedErr)
+			}
+		}
+	})
+
+	t.Run("adkcontext.Source wrapper around mock context", func(t *testing.T) {
+		wrapped := &markedContextWrapper{
+			Context: &mockNamedContext{
+				state: &errorMockState{},
+				name:  "wrapped_agent",
+			},
+		}
+		const wantErr = "context variable \"missing_key\" not found in agent \"wrapped_agent\": state key does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectContextState(wrapped)", fn: func() (string, error) { return InjectContextState(wrapped, "{missing_key}") }},
+			{name: "InjectSessionState(wrapped)", fn: func() (string, error) { return InjectSessionState(wrapped, "{missing_key}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Fatalf("%s errors.Is(err, ErrStateKeyNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("nil InvocationContext and nil agent.Context", func(t *testing.T) {
+		roNil := icontext.NewReadonlyContext(nil).(*icontext.ReadonlyContext)
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState(nil)", fn: func() (string, error) { return InjectSessionState(nil, "{name}") }},
+			{name: "InjectSessionState(ReadonlyContext(nil))", fn: func() (string, error) { return InjectSessionState(roNil.InvocationContext, "{name}") }},
+			{name: "InjectContextState(nil)", fn: func() (string, error) { return InjectContextState(nil, "{name}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if err == nil || err.Error() != "session state is not available" {
+				t.Errorf("%s err = %v, want %q", c.name, err, "session state is not available")
+			}
+		}
+	})
+}
+
+func TestInjectSessionState_MissingArtifactErrorIncludesArtifactAndAgent(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	artifacts := &artifactinternal.Artifacts{
+		Service:   artifact.InMemoryService(),
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+	}
+
+	t.Run("named agent", func(t *testing.T) {
+		ag, err := agent.New(agent.Config{Name: "writer"})
+		if err != nil {
+			t.Fatalf("agent.New() error = %v", err)
+		}
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Agent:     ag,
+			Artifacts: artifacts,
+			Session:   createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+
+		const wantErr = "agent \"writer\": failed to load artifact missing_file: artifact not found: file does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState", fn: func() (string, error) { return InjectSessionState(ic, "{artifact.missing_file}") }},
+			{name: "InjectContextState", fn: func() (string, error) { return InjectContextState(cbCtx, "{artifact.missing_file}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s errors.Is(err, fs.ErrNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+
+	t.Run("nil agent", func(t *testing.T) {
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Artifacts: artifacts,
+			Session:   createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+
+		const wantErr = "failed to load artifact missing_file: artifact not found: file does not exist"
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState", fn: func() (string, error) { return InjectSessionState(ic, "{artifact.missing_file}") }},
+			{name: "InjectContextState", fn: func() (string, error) { return InjectContextState(cbCtx, "{artifact.missing_file}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("%s errors.Is(err, fs.ErrNotExist) = false, err = %v", c.name, err)
+			}
+			if err.Error() != wantErr {
+				t.Errorf("%s err = %q, want %q", c.name, err.Error(), wantErr)
+			}
+		}
+	})
+}
+
+func TestInjectSessionState_ArtifactPlaceholdersWithoutService(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	t.Run("optional empty and named artifact with nil Artifacts on InvocationContext", func(t *testing.T) {
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Session: createResp.Session,
+		})
+		for _, tmpl := range []string{"{artifact.?}", "{artifact.notes?}"} {
+			got, err := callNoPanic(t, tmpl, func() (string, error) {
+				return InjectSessionState(ic, tmpl)
+			})
+			if got != "" {
+				t.Errorf("InjectSessionState(%q) got = %q, want %q", tmpl, got, "")
+			}
+			if err == nil || err.Error() != "artifact service is not initialized" {
+				t.Errorf("InjectSessionState(%q) err = %v, want %q", tmpl, err, "artifact service is not initialized")
+			}
+		}
+	})
+
+	t.Run("optional empty and named artifact with noServiceArtifacts on agent.Context", func(t *testing.T) {
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Session: createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+		for _, tmpl := range []string{"{artifact.?}", "{artifact.notes?}"} {
+			got, err := callNoPanic(t, tmpl, func() (string, error) {
+				return InjectContextState(cbCtx, tmpl)
+			})
+			if got != "" {
+				t.Errorf("InjectContextState(%q) got = %q, want %q", tmpl, got, "")
+			}
+			if err == nil || !strings.Contains(err.Error(), "artifact service is not initialized") {
+				t.Errorf("InjectContextState(%q) err = %v, want substring %q", tmpl, err, "artifact service is not initialized")
+			}
+		}
+	})
+
+	t.Run("nil InvocationContext and nil agent.Context", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState(nil, required)", fn: func() (string, error) { return InjectSessionState(nil, "{artifact.notes}") }},
+			{name: "InjectSessionState(nil, optional)", fn: func() (string, error) { return InjectSessionState(nil, "{artifact.?}") }},
+			{name: "InjectContextState(nil, required)", fn: func() (string, error) { return InjectContextState(nil, "{artifact.notes}") }},
+			{name: "InjectContextState(nil, optional)", fn: func() (string, error) { return InjectContextState(nil, "{artifact.?}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if got != "" {
+				t.Errorf("%s got = %q, want %q", c.name, got, "")
+			}
+			if err == nil || err.Error() != "artifact service is not initialized" {
+				t.Errorf("%s err = %v, want %q", c.name, err, "artifact service is not initialized")
+			}
+		}
+	})
+}
+
+type nilPartArtifactService struct{}
+
+func (nilPartArtifactService) Save(_ context.Context, _ *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (nilPartArtifactService) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.LoadResponse, error) {
+	switch req.FileName {
+	case "nil_part":
+		return &artifact.LoadResponse{Part: nil}, nil
+	case "nil_resp":
+		return nil, nil
+	default:
+		return nil, fs.ErrNotExist
+	}
+}
+
+func (nilPartArtifactService) Delete(_ context.Context, _ *artifact.DeleteRequest) error {
+	return errors.ErrUnsupported
+}
+
+func (nilPartArtifactService) List(_ context.Context, _ *artifact.ListRequest) (*artifact.ListResponse, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (nilPartArtifactService) Versions(_ context.Context, _ *artifact.VersionsRequest) (*artifact.VersionsResponse, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func (nilPartArtifactService) GetArtifactVersion(_ context.Context, _ *artifact.GetArtifactVersionRequest) (*artifact.GetArtifactVersionResponse, error) {
+	return nil, errors.ErrUnsupported
+}
+
+func TestInjectSessionState_UserScopedArtifactAndNilPart(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	t.Run("user-scoped artifact name", func(t *testing.T) {
+		artifacts := &artifactinternal.Artifacts{
+			Service:   artifact.InMemoryService(),
+			AppName:   "testApp",
+			UserID:    "testUser",
+			SessionID: "testSession",
+		}
+		if _, err := artifacts.Save(t.Context(), "user:notes.txt", genai.NewPartFromText("user scoped note")); err != nil {
+			t.Fatalf("Save() error = %v", err)
+		}
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Artifacts: artifacts,
+			Session:   createResp.Session,
+		})
+		cbCtx := agent.NewCallbackContextWithArtifactTracking(ic, nil)
+
+		for _, c := range []struct {
+			name string
+			fn   func() (string, error)
+		}{
+			{name: "InjectSessionState", fn: func() (string, error) { return InjectSessionState(ic, "Note: {artifact.user:notes.txt}") }},
+			{name: "InjectContextState", fn: func() (string, error) { return InjectContextState(cbCtx, "Note: {artifact.user:notes.txt}") }},
+		} {
+			got, err := callNoPanic(t, c.name, c.fn)
+			if err != nil {
+				t.Fatalf("%s error = %v", c.name, err)
+			}
+			if want := "Note: user scoped note"; got != want {
+				t.Errorf("%s = %q, want %q", c.name, got, want)
+			}
+		}
+	})
+
+	t.Run("nil Part and nil LoadResponse", func(t *testing.T) {
+		artifacts := &artifactinternal.Artifacts{
+			Service:   nilPartArtifactService{},
+			AppName:   "testApp",
+			UserID:    "testUser",
+			SessionID: "testSession",
+		}
+		ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Artifacts: artifacts,
+			Session:   createResp.Session,
+		})
+		got, err := callNoPanic(t, "InjectSessionState", func() (string, error) {
+			return InjectSessionState(ic, "A={artifact.nil_part?} B={artifact.nil_resp?}")
+		})
+		if err != nil {
+			t.Fatalf("InjectSessionState(optional) error = %v", err)
+		}
+		if want := "A= B="; got != want {
+			t.Errorf("InjectSessionState(optional) = %q, want %q", got, want)
+		}
+
+		for _, name := range []string{"nil_part", "nil_resp"} {
+			got, err := callNoPanic(t, "InjectSessionState", func() (string, error) {
+				return InjectSessionState(ic, "A={artifact."+name+"}")
+			})
+			if got != "" {
+				t.Errorf("InjectSessionState(required %s) = %q, want empty string", name, got)
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("InjectSessionState(required %s) errors.Is(err, fs.ErrNotExist) = false, err = %v", name, err)
+			}
+			if want := "failed to load artifact " + name + ": file does not exist"; err.Error() != want {
+				t.Errorf("InjectSessionState(required %s) err = %q, want %q", name, err.Error(), want)
+			}
 		}
 	})
 }

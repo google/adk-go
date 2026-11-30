@@ -23,27 +23,47 @@ import (
 	"google.golang.org/adk/v2/internal/llminternal"
 )
 
-// InjectSessionState populates values in the instruction template, e.g. state,
-// artifact, etc.
-//   - There can be placeholders like {key_name} that will be resolved by ADK
-//     at runtime using session state and context.
-//   - key_name must be an underscore or a Unicode ID_Start character
-//     followed by Unicode ID_Continue characters, optionally after an
-//     app:, user: or temp: prefix; otherwise the placeholder is left
-//     as literal text.
-//   - {artifact.key_name} can be used to insert the text content of the
-//     artifact named key_name.
-//   - A placeholder directly preceded by $ or \ is treated as a literal,
-//     so "${key_name}", "${{key_name}}" and "\{key_name}" are left as is.
+// InjectSessionState populates state and artifact placeholders in template in a
+// single left-to-right pass without rescanning substituted values. If template
+// contains no '{' byte, it returns template, nil without reading session state
+// or artifacts.
 //
-// If the state variable or artifact does not exist, the agent will raise an
-// error. If you want to ignore the error, you can append a ? to the
-// variable name as in {var?}.
+// Each matched {name} (or multi-brace {{name}}) placeholder strips leading and
+// trailing braces and outer whitespace around name:
+//   - State variables: name must be an underscore or a Unicode ID_Start
+//     character followed by Unicode ID_Continue characters (excluding U+309B
+//     and U+309C), optionally preceded by an app:, user:, or temp: prefix.
+//     A nil state value renders as "", and any other value is formatted with
+//     %v. Placeholders with invalid state names are left as literal text with
+//     their braces intact.
+//   - Artifacts: {artifact.file_name} loads the latest version of file_name
+//     from the artifact service and inserts its text content (or "" for binary
+//     inline data or an empty part).
+//   - Literal escapes: a placeholder directly preceded by $ or \ (such as
+//     "${key}", "${{key}}", or "\{key}") is left as literal text.
+//   - Optional placeholders: appending ? directly to the name ({key?} or
+//     {artifact.file_name?}) renders "" when the state key or artifact does
+//     not exist.
 //
-// ctx is the context ADK passes to an InstructionProvider, or an
-// [agent.Context], such as the one ADK passes to a callback, a plugin
-// callback or a tool. Any other ReadonlyContext returns an error, as does a
-// state placeholder when the context has no state.
+// On failure, InjectSessionState returns "", err:
+//   - Missing required state keys wrap
+//     [google.golang.org/adk/v2/session.ErrStateKeyNotExist] and name the key
+//     (and the agent when non-empty).
+//   - Missing required artifacts wrap [io/fs.ErrNotExist] and name the artifact
+//     (and the agent when non-empty). An artifact service that returns no
+//     part counts as a missing artifact.
+//   - When no artifact service is configured, any {artifact.*} placeholder,
+//     required or optional, fails with an uninitialized artifact service error.
+//   - Systemic state or artifact errors and context cancellation propagate even
+//     on optional ? placeholders.
+//
+// ctx must be the context ADK passes to an InstructionProvider or
+// GlobalInstructionProvider, or a non-nil [agent.Context] such as one passed to
+// a callback, plugin callback, or tool. Any nil or other ReadonlyContext
+// returns an "unexpected context type: %T" error, and a valid state placeholder
+// when session state is unavailable returns a "session state is not available"
+// error. InjectSessionState is safe for concurrent use when the underlying
+// session state and artifact service of ctx are safe for concurrent use.
 func InjectSessionState(ctx agent.ReadonlyContext, template string) (string, error) {
 	switch c := ctx.(type) {
 	case *icontext.ReadonlyContext:

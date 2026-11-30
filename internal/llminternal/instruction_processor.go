@@ -29,6 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
@@ -131,11 +132,13 @@ func appendGlobalInstructions(ctx agent.InvocationContext, req *model.LLMRequest
 }
 
 // templateSource is what instruction placeholders resolve against: {key}
-// against ReadonlyState and {artifact.name} against Artifacts. Each is read
-// only when a placeholder needs it.
+// against ReadonlyState and {artifact.name} against Artifacts, with AgentName
+// read only when formatting an error so test fakes that leave AgentName
+// unimplemented do not panic on success or optional placeholders.
 type templateSource interface {
 	ReadonlyState() session.ReadonlyState
 	Artifacts() agent.Artifacts
+	AgentName() string
 }
 
 // invocationSource resolves placeholders against the session and artifacts
@@ -145,7 +148,88 @@ type invocationSource struct {
 }
 
 func (s invocationSource) ReadonlyState() session.ReadonlyState {
-	return s.Session().State()
+	if s.InvocationContext == nil {
+		return nil
+	}
+	if c, ok := s.InvocationContext.(agent.Context); ok {
+		return (contextSource{c}).ReadonlyState()
+	}
+	if sess := s.Session(); sess != nil {
+		return sess.State()
+	}
+	return nil
+}
+
+func (s invocationSource) Artifacts() agent.Artifacts {
+	if s.InvocationContext == nil {
+		return nil
+	}
+	return s.InvocationContext.Artifacts()
+}
+
+func (s invocationSource) AgentName() string {
+	return sourceAgentName(s.InvocationContext)
+}
+
+// contextSource resolves placeholders against a callback or tool context.
+// ADK's commonContext.ReadonlyState dereferences the invocation's Session
+// without a nil check, so ADK contexts read it through adkcontext.Recovered
+// and a context without a session reports no state instead of panicking.
+type contextSource struct {
+	agent.Context
+}
+
+func (s contextSource) ReadonlyState() session.ReadonlyState {
+	if s.Context == nil {
+		return nil
+	}
+	if _, ours := s.Context.(adkcontext.Source); ours {
+		st, _ := adkcontext.Recovered(s.Context.ReadonlyState)
+		return st
+	}
+	return s.Context.ReadonlyState()
+}
+
+func (s contextSource) Artifacts() agent.Artifacts {
+	if s.Context == nil {
+		return nil
+	}
+	return s.Context.Artifacts()
+}
+
+func (s contextSource) AgentName() string {
+	return sourceAgentName(s.Context)
+}
+
+// sourceAgentName returns the name of ctx's agent when present. ADK's
+// commonContext dereferences Agent() without a nil check in AgentName(), so
+// ADK contexts read Agent() first and fall back to a recovered AgentName()
+// call for ADK wrappers around caller fakes, while non-ADK contexts (such as
+// fakes embedding agent.StrictContextMock or agent.ContextMock) try a
+// recovered AgentName() before a recovered Agent().
+func sourceAgentName(ctx agent.InvocationContext) string {
+	if ctx == nil {
+		return ""
+	}
+	if _, ok := ctx.(adkcontext.Source); ok {
+		if a := ctx.Agent(); a != nil {
+			return a.Name()
+		}
+		if n, hasName := ctx.(interface{ AgentName() string }); hasName {
+			name, _ := adkcontext.Recovered(n.AgentName)
+			return name
+		}
+		return ""
+	}
+	if n, hasName := ctx.(interface{ AgentName() string }); hasName {
+		if name, ok := adkcontext.Recovered(n.AgentName); ok && name != "" {
+			return name
+		}
+	}
+	if a, ok := adkcontext.Recovered(ctx.Agent); ok && a != nil {
+		return a.Name()
+	}
+	return ""
 }
 
 // replaceMatch is the Go equivalent of the _replace_match async function in the Python code.
@@ -165,9 +249,16 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 			return "", fmt.Errorf("artifact service is not initialized")
 		}
 		resp, err := artifacts.Load(ctx, fileName)
+		if err == nil && (resp == nil || resp.Part == nil) {
+			// A service that returns no part has no artifact under that name.
+			err = fs.ErrNotExist
+		}
 		if err != nil {
 			if optional && errors.Is(err, fs.ErrNotExist) {
 				return "", nil
+			}
+			if agentName := src.AgentName(); agentName != "" {
+				return "", fmt.Errorf("agent %q: failed to load artifact %s: %w", agentName, fileName, err)
 			}
 			return "", fmt.Errorf("failed to load artifact %s: %w", fileName, err)
 		}
@@ -188,6 +279,12 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 	if err != nil {
 		if optional && errors.Is(err, session.ErrStateKeyNotExist) {
 			return "", nil
+		}
+		if errors.Is(err, session.ErrStateKeyNotExist) {
+			if agentName := src.AgentName(); agentName != "" {
+				return "", fmt.Errorf("context variable %q not found in agent %q: %w", varName, agentName, err)
+			}
+			return "", fmt.Errorf("context variable %q not found: %w", varName, err)
 		}
 		return "", err
 	}
@@ -344,10 +441,14 @@ func InjectSessionState(ctx agent.InvocationContext, template string) (string, e
 // InjectContextState populates values in an instruction template from the
 // state and artifacts of a callback or tool context.
 func InjectContextState(ctx agent.Context, template string) (string, error) {
-	return injectState(ctx, ctx, template)
+	return injectState(ctx, contextSource{ctx}, template)
 }
 
 func injectState(ctx context.Context, src templateSource, template string) (string, error) {
+	if !strings.Contains(template, "{") {
+		return template, nil
+	}
+
 	// Find all matches, then iterate through them, building the result string.
 	var result strings.Builder
 	lastIndex := 0
