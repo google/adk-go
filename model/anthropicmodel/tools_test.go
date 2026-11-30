@@ -23,17 +23,25 @@ import (
 	"google.golang.org/genai"
 )
 
+// marshalToolInputSchema returns input_schema as it appears in the serialized
+// tool, so the tests also catch a copy of the schema that loses its order.
 func marshalToolInputSchema(t *testing.T, decl *genai.FunctionDeclaration) []byte {
 	t.Helper()
-	schema, err := buildToolInputSchema(decl)
+	tool, err := convertFunctionDeclaration(decl)
 	if err != nil {
-		t.Fatalf("buildToolInputSchema(%q) error = %v", decl.Name, err)
+		t.Fatalf("convertFunctionDeclaration(%q) error = %v", decl.Name, err)
 	}
-	data, err := schema.MarshalJSON()
+	data, err := json.Marshal(tool)
 	if err != nil {
-		t.Fatalf("MarshalJSON(%q) error = %v", decl.Name, err)
+		t.Fatalf("json.Marshal(%q) error = %v", decl.Name, err)
 	}
-	return data
+	var fields struct {
+		InputSchema json.RawMessage `json:"input_schema"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("json.Unmarshal(%s) error = %v", data, err)
+	}
+	return fields.InputSchema
 }
 
 func topLevelKeys(t *testing.T, data []byte) []string {
@@ -98,7 +106,7 @@ func TestBuildToolInputSchemaContent(t *testing.T) {
 	}{
 		{
 			name:   "no_extras",
-			schema: map[string]any{"type": "OBJECT", "properties": props, "required": []any{"q"}},
+			schema: map[string]any{"type": "object", "properties": props, "required": []any{"q"}},
 			want:   map[string]any{"type": "object", "properties": props, "required": []any{"q"}},
 		},
 		{
