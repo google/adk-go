@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"sync"
@@ -450,9 +451,13 @@ func (c *commonContext) IsolationScope() string {
 	return c.invocationContext.IsolationScope()
 }
 
-// Memory implements [InvocationContext].
+// Memory implements [InvocationContext]. When the invocation has no memory
+// service it returns a Memory whose methods report that, never nil.
 func (c *commonContext) Memory() Memory {
-	return c.invocationContext.Memory()
+	if m := c.invocationContext.Memory(); m != nil {
+		return m
+	}
+	return noServiceMemory{}
 }
 
 // ResumedInput implements [InvocationContext].
@@ -571,17 +576,23 @@ func (c *commonContext) UserID() string {
 
 // Value implements context.Context. For the ADK identity key it returns the
 // [Identity] of the invocation this context speaks for (so [IdentityFromContext]
-// can recover it from a derived context). Every other key delegates to the
-// embedded context, preserving existing behavior.
+// can recover it from a derived context). For this package's session key it
+// returns the session of the invocation it wraps, so [AddSessionToMemory] finds
+// it through any ADK context that wraps this one. Every other key delegates to
+// the embedded context, preserving existing behavior.
 //
-// Only the identity key touches the invocation, so no other key is affected by
-// its state, and a session that panics costs the identity, not the process.
+// Only those two keys touch the invocation, so no other key is affected by its
+// state, and a session that panics costs the identity, not the process. The
+// session key is read only by [AddSessionToMemory], on the caller's goroutine.
 func (c *commonContext) Value(key any) any {
 	if c == nil {
 		return nil
 	}
 	if key == adkcontext.IdentityKey {
 		return c.identity()
+	}
+	if key == (invocationSessionKey{}) {
+		return c.invocationContext.Session()
 	}
 	if c.Context == nil {
 		return nil
@@ -689,10 +700,7 @@ func (c *commonContext) Actions() *session.EventActions {
 
 // SearchMemory performs a semantic search on the agent's memory.
 func (c *commonContext) SearchMemory(ctx context.Context, query string) (*memory.SearchResponse, error) {
-	if c.invocationContext.Memory() == nil {
-		return nil, fmt.Errorf("memory service is not set")
-	}
-	return c.invocationContext.Memory().SearchMemory(ctx, query)
+	return c.Memory().SearchMemory(ctx, query)
 }
 
 // ToolConfirmation returns the Human-in-the-Loop confirmation handle for the
@@ -840,4 +848,41 @@ func NewCleanToolContextTestOnly(ctx Context, functionCallID string, actions *se
 		subScheduler:      c.subScheduler,
 	}
 	return res, nil
+}
+
+// The errors a context returns for a memory service its invocation does not
+// have.
+var (
+	errNoMemoryForSession = errors.New("cannot add session to memory: memory service is not available")
+	errNoMemoryForEvents  = errors.New("cannot add events to memory: memory service is not available")
+	errNoMemoryForEntries = errors.New("cannot add memory: memory service is not available")
+	errNoMemoryForSearch  = errors.New("memory service is not available")
+)
+
+// noServiceMemory is the Memory of a context whose invocation has no memory
+// service. Every method fails without side effects.
+type noServiceMemory struct{}
+
+func (noServiceMemory) AddSessionToMemory(context.Context, session.Session) error {
+	return errNoMemoryForSession
+}
+
+func (noServiceMemory) SearchMemory(context.Context, string) (*memory.SearchResponse, error) {
+	return nil, errNoMemoryForSearch
+}
+
+// MemoryServiceUnavailable marks this Memory as standing for a missing memory
+// service, so tool/agenttool gives its sub-agent a scratch store instead of
+// forwarding to it.
+func (noServiceMemory) MemoryServiceUnavailable() {}
+
+// memoryService returns the memory service of ctx's invocation, and false when
+// it has none.
+func memoryService(ctx Context) (Memory, bool) {
+	switch m := ctx.Memory().(type) {
+	case nil, noServiceMemory:
+		return nil, false
+	default:
+		return m, true
+	}
 }

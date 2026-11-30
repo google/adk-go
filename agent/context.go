@@ -20,6 +20,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
@@ -69,7 +70,9 @@ type InvocationContext interface {
 	// Artifacts of the current session.
 	Artifacts() Artifacts
 
-	// Memory is scoped to sessions of the current user_id.
+	// Memory is scoped to sessions of the current user_id. It is nil when the
+	// invocation has no memory service, except on a Context, whose Memory is
+	// never nil.
 	Memory() Memory
 
 	// Session of the current invocation context.
@@ -139,6 +142,16 @@ type ReadonlyContext interface {
 // execution and to tools when they are called. It provides access to the
 // originating function call, mutable event actions, long-term memory search,
 // and the Human-in-the-Loop (HITL) confirmation flow.
+//
+// On the contexts ADK builds, Memory is never nil. When the invocation has no
+// memory service, its methods fail with an error that says so; SearchMemory
+// fails with "memory service is not available". The memory calls that are not
+// methods of Memory are package functions over a Context: AddSessionToMemory,
+// AddEventsToMemory and AddMemory. A callback's Context refuses SearchMemory
+// while a memory service is configured; a tool's Context searches. A tool's
+// Context reports no session (Session returns nil), while AddSessionToMemory
+// still reaches the invocation's session. A callback's Context returns the
+// invocation's session, and both return the run config of the invocation.
 type Context interface {
 	ReadonlyContext
 	InvocationContext
@@ -232,4 +245,117 @@ type Context interface {
 
 	// WithDelta returns a copy of source context with applied delta d
 	WithDelta(d *CommonContextDelta) Context
+}
+
+// AddSessionToMemory adds the session of ctx's invocation to ctx's memory
+// service, so later invocations of the same user can recall it. It works from
+// callback and tool contexts alike: from a tool context, whose Session method
+// reports no session, it still passes the invocation's session, and so it does
+// from a type of the caller's own that embeds a tool context. A Context whose
+// own Session method reports a session passes that session instead.
+//
+// It returns an error, without calling any service, when the invocation has no
+// memory service. Otherwise it returns the error of the service's
+// AddSessionToMemory unchanged.
+func AddSessionToMemory(ctx Context) error {
+	m, ok := memoryService(ctx)
+	if !ok {
+		return errNoMemoryForSession
+	}
+	return m.AddSessionToMemory(ctx, invocationSession(ctx))
+}
+
+// invocationSession returns the session of ctx's invocation. A tool context
+// reports no session through Session, and other contexts wrap one (a live
+// streaming tool runs under an ADK wrapper, a user's decorator under its own),
+// so the session comes from Value, which every ADK context forwards down to the
+// commonContext that holds the invocation. ADK's own context types are asked
+// through Value first, which spares a tool context's Session its "not
+// supported" log line. Any other Context's Session wins when it is not nil, so
+// a type that overrides Session passes its own session; when it is nil, that
+// Context is asked through Value too.
+func invocationSession(ctx Context) session.Session {
+	if _, ours := ctx.(adkcontext.Source); ours {
+		if s, ok := ctx.Value(invocationSessionKey{}).(session.Session); ok {
+			return s
+		}
+	}
+	if s := ctx.Session(); s != nil {
+		return s
+	}
+	s, _ := ctx.Value(invocationSessionKey{}).(session.Session)
+	return s
+}
+
+// invocationSessionKey is the context key under which a commonContext answers
+// with the session of the invocation it wraps. Only this package can name it.
+type invocationSessionKey struct{}
+
+// eventAdder is the method of a Memory that can add events, such as the
+// memory the runner builds over a [memory.EventAdder].
+type eventAdder interface {
+	AddEventsToMemory(ctx context.Context, req *memory.AddEventsRequest) error
+}
+
+// memoryAdder is the method of a Memory that accepts direct writes, such as
+// the memory the runner builds over a [memory.MemoryAdder].
+type memoryAdder interface {
+	AddMemory(ctx context.Context, req *memory.AddMemoryRequest) error
+}
+
+// AddEventsToMemory adds events to ctx's memory service, scoped to the app,
+// user and session of ctx (ctx.AppName, ctx.UserID and ctx.SessionID).
+// customMetadata is passed to the service unchanged; which keys a service
+// reads is up to the service. events and customMetadata are passed on as they
+// are, without copying; nil or empty events are the service's to accept or
+// refuse.
+//
+// It returns an error, without calling any service, when the invocation has no
+// memory service. It returns [memory.ErrAddEventsUnsupported] when the memory
+// service cannot add events (see [memory.EventAdder]).
+// Otherwise it returns the service's error unchanged.
+func AddEventsToMemory(ctx Context, events []*session.Event, customMetadata map[string]any) error {
+	m, ok := memoryService(ctx)
+	if !ok {
+		return errNoMemoryForEvents
+	}
+	adder, ok := m.(eventAdder)
+	if !ok {
+		return memory.ErrAddEventsUnsupported
+	}
+	return adder.AddEventsToMemory(ctx, &memory.AddEventsRequest{
+		AppName:        ctx.AppName(),
+		UserID:         ctx.UserID(),
+		SessionID:      ctx.SessionID(),
+		Events:         events,
+		CustomMetadata: customMetadata,
+	})
+}
+
+// AddMemory writes memories directly to ctx's memory service, scoped to the app
+// and user of ctx (ctx.AppName and ctx.UserID). customMetadata is passed to the
+// service unchanged. memories and customMetadata are passed on as they are,
+// without copying; nil or empty memories are the service's to accept or
+// refuse.
+//
+// It returns an error, without calling any service, when the invocation has no
+// memory service. It returns [memory.ErrAddMemoryUnsupported] when the memory
+// service does not accept direct writes (see [memory.MemoryAdder]); the
+// in-memory service is one of those. Otherwise it
+// returns the service's error unchanged.
+func AddMemory(ctx Context, memories []*memory.Entry, customMetadata map[string]any) error {
+	m, ok := memoryService(ctx)
+	if !ok {
+		return errNoMemoryForEntries
+	}
+	adder, ok := m.(memoryAdder)
+	if !ok {
+		return memory.ErrAddMemoryUnsupported
+	}
+	return adder.AddMemory(ctx, &memory.AddMemoryRequest{
+		AppName:        ctx.AppName(),
+		UserID:         ctx.UserID(),
+		Memories:       memories,
+		CustomMetadata: customMetadata,
+	})
 }

@@ -104,6 +104,12 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 	return workflowinternal.MakeFunctionDeclaration(t.agent)
 }
 
+// unavailableMemory is implemented by the Memory an agent context returns
+// when its invocation has no memory service.
+type unavailableMemory interface {
+	MemoryServiceUnavailable()
+}
+
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
@@ -156,7 +162,9 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	// (src/google/adk/tools/agent_tool.py, AgentTool.run_async, 4e0ac64).
 	memoryService := memory.InMemoryService()
 	if parentMemory := toolCtx.Memory(); parentMemory != nil {
-		memoryService = memoryinternal.NewForwardingService(parentMemory)
+		if _, none := parentMemory.(unavailableMemory); !none {
+			memoryService = memoryinternal.NewForwardingService(parentMemory)
+		}
 	}
 
 	// Run under the caller's app, as adk-python does, so that a session the
