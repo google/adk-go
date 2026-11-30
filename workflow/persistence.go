@@ -756,9 +756,31 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 		if fc == nil || fc.Name != WorkflowInputFunctionCallName || fc.ID != id {
 			continue
 		}
-		if raw, ok := fc.Args["responseSchema"]; ok {
-			if sc, ok := raw.(*jsonschema.Schema); ok {
-				return sc
+		return schemaFromArgs(fc.Args)
+	}
+	return nil
+}
+
+// schemaFromArgs returns the response schema in the arguments of an
+// adk_request_input call: the value of ResponseSchemaArg, or of the key
+// "responseSchema" that released versions wrote. A schema that went through a
+// session service as JSON is a map; one that did not is a *jsonschema.Schema.
+// Nil when there is none or the value is not a schema.
+func schemaFromArgs(args map[string]any) *jsonschema.Schema {
+	for _, key := range []string{ResponseSchemaArg, "responseSchema"} {
+		switch raw := args[key].(type) {
+		case *jsonschema.Schema:
+			if raw != nil {
+				return raw
+			}
+		case map[string]any:
+			b, err := json.Marshal(raw)
+			if err != nil {
+				continue
+			}
+			var sc jsonschema.Schema
+			if json.Unmarshal(b, &sc) == nil {
+				return &sc
 			}
 		}
 	}

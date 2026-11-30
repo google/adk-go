@@ -442,6 +442,48 @@ func TestRenderWorkflowInputPrompt_PayloadFormatting(t *testing.T) {
 	}
 }
 
+// TestRenderWorkflowInputPrompt_SchemaUnderEitherKey checks that the prompt
+// shows a response schema stored under "response_schema" (the key
+// workflow.NewRequestInputEvent writes) or under "responseSchema" (sessions
+// stored by released versions), and that a nil message shows the default
+// prompt.
+//
+// Fails if the reader reads only one of the two keys, or prints a nil
+// message as text.
+func TestRenderWorkflowInputPrompt_SchemaUnderEitherKey(t *testing.T) {
+	tests := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "response_schema",
+			args: map[string]any{"interruptId": "r1", "message": nil, "payload": nil, "response_schema": map[string]any{"type": "string"}},
+			want: "Agent -> Input requested\n  Expected response schema: {\"type\":\"string\"}\n",
+		},
+		{
+			name: "responseSchema",
+			args: map[string]any{"interruptId": "r1", "message": nil, "payload": nil, "responseSchema": map[string]any{"type": "string"}},
+			want: "Agent -> Input requested\n  Expected response schema: {\"type\":\"string\"}\n",
+		},
+		{
+			name: "no schema",
+			args: map[string]any{"interruptId": "r1", "message": nil, "payload": nil, "response_schema": nil, "responseSchema": nil},
+			want: "Agent -> Input requested\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := captureStdout(t, func() {
+				renderWorkflowInputPrompt(tc.args)
+			})
+			if out != tc.want {
+				t.Errorf("renderWorkflowInputPrompt() printed %q, want %q", out, tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderOutput(t *testing.T) {
 	tests := []struct {
 		name string

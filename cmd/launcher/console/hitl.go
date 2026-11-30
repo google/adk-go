@@ -128,7 +128,10 @@ func buildInterruptResponse(p pendingInterrupt, userInput string) *genai.Part {
 
 // renderWorkflowInputPrompt prints the workflow request prompt.
 // Args carry the fields populated by workflow.NewRequestInputEvent:
-// interruptId, message, payload, responseSchema.
+// interruptId, message (nil when empty), payload and the schema under
+// workflow.ResponseSchemaArg. Sessions recorded by earlier adk-go releases
+// hold the schema under "responseSchema", which is read when the first key
+// has no schema.
 func renderWorkflowInputPrompt(args map[string]any) {
 	msg, _ := args["message"].(string)
 	if msg == "" {
@@ -151,7 +154,11 @@ func renderWorkflowInputPrompt(args map[string]any) {
 			fmt.Printf("  Payload: %v\n", payload)
 		}
 	}
-	if schema, ok := args["responseSchema"]; ok && schema != nil {
+	schema, ok := args[workflow.ResponseSchemaArg]
+	if !ok || schema == nil {
+		schema, ok = args["responseSchema"]
+	}
+	if ok && schema != nil {
 		if pretty, err := json.Marshal(schema); err == nil {
 			fmt.Printf("  Expected response schema: %s\n", pretty)
 		}

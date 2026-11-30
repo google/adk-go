@@ -36,6 +36,14 @@ import (
 // other runtime's resume dispatch.
 const WorkflowInputFunctionCallName = "adk_request_input"
 
+// ResponseSchemaArg is the key of the adk_request_input call's arguments that
+// holds the JSON schema the answer must conform to, or nil when the request
+// has none. It is the key the other ADK runtimes write, so a session recorded
+// by one runtime is read by another. Sessions that released versions of adk-go
+// recorded hold the schema under "responseSchema" instead, and every reader
+// of these arguments accepts both.
+const ResponseSchemaArg = "response_schema"
+
 // NewRequestInputEvent constructs a session.Event that asks the
 // surrounding workflow to pause and surface a human-input prompt.
 // A node yields the returned event and then exits its iter.Seq2;
@@ -60,6 +68,12 @@ const WorkflowInputFunctionCallName = "adk_request_input"
 // same session: clients such as the Dev UI track answered requests by
 // this ID and will not re-prompt for one already resolved earlier in
 // the session (see session.RequestInput.InterruptID).
+//
+// The call's arguments are interruptId, message, payload and
+// ResponseSchemaArg, all four always present: message is nil when
+// req.Message is empty, and the schema is nil when req.ResponseSchema is nil.
+// The same arguments are stored in the session, so a schema in them is a
+// *jsonschema.Schema until a session service encodes it, and a map after.
 //
 // Example:
 //
@@ -93,11 +107,17 @@ func NewRequestInputEvent(ctx agent.InvocationContext, req session.RequestInput)
 	// from the args alone.
 	args := map[string]any{
 		"interruptId": req.InterruptID,
-		"message":     req.Message,
+		"message":     nil,
 		"payload":     req.Payload,
 	}
+	if req.Message != "" {
+		args["message"] = req.Message
+	}
+	// The key is always present, and nil without a schema. A nil
+	// *jsonschema.Schema in an any is not nil, so it is spelled out.
+	args[ResponseSchemaArg] = nil
 	if req.ResponseSchema != nil {
-		args["responseSchema"] = req.ResponseSchema
+		args[ResponseSchemaArg] = req.ResponseSchema
 	}
 	ev.LLMResponse = model.LLMResponse{
 		Content: &genai.Content{
