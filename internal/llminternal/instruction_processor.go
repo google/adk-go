@@ -82,51 +82,52 @@ var placeholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
 // brace of a run, so a match is never preceded by {.
 const literalPlaceholderPrefixes = `$\`
 
+// appendInstructions appends the agent's instruction to the system
+// instruction. An instruction that resolves to "", from a provider or from a
+// template of optional placeholders, adds nothing, not even a separator.
 func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
+	var instruction string
 	if agentState.InstructionProvider != nil {
-		instruction, err := agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
+		var err error
+		instruction, err = agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to evaluate instruction provider: %w", err)
 		}
-
-		utils.AppendInstructions(req, instruction)
+	} else if agentState.Instruction != "" {
+		var err error
+		instruction, err = InjectSessionState(ctx, agentState.Instruction)
+		if err != nil {
+			return fmt.Errorf("failed to inject session state into instruction: %w", err)
+		}
+	}
+	if instruction == "" {
 		return nil
 	}
-
-	if agentState.Instruction == "" {
-		return nil
-	}
-
-	inst, err := InjectSessionState(ctx, agentState.Instruction)
-	if err != nil {
-		return fmt.Errorf("failed to inject session state into instruction: %w", err)
-	}
-
-	utils.AppendInstructions(req, inst)
+	utils.AppendInstructions(req, instruction)
 	return nil
 }
 
+// appendGlobalInstructions appends the root agent's global instruction to the
+// system instruction. A global instruction that resolves to "" adds nothing.
 func appendGlobalInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
+	var instruction string
 	if agentState.GlobalInstructionProvider != nil {
-		instruction, err := agentState.GlobalInstructionProvider(icontext.NewReadonlyContext(ctx))
+		var err error
+		instruction, err = agentState.GlobalInstructionProvider(icontext.NewReadonlyContext(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to evaluate global instruction provider: %w", err)
 		}
-
-		utils.AppendInstructions(req, instruction)
+	} else if agentState.GlobalInstruction != "" {
+		var err error
+		instruction, err = InjectSessionState(ctx, agentState.GlobalInstruction)
+		if err != nil {
+			return fmt.Errorf("failed to inject session state into global instruction: %w", err)
+		}
+	}
+	if instruction == "" {
 		return nil
 	}
-
-	if agentState.GlobalInstruction == "" {
-		return nil
-	}
-
-	inst, err := InjectSessionState(ctx, agentState.GlobalInstruction)
-	if err != nil {
-		return fmt.Errorf("failed to inject session state into global instruction: %w", err)
-	}
-
-	utils.AppendInstructions(req, inst)
+	utils.AppendInstructions(req, instruction)
 	return nil
 }
 

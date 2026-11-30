@@ -119,13 +119,35 @@ func Must[T agent.Agent](a T, err error) T {
 	return a
 }
 
-// AppendInstructions appends instructions to the [genai.GenerateContentConfig.SystemInstruction] system instruction.
+// AppendInstructions appends the non-empty instructions, joined with "\n\n",
+// to r.Config.SystemInstruction. The text goes into the last part when that
+// part holds text, and into a new part otherwise.
+//
+// Empty strings are skipped. When every instruction is empty, no
+// SystemInstruction and no empty part is created; only the "\n\n" separator
+// is added to a last part that holds text. A nil r is left unchanged.
 func AppendInstructions(r *model.LLMRequest, instructions ...string) {
-	if len(instructions) == 0 {
+	if r == nil || len(instructions) == 0 {
 		return
 	}
 
-	inst := strings.Join(instructions, "\n\n")
+	nonEmpty := make([]string, 0, len(instructions))
+	for _, s := range instructions {
+		if s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+
+	if len(nonEmpty) == 0 {
+		if r.Config != nil && r.Config.SystemInstruction != nil && len(r.Config.SystemInstruction.Parts) > 0 {
+			if last := r.Config.SystemInstruction.Parts[len(r.Config.SystemInstruction.Parts)-1]; last != nil && last.Text != "" {
+				last.Text += "\n\n"
+			}
+		}
+		return
+	}
+
+	inst := strings.Join(nonEmpty, "\n\n")
 
 	if r.Config == nil {
 		r.Config = &genai.GenerateContentConfig{}
@@ -135,9 +157,11 @@ func AppendInstructions(r *model.LLMRequest, instructions ...string) {
 		r.Config.SystemInstruction = genai.NewContentFromText(inst, genai.RoleUser)
 		return
 	}
-	if len(r.Config.SystemInstruction.Parts) > 0 && r.Config.SystemInstruction.Parts[len(r.Config.SystemInstruction.Parts)-1].Text != "" {
-		r.Config.SystemInstruction.Parts[len(r.Config.SystemInstruction.Parts)-1].Text += "\n\n" + inst
-		return
+	if len(r.Config.SystemInstruction.Parts) > 0 {
+		if last := r.Config.SystemInstruction.Parts[len(r.Config.SystemInstruction.Parts)-1]; last != nil && last.Text != "" {
+			last.Text += "\n\n" + inst
+			return
+		}
 	}
 	r.Config.SystemInstruction.Parts = append(r.Config.SystemInstruction.Parts, genai.NewPartFromText(inst))
 }
