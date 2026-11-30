@@ -68,6 +68,7 @@ import (
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 
 	"google.golang.org/adk/v2/internal/sessionutils"
 	"google.golang.org/adk/v2/platform"
@@ -85,15 +86,35 @@ type databaseService struct {
 // It requires a [gorm.Dialector] to specify the database connection and
 // accepts optional [gorm.Option] values for further GORM configuration.
 //
+// GORM's log output is discarded unless opts set a logger: a [*gorm.Config]
+// whose Logger is non-nil, or an option that sets it. GORM's default logger
+// would write statements, with the state and event content they carry, to
+// standard output.
+//
 // It returns the new [session.Service] or an error if the database connection
 // [gorm.Open] fails. The service does not create its tables. See [AutoMigrate].
 func NewSessionService(dialector gorm.Dialector, opts ...gorm.Option) (session.Service, error) {
-	db, err := gorm.Open(dialector, opts...)
+	db, err := gorm.Open(dialector, append(slices.Clip(opts), discardLogs{})...)
 	if err != nil {
 		return nil, fmt.Errorf("error creating database session service: %w", err)
 	}
 	return &databaseService{db: db}, nil
 }
+
+// discardLogs is a [gorm.Option] that sets [logger.Discard] as the logger
+// when no other option has set one. gorm.Open applies every *gorm.Config
+// before any other option, so discardLogs sees a logger a caller's
+// *gorm.Config sets.
+type discardLogs struct{}
+
+func (discardLogs) Apply(c *gorm.Config) error {
+	if c.Logger == nil {
+		c.Logger = logger.Discard
+	}
+	return nil
+}
+
+func (discardLogs) AfterInitialize(*gorm.DB) error { return nil }
 
 // NewSessionServiceFromDB creates a new [session.Service] implementation using
 // an existing [*gorm.DB] connection. This is useful when the application
