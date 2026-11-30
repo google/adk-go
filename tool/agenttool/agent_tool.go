@@ -107,6 +107,13 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
+//
+// Events of the sub-agent that carry an ErrorMessage or ErrorCode do not stop
+// the nested run. When the sub-agent leaves text, the text is the result.
+// When it leaves none, its latest ErrorMessage is the result, under "result"
+// and with a nil error, so the calling model sees why the sub-agent failed. A
+// sub-agent that left neither text nor an ErrorMessage but an ErrorCode fails
+// the call with an error naming the code.
 func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	margs, ok := args.(map[string]any)
 	if !ok {
@@ -224,6 +231,10 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	})
 
 	var lastEvent *session.Event
+	// The latest non-empty ErrorMessage of the nested run, and the latest
+	// ErrorCode of an event without one. They become the result, or the
+	// error, only when the sub-agent leaves no text.
+	var lastErrorMessage, lastErrorCode string
 	// Long-running calls that are never answered before the run ends (e.g. a
 	// tool confirmation) leave the sub-agent paused. Its session is discarded,
 	// so the pause can never be resumed.
@@ -232,8 +243,10 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		if err != nil {
 			return nil, fmt.Errorf("error during execution of sub-agent %s: %w", t.agent.Name(), err)
 		}
-		if event.ErrorCode != "" || event.ErrorMessage != "" {
-			return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), event.ErrorCode, event.ErrorMessage)
+		if event.ErrorMessage != "" {
+			lastErrorMessage = event.ErrorMessage
+		} else if event.ErrorCode != "" {
+			lastErrorCode = event.ErrorCode
 		}
 		// Partial chunks carry IDs the flow never acts on; a streamed call
 		// gets its final ID only on the aggregated event.
@@ -260,7 +273,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	if lastEvent == nil {
-		return map[string]any{"result": ""}, nil
+		return t.noTextResult(lastErrorMessage, lastErrorCode)
 	}
 
 	var outputSchema *genai.Schema
@@ -302,7 +315,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	// validates the empty text against the schema when the reply has parts,
 	// and raises.
 	if len(textParts) == 0 {
-		return map[string]any{"result": ""}, nil
+		return t.noTextResult(lastErrorMessage, lastErrorCode)
 	}
 	if outputSchema != nil {
 		// Reassemble JSON fragments from answer text, the way LlmAgent
@@ -311,7 +324,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		// to parse.
 		joined := strings.Join(textParts, "")
 		if strings.TrimSpace(joined) == "" {
-			return map[string]any{"result": ""}, nil
+			return t.noTextResult(lastErrorMessage, lastErrorCode)
 		}
 		parsedOutput, err := utils.ValidateOutputSchema(joined, outputSchema)
 		if err != nil {
@@ -321,6 +334,16 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	return map[string]any{"result": strings.Join(textParts, "\n")}, nil
+}
+
+// noTextResult is the result of a nested run that left no text: its latest
+// ErrorMessage under "result", which is "" when the run had no error, or an
+// error when the run reported a failure only by an ErrorCode.
+func (t *agentTool) noTextResult(lastErrorMessage, lastErrorCode string) (map[string]any, error) {
+	if lastErrorMessage == "" && lastErrorCode != "" {
+		return nil, fmt.Errorf("error from sub-agent %q (code: %q, message: %q)", t.agent.Name(), lastErrorCode, "")
+	}
+	return map[string]any{"result": lastErrorMessage}, nil
 }
 
 // ProcessRequest adds the agent tool's function declaration to the LLM request.
