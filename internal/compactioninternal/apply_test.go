@@ -1158,3 +1158,572 @@ func TestSelectionSkipsASubsumedRecordItsHolesDoNotCover(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoverCompactedFunctionCallsSkipsEmptyIDs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil slice", func(t *testing.T) {
+		t.Parallel()
+		if got := Apply(nil); got != nil {
+			t.Errorf("Apply(nil) = %v, want nil", got)
+		}
+	})
+
+	mixedCall := newEvent("call", "inv1", 3, "model",
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "lr-1", Name: "job"}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "", Name: "legacy"}},
+	)
+	mixedCall.LongRunningToolIDs = []string{"lr-1"}
+
+	emptyBeforeNamedSiblings := newEvent("call", "inv1", 3, "model",
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "", Name: "legacy"}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "lr-1", Name: "job"}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "sib-1", Name: "tool_sib-1"}},
+	)
+	emptyBeforeNamedSiblings.LongRunningToolIDs = []string{"lr-1", "sib-1"}
+
+	idlessCall := newEvent("idlessCall", "inv1", 2, "model",
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "", Name: "legacy"}},
+	)
+	idlessCall.LongRunningToolIDs = []string{""}
+
+	nilElemCall := callEvent("call", "inv1", 2, "lr-1")
+	nilElemCall.LongRunningToolIDs = []string{"lr-1"}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "recovered call with empty-ID sibling ignores compacted empty-ID response",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start job"),
+				newEvent("idlessResp", "inv1", 2, "user",
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "", Name: "legacy", Response: map[string]any{"result": "unrelated"}}},
+				),
+				mixedCall,
+				responseEvent("ph1", "inv1", 4, "lr-1"),
+				compactionEvent("s1", 5, 1, 4, "summary"),
+				responseEvent("done1", "inv2", 6, "lr-1"),
+			},
+			want: []string{"s1", "call", "done1"},
+		},
+		{
+			name: "empty-ID call before named siblings skips empty-ID response and recovers named sibling",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start jobs"),
+				newEvent("idlessResp", "inv1", 2, "user",
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "", Name: "legacy", Response: map[string]any{"result": "unrelated"}}},
+				),
+				emptyBeforeNamedSiblings,
+				responseEvent("ph1", "inv1", 4, "lr-1"),
+				responseEvent("doneSib1", "inv1", 5, "sib-1"),
+				compactionEvent("s1", 6, 1, 5, "summary"),
+				responseEvent("done1", "inv2", 7, "lr-1"),
+			},
+			want: []string{"s1", "call", "doneSib1", "done1"},
+		},
+		{
+			name: "surviving empty-ID response does not recover empty-ID long-running call",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				idlessCall,
+				compactionEvent("s1", 3, 1, 2, "summary"),
+				newEvent("survivingEmptyResp", "inv2", 4, "user",
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "", Name: "legacy", Response: map[string]any{"result": "done"}}},
+				),
+			},
+			want: []string{"s1", "survivingEmptyResp"},
+		},
+		{
+			name: "nil slice and nil elements during recovery",
+			events: []*session.Event{
+				nil,
+				textEvent("a", "inv1", 1, "start"),
+				nilElemCall,
+				nil,
+				responseEvent("ph1", "inv1", 3, "lr-1"),
+				compactionEvent("s1", 5, 1, 3, "summary"),
+				nil,
+				responseEvent("done1", "inv2", 6, "lr-1"),
+			},
+			want: []string{"s1", "call", "done1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ids(Apply(tc.events))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRecoverCompactedFunctionCallsDeduplicatesSharedSiblingResponse(t *testing.T) {
+	t.Parallel()
+
+	call := multiCallEvent("call", "inv1", 2, "c1", "c2", "c3")
+	call.LongRunningToolIDs = []string{"c1", "c2", "c3"}
+
+	ph := newEvent("ph", "inv1", 3, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "tool_c1", Response: map[string]any{"status": "pending"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "tool_c2", Response: map[string]any{"status": "pending"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c3", Name: "tool_c3", Response: map[string]any{"status": "pending"}}},
+	)
+	sharedDone23 := newEvent("sharedDone23", "inv1", 4, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "tool_c2", Response: map[string]any{"result": "done2"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c3", Name: "tool_c3", Response: map[string]any{"result": "done3"}}},
+	)
+	sharedTieA := newEvent("sharedTieA", "inv1", 4, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "tool_c2", Response: map[string]any{"result": "tieA2"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c3", Name: "tool_c3", Response: map[string]any{"result": "tieA3"}}},
+	)
+	sharedTieB := newEvent("sharedTieB", "inv1", 4, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "tool_c2", Response: map[string]any{"result": "tieB2"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c3", Name: "tool_c3", Response: map[string]any{"result": "tieB3"}}},
+	)
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "shared final sibling response injected once over placeholder",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start all three"),
+				call,
+				ph,
+				sharedDone23,
+				compactionEvent("s1", 6, 1, 4, "summary"),
+				responseEvent("done1", "inv2", 7, "c1"),
+			},
+			want: []string{"s1", "call", "sharedDone23", "done1"},
+		},
+		{
+			name: "equal-timestamp sibling responses keep later source order",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start all three"),
+				call,
+				ph,
+				sharedTieA,
+				sharedTieB,
+				compactionEvent("s1", 6, 1, 4, "summary"),
+				responseEvent("done1", "inv2", 7, "c1"),
+			},
+			want: []string{"s1", "call", "sharedTieB", "done1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := ids(Apply(tc.events))
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRecoverCompactedFunctionCallsReinjectsSharedCallEventOnce(t *testing.T) {
+	t.Parallel()
+
+	call := multiCallEvent("call", "inv1", 2, "c1", "c2")
+	call.LongRunningToolIDs = []string{"c1", "c2"}
+	stored := compactionEvent("s1", 5, 1, 4, "summary")
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "start both"),
+		call,
+		responseEvent("ph1", "inv1", 3, "c1"),
+		responseEvent("ph2", "inv1", 4, "c2"),
+		stored,
+		responseEvent("done1", "inv2", 6, "c1"),
+		responseEvent("done2", "inv3", 7, "c2"),
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	results := make(chan []string, workers)
+	for range workers {
+		go func() {
+			<-start
+			results <- ids(Apply(events))
+		}()
+	}
+	close(start)
+
+	want := []string{"s1", "call", "done1", "done2"}
+	for i := range workers {
+		got := <-results
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("worker %d Apply() mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+	if stored.Author != "user" {
+		t.Errorf("stored.Author = %q, want %q", stored.Author, "user")
+	}
+	if stored.LLMResponse.Content != nil {
+		t.Errorf("stored.LLMResponse.Content = %v, want nil", stored.LLMResponse.Content)
+	}
+}
+
+func TestApplyCombinedCallAndResponseDoesNotBindToItself(t *testing.T) {
+	t.Parallel()
+
+	// An event's responses answer calls from earlier events, so a call in the
+	// same event never owns them.
+	compactedCombined := newEvent("combined", "inv1", 2, "model",
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "lr", Name: "tool_lr"}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "x", Name: "tool_x"}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "x", Name: "tool_x", Response: map[string]any{"result": "ok"}}},
+	)
+	compactedCombined.LongRunningToolIDs = []string{"lr"}
+
+	earlierCall := callEvent("earlierCall", "inv1", 2, "x")
+	earlierCall.LongRunningToolIDs = []string{"x"}
+	survivingCombined := callAndResponseEvent("combined", "inv2", 6, "x")
+	survivingCombined.LongRunningToolIDs = []string{"x"}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		want   []string
+	}{
+		{
+			name: "compacted_combined_event_is_not_reinjected_as_its_own_sibling",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				compactedCombined,
+				responseEvent("phLR", "inv1", 3, "lr"),
+				compactionEvent("s1", 5, 1, 3, "summary"),
+				responseEvent("doneLR", "inv2", 6, "lr"),
+			},
+			want: []string{"s1", "combined", "doneLR"},
+		},
+		{
+			name: "surviving_combined_event_recovers_earlier_compacted_call_with_same_id",
+			events: []*session.Event{
+				textEvent("a", "inv1", 1, "start"),
+				earlierCall,
+				responseEvent("ph", "inv1", 3, "x"),
+				compactionEvent("s1", 5, 1, 3, "summary"),
+				survivingCombined,
+			},
+			want: []string{"s1", "earlierCall", "combined"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if diff := cmp.Diff(tc.want, ids(Apply(tc.events))); diff != "" {
+				t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestApplyLaterNonLongRunningCallShadowsCompactedLongRunningCall(t *testing.T) {
+	t.Parallel()
+
+	// The surviving response answers the later ordinary call, not the older
+	// long-running call that reused its ID, so nothing is recovered.
+	oldLR := callEvent("oldLR", "inv1", 2, "shared")
+	oldLR.LongRunningToolIDs = []string{"shared"}
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "start"),
+		oldLR,
+		responseEvent("oldDone", "inv1", 3, "shared"),
+		callEvent("laterSync", "inv2", 4, "shared"),
+		compactionEvent("s1", 5, 1, 4, "summary"),
+		responseEvent("orphanResp", "inv2", 6, "shared"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "orphanResp"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyRecoversMultipleCompactedOccurrencesOfSameID(t *testing.T) {
+	t.Parallel()
+
+	// Two long-running calls reuse one ID across two compactions. Each
+	// surviving response recovers the call it answers.
+	call1 := callEvent("call1", "inv1", 1, "shared")
+	call1.LongRunningToolIDs = []string{"shared"}
+	call2 := callEvent("call2", "inv3", 5, "shared")
+	call2.LongRunningToolIDs = []string{"shared"}
+
+	events := []*session.Event{
+		call1,
+		responseEvent("ph1", "inv1", 2, "shared"),
+		compactionEvent("s1", 3, 1, 2, "sum1"),
+		responseEvent("done1", "inv2", 4, "shared"),
+		call2,
+		responseEvent("ph2", "inv3", 6, "shared"),
+		compactionEvent("s2", 7, 5, 6, "sum2"),
+		responseEvent("done2", "inv4", 8, "shared"),
+	}
+
+	got := Apply(events)
+	if diff := cmp.Diff([]string{"s1", "call1", "done1", "s2", "call2", "done2"}, ids(got)); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{"call1", "ph1", "s1", "done1", "call2", "ph2", "s2", "done2"}, ids(events)); diff != "" {
+		t.Errorf("Apply() modified its input (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyMultiPartResponseRecoversDistinctCallsInPartOrder(t *testing.T) {
+	t.Parallel()
+
+	// One surviving event answers two compacted calls. Both come back before
+	// it, in the order of its response parts.
+	call1 := callEvent("call1", "inv1", 2, "c1")
+	call1.LongRunningToolIDs = []string{"c1"}
+	call2 := callEvent("call2", "inv2", 4, "c2")
+	call2.LongRunningToolIDs = []string{"c2"}
+	bothDone := newEvent("bothDone", "inv3", 7, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c2", Name: "tool_c2", Response: map[string]any{"result": "ok"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "tool_c1", Response: map[string]any{"result": "ok"}}},
+	)
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "start"),
+		call1,
+		responseEvent("ph1", "inv1", 3, "c1"),
+		call2,
+		responseEvent("ph2", "inv2", 5, "c2"),
+		compactionEvent("s1", 6, 1, 5, "summary"),
+		bothDone,
+	}
+
+	if diff := cmp.Diff([]string{"s1", "call2", "call1", "bothDone"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyLeavesSurvivingLongRunningCallUnchanged(t *testing.T) {
+	t.Parallel()
+
+	// The long-running call is still in the prompt, so it must not be added a
+	// second time.
+	call := callEvent("call", "inv2", 4, "lr1")
+	call.LongRunningToolIDs = []string{"lr1"}
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		modelTextEvent("b", "inv1", 2, "a1"),
+		compactionEvent("s1", 3, 1, 2, "summary"),
+		call,
+		responseEvent("done", "inv2", 5, "lr1"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "call", "done"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyRecoversCompactedSiblingsInCallPartOrder(t *testing.T) {
+	t.Parallel()
+
+	// The sibling responses arrived in reverse order; they come back in the
+	// order of the recovered event's call parts.
+	call := multiCallEvent("call", "inv1", 1, "lr1", "sibA", "sibB")
+	call.LongRunningToolIDs = []string{"lr1"}
+
+	events := []*session.Event{
+		call,
+		responseEvent("phLR", "inv1", 2, "lr1"),
+		responseEvent("doneSibB", "inv1", 3, "sibB"),
+		responseEvent("doneSibA", "inv1", 4, "sibA"),
+		compactionEvent("s1", 5, 1, 4, "summary"),
+		responseEvent("doneLR", "inv2", 6, "lr1"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "call", "doneSibA", "doneSibB", "doneLR"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplySiblingRecoveryKeepsHigherTimestampOverLaterArrival(t *testing.T) {
+	t.Parallel()
+
+	// A sibling response stored later but stamped earlier, as with clock skew
+	// between writers, does not replace the newer one.
+	call := multiCallEvent("call", "inv1", 1, "lr1", "c2")
+	call.LongRunningToolIDs = []string{"lr1", "c2"}
+
+	events := []*session.Event{
+		call,
+		responseEvent("ph1", "inv1", 2, "lr1"),
+		responseEvent("newer", "inv1", 4, "c2"),
+		responseEvent("older", "inv1", 3, "c2"),
+		compactionEvent("s1", 5, 1, 4, "summary"),
+		responseEvent("done1", "inv2", 6, "lr1"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "call", "newer", "done1"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyDeduplicatesSharedSiblingResponseAcrossRecoveredCalls(t *testing.T) {
+	t.Parallel()
+
+	// One compacted event answers a sibling of each of two recovered calls. It
+	// is re-injected once, after the first call that needs it.
+	call1 := multiCallEvent("call1", "inv1", 1, "lr1", "sib1")
+	call1.LongRunningToolIDs = []string{"lr1"}
+	call2 := multiCallEvent("call2", "inv1", 2, "lr2", "sib2")
+	call2.LongRunningToolIDs = []string{"lr2"}
+	sharedSib := newEvent("sharedSib", "inv1", 4, "user",
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "sib1", Name: "tool_sib1", Response: map[string]any{"result": "ok"}}},
+		&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "sib2", Name: "tool_sib2", Response: map[string]any{"result": "ok"}}},
+	)
+
+	events := []*session.Event{
+		call1,
+		call2,
+		responseEvent("ph1", "inv1", 3, "lr1"),
+		responseEvent("ph2", "inv1", 3, "lr2"),
+		sharedSib,
+		compactionEvent("s1", 5, 1, 4, "summary"),
+		responseEvent("done1", "inv2", 6, "lr1"),
+		responseEvent("done2", "inv3", 7, "lr2"),
+	}
+
+	want := []string{"s1", "call1", "sharedSib", "done1", "call2", "done2"}
+	if diff := cmp.Diff(want, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyRecoversDistinctSiblingResponsesAcrossReusedSiblingIDs(t *testing.T) {
+	t.Parallel()
+
+	// Two parallel calls in separate compactions reuse the sibling ID "sib".
+	// Each recovered call gets back the response to its own sibling call.
+	call1 := multiCallEvent("call1", "inv1", 1, "lr1", "sib")
+	call1.LongRunningToolIDs = []string{"lr1"}
+	call2 := multiCallEvent("call2", "inv3", 6, "lr2", "sib")
+	call2.LongRunningToolIDs = []string{"lr2"}
+
+	events := []*session.Event{
+		call1,
+		responseEvent("ph1", "inv1", 2, "lr1"),
+		responseEvent("sibRes1", "inv1", 3, "sib"),
+		compactionEvent("s1", 4, 1, 3, "sum1"),
+		responseEvent("done1", "inv2", 5, "lr1"),
+		call2,
+		responseEvent("ph2", "inv3", 7, "lr2"),
+		responseEvent("sibRes2", "inv3", 8, "sib"),
+		compactionEvent("s2", 9, 6, 8, "sum2"),
+		responseEvent("done2", "inv4", 10, "lr2"),
+	}
+
+	want := []string{"s1", "call1", "sibRes1", "done1", "s2", "call2", "sibRes2", "done2"}
+	if diff := cmp.Diff(want, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplySkipsSurvivingSiblingResponseOnRecoveredParallelCall(t *testing.T) {
+	t.Parallel()
+
+	// The sibling's own response is still in the prompt, so recovering the
+	// parallel call does not add it again.
+	call := multiCallEvent("call", "inv1", 1, "lr1", "sib")
+	call.LongRunningToolIDs = []string{"lr1"}
+
+	events := []*session.Event{
+		call,
+		responseEvent("ph1", "inv1", 2, "lr1"),
+		compactionEvent("s1", 4, 1, 2, "summary"),
+		responseEvent("survivingSib", "inv1", 3, "sib"),
+		responseEvent("done1", "inv2", 5, "lr1"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "survivingSib", "call", "done1"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyIgnoresUnmatchedResponseAndUnansweredSibling(t *testing.T) {
+	t.Parallel()
+
+	// A response with no earlier call stays where it is, and a sibling call
+	// that was never answered gets no response.
+	call := multiCallEvent("call", "inv1", 1, "lr1", "unansweredSib")
+	call.LongRunningToolIDs = []string{"lr1"}
+
+	events := []*session.Event{
+		call,
+		responseEvent("ph1", "inv1", 2, "lr1"),
+		compactionEvent("s1", 3, 1, 2, "summary"),
+		responseEvent("unmatched", "inv2", 4, "neverCalled"),
+		responseEvent("done1", "inv2", 5, "lr1"),
+	}
+
+	if diff := cmp.Diff([]string{"s1", "unmatched", "call", "done1"}, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplyRecoversCompactedCallWhenOlderSameIDCallSurvived(t *testing.T) {
+	t.Parallel()
+
+	// An older long-running call with ID "shared" and its response survive;
+	// a later call that reuses the ID is compacted with its placeholder, and
+	// its final response survives. The compacted later call is still recovered.
+	oldCall := callEvent("oldCall", "old", 1, "shared")
+	oldCall.LongRunningToolIDs = []string{"shared"}
+	curCall := callEvent("curCall", "cur", 3, "shared")
+	curCall.LongRunningToolIDs = []string{"shared"}
+
+	events := []*session.Event{
+		oldCall,
+		responseEvent("oldResp", "old", 2, "shared"),
+		curCall,
+		responseEvent("ph", "cur", 4, "shared"),
+		compactionEvent("s1", 5, 3, 4, "summary"),
+		responseEvent("done", "cur", 6, "shared"),
+	}
+
+	want := []string{"oldCall", "oldResp", "s1", "curCall", "done"}
+	if diff := cmp.Diff(want, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestApplySkipsSiblingReinjectionWhenOlderSiblingResponseSurvived(t *testing.T) {
+	t.Parallel()
+
+	// A sibling occurrence has an older response that survived via ExcludedEvents
+	// and a newer response that was compacted. Because one response for that
+	// occurrence already survived in the prompt, the compacted newer one is not
+	// re-injected.
+	call := multiCallEvent("call", "inv1", 1, "lr1", "sib")
+	call.LongRunningToolIDs = []string{"lr1", "sib"}
+
+	events := []*session.Event{
+		call,
+		responseEvent("phLR", "inv1", 2, "lr1"),
+		responseEvent("sibPh", "inv1", 3, "sib"),
+		responseEvent("sibFinal", "inv1", 4, "sib"),
+		compactionEvent("s1", 5, 1, 4, "summary", session.EventRef{InvocationID: "inv1", Timestamp: at(3)}),
+		responseEvent("doneLR", "inv2", 6, "lr1"),
+	}
+
+	want := []string{"s1", "call", "sibPh", "doneLR"}
+	if diff := cmp.Diff(want, ids(Apply(events))); diff != "" {
+		t.Errorf("Apply() mismatch (-want +got):\n%s", diff)
+	}
+}

@@ -168,6 +168,8 @@ func substituteSummaries(events []*session.Event) []*session.Event {
 		if isCovered(i, ev, kept) {
 			continue
 		}
+		// The surviving event keeps its pointer: recoverCompactedFunctionCalls
+		// matches events against the original list by identity.
 		out = append(out, ev)
 	}
 	return out
@@ -220,12 +222,22 @@ func coveredBy(i int, ev *session.Event, k keptRange) bool {
 // resume as a later event that no summary covers. That surviving response would
 // be orphaned, which breaks the call/response pairing prompt assembly requires.
 //
-// For each orphaned response the original call event is restored from
-// sourceEvents (the pre-substitution list) and inserted just before the first
-// surviving response referencing it. The whole call event comes back so
-// parallel calls stay intact, and for every sibling call in it whose response
-// was also compacted away, the freshest response is re-injected too, so the
-// sibling does not surface as a phantom pending call.
+// A response belongs to the call event that issued the latest call with its ID
+// among the events before it in sourceEvents (the pre-substitution list).
+// Call IDs can be reused across invocations, so ownership is decided per call
+// occurrence, an event and a call ID together, and never by the ID alone. A
+// response with an empty ID, or with no earlier call with its ID, has no owner
+// and is left where it is.
+//
+// When the owner of a surviving response is missing from events, the owner is
+// restored and inserted just before the first surviving response it owns, in
+// response-part order within one event. An owner that is still present, or was
+// restored already, is never added again. The whole call event comes back so
+// parallel calls stay intact, and for every sibling call in it whose own
+// responses were all compacted away, the freshest of them (latest Timestamp;
+// on a tie, the later one in sourceEvents) is re-injected after it, so the
+// sibling does not surface as a phantom pending call. A response event is
+// re-injected as a sibling at most once, even when it answers several siblings.
 //
 // Only long-running calls are recovered, and that is the only shape this can
 // legitimately arise in. longestSelfContainedPrefix guarantees the summarized
@@ -233,7 +245,8 @@ func coveredBy(i int, ev *session.Event, k keptRange) bool {
 // The one way a response outlives its call is a second response for the same
 // call ID arriving after the window, which is exactly the long-running pattern:
 // a placeholder response closes the pair, the pair is compacted, and the real
-// result lands later.
+// result lands later. The check applies to the owner: a later ordinary call
+// that reuses a long-running call's ID owns the responses that follow it.
 //
 // An unmatched response with no long-running call is a genuine inconsistency,
 // and it is left alone rather than guessed at. Recovering it would invent a call
@@ -245,89 +258,126 @@ func coveredBy(i int, ev *session.Event, k keptRange) bool {
 // response it cannot pair with a call. So a mid-history orphan disappears from
 // the prompt silently rather than loudly. If that ever needs to be made loud,
 // the fix belongs in those two functions, not here.
+//
+// Events are matched by pointer: every surviving raw event in events must be
+// the same *session.Event as in sourceEvents, which substituteSummaries
+// guarantees. A copied event matches nothing and is not recovered. events is
+// returned as is when nothing is re-injected; neither slice nor any event in
+// them is modified.
 func recoverCompactedFunctionCalls(events, sourceEvents []*session.Event) []*session.Event {
-	presentCalls := make(map[string]struct{})
-	presentResponses := make(map[string]struct{})
-	for _, ev := range events {
-		for _, call := range utils.FunctionCalls(utils.Content(ev)) {
-			presentCalls[call.ID] = struct{}{}
-		}
-		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			presentResponses[resp.ID] = struct{}{}
-		}
-	}
-
-	orphaned := make(map[string]struct{})
-	for id := range presentResponses {
-		if _, ok := presentCalls[id]; !ok && id != "" {
-			orphaned[id] = struct{}{}
-		}
-	}
-	if len(orphaned) == 0 {
+	if !slices.ContainsFunc(events, func(ev *session.Event) bool {
+		return len(utils.FunctionResponses(utils.Content(ev))) > 0
+	}) {
 		return events
 	}
-
-	// The long-running call events matching the orphaned responses.
-	callEventByID := make(map[string]*session.Event)
-	for _, ev := range sourceEvents {
-		for _, call := range utils.FunctionCalls(utils.Content(ev)) {
-			if _, ok := orphaned[call.ID]; !ok {
-				continue
-			}
-			if _, ok := callEventByID[call.ID]; ok {
-				continue
-			}
-			if slices.Contains(ev.LongRunningToolIDs, call.ID) {
-				callEventByID[call.ID] = ev
-			}
-		}
+	present := make(map[*session.Event]struct{}, len(events))
+	for _, ev := range events {
+		present[ev] = struct{}{}
 	}
-	if len(callEventByID) == 0 {
-		return events
-	}
+	own := scanCallOwnership(sourceEvents, present)
 
-	// Freshest response event per call ID, so a re-injected sibling carries its
-	// final result rather than an intermediate placeholder.
-	finalResponseByID := make(map[string]*session.Event)
-	for _, ev := range sourceEvents {
-		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			if prev, ok := finalResponseByID[resp.ID]; !ok || !ev.Timestamp.Before(prev.Timestamp) {
-				finalResponseByID[resp.ID] = ev
-			}
-		}
-	}
-
-	result := make([]*session.Event, 0, len(events)+len(callEventByID))
-	reinjected := make(map[string]struct{})
+	result := make([]*session.Event, 0, len(events))
+	reinjectedCalls := make(map[*session.Event]struct{})
+	reinjectedResponses := make(map[*session.Event]struct{})
 	for _, ev := range events {
 		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
-			callEvent, ok := callEventByID[resp.ID]
-			if !ok {
+			callEv, ok := own.owner[eventCallKey{ev: ev, id: resp.ID}]
+			if !ok || !slices.Contains(callEv.LongRunningToolIDs, resp.ID) {
 				continue
 			}
-			if _, done := reinjected[resp.ID]; done {
+			_, isPresent := present[callEv]
+			_, done := reinjectedCalls[callEv]
+			if isPresent || done {
 				continue
 			}
-
-			result = append(result, callEvent)
-
-			// Every call in the recovered event is now present, including the
-			// parallel siblings that came along for the ride.
-			var siblings []*session.Event
-			for _, call := range utils.FunctionCalls(utils.Content(callEvent)) {
-				reinjected[call.ID] = struct{}{}
-				if _, present := presentResponses[call.ID]; present {
+			result = append(result, callEv)
+			reinjectedCalls[callEv] = struct{}{}
+			for _, call := range utils.FunctionCalls(utils.Content(callEv)) {
+				occ, ok := own.responses[eventCallKey{ev: callEv, id: call.ID}]
+				if !ok || occ.survived {
 					continue
 				}
-				if sibling, ok := finalResponseByID[call.ID]; ok && !slices.Contains(siblings, sibling) {
-					siblings = append(siblings, sibling)
+				if _, done := reinjectedResponses[occ.freshest]; done {
+					continue
 				}
+				result = append(result, occ.freshest)
+				reinjectedResponses[occ.freshest] = struct{}{}
 			}
-			result = append(result, siblings...)
 		}
 		result = append(result, ev)
 	}
+	if len(reinjectedCalls) == 0 {
+		return events
+	}
 	return result
+}
+
+// eventCallKey names one call ID as seen from one event: the event that issued
+// the call, or the event carrying a response. Call IDs can be reused, so the ID
+// alone does not identify a call.
+type eventCallKey struct {
+	ev *session.Event
+	id string
+}
+
+// occurrenceResponses is what scanCallOwnership learned about the responses
+// owned by one call occurrence.
+type occurrenceResponses struct {
+	// freshest is the owned response event with the latest Timestamp; on a tie,
+	// the later one in stream order. It is never nil in a stored value.
+	freshest *session.Event
+	// survived reports whether some owned response event is still in the
+	// prompt. When false, freshest is a compacted event.
+	survived bool
+}
+
+// callOwnership is the result of one pass over the pre-compaction events.
+type callOwnership struct {
+	// owner maps (surviving response event, call ID) to the call event that
+	// response answers.
+	owner map[eventCallKey]*session.Event
+	// responses maps (call event, call ID) to the responses owned by that call
+	// occurrence.
+	responses map[eventCallKey]occurrenceResponses
+}
+
+// scanCallOwnership resolves, in one pass over sourceEvents, which call event
+// each function response answers: the latest earlier event that issued a call
+// with the response's ID. present holds the surviving events. Empty IDs, nil
+// events and responses with no earlier call are skipped, and the input is not
+// modified.
+func scanCallOwnership(sourceEvents []*session.Event, present map[*session.Event]struct{}) callOwnership {
+	own := callOwnership{
+		owner:     make(map[eventCallKey]*session.Event),
+		responses: make(map[eventCallKey]occurrenceResponses),
+	}
+	latestCall := make(map[string]*session.Event)
+	for _, ev := range sourceEvents {
+		// Responses first: a response answers a call from an earlier event, so a
+		// call in the same event comes after it and must not claim it.
+		for _, resp := range utils.FunctionResponses(utils.Content(ev)) {
+			callEv, ok := latestCall[resp.ID]
+			if !ok {
+				continue
+			}
+			key := eventCallKey{ev: callEv, id: resp.ID}
+			occ := own.responses[key]
+			if _, surviving := present[ev]; surviving {
+				own.owner[eventCallKey{ev: ev, id: resp.ID}] = callEv
+				occ.survived = true
+			}
+			if occ.freshest == nil || !ev.Timestamp.Before(occ.freshest.Timestamp) {
+				occ.freshest = ev
+			}
+			own.responses[key] = occ
+		}
+		for _, call := range utils.FunctionCalls(utils.Content(ev)) {
+			if call.ID != "" {
+				latestCall[call.ID] = ev
+			}
+		}
+	}
+	return own
 }
 
 // RangeRaced reports whether the session gained an event inside summary's range
