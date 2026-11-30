@@ -235,3 +235,33 @@ func TestStreamingHandlerReyieldedFrameworkError(t *testing.T) {
 		t.Fatal("live handler re-yielded a trusted framework error")
 	}
 }
+
+// A handler's own error still matches errors.Is after RunStream. The live text
+// check cannot catch a wrap that keeps Error() but drops Unwrap, since %v would
+// produce the same string.
+func TestStreamingHandlerErrorMatchesErrorsIs(t *testing.T) {
+	type args struct {
+		Value string `json:"value"`
+	}
+	sentinel := errors.New("order 12345 not found")
+	lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"}, func(agent.Context, args) iter.Seq2[string, error] {
+		return func(yield func(string, error) bool) { yield("", sentinel) }
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockAgent{name: "a"}})
+	stream := lookup.(interface {
+		RunStream(agent.Context, any) iter.Seq2[string, error]
+	})
+	var got error
+	for _, err := range stream.RunStream(agent.NewToolContext(ctx, "call_1", &session.EventActions{}, nil), map[string]any{"value": "v"}) {
+		got = err
+	}
+	if !errors.Is(got, sentinel) {
+		t.Fatalf("errors.Is(handler error, sentinel) = false; got %v", got)
+	}
+	if got.Error() != sentinel.Error() {
+		t.Fatalf("handler error text changed: got %q, want %q", got.Error(), sentinel.Error())
+	}
+}
