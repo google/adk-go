@@ -159,6 +159,11 @@ func (c *toolContextWrapper) RequestConfirmation(hint string, payload any) error
 	return c.context.RequestConfirmation(hint, payload)
 }
 
+// mergeArtifactDelta forwards [MergeArtifactDelta] to the wrapped context.
+func (c *toolContextWrapper) mergeArtifactDelta(delta map[string]int64) error {
+	return MergeArtifactDelta(c.context, delta)
+}
+
 // SearchMemory implements [Context].
 func (c *toolContextWrapper) SearchMemory(ctx context.Context, query string) (*memory.SearchResponse, error) {
 	return c.context.SearchMemory(ctx, query)

@@ -168,6 +168,11 @@ func (c *callbackContextWrapper) RequestConfirmation(hint string, payload any) e
 	return fmt.Errorf("RequestConfirmation() is not supported for callback context")
 }
 
+// mergeArtifactDelta forwards [MergeArtifactDelta] to the wrapped context.
+func (c *callbackContextWrapper) mergeArtifactDelta(delta map[string]int64) error {
+	return MergeArtifactDelta(c.context, delta)
+}
+
 // SearchMemory implements [Context].
 func (c *callbackContextWrapper) SearchMemory(ctx context.Context, query string) (*memory.SearchResponse, error) {
 	//  SearchMemory() does not make any sense for a callback context
