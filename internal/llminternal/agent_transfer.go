@@ -20,8 +20,8 @@ import (
 	"iter"
 	"slices"
 	"strings"
+	"text/template"
 
-	"github.com/google/safehtml/template"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -327,7 +327,10 @@ func instructionsForTransferToAgent(ctx agent.InvocationContext, curAgent, paren
 		return "", nil
 	}
 
-	if cur.internal().DisallowTransferToParent {
+	// The parent line names the parent only when it is a transfer target: a
+	// non-LLM parent, or one DisallowTransferToParent excludes, is not offered
+	// in the tool's enum, so the model must not be told to transfer to it.
+	if parent != nil && !slices.ContainsFunc(targets, func(target agent.Agent) bool { return target.Name() == parent.Name() }) {
 		parent = nil
 	}
 
