@@ -150,7 +150,7 @@ func (r *Runner) runNode(
 		return
 	}
 	if opts.yieldUserMessage && userEvent != nil {
-		if !yield(userEvent, nil) {
+		if !yield(withoutTempState(userEvent), nil) {
 			return
 		}
 	}
@@ -230,6 +230,7 @@ func (r *Runner) runNode(
 				yield(nil, fmt.Errorf("failed to add event to session: %w", err))
 				return
 			}
+			event = withoutTempState(event)
 		}
 
 		if !yield(event, nil) {

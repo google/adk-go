@@ -23,6 +23,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"google.golang.org/genai"
@@ -655,6 +656,25 @@ func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID strin
 // Run runs the agent for the given user input, yielding events from agents.
 // For each user message it finds the proper agent within an agent tree to
 // continue the conversation within the session.
+//
+// Run yields each event after the session service has stored it, except a
+// partial event, which is not stored. The state delta of a stored event has
+// no "temp:" keys: they reach the session's state, where the rest of the
+// invocation reads them, and the OnEvent plugin callbacks, which see the
+// event before it is stored, but the event Run yields is a copy without them,
+// as [session.Service.Get] returns it later. The same holds for the user
+// event [WithYieldUserMessage] yields. A partial event keeps its state delta,
+// "temp:" keys included.
+//
+// When Run drops a "temp:" key, the event it yields is a copy with its own
+// top-level fields and its own state delta map. The copy shares everything
+// else with the event the agent or node produced: the content, the artifact
+// delta, the other maps and slices, and the values in the state delta.
+// Without a "temp:" key, Run may yield the event the agent or node produced,
+// or a copy of it. Either way, do not edit the content or those maps of a
+// yielded event in place: the edit reaches the agent or node that produced
+// it. An agent or node that keeps the event it produced still sees its own
+// "temp:" keys.
 func (r *Runner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
 	return telemetry.InstrumentInvocation(ctx, r.rootAgent, sessionID, func(ctx context.Context) iter.Seq2[*session.Event, error] {
 		return r.run(ctx, userID, sessionID, msg, cfg, opts...)
@@ -939,6 +959,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 					yield(nil, fmt.Errorf("failed to add event to session: %w", err))
 					return
 				}
+				event = withoutTempState(event)
 			}
 
 			if !yield(event, nil) {
@@ -990,6 +1011,7 @@ func (r *Runner) runBeforeRunCallback(ctx agent.InvocationContext) (*session.Eve
 		if err := r.sessionService.AppendEvent(ctx, ctx.Session(), event); err != nil {
 			return nil, fmt.Errorf("failed to add event to session: %w", err)
 		}
+		event = withoutTempState(event)
 	}
 	return event, nil
 }
@@ -1074,6 +1096,10 @@ func (s *closedLiveSession) Close() error {
 // Consume the event stream to finish the invocation and its plugin callbacks,
 // including after closing the live session.
 // Closing the session alone does not end or export the invocation span.
+//
+// RunLive yields events as [Runner.Run] does: an event it stores has no
+// "temp:" keys in its state delta, and an event it yields without storing
+// keeps its delta.
 func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agent.LiveRunConfig, opts ...RunOption) (_ agent.LiveSession, _ iter.Seq2[*session.Event, error], err error) {
 	// Unlike Python's live generator, Go starts callbacks before returning
 	// the session and iterator, so the span must start here too.
@@ -1085,7 +1111,6 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			span.End()
 		}
 	}()
-
 	options := runOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -1272,6 +1297,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 						}
 						continue
 					}
+					event = withoutTempState(event)
 					if !yield(event, nil) {
 						return
 					}
@@ -1283,6 +1309,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 							}
 							continue
 						}
+						bufferedEvent = withoutTempState(bufferedEvent)
 						if !yield(bufferedEvent, nil) {
 							return
 						}
@@ -1299,6 +1326,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 					}
 					continue
 				}
+				event = withoutTempState(event)
 			}
 
 			if !yield(event, nil) {
@@ -1320,6 +1348,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 				continue
 			}
+			bufferedEvent = withoutTempState(bufferedEvent)
 			if !yield(bufferedEvent, nil) {
 				return
 			}
@@ -1522,6 +1551,35 @@ func hasInlineData(event *session.Event) bool {
 		}
 	}
 	return false
+}
+
+// withoutTempState returns event as the runner yields it once the session
+// service has stored it: without the state delta keys that start with
+// session.KeyPrefixTemp, which no service stores. A partial event, which the
+// session services do not store, and an event whose delta has no such key,
+// nil and empty included, are returned as they are. Otherwise it returns a
+// shallow copy whose Actions.StateDelta is a new map holding the other keys,
+// empty but non-nil when none is left. It never changes event, its delta or a
+// value in it. The copy is shallow, so a yielded event costs one struct and
+// one map rather than a clone of its content: Content, the other maps and
+// slices, and the kept values are shared with event.
+func withoutTempState(event *session.Event) *session.Event {
+	if event.Partial {
+		return event
+	}
+	delta := event.Actions.StateDelta
+	kept := make(map[string]any, len(delta))
+	for k, v := range delta {
+		if !strings.HasPrefix(k, session.KeyPrefixTemp) {
+			kept[k] = v
+		}
+	}
+	if len(kept) == len(delta) {
+		return event
+	}
+	clone := *event
+	clone.Actions.StateDelta = kept
+	return &clone
 }
 
 // withPluginManager puts this runner's plugin manager in ctx, which is where
