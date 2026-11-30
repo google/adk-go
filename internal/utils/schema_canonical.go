@@ -96,6 +96,7 @@ func canonicalizeValue(v any, schemaMap bool) ([]byte, error) {
 				valBytes, err = json.Marshal(val[k])
 			} else if arr, ok := val[k].([]any); ok && (schemaMap || unorderedArrayKeywords[k]) {
 				// Direct array values in schema maps are property dependency sets.
+				// Go normalizes these sets although adk-python compares schemas directly.
 				valBytes, err = canonicalizeUnorderedArray(arr)
 			} else {
 				valBytes, err = canonicalizeValue(val[k], !schemaMap && schemaMapKeywords[k])
