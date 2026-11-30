@@ -188,6 +188,99 @@ func TestDatabaseService_AppendEvent_TranscriptionsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDatabaseService_AppendEvent_InteractionIDsRoundTrip guards that the
+// Interactions API conversation and sandbox ids survive storage. A managed
+// agent reads both back on its next turn to continue the same remote
+// conversation in the same sandbox.
+func TestDatabaseService_AppendEvent_InteractionIDsRoundTrip(t *testing.T) {
+	tests := []struct {
+		name          string
+		interactionID string
+		environmentID string
+	}{
+		{name: "both set", interactionID: "int-db-1", environmentID: "env-db-1"},
+		{name: "interaction id only", interactionID: "int-db-2"},
+		{name: "neither set"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s := emptyService(t)
+
+			created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user"})
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			event := &session.Event{ID: "managed_event", Author: "mgr"}
+			event.InteractionID = tc.interactionID
+			event.EnvironmentID = tc.environmentID
+			if err := s.AppendEvent(ctx, created.Session, event); err != nil {
+				t.Fatalf("AppendEvent: %v", err)
+			}
+
+			got, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: created.Session.ID()})
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			evs := got.Session.Events()
+			if evs.Len() != 1 {
+				t.Fatalf("got %d events, want 1", evs.Len())
+			}
+			ev := evs.At(0)
+			if ev.InteractionID != tc.interactionID {
+				t.Errorf("InteractionID = %q, want %q", ev.InteractionID, tc.interactionID)
+			}
+			if ev.EnvironmentID != tc.environmentID {
+				t.Errorf("EnvironmentID = %q, want %q", ev.EnvironmentID, tc.environmentID)
+			}
+		})
+	}
+}
+
+// TestDatabaseService_AutoMigrate_AddsInteractionIDColumns guards that
+// AutoMigrate adds the interaction_id and environment_id columns to an events
+// table created without them, and that rows written before then read back with
+// both ids empty.
+func TestDatabaseService_AutoMigrate_AddsInteractionIDColumns(t *testing.T) {
+	ctx := t.Context()
+	s := emptyService(t)
+
+	created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	for _, column := range []string{"interaction_id", "environment_id"} {
+		if err := s.db.Migrator().DropColumn(&storageEvent{}, column); err != nil {
+			t.Fatalf("DropColumn(%q): %v", column, err)
+		}
+	}
+	if err := s.db.Exec("INSERT INTO events (id, app_name, user_id, session_id, invocation_id, author, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"old_event", "app", "user", created.Session.ID(), "inv-old", "mgr", time.Now()).Error; err != nil {
+		t.Fatalf("insert old row: %v", err)
+	}
+
+	if err := AutoMigrate(s); err != nil {
+		t.Fatalf("AutoMigrate: %v", err)
+	}
+	for _, column := range []string{"interaction_id", "environment_id"} {
+		if !s.db.Migrator().HasColumn(&storageEvent{}, column) {
+			t.Errorf("HasColumn(%q) = false after AutoMigrate, want true", column)
+		}
+	}
+
+	got, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: created.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	evs := got.Session.Events()
+	if evs.Len() != 1 {
+		t.Fatalf("got %d events, want 1", evs.Len())
+	}
+	if ev := evs.At(0); ev.InteractionID != "" || ev.EnvironmentID != "" {
+		t.Errorf("old row ids = (%q, %q), want both empty", ev.InteractionID, ev.EnvironmentID)
+	}
+}
+
 // TestDatabaseService_AppendEvent_CacheMetadataRoundTrip guards that context
 // cache state survives storage. Without it the next invocation cannot find the
 // cache the last one created, and creates another.

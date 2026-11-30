@@ -150,6 +150,69 @@ func decodeKeepingNumbers(data []byte, v any) error {
 	return dec.Decode(v)
 }
 
+// TestEventRoundTripPreservesInteractionAndEnvironmentID pins that REST events
+// serialize InteractionID and EnvironmentID under interactionId and
+// environmentId, omit both keys when empty, and round-trip them through
+// FromSessionEvent and ToSessionEvent.
+func TestEventRoundTripPreservesInteractionAndEnvironmentID(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		ev := session.Event{
+			ID:     "e1",
+			Author: "mgr",
+			LLMResponse: model.LLMResponse{
+				InteractionID: "int-rest-1",
+				EnvironmentID: "env-rest-1",
+			},
+		}
+
+		rawJSON, err := json.Marshal(models.FromSessionEvent(ev))
+		if err != nil {
+			t.Fatalf("json.Marshal(FromSessionEvent()) failed: %v", err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(rawJSON, &wire); err != nil {
+			t.Fatalf("json.Unmarshal(rawJSON) to map failed: %v", err)
+		}
+		if got := wire["interactionId"]; got != "int-rest-1" {
+			t.Errorf("wire[\"interactionId\"] = %v, want \"int-rest-1\"", got)
+		}
+		if got := wire["environmentId"]; got != "env-rest-1" {
+			t.Errorf("wire[\"environmentId\"] = %v, want \"env-rest-1\"", got)
+		}
+		var decoded models.Event
+		if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(rawJSON, &decoded) failed: %v", err)
+		}
+		back, err := models.ToSessionEvent(decoded)
+		if err != nil {
+			t.Fatalf("ToSessionEvent() failed: %v", err)
+		}
+		if back.InteractionID != "int-rest-1" {
+			t.Errorf("ToSessionEvent().InteractionID = %q, want \"int-rest-1\"", back.InteractionID)
+		}
+		if back.EnvironmentID != "env-rest-1" {
+			t.Errorf("ToSessionEvent().EnvironmentID = %q, want \"env-rest-1\"", back.EnvironmentID)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		rawJSON, err := json.Marshal(models.FromSessionEvent(session.Event{ID: "e2", Author: "mgr"}))
+		if err != nil {
+			t.Fatalf("json.Marshal(FromSessionEvent()) failed: %v", err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(rawJSON, &wire); err != nil {
+			t.Fatalf("json.Unmarshal(rawJSON) to map failed: %v", err)
+		}
+		if got, hasKey := wire["interactionId"]; hasKey {
+			t.Errorf("wire[\"interactionId\"] = %v, want the key absent", got)
+		}
+		if got, hasKey := wire["environmentId"]; hasKey {
+			t.Errorf("wire[\"environmentId\"] = %v, want the key absent", got)
+		}
+	})
+}
+
 // TestRequestedAuthConfigsGoOutWithoutSecrets pins what a client sees of a
 // pending credential request: the whole config except the secrets in it,
 // wherever they sit.

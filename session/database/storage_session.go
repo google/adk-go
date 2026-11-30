@@ -124,6 +124,13 @@ type storageEvent struct {
 	ErrorMessage *string
 	Interrupted  *bool
 
+	// InteractionID and EnvironmentID hold the Interactions API conversation
+	// and sandbox a managed agent continues on its next turn. Rows written
+	// before these columns existed hold NULL and read back with the fields
+	// empty.
+	InteractionID *string
+	EnvironmentID *string
+
 	// Belongs-To relationship: An event belongs to a session.
 	Session storageSession `gorm:"foreignKey:AppName,UserID,SessionID;references:AppName,UserID,ID"`
 }
@@ -209,6 +216,12 @@ func createStorageEvent(session session.Session, event *session.Event) (*storage
 	}
 	if event.ErrorMessage != "" {
 		storageEv.ErrorMessage = &event.ErrorMessage
+	}
+	if event.InteractionID != "" {
+		storageEv.InteractionID = &event.InteractionID
+	}
+	if event.EnvironmentID != "" {
+		storageEv.EnvironmentID = &event.EnvironmentID
 	}
 
 	// For booleans, we can assign pointers directly.
@@ -419,6 +432,8 @@ func createEventFromStorageEvent(se *storageEvent) (*session.Event, error) {
 			Partial:             partial,
 			TurnComplete:        turnComplete,
 			Interrupted:         interrupted,
+			InteractionID:       derefOrZero(se.InteractionID),
+			EnvironmentID:       derefOrZero(se.EnvironmentID),
 		},
 	}
 

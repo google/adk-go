@@ -136,12 +136,21 @@ type LLMResponse struct {
 	TurnComplete bool `json:"turnComplete,omitempty"`
 	// Flag indicating that LLM was interrupted when generating the content.
 	// Usually it is due to user interruption during a bidi streaming.
-	Interrupted             bool               `json:"interrupted,omitempty"`
-	SessionResumptionHandle string             `json:"sessionResumptionHandle,omitempty"`
-	ErrorCode               string             `json:"errorCode,omitempty"`
-	ErrorMessage            string             `json:"errorMessage,omitempty"`
-	FinishReason            genai.FinishReason `json:"finishReason,omitempty"`
-	AvgLogprobs             float64            `json:"avgLogprobs,omitempty"`
+	Interrupted             bool   `json:"interrupted,omitempty"`
+	SessionResumptionHandle string `json:"sessionResumptionHandle,omitempty"`
+	// InteractionID is the identifier the Interactions API returned for this
+	// response. The next turn sends it as previous_interaction_id to continue
+	// the same remote conversation. Empty when the response did not come from
+	// an Interactions API call.
+	InteractionID string `json:"interactionId,omitempty"`
+	// EnvironmentID is the sandbox environment the Interactions API ran this
+	// response in. It is stored with the event so that the next turn runs in
+	// the same environment. Empty when unset.
+	EnvironmentID string             `json:"environmentId,omitempty"`
+	ErrorCode     string             `json:"errorCode,omitempty"`
+	ErrorMessage  string             `json:"errorMessage,omitempty"`
+	FinishReason  genai.FinishReason `json:"finishReason,omitempty"`
+	AvgLogprobs   float64            `json:"avgLogprobs,omitempty"`
 	// CacheMetadata is the context cache state of the request that produced
 	// this response, set when the request had a CacheConfig. Only complete
 	// responses carry it, not partial streaming chunks.
