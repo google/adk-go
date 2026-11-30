@@ -60,17 +60,19 @@ type preloadMemoryTool struct {
 //
 // The returned tool exposes no FunctionDeclaration and is never invoked
 // directly by the model. Before each model call, ProcessRequest joins all
-// non-empty Text parts of ctx.UserContent() with single spaces to build the
-// query; when ctx.UserContent() is nil or yields an empty query, ProcessRequest
-// returns nil without calling ctx.SearchMemory. Otherwise ProcessRequest calls
-// ctx.SearchMemory(ctx, query) and returns a wrapped error (ending the run) if
-// the search fails or no memory service is configured on the runner.
+// non-empty, non-thought Text parts of ctx.UserContent() with single spaces to
+// build the query; when ctx.UserContent() is nil or yields an empty query,
+// ProcessRequest returns nil without calling ctx.SearchMemory. Otherwise
+// ProcessRequest calls ctx.SearchMemory(ctx, query) and returns a wrapped error
+// (ending the run) if the search fails or no memory service is configured on
+// the runner.
 //
 // Matching entries have their non-empty, non-thought text parts joined with
 // spaces; entries without extracted text are skipped before formatting
 // timestamps or authors. When at least one entry yields text, ProcessRequest
 // appends a <PAST_CONVERSATIONS> block containing optional "Time: <RFC3339>"
-// lines and "<Author>: <text>" lines to req.Config.SystemInstruction.
+// lines and "<Author>: <text>" lines (or bare "<text>" when Author is empty)
+// to req.Config.SystemInstruction.
 //
 // The returned tool holds no mutable state and is safe for concurrent use
 // across goroutines and invocations.

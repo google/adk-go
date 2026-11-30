@@ -94,7 +94,7 @@ func ExampleNew() {
 		log.Fatal(err)
 	}
 
-	// Non-empty text parts across UserContent are joined with spaces to form the query.
+	// Non-empty, non-thought Text parts across UserContent are joined with spaces to form the query.
 	userMsg := &genai.Content{
 		Role: genai.RoleUser,
 		Parts: []*genai.Part{
@@ -114,7 +114,7 @@ func ExampleNew() {
 	fmt.Println("preloaded block:")
 	fmt.Println(pastBlock)
 
-	// A message with no non-empty text parts skips SearchMemory completely.
+	// A message with no non-empty, non-thought Text parts skips SearchMemory completely.
 	imageOnly := &genai.Content{
 		Role:  genai.RoleUser,
 		Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{0x89, 0x50}}}},
