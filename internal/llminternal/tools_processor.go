@@ -15,20 +15,25 @@
 package llminternal
 
 import (
+	"errors"
 	"fmt"
 	"iter"
-	"slices"
+	"sync"
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 )
 
 // toolProcessor populates f.Tools on every step by re-evaluating each
 // Toolset. Toolsets may return different tools based on session state that
 // was modified by an earlier step in the same Run(), so the tool list must
 // be rebuilt before each model call rather than being cached across steps.
+// The toolsets are listed concurrently, and a toolset whose listing fails is
+// skipped for the step (see resolveToolGroups). On a listing error it does not
+// change f.Tools.
 func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		llmAgent, ok := ctx.Agent().(Agent)
@@ -36,16 +41,77 @@ func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) 
 			yield(nil, fmt.Errorf("agent %v is not an LLMAgent", ctx.Agent().Name()))
 			return
 		}
-		tools := slices.Clip(Reveal(llmAgent).Tools)
-		for _, toolSet := range Reveal(llmAgent).Toolsets {
-			tsTools, err := toolSet.Tools(icontext.NewReadonlyContext(ctx))
-			if err != nil {
-				yield(nil, fmt.Errorf("failed to extract tools from the tool set %q: %w", toolSet.Name(), err))
-				return
-			}
-
-			tools = append(tools, tsTools...)
+		own, groups, err := resolveToolGroups(icontext.NewReadonlyContext(ctx), llmAgent)
+		if err != nil {
+			yield(nil, err)
+			return
 		}
-		f.Tools = tools
+		f.Tools = flattenTools(own, groups)
 	}
+}
+
+// resolveToolGroups returns the agent's own Tools and, index-aligned with
+// Reveal(a).Toolsets, the tools each toolset listed for ctx. Toolsets are
+// listed concurrently, each with ctx, and every listing's result lands at its
+// declared position. A toolset whose listing fails contributes no tools (its
+// entry is nil) and the call goes on, without writing a log line. When a
+// listing failed and ctx is not nil and ctx.Err() is non-nil, the call returns
+// an error instead: the failure of the first such toolset in declared order,
+// as "failed to extract tools from the tool set %q: %w", joined with ctx.Err()
+// when it does not wrap it, so errors.Is(err, context.Canceled) (or
+// DeadlineExceeded) holds. A panic in a listing is re-raised in the calling
+// goroutine after all listings have returned. ctx may be nil; toolsets then
+// receive nil.
+func resolveToolGroups(ctx agent.ReadonlyContext, a Agent) (own []tool.Tool, groups [][]tool.Tool, err error) {
+	state := Reveal(a)
+	toolsets := state.Toolsets
+	groups = make([][]tool.Tool, len(toolsets))
+	errs := make([]error, len(toolsets))
+	panics := make([]any, len(toolsets))
+	var wg sync.WaitGroup
+	for i, toolset := range toolsets {
+		wg.Go(func() {
+			defer func() { panics[i] = recover() }()
+			groups[i], errs[i] = toolset.Tools(ctx)
+		})
+	}
+	wg.Wait()
+	for _, p := range panics {
+		if p != nil {
+			panic(p)
+		}
+	}
+	var ctxErr error
+	if ctx != nil {
+		ctxErr = ctx.Err()
+	}
+	for i, listErr := range errs {
+		if listErr == nil {
+			continue
+		}
+		if ctxErr != nil {
+			err := fmt.Errorf("failed to extract tools from the tool set %q: %w", toolsets[i].Name(), listErr)
+			if !errors.Is(err, ctxErr) {
+				err = errors.Join(err, ctxErr)
+			}
+			return nil, nil, err
+		}
+		groups[i] = nil
+	}
+	return state.Tools, groups, nil
+}
+
+// flattenTools returns own followed by every group, in a new slice that
+// shares no backing array with its inputs.
+func flattenTools(own []tool.Tool, groups [][]tool.Tool) []tool.Tool {
+	n := len(own)
+	for _, g := range groups {
+		n += len(g)
+	}
+	tools := make([]tool.Tool, 0, n)
+	tools = append(tools, own...)
+	for _, g := range groups {
+		tools = append(tools, g...)
+	}
+	return tools
 }
