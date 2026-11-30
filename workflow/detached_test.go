@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"iter"
-	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -280,35 +279,6 @@ func TestDetachedDynamicNode_ChildFailingDuringParentYieldSurfaces(t *testing.T)
 			t.Errorf("workflow error = %v, want %v", runErr, boom)
 		}
 	})
-}
-
-// An event on its way to the consumer keeps the tracker open until the
-// consumer has taken it, so the send cannot block on a queue nobody
-// reads any more.
-func TestDetachedRuns_InFlightSendKeepsTrackerOpen(t *testing.T) {
-	queue := make(chan queueItem) // unbuffered: the send blocks until read
-	d := &detachedRuns{queue: queue}
-	sent := make(chan error, 1)
-	go func() { sent <- d.send(&session.Event{}, "") }()
-
-	for !func() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.sending > 0 }() {
-		runtime.Gosched()
-	}
-	if d.closeIfIdle() {
-		t.Fatal("closeIfIdle() = true while an event is being sent, want false")
-	}
-	item := (<-queue).(detachedEventItem)
-	d.handled(false)
-	close(item.processed)
-	if err := <-sent; err != nil {
-		t.Errorf("send error: %v", err)
-	}
-	if !d.closeIfIdle() {
-		t.Error("closeIfIdle() = false once the event was handled, want true")
-	}
-	if err := d.send(&session.Event{}, ""); !errors.Is(err, errDetachedUndeliverable) {
-		t.Errorf("send after close error = %v, want errDetachedUndeliverable", err)
-	}
 }
 
 // Once the workflow fails, it cancels its detached children, and an

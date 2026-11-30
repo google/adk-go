@@ -85,12 +85,12 @@ type scheduler struct {
 	// Per-node cancel funcs. Owned by the consumer goroutine.
 	runCancels map[string]context.CancelFunc
 
-	// finishedCancels are the cancel funcs of completed activations. A
-	// detached RunNode child runs under its node's context after the
-	// node completed, so cancelAll calls these too. One entry per
-	// completed activation, held for the run, as the contexts already
-	// were. Owned by the consumer goroutine.
-	finishedCancels []context.CancelFunc
+	// nodesCtx is the parent of every per-node context, and cancelNodes
+	// cancels it. A detached RunNode child runs under its node's context
+	// after the node completed, so cancelAll cancels this rather than
+	// only the running nodes. Set by the first startNode.
+	nodesCtx    agent.Context
+	cancelNodes context.CancelFunc
 
 	// Timers for scheduled retries. Owned by the consumer goroutine.
 	retryTimers map[string]*time.Timer
@@ -402,7 +402,10 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	runID := "1"
 	ofa := s.terminalAncestors(name)
 	var dss agent.DynamicSubScheduler
-	perNodeCtx := s.parentCtx.WithDelta(&agent.CommonContextDelta{
+	if s.nodesCtx == nil {
+		s.nodesCtx, s.cancelNodes = s.parentCtx.WithAgentCancel()
+	}
+	perNodeCtx := s.nodesCtx.WithDelta(&agent.CommonContextDelta{
 		ResumeInputs: &resumeInputs,
 		InvocationContextDelta: &agent.InvocationContextDelta{
 			Branch: &branch,
@@ -560,8 +563,8 @@ func (s *scheduler) cancelAll() {
 	for _, cancel := range s.runCancels {
 		cancel()
 	}
-	for _, cancel := range s.finishedCancels {
-		cancel()
+	if s.cancelNodes != nil {
+		s.cancelNodes()
 	}
 	for _, t := range s.retryTimers {
 		t.Stop()
@@ -665,8 +668,10 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 				s.scheduleNode(it.node, it.input, it.triggeredBy, it.branch)
 			}
 		case detachedEventItem:
-			s.detached.handled(false)
-			s.handleDetachedEvent(it)
+			// The child's node has completed, so the event updates no
+			// activation's output, routes or interrupts; the child's
+			// outcome arrives as a detachedDoneItem.
+			s.stampEvent(it.ev, it.branch)
 			if !draining && !yield(it.ev, nil) {
 				draining = true
 				consumerGone = true
@@ -676,7 +681,7 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 				close(it.processed)
 			}
 		case detachedDoneItem:
-			s.detached.handled(true)
+			s.detached.handled()
 			err := detachedOutcome(it)
 			if err != nil && s.parentCtx.Err() != nil && s.echoesCancellation(err) {
 				// The invocation's own cancellation, echoed back by the
@@ -944,16 +949,6 @@ func (s *scheduler) stampEvent(ev *session.Event, branch string) {
 	}
 }
 
-// handleDetachedEvent prepares an event of a detached RunNode child for
-// yielding. The child's node has completed, so the event updates no
-// activation's output, routes or interrupts; a detached child's
-// outcome reaches the workflow through its detachedDoneItem instead.
-func (s *scheduler) handleDetachedEvent(it detachedEventItem) {
-	if it.ev != nil {
-		s.stampEvent(it.ev, it.branch)
-	}
-}
-
 // handleCompletion finalizes a node's run: transitions its lifecycle
 // status, removes the live task, and (if scheduleNewWork is true)
 // schedules retries or successors. When the consumer is draining (caller
@@ -987,10 +982,7 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 	// it will get a fresh accumulator in scheduleNode to avoid ErrMultipleOutputs
 	// from partial results of this failed run.
 	delete(s.runsByName, it.nodeName)
-	if cancel, ok := s.runCancels[it.nodeName]; ok {
-		s.finishedCancels = append(s.finishedCancels, cancel)
-		delete(s.runCancels, it.nodeName)
-	}
+	delete(s.runCancels, it.nodeName)
 
 	// A dead invocation context means the cancellation came from outside
 	// the scheduler, so this completion is not the benign sibling

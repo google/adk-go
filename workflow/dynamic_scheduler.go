@@ -57,19 +57,8 @@ type dynamicSubScheduler struct {
 
 	// returned is set once the body that owns this scheduler has
 	// returned; from then on a running or newly started child is
-	// detached. attached holds the runs that started before that and
-	// have not finished. A run is tracked by its own childTrack, not by
-	// childPath: two overlapping calls with one WithRunID can each lead
-	// a run of the same path.
+	// detached.
 	returned bool
-	attached map[*childTrack]struct{}
-}
-
-// childTrack is the detach state of one child run. detached is guarded
-// by the scheduler's mu; once true, the run is registered with the
-// workflow's detachedRuns, which must hear its outcome.
-type childTrack struct {
-	detached bool
 }
 
 // runResult is one child run's outcome, shared by every caller that
@@ -188,7 +177,6 @@ func newDynamicSubScheduler(parent agent.Context, parentPath string, emitUp func
 		resultByPath:       map[string]any{},
 		inflightByPath:     map[string]*inflightRun{},
 		failedPaths:        map[string]struct{}{},
-		attached:           map[*childTrack]struct{}{},
 	}
 	s.rehydrateCache()
 	return s
@@ -353,7 +341,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		s.commitDelegation(childPath, res.out)
 		return res.out, nil
 	}
-	track, ok := s.startChild()
+	registered, ok := s.startChild()
 	if !ok {
 		res := runResult{err: &NodeRunError{
 			ChildName: name, ChildPath: childPath, RunID: runID,
@@ -392,7 +380,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			failureRecorded = s.forward(ev) == nil
 		}
 		s.finishRun(childPath, res, failureRecorded, inventory)
-		s.endChild(track, childPath, res.err, longRunning)
+		s.endChild(registered, childPath, res.err, longRunning)
 	}()
 
 	var (
@@ -552,41 +540,24 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 }
 
 // bodyReturned records that the body owning s has returned. Children
-// still running become detached: they are registered with the
-// workflow's detachedRuns, so the workflow waits for them and hears
-// their outcome. Idempotent.
+// still running, and any started later, are detached from then on: the
+// workflow waits for them and hears their outcome. Idempotent.
 func (s *dynamicSubScheduler) bodyReturned() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.returned {
-		return
-	}
 	s.returned = true
-	d := detachedRunsFrom(s.parentCtx)
-	for track := range s.attached {
-		// register fails only outside a workflow, which has nowhere to
-		// deliver a detached child's events; forward then refuses them.
-		track.detached = d.register()
-	}
-	clear(s.attached)
 }
 
-// startChild returns the track of a child run that is starting. A run
-// started after the body returned is detached from the start; it
-// reports false, and must not run, when no workflow can take it.
-func (s *dynamicSubScheduler) startChild() (*childTrack, bool) {
+// startChild registers a child run that is starting with the
+// workflow's detachedRuns, so the workflow cannot finish while it runs,
+// and reports whether it did. Outside a workflow nothing is registered,
+// and a run started after the body returned reports ok false and must
+// not run, as nothing could take its events.
+func (s *dynamicSubScheduler) startChild() (registered, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	track := &childTrack{}
-	if !s.returned {
-		s.attached[track] = struct{}{}
-		return track, true
-	}
-	if !detachedRunsFrom(s.parentCtx).register() {
-		return nil, false
-	}
-	track.detached = true
-	return track, true
+	registered = detachedRunsFrom(s.parentCtx).register()
+	return registered, registered || !s.returned
 }
 
 // forward passes an event of a child run up to the parent. Once the
@@ -601,24 +572,29 @@ func (s *dynamicSubScheduler) forward(ev *session.Event) error {
 	return detachedRunsFrom(s.parentCtx).send(ev, s.parentCtx.Branch())
 }
 
-// endChild records that the child run tracked by track finished with
-// err, and reports a detached run's outcome to the workflow. A detached
+// endChild records that a child run finished with err. A run that was
+// detached by then reports its outcome to the workflow; one that was
+// not is only unregistered, as its outcome went to the body. A detached
 // run that emitted a long-running call is reported as interrupted even
 // if it returned cleanly: adk-python counts every long-running tool ID
 // a child emits as an interrupt (NodeRunner._track_event_in_context),
 // and nobody can resume a detached child.
-func (s *dynamicSubScheduler) endChild(track *childTrack, childPath string, err error, longRunning bool) {
+func (s *dynamicSubScheduler) endChild(registered bool, childPath string, err error, longRunning bool) {
+	if !registered {
+		return
+	}
+	d := detachedRunsFrom(s.parentCtx)
 	s.mu.Lock()
-	delete(s.attached, track)
-	detached := track.detached
+	detached := s.returned
 	s.mu.Unlock()
 	if !detached {
+		d.unregister()
 		return
 	}
 	if err == nil && longRunning {
 		err = ErrNodeInterrupted
 	}
-	detachedRunsFrom(s.parentCtx).finish(childPath, err)
+	d.finish(childPath, err)
 }
 
 // pause reports that a child did not finish this turn so the parent must

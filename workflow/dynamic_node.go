@@ -235,14 +235,11 @@ func makeEmit(yield func(*session.Event, error) bool, parentCtx agent.Context) (
 	emit = func(ev *session.Event) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if finished {
-			if err := parentCtx.Err(); err != nil {
-				return err
-			}
-			return errEmitAfterReturn
-		}
 		if err := parentCtx.Err(); err != nil {
 			return err
+		}
+		if finished {
+			return errEmitAfterReturn
 		}
 		if stopped {
 			return context.Canceled

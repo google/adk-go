@@ -69,12 +69,11 @@ type detachedRuns struct {
 
 	mu sync.Mutex
 	// pending counts registered children whose outcome the consumer has
-	// not handled; sending counts events sent but not yet handled. The
-	// consumer reads the queue until it closes the tracker, which it
-	// does only when both are zero, so a send to the queue never blocks
-	// forever.
+	// not handled. The consumer reads the queue until it closes the
+	// tracker, which it does only when pending is zero. Only a
+	// registered child sends, and it sends its events before its
+	// outcome, so a send to the queue never blocks forever.
 	pending int
-	sending int
 	closed  bool
 }
 
@@ -115,7 +114,8 @@ func detachedRunsFrom(ctx context.Context) *detachedRuns {
 	return d
 }
 
-// register counts a detached child, which must later call finish once.
+// register counts a child run, which must later call finish or
+// unregister once.
 // It reports false, and counts nothing, once the workflow has finished.
 func (d *detachedRuns) register() bool {
 	if d == nil {
@@ -128,6 +128,12 @@ func (d *detachedRuns) register() bool {
 	}
 	d.pending++
 	return true
+}
+
+// unregister uncounts a registered child that finished before it was
+// detached, whose outcome the workflow does not hear.
+func (d *detachedRuns) unregister() {
+	d.handled()
 }
 
 // finish reports the outcome of a registered child.
@@ -143,15 +149,14 @@ func (d *detachedRuns) send(ev *session.Event, branch string) error {
 		return errDetachedUndeliverable
 	}
 	d.mu.Lock()
-	if d.closed {
-		d.mu.Unlock()
+	closed := d.closed
+	d.mu.Unlock()
+	if closed {
 		return errDetachedUndeliverable
 	}
-	d.sending++
-	d.mu.Unlock()
 
 	var processed chan struct{}
-	if ev != nil && !ev.LLMResponse.Partial {
+	if !ev.LLMResponse.Partial {
 		processed = make(chan struct{})
 	}
 	d.queue <- detachedEventItem{ev: ev, branch: branch, processed: processed}
@@ -161,25 +166,21 @@ func (d *detachedRuns) send(ev *session.Event, branch string) error {
 	return nil
 }
 
-// handled records, on the consumer, that it has handled an item: an
-// event when childDone is false, a child's outcome when it is true.
-func (d *detachedRuns) handled(childDone bool) {
+// handled records, on the consumer, that it has handled a child's
+// outcome.
+func (d *detachedRuns) handled() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if childDone {
-		d.pending--
-	} else {
-		d.sending--
-	}
+	d.pending--
 }
 
-// closeIfIdle closes the tracker when no child is pending and no event
-// is on its way, and reports whether it is closed. Once closed, register
+// closeIfIdle closes the tracker when no child is pending, and reports
+// whether it is closed. Once closed, register
 // and send fail with errDetachedUndeliverable.
 func (d *detachedRuns) closeIfIdle() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.pending == 0 && d.sending == 0 {
+	if d.pending == 0 {
 		d.closed = true
 	}
 	return d.closed
