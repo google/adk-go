@@ -15,9 +15,16 @@
 package loggingplugin
 
 import (
+	"io"
+	"os"
+	"strings"
 	"testing"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 )
 
 func TestFormatContentTruncatesByCharacter(t *testing.T) {
@@ -71,5 +78,76 @@ func TestFormatContentSkipsNilParts(t *testing.T) {
 				t.Errorf("formatContent() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// captureStdout returns what f prints, since the plugin logs to stdout. It
+// swaps the process-wide os.Stdout, so tests using it must not run in parallel.
+func captureStdout(t *testing.T, f func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	f()
+	if err := w.Close(); err != nil {
+		t.Fatalf("closing stdout pipe: %v", err)
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("reading stdout pipe: %v", err)
+	}
+	return string(out)
+}
+
+// TestOnEventSkipsNilParts pins that onEvent skips nil parts and still logs
+// the names of the function calls and responses around them.
+func TestOnEventSkipsNilParts(t *testing.T) {
+	p := &loggingPlugin{name: "test"}
+	event := &session.Event{LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
+		nil,
+		{FunctionCall: &genai.FunctionCall{Name: "get_weather"}},
+		nil,
+		{FunctionResponse: &genai.FunctionResponse{Name: "get_time"}},
+	}}}}
+
+	out := captureStdout(t, func() {
+		if _, err := p.onEvent(nil, event); err != nil {
+			t.Errorf("onEvent() error = %v", err)
+		}
+	})
+
+	for _, want := range []string{"Function Calls: [get_weather]", "Function Responses: [get_time]"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("onEvent() output = %q, want it to contain %q", out, want)
+		}
+	}
+}
+
+// agentNameContext answers AgentName, the only Context method beforeModel
+// calls.
+type agentNameContext struct{ agent.Context }
+
+func (agentNameContext) AgentName() string { return "test_agent" }
+
+// TestBeforeModelSkipsNilSystemInstructionParts pins that beforeModel joins
+// the system instruction's text parts and skips nil ones.
+func TestBeforeModelSkipsNilSystemInstructionParts(t *testing.T) {
+	p := &loggingPlugin{name: "test"}
+	req := &model.LLMRequest{Config: &genai.GenerateContentConfig{
+		SystemInstruction: &genai.Content{Parts: []*genai.Part{nil, {Text: "be brief"}, nil}},
+	}}
+
+	out := captureStdout(t, func() {
+		if _, err := p.beforeModel(agentNameContext{}, req); err != nil {
+			t.Errorf("beforeModel() error = %v", err)
+		}
+	})
+
+	if want := "System Instruction: 'be brief'"; !strings.Contains(out, want) {
+		t.Errorf("beforeModel() output = %q, want it to contain %q", out, want)
 	}
 }
