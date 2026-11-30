@@ -92,43 +92,56 @@
 //
 // From v1.0.0, this module follows semantic versioning both for its Go API and
 // for the data that it writes to BigQuery (before v1.0.0, a minor release may
-// change either). Within major version 1, a minor or patch release:
+// change either). Within major version 1, every release preserves compatibility
+// (patch releases fix bugs only; minor releases may make the additive changes
+// noted below):
 //
-//   - Keeps the Go API source-compatible. It may add functions, methods,
-//     constants, and fields of exported structs (including [Config]), but it
-//     does not remove or rename an exported identifier, change a signature,
-//     or add a method to an interface that callers implement
-//     ([GCSContentOffloader] and [Logger]). Every exported struct type rejects
-//     unkeyed composite literals from other packages, so a new field does not
-//     break callers' composite literals. [BigQueryAgentAnalyticsPlugin] also
-//     has the methods of the google.golang.org/adk/v2 plugin.Plugin that it
-//     embeds, which follow that module.
-//   - Keeps every column of [EventsSchema] with its name, type, and mode, and
-//     adds columns, or fields of RECORD columns, only as NULLABLE.
-//     [SchemaVersion], which is also the adk_schema_version table label,
-//     follows adk-python's table schema version, so a release that adds
-//     columns can raise it. By default, initialization adds missing columns
-//     to an existing table. With [Config.DisableSchemaUpgrade] set, or with a
-//     nil BigQuery client passed to
-//     [NewBigQueryAgentAnalyticsPluginWithClients], the plugin never alters
-//     the table, so add the columns that a release adds before deploying it:
-//     until then every append fails and its rows are dropped.
+//   - Keeps the Go API source-compatible. A minor release may add types,
+//     functions, methods, constants, and fields of exported structs (including
+//     [Config]), but no v1 release removes or renames an exported identifier,
+//     changes a signature, or adds a method to an interface that callers
+//     implement ([GCSContentOffloader] and [Logger]). Every exported struct
+//     type rejects unkeyed composite literals from other packages, so a new
+//     field does not break callers' composite literals.
+//     [BigQueryAgentAnalyticsPlugin] also has the methods of the
+//     google.golang.org/adk/v2 plugin.Plugin that it embeds, which follow
+//     that module.
+//   - Keeps every column of [EventsSchema] with its name, type, and mode; a
+//     minor release may add columns, or fields of RECORD columns, as NULLABLE
+//     or REPEATED (never REQUIRED). [SchemaVersion], which is also the
+//     adk_schema_version table label, follows adk-python's table schema
+//     version, so a minor release that adds columns can raise it. By default,
+//     initialization adds missing columns to an existing table. With
+//     [Config.DisableSchemaUpgrade] set (which still creates a missing table
+//     when given a non-nil BigQuery client), or with a nil BigQuery client
+//     passed to [NewBigQueryAgentAnalyticsPluginWithClients], the plugin never
+//     alters an existing table, so add any new columns that the plugin writes
+//     (columns of [EventsSchema] not excluded by
+//     [Config.PayloadColumnDenylist]) before deploying a release that adds
+//     them: until then every append fails and its rows are dropped.
 //   - Keeps the event_type value of each exported Event constant (such as
-//     [EventLLMRequest]) and what a row of that type records. It may add event
-//     types and add keys to the JSON payloads (content, attributes,
-//     latency_ms, and content_parts.part_attributes), so queries should
-//     ignore event types and keys that they do not recognize.
+//     [EventLLMRequest]) and what a row of that type records. A minor release
+//     may add event types and add keys to the JSON payloads (content,
+//     attributes, latency_ms, content_parts.part_attributes, and
+//     content_parts.object_ref.details), so queries should ignore event types
+//     and keys that they do not recognize.
 //   - Keeps the names of the views that [Config.ViewDefinitions] and
-//     [Config.EvalViewDefinitions] return, and their output columns, and may
-//     add output columns. Creating the views replaces each one with the
-//     definition of the running release, so a fix to a view's SQL can change
-//     the values that its existing columns return.
+//     [Config.EvalViewDefinitions] return, and their output columns; minor
+//     releases may add views or output columns. Creating the views replaces
+//     each one with the definition of the running release, so a fix to a
+//     view's SQL can change the values that its existing columns return.
 //
 // Some columns record what ADK Go reports to the plugin, so upgrading
 // google.golang.org/adk/v2 can change them without a release of this module:
-// trace_id and parent_span_id follow the OpenTelemetry spans that the ADK Go
-// runner opens, which differ between ADK Go v2.8.0 and v2.9.0 (see the
-// invocation parent_span_id difference below). [EventAgentError] and
+// trace_id, and the parent_span_id of invocation rows, follow the
+// OpenTelemetry spans that the ADK Go runner opens, which change after v2.8.0
+// (#1898, queued for v2.9.0; see the invocation parent_span_id difference
+// below). When upgrading google.golang.org/adk/v2 past v2.8.0 with tracing
+// configured, SQL queries that filter on parent_span_id IS NULL must account
+// for runner-opened invocation spans (invoke_workflow or invocation) on
+// workflowagent.New, legacy-schema, and RunLive runs.
+//
+// One exception to the event bullet above: [EventAgentError] and
 // [EventInvocationError] rows are inferred until this plugin uses plugin-level
 // agent and run error callbacks, so a release that adopts them can change when
 // those rows are written and what they record. Release notes describe such
@@ -253,12 +266,15 @@
 //     invocations sharing a server or request span remain separate span trees,
 //     whereas adk-python reuses the ambient span's ID as the invocation span
 //     ID. When an OpenTelemetry TracerProvider is configured, ADK Go's runner
-//     opens such a span itself before any plugin callback (invoke_workflow, or
-//     invocation in the legacy telemetry schema): v2.8.0 does so only in
-//     Runner.Run with the default schema and a root agent not created by
-//     workflowagent.New, and v2.9.0 in every top-level Runner.Run and
-//     Runner.RunLive. Every row of such a run shares the runner span's
-//     trace_id, and invocation-span rows name the runner span, not the
+//     opens such a span itself before any plugin callback: v2.8.0 does so only
+//     in a top-level Runner.Run with the default schema and a root agent not
+//     created by workflowagent.New (invoke_workflow), and adk/v2 after v2.8.0
+//     (#1898, queued for v2.9.0) does so in both Runner.Run and Runner.RunLive
+//     (invoke_workflow on top-level runs in the default schema, and invocation
+//     on every run in the legacy telemetry schema). Every row of such a run
+//     shares the runner span's trace_id (unless a callback's context carries a
+//     different valid ambient OpenTelemetry trace_id, which overrides trace_id
+//     for that row), and invocation-span rows name the runner span, not the
 //     caller's span (its parent), as parent_span_id; without a runner span,
 //     they name the caller's span. Because neither span has a row in the
 //     BigQuery table, root-row queries in Go cannot rely solely on

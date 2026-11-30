@@ -402,23 +402,25 @@ func TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString(t *te
 }
 
 // TestDocParity_RunnerOTelInvocationSpanLinkage runs runner.Run with an
-// OpenTelemetry SDK TracerProvider installed. For an llmagent root, ADK Go's
-// runner opens its invocation span (invoke_workflow <root agent> in the
-// default telemetry schema) before it invokes any plugin callback, in v2.8.0
-// as in later releases, so every row of the invocation must be on that span's
-// trace, the invocation rows must name that span as parent_span_id (not the
-// caller's span, which is its parent), and the agent and model call rows must
-// nest under the plugin's own invocation span, which is not an OpenTelemetry
-// span.
+// OpenTelemetry SDK TracerProvider installed. For a top-level llmagent root in
+// the default telemetry schema, ADK Go's runner opens invoke_workflow <root>
+// before plugin callbacks in v2.8.0 and later releases. Every row must carry
+// that span's trace_id, invocation rows must name it as parent_span_id (not
+// the caller's span), and agent and model call rows must nest under the
+// plugin's own invocation span rather than an OpenTelemetry span.
 //
 // The test installs the process-wide TracerProvider, so it must not run in
 // parallel with other tests.
 func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
-	// The legacy telemetry schema opens no runner span before ADK Go v2.9.0,
-	// so pin the default schema rather than inherit it from the environment.
+	// The legacy telemetry schema opens no runner span in ADK Go v2.8.0
+	// (changed by #1898, queued for v2.9.0), so pin the default schema rather
+	// than inherit it from the environment.
 	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "")
 	exported := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exported))
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSyncer(exported),
+	)
 	installTestTracerProvider(t, tp)
 
 	for _, tc := range []struct {
@@ -477,7 +479,14 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 			if tc.callerSpan {
 				otelSpanIDs[caller.SpanID().String()] = true
 				if runnerSpan.Parent.SpanID() != caller.SpanID() || runnerSpan.SpanContext.TraceID() != caller.TraceID() {
-					t.Fatalf("runner span %v has parent %v, want a child of the caller span %v", runnerSpan.SpanContext.SpanID(), runnerSpan.Parent.SpanID(), caller.SpanID())
+					t.Fatalf(
+						"runner span %v (trace %v) has parent %v, want a child of caller span %v (trace %v)",
+						runnerSpan.SpanContext.SpanID(),
+						runnerSpan.SpanContext.TraceID(),
+						runnerSpan.Parent.SpanID(),
+						caller.SpanID(),
+						caller.TraceID(),
+					)
 				}
 			} else if runnerSpan.Parent.IsValid() {
 				t.Fatalf("runner span %v has parent %v, want a root span", runnerSpan.SpanContext.SpanID(), runnerSpan.Parent.SpanID())
@@ -486,10 +495,10 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 			runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
 
 			invocation := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
-			agentSpan := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
-			llmSpan := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
+			agent := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
+			modelCall := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
 			pluginSpans := map[string]bool{}
-			for _, s := range []string{invocation.span, agentSpan.span, llmSpan.span} {
+			for _, s := range []string{invocation.span, agent.span, modelCall.span} {
 				if !spanIDPattern.MatchString(s) || otelSpanIDs[s] {
 					t.Errorf("span_id %q: want 16 hex digits of a span of the plugin's own tree, not an OpenTelemetry span", s)
 				}
@@ -500,8 +509,8 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 			}
 
 			inInvocation := tracePlace{trace: traceHex, span: invocation.span, parent: runnerSpanHex}
-			inAgent := tracePlace{trace: traceHex, span: agentSpan.span, parent: invocation.span}
-			inModelCall := tracePlace{trace: traceHex, span: llmSpan.span, parent: agentSpan.span}
+			inAgent := tracePlace{trace: traceHex, span: agent.span, parent: invocation.span}
+			inModelCall := tracePlace{trace: traceHex, span: modelCall.span, parent: agent.span}
 			for _, want := range []struct {
 				eventType string
 				place     tracePlace

@@ -3494,11 +3494,12 @@ type invocationTrace struct {
 	// set, so callers can skip walking ctx for a parent map before taking mu.
 	ancestryFromContextAtomic atomic.Bool
 	// adoptedTraceID holds the trace ID of the first OpenTelemetry span that a
-	// callback of the invocation ran in, when the invocation's own traceID was
-	// not taken from a span: ADK opens its first span after the callbacks that
-	// precede the agents, so the trace is only known from then on. Rows of
-	// callbacks that run in no span use it. Eviction reads it without holding
-	// mu.
+	// callback of the invocation ran in, when no OpenTelemetry span was active
+	// at invocation start (for example, workflowagent.New, legacy-schema, or
+	// RunLive runs in ADK Go v2.8.0 without a caller span, or non-runner
+	// callers). In those runs ADK opens its first span only when agents run, so
+	// the trace is not known until then; later callbacks that run in no span
+	// adopt it. Eviction reads it without holding mu.
 	adoptedTraceID atomic.Value
 
 	// traceID, rootSpanID and rootParentSpanID are initialized before inv is
@@ -3731,11 +3732,13 @@ func newInvocationTraceWithKnownSpanAndUUID(sc trace.SpanContext, traceID, spanI
 	// adk-python reuses the ambient span ID, normally its runner's invocation
 	// span, as the invocation span ID. With a TracerProvider configured, ADK
 	// Go's runner also opens an invocation span before it invokes plugin
-	// callbacks, but v2.8.0 does so only in Runner.Run with the default
-	// schema and a root agent not created by workflowagent.New (v2.9.0 in
-	// every top-level Runner.Run and Runner.RunLive). Otherwise the ambient
-	// span is the caller's, and a caller's long-lived request or server span
-	// would be reused as the span_id of every invocation that it serves. A
+	// callbacks, but v2.8.0 does so only in a top-level Runner.Run with the
+	// default schema and a root agent not created by workflowagent.New
+	// (adk/v2 after v2.8.0, #1898 queued for v2.9.0, opens invoke_workflow on
+	// top-level runs in the default schema and invocation on every run in the
+	// legacy schema, for both Runner.Run and Runner.RunLive). Otherwise the
+	// ambient span is the caller's, and a caller's long-lived request or server
+	// span would be reused as the span_id of every invocation that it serves. A
 	// child invocation span keeps the span trees of those invocations apart.
 	//
 	// Apart from the parent_span_id of the invocation span, which is the ID of
