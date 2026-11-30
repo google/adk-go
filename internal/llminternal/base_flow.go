@@ -793,9 +793,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								}
 							}
 						}
-						if isEmptyLiveResponse(resp) {
-							continue
-						}
 						ev := session.NewEvent(ctx, ctx.InvocationID())
 						ev.Author = ctx.Agent().Name()
 						ev.LLMResponse = *resp
@@ -869,6 +866,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					// Record before response processors run, since a processor
+					// may clear Content after emitting its own events.
+					hadContent := ev.LLMResponse.Content != nil
 					// The response processors may rewrite ev's parts, and the
 					// events they emit belong before ev. Their errors end the
 					// session the way a request processor error does.
@@ -883,6 +883,17 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 					}
+					// Content proves this connection is serving, so the
+					// consecutive budget starts over; shortLivedReconnects does
+					// not, which is what bounds a backend that serves one frame
+					// per connection and then hangs up.
+					if hadContent {
+						reconnectAttempts = 0
+						currentBackoff = policy.initialBackoff
+					}
+					if isEmptyLiveResponse(&ev.LLMResponse) {
+						continue
+					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {
@@ -895,14 +906,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					if !sess.pushEvent(ev) {
 						cleanup()
 						return
-					}
-					// Content proves this connection is serving, so the
-					// consecutive budget starts over; shortLivedReconnects does
-					// not, which is what bounds a backend that serves one frame
-					// per connection and then hangs up.
-					if ev != nil && ev.LLMResponse.Content != nil {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
 					}
 					// Flush caches if needed
 					if runCfg.Live.SaveLiveBlob {

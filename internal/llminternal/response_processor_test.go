@@ -186,3 +186,275 @@ func TestRunLive_ResponseProcessorEventsPrecedeLiveEvent(t *testing.T) {
 		t.Errorf("RunLive event texts mismatch (-want +got):\n%s", diff)
 	}
 }
+
+func TestRunLive_ResponseProcessorClearsContentSkipsEmptyEvent(t *testing.T) {
+	const firstTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"consume"}]}}}`
+	const secondTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"done"}]},"turnComplete":true}}`
+	client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(firstTurn)); err != nil {
+			t.Errorf("writing first turn failed: %v", err)
+			return
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(secondTurn)); err != nil {
+			t.Errorf("writing second turn failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+	consumer := func(ctx agent.InvocationContext, _ *model.LLMRequest, resp *model.LLMResponse) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			if resp.Content == nil || len(resp.Content.Parts) == 0 || resp.Content.Parts[0].Text != "consume" {
+				return
+			}
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Author = "processor"
+			ev.Content = genai.NewContentFromText("replaced", genai.RoleModel)
+			if !yield(ev, nil) {
+				return
+			}
+			resp.Content = nil
+		}
+	}
+	f := &Flow{
+		Model:              &fakeLiveModel{client: client},
+		RequestProcessors:  []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		ResponseProcessors: []responseProcessor{consumer},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	next, stop := iter.Pull2(seq)
+	defer stop()
+
+	var got []string
+	for done := false; !done; {
+		ev, err, ok := next()
+		if !ok {
+			t.Fatalf("iterator ended after %v, before the final live event", got)
+		}
+		if err != nil {
+			t.Fatalf("RunLive yielded an error: %v", err)
+		}
+		if ev == nil || ev.Content == nil {
+			got = append(got, "<empty>")
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			got = append(got, ev.Author+": "+p.Text)
+		}
+		done = ev.TurnComplete
+	}
+	want := []string{"processor: replaced", "test-live-agent: done"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RunLive events mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunLive_ResponseProcessorClearsContentStillResetsReconnectBudget(t *testing.T) {
+	const consumedTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"consume"}]}}}`
+	const finalTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"final"}]},"turnComplete":true}}`
+	client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+		if connNum <= 2 {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(consumedTurn)); err != nil {
+				t.Errorf("conn %d write failed: %v", connNum, err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(finalTurn)); err != nil {
+			t.Errorf("conn %d write failed: %v", connNum, err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+	consumer := func(ctx agent.InvocationContext, _ *model.LLMRequest, resp *model.LLMResponse) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			if resp.Content == nil || len(resp.Content.Parts) == 0 || resp.Content.Parts[0].Text != "consume" {
+				return
+			}
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Author = "processor"
+			ev.Content = genai.NewContentFromText("handled", genai.RoleModel)
+			if !yield(ev, nil) {
+				return
+			}
+			resp.Content = nil
+		}
+	}
+	f := &Flow{
+		Model:              &fakeLiveModel{client: client},
+		RequestProcessors:  []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		ResponseProcessors: []responseProcessor{consumer},
+		reconnect:          testLiveReconnectPolicy(1, 5),
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	next, stop := iter.Pull2(seq)
+	defer stop()
+
+	var got []string
+	for done := false; !done; {
+		ev, err, ok := next()
+		if !ok {
+			t.Fatalf("iterator ended after %v, before the final live event", got)
+		}
+		if err != nil {
+			t.Fatalf("RunLive yielded an error after %v: %v", got, err)
+		}
+		if ev == nil || ev.Content == nil {
+			got = append(got, "<empty>")
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			got = append(got, ev.Author+": "+p.Text)
+		}
+		done = ev.TurnComplete
+	}
+	want := []string{"processor: handled", "processor: handled", "test-live-agent: final"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RunLive events across reconnects mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunLive_ResponseProcessorRunsOnEmptyLiveResponse(t *testing.T) {
+	const emptyFrame = `{"serverContent":{}}`
+	const finalTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"done"}]},"turnComplete":true}}`
+	client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(emptyFrame)); err != nil {
+			t.Errorf("writing empty frame failed: %v", err)
+			return
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(finalTurn)); err != nil {
+			t.Errorf("writing final turn failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+	emitted := false
+	emptyObserver := func(ctx agent.InvocationContext, _ *model.LLMRequest, resp *model.LLMResponse) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			if emitted || !isEmptyLiveResponse(resp) {
+				return
+			}
+			emitted = true
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Author = "processor"
+			ev.Content = genai.NewContentFromText("saw-empty", genai.RoleModel)
+			yield(ev, nil)
+		}
+	}
+	f := &Flow{
+		Model:              &fakeLiveModel{client: client},
+		RequestProcessors:  []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		ResponseProcessors: []responseProcessor{emptyObserver},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	next, stop := iter.Pull2(seq)
+	defer stop()
+
+	var got []string
+	for done := false; !done; {
+		ev, err, ok := next()
+		if !ok {
+			t.Fatalf("iterator ended after %v, before the final live event", got)
+		}
+		if err != nil {
+			t.Fatalf("RunLive yielded an error: %v", err)
+		}
+		if ev == nil || ev.Content == nil {
+			got = append(got, "<empty>")
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			got = append(got, ev.Author+": "+p.Text)
+		}
+		done = ev.TurnComplete
+	}
+	want := []string{"processor: saw-empty", "test-live-agent: done"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("RunLive events mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunLive_ResponseProcessorErrorEndsSession(t *testing.T) {
+	const textTurn = `{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"live"}]},"turnComplete":true}}`
+	client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(textTurn)); err != nil {
+			t.Errorf("writing text message failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+	errProcessor := errors.New("live processor failed")
+	failing := func(_ agent.InvocationContext, _ *model.LLMRequest, resp *model.LLMResponse) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			if resp.Content == nil {
+				return
+			}
+			yield(nil, errProcessor)
+		}
+	}
+	laterRan := false
+	later := func(_ agent.InvocationContext, _ *model.LLMRequest, resp *model.LLMResponse) iter.Seq2[*session.Event, error] {
+		return func(func(*session.Event, error) bool) {
+			if resp.Content != nil {
+				laterRan = true
+			}
+		}
+	}
+	f := &Flow{
+		Model:              &fakeLiveModel{client: client},
+		RequestProcessors:  []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		ResponseProcessors: []responseProcessor{noteProcessor("before"), failing, later},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	var got []string
+	var gotErr error
+	for ev, err := range seq {
+		if err != nil {
+			gotErr = err
+			break
+		}
+		if ev != nil && ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				got = append(got, ev.Author+": "+p.Text)
+			}
+		}
+	}
+	if !errors.Is(gotErr, errProcessor) {
+		t.Fatalf("RunLive error = %v, want %v", gotErr, errProcessor)
+	}
+	if diff := cmp.Diff([]string{"processor: before"}, got); diff != "" {
+		t.Errorf("RunLive event texts before the error mismatch (-want +got):\n%s", diff)
+	}
+	if laterRan {
+		t.Error("processor after the failing one ran, want it skipped")
+	}
+}
