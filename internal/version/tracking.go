@@ -24,6 +24,11 @@ import (
 	"strings"
 )
 
+// FrameworkLabelManagedAgent is the SemVer build-metadata suffix appended to
+// the google-adk tracking token on outbound ManagedAgent Interactions API
+// requests.
+const FrameworkLabelManagedAgent = "managed_agent"
+
 // TrackingHeader returns the client labels ADK puts at the front of the
 // user-agent and x-goog-api-client headers so that services can attribute
 // traffic to ADK Go, for example "google-adk/2.6.0 gl-go/1.26.5". Other tokens
@@ -97,17 +102,43 @@ func isGoogleAPI(dest *url.URL) bool {
 	return i >= 0 && strings.EqualFold(host[i:], suffix)
 }
 
+// TrackingHeaderForLabel returns the ADK tracking header tokens with label
+// appended as a SemVer build-metadata suffix on the google-adk token when label
+// is non-empty, or TrackingHeader(nil) unchanged when label is empty.
+func TrackingHeaderForLabel(label string) string {
+	return strings.Join(trackingTokensForLabel(label), " ")
+}
+
+func trackingTokensForLabel(label string) []string {
+	adk := "google-adk/" + Version
+	if label != "" {
+		adk += "+" + label
+	}
+	return append([]string{adk}, goTokens...)
+}
+
 // WithTrackingHeaders returns a copy of h whose user-agent and
 // x-goog-api-client headers hold ADK's tracking labels followed by the tokens
 // h held under any casing of those names, without duplicates. It is the rule
 // adk-python's merge_tracking_headers applies. dest is the URL the request
 // goes to, as for [TrackingHeader]. h is not modified.
 func WithTrackingHeaders(h http.Header, dest *url.URL) http.Header {
+	return withTrackingTokens(h, trackingTokens(dest))
+}
+
+// WithTrackingHeadersForLabel returns a copy of h whose User-Agent and
+// X-Goog-Api-Client headers start with TrackingHeaderForLabel(label) followed
+// by deduplicated caller tokens from any case variant of those keys in sorted
+// key order. h is not modified.
+func WithTrackingHeadersForLabel(h http.Header, label string) http.Header {
+	return withTrackingTokens(h, trackingTokensForLabel(label))
+}
+
+func withTrackingTokens(h http.Header, adk []string) http.Header {
 	merged := h.Clone()
 	if merged == nil {
 		merged = make(http.Header)
 	}
-	adk := trackingTokens(dest)
 	for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
 		tokens := slices.Clone(adk)
 		// Sorted, so differently cased keys merge in the same order every time.

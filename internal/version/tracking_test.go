@@ -490,3 +490,87 @@ func adkToken(header string) string {
 	token, _, _ := strings.Cut(header, " ")
 	return token
 }
+
+func TestWithTrackingHeadersForLabel(t *testing.T) {
+	t.Parallel()
+	adk := "google-adk/" + Version + "+managed_agent " + strings.Join(goTokens, " ")
+
+	if got := TrackingHeaderForLabel(FrameworkLabelManagedAgent); got != adk {
+		t.Errorf("TrackingHeaderForLabel(%q) = %q, want %q", FrameworkLabelManagedAgent, got, adk)
+	}
+	if got := TrackingHeaderForLabel(""); got != TrackingHeader(nil) {
+		t.Errorf("TrackingHeaderForLabel(\"\") = %q, want %q", got, TrackingHeader(nil))
+	}
+	if strings.Contains(TrackingHeader(nil), "+managed_agent") {
+		t.Errorf("TrackingHeader(nil) = %q, must not carry +managed_agent", TrackingHeader(nil))
+	}
+
+	tests := []struct {
+		name string
+		in   http.Header
+		want http.Header
+	}{
+		{
+			name: "nil input",
+			in:   nil,
+			want: http.Header{"User-Agent": {adk}, "X-Goog-Api-Client": {adk}},
+		},
+		{
+			name: "empty header map",
+			in:   http.Header{},
+			want: http.Header{"User-Agent": {adk}, "X-Goog-Api-Client": {adk}},
+		},
+		{
+			name: "caller tokens follow ADK tokens with deduplication and custom header preserved",
+			in:   http.Header{"User-Agent": {"app/1.0 " + adk, "app/1.0"}, "X-Custom": {"v"}},
+			want: http.Header{"User-Agent": {adk + " app/1.0"}, "X-Goog-Api-Client": {adk}, "X-Custom": {"v"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			orig := tt.in.Clone()
+			got := WithTrackingHeadersForLabel(tt.in, FrameworkLabelManagedAgent)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("WithTrackingHeadersForLabel() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(orig, tt.in); diff != "" {
+				t.Errorf("WithTrackingHeadersForLabel() modified its input (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	plain := WithTrackingHeaders(http.Header{"X-Custom": {"v"}}, nil)
+	wantPlain := http.Header{"User-Agent": {TrackingHeader(nil)}, "X-Goog-Api-Client": {TrackingHeader(nil)}, "X-Custom": {"v"}}
+	if diff := cmp.Diff(wantPlain, plain); diff != "" {
+		t.Errorf("WithTrackingHeaders() changed (-want +got):\n%s", diff)
+	}
+}
+
+func TestWithTrackingHeadersForLabel_MixedCase(t *testing.T) {
+	t.Parallel()
+	adk := "google-adk/" + Version + "+managed_agent " + strings.Join(goTokens, " ")
+	in := http.Header{
+		"user-agent":        {"a/1"},
+		"User-Agent":        {"b/2"},
+		"USER-AGENT":        {"c/3"},
+		"uSer-agEnt":        {"d/4"},
+		"x-goog-api-client": {"e/5"},
+	}
+	orig := in.Clone()
+	want := http.Header{
+		"User-Agent":        {adk + " c/3 b/2 d/4 a/1"},
+		"X-Goog-Api-Client": {adk + " e/5"},
+	}
+
+	for range 20 {
+		got := WithTrackingHeadersForLabel(in, FrameworkLabelManagedAgent)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("WithTrackingHeadersForLabel() mixed-case mismatch (-want +got):\n%s", diff)
+		}
+	}
+	if diff := cmp.Diff(orig, in); diff != "" {
+		t.Errorf("WithTrackingHeadersForLabel() modified its input (-want +got):\n%s", diff)
+	}
+}
