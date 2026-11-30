@@ -1424,8 +1424,13 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 	ev.Author = ctx.Agent().Name()
 	ev.Branch = ctx.Branch()
 	ev.LLMResponse = *resp.LLMResponse
-	ev.Actions.StateDelta = stateDelta
-	ev.Actions.ArtifactDelta = artifactDelta
+	// The flow hands each event to the caller while the model call goes on,
+	// and agent code writes into the event it holds (an OutputKey value into
+	// the closing event), so the events of one call must not share these
+	// maps. Each event gets a copy of what the model callbacks recorded so
+	// far.
+	ev.Actions.StateDelta = maps.Clone(stateDelta)
+	ev.Actions.ArtifactDelta = maps.Clone(artifactDelta)
 
 	// Populate ev.LongRunningToolIDs
 	ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(resp.Content, tools)
