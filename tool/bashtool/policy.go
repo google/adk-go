@@ -76,40 +76,41 @@ func newPolicy(allowed, operators []string) policy {
 
 // check returns the words to run command with, or the text that refuses it.
 // The checks run in this order: a blank command, then the blocked
-// operators as substrings of the whole command, then the allowlist. A
-// command that cannot be split is refused under every policy, before the
+// operators as substrings of the command or any parsed word, then parse
+// errors, then the allowlist matched against the parsed words that will run.
+// A command that cannot be split is refused under every policy, before the
 // user is asked to confirm it.
 func (p policy) check(command string) (argv []string, refusal string) {
-	stripped := strings.TrimFunc(command, isSpaceOrSeparator)
-	if stripped == "" {
+	if strings.TrimFunc(command, isSpaceOrSeparator) == "" {
 		return nil, textRequired
 	}
+	argv, err := splitWords(command)
 	for _, op := range p.operators {
-		if strings.Contains(command, op) {
+		if strings.Contains(command, op) || containsOperator(argv, op) {
 			return nil, textBlockedOperator + op
 		}
 	}
-	argv, err := splitWords(command)
 	if err != nil {
 		return nil, textUnableToParse
 	}
 	if p.allowAll {
 		return argv, ""
 	}
-	// The allowlist is matched against the stripped command, and the command
-	// runs as sent; the two split alike except when the command starts or
-	// ends with whitespace that splitWords does not separate on, such as
-	// "\v".
-	words, err := splitWords(stripped)
-	if err != nil {
-		return nil, textUnableToParse
-	}
 	for _, prefix := range p.prefixes {
-		if len(words) >= len(prefix) && slices.Equal(words[:len(prefix)], prefix) {
+		if len(argv) >= len(prefix) && slices.Equal(argv[:len(prefix)], prefix) {
 			return argv, ""
 		}
 	}
 	return nil, textBlockedPrefix + p.listed
+}
+
+func containsOperator(words []string, op string) bool {
+	for _, w := range words {
+		if strings.Contains(w, op) {
+			return true
+		}
+	}
+	return false
 }
 
 // isSpaceOrSeparator reports whether r is trimmed from the ends of a command

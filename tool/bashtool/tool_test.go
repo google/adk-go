@@ -214,15 +214,15 @@ func TestRun_AllowlistWholeTokenMatching(t *testing.T) {
 		{
 			name:    "single words",
 			allowed: []string{"ls", "cat"},
-			allow:   []string{"ls -la", "cat file.txt", "\x1cls -la\x1f"},
-			block:   []string{"lsof -i", "lscpu", "catfish", "./ls", "/tmp/payload/ls", "/bin/ls", "tree"},
+			allow:   []string{"ls -la", "cat file.txt", "  ls -la\t"},
+			block:   []string{"lsof -i", "lscpu", "catfish", "./ls", "/tmp/payload/ls", "/bin/ls", "tree", "\x1cls -la\x1f", "\u00a0ls -la"},
 			blocked: "Command blocked. Permitted prefixes are: ls, cat",
 		},
 		{
 			name:    "paths and multi-word entries",
 			allowed: []string{"/bin/ls", "/usr/bin/unbuffer /bin/cat"},
 			allow:   []string{"/bin/ls -la", "/usr/bin/unbuffer /bin/cat f"},
-			block:   []string{"/bin/lsof", "ls", "/usr/bin/unbuffer sh"},
+			block:   []string{"/bin/lsof", "ls", "/usr/bin/unbuffer sh", "\u00a0/bin/ls", "\x1c/bin/ls", "\v/bin/ls"},
 			blocked: "Command blocked. Permitted prefixes are: /bin/ls, /usr/bin/unbuffer /bin/cat",
 		},
 		{
@@ -306,9 +306,7 @@ func TestRun_UnparsableCommandRefusedOnRestrictedPolicy(t *testing.T) {
 		"approved":    {Confirmed: true},
 	}
 	for name, confirmation := range contexts {
-		// The last command splits, but not once stripped of the trailing
-		// U+001C, and the allowlist matches the stripped command.
-		for _, command := range []string{"ls 'unterminated", `ls "unterminated`, `echo trailing\`, "ls a\\\x1c"} {
+		for _, command := range []string{"ls 'unterminated", `ls "unterminated`, `echo trailing\`} {
 			t.Run(name+"/"+command, func(t *testing.T) {
 				ctx := newCtx(t, confirmation)
 				if diff := cmp.Diff(map[string]any{"error": parseText}, runCmd(t, tl, ctx, command)); diff != "" {
@@ -353,6 +351,9 @@ func TestRun_BlockedOperatorsPrecedenceAndOrder(t *testing.T) {
 		{"quoted operator still refused", "grep 'a|b' file.txt", "Command contains blocked operator: |"},
 		{"operators before allowlist", "unmatched_cmd && true", "Command contains blocked operator: &&"},
 		{"operators matched against the unstripped command", "ls\n", "Command contains blocked operator: \n"},
+		{"operator reassembled across double quotes", `sh -c true&""&id`, "Command contains blocked operator: &&"},
+		{"operator reassembled across single quotes", `sh -c echo$''(id)`, "Command contains blocked operator: $("},
+		{"operator reassembled across backslash escape", `sh -c true&\&id`, "Command contains blocked operator: &&"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

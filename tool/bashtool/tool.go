@@ -57,11 +57,14 @@ type Config struct {
 	AllowedCommandPrefixes []string
 
 	// BlockedOperators lists substrings that make a command refused
-	// wherever they occur, inside quotes too, whatever
+	// wherever they occur, in the raw command string (inside quotes too)
+	// or in any parsed word after splitting, whatever
 	// AllowedCommandPrefixes allows. The first entry, in order, that the
 	// command contains is named in the refusal. Commands never run through
 	// a shell, so "|", ";" or "$(" are passed to the program as ordinary
-	// arguments unless listed here. Nil or empty blocks nothing.
+	// arguments unless listed here; this check cannot prevent an allowed
+	// shell interpreter (such as "sh -c") from parsing further quoting
+	// inside its own script argument. Nil or empty blocks nothing.
 	BlockedOperators []string
 
 	// Timeout bounds each command, from its start to the end of its output
@@ -127,9 +130,11 @@ type bashTool struct {
 // approved call answers {"error": "ExecuteBashTool is only supported on
 // POSIX systems."}.
 //
-// When the call's context is done while the command runs, the tool kills
-// the process group, waits for the command, and returns context.Cause of
-// the context as its error.
+// When the call's context is already done, the tool does not start the
+// command and returns context.Cause of the context as its error. When the
+// context is done while the command runs, the tool kills the process group,
+// waits for the command, and returns context.Cause of the context as its
+// error.
 //
 // New returns an error when Config.Workspace is empty and the working
 // directory cannot be read. The tool is safe for concurrent use.

@@ -45,9 +45,14 @@ const (
 // execute runs argv as a new process in t.workspace, without a shell, with
 // an empty standard input, in a new process group. It answers the completed,
 // timed-out or failed result map; on every path it has killed the group,
-// reaped the child and closed every pipe before it returns. When ctx is done
-// first, it returns context.Cause(ctx) and no result.
+// reaped the child and closed every pipe before it returns. When ctx is
+// already done, it starts nothing and returns context.Cause(ctx); when ctx
+// is done while the command runs, it kills the group, waits for the child
+// and returns context.Cause(ctx) and no result.
 func (t *bashTool) execute(ctx context.Context, argv []string) (map[string]any, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	// Every path closes all four pipe ends through these defers.
 	outR, outW, err := os.Pipe()
 	if err != nil {

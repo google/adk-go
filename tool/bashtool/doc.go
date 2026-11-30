@@ -40,5 +40,10 @@
 // the user's answer, and only an approved call runs the command. The result
 // holds the command's stdout, stderr and exit status.
 //
+// The tool does not apply per-command operating system resource limits
+// (such as memory, file size, process count or core dump limits). Isolate
+// the host with container or OS-level limits when running untrusted
+// commands.
+//
 // On systems that are not unix an approved command is not run.
 package bashtool

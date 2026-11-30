@@ -387,6 +387,40 @@ func TestRun_ContextCancellationKillsProcessGroupAndReturnsCause(t *testing.T) {
 	waitProcessGone(t, bgPid)
 }
 
+func TestRun_CancelledContextDoesNotStartCommand(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		timeout *time.Duration
+	}{
+		{"default timeout", nil},
+		{"zero timeout", new(time.Duration(0))},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			tl := mustNew(t, bashtool.Config{Workspace: dir, Timeout: tc.timeout})
+			base, cancel := context.WithCancelCause(t.Context())
+			cause := errors.New("bashtool test: cancelled before run")
+			cancel(cause)
+			ctx := newCtxWithContext(t, base, &toolconfirmation.ToolConfirmation{Confirmed: true})
+
+			got, err := tl.Run(ctx, map[string]any{"command": `sh -c 'echo ran > touched'`})
+
+			if got != nil {
+				t.Errorf("Run() result = %v, want nil", got)
+			}
+			if !errors.Is(err, cause) {
+				t.Errorf("Run() error = %v, want %v", err, cause)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "touched")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("os.Stat(touched) error = %v, want os.ErrNotExist", statErr)
+			}
+		})
+	}
+}
+
 func TestTimeoutZeroBehavior(t *testing.T) {
 	t.Parallel()
 
@@ -498,10 +532,10 @@ func TestRun_TimeoutKeepsOutputWrittenBeforeTheKill(t *testing.T) {
 	}
 }
 
-// TestRegressionF7EmptyStdinIsolatedSubprocess gives a helper process a
+// TestRun_EmptyStdinDoesNotReadParentStdin gives a helper process a
 // standard input that holds a line and stays open; an approved cat in the
 // helper must read nothing from it. No descriptor of this process changes.
-func TestRegressionF7EmptyStdinIsolatedSubprocess(t *testing.T) {
+func TestRun_EmptyStdinDoesNotReadParentStdin(t *testing.T) {
 	t.Parallel()
 	pipeR, pipeW, err := os.Pipe()
 	if err != nil {
@@ -513,12 +547,12 @@ func TestRegressionF7EmptyStdinIsolatedSubprocess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	runTestHelper(t, "TestRegressionF7Helper", pipeR)
+	runTestHelper(t, "TestRun_EmptyStdinDoesNotReadParentStdinHelper", pipeR)
 }
 
-// TestRegressionF7Helper is the helper process of
-// TestRegressionF7EmptyStdinIsolatedSubprocess.
-func TestRegressionF7Helper(t *testing.T) {
+// TestRun_EmptyStdinDoesNotReadParentStdinHelper is the helper process of
+// TestRun_EmptyStdinDoesNotReadParentStdin.
+func TestRun_EmptyStdinDoesNotReadParentStdinHelper(t *testing.T) {
 	if os.Getenv(helperEnv) != t.Name() {
 		return
 	}
