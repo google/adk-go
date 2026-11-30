@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 type userFunctionCall struct {
@@ -73,6 +74,31 @@ func getUserFunctionCallAt(events session.Events, index int, agentName, scope st
 		}
 	}
 	return nil
+}
+
+// agentFunctionCallNamesByID maps the ID of each named function call that
+// agentName made in scope to the names of the calls under that ID, for
+// withoutCredentialParts. It reads every event in scope, so an answer is
+// matched to its call when the calls sit in several events and when the
+// message falls back to history.
+// Several calls can share an ID (or have none), so each ID keeps every name.
+// An empty agentName skips the author gate, as in collectRemoteFunctionCallIDs.
+// BeforeRun replies count too: a name can only make the filter drop more.
+func agentFunctionCallNamesByID(events session.Events, agentName, scope string) map[string][]string {
+	names := make(map[string][]string)
+	for i := range events.Len() {
+		event := events.At(i)
+		if event == nil || event.Content == nil || event.IsolationScope != scope || (agentName != "" && event.Author != agentName) {
+			continue
+		}
+		for _, part := range event.Content.Parts {
+			if part == nil || part.FunctionCall == nil || part.FunctionCall.Name == "" {
+				continue
+			}
+			names[part.FunctionCall.ID] = append(names[part.FunctionCall.ID], part.FunctionCall.Name)
+		}
+	}
+	return names
 }
 
 func isFunctionCallEvent(event *session.Event, callID, agentName string) bool {
@@ -150,6 +176,126 @@ func unmatchedFunctionResponseText(fr *genai.FunctionResponse) string {
 	return fmt.Sprintf("Tool %s returned: %s", name, marshalFunctionResponseJSON(fr.Response))
 }
 
+// mockRequiredUserAuthFunctionCallName is the call ADK synthesizes locally
+// when the peer asks the user to authenticate. Peers in other ADK languages
+// use the same name.
+const mockRequiredUserAuthFunctionCallName = "mock_function_call_for_required_user_auth"
+
+// credentialResponseCallNames are the calls whose response carries credential
+// material. A call by the mock name is not dropped: its arguments hold the
+// peer's own sign-in prompt.
+var credentialResponseCallNames = []string{
+	mockRequiredUserAuthFunctionCallName,
+	toolauth.RequestCredentialFunctionCallName,
+}
+
+// credentialPayloadKeys are the top-level keys of a serialized toolauth.Config,
+// in both the snake_case and the camelCase form.
+var credentialPayloadKeys = []string{
+	"auth_scheme",
+	"authScheme",
+	"exchanged_auth_credential",
+	"exchangedAuthCredential",
+	"raw_auth_credential",
+	"rawAuthCredential",
+}
+
+// authConfigArgKeys are the call arguments that hold a serialized
+// toolauth.Config, as in toolauth.ToolArguments.
+var authConfigArgKeys = []string{"authConfig", "auth_config"}
+
+// payloadIsAuthConfig reports whether payload looks like a serialized
+// toolauth.Config: a map holding any of credentialPayloadKeys, either directly
+// or as the only "result" entry of a map. It is a shape check and fails closed:
+// any tool whose response has that shape is treated as a credential.
+func payloadIsAuthConfig(payload any) bool {
+	candidate := payload
+	if m, ok := payload.(map[string]any); ok && len(m) == 1 {
+		if inner, ok := m["result"]; ok {
+			candidate = inner
+		}
+	}
+	m, ok := candidate.(map[string]any)
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(credentialPayloadKeys, func(key string) bool {
+		_, ok := m[key]
+		return ok
+	})
+}
+
+// isCredentialFunctionResponse reports whether fr carries credential material:
+// it answers a call named in credentialResponseCallNames, under its own name or
+// under one of matchedCallNames (the names of the calls with fr's ID, when the
+// caller knows them), or its payload has the toolauth.Config shape.
+func isCredentialFunctionResponse(fr *genai.FunctionResponse, matchedCallNames []string) bool {
+	isCredentialName := func(name string) bool { return slices.Contains(credentialResponseCallNames, name) }
+	if slices.ContainsFunc(matchedCallNames, isCredentialName) || isCredentialName(fr.Name) {
+		return true
+	}
+	return payloadIsAuthConfig(fr.Response)
+}
+
+// isCredentialFunctionCall reports whether fc carries credential material: it
+// is an adk_request_credential call, or one of authConfigArgKeys holds a
+// toolauth.Config. Top-level arguments are not checked, so an ordinary call
+// that takes an auth_scheme argument is kept.
+func isCredentialFunctionCall(fc *genai.FunctionCall) bool {
+	if fc.Name == toolauth.RequestCredentialFunctionCallName {
+		return true
+	}
+	return slices.ContainsFunc(authConfigArgKeys, func(key string) bool {
+		return payloadIsAuthConfig(fc.Args[key])
+	})
+}
+
+// isCredentialPart reports whether part is a function call or a function
+// response that carries credential material. matchedCallNames is as for
+// withoutCredentialParts.
+func isCredentialPart(part *genai.Part, matchedCallNames map[string][]string) bool {
+	switch {
+	case part == nil:
+		return false
+	case part.FunctionResponse != nil:
+		return isCredentialFunctionResponse(part.FunctionResponse, matchedCallNames[part.FunctionResponse.ID])
+	case part.FunctionCall != nil:
+		return isCredentialFunctionCall(part.FunctionCall)
+	default:
+		return false
+	}
+}
+
+// withoutCredentialParts returns event without the parts that carry credential
+// material, so that no adk_request_credential call, no answer to it and no
+// response shaped like a toolauth.Config reaches the peer. matchedCallNames
+// maps a function call ID to the names of the calls under that ID, as
+// agentFunctionCallNamesByID returns; it lets the filter drop an answer to a
+// credential call that the user sent under another name. It may be nil.
+//
+// When no part is dropped, event itself is returned. Otherwise the result is a
+// copy of event with its own Content, and event is left unchanged: it is the
+// stored session event.
+func withoutCredentialParts(event *session.Event, matchedCallNames map[string][]string) *session.Event {
+	if event == nil || event.Content == nil {
+		return event
+	}
+	kept := make([]*genai.Part, 0, len(event.Content.Parts))
+	for _, part := range event.Content.Parts {
+		if !isCredentialPart(part, matchedCallNames) {
+			kept = append(kept, part)
+		}
+	}
+	if len(kept) == len(event.Content.Parts) {
+		return event
+	}
+	filtered := *event
+	content := *event.Content
+	content.Parts = kept
+	filtered.Content = &content
+	return &filtered
+}
+
 // toMissingRemoteSessionParts returns content parts for all events we think are not present in the remote session
 // and a2a contextID if it was found in a remote agent event metadata.
 // We iterate backward until an event authored by this agent, other than a BeforeRun reply, is found.
@@ -183,6 +329,7 @@ func toMissingRemoteSessionParts(ctx agent.InvocationContext, events session.Eve
 	}
 
 	remoteFCIDs := collectRemoteFunctionCallIDs(events, ctx.Agent().Name(), ctx.IsolationScope())
+	callNames := agentFunctionCallNamesByID(events, ctx.Agent().Name(), ctx.IsolationScope())
 	result := make([]*a2a.Part, 0, partCount)
 	for i := lastRemoteResponseIndex + 1; i < events.Len(); i++ {
 		event := events.At(i)
@@ -190,6 +337,9 @@ func toMissingRemoteSessionParts(ctx agent.InvocationContext, events session.Eve
 		if event.IsolationScope != ctx.IsolationScope() {
 			continue
 		}
+		// Before presentAsUserMessage, which inlines call arguments and
+		// response payloads into text where credential parts cannot be told apart.
+		event = withoutCredentialParts(event, callNames)
 		// BeforeRun replies, like other agents' replies, are context the
 		// peer has not seen. Render their calls as text rather than peer calls.
 		// Keep anonymous wrappers' existing attribution behavior.
@@ -204,9 +354,26 @@ func toMissingRemoteSessionParts(ctx agent.InvocationContext, events session.Eve
 			log.Warn(ctx, "failed to convert parts for session event", "index", i, "error", err)
 			continue
 		}
+		if event.Author == "user" {
+			markUserInput(parts)
+		}
 		result = append(result, parts...)
 	}
 	return result, contextID
+}
+
+// userInputMetaKey is the A2A part metadata key that tells the peer a part
+// came from the user. Another agent's turn counts once presentAsUserMessage
+// has rewritten it as a user message.
+const userInputMetaKey = "is_user_input"
+
+// markUserInput sets userInputMetaKey on every part, keeping the metadata a
+// part already has. The resume path does not call it: a resume carries the
+// answer parts without part metadata.
+func markUserInput(parts []*a2a.Part) {
+	for _, p := range parts {
+		p.SetMeta(userInputMetaKey, true)
+	}
 }
 
 // hasIsolationScopeHistory reports whether the session already holds at

@@ -560,21 +560,23 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 		req := &a2a.SendMessageRequest{Message: msg, Config: cfg.MessageSendConfig}
 		processor := newRunProcessor(cfg, req)
 
-		if bcbResp, bcbErr := processor.runBeforeA2ARequestCallbacks(ctx); bcbResp != nil || bcbErr != nil {
-			if acbResp, acbErr := processor.runAfterA2ARequestCallbacks(ctx, bcbResp, bcbErr); acbResp != nil || acbErr != nil {
-				yield(acbResp, acbErr)
-			} else {
-				yield(bcbResp, bcbErr)
-			}
-			return
-		}
-
+		// Nothing to send: the request is not sent, so the before-request
+		// callbacks do not see it.
 		if len(msg.Parts) == 0 {
 			resp := adka2a.NewRemoteAgentEvent(ctx)
 			if cbResp, cbErr := processor.runAfterA2ARequestCallbacks(ctx, resp, err); cbResp != nil || cbErr != nil {
 				yield(cbResp, cbErr)
 			} else {
 				yield(resp, nil)
+			}
+			return
+		}
+
+		if bcbResp, bcbErr := processor.runBeforeA2ARequestCallbacks(ctx); bcbResp != nil || bcbErr != nil {
+			if acbResp, acbErr := processor.runAfterA2ARequestCallbacks(ctx, bcbResp, bcbErr); acbResp != nil || acbErr != nil {
+				yield(acbResp, acbErr)
+			} else {
+				yield(bcbResp, bcbErr)
 			}
 			return
 		}
@@ -729,15 +731,19 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 	// preserve_as_resume forbids flattening any FR when any other stays as data.
 	// IsolationScope prevents sibling-scope function calls from leaking TaskID/contextID.
 	if userFnCall := getUserFunctionCallAt(events, events.Len()-1, ctx.Agent().Name(), ctx.IsolationScope()); userFnCall != nil {
-		event := userFnCall.response
+		event := withoutCredentialParts(userFnCall.response, agentFunctionCallNamesByID(events, ctx.Agent().Name(), ctx.IsolationScope()))
 		parts, err := convertParts(ctx, cfg, event, nil)
 		if err != nil {
 			return nil, fmt.Errorf("event part conversion failed: %w", err)
 		}
-		msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
-		msg.TaskID = userFnCall.taskID
-		msg.ContextID = userFnCall.contextID
-		return msg, nil
+		// With nothing left to send, such as a credential-only answer, the
+		// message is built from history instead and resumes no task.
+		if len(parts) > 0 {
+			msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
+			msg.TaskID = userFnCall.taskID
+			msg.ContextID = userFnCall.contextID
+			return msg, nil
+		}
 	}
 
 	parts, contextID := toMissingRemoteSessionParts(ctx, events, cfg)
@@ -749,10 +755,11 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 			event := session.NewEvent(ctx, ctx.InvocationID())
 			event.Author = "user"
 			event.Content = uc
-			seeded, err := convertParts(ctx, cfg, event, nil)
+			seeded, err := convertParts(ctx, cfg, withoutCredentialParts(event, nil), nil)
 			if err != nil {
 				return nil, fmt.Errorf("event part conversion failed: %w", err)
 			}
+			markUserInput(seeded)
 			parts = seeded
 		}
 	}
