@@ -46,6 +46,9 @@ var ErrNotFound = errors.New("session not found")
 // It provides a set of methods for managing sessions and events.
 type Service interface {
 	Create(context.Context, *CreateRequest) (*CreateResponse, error)
+	// Get returns the session the request names, with the events that
+	// GetRequest.NumRecentEvents, GetRequest.After and GetRequest.ExcludeEvents
+	// select.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
 	// List returns the sessions that match the request, ordered by last update
 	// time ascending, so the last session is the most recently active one.
@@ -112,7 +115,9 @@ type GetRequest struct {
 	SessionID string
 
 	// NumRecentEvents returns at most NumRecentEvents most recent events.
-	// Optional: if zero, the filter is not applied.
+	// Optional: if zero, the filter is not applied. A negative value is an
+	// error: Get returns it before reading any event, and it does not wrap
+	// [ErrNotFound]. It is checked even when ExcludeEvents is true.
 	NumRecentEvents int
 	// After returns events with timestamp >= the given time.
 	// Optional: if zero, the filter is not applied.

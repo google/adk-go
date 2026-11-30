@@ -228,6 +228,9 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 	if appName == "" || userID == "" || sessionID == "" {
 		return nil, fmt.Errorf("app_name, user_id, session_id are required, got app_name: %q, user_id: %q, session_id: %q", appName, userID, sessionID)
 	}
+	if err := sessionutils.CheckNumRecentEvents(req.NumRecentEvents); err != nil {
+		return nil, err
+	}
 
 	var foundSession storageSession
 	err := s.db.WithContext(ctx).

@@ -46,12 +46,14 @@ type fakeSessions struct {
 	// appends counts AppendEvent RPCs, so a test can tell a backend error
 	// apart from a local short-circuit that never reached the server.
 	appends atomic.Int32
-	// listEvents counts ListEvents RPCs, so a test can tell whether Get read
-	// the session's events.
+	// gets and listEvents count GetSession and ListEvents RPCs, so a test can
+	// tell which reads a Get sent.
+	gets       atomic.Int32
 	listEvents atomic.Int32
 }
 
 func (f *fakeSessions) GetSession(_ context.Context, req *aiplatformpb.GetSessionRequest) (*aiplatformpb.Session, error) {
+	f.gets.Add(1)
 	switch {
 	case strings.HasSuffix(req.GetName(), "/sessions/owned"):
 		return &aiplatformpb.Session{Name: req.GetName(), UserId: "user1", UpdateTime: timestamppb.Now()}, nil
