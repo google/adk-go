@@ -32,10 +32,7 @@ type localSession struct {
 	userID    string
 	sessionID string
 
-	// Keeps database commits and persistent local updates in the same order.
-	appendGate chan struct{}
-
-	// guards state, events, updatedAt and appendGate initialization
+	// guards state, events and updatedAt
 	mu        sync.RWMutex
 	events    []*session.Event
 	state     map[string]any

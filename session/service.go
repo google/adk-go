@@ -41,6 +41,24 @@ import (
 // as fmt.Errorf("%w: …: %w", session.ErrNotFound, err).
 var ErrNotFound = errors.New("session not found")
 
+// ErrStaleSession reports that the session passed to [Service.AppendEvent] is
+// stale because a newer update has been committed to storage since the session
+// value was loaded.
+//
+// Persistent [Service] implementations that enforce optimistic concurrency
+// (such as session/database) wrap ErrStaleSession from [Service.AppendEvent]
+// when the stored session's update time is newer than the caller's
+// [Session.LastUpdateTime]:
+//
+//	if errors.Is(err, session.ErrStaleSession) { … }
+//
+// In this module, session/database makes that check. [InMemoryService] and
+// session/vertexai do not. A caller that gets the error loads the session
+// again with [Service.Get] and retries.
+//
+// When AppendEvent returns ErrStaleSession, storage is not modified.
+var ErrStaleSession = errors.New("stale session")
+
 // Service is a session storage service.
 //
 // It provides a set of methods for managing sessions and events.

@@ -64,6 +64,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -77,6 +78,23 @@ import (
 // databaseService is an database implementation of sessionService.Service.
 type databaseService struct {
 	db *gorm.DB
+
+	sessionLocksMu sync.Mutex
+	// sessionLocks holds the lock of every session an AppendEvent call holds
+	// or waits for. Guarded by sessionLocksMu; nil until the first append.
+	sessionLocks map[sessionLockKey]*sessionLock
+}
+
+// sessionLockKey identifies a session in databaseService.sessionLocks.
+type sessionLockKey struct {
+	appName, userID, sessionID string
+}
+
+// sessionLock serializes appends to one session. refs counts the calls that
+// hold or wait for gate, and is guarded by databaseService.sessionLocksMu.
+type sessionLock struct {
+	gate chan struct{}
+	refs int
 }
 
 // NewSessionService creates a new [session.Service] implementation that uses a
@@ -472,12 +490,8 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	if !ok {
 		return fmt.Errorf("unexpected session type %T", sess)
 	}
-	// Like adk-python, keep temporary state local even if persistence fails.
+	// Keep temporary state local even if persistence fails.
 	sess.mu.Lock()
-	if sess.appendGate == nil {
-		sess.appendGate = make(chan struct{}, 1)
-	}
-	appendGate := sess.appendGate
 	for key, value := range event.Actions.StateDelta {
 		if strings.HasPrefix(key, session.KeyPrefixTemp) {
 			sess.state[key] = value
@@ -485,12 +499,11 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	}
 	sess.mu.Unlock()
 
-	select {
-	case appendGate <- struct{}{}:
-		defer func() { <-appendGate }()
-	case <-ctx.Done():
-		return ctx.Err()
+	unlock, err := s.lockSession(ctx, sess.AppName(), sess.UserID(), sess.ID())
+	if err != nil {
+		return err
 	}
+	defer unlock()
 
 	event = trimTempDeltaState(event)
 	// Publish persistent state, history and update time only after Commit succeeds.
@@ -501,14 +514,62 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	return sess.appendEvent(event)
 }
 
+// lockSession waits until no other AppendEvent call of s holds the session
+// (appName, userID, sessionID) or ctx ends, and returns the function that
+// releases it.
+//
+// The database locks the session row too, but SQLite ignores FOR UPDATE: two
+// connections that read the session and then both write fail with "database
+// is locked" instead of the later one seeing the earlier commit and returning
+// session.ErrStaleSession.
+func (s *databaseService) lockSession(ctx context.Context, appName, userID, sessionID string) (func(), error) {
+	key := sessionLockKey{appName: appName, userID: userID, sessionID: sessionID}
+	s.sessionLocksMu.Lock()
+	if s.sessionLocks == nil {
+		s.sessionLocks = make(map[sessionLockKey]*sessionLock)
+	}
+	l := s.sessionLocks[key]
+	if l == nil {
+		l = &sessionLock{gate: make(chan struct{}, 1)}
+		s.sessionLocks[key] = l
+	}
+	l.refs++
+	s.sessionLocksMu.Unlock()
+
+	dropRef := func() {
+		s.sessionLocksMu.Lock()
+		defer s.sessionLocksMu.Unlock()
+		// Drop the entry with its last user, so the map holds only the
+		// sessions being appended to.
+		l.refs--
+		if l.refs == 0 {
+			delete(s.sessionLocks, key)
+		}
+	}
+
+	select {
+	case l.gate <- struct{}{}:
+		return func() {
+			<-l.gate
+			dropRef()
+		}, nil
+	case <-ctx.Done():
+		dropRef()
+		return nil, ctx.Err()
+	}
+}
+
 // applyEvent fetches the session, validates it, applies state changes from an
 // event, and saves the event atomically.
 func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, event *session.Event) error {
 	// Wrap database operations in a single transaction.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Fetch the session object from storage.
+		// Fetch and lock the session row, so that a concurrent append to the
+		// same session waits for this one and then sees its update time.
+		// SQLite ignores the clause; lockSession serializes appends there.
 		var storageSess storageSession
-		err := tx.Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
+		err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
 			First(&storageSess).Error
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -523,7 +584,8 @@ func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, ev
 		sessionUpdateTime := sess.LastUpdateTime().UnixMicro()
 		if storageUpdateTime > sessionUpdateTime {
 			return fmt.Errorf(
-				"stale session error: last update time from request (%s) is older than in database (%s)",
+				"%w: stale session error: last update time from request (%s) is older than in database (%s)",
+				session.ErrStaleSession,
 				time.UnixMicro(sessionUpdateTime).Format(time.RFC3339Nano),
 				time.UnixMicro(storageUpdateTime).Format(time.RFC3339Nano),
 			)
