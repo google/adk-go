@@ -212,8 +212,9 @@ func (r *Runner) runNode(
 
 		// The plugin manager in ictx is this runner's own, or for a
 		// sub-runner that agenttool starts without plugins, the calling run's.
-		// Either way, its OnEventCallback sees every event this runner yields.
-		if eventPlugins := plugininternal.FromContext(ictx); eventPlugins != nil {
+		// Either way, its OnEventCallback sees every event this runner yields,
+		// except partial SSE chunks when the calling run is not streaming.
+		if eventPlugins := plugininternal.FromContext(ictx); eventPlugins != nil && (!event.LLMResponse.Partial || !suppressPartialOnEvent(ictx)) {
 			// Captured before the plugin runs: one that mutates the event in
 			// place has already overwritten this field by the time the callback
 			// returns.
@@ -271,11 +272,11 @@ func (r *Runner) newNodeInvocationContext(
 	cfg agent.RunConfig,
 ) agent.Context {
 	ctx = parentmap.ToContext(ctx, r.parents)
+	ctx = r.withPluginManager(ctx)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingMode(cfg.StreamingMode),
 		MaxLLMCalls:   runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
 	})
-	ctx = r.withPluginManager(ctx)
 
 	var artifacts agent.Artifacts
 	if r.artifactService != nil {

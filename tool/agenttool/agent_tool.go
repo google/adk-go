@@ -62,9 +62,11 @@ type Config struct {
 	// the calling runner. By default the nested run inherits them: their
 	// agent, model, tool and OnEventCallback hooks also see the wrapped agent,
 	// its model calls, its tools and its events, while the calling runner keeps
-	// its run-level callbacks and closes its plugins. With DisablePlugins set,
-	// the calling runner's BeforeToolCallback and AfterToolCallback still run
-	// around the agent tool call itself.
+	// its run-level callbacks and closes its plugins. Inherited hooks,
+	// including OnEventCallback, may be called concurrently when parallel
+	// sub-agents or parallel tool calls invoke agent tools. With DisablePlugins
+	// set, the calling runner's BeforeToolCallback and AfterToolCallback still
+	// run around the agent tool call itself.
 	DisablePlugins bool
 }
 

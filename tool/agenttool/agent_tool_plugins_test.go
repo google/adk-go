@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
@@ -301,4 +302,293 @@ func TestAgentTool_DisablePlugins(t *testing.T) {
 			t.Errorf("onEvents diff (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestAgentTool_OnEventStreamingMode(t *testing.T) {
+	type observedEvent struct {
+		Author  string
+		Partial bool
+		Text    string
+	}
+
+	tests := []struct {
+		name      string
+		outerMode agent.StreamingMode
+		wantSub   []observedEvent
+	}{
+		{
+			name:      "default_non_streaming_outer_run_omits_partial_nested_events",
+			outerMode: "",
+			wantSub: []observedEvent{
+				{Author: "sub_agent", Partial: false, Text: "hello"},
+			},
+		},
+		{
+			name:      "explicit_none_outer_run_omits_partial_nested_events",
+			outerMode: agent.StreamingModeNone,
+			wantSub: []observedEvent{
+				{Author: "sub_agent", Partial: false, Text: "hello"},
+			},
+		},
+		{
+			name:      "sse_outer_run_streams_partial_nested_events",
+			outerMode: agent.StreamingModeSSE,
+			wantSub: []observedEvent{
+				{Author: "sub_agent", Partial: true, Text: "hel"},
+				{Author: "sub_agent", Partial: true, Text: "lo"},
+				{Author: "sub_agent", Partial: false, Text: "hello"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sub := newPluginTestAgent(t, llmagent.Config{
+				Name:        "sub_agent",
+				Description: "streaming sub-agent",
+				Model:       &streamingTurnModel{chunks: []string{"hel", "lo"}, final: "hello"},
+			})
+			parent := newPluginTestAgent(t, llmagent.Config{
+				Name: "parent",
+				Model: &scriptedTurnModel{turns: []*genai.Content{
+					callTurn("c_sub", "sub_agent", map[string]any{"request": "greet"}),
+					genai.NewContentFromText("parent done", genai.RoleModel),
+				}},
+				Tools: []tool.Tool{agenttool.New(sub, nil)},
+			})
+
+			var mu sync.Mutex
+			var subEvents []observedEvent
+			pl, err := plugin.New(plugin.Config{
+				Name: "observer",
+				OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+					if ev.Author != "sub_agent" {
+						return nil, nil
+					}
+					var text string
+					if ev.Content != nil && len(ev.Content.Parts) > 0 {
+						text = ev.Content.Parts[0].Text
+					}
+					mu.Lock()
+					subEvents = append(subEvents, observedEvent{
+						Author:  ev.Author,
+						Partial: ev.Partial,
+						Text:    text,
+					})
+					mu.Unlock()
+					return nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v", err)
+			}
+
+			r, err := runner.New(runner.Config{
+				AppName:           "app",
+				Agent:             parent,
+				SessionService:    session.InMemoryService(),
+				AutoCreateSession: true,
+				PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{pl}},
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			var finalText string
+			for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{StreamingMode: tt.outerMode}) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if ev.Content != nil && len(ev.Content.Parts) > 0 && ev.Content.Parts[0].Text != "" {
+					finalText = ev.Content.Parts[0].Text
+				}
+			}
+
+			if finalText != "parent done" {
+				t.Errorf("finalText = %q, want %q", finalText, "parent done")
+			}
+			if diff := cmp.Diff(tt.wantSub, subEvents); diff != "" {
+				t.Errorf("sub_agent OnEventCallback events diff (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("two_hop_non_streaming_outer_run_omits_partial_leaf_events", func(t *testing.T) {
+		leaf := newPluginTestAgent(t, llmagent.Config{
+			Name:        "leaf",
+			Description: "streaming leaf",
+			Model:       &streamingTurnModel{chunks: []string{"ab", "cd"}, final: "abcd"},
+		})
+		middle := newPluginTestAgent(t, llmagent.Config{
+			Name:        "middle",
+			Description: "middle delegator",
+			Model: &scriptedTurnModel{turns: []*genai.Content{
+				callTurn("c_leaf", "leaf", map[string]any{"request": "to leaf"}),
+				genai.NewContentFromText("middle done", genai.RoleModel),
+			}},
+			Tools: []tool.Tool{agenttool.New(leaf, nil)},
+		})
+		parent := newPluginTestAgent(t, llmagent.Config{
+			Name: "parent",
+			Model: &scriptedTurnModel{turns: []*genai.Content{
+				callTurn("c_mid", "middle", map[string]any{"request": "to middle"}),
+				genai.NewContentFromText("parent done", genai.RoleModel),
+			}},
+			Tools: []tool.Tool{agenttool.New(middle, nil)},
+		})
+
+		var mu sync.Mutex
+		var leafEvents []observedEvent
+		pl, err := plugin.New(plugin.Config{
+			Name: "observer",
+			OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+				if ev.Author != "leaf" {
+					return nil, nil
+				}
+				var text string
+				if ev.Content != nil && len(ev.Content.Parts) > 0 {
+					text = ev.Content.Parts[0].Text
+				}
+				mu.Lock()
+				leafEvents = append(leafEvents, observedEvent{
+					Author:  ev.Author,
+					Partial: ev.Partial,
+					Text:    text,
+				})
+				mu.Unlock()
+				return nil, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New() error = %v", err)
+		}
+
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             parent,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{pl}},
+		})
+		if err != nil {
+			t.Fatalf("runner.New() error = %v", err)
+		}
+
+		for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeNone}) {
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+		}
+
+		wantLeaf := []observedEvent{
+			{Author: "leaf", Partial: false, Text: "abcd"},
+		}
+		if diff := cmp.Diff(wantLeaf, leafEvents); diff != "" {
+			t.Errorf("leaf OnEventCallback events diff (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// TestAgentTool_ConcurrentOnEventCallback exercises concurrent outer and nested
+// OnEventCallback calls within a single Runner.Run invocation under -race.
+func TestAgentTool_ConcurrentOnEventCallback(t *testing.T) {
+	const eventsPerBranch = 10
+
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	pl, err := plugin.New(plugin.Config{
+		Name: "concurrent_observer",
+		OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+			mu.Lock()
+			counts[ev.Author]++
+			mu.Unlock()
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v", err)
+	}
+
+	subLeaf, err := agent.New(agent.Config{
+		Name:        "sub_leaf",
+		Description: "emits nested events",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for range eventsPerBranch {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "sub_leaf"
+					ev.Content = genai.NewContentFromText("nested", genai.RoleModel)
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	branchA := newPluginTestAgent(t, llmagent.Config{
+		Name: "branch_a",
+		Model: &scriptedTurnModel{turns: []*genai.Content{
+			callTurn("c_sub", "sub_leaf", map[string]any{"request": "go"}),
+			genai.NewContentFromText("a done", genai.RoleModel),
+		}},
+		Tools: []tool.Tool{agenttool.New(subLeaf, nil)},
+	})
+	branchB, err := agent.New(agent.Config{
+		Name: "branch_b",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for range eventsPerBranch {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "branch_b"
+					ev.Content = genai.NewContentFromText("outer", genai.RoleModel)
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	root, err := parallelagent.New(parallelagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "parallel_root",
+			SubAgents: []agent.Agent{branchA, branchB},
+		},
+	})
+	if err != nil {
+		t.Fatalf("parallelagent.New() error = %v", err)
+	}
+
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             root,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{pl}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	}
+
+	wantCounts := map[string]int{
+		"branch_a": 3,
+		"branch_b": eventsPerBranch,
+		"sub_leaf": eventsPerBranch,
+	}
+	if diff := cmp.Diff(wantCounts, counts); diff != "" {
+		t.Errorf("OnEventCallback author counts diff (-want +got):\n%s", diff)
+	}
 }

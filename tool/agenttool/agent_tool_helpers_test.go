@@ -58,3 +58,35 @@ func callTurn(id, name string, args map[string]any) *genai.Content {
 		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: id, Name: name, Args: args}}},
 	}
 }
+
+// streamingTurnModel emits Partial chunks followed by the combined text when
+// stream is true, and only the combined final response when stream is false.
+type streamingTurnModel struct {
+	chunks []string
+	final  string
+}
+
+func (m *streamingTurnModel) Name() string { return "streaming-turn-model" }
+
+func (m *streamingTurnModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *streamingTurnModel) GenerateContent(_ context.Context, _ *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if stream {
+			for _, chunk := range m.chunks {
+				if !yield(&model.LLMResponse{
+					Content: genai.NewContentFromText(chunk, genai.RoleModel),
+					Partial: true,
+				}, nil) {
+					return
+				}
+			}
+		}
+		yield(&model.LLMResponse{
+			Content:      genai.NewContentFromText(m.final, genai.RoleModel),
+			Partial:      false,
+			TurnComplete: true,
+			FinishReason: genai.FinishReasonStop,
+		}, nil)
+	}
+}

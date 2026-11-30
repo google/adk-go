@@ -765,11 +765,11 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 
 		ctx = parentmap.ToContext(ctx, r.parents)
+		ctx = r.withPluginManager(ctx)
 		ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 			StreamingMode: runconfig.StreamingMode(cfg.StreamingMode),
 			MaxLLMCalls:   runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
 		})
-		ctx = r.withPluginManager(ctx)
 		ctx = compactionctx.ToContext(ctx, r.compactionRuntime())
 		ctx = r.withContextCache(ctx)
 		defer r.settleContextCaches(ctx, storedSession)
@@ -916,8 +916,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 
 			// The plugin manager in ctx is this runner's own, or for a sub-runner
 			// that agenttool starts without plugins, the calling run's. Either
-			// way, its OnEventCallback sees every event this runner yields.
-			if eventPlugins := plugininternal.FromContext(ctx); eventPlugins != nil {
+			// way, its OnEventCallback sees every event this runner yields,
+			// except partial SSE chunks when the calling run is not streaming.
+			if eventPlugins := plugininternal.FromContext(ctx); eventPlugins != nil && (!event.LLMResponse.Partial || !suppressPartialOnEvent(ctx)) {
 				// Captured before the plugin runs. A plugin that mutates the
 				// event in place has already overwritten this field by the time
 				// the callback returns, so reading it afterwards reads the
@@ -1110,11 +1111,11 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	}
 
 	ctx = parentmap.ToContext(ctx, r.parents)
+	ctx = r.withPluginManager(ctx)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingModeBidi, // Live is always bidirectional streaming
 		Live:          &cfg,
 	})
-	ctx = r.withPluginManager(ctx)
 	// Deliberately no compactionctx here: context compaction does not apply to
 	// live runs. A live session streams over a persistent connection instead of
 	// re-sending assembled history each turn, so replacing older events with a
@@ -1226,7 +1227,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 			}
 
-			if eventPlugins := plugininternal.FromContext(iCtx); eventPlugins != nil {
+			if eventPlugins := plugininternal.FromContext(iCtx); eventPlugins != nil && (!event.LLMResponse.Partial || !suppressPartialOnEvent(iCtx)) {
 				// Captured before the plugin runs: one that mutates the event in
 				// place has already overwritten this field by the time the callback
 				// returns.
@@ -1525,16 +1526,31 @@ func hasInlineData(event *session.Event) bool {
 	return false
 }
 
+type suppressPartialOnEventKey struct{}
+
+func suppressPartialOnEvent(ctx context.Context) bool {
+	v, _ := ctx.Value(suppressPartialOnEventKey{}).(bool)
+	return v
+}
+
 // withPluginManager puts this runner's plugin manager in ctx, which is where
 // tools and callbacks look it up. The one exception is a runner without plugins
 // that agenttool starts for a sub-agent: it keeps the plugin manager of the run
 // that called the tool, so that run's plugins also see the sub-agent. Any other
 // runner uses only its own plugins. Run-level callbacks always stay with
 // r.pluginManager.
+//
+// Must be called before runconfig.ToContext overwrites ctx so it can inspect
+// the calling run's streaming mode and suppress partial SSE chunks for
+// inherited OnEventCallback hooks when the calling run is not streaming.
 func (r *Runner) withPluginManager(ctx context.Context) context.Context {
+	callerRC := runconfig.FromContext(ctx)
 	ctx, inherited := plugininternal.TakeInheritedPlugins(ctx)
 	if !r.pluginManager.HasPlugins() && inherited.HasPlugins() {
+		suppress := suppressPartialOnEvent(ctx) || callerRC == nil || callerRC.StreamingMode != runconfig.StreamingModeSSE
+		ctx = context.WithValue(ctx, suppressPartialOnEventKey{}, suppress)
 		return plugininternal.ToContext(ctx, inherited)
 	}
+	ctx = context.WithValue(ctx, suppressPartialOnEventKey{}, false)
 	return plugininternal.ToContext(ctx, r.pluginManager)
 }
