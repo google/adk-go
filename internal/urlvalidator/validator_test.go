@@ -78,6 +78,8 @@ func TestParseRequestTarget(t *testing.T) {
 		{"http://example.com:65535/", "http", "example.com", "example.com:65535", 65535, true},
 		{"http://[64:FF9B::8.8.8.8]:81/x", "http", "64:ff9b::8.8.8.8", "[64:ff9b::8.8.8.8]:81", 81, true},
 		{"http://user:pw@example.com/", "http", "example.com", "example.com", 0, false},
+		{"http://user%5B:pw%2F@example.com/", "http", "example.com", "example.com", 0, false},
+		{"http://%EF%BD%82%C3%BC%2F@example.com/", "http", "example.com", "example.com", 0, false},
 		{`http://example.com?x=\@evil/`, "http", "example.com", "example.com", 0, false},
 		{`http://example.com/dir\file`, "http", "example.com", "example.com", 0, false},
 		{"http://example.com/\n", "http", "example.com", "example.com", 0, false},
@@ -129,10 +131,16 @@ func TestParseRequestTarget(t *testing.T) {
 		"http://a]b/",
 		"http://[fe80::1%25a%25b]/",
 		"http://[fe80::1%25]/",
-		// The authority gains '/' or '@' under NFKC normalization.
+		// The authority gains '/' or '@' under NFKC normalization, raw or percent-encoded.
 		"http://evil\u2100.com/",
+		"http://evil%E2%84%80.com/",
 		"http://u\u2100@example.com/",
+		"http://u%E2%84%80@example.com/",
+		"http://u:p%E2%84%80@example.com/",
 		"http://ex\uff0fample.com/",
+		"http://ex%EF%BC%8Fample.com/",
+		"https://169.254.169.254%EF%BC%8F%EF%BC%A0evil.example/",
+		"http://169.254.169.254%EF%BC%A0x.com/",
 		"",
 	}
 	for _, in := range invalid {
@@ -187,6 +195,17 @@ func TestIsBlockedHostname(t *testing.T) {
 	blocked := []string{
 		"localhost", "LOCALHOST.", "localhost..", "metadata", "metadata.goog",
 		"a.metadata.goog", "a.localhost", "x.local", "metadata.google.internal", "X.INTERNAL.",
+		"localhost\u3002", "localhost\u3002\u3002", "metadata\uff0egoogle\uff0einternal",
+		"metadata\uff61google\uff61internal", "\uff4d\uff45\uff54\uff41\uff44\uff41\uff54\uff41",
+		"\uff2c\uff2f\uff23\uff21\uff2c\uff28\uff2f\uff33\uff34\u3002",
+		"local\u00adhost", "a.b\u00fccher\uff0einternal",
+		"localhost.\u00ad", "metadata.google.internal.\u00ad", "metadata.google.internal.\u200b",
+		"x.local\u3002\u00ad", "a..\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",
+		strings.Repeat("a", 64) + ".\uff49\uff4e\uff54\uff45\uff52\uff4e\uff41\uff4c",
+		"xn---.\uff4d\uff45\uff54\uff41\uff44\uff41\uff54\uff41\uff0e\uff47\uff4f\uff4f\uff47",
+		"xn---.\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",
+		"xn---.metadata.google.\uff49\uff4e\uff54\uff45\uff52\uff4e\uff41\uff4c",
+		"a\ufe52b.\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54",
 	}
 	for _, h := range blocked {
 		if !urlvalidator.IsBlockedHostname(h) {
@@ -195,7 +214,8 @@ func TestIsBlockedHostname(t *testing.T) {
 	}
 	allowed := []string{
 		"localhost.example.com", "example.com", "notlocal", "mylocalhost",
-		"metadata.example", "internal", "local", ".", "",
+		"metadata.example", "internal", "local", ".", "", "\u3002",
+		"\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54.example.com", "b\u00fccher.example",
 	}
 	for _, h := range allowed {
 		if urlvalidator.IsBlockedHostname(h) {
@@ -273,13 +293,18 @@ func TestEmbeddedIPv4(t *testing.T) {
 }
 
 func TestIsBlockedAddress(t *testing.T) {
-	// B is blocked, A is allowed, as _url_validator._is_blocked_address says.
+	// B is blocked, A is allowed, under the IANA special-purpose registries.
 	verdicts := map[string]byte{
+		"9.255.255.255": 'A', "10.0.0.0": 'B', "10.255.255.255": 'B', "11.0.0.0": 'A',
 		"100.63.255.255": 'A', "100.64.0.0": 'B', "100.127.255.255": 'B', "100.128.0.0": 'A',
+		"126.255.255.255": 'A', "127.0.0.1": 'B', "128.0.0.0": 'A',
 		"172.15.255.255": 'A', "172.16.0.0": 'B', "172.31.255.255": 'B', "172.32.0.0": 'A',
 		"192.0.0.0": 'B', "192.0.0.8": 'B', "192.0.0.9": 'A', "192.0.0.10": 'A', "192.0.0.11": 'B',
 		"192.0.0.170": 'B', "192.0.0.171": 'B', "192.0.0.172": 'B', "192.0.2.255": 'B', "192.0.3.0": 'A',
+		"192.167.255.255": 'A', "192.168.0.0": 'B', "192.168.0.1": 'B', "192.168.255.255": 'B', "192.169.0.0": 'A',
 		"198.17.255.255": 'A', "198.18.0.0": 'B', "198.19.255.255": 'B', "198.20.0.0": 'A',
+		"198.51.99.255": 'A', "198.51.100.0": 'B', "198.51.100.1": 'B', "198.51.100.255": 'B', "198.51.101.0": 'A',
+		"203.0.112.255": 'A', "203.0.113.0": 'B', "203.0.113.1": 'B', "203.0.113.255": 'B', "203.0.114.0": 'A',
 		"224.0.0.1": 'A', "239.255.255.250": 'A', "240.0.0.0": 'B', "255.255.255.254": 'B',
 		"255.255.255.255": 'B', "0.255.255.255": 'B', "1.0.0.0": 'A', "169.254.169.254": 'B',
 		"169.255.0.0": 'A',
@@ -398,6 +423,14 @@ func TestResolveHostAddresses_HostNames(t *testing.T) {
 		{"0xffffffff", "255.255.255.255"},
 		{"0", "0.0.0.0"},
 		{"00000000000000000000001.1", "1.0.0.1"},
+		{"１２７．１", "127.0.0.1"},
+		{"２１３０７０６４３３", "127.0.0.1"},
+		{"１６９．２５４．１６９．２５４", "169.254.169.254"},
+		{"０ｘ７ｆ．１", "127.0.0.1"},
+		{"８．８．８．８", "8.8.8.8"},
+		{strings.Repeat("０", 70) + "１７７．１", "127.0.0.1"},
+		{"０ｘ" + strings.Repeat("０", 62) + "ａ９．２５４．１６９．２５４", "169.254.169.254"},
+		{"１２７．\u00ad１", "127.0.0.1"},
 	} {
 		s := &lookupStub{err: errLookup}
 		got, err := urlvalidator.ResolveHostAddresses(ctx, tc.in, s.lookup)
@@ -462,6 +495,12 @@ func TestRejectBlockedProxiedHostname(t *testing.T) {
 		{"hex loopback", "0x7f.1", &lookupStub{addrs: addrs("8.8.8.8")}, true, 0},
 		{"octal loopback", "0177.0.0.1", &lookupStub{addrs: addrs("8.8.8.8")}, true, 0},
 		{"short metadata", "169.254.43518", &lookupStub{addrs: addrs("8.8.8.8")}, true, 0},
+		{"fullwidth loopback", "１２７．１", &lookupStub{err: errLookup}, true, 0},
+		{"fullwidth decimal loopback", "２１３０７０６４３３", &lookupStub{err: errLookup}, true, 0},
+		{"fullwidth metadata", "１６９．２５４．１６９．２５４", &lookupStub{err: errLookup}, true, 0},
+		{"fullwidth long octal loopback", strings.Repeat("０", 70) + "１７７．１", &lookupStub{err: errLookup}, true, 0},
+		{"fullwidth long hex metadata", "０ｘ" + strings.Repeat("０", 62) + "ａ９．２５４．１６９．２５４", &lookupStub{err: errLookup}, true, 0},
+		{"fullwidth allowed ipv4", "８．８．８．８", &lookupStub{addrs: addrs("10.0.0.1")}, false, 0},
 		{"empty label, failing lookup", "a..b.example", &lookupStub{err: errLookup}, false, 1},
 		{"empty label, global answer", "a..b.example", &lookupStub{addrs: addrs("93.184.216.34")}, false, 1},
 		{"empty label, blocked answer", "a..b.example", &lookupStub{addrs: addrs("10.0.0.1")}, true, 1},

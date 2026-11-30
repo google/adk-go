@@ -78,7 +78,7 @@ func ParseRequestTarget(rawURL string) (RequestTarget, error) {
 	if hostname == "" {
 		return RequestTarget{}, fmt.Errorf("%w: missing host", ErrInvalidURL)
 	}
-	if !validNetloc(netloc(sanitized)) {
+	if !validAuthority(netloc(sanitized), u) {
 		return RequestTarget{}, fmt.Errorf("%w: invalid characters in the authority", ErrInvalidURL)
 	}
 	if strings.HasPrefix(u.Host, "[") {
@@ -123,6 +123,25 @@ func netloc(sanitized string) string {
 	return rest
 }
 
+// validAuthority checks bracket balance on the raw authority and NFKC
+// stability on the raw authority, the percent-decoded host and any
+// percent-decoded userinfo.
+func validAuthority(rawNetloc string, u *url.URL) bool {
+	if !validNetloc(rawNetloc) || !validNetloc(u.Host) {
+		return false
+	}
+	if u.User == nil {
+		return true
+	}
+	if !nfkcSafe(u.User.Username()) {
+		return false
+	}
+	if pw, ok := u.User.Password(); ok && !nfkcSafe(pw) {
+		return false
+	}
+	return true
+}
+
 // validNetloc checks bracket balance and NFKC stability: an authority with
 // '[' but no ']' or the reverse is refused, and a non-ASCII netloc must not
 // gain '/', '?', '#', '@' or ':' under NFKC normalization, as "℀" (to "a/c")
@@ -131,10 +150,18 @@ func validNetloc(netloc string) bool {
 	if strings.Contains(netloc, "[") != strings.Contains(netloc, "]") {
 		return false
 	}
-	if isASCII(netloc) {
+	return nfkcSafe(netloc)
+}
+
+var netlocDelimiters = strings.NewReplacer("/", "", "@", "", ":", "", "#", "", "?", "")
+
+// nfkcSafe reports whether s contains no non-ASCII characters that normalize
+// under NFKC to an authority delimiter ('/', '?', '#', '@' or ':').
+func nfkcSafe(s string) bool {
+	if isASCII(s) {
 		return true
 	}
-	n := strings.NewReplacer("@", "", ":", "", "#", "", "?", "").Replace(netloc)
+	n := netlocDelimiters.Replace(s)
 	normalized := norm.NFKC.String(n)
 	return n == normalized || !strings.ContainsAny(normalized, "/?#@:")
 }
@@ -170,9 +197,30 @@ var (
 
 // IsBlockedHostname reports whether hostname is refused by name alone:
 // localhost, metadata and metadata.goog, and names under .localhost, .local,
-// .internal and .metadata.goog, ignoring case and trailing dots. Pure, total.
+// .internal and .metadata.goog, ignoring case, trailing dots and IDNA
+// equivalent forms (such as fullwidth characters and Unicode label
+// separators). Pure, total.
 func IsBlockedHostname(hostname string) bool {
-	name := strings.ToLower(strings.TrimRight(hostname, "."))
+	name := strings.TrimRight(labelSeparators.Replace(hostname), ".")
+	if isBlockedASCIIName(strings.ToLower(name)) {
+		return true
+	}
+	if isASCII(name) {
+		return false
+	}
+	labels := strings.Split(name, ".")
+	for i, label := range labels {
+		if !isASCII(label) {
+			if converted, err := lookupProfile.ToASCII(label); err == nil {
+				labels[i] = converted
+			}
+		}
+	}
+	mapped := strings.TrimRight(strings.Join(labels, "."), ".")
+	return isBlockedASCIIName(strings.ToLower(mapped))
+}
+
+func isBlockedASCIIName(name string) bool {
 	if blockedHostnames[name] {
 		return true
 	}
@@ -318,22 +366,25 @@ func (e *lookupError) Unwrap() []error {
 // ResolveHostAddresses returns the addresses of hostname: an IP literal
 // itself; a numeric IPv4 form (inet_aton rules: one to four parts, each
 // decimal, octal with a leading 0 or hex with 0x, the last part filling the
-// remaining bytes) as that address; otherwise the answer of lookup, called
-// once, with invalid addresses dropped. The lookup receives an ASCII hostname
-// as given and a non-ASCII hostname as ToASCIIHostname converts it. A nil
-// lookup returns an error wrapping ErrResolveFailed when a lookup is needed.
+// remaining bytes) as that address, including after IDNA mapping of a
+// non-ASCII hostname; otherwise the answer of lookup, called once, with
+// invalid addresses dropped. The lookup receives an ASCII hostname as given
+// and a non-ASCII hostname as ToASCIIHostname converts it. A nil lookup
+// returns an error wrapping ErrResolveFailed when a lookup is needed.
 // Errors wrap ErrResolveFailed (conversion failure of a non-ASCII name, with
 // no lookup call; lookup error; no valid address); the lookup's own error is
 // kept with %w and never formatted with the host.
 func ResolveHostAddresses(ctx context.Context, hostname string, lookup LookupFunc) ([]netip.Addr, error) {
-	if addr, ok := ParseIPLiteral(hostname); ok {
-		return []netip.Addr{addr}, nil
-	}
-	if addr, ok := parseInetAton(hostname); ok {
+	if addr, ok := parseNumericHost(hostname); ok {
 		return []netip.Addr{addr}, nil
 	}
 	name := hostname
 	if !isASCII(hostname) {
+		if mapped, err := lookupProfile.ToASCII(labelSeparators.Replace(hostname)); err == nil {
+			if addr, ok := parseNumericHost(mapped); ok {
+				return []netip.Addr{addr}, nil
+			}
+		}
 		converted, err := ToASCIIHostname(hostname)
 		if err != nil {
 			return nil, err
@@ -357,6 +408,13 @@ func ResolveHostAddresses(ctx context.Context, hostname string, lookup LookupFun
 		return nil, fmt.Errorf("%w: no addresses", ErrResolveFailed)
 	}
 	return valid, nil
+}
+
+func parseNumericHost(host string) (netip.Addr, bool) {
+	if addr, ok := ParseIPLiteral(host); ok {
+		return addr, true
+	}
+	return parseInetAton(host)
 }
 
 // maxLastPart is the largest value of the last part of an inet_aton address
