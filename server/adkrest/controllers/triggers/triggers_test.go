@@ -1,0 +1,135 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package triggers
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"testing"
+	"time"
+
+	"github.com/google/go-cmp/cmp"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/session"
+)
+
+// TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents pins that a throttled
+// attempt's events do not leak into the result of the retry that succeeds,
+// while the session keeps them as the record of what happened.
+func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
+	throttled := errors.New("429 Too Many Requests")
+	tests := []struct {
+		name string
+		// attempts[i] lists the event IDs attempt i+1 yields. Every attempt
+		// but the last then fails with a 429.
+		attempts    [][]string
+		wantEvents  []string
+		wantSession []string
+	}{
+		{
+			name:        "partial attempt then success",
+			attempts:    [][]string{{"a1-e1"}, {"a2-e1"}},
+			wantEvents:  []string{"a2-e1"},
+			wantSession: []string{"a1-e1", "a2-e1"},
+		},
+		{
+			name:        "two partial attempts then success",
+			attempts:    [][]string{{"a1-e1", "a1-e2"}, {"a2-e1"}, {"a3-e1", "a3-e2"}},
+			wantEvents:  []string{"a3-e1", "a3-e2"},
+			wantSession: []string{"a1-e1", "a1-e2", "a2-e1", "a3-e1", "a3-e2"},
+		},
+		{
+			name:        "empty attempt then success",
+			attempts:    [][]string{{}, {"a2-e1"}},
+			wantEvents:  []string{"a2-e1"},
+			wantSession: []string{"a2-e1"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attempt := 0
+			a, err := agent.New(agent.Config{
+				Name: "test-agent",
+				Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						if attempt >= len(tt.attempts) {
+							t.Errorf("unexpected attempt %d, want %d attempts", attempt+1, len(tt.attempts))
+							return
+						}
+						ids := tt.attempts[attempt]
+						attempt++
+						for _, id := range ids {
+							if !yield(&session.Event{ID: id}, nil) {
+								return
+							}
+						}
+						if attempt < len(tt.attempts) {
+							yield(nil, throttled)
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New() error = %v", err)
+			}
+			sessions := session.InMemoryService()
+			r := newRetriableRunner(ControllerConfig{
+				SessionService: sessions,
+				AgentLoader:    agent.NewSingleLoader(a),
+				TriggerConfig:  TriggerConfig{MaxRetries: len(tt.attempts), BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+			})
+
+			ctx := context.Background()
+			events, err := r.RunAgent(ctx, "test-agent", "user", "hi")
+			if err != nil {
+				t.Fatalf("RunAgent() error = %v", err)
+			}
+			if attempt != len(tt.attempts) {
+				t.Fatalf("attempts = %d, want %d", attempt, len(tt.attempts))
+			}
+			if diff := cmp.Diff(tt.wantEvents, eventIDs(events)); diff != "" {
+				t.Errorf("RunAgent() events mismatch (-want +got):\n%s", diff)
+			}
+
+			list, err := sessions.List(ctx, &session.ListRequest{AppName: "test-agent", UserID: "user"})
+			if err != nil || len(list.Sessions) != 1 {
+				t.Fatalf("List() = %d sessions, %v; want 1 session", len(list.Sessions), err)
+			}
+			got, err := sessions.Get(ctx, &session.GetRequest{AppName: "test-agent", UserID: "user", SessionID: list.Sessions[0].ID()})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			var agentEvents []*session.Event
+			for ev := range got.Session.Events().All() {
+				if ev.Author != "user" {
+					agentEvents = append(agentEvents, ev)
+				}
+			}
+			if diff := cmp.Diff(tt.wantSession, eventIDs(agentEvents)); diff != "" {
+				t.Errorf("session agent events mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func eventIDs(events []*session.Event) []string {
+	ids := []string{}
+	for _, ev := range events {
+		ids = append(ids, ev.ID)
+	}
+	return ids
+}
