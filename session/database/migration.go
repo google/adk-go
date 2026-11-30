@@ -35,6 +35,10 @@ func autoMigrate(db *gorm.DB, models ...any) error {
 	if err != nil {
 		return err
 	}
+	// Caller-owned or uninspectable batches must keep the one-shot path.
+	if _, batched := migrator.(interface{ AbortBatch() error }); batched && abortBatch == nil {
+		return migrator.AutoMigrate(models...)
+	}
 	missing := slices.DeleteFunc(checks, func(exists func() bool) bool { return exists() })
 	for {
 		err := migrator.AutoMigrate(models...)
@@ -61,6 +65,7 @@ func autoMigrate(db *gorm.DB, models ...any) error {
 
 // migrationBatchAbort only clears batches owned by this migration. Spanner's
 // AutoMigrate can fail before starting a batch if the caller already has one.
+// Treat an uninspectable pinned connection as caller-owned.
 func migrationBatchAbort(migrator gorm.Migrator) (func() error, error) {
 	batch, ok := migrator.(interface {
 		migrationQueryProvider
@@ -71,7 +76,7 @@ func migrationBatchAbort(migrator gorm.Migrator) (func() error, error) {
 	}
 	queryDB, _ := batch.GetQueryAndExecTx()
 	if conn, ok := queryDB.Statement.ConnPool.(*sql.Conn); ok {
-		var callerBatch bool
+		callerBatch := true
 		if err := conn.Raw(func(raw any) error {
 			if state, ok := raw.(interface {
 				InDDLBatch() bool

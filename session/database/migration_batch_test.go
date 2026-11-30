@@ -35,16 +35,18 @@ type migrationBatchState struct {
 	attempts, aborts     int
 	err, abortErr        error
 	events               []string
+	beforeAttempt        func()
 }
 
 type migrationBatchConnector struct {
 	driver     driver.Driver
+	dsn        string
 	state      *migrationBatchState
 	introspect bool
 }
 
 func (c migrationBatchConnector) Connect(context.Context) (driver.Conn, error) {
-	conn, err := c.driver.Open(":memory:")
+	conn, err := c.driver.Open(c.dsn)
 	if err != nil || !c.introspect {
 		return conn, err
 	}
@@ -97,7 +99,11 @@ type batchMigrator struct {
 func (m batchMigrator) AutoMigrate(values ...any) error {
 	m.state.attempts++
 	m.state.events = append(m.state.events, "start")
+	if m.state.beforeAttempt != nil {
+		m.state.beforeAttempt()
+	}
 	if m.state.active {
+		m.state.failed = true
 		return errTestActiveBatch
 	}
 	m.state.active, m.state.failed = true, false
@@ -200,15 +206,22 @@ func TestAutoMigrateBatchCleanup(t *testing.T) {
 func TestAutoMigratePinnedBatch(t *testing.T) {
 	ddlErr := errors.New("synthetic pinned DDL failure")
 	for _, tc := range []struct {
-		name                        string
-		active, dml, opaque, closed bool
-		wantErr                     error
-		wantAttempts, wantAborts    int
+		name                                  string
+		active, dml, opaque, closed, progress bool
+		wantErr                               error
+		wantAttempts, wantAborts              int
+		wantActive                            bool
 	}{
-		{name: "caller DDL batch", active: true, wantErr: errTestActiveBatch, wantAttempts: 1},
-		{name: "caller DML batch", active: true, dml: true, wantErr: errTestActiveBatch, wantAttempts: 1},
+		{name: "caller DDL batch", active: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
+		{name: "caller DML batch", active: true, dml: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
+		{name: "caller DDL batch with schema progress", active: true, progress: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
+		{name: "caller DML batch with schema progress", active: true, dml: true, progress: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
 		{name: "owned batch", wantErr: ddlErr, wantAttempts: 1, wantAborts: 1},
-		{name: "driver without batch introspection", opaque: true, wantErr: ddlErr, wantAttempts: 1, wantAborts: 1},
+		{name: "owned batch with schema progress", progress: true, wantAttempts: 2, wantAborts: 1},
+		{name: "driver without batch introspection", opaque: true, wantErr: ddlErr, wantAttempts: 1, wantActive: true},
+		{name: "caller batch, driver without introspection", active: true, opaque: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
+		{name: "caller batch and schema progress without introspection", active: true, opaque: true, progress: true, wantErr: errTestActiveBatch, wantAttempts: 1, wantActive: true},
+		{name: "schema progress without introspection", opaque: true, progress: true, wantErr: ddlErr, wantAttempts: 1, wantActive: true},
 		{name: "closed connection", closed: true, wantErr: sql.ErrConnDone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -218,7 +231,7 @@ func TestAutoMigratePinnedBatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			state := &migrationBatchState{}
-			pool := sql.OpenDB(migrationBatchConnector{driver: native.Driver(), state: state, introspect: !tc.opaque})
+			pool := sql.OpenDB(migrationBatchConnector{driver: native.Driver(), dsn: t.TempDir() + "/pinned.db", state: state, introspect: !tc.opaque})
 			t.Cleanup(func() { _ = pool.Close() })
 			conn, err := pool.Conn(context.Background())
 			if err != nil {
@@ -236,6 +249,21 @@ func TestAutoMigratePinnedBatch(t *testing.T) {
 			if err := AutoMigrate(service); err != nil {
 				t.Fatal(err)
 			}
+			if tc.progress {
+				peer := migrationPeer(t, db)
+				if err := peer.Migrator().DropIndex(&storageEvent{}, eventsIndex); err != nil {
+					t.Fatal(err)
+				}
+				state.beforeAttempt = func() {
+					if state.attempts == 1 {
+						if err := peer.Migrator().CreateIndex(&storageEvent{}, eventsIndex); err != nil {
+							t.Fatalf("competing index creation: %v", err)
+						}
+					} else {
+						state.err = nil
+					}
+				}
+			}
 			db.Dialector = batchDialector{Dialector: db.Dialector, state: state, before: func(string, any, string) error { return nil }}
 			state.active, state.dml, state.err = tc.active, tc.dml, ddlErr
 			if tc.closed {
@@ -244,14 +272,17 @@ func TestAutoMigratePinnedBatch(t *testing.T) {
 				}
 			}
 			err = AutoMigrate(service)
-			if !errors.Is(err, tc.wantErr) {
-				t.Errorf("AutoMigrate() error = %v, want %v", err, tc.wantErr)
+			if errors.Unwrap(err) != tc.wantErr {
+				t.Errorf("AutoMigrate() error = %v, want original error %v", err, tc.wantErr)
 			}
 			if state.attempts != tc.wantAttempts || state.aborts != tc.wantAborts {
 				t.Errorf("attempts/aborts = %d/%d, want %d/%d", state.attempts, state.aborts, tc.wantAttempts, tc.wantAborts)
 			}
-			if state.active != tc.active {
-				t.Errorf("caller batch active = %v, want %v", state.active, tc.active)
+			if state.active != tc.wantActive {
+				t.Errorf("batch active = %v, want %v", state.active, tc.wantActive)
+			}
+			if state.inspectedActiveBatch {
+				t.Error("inspected schema after a failure in an unowned batch")
 			}
 		})
 	}
