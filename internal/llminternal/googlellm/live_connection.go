@@ -44,7 +44,7 @@ type LiveConnection struct {
 // even when a request processor has rewritten req.Model.
 func ConnectLive(ctx context.Context, client *genai.Client, modelName string, req *model.LLMRequest) (model.LiveConnection, error) {
 	if client == nil || client.Live == nil {
-		return nil, errors.New("live client for Gemini is not configured")
+		return nil, errors.New("live client is not configured for Gemini")
 	}
 	if req == nil {
 		return nil, errors.New("live request for Gemini is nil")
