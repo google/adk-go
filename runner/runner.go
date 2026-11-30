@@ -627,11 +627,15 @@ func (r *Runner) reloadSession(ctx context.Context, s session.Session) (session.
 	return resp.Session, nil
 }
 
-func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID string) (session.Session, error) {
+// getOrCreateSession loads the session with the event limits of sessionCfg,
+// creating it when it does not exist and the runner auto-creates sessions.
+func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID string, sessionCfg agent.GetSessionConfig) (session.Session, error) {
 	getResp, err := r.sessionService.Get(ctx, &session.GetRequest{
-		AppName:   r.appName,
-		UserID:    userID,
-		SessionID: sessionID,
+		AppName:         r.appName,
+		UserID:          userID,
+		SessionID:       sessionID,
+		NumRecentEvents: sessionCfg.NumRecentEvents,
+		After:           sessionCfg.After,
 	})
 	if err == nil {
 		return getResp.Session, nil
@@ -655,13 +659,30 @@ func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID strin
 // Run runs the agent for the given user input, yielding events from agents.
 // For each user message it finds the proper agent within an agent tree to
 // continue the conversation within the session.
+//
+// The session is loaded with the event window of cfg.GetSessionConfig, read
+// when Run is called.
 func (r *Runner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
+	// Copied here: the sequence below runs only when ranged, and later
+	// changes to the caller's struct must not reach the invocation.
+	sessionCfg := getSessionConfigOf(cfg.GetSessionConfig)
 	return telemetry.InstrumentInvocation(ctx, r.rootAgent, sessionID, func(ctx context.Context) iter.Seq2[*session.Event, error] {
-		return r.run(ctx, userID, sessionID, msg, cfg, opts...)
+		return r.run(ctx, userID, sessionID, msg, cfg, sessionCfg, opts...)
 	})
 }
 
-func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
+// getSessionConfigOf returns a copy of *cfg, or the zero GetSessionConfig
+// (no event window) when cfg is nil.
+func getSessionConfigOf(cfg *agent.GetSessionConfig) agent.GetSessionConfig {
+	if cfg == nil {
+		return agent.GetSessionConfig{}
+	}
+	return *cfg
+}
+
+// run is the body of Run. sessionCfg is the caller's
+// RunConfig.GetSessionConfig, copied when Run was called.
+func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, sessionCfg agent.GetSessionConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
 	// TODO(hakim): we need to validate whether cfg is compatible with the Agent.
 	//   see adk-python/src/google/adk/runners.py Runner._new_invocation_context.
 	// TODO: setup tracer.
@@ -690,7 +711,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// context and the stored event all see the same message.
 		msg = asUserContent(msg)
 
-		storedSession, err := r.getOrCreateSession(ctx, userID, sessionID)
+		storedSession, err := r.getOrCreateSession(ctx, userID, sessionID, sessionCfg)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -1091,7 +1112,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		opt(&options)
 	}
 
-	storedSession, err := r.getOrCreateSession(ctx, userID, sessionID)
+	storedSession, err := r.getOrCreateSession(ctx, userID, sessionID, getSessionConfigOf(cfg.GetSessionConfig))
 	if err != nil {
 		return nil, nil, err
 	}

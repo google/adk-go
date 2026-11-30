@@ -46,4 +46,8 @@ type LiveRunConfig struct {
 	SessionResumption        *genai.SessionResumptionConfig
 	SaveLiveBlob             bool
 	MaxLLMCalls              int
+	// GetSessionConfig controls which events are fetched when the runner
+	// loads the session from the session service at the start of RunLive.
+	// Nil or a zero GetSessionConfig loads all session events.
+	GetSessionConfig *GetSessionConfig
 }
