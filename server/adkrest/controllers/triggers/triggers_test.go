@@ -66,10 +66,6 @@ func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
 				Name: "test-agent",
 				Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
 					return func(yield func(*session.Event, error) bool) {
-						if attempt >= len(tt.attempts) {
-							t.Errorf("unexpected attempt %d, want %d attempts", attempt+1, len(tt.attempts))
-							return
-						}
 						ids := tt.attempts[attempt]
 						attempt++
 						for _, id := range ids {
@@ -90,7 +86,8 @@ func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
 			r := newRetriableRunner(ControllerConfig{
 				SessionService: sessions,
 				AgentLoader:    agent.NewSingleLoader(a),
-				TriggerConfig:  TriggerConfig{MaxRetries: len(tt.attempts), BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
+				// Exactly enough retries, so the retry limit is pinned too.
+				TriggerConfig: TriggerConfig{MaxRetries: len(tt.attempts) - 1, BaseDelay: time.Millisecond, MaxDelay: time.Millisecond},
 			})
 
 			ctx := context.Background()
@@ -106,8 +103,11 @@ func TestRunAgentReturnsOnlyTheSuccessfulAttemptsEvents(t *testing.T) {
 			}
 
 			list, err := sessions.List(ctx, &session.ListRequest{AppName: "test-agent", UserID: "user"})
-			if err != nil || len(list.Sessions) != 1 {
-				t.Fatalf("List() = %d sessions, %v; want 1 session", len(list.Sessions), err)
+			if err != nil {
+				t.Fatalf("List() error = %v", err)
+			}
+			if len(list.Sessions) != 1 {
+				t.Fatalf("List() = %d sessions, want 1", len(list.Sessions))
 			}
 			got, err := sessions.Get(ctx, &session.GetRequest{AppName: "test-agent", UserID: "user", SessionID: list.Sessions[0].ID()})
 			if err != nil {
