@@ -62,7 +62,9 @@ func matchType(value any, schema *genai.Schema, isInput bool) (bool, error) {
 		}
 	case genai.TypeArray:
 		val := reflect.ValueOf(value)
-		if val.Kind() != reflect.Slice {
+		// Byte slices (including json.RawMessage) marshal as base64 strings or
+		// raw JSON rather than JSON arrays, so they do not match array schemas.
+		if val.Kind() != reflect.Slice || val.Type().Elem().Kind() == reflect.Uint8 {
 			return false, nil
 		}
 		if schema.Items == nil {

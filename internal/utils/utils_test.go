@@ -15,6 +15,7 @@
 package utils_test
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -137,6 +138,45 @@ func TestValidateMapOnSchema_NumericTypes(t *testing.T) {
 
 			if gotErr := err != nil; gotErr != tc.wantErr {
 				t.Errorf("ValidateMapOnSchema(%T value, %s schema) error = %v, want error: %t", tc.value, tc.schemaType, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// Byte slices and json.RawMessage serialize as base64 strings or raw JSON
+// rather than JSON arrays, so array schemas must reject them while still
+// accepting typed numeric slices and []any containing Go integers.
+func TestValidateMapOnSchema_NumericArrays(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		itemType genai.Type
+		value    any
+		wantErr  bool
+	}{
+		{"integer/bytes", genai.TypeInteger, []byte{1, 2, 3}, true},
+		{"integer/empty_bytes", genai.TypeInteger, []byte{}, true},
+		{"integer/raw_json", genai.TypeInteger, json.RawMessage(`"hello"`), true},
+		{"number/bytes", genai.TypeNumber, []byte{1, 2, 3}, true},
+		{"number/raw_json", genai.TypeNumber, json.RawMessage(`"hello"`), true},
+		{"integer/int_slice", genai.TypeInteger, []int{1, 2, 3}, false},
+		{"integer/any_with_uint8", genai.TypeInteger, []any{int(1), uint8(2), float32(3)}, false},
+		{"number/any_mixed", genai.TypeNumber, []any{int(1), uint8(2), float32(2.5)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"nums": {
+						Type:  genai.TypeArray,
+						Items: &genai.Schema{Type: tc.itemType},
+					},
+				},
+			}
+
+			err := utils.ValidateMapOnSchema(map[string]any{"nums": tc.value}, schema, false)
+
+			if gotErr := err != nil; gotErr != tc.wantErr {
+				t.Errorf("ValidateMapOnSchema(%T value, array<%s> schema) error = %v, want error: %t", tc.value, tc.itemType, err, tc.wantErr)
 			}
 		})
 	}
