@@ -60,6 +60,12 @@ func newAgentNodeWithSchemasTyped[Input, Output any](a agent.Agent, inputSchema,
 	// whether this node is activated by a static edge or delegated to
 	// via RunNode. Mirrors runner.newAgentNode.
 	cfg.EmitsOwnSpan = true
+	// An LLM agent node re-runs on resume unless cfg sets RerunOnResume, so
+	// the agent reads the answer to its long-running tool call and goes on
+	// from there. runner.newAgentNode applies the same default.
+	if _, isLLM := a.(llminternal.Agent); isLLM && cfg.RerunOnResume == nil {
+		cfg.RerunOnResume = new(true)
+	}
 
 	return &AgentNode{
 		BaseNode:          NewBaseNodeWithSchemas(a.Name(), a.Description(), cfg, ischema, oschema),
@@ -107,6 +113,12 @@ func NewAgentNodeTyped[Input, Output any](a agent.Agent, cfg NodeConfig) (*Agent
 
 // NewAgentNode creates a new node wrapping an agent. Input and output schemas
 // are inferred as `any`.
+//
+// When a is an LLM agent and cfg leaves RerunOnResume nil, the node gets
+// RerunOnResume set to true, as do the nodes of [NewAgentNodeTyped] and
+// [NewAgentNodeWithSchemas]: when the answer to the agent's long-running tool
+// call arrives, the agent runs again with it instead of the answer being
+// handed to the next node. Set RerunOnResume to false for the hand-off.
 func NewAgentNode(a agent.Agent, cfg NodeConfig) (*AgentNode, error) {
 	return NewAgentNodeTyped[any, any](a, cfg)
 }
