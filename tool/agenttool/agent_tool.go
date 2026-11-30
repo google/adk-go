@@ -53,8 +53,10 @@ type agentTool struct {
 
 // Config holds the configuration for an agent tool.
 type Config struct {
-	// SkipSummarization, if true, will cause the agent to skip summarization
-	// after the sub-agent finishes execution.
+	// SkipSummarization, if true, ends the calling agent's turn with the
+	// tool's response, without another call to its model, when the call
+	// succeeds. A call that fails clears SkipSummarization on the calling
+	// tool context, whatever set it, so the calling model sees the error.
 	SkipSummarization bool
 }
 
@@ -107,7 +109,22 @@ func (t *agentTool) Declaration() *genai.FunctionDeclaration {
 // Run executes the wrapped agent with the provided arguments.
 // It creates a new session for the sub-agent, runs the agent, and returns
 // the final result. Artifacts are accessed through the parent tool context.
-func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
+func (t *agentTool) Run(toolCtx agent.Context, args any) (_ map[string]any, retErr error) {
+	// SkipSummarization ends the calling agent's turn without sending the
+	// tool response to its model, so it is set only on a result, and cleared
+	// on an error so that the calling model sees every failure.
+	defer func() {
+		actions := toolCtx.Actions()
+		if actions == nil {
+			return
+		}
+		if retErr != nil {
+			actions.SkipSummarization = false
+		} else if t.skipSummarization {
+			actions.SkipSummarization = true
+		}
+	}()
+
 	margs, ok := args.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("agentTool expects map[string]any arguments, got %T", args)
@@ -139,14 +156,6 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 			inputText = fmt.Sprint(input)
 		}
 		content = genai.NewContentFromText(inputText, genai.RoleUser)
-	}
-
-	// Set only once the input is valid, so an argument error goes back to the
-	// parent model instead of ending its turn.
-	if t.skipSummarization {
-		if actions := toolCtx.Actions(); actions != nil {
-			actions.SkipSummarization = true
-		}
 	}
 
 	sessionService := session.InMemoryService()
@@ -251,11 +260,6 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	if len(pendingIDs) > 0 {
-		// The parent model must see this error, so don't end its turn here,
-		// whatever set SkipSummarization on this call.
-		if actions := toolCtx.Actions(); actions != nil {
-			actions.SkipSummarization = false
-		}
 		return nil, fmt.Errorf("sub-agent %q stopped waiting on unresolved long-running tool calls %v, which AgentTool cannot resume", t.agent.Name(), slices.Sorted(maps.Keys(pendingIDs)))
 	}
 
