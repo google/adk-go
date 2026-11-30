@@ -34,6 +34,18 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+// ErrInvalidAgentConfig is wrapped by these constructor errors only:
+//   - the error [New] returns for the reserved name "user", which the other
+//     agent constructors pass on because they build their agent through [New];
+//   - the errors [google.golang.org/adk/v2/agent/llmagent.New] returns when
+//     the config's GenerateContentConfig sets Tools, SystemInstruction or
+//     HTTPOptions.BaseURL, which belong on the agent's Tools, its Instruction,
+//     and the model or its client.
+//
+// No other constructor error wraps it; in particular, the errors [New] returns
+// for an empty name or a repeated sub-agent do not.
+var ErrInvalidAgentConfig = errors.New("invalid agent configuration")
+
 // Agent is the base interface which all agents must implement.
 //
 // Agents are created with ADK constructors to ensure correct
@@ -56,15 +68,21 @@ type Agent interface {
 
 // New creates an Agent with a custom logic defined by Run function. It returns
 // an error if cfg.Name is empty or a sub-agent appears more than once in
-// cfg.SubAgents.
+// cfg.SubAgents. It refuses the name "user", which is reserved for the end
+// user's input, with an error wrapping [ErrInvalidAgentConfig]; the check is
+// case-sensitive, so "User" is accepted.
 func New(cfg Config) (Agent, error) {
 	// Under agenttool or as a transfer target, an empty name puts an empty
 	// function name or enum value in the parent's model request, which Vertex
-	// AI rejects. adk-python also requires a valid identifier other than
-	// "user"; that is not enforced here because it would reject names that
-	// work today, such as "research-agent".
+	// AI rejects. Names need not be identifiers, so names such as
+	// "research-agent" are accepted.
 	if cfg.Name == "" {
 		return nil, fmt.Errorf("error creating agent: name must not be empty")
+	}
+	// The session records the end user's messages under the author "user", so
+	// an agent of that name could not be told apart from the user.
+	if cfg.Name == "user" {
+		return nil, fmt.Errorf("%w: agent name cannot be `user`, it is reserved for the end user's input", ErrInvalidAgentConfig)
 	}
 	subAgentSet := make(map[Agent]bool)
 	for _, subAgent := range cfg.SubAgents {
