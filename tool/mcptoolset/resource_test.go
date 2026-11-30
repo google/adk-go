@@ -526,3 +526,106 @@ func TestResourceToolset_PaginationAndReconnectRestart(t *testing.T) {
 		t.Errorf("ListResources() on repeated mid-pagination disconnect error = %v, want 'connection lost again after reconnection'", err)
 	}
 }
+
+func TestResourceToolset_RepeatedCursorFails(t *testing.T) {
+	tests := []struct {
+		name       string
+		nextCursor func(in string) string
+		wantCursor string
+		maxCalls   int32
+	}{
+		{
+			name: "self_loop",
+			nextCursor: func(string) string {
+				return "loop"
+			},
+			wantCursor: "loop",
+			maxCalls:   2,
+		},
+		{
+			name: "two_step_cycle",
+			nextCursor: func(in string) string {
+				switch in {
+				case "":
+					return "c1"
+				case "c1":
+					return "c2"
+				default:
+					return "c1"
+				}
+			},
+			wantCursor: "c1",
+			maxCalls:   3,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := mcp.NewServer(&mcp.Implementation{Name: "loop_server", Version: "1"}, &mcp.ServerOptions{HasResources: true})
+			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					if method == "resources/list" {
+						if calls.Add(1) > tc.maxCalls+2 {
+							return nil, errors.New("safety cap reached")
+						}
+						in := ""
+						if lr, ok := req.(*mcp.ListResourcesRequest); ok && lr != nil && lr.Params != nil {
+							in = lr.Params.Cursor
+						}
+						return &mcp.ListResourcesResult{
+							Resources:  []*mcp.Resource{{Name: "a", URI: "file:///a"}},
+							NextCursor: tc.nextCursor(in),
+						}, nil
+					}
+					return next(ctx, method, req)
+				}
+			})
+
+			rts := connectInMemoryToolset(t, server, mcptoolset.Config{}).(mcptoolset.ResourceToolset)
+
+			var nilCtx context.Context
+			_, err := rts.ListResources(nilCtx)
+			if err == nil || !strings.Contains(err.Error(), "repeated pagination cursor") || !strings.Contains(err.Error(), tc.wantCursor) {
+				t.Fatalf("ListResources(nil) error = %v, want error containing 'repeated pagination cursor' and %q", err, tc.wantCursor)
+			}
+			if got := calls.Load(); got != tc.maxCalls {
+				t.Errorf("resources/list call count = %d, want %d", got, tc.maxCalls)
+			}
+		})
+	}
+}
+
+func TestResourceToolset_ReadResourceEmptyURI(t *testing.T) {
+	var readCalls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "empty_uri_server", Version: "1"}, &mcp.ServerOptions{HasResources: true})
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			switch method {
+			case "resources/list":
+				return &mcp.ListResourcesResult{
+					Resources: []*mcp.Resource{{Name: "no_uri", URI: ""}},
+				}, nil
+			case "resources/read":
+				readCalls.Add(1)
+				return &mcp.ReadResourceResult{
+					Contents: []*mcp.ResourceContents{{URI: "", Text: "unexpected"}},
+				}, nil
+			}
+			return next(ctx, method, req)
+		}
+	})
+
+	rts := connectInMemoryToolset(t, server, mcptoolset.Config{}).(mcptoolset.ResourceToolset)
+
+	_, err := rts.ReadResource(t.Context(), "no_uri")
+	if err == nil || !strings.Contains(err.Error(), `resource "no_uri" has no URI`) {
+		t.Fatalf("ReadResource(\"no_uri\") error = %v, want error containing 'resource \"no_uri\" has no URI'", err)
+	}
+	if errors.Is(err, mcptoolset.ErrResourceNotFound) {
+		t.Errorf("ReadResource(\"no_uri\") error = %v, must not wrap ErrResourceNotFound", err)
+	}
+	if got := readCalls.Load(); got != 0 {
+		t.Errorf("resources/read call count = %d, want 0", got)
+	}
+}

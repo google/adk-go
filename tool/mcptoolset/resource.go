@@ -121,6 +121,9 @@ func (s *set) ReadResource(ctx context.Context, name string) ([]*mcp.ResourceCon
 	if err != nil {
 		return nil, err
 	}
+	if r.URI == "" {
+		return nil, fmt.Errorf("mcptoolset: resource %q has no URI", name)
+	}
 	contents, err := rc.readResource(rctx, r.URI)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get resource %q from MCP server: %w", name, err)

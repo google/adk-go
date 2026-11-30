@@ -184,6 +184,7 @@ func (c *connectionRefresher) listResources(ctx context.Context) ([]*mcp.Resourc
 	var resources []*mcp.Resource
 	cursor := ""
 	hasReconnected := false
+	var seenCursors map[string]struct{}
 
 	for {
 		attempt := 0
@@ -206,6 +207,7 @@ func (c *connectionRefresher) listResources(ctx context.Context) ([]*mcp.Resourc
 			hasReconnected = true
 			cursor = ""
 			resources = nil
+			clear(seenCursors)
 			continue
 		}
 		if resp == nil {
@@ -215,6 +217,13 @@ func (c *connectionRefresher) listResources(ctx context.Context) ([]*mcp.Resourc
 		if resp.NextCursor == "" {
 			break
 		}
+		if seenCursors == nil {
+			seenCursors = make(map[string]struct{})
+		}
+		if _, seen := seenCursors[resp.NextCursor]; seen {
+			return nil, fmt.Errorf("failed to list resources from MCP server: repeated pagination cursor %q", resp.NextCursor)
+		}
+		seenCursors[resp.NextCursor] = struct{}{}
 		cursor = resp.NextCursor
 	}
 
