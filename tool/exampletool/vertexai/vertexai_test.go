@@ -267,6 +267,9 @@ func TestNewProviderWithOptions_RejectsLocationThatCannotFormHost(t *testing.T) 
 		{name: "underscore", storeName: "projects/p/locations/us_central1/exampleStores/s"},
 		{name: "uppercase", storeName: "projects/p/locations/US-CENTRAL1/exampleStores/s"},
 		{name: "empty", storeName: "projects/p/locations//exampleStores/s"},
+		{name: "wildcard hyphen", storeName: "projects/p/locations/-/exampleStores/s"},
+		{name: "leading hyphen", storeName: "projects/p/locations/-us/exampleStores/s"},
+		{name: "trailing hyphen", storeName: "projects/p/locations/us-/exampleStores/s"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clientsCreated = 0

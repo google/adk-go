@@ -59,9 +59,9 @@ const (
 	similarityThreshold = 0.5
 )
 
-// The location is concatenated into the endpoint host, so its character set
-// is narrow.
-var exampleStoreNamePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9._:-]+)/locations/([a-z0-9-]+)/exampleStores/([a-zA-Z0-9._-]+)$`)
+// The location is concatenated into the endpoint host, so it must be a valid
+// lowercase DNS label (starting and ending with a letter or digit).
+var exampleStoreNamePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9._:-]+)/locations/([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)/exampleStores/([a-zA-Z0-9._-]+)$`)
 
 // ProviderConfig configures a Vertex AI Example Store provider.
 //
@@ -71,10 +71,10 @@ var exampleStoreNamePattern = regexp.MustCompile(`^projects/([a-zA-Z0-9._:-]+)/l
 type ProviderConfig struct {
 	// ExampleStoreName is the full resource name of the Vertex AI Example Store,
 	// in the format "projects/{project}/locations/{location}/exampleStores/{example_store}".
-	// The location picks the host the client dials, so it may contain only
-	// lowercase letters, digits and '-'. Bare store names are rejected; the
-	// provider does not read GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION from
-	// the environment.
+	// The location picks the host the client dials, so it must start and end
+	// with a lowercase letter or digit and contain only lowercase letters,
+	// digits, and '-'. Bare store names are rejected; the provider does not
+	// read GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION from the environment.
 	ExampleStoreName string
 }
 
@@ -153,9 +153,10 @@ func (p *Provider) Location() string {
 //
 // config must be non-nil and config.ExampleStoreName must be a full resource
 // name of the form "projects/{project}/locations/{location}/exampleStores/{example_store}",
-// with a location of lowercase letters, digits and '-'. Unlike adk-python,
-// NewProvider does not fall back to GOOGLE_CLOUD_PROJECT or
-// GOOGLE_CLOUD_LOCATION for bare store names.
+// with a location starting and ending with a lowercase letter or digit and
+// containing only lowercase letters, digits, and '-'. Bare store names are
+// rejected; NewProvider does not read GOOGLE_CLOUD_PROJECT or
+// GOOGLE_CLOUD_LOCATION from the environment.
 //
 // NewProvider creates the underlying Vertex AI Example Store gRPC client
 // using Application Default Credentials and the regional endpoint derived from
@@ -182,9 +183,10 @@ func NewProvider(ctx context.Context, config *ProviderConfig) (exampletool.Provi
 //
 // config must be non-nil and config.ExampleStoreName must be a full resource
 // name of the form "projects/{project}/locations/{location}/exampleStores/{example_store}",
-// with a location of lowercase letters, digits and '-'. Unlike adk-python,
-// NewProviderWithOptions does not fall back to GOOGLE_CLOUD_PROJECT or
-// GOOGLE_CLOUD_LOCATION for bare store names.
+// with a location starting and ending with a lowercase letter or digit and
+// containing only lowercase letters, digits, and '-'. Bare store names are
+// rejected; NewProviderWithOptions does not read GOOGLE_CLOUD_PROJECT or
+// GOOGLE_CLOUD_LOCATION from the environment.
 //
 // The regional endpoint derived from the store's location
 // ("<location>-aiplatform.googleapis.com:443") is passed before opts, so a
@@ -240,9 +242,8 @@ func parseLocation(config *ProviderConfig) (string, error) {
 	return location, err
 }
 
-// Unlike adk-python's VertexAiExampleStore, which falls back to
-// GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION for bare store IDs,
-// resolveStoreResource requires a full resource name.
+// resolveStoreResource requires a full resource name and does not read
+// GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_LOCATION for bare store IDs.
 func resolveStoreResource(config *ProviderConfig) (project, location string, err error) {
 	if config == nil {
 		return "", "", errors.New("vertexai: config cannot be nil")

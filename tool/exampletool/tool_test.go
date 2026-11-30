@@ -891,7 +891,7 @@ func processedInstruction(t *testing.T, config ExampleToolConfig, modelName stri
 
 // TestExampleTool_ProcessRequest_InputPartsWithoutText checks that an example
 // input whose parts hold no non-empty text renders a blank line after the
-// user prefix, as adk-python's convert_examples_to_text does.
+// user prefix.
 func TestExampleTool_ProcessRequest_InputPartsWithoutText(t *testing.T) {
 	examples := []*Example{{
 		Input: &genai.Content{Role: "user", Parts: []*genai.Part{
@@ -911,7 +911,7 @@ func TestExampleTool_ProcessRequest_InputPartsWithoutText(t *testing.T) {
 
 // TestExampleTool_ProcessRequest_InputTextPartsOnSeparateLines checks that
 // each text part of an example input is written on its own line, skipping
-// parts without text, as adk-python's convert_examples_to_text does.
+// parts without text.
 func TestExampleTool_ProcessRequest_InputTextPartsOnSeparateLines(t *testing.T) {
 	examples := []*Example{{
 		Input: &genai.Content{Role: "user", Parts: []*genai.Part{
@@ -1013,8 +1013,8 @@ func TestExampleTool_ProcessRequest_NilAndEdgeElements(t *testing.T) {
 
 // TestExampleTool_ProcessRequest_FunctionResponseWithPartsIsDeterministic
 // checks that a function response with parts and WillContinue renders the
-// values behind its pointers, so that the system instruction is the same on
-// every request and holds no memory address.
+// values behind its pointers, summarizing inline blob bytes by length so the
+// system instruction is identical across requests and holds no memory address.
 func TestExampleTool_ProcessRequest_FunctionResponseWithPartsIsDeterministic(t *testing.T) {
 	examples := []*Example{{
 		Input: genai.NewContentFromText("draw it", "user"),
@@ -1030,7 +1030,7 @@ func TestExampleTool_ProcessRequest_FunctionResponseWithPartsIsDeterministic(t *
 			}}}},
 		},
 	}}
-	want := "<EXAMPLES>\nBegin few-shot\nThe following are examples of user queries and model responses using the available tools.\n\nEXAMPLE 1:\nBegin example\n[user]\ndraw it\n[user]\n```\n&{true  [{{image/png [112 110 103] chart.png} <nil> } {<nil> {gs://b/doc.pdf application/pdf doc.pdf} }]  render map[ok:true]}\n```\nEnd example\n\nEnd few-shot\n<EXAMPLES>"
+	want := "<EXAMPLES>\nBegin few-shot\nThe following are examples of user queries and model responses using the available tools.\n\nEXAMPLE 1:\nBegin example\n[user]\ndraw it\n[user]\n```\n&{true  [{{image/png <3 bytes> chart.png} <nil> } {<nil> {gs://b/doc.pdf application/pdf doc.pdf} }]  render map[ok:true]}\n```\nEnd example\n\nEnd few-shot\n<EXAMPLES>"
 
 	first := processedInstruction(t, ExampleToolConfig{Examples: examples}, "")
 	second := processedInstruction(t, ExampleToolConfig{Examples: examples}, "")
@@ -1040,5 +1040,34 @@ func TestExampleTool_ProcessRequest_FunctionResponseWithPartsIsDeterministic(t *
 	}
 	if diff := cmp.Diff(want, second); diff != "" {
 		t.Errorf("Second system instruction mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestExampleTool_ProcessRequest_FunctionResponseLargeInlineDataIsBounded
+// checks that a large inline attachment on a function response is summarized by
+// byte length instead of dumping its raw bytes into the system instruction.
+func TestExampleTool_ProcessRequest_FunctionResponseLargeInlineDataIsBounded(t *testing.T) {
+	examples := []*Example{{
+		Input: genai.NewContentFromText("render report", "user"),
+		Output: []*genai.Content{
+			{Role: "user", Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+				Parts: []*genai.FunctionResponsePart{
+					{InlineData: &genai.FunctionResponseBlob{
+						MIMEType:    "application/pdf",
+						Data:        make([]byte, 100_000),
+						DisplayName: "report.pdf",
+					}},
+				},
+				Name:     "export_report",
+				Response: map[string]any{"ok": true},
+			}}}},
+		},
+	}}
+	want := "<EXAMPLES>\nBegin few-shot\nThe following are examples of user queries and model responses using the available tools.\n\nEXAMPLE 1:\nBegin example\n[user]\nrender report\n[user]\n```\n&{<nil>  [{{application/pdf <100000 bytes> report.pdf} <nil> }]  export_report map[ok:true]}\n```\nEnd example\n\nEnd few-shot\n<EXAMPLES>"
+
+	got := processedInstruction(t, ExampleToolConfig{Examples: examples}, "gemini-2.5-flash")
+
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("System instruction mismatch (-want +got):\n%s", diff)
 	}
 }

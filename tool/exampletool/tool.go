@@ -53,7 +53,8 @@
 // string values in single quotes and other values formatted with %v. A
 // function response is written in the layout of %v for a
 // *genai.FunctionResponse, with pointer fields written as the values they
-// point to. Parts of other kinds are left out. For a request that names no
+// point to and inline blob payloads summarized by byte length. Parts of other
+// kinds are left out. For a request that names no
 // model or a model whose name contains "gemini-", calls and responses are
 // fenced with plain ``` fences; for any other model they are fenced with
 // ```tool_code and ```tool_outputs.
@@ -181,9 +182,8 @@ func (s exampleTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) er
 			return fmt.Errorf("exampletool: fetch examples: %w", err)
 		}
 	} else {
-		// Like adk-python, the static list path requires text in the first part.
-		// The provider path above differs from adk-python: it joins the text of
-		// all non-thought parts (userQuery).
+		// The static list path requires non-empty text in the first part; the
+		// provider path above joins all non-thought text parts via userQuery.
 		if parts[0] == nil || parts[0].Text == "" {
 			return nil
 		}
@@ -244,8 +244,8 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 		fmt.Fprintf(&sb, exampleStart, renderedNum)
 		sb.WriteString(userPrefix)
 		if example.Input != nil && len(example.Input.Parts) > 0 {
-			// As in adk-python, the newline is written even when no part holds
-			// text, which leaves a blank line after the user prefix.
+			// Write the trailing newline even when no part holds text, leaving
+			// a blank line after the user prefix.
 			var inputTexts []string
 			for _, part := range example.Input.Parts {
 				if part == nil {
@@ -316,9 +316,9 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 }
 
 // formatFunctionResponse writes fr in the layout of fmt's %v for a
-// *genai.FunctionResponse, with WillContinue and each part (and its inline or
-// file data) written as the value it points to. %v would write those pointers
-// as memory addresses, which differ from one request to the next.
+// *genai.FunctionResponse, with WillContinue and each part written by value
+// (and inline blob payloads summarized by byte length). %v would write those
+// pointers as memory addresses, which differ from one request to the next.
 func formatFunctionResponse(fr *genai.FunctionResponse) string {
 	willContinue := "<nil>"
 	if fr.WillContinue != nil {
@@ -332,15 +332,16 @@ func formatFunctionResponse(fr *genai.FunctionResponse) string {
 }
 
 // formatFunctionResponsePart writes p in the layout of fmt's %v for a
-// genai.FunctionResponsePart value, with its inline and file data written as
-// the values they point to.
+// genai.FunctionResponsePart value, with file data written by value and inline
+// blob payloads summarized by byte length so raw binary bytes are not copied
+// into the system instruction.
 func formatFunctionResponsePart(p *genai.FunctionResponsePart) string {
 	if p == nil {
 		return "<nil>"
 	}
 	inlineData := "<nil>"
 	if p.InlineData != nil {
-		inlineData = fmt.Sprintf("%v", *p.InlineData)
+		inlineData = fmt.Sprintf("{%s <%d bytes> %s}", p.InlineData.MIMEType, len(p.InlineData.Data), p.InlineData.DisplayName)
 	}
 	fileData := "<nil>"
 	if p.FileData != nil {
