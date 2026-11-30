@@ -74,3 +74,9 @@ func (s *frontmatterPreloadSource) reload(ctx context.Context) error {
 	s.preload.Store(newInMemorySource(skills))
 	return nil
 }
+
+// ReadResource forwards to the wrapped source, whose ReadResource method the
+// embedded Source interface would otherwise hide.
+func (s *frontmatterPreloadSource) ReadResource(ctx context.Context, name, resourcePath string) (Resource, error) {
+	return ReadResource(ctx, s.Source, name, resourcePath)
+}

@@ -105,3 +105,16 @@ func (m *mergedSource) LoadResource(ctx context.Context, name, resourcePath stri
 	}
 	return nil, ErrSkillNotFound
 }
+
+func (m *mergedSource) ReadResource(ctx context.Context, name, resourcePath string) (Resource, error) {
+	for _, source := range m.sources {
+		resource, err := ReadResource(ctx, source, name, resourcePath)
+		if err == nil {
+			return resource, nil
+		}
+		if !errors.Is(err, ErrSkillNotFound) {
+			return Resource{}, err
+		}
+	}
+	return Resource{}, ErrSkillNotFound
+}

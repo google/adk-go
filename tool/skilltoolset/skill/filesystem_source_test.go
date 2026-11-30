@@ -560,3 +560,56 @@ type plainFS struct {
 func (p plainFS) Open(name string) (fs.File, error) {
 	return p.fs.Open(name)
 }
+
+func TestFileSystemSource_LoadResourceStatFailure(t *testing.T) {
+	src := NewFileSystemSource(statFailFS{fstest.MapFS{
+		"test-skill/SKILL.md":         &fstest.MapFile{Data: []byte("---\nname: test-skill\ndescription: test\n---\n")},
+		"test-skill/assets/image.png": &fstest.MapFile{Data: []byte("image-data")},
+	}})
+
+	_, err := src.LoadResource(t.Context(), "test-skill", "assets/image.png")
+
+	if !errors.Is(err, errStatFailed) {
+		t.Errorf("LoadResource() error = %v, want an error wrapping %v", err, errStatFailed)
+	}
+}
+
+var errStatFailed = errors.New("stat failed")
+
+// statFailFS opens files whose Stat fails with errStatFailed.
+type statFailFS struct {
+	fs fs.FS
+}
+
+func (s statFailFS) Open(name string) (fs.File, error) {
+	file, err := s.fs.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	return statFailFile{file}, nil
+}
+
+type statFailFile struct {
+	fs.File
+}
+
+func (statFailFile) Stat() (fs.FileInfo, error) {
+	return nil, errStatFailed
+}
+
+func TestFileSystemSource_LoadResourceDirectoryIsNotFound(t *testing.T) {
+	src := NewFileSystemSource(fstest.MapFS{
+		"test-skill/SKILL.md":            &fstest.MapFile{Data: []byte("---\nname: test-skill\ndescription: test\n---\n")},
+		"test-skill/references/sub/a.md": &fstest.MapFile{Data: []byte("a")},
+	})
+
+	rc, err := src.LoadResource(t.Context(), "test-skill", "references/sub")
+
+	if !errors.Is(err, ErrResourceNotFound) {
+		t.Errorf("LoadResource(%q) error = %v, want an error wrapping %v", "references/sub", err, ErrResourceNotFound)
+	}
+	if rc != nil {
+		_ = rc.Close()
+		t.Errorf("LoadResource(%q) returned a reader, want nil", "references/sub")
+	}
+}

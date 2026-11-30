@@ -22,12 +22,22 @@ import (
 
 // Common errors returned by Source implementations.
 var (
-	ErrInvalidSkillName    = errors.New("invalid skill name")
-	ErrInvalidFrontmatter  = errors.New("invalid frontmatter")
-	ErrSkillNotFound       = errors.New("skill not found")
-	ErrDuplicateSkill      = errors.New("duplicate skill")
+	// ErrInvalidSkillName indicates that a skill name is malformed or does not
+	// match its directory name.
+	ErrInvalidSkillName = errors.New("invalid skill name")
+	// ErrInvalidFrontmatter indicates that a SKILL.md file or a skill has
+	// missing, malformed, or invalid frontmatter.
+	ErrInvalidFrontmatter = errors.New("invalid frontmatter")
+	// ErrSkillNotFound indicates that the requested skill does not exist.
+	ErrSkillNotFound = errors.New("skill not found")
+	// ErrDuplicateSkill indicates that two skills share the same name.
+	ErrDuplicateSkill = errors.New("duplicate skill")
+	// ErrInvalidResourcePath indicates that a resource path is outside
+	// references/, assets/, or scripts/, or fails path validation.
 	ErrInvalidResourcePath = errors.New("invalid resource path")
-	ErrResourceNotFound    = errors.New("resource not found")
+	// ErrResourceNotFound indicates that the requested resource does not exist
+	// within the skill.
+	ErrResourceNotFound = errors.New("resource not found")
 )
 
 // Source is the interface for accessing skill components.

@@ -26,11 +26,30 @@ import (
 
 const maxResourceSize = 10 * 1024 * 1024 // 10MB
 
+// readCapped reads r to the end, up to maxResourceSize bytes. A longer stream
+// is an error.
+func readCapped(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxResourceSize+1))
+	if err != nil {
+		return nil, fmt.Errorf("read resource: %w", err)
+	}
+	if len(data) > maxResourceSize {
+		return nil, fmt.Errorf("resource exceeds %d bytes limit", maxResourceSize)
+	}
+	return data, nil
+}
+
+type completePreloadSnapshot struct {
+	source *inMemorySource
+	// resources maps skill name -> cleaned resource path -> typed Resource.
+	resources map[string]map[string]Resource
+}
+
 // completePreloadSource serves every call from an in-memory copy of base's
 // skills, which reload replaces as a whole.
 type completePreloadSource struct {
 	base    Source
-	preload atomic.Pointer[inMemorySource]
+	preload atomic.Pointer[completePreloadSnapshot]
 }
 
 // WithCompletePreloadSource returns a Source proxy that wraps the given source
@@ -40,6 +59,11 @@ type completePreloadSource struct {
 // higher initial load time and memory usage.
 // Additionally, 'reload' callback is returned: calling it actualizes data by
 // loading all the data anew.
+//
+// Resources are loaded with [ReadResource]: a source that implements
+// [ResourceReader] keeps each resource's kind, which the returned Source also
+// reports through ReadResource, and a source that only streams bytes is
+// limited to 10 MiB per resource.
 //
 // NOTE: source.ListResources must list all resources for subpath ".".
 func WithCompletePreloadSource(ctx context.Context, source Source) (Source, func(context.Context) error, error) {
@@ -51,23 +75,45 @@ func WithCompletePreloadSource(ctx context.Context, source Source) (Source, func
 }
 
 func (s *completePreloadSource) ListFrontmatters(ctx context.Context) ([]*Frontmatter, error) {
-	return s.preload.Load().ListFrontmatters(ctx)
+	return s.preload.Load().source.ListFrontmatters(ctx)
 }
 
 func (s *completePreloadSource) LoadFrontmatter(ctx context.Context, name string) (*Frontmatter, error) {
-	return s.preload.Load().LoadFrontmatter(ctx, name)
+	return s.preload.Load().source.LoadFrontmatter(ctx, name)
 }
 
 func (s *completePreloadSource) LoadInstructions(ctx context.Context, name string) (string, error) {
-	return s.preload.Load().LoadInstructions(ctx, name)
+	return s.preload.Load().source.LoadInstructions(ctx, name)
 }
 
 func (s *completePreloadSource) LoadResource(ctx context.Context, name, resourcePath string) (io.ReadCloser, error) {
-	return s.preload.Load().LoadResource(ctx, name, resourcePath)
+	resource, err := s.resource(name, resourcePath)
+	if err != nil {
+		return nil, err
+	}
+	return io.NopCloser(strings.NewReader(resource.Text())), nil
+}
+
+func (s *completePreloadSource) ReadResource(ctx context.Context, name, resourcePath string) (Resource, error) {
+	return s.resource(name, resourcePath)
+}
+
+func (s *completePreloadSource) resource(name, resourcePath string) (Resource, error) {
+	snap := s.preload.Load()
+	skillResources, ok := snap.resources[name]
+	if !ok {
+		return Resource{}, fmt.Errorf("%w: %q", ErrSkillNotFound, name)
+	}
+	cleanPath := path.Clean(resourcePath)
+	resource, ok := skillResources[cleanPath]
+	if !ok {
+		return Resource{}, fmt.Errorf("%w: %q", ErrResourceNotFound, cleanPath)
+	}
+	return resource, nil
 }
 
 func (s *completePreloadSource) ListResources(ctx context.Context, name, subpath string) ([]string, error) {
-	return s.preload.Load().ListResources(ctx, name, subpath)
+	return s.preload.Load().source.ListResources(ctx, name, subpath)
 }
 
 func (s *completePreloadSource) reload(ctx context.Context) error {
@@ -81,6 +127,7 @@ func (s *completePreloadSource) reload(ctx context.Context) error {
 	})
 
 	skills := make([]InMemorySkill, 0, len(frontmatters))
+	typedBySkill := make(map[string]map[string]Resource, len(frontmatters))
 	for i, frontmatter := range frontmatters {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -102,33 +149,37 @@ func (s *completePreloadSource) reload(ctx context.Context) error {
 			return fmt.Errorf("list resources for skill %q: %w", frontmatter.Name, err)
 		}
 
-		resources := make(map[string][]byte)
+		// resourceKeys records cleaned paths for inMemorySource.ListResources
+		// without duplicating resource bytes; typed holds the actual content
+		// and kind.
+		resourceKeys := make(map[string][]byte, len(resourcePaths))
+		typed := make(map[string]Resource, len(resourcePaths))
 		for _, resourcePath := range resourcePaths {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			resource, err := s.base.LoadResource(ctx, frontmatter.Name, resourcePath)
+			// Bases that only stream bytes are read with the size limit of
+			// ReadResource; a ResourceReader base keeps each resource's kind.
+			resource, err := ReadResource(ctx, s.base, frontmatter.Name, resourcePath)
 			if err != nil {
 				return fmt.Errorf("resource path %q in skill %q: %w", resourcePath, frontmatter.Name, err)
 			}
-			data, err := io.ReadAll(io.LimitReader(resource, maxResourceSize+1))
-			_ = resource.Close()
-			if err != nil {
-				return fmt.Errorf("read resource path %q in skill %q: %w", resourcePath, frontmatter.Name, err)
-			}
-			if len(data) > maxResourceSize {
-				return fmt.Errorf("resource %q in skill %q exceeds %d bytes limit", resourcePath, frontmatter.Name, maxResourceSize)
-			}
-			resources[path.Clean(resourcePath)] = data
+			cleanPath := path.Clean(resourcePath)
+			resourceKeys[cleanPath] = nil
+			typed[cleanPath] = resource
 		}
 
 		skills = append(skills, InMemorySkill{
 			Frontmatter:  frontmatter,
 			Instructions: instructions,
-			Resources:    resources,
+			Resources:    resourceKeys,
 		})
+		typedBySkill[frontmatter.Name] = typed
 	}
 
-	s.preload.Store(newInMemorySource(skills))
+	s.preload.Store(&completePreloadSnapshot{
+		source:    newInMemorySource(skills),
+		resources: typedBySkill,
+	})
 	return nil
 }

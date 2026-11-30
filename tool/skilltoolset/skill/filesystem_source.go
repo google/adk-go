@@ -167,7 +167,8 @@ func (f *fileSystemSource) LoadInstructions(ctx context.Context, name string) (s
 //
 // For security, the resourcePath is sanitized using path.Clean. Access is
 // strictly limited to files within the 'references/', 'assets/', or
-// 'scripts/' subdirectories to prevent path traversal attacks.
+// 'scripts/' subdirectories to prevent path traversal attacks. A path that
+// names a directory gives ErrResourceNotFound: only files are resources.
 func (f *fileSystemSource) LoadResource(ctx context.Context, name, resourcePath string) (io.ReadCloser, error) {
 	if err := f.validateSkill(name); err != nil {
 		return nil, err
@@ -185,6 +186,15 @@ func (f *fileSystemSource) LoadResource(ctx context.Context, name, resourcePath 
 			return nil, fmt.Errorf("%w: %q", ErrResourceNotFound, cleanPath)
 		}
 		return nil, fmt.Errorf("open resource file %q: %w", fullPath, err)
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close() // Ignore error as the stat error is the one to report.
+		return nil, fmt.Errorf("stat resource file %q: %w", fullPath, err)
+	}
+	if info.IsDir() {
+		_ = file.Close() // Ignore error as nothing was read.
+		return nil, fmt.Errorf("%w: %q", ErrResourceNotFound, cleanPath)
 	}
 	return file, nil
 }
