@@ -2013,3 +2013,46 @@ func TestAuthRedirectCap(t *testing.T) {
 		})
 	}
 }
+
+func TestSetTools_NilContext(t *testing.T) {
+	newToolset := func(t *testing.T) tool.Toolset {
+		ts, _ := newPrefixTestToolset(t, mcptoolset.Config{ToolFilter: tool.AllowedToolsPredicate([]string{"search"})}, "search")
+		return ts
+	}
+
+	t.Run("Tools(nil)", func(t *testing.T) {
+		ts := newToolset(t)
+		var (
+			tools []tool.Tool
+			err   error
+		)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Tools(nil) panicked: %v", r)
+				}
+			}()
+			tools, err = ts.Tools(nil)
+		}()
+		if err != nil {
+			t.Fatalf("Tools(nil) failed: %v", err)
+		}
+		var names []string
+		for _, tl := range tools {
+			names = append(names, tl.Name())
+		}
+		if diff := cmp.Diff([]string{"search"}, names); diff != "" {
+			t.Errorf("Tools(nil) names mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("canceled context", func(t *testing.T) {
+		ts := newToolset(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := ts.Tools(icontext.NewReadonlyContext(icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{})))
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Tools(canceled) error = %v, want an error wrapping context.Canceled", err)
+		}
+	})
+}

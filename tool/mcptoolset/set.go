@@ -532,8 +532,14 @@ func (*set) IsLongRunning() bool {
 }
 
 // Tools fetch MCP tools from the server, convert to adk tool.Tool and filter by name.
+// ctx may be nil; the listing then runs without an identity and cannot be
+// canceled.
 func (s *set) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
-	mcpTools, err := s.mcpClient.ListTools(ctx)
+	var listCtx context.Context = identityContext{}
+	if ctx != nil {
+		listCtx = ctx
+	}
+	mcpTools, err := s.mcpClient.ListTools(listCtx)
 	if err != nil {
 		return nil, err
 	}
