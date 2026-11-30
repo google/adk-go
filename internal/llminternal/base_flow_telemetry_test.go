@@ -24,7 +24,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -386,7 +385,7 @@ func setupLoggerProvider(t *testing.T) *inMemoryLogExporter {
 		// internal/telemetry resolves its logger from the global provider at package init.
 		// The global delegate only forwards to the first provider set, so we can override only once.
 		testLogExporter = &inMemoryLogExporter{}
-		global.SetLoggerProvider(sdklog.NewLoggerProvider(
+		otel.SetLoggerProvider(sdklog.NewLoggerProvider(
 			sdklog.WithProcessor(sdklog.NewSimpleProcessor(testLogExporter)),
 		))
 	})
