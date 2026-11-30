@@ -1830,12 +1830,10 @@ func TestAuthRedirectStandaloneStream(t *testing.T) {
 	}
 }
 
-// TestAuthRedirectLocationStaysOut covers the exits from the toolset other
-// from an initial connection and an established session: Close sends a DELETE through the same
-// client, the log line a reconnect writes when the old session's Close
-// fails, a call on a session that is already up, and the error of a
-// reconnect that is itself redirected. A refused redirect on any of them
-// must not carry the server's Location.
+// TestAuthRedirectLocationStaysOut covers errors from initial connections,
+// established sessions, reconnection, and Close, plus the reconnect log line
+// when closing the old session fails. A refused redirect on any of these
+// paths must not carry the server's Location.
 func TestAuthRedirectLocationStaysOut(t *testing.T) {
 	const token = "user-tok"
 	var mu sync.Mutex
@@ -1952,6 +1950,10 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 				// Evict the idle session so Run reaches CallTool's getSession
 				// failure path while opening a replacement connection.
 				mcptoolset.SetSessionBoundsForTest(t, 0, 64)
+				// Eviction closes the old session asynchronously. Keep POST
+				// redirects enabled when that close reaches the DELETE handler.
+				redirectAfterDrop.Store(true)
+				defer redirectAfterDrop.Store(false)
 			}
 			redirectPosts.Store(true)
 			defer redirectPosts.Store(false)
@@ -1962,6 +1964,9 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
 				t.Error("operation error must report the redirect refusal")
+			}
+			if tc.newSession && (err == nil || !strings.Contains(err.Error(), "failed to init MCP session")) {
+				t.Error("tool call must exercise the session initialization failure")
 			}
 			if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
 				t.Error("operation error carries the Location's query string")
