@@ -322,3 +322,170 @@ func TestNewSummaryEventRecordsAHoleThatCollidesWithTheWindow(t *testing.T) {
 		t.Errorf("prompt = %v, want it to still hold %q, which no summary stands in for", got, "x")
 	}
 }
+
+func TestNewSummaryEventDoesNotSwallowEventsUnderContentlessRolledRecord(t *testing.T) {
+	t.Parallel()
+
+	var all []*session.Event
+	for i := 1; i <= 10; i++ {
+		all = append(all, textEvent("e"+string(rune('0'+i)), "inv1", i, "msg"))
+	}
+	all[9].ID = "e10"
+	contentless := &session.Event{
+		ID:        "c-empty",
+		Author:    "user",
+		Timestamp: at(11),
+		Actions: session.EventActions{
+			Compaction: &session.EventCompaction{
+				StartTimestamp: at(1),
+				EndTimestamp:   at(10),
+			},
+		},
+	}
+	all = append(all, contentless,
+		textEvent("e11", "inv2", 12, "msg"),
+		textEvent("e12", "inv2", 13, "msg"),
+		textEvent("e13", "inv2", 14, "msg"),
+		textEvent("e14", "inv2", 15, "msg"),
+	)
+
+	window := selectTailRetentionWindow(all, 10, TurnScope{})
+	summary, err := newSummaryEvent(window, all, genai.NewContentFromText("summary of e1..e4", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	rec := summary.Actions.Compaction
+	if !rec.StartTimestamp.Equal(at(1)) || !rec.EndTimestamp.Equal(at(4)) {
+		t.Errorf("range = [%v, %v], want [%v, %v] because contentless compaction must not widen bounds",
+			rec.StartTimestamp, rec.EndTimestamp, at(1), at(4))
+	}
+
+	summary.ID, summary.Timestamp = "r1", at(16)
+	got := ids(Apply(append(all, summary)))
+	for _, wantID := range []string{"r1", "e5", "e6", "e7", "e8", "e9", "e10", "e11", "e12", "e13", "e14"} {
+		if !slices.Contains(got, wantID) {
+			t.Errorf("prompt = %v, missing %q which no summary ever covered", got, wantID)
+		}
+	}
+}
+
+func TestNewSummaryEventExcludesStragglerAppendedAfterRolledSummary(t *testing.T) {
+	t.Parallel()
+
+	e1 := textEvent("e1", "inv1", 1, "first")
+	q := textEvent("q", "inv2", 5, "excluded question")
+	e2 := modelTextEvent("e2", "inv1", 10, "last")
+	prev := compactionEvent("p1", 11, 1, 10, "prior summary")
+	prev.Actions.Compaction.ExcludedEvents = []session.EventRef{
+		{InvocationID: "inv2", Timestamp: at(5)},
+	}
+	// Straggler appended after p1 in the stream, with a timestamp inside p1's range.
+	// p1 never covered it because of stream position.
+	straggler := textEvent("s", "inv3", 8, "straggler after p1")
+	tail1 := textEvent("t1", "inv4", 12, "retained 1")
+	tail2 := modelTextEvent("t2", "inv4", 13, "retained 2")
+
+	all := []*session.Event{e1, q, e2, prev, straggler, tail1, tail2}
+	window := selectTailRetentionWindow(all, 3, TurnScope{})
+	if gotWindow := ids(window); !slices.Equal(gotWindow, []string{"p1", "q"}) {
+		t.Fatalf("window = %v, want [p1 q]", gotWindow)
+	}
+
+	summary, err := newSummaryEvent(window, all, genai.NewContentFromText("rolled summary of p1 and q", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	rec := summary.Actions.Compaction
+	if !rec.StartTimestamp.Equal(at(1)) || !rec.EndTimestamp.Equal(at(10)) {
+		t.Errorf("range = [%v, %v], want [%v, %v]", rec.StartTimestamp, rec.EndTimestamp, at(1), at(10))
+	}
+	wantHole := session.EventRef{InvocationID: "inv3", Timestamp: at(8)}
+	if !slices.Contains(rec.ExcludedEvents, wantHole) {
+		t.Errorf("ExcludedEvents = %v, want it to contain straggler %v", rec.ExcludedEvents, wantHole)
+	}
+
+	summary.ID, summary.Timestamp = "r2", at(14)
+	got := ids(Apply(append(all, summary)))
+	if slices.Contains(got, "p1") {
+		t.Errorf("prompt = %v, want superseded summary p1 dropped", got)
+	}
+	for _, wantID := range []string{"r2", "s", "t1", "t2"} {
+		if !slices.Contains(got, wantID) {
+			t.Errorf("prompt = %v, missing %q", got, wantID)
+		}
+	}
+}
+
+func TestNewSummaryEventRollsUpInsideRangeHoleAndSubsumesPrevious(t *testing.T) {
+	t.Parallel()
+
+	e1 := textEvent("e1", "inv1", 1, "first")
+	q := textEvent("q", "inv2", 5, "excluded question")
+	e2 := modelTextEvent("e2", "inv1", 10, "last")
+	prev := compactionEvent("p1", 11, 1, 10, "prior summary")
+	prev.Actions.Compaction.ExcludedEvents = []session.EventRef{
+		{InvocationID: "inv2", Timestamp: at(5)},
+	}
+	tail1 := textEvent("t1", "inv3", 12, "retained 1")
+	tail2 := modelTextEvent("t2", "inv3", 13, "retained 2")
+
+	all := []*session.Event{e1, q, e2, prev, tail1, tail2}
+	window := selectTailRetentionWindow(all, 2, TurnScope{})
+	summary, err := newSummaryEvent(window, all, genai.NewContentFromText("rolled summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	rec := summary.Actions.Compaction
+	if !rec.StartTimestamp.Equal(at(1)) || !rec.EndTimestamp.Equal(at(10)) {
+		t.Errorf("range = [%v, %v], want [%v, %v]", rec.StartTimestamp, rec.EndTimestamp, at(1), at(10))
+	}
+	if len(rec.ExcludedEvents) != 0 {
+		t.Errorf("ExcludedEvents = %v, want none", rec.ExcludedEvents)
+	}
+
+	summary.ID, summary.Timestamp = "r2", at(14)
+	got := ids(Apply(append(all, summary)))
+	if !slices.Equal(got, []string{"r2", "t1", "t2"}) {
+		t.Errorf("prompt = %v, want [r2 t1 t2]", got)
+	}
+}
+
+func TestNewSummaryEventExcludesStragglerBetweenRolledRecordAndItsCorrection(t *testing.T) {
+	t.Parallel()
+
+	e1 := textEvent("e1", "inv1", 1, "first")
+	q := textEvent("q", "inv2", 5, "excluded question")
+	e2 := modelTextEvent("e2", "inv1", 10, "last")
+	orig := compactionEvent("p1", 11, 1, 10, "prior summary")
+	// Straggler appended after orig and before orig's correction.
+	straggler := textEvent("s", "inv3", 8, "straggler between orig and corr")
+	corr := compactionEvent("p1-corr", 12, 1, 10, "prior summary")
+	corr.Actions.Compaction.ExcludedEvents = []session.EventRef{
+		{InvocationID: "inv2", Timestamp: at(5)},
+	}
+	tail1 := textEvent("t1", "inv4", 13, "retained 1")
+	tail2 := modelTextEvent("t2", "inv4", 14, "retained 2")
+
+	all := []*session.Event{e1, q, e2, orig, straggler, corr, tail1, tail2}
+	window := selectTailRetentionWindow(all, 3, TurnScope{})
+	if gotWindow := ids(window); !slices.Equal(gotWindow, []string{"p1-corr", "q"}) {
+		t.Fatalf("window = %v, want [p1-corr q]", gotWindow)
+	}
+
+	summary, err := newSummaryEvent(window, all, genai.NewContentFromText("rolled summary", "model"), nil)
+	if err != nil {
+		t.Fatalf("newSummaryEvent() error = %v", err)
+	}
+	wantHole := session.EventRef{InvocationID: "inv3", Timestamp: at(8)}
+	if !slices.Contains(summary.Actions.Compaction.ExcludedEvents, wantHole) {
+		t.Errorf("ExcludedEvents = %v, want it to contain %v", summary.Actions.Compaction.ExcludedEvents, wantHole)
+	}
+
+	summary.ID, summary.Timestamp = "r2", at(15)
+	got := ids(Apply(append(all, summary)))
+	for _, wantID := range []string{"r2", "s", "t1", "t2"} {
+		if !slices.Contains(got, wantID) {
+			t.Errorf("prompt = %v, missing %q", got, wantID)
+		}
+	}
+}

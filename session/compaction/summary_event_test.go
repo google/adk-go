@@ -136,6 +136,62 @@ func TestNewSummaryEventRange(t *testing.T) {
 			start: at(4),
 			end:   at(7),
 		},
+		{
+			name: "stored compaction event uses its range instead of its own timestamp",
+			events: []*session.Event{
+				compactionEvent("c", 100, 1, 5, "prior"),
+				modelTextEvent("e6", "inv2", 6, "b"),
+			},
+			start: at(1),
+			end:   at(6),
+		},
+		{
+			name: "single stored compaction event uses its covered range",
+			events: []*session.Event{
+				compactionEvent("c", 100, 1, 5, "prior"),
+			},
+			start: at(1),
+			end:   at(5),
+		},
+		{
+			name: "compaction event with zero range bounds does not pull start to zero",
+			events: []*session.Event{
+				textEvent("e1", "inv1", 4, "a"),
+				{
+					ID:        "c-zero",
+					Author:    "user",
+					Timestamp: at(5),
+					Actions: session.EventActions{
+						Compaction: &session.EventCompaction{
+							CompactedContent: genai.NewContentFromText("prior", genai.RoleModel),
+						},
+					},
+				},
+				modelTextEvent("e2", "inv1", 7, "b"),
+			},
+			start: at(4),
+			end:   at(7),
+		},
+		{
+			name: "contentless compaction event does not widen range",
+			events: []*session.Event{
+				textEvent("e1", "inv1", 4, "a"),
+				{
+					ID:        "c-empty",
+					Author:    "user",
+					Timestamp: at(5),
+					Actions: session.EventActions{
+						Compaction: &session.EventCompaction{
+							StartTimestamp: at(1),
+							EndTimestamp:   at(12),
+						},
+					},
+				},
+				modelTextEvent("e2", "inv1", 7, "b"),
+			},
+			start: at(4),
+			end:   at(7),
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -157,14 +213,14 @@ func TestNewSummaryEventInheritsBranchAndIsolationScope(t *testing.T) {
 
 	events := helloEvents()
 	events[0].Branch, events[0].IsolationScope = "root.sub", "task-1"
-	events[1].Branch, events[1].IsolationScope = "other", "task-2"
+	events[1].Branch, events[1].IsolationScope = "root.sub", "task-1"
 
 	got, err := NewSummaryEvent(t.Context(), events, summaryResult("Summary"))
 	if err != nil || got == nil {
 		t.Fatalf("NewSummaryEvent() = %v, %v, want an event", got, err)
 	}
 	if got.Branch != "root.sub" || got.IsolationScope != "task-1" {
-		t.Errorf("Branch, IsolationScope = %q, %q, want %q, %q (the first event's)", got.Branch, got.IsolationScope, "root.sub", "task-1")
+		t.Errorf("Branch, IsolationScope = %q, %q, want %q, %q", got.Branch, got.IsolationScope, "root.sub", "task-1")
 	}
 }
 
@@ -287,6 +343,26 @@ func TestNewSummaryEventRejectsBadInput(t *testing.T) {
 			name:   "only a tool response with text",
 			events: helloEvents(),
 			result: only(&genai.Part{Text: "tool resp", ToolResponse: &genai.ToolResponse{ID: "tr1"}}),
+		},
+		{
+			name: "mixed branches",
+			events: func() []*session.Event {
+				evs := helloEvents()
+				evs[0].Branch = "root"
+				evs[1].Branch = "root.sub"
+				return evs
+			}(),
+			result: SummarizeResult{Content: prose},
+		},
+		{
+			name: "mixed isolation scopes",
+			events: func() []*session.Event {
+				evs := helloEvents()
+				evs[0].IsolationScope = ""
+				evs[1].IsolationScope = "task-2"
+				return evs
+			}(),
+			result: SummarizeResult{Content: prose},
 		},
 	}
 	for _, tc := range tests {

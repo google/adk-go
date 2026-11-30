@@ -78,15 +78,47 @@ func holes(events, all []*session.Event, start, end time.Time) []session.EventRe
 	// to the prompt instead of superseding the last. The exclusion list grows
 	// with the session on top of that, since each pass inherits the previous
 	// pass's holes.
-	var rolled []*session.EventCompaction
-	for _, ev := range events {
+	//
+	// Only usable summaries cover earlier events, and only events sitting
+	// before the rolled record (or before the earliest record in its
+	// correction group) in the stream were covered by it. An event appended
+	// after a rolled summary was never covered by it and must be recorded as a
+	// hole if it falls inside the new range.
+	var recAt []int
+	var recs []*session.Event
+	for j, ev := range all {
 		if hasCompaction(ev) {
-			rolled = append(rolled, ev.Actions.Compaction)
+			recAt = append(recAt, j)
+			recs = append(recs, ev)
 		}
 	}
-	covered := func(ev *session.Event) bool {
-		for _, rng := range rolled {
-			if inRange(ev, rng) && !excludes(rng, ev) {
+	type rolledRange struct {
+		pos int
+		rng *session.EventCompaction
+	}
+	var rolled []rolledRange
+	for _, ev := range events {
+		if !HasUsableSummary(ev) {
+			continue
+		}
+		matched := false
+		for k, rec := range recs {
+			if !HasUsableSummary(rec) {
+				continue
+			}
+			if rec == ev || rec.Actions.Compaction == ev.Actions.Compaction || (ev.ID != "" && rec.ID == ev.ID) {
+				pos, folded := foldCorrections(recAt[k], rec.Actions.Compaction, recAt, recs)
+				rolled = append(rolled, rolledRange{pos: pos, rng: folded})
+				matched = true
+			}
+		}
+		if !matched {
+			rolled = append(rolled, rolledRange{pos: len(all), rng: ev.Actions.Compaction})
+		}
+	}
+	covered := func(i int, ev *session.Event) bool {
+		for _, r := range rolled {
+			if i < r.pos && inRange(ev, r.rng) && !excludes(r.rng, ev) {
 				return true
 			}
 		}
@@ -95,7 +127,7 @@ func holes(events, all []*session.Event, start, end time.Time) []session.EventRe
 
 	var excluded []session.EventRef
 	seen := make(map[string]struct{})
-	for _, ev := range all {
+	for i, ev := range all {
 		if ev == nil || hasCompaction(ev) {
 			continue
 		}
@@ -109,7 +141,7 @@ func holes(events, all []*session.Event, start, end time.Time) []session.EventRe
 		if _, ok := seen[k]; ok {
 			continue
 		}
-		if covered(ev) {
+		if covered(i, ev) {
 			continue
 		}
 		seen[k] = struct{}{}

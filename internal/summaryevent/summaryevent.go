@@ -50,10 +50,11 @@ import (
 // produced it, so a function call it invented or was tricked into emitting
 // cannot ride along, and a thought is not something the model chose to say.
 //
-// events must be non-empty and hold no nil element, and summary must be
-// non-nil and hold prose. usage may be nil. Bad input is an error rather than
-// a silently broken event, because a compaction that stands for nothing still
-// costs a model call and still leaves the prompt as large as it was.
+// events must be non-empty, hold no nil element, and carry a uniform Branch
+// and IsolationScope; summary must be non-nil and hold prose. usage may be
+// nil. Bad input is an error rather than a silently broken event, because a
+// compaction that stands for nothing still costs a model call and still leaves
+// the prompt as large as it was.
 func Build(events []*session.Event, summary *genai.Content, usage *genai.GenerateContentResponseUsageMetadata) (*session.Event, error) {
 	if len(events) == 0 {
 		return nil, fmt.Errorf("cannot summarize an empty event list")
@@ -68,6 +69,18 @@ func Build(events []*session.Event, summary *genai.Content, usage *genai.Generat
 	start, end, err := Bounds(events)
 	if err != nil {
 		return nil, err
+	}
+
+	// The summary inherits the branch and isolation scope of what it covers.
+	// Every event in the window must belong to the same branch and isolation
+	// scope so scoped or isolated content is never summarized into a record
+	// visible outside its boundary.
+	branch, scope := events[0].Branch, events[0].IsolationScope
+	for i, ev := range events[1:] {
+		if ev.Branch != branch || ev.IsolationScope != scope {
+			return nil, fmt.Errorf("events[%d] has branch %q and isolation scope %q, want %q and %q",
+				i+1, ev.Branch, ev.IsolationScope, branch, scope)
+		}
 	}
 
 	// Only prose survives into the stored summary. Whatever the summarizer
@@ -105,13 +118,6 @@ func Build(events []*session.Event, summary *genai.Content, usage *genai.Generat
 		return nil, fmt.Errorf("summary content holds no prose, so compacting would delete the covered events and replace them with nothing")
 	}
 
-	// The summary inherits the branch and isolation scope of what it covers.
-	// Without them it carries Branch "" and IsolationScope "", which every
-	// branch filter admits and which makes it visible outside the scope its
-	// source events belonged to, leaking scoped content across the boundary the
-	// filters exist to enforce.
-	branch, scope := events[0].Branch, events[0].IsolationScope
-
 	return &session.Event{
 		// Authored as "user" because a summary is injected context rather than
 		// something the agent said. It is re-authored as "model" when
@@ -130,11 +136,12 @@ func Build(events []*session.Event, summary *genai.Content, usage *genai.Generat
 	}, nil
 }
 
-// Bounds returns the inclusive [start, end] timestamp bounding box of events:
-// the minimum and maximum Timestamp among them, widened to the range of any
-// compaction event among them whose EndTimestamp is not before its
-// StartTimestamp. It returns an error when events is empty or holds a nil
-// element.
+// Bounds returns the inclusive [start, end] timestamp bounding box of events.
+// A compaction event carrying non-nil CompactedContent and non-zero
+// StartTimestamp and EndTimestamp with EndTimestamp not before StartTimestamp
+// contributes its [StartTimestamp, EndTimestamp] range rather than its own
+// append Timestamp; every other event contributes its Timestamp. It returns an
+// error when events is empty or holds a nil element.
 func Bounds(events []*session.Event) (start, end time.Time, err error) {
 	if len(events) == 0 {
 		return time.Time{}, time.Time{}, fmt.Errorf("cannot summarize an empty event list")
@@ -156,30 +163,35 @@ func Bounds(events []*session.Event) (start, end time.Time, err error) {
 	// the list non-monotonic even with a single clock and no skew. Taking the
 	// true minimum and maximum handles overlapping invocations cleanly, and the
 	// covered set names any in-range exclusions separately.
-	start, end = events[0].Timestamp, events[0].Timestamp
-	for _, ev := range events {
-		if ev.Timestamp.Before(start) {
-			start = ev.Timestamp
+	start, end = eventSpan(events[0])
+	for _, ev := range events[1:] {
+		lo, hi := eventSpan(ev)
+		if lo.Before(start) {
+			start = lo
 		}
-		if ev.Timestamp.After(end) {
-			end = ev.Timestamp
-		}
-		// When events includes a rolling summary seed, preserve the full span
-		// of the summary being rolled up even when the newly summarized raw
-		// events (for example an inside-range straggler hole) all carry
-		// timestamps strictly before that summary's EndTimestamp.
-		if rng := ev.Actions.Compaction; rng != nil {
-			if !rng.EndTimestamp.Before(rng.StartTimestamp) {
-				if rng.StartTimestamp.Before(start) {
-					start = rng.StartTimestamp
-				}
-				if rng.EndTimestamp.After(end) {
-					end = rng.EndTimestamp
-				}
-			}
+		if hi.After(end) {
+			end = hi
 		}
 	}
 	return start, end, nil
+}
+
+// eventSpan returns the [start, end] timestamp interval that ev represents.
+//
+// For a usable compaction event with valid, non-zero bounds, its covered range
+// is used rather than its own append Timestamp: a stored compaction event is
+// stamped when appended, which is after its EndTimestamp and often after a
+// retained tail of raw events. Contentless, zero-bounded or inverted compaction
+// records carry no usable coverage and fall back to ev.Timestamp.
+func eventSpan(ev *session.Event) (start, end time.Time) {
+	if rng := ev.Actions.Compaction; rng != nil &&
+		rng.CompactedContent != nil &&
+		!rng.StartTimestamp.IsZero() &&
+		!rng.EndTimestamp.IsZero() &&
+		!rng.EndTimestamp.Before(rng.StartTimestamp) {
+		return rng.StartTimestamp, rng.EndTimestamp
+	}
+	return ev.Timestamp, ev.Timestamp
 }
 
 // Stamp fills in the identity fields [Build] leaves blank, so ev is ready to
