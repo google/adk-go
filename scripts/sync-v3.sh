@@ -110,13 +110,21 @@ detect_remote() {
   die "no git remote points at ${REPO}; set ADK_REMOTE to choose one"
 }
 
-# Extracts the last valid Synced-from-main SHA from a commit's trailer block.
+# Extracts the last valid Synced-from-main SHA from anywhere in a commit's
+# message body. Squash-merging a multi-commit sync PR places the trailer from
+# the sync commit in the middle of the body where %(trailers:...) ignores it.
 extract_synced_sha() {
   local ref="$1"
-  git show -s --format="%(trailers:key=${TRAILER_KEY},valueonly=true)" "${ref}" 2>/dev/null |
-    awk '
-      { sub(/\r$/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
-      /^[0-9a-f]{40}$/ { sha = $0 }
+  git show -s --format=%B "${ref}" 2>/dev/null |
+    awk -v key="${TRAILER_KEY}" '
+      { sub(/\r$/, "") }
+      index($0, key ": ") == 1 {
+        val = substr($0, length(key) + 3)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", val)
+        if (val ~ /^[0-9a-f]{40}$/) {
+          sha = val
+        }
+      }
       END { print sha }
     '
 }
@@ -132,13 +140,14 @@ is_sync_commit_subject() {
 # human fixups or manual conflict resolutions stacked on top.
 is_automated_sync_branch() {
   local remote="$1" remote_sync_sha="$2"
-  local parent count synced_sha committer_email
+  local parent synced_sha committer_email
   parent="$(git rev-parse "${remote_sync_sha}^1" 2>/dev/null || true)"
   [[ -n "${parent}" ]] || return 1
-  # Must be a single commit directly on top of an ancestor of v3.
+  # Must be a single non-merge commit directly on top of an ancestor of v3.
+  if git rev-parse --verify "${remote_sync_sha}^2" >/dev/null 2>&1; then
+    return 1
+  fi
   git merge-base --is-ancestor "${parent}" "${remote}/${V3_BRANCH}" 2>/dev/null || return 1
-  count="$(git rev-list --count "${parent}..${remote_sync_sha}" 2>/dev/null || echo 0)"
-  [[ "${count}" -eq 1 ]] || return 1
   is_sync_commit_subject "${remote_sync_sha}" || return 1
   synced_sha="$(extract_synced_sha "${remote_sync_sha}")"
   [[ -n "${synced_sha}" ]] || return 1
@@ -256,9 +265,8 @@ fetch_remote_sync_sha() {
   fi
 }
 
-comment_conflict() {
-  local pr="$1" v3_sha="$2" main_sha="$3" conflicts="$4" messages="$5"
-  local marker="<!-- adk-sync-v3-conflict:${v3_sha}:${main_sha} -->"
+comment_pr_once() {
+  local pr="$1" marker="$2" body="$3" label="$4"
   local existing me
 
   me="$(gh api user --jq '.login' 2>/dev/null)" || me=''
@@ -273,33 +281,93 @@ comment_conflict() {
       return 0
     }
   if [[ "${existing}" != "0" ]]; then
-    info "conflict already reported on PR #${pr} for ${v3_sha:0:9}..${main_sha:0:9}"
+    info "${label} already reported on PR #${pr}"
     return 0
   fi
 
+  gh pr comment "${pr}" --repo "${REPO}" --body "${marker}
+${body}" >/dev/null ||
+    warn "could not comment on PR #${pr}"
+}
+
+comment_conflict() {
+  local pr="$1" v3_sha="$2" main_sha="$3" conflicts="$4" messages="$5"
+  local marker="<!-- adk-sync-v3-conflict:${v3_sha}:${main_sha} -->"
+  local fence='```'
   local detail_block
+
   if [[ -n "${conflicts}" ]]; then
     detail_block="$(printf '%s\n' "${conflicts}" | awk '{ printf "- `%s`\n", $0 }')"
   elif [[ -n "${messages}" ]]; then
-    local fence='```'
     detail_block="$(printf '%s\n%s\n%s' "${fence}" "${messages}" "${fence}")"
   else
     detail_block="- (no conflicted paths reported by git merge-tree)"
   fi
 
-  gh pr comment "${pr}" --repo "${REPO}" --body "${marker}
-Automatic sync from \`${MAIN_BRANCH}\` (\`${main_sha:0:9}\`) onto \`${V3_BRANCH}\` (\`${v3_sha:0:9}\`) hit merge conflicts:
+  local body
+  body="Automatic sync from \`${MAIN_BRANCH}\` (\`${main_sha:0:9}\`) onto \`${V3_BRANCH}\` (\`${v3_sha:0:9}\`) hit merge conflicts:
 
 ${detail_block}
 
 To resolve by hand:
 
-\`\`\`bash
+${fence}bash
 scripts/sync-v3.sh
-\`\`\`
+${fence}
 
-That prepares a detached worktree under \`\$TMPDIR/adk-sync-v3\` with unmerged conflict entries. Resolve the conflicts, commit with \`${TRAILER_KEY}: ${main_sha}\`, and push to \`${SYNC_BRANCH}\`." >/dev/null ||
-    warn "could not comment on PR #${pr}"
+That prepares a detached worktree under \`\$TMPDIR/adk-sync-v3\` with unmerged conflict entries. Resolve the conflicts, commit with the sync subject and trailer so later runs recognize it, and push to \`${SYNC_BRANCH}\`:
+
+${fence}bash
+git commit -m 'chore(${V3_BRANCH}): sync ${MAIN_BRANCH} (${main_sha:0:9})
+
+${TRAILER_KEY}: ${main_sha}'
+${fence}"
+
+  comment_pr_once "${pr}" "${marker}" "${body}" \
+    "conflict for ${v3_sha:0:9}..${main_sha:0:9}"
+}
+
+comment_push_failure() {
+  local pr="$1" v3_sha="$2" main_sha="$3" is_workflow_rejection="$4" workflow_files="$5" push_output="$6"
+  local marker="<!-- adk-sync-v3-push-failed:${v3_sha}:${main_sha} -->"
+  local fence='```'
+  local body
+
+  if [[ "${is_workflow_rejection}" == true ]]; then
+    local wf_block=""
+    if [[ -n "${workflow_files}" ]]; then
+      wf_block="$(printf '%s\n' "${workflow_files}" | awk '{ printf "- `%s`\n", $0 }')
+
+"
+    fi
+    body="Automatic sync from \`${MAIN_BRANCH}\` (\`${main_sha:0:9}\`) onto \`${V3_BRANCH}\` (\`${v3_sha:0:9}\`) could not push \`${SYNC_BRANCH}\` because the token lacks \`workflows\` permission to modify \`.github/workflows/\`.
+
+${wf_block}Push the sync locally with maintainer credentials:
+
+${fence}bash
+scripts/sync-v3.sh --pr
+${fence}"
+  else
+    local sanitized_output err_block=""
+    sanitized_output="$(printf '%s\n' "${push_output}" | sed -E 's#(://)[^/@[:space:]]+@#\1***@#g')"
+    if [[ -n "${sanitized_output}" ]]; then
+      err_block="
+
+${fence}
+${sanitized_output}
+${fence}"
+    fi
+    body="Automatic sync from \`${MAIN_BRANCH}\` (\`${main_sha:0:9}\`) onto \`${V3_BRANCH}\` (\`${v3_sha:0:9}\`) failed to push \`${SYNC_BRANCH}\`.${err_block}
+
+Push the sync locally:
+
+${fence}bash
+scripts/sync-v3.sh --pr
+${fence}"
+  fi
+
+  comment_pr_once "${pr}" "${marker}" "${body}" \
+    "push failure for ${v3_sha:0:9}..${main_sha:0:9}"
 }
 
 prepare_conflict_worktree() {
@@ -523,9 +591,28 @@ EOF
     die "could not create sync commit"
 
   info "pushing ${SYNC_BRANCH} (${commit_sha:0:9})"
-  git push --quiet --force-with-lease="refs/heads/${SYNC_BRANCH}:${remote_sync_sha}" \
-    "${remote}" "${commit_sha}:refs/heads/${SYNC_BRANCH}" ||
+  local push_err
+  push_err="$(make_tmp)"
+  if ! git push --quiet --force-with-lease="refs/heads/${SYNC_BRANCH}:${remote_sync_sha}" \
+    "${remote}" "${commit_sha}:refs/heads/${SYNC_BRANCH}" 2>"${push_err}"; then
+    local push_output workflow_files="" is_workflow_rejection=false
+    push_output="$(cat "${push_err}")"
+    if [[ -n "${push_output}" ]]; then
+      printf '%s\n' "${push_output}" >&2
+    fi
+    if grep -qE "without 'workflows?' (permission|scope)|create or update workflow" "${push_err}"; then
+      is_workflow_rejection=true
+      workflow_files="$(git diff-tree --no-commit-id --name-only -r "${v3_sha}" "${commit_sha}" -- .github/workflows || true)"
+    fi
+    if [[ -n "${existing_pr}" ]]; then
+      comment_push_failure "${existing_pr}" "${v3_sha}" "${main_sha}" \
+        "${is_workflow_rejection}" "${workflow_files}" "${push_output}"
+    fi
+    if [[ "${is_workflow_rejection}" == true ]]; then
+      die "push to ${SYNC_BRANCH} was rejected because this token lacks 'workflows' permission to modify .github/workflows/; run 'scripts/sync-v3.sh --pr' locally with maintainer credentials"
+    fi
     die "could not push ${SYNC_BRANCH}"
+  fi
 
   if [[ -n "${existing_pr}" ]]; then
     local patch_json

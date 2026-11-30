@@ -7,6 +7,13 @@
 #
 # Re-runs when neither `main` nor `v3` changed are no-ops so CI runs and
 # approvals on an open sync pull request are not reset.
+#
+# Uses the built-in GITHUB_TOKEN rather than a long-lived PAT or GitHub App
+# secret. GITHUB_TOKEN cannot push commits that modify `.github/workflows/`;
+# when the synced range touches a workflow file, the push is rejected, the
+# script reports the rejection on any open sync pull request, and the job fails
+# so a maintainer can run `scripts/sync-v3.sh --pr` locally with maintainer
+# credentials.
 name: Sync main to v3
 
 on:

@@ -19,9 +19,30 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
+
+func requireSyncV3Tools(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("sync-v3.sh requires a POSIX environment")
+	}
+	for _, bin := range []string{"git", "jq"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s not found in PATH: %v", bin, err)
+		}
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash not found in PATH: %v", err)
+	}
+	if err := exec.Command(bashPath, "-c", `((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4)))`).Run(); err != nil {
+		ver, _ := exec.Command(bashPath, "-c", `printf '%s' "${BASH_VERSION}"`).Output()
+		t.Skipf("bash >= 4.4 required for sync-v3.sh, found %q", strings.TrimSpace(string(ver)))
+	}
+}
 
 type syncV3Fixture struct {
 	t         *testing.T
@@ -36,6 +57,7 @@ type syncV3Fixture struct {
 
 func newSyncV3Fixture(t *testing.T) *syncV3Fixture {
 	t.Helper()
+	requireSyncV3Tools(t)
 
 	script, err := filepath.Abs(filepath.Join("..", "scripts", "sync-v3.sh"))
 	if err != nil {
@@ -231,7 +253,12 @@ case "${1:-}" in
           fi
           prev="${arg}"
         done
-        jq -n --arg body "${body}" '{comments: [{author: {login: "github-actions"}, body: $body}]}' > "${STATE}/comments.json"
+        if [[ -f "${STATE}/comments.json" ]]; then
+          jq --arg body "${body}" '.comments += [{author: {login: "github-actions"}, body: $body}]' "${STATE}/comments.json" > "${STATE}/comments.json.tmp"
+          mv "${STATE}/comments.json.tmp" "${STATE}/comments.json"
+        else
+          jq -n --arg body "${body}" '{comments: [{author: {login: "github-actions"}, body: $body}]}' > "${STATE}/comments.json"
+        fi
         printf '%%s\n' "${body}" > "${STATE}/last_comment.md"
         ;;
       *)
@@ -290,6 +317,14 @@ func (f *syncV3Fixture) readState(name string) string {
 		f.t.Fatalf("read state %s: %v", name, err)
 	}
 	return string(data)
+}
+
+func (f *syncV3Fixture) installPreReceiveHook(script string) {
+	f.t.Helper()
+	hookPath := filepath.Join(f.bareDir, "hooks", "pre-receive")
+	if err := os.WriteFile(hookPath, []byte(script), 0o755); err != nil {
+		f.t.Fatalf("write pre-receive hook: %v", err)
+	}
 }
 
 func TestSyncV3BootstrapFromSquashedHistory(t *testing.T) {
@@ -423,10 +458,15 @@ func TestSyncV3SubsequentSyncViaTrailerAndIdempotency(t *testing.T) {
 		t.Errorf("PATCH payload missing new commit info:\n%s", patchJSON)
 	}
 
-	// Simulate human merging PR #777 into v3 (fast-forward/squash preserves message).
+	// Simulate human squash-merging single-commit PR #777 into v3 with GitHub's (#777) suffix.
 	f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
 	f.git(f.cloneDir, "checkout", "v3")
-	f.git(f.cloneDir, "merge", "--ff-only", "FETCH_HEAD")
+	syncTree := f.git(f.cloneDir, "rev-parse", "FETCH_HEAD^{tree}")
+	syncMsg := f.git(f.cloneDir, "show", "-s", "--format=%B", "FETCH_HEAD")
+	firstLine, restMsg, _ := strings.Cut(syncMsg, "\n")
+	squashedMsg := firstLine + " (#777)\n" + restMsg
+	squashSHA := f.git(f.cloneDir, "commit-tree", syncTree, "-p", "HEAD", "-m", squashedMsg)
+	f.git(f.cloneDir, "reset", "--hard", squashSHA)
 	f.git(f.cloneDir, "push", "origin", "v3")
 	f.setOpenPR("")
 
@@ -472,6 +512,72 @@ func TestSyncV3SubsequentSyncViaTrailerAndIdempotency(t *testing.T) {
 	}
 }
 
+func TestSyncV3MultiCommitSquashMergePreservesTrailer(t *testing.T) {
+	f := newSyncV3Fixture(t)
+
+	f.git(f.cloneDir, "checkout", "-b", "v3")
+	f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+	// Land a change on main that adds dropme.go and keepme.go.
+	f.git(f.cloneDir, "checkout", "main")
+	f.writeFile("dropme.go", "package root\n\nconst DropMe = true\n")
+	f.writeFile("keepme.go", "package root\n\nconst KeepMe = true\n")
+	f.git(f.cloneDir, "add", "-A")
+	f.git(f.cloneDir, "commit", "-m", "feat: add dropme and keepme")
+	f.git(f.cloneDir, "push", "origin", "main")
+	main1 := f.git(f.cloneDir, "rev-parse", "HEAD")
+
+	if out, err := f.run("--pr"); err != nil {
+		t.Fatalf("initial sync failed: %v\n%s", err, out)
+	}
+
+	// Simulate a maintainer pushing a fixup commit on the sync PR that removes
+	// dropme.go, followed by GitHub squash-merging the multi-commit PR onto v3.
+	// GitHub places Synced-from-main in the middle of the body, followed by the
+	// fixup commit bullet and Co-authored-by trailer.
+	f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
+	f.git(f.cloneDir, "checkout", "v3")
+	f.git(f.cloneDir, "read-tree", "--reset", "-u", "FETCH_HEAD")
+	f.git(f.cloneDir, "rm", "-f", "dropme.go")
+	squashBody := fmt.Sprintf(
+		"chore(v3): sync main (%s) (#777)\n\n"+
+			"* chore(v3): sync main (%s)\n\n"+
+			"Syncs 1 commit(s) from main into v3:\n\n"+
+			"- %s feat: add dropme and keepme\n\n"+
+			"Synced-from-main: %s\r\n\n"+
+			"* fix(v3): drop dropme.go incompatible with v3\n\n"+
+			"---------\n\n"+
+			"Co-authored-by: Maintainer <maintainer@example.com>\n",
+		main1[:9], main1[:9], main1[:7], main1,
+	)
+	f.git(f.cloneDir, "commit", "-m", squashBody)
+	f.git(f.cloneDir, "push", "origin", "v3")
+	f.setOpenPR("")
+
+	// Advance main with an unrelated file. If Synced-from-main is missed, git
+	// falls back to the branch point and brings dropme.go back onto v3.
+	f.git(f.cloneDir, "checkout", "main")
+	f.writeFile("later.go", "package root\n\nconst Later = true\n")
+	f.git(f.cloneDir, "add", "-A")
+	f.git(f.cloneDir, "commit", "-m", "feat: add later")
+	f.git(f.cloneDir, "push", "origin", "main")
+
+	out, err := f.run("--pr")
+	if err != nil {
+		t.Fatalf("sync after multi-commit squash merge failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, main1[:9]) {
+		t.Errorf("expected last synced main commit %s to be read from squashed body, got:\n%s", main1[:9], out)
+	}
+	if got := f.gitBare("show", "refs/heads/sync/main-to-v3:later.go"); !strings.Contains(got, "const Later = true") {
+		t.Errorf("expected later.go on sync branch, got:\n%s", got)
+	}
+	files := f.gitBare("ls-tree", "--name-only", "refs/heads/sync/main-to-v3")
+	if strings.Contains(files, "dropme.go") {
+		t.Errorf("fixup removal of dropme.go was reverted because Synced-from-main was missed; tree files:\n%s", files)
+	}
+}
+
 func TestSyncV3ConflictHandling(t *testing.T) {
 	setupConflict := func(t *testing.T) *syncV3Fixture {
 		t.Helper()
@@ -507,14 +613,22 @@ func TestSyncV3ConflictHandling(t *testing.T) {
 	t.Run("pr mode with open PR comments once and deduplicates", func(t *testing.T) {
 		f := setupConflict(t)
 		f.setOpenPR("777")
+		mainSHA := f.git(f.cloneDir, "rev-parse", "origin/main")
 
 		out, err := f.run("--pr")
 		if err == nil {
 			t.Fatalf("expected conflict to exit non-zero\n%s", out)
 		}
 		comment := f.readState("last_comment.md")
-		if !strings.Contains(comment, "shared.go") || !strings.Contains(comment, "<!-- adk-sync-v3-conflict:") {
-			t.Errorf("unexpected conflict comment:\n%s", comment)
+		for _, want := range []string{
+			"shared.go",
+			"<!-- adk-sync-v3-conflict:",
+			fmt.Sprintf("chore(v3): sync main (%s)", mainSHA[:9]),
+			fmt.Sprintf("Synced-from-main: %s", mainSHA),
+		} {
+			if !strings.Contains(comment, want) {
+				t.Errorf("conflict comment missing %q:\n%s", want, comment)
+			}
 		}
 
 		// Second run at the same (v3, main) pair must not post another comment.
@@ -592,6 +706,132 @@ func TestSyncV3ConflictHandling(t *testing.T) {
 		f.git(wtDir, "add", "shared.go")
 		f.git(wtDir, "commit", "-m", "chore(v3): sync main (resolved)\n\nSynced-from-main: "+f.git(f.cloneDir, "rev-parse", "origin/main"))
 		f.git(wtDir, "push", wantLease, "origin", "HEAD:refs/heads/sync/main-to-v3")
+	})
+}
+
+func TestSyncV3PushFailureHandling(t *testing.T) {
+	const workflowRejectHook = `#!/usr/bin/env bash
+set -euo pipefail
+while read -r old new ref; do
+  if git diff-tree --no-commit-id --name-only -r "${new}" | grep -q '^\.github/workflows/'; then
+    printf "refusing to allow a GitHub App to create or update workflow '.github/workflows/ci.yml' without 'workflows' permission\n" >&2
+    exit 1
+  fi
+done
+`
+
+	t.Run("workflow permission rejection with open PR comments once and deduplicates", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		// First clean sync opens PR #777.
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("a.go", "package root\n\nconst A = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add A")
+		f.git(f.cloneDir, "push", "origin", "main")
+		if out, err := f.run("--pr"); err != nil {
+			t.Fatalf("initial sync failed: %v\n%s", err, out)
+		}
+
+		// Main adds a workflow file, and the bare remote rejects workflow pushes
+		// the way GitHub rejects GITHUB_TOKEN pushes touching .github/workflows/.
+		f.writeFile(".github/workflows/ci.yml", "name: CI\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "ci: add ci workflow")
+		f.git(f.cloneDir, "push", "origin", "main")
+		f.installPreReceiveHook(workflowRejectHook)
+
+		f.clearGHLog()
+		out, err := f.run("--pr")
+		if err == nil {
+			t.Fatalf("expected workflow push rejection to exit non-zero\n%s", out)
+		}
+		if !strings.Contains(out, "workflows") || !strings.Contains(out, "scripts/sync-v3.sh --pr") {
+			t.Errorf("expected workflow permission guidance in output:\n%s", out)
+		}
+		comment := f.readState("last_comment.md")
+		for _, want := range []string{
+			"<!-- adk-sync-v3-push-failed:",
+			".github/workflows/ci.yml",
+			"workflows",
+			"scripts/sync-v3.sh --pr",
+		} {
+			if !strings.Contains(comment, want) {
+				t.Errorf("push failure comment missing %q:\n%s", want, comment)
+			}
+		}
+
+		// Second run at the same (v3, main) pair must not post another comment.
+		f.clearGHLog()
+		if _, err := f.run("--pr"); err == nil {
+			t.Fatalf("expected second rejected push to exit non-zero")
+		}
+		if strings.Contains(f.ghLog(), "pr comment") {
+			t.Errorf("expected push failure comment to be deduplicated, got log:\n%s", f.ghLog())
+		}
+	})
+
+	t.Run("workflow permission rejection without open PR fails loudly without commenting", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile(".github/workflows/ci.yml", "name: CI\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "ci: add ci workflow")
+		f.git(f.cloneDir, "push", "origin", "main")
+		f.installPreReceiveHook(workflowRejectHook)
+
+		f.clearGHLog()
+		out, err := f.run("--pr")
+		if err == nil {
+			t.Fatalf("expected workflow push rejection to exit non-zero\n%s", out)
+		}
+		if !strings.Contains(out, "workflows") || !strings.Contains(out, "scripts/sync-v3.sh --pr") {
+			t.Errorf("expected workflow permission guidance in output:\n%s", out)
+		}
+		if ghLog := f.ghLog(); strings.Contains(ghLog, "pr create") || strings.Contains(ghLog, "pr comment") {
+			t.Errorf("must not create or comment on a PR when none is open and push failed:\n%s", ghLog)
+		}
+	})
+
+	t.Run("generic push rejection with open PR comments once and deduplicates", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("a.go", "package root\n\nconst A = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add A")
+		f.git(f.cloneDir, "push", "origin", "main")
+		if out, err := f.run("--pr"); err != nil {
+			t.Fatalf("initial sync failed: %v\n%s", err, out)
+		}
+
+		f.writeFile("b.go", "package root\n\nconst B = 2\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add B")
+		f.git(f.cloneDir, "push", "origin", "main")
+		f.installPreReceiveHook("#!/usr/bin/env bash\nprintf 'protected branch hook declined\\n' >&2\nexit 1\n")
+
+		f.clearGHLog()
+		if out, err := f.run("--pr"); err == nil {
+			t.Fatalf("expected generic push rejection to exit non-zero\n%s", out)
+		}
+		comment := f.readState("last_comment.md")
+		for _, want := range []string{
+			"<!-- adk-sync-v3-push-failed:",
+			"protected branch hook declined",
+			"scripts/sync-v3.sh --pr",
+		} {
+			if !strings.Contains(comment, want) {
+				t.Errorf("generic push failure comment missing %q:\n%s", want, comment)
+			}
+		}
 	})
 }
 
@@ -685,7 +925,7 @@ func TestSyncV3GuardsAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("ignores spoofed trailer in ordinary v3 commit and skips empty merge", func(t *testing.T) {
+	t.Run("does not clobber human commit stacked on bot sync commit", func(t *testing.T) {
 		f := newSyncV3Fixture(t)
 		f.git(f.cloneDir, "checkout", "-b", "v3")
 		f.git(f.cloneDir, "push", "-u", "origin", "v3")
@@ -694,7 +934,131 @@ func TestSyncV3GuardsAndEdgeCases(t *testing.T) {
 		f.writeFile("a.go", "package root\n\nconst A = 1\n")
 		f.git(f.cloneDir, "add", "-A")
 		f.git(f.cloneDir, "commit", "-m", "feat: add A")
-		m1 := f.git(f.cloneDir, "rev-parse", "HEAD")
+		f.git(f.cloneDir, "push", "origin", "main")
+
+		// Run initial sync with the GitHub Actions bot identity used in CI.
+		const botEmail = "41898282+github-actions[bot]@users.noreply.github.com"
+		f.git(f.cloneDir, "config", "user.name", "github-actions[bot]")
+		f.git(f.cloneDir, "config", "user.email", botEmail)
+		if out, err := f.run("--pr"); err != nil {
+			t.Fatalf("bot initial sync failed: %v\n%s", err, out)
+		}
+
+		// A maintainer pushes a fixup commit on top of the bot's sync commit.
+		f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
+		f.git(f.cloneDir, "checkout", "-B", "sync/main-to-v3", "FETCH_HEAD")
+		f.writeFile("a.go", "package root\n\nconst A = 100\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir,
+			"-c", "user.name=Maintainer",
+			"-c", "user.email=maintainer@example.com",
+			"commit", "-m", "fix(v3): adjust A for v3",
+		)
+		f.git(f.cloneDir, "push", "origin", "sync/main-to-v3")
+		stackedSHA := f.git(f.cloneDir, "rev-parse", "HEAD")
+
+		// Main advances; the next CI run (still as github-actions[bot]) must
+		// refuse to overwrite the human fixup commit.
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("b.go", "package root\n\nconst B = 2\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add B")
+		f.git(f.cloneDir, "push", "origin", "main")
+
+		out, err := f.run("--pr")
+		if err == nil {
+			t.Fatalf("expected bot run to refuse overwriting human commit stacked on bot sync commit\n%s", out)
+		}
+		if !strings.Contains(out, "refusing to force-overwrite") {
+			t.Errorf("expected refusal message, got:\n%s", out)
+		}
+		if got := f.gitBare("rev-parse", "refs/heads/sync/main-to-v3"); got != stackedSHA {
+			t.Errorf("sync branch was clobbered: got %s, want %s", got, stackedSHA)
+		}
+	})
+
+	t.Run("refuses stacked sync-shaped bot commit and merge commit on sync branch", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("a.go", "package root\n\nconst A = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add A")
+		f.git(f.cloneDir, "push", "origin", "main")
+		main1 := f.git(f.cloneDir, "rev-parse", "HEAD")
+
+		const botEmail = "41898282+github-actions[bot]@users.noreply.github.com"
+		f.git(f.cloneDir, "config", "user.name", "github-actions[bot]")
+		f.git(f.cloneDir, "config", "user.email", botEmail)
+		if out, err := f.run("--pr"); err != nil {
+			t.Fatalf("bot initial sync failed: %v\n%s", err, out)
+		}
+
+		// Stack a second commit with bot email, sync subject, and trailer on top of
+		// the first sync commit so only the parent-is-ancestor-of-v3 check rejects it.
+		f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
+		f.git(f.cloneDir, "checkout", "-B", "sync/main-to-v3", "FETCH_HEAD")
+		f.writeFile("extra.go", "package root\n\nconst Extra = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", fmt.Sprintf("chore(v3): sync main (%s)\n\nSynced-from-main: %s", main1[:9], main1))
+		f.git(f.cloneDir, "push", "origin", "sync/main-to-v3")
+		stackedBotSHA := f.git(f.cloneDir, "rev-parse", "HEAD")
+
+		// Advance main so a sync is pending.
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("b.go", "package root\n\nconst B = 2\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add B")
+		f.git(f.cloneDir, "push", "origin", "main")
+
+		out, err := f.run("--pr")
+		if err == nil {
+			t.Fatalf("expected stacked two-commit sync branch to be refused\n%s", out)
+		}
+		if !strings.Contains(out, "refusing to force-overwrite") {
+			t.Errorf("expected refusal message for stacked commit, got:\n%s", out)
+		}
+		if got := f.gitBare("rev-parse", "refs/heads/sync/main-to-v3"); got != stackedBotSHA {
+			t.Errorf("stacked sync branch was clobbered: got %s, want %s", got, stackedBotSHA)
+		}
+
+		// Now replace sync/main-to-v3 with a merge commit whose first parent IS v3
+		// and carries bot email, sync subject, and trailer so only the single-parent
+		// check rejects it.
+		v3SHA := f.git(f.cloneDir, "rev-parse", "origin/v3")
+		f.git(f.cloneDir, "checkout", "-B", "side", v3SHA)
+		f.writeFile("side.go", "package root\n\nconst Side = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "fix: side change")
+		sideSHA := f.git(f.cloneDir, "rev-parse", "HEAD")
+		sideTree := f.git(f.cloneDir, "rev-parse", "HEAD^{tree}")
+		mergeCommit := f.git(f.cloneDir, "commit-tree", sideTree, "-p", v3SHA, "-p", sideSHA,
+			"-m", fmt.Sprintf("chore(v3): sync main (%s)\n\nSynced-from-main: %s", main1[:9], main1))
+		f.git(f.cloneDir, "push", "--force", "origin", mergeCommit+":refs/heads/sync/main-to-v3")
+
+		out, err = f.run("--pr")
+		if err == nil {
+			t.Fatalf("expected merge commit on sync branch to be refused\n%s", out)
+		}
+		if !strings.Contains(out, "refusing to force-overwrite") {
+			t.Errorf("expected refusal message for merge commit, got:\n%s", out)
+		}
+		if got := f.gitBare("rev-parse", "refs/heads/sync/main-to-v3"); got != mergeCommit {
+			t.Errorf("merge commit sync branch was clobbered: got %s, want %s", got, mergeCommit)
+		}
+	})
+
+	t.Run("ignores spoofed newer trailer in ordinary v3 commit", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("a.go", "package root\n\nconst A = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add A")
 
 		f.writeFile("b.go", "package root\n\nconst B = 2\n")
 		f.git(f.cloneDir, "add", "-A")
@@ -709,17 +1073,61 @@ func TestSyncV3GuardsAndEdgeCases(t *testing.T) {
 		f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
 		f.git(f.cloneDir, "checkout", "v3")
 		f.git(f.cloneDir, "merge", "--ff-only", "FETCH_HEAD")
-
-		// Land an ordinary v3 commit that quotes an older Synced-from-main: m1
-		// AND already contains main's next commit content (empty merge test).
-		f.writeFile("c.go", "package root\n\nconst C = 3\n")
-		f.git(f.cloneDir, "add", "-A")
-		f.git(f.cloneDir, "commit", "-m", fmt.Sprintf("docs(v3): note about sync\n\nSynced-from-main: %s", m1))
 		f.git(f.cloneDir, "push", "origin", "v3")
 		f.setOpenPR("")
 
-		// Same c.go lands on main (m3) -> last_synced must stay m2 (not rewind to m1),
-		// and merged_tree == v3_tree must skip opening an empty PR.
+		// Advance main to m3 (newer than m2).
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("c.go", "package root\n\nconst C = 3\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add C")
+		f.git(f.cloneDir, "push", "origin", "main")
+		m3 := f.git(f.cloneDir, "rev-parse", "HEAD")
+
+		// Land an ordinary v3 commit whose body quotes the newer SHA m3.
+		// Without the subject filter, pick-newest would select m3 and skip syncing c.go.
+		f.git(f.cloneDir, "checkout", "v3")
+		f.writeFile("v3note.go", "package root\n\nconst V3Note = true\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", fmt.Sprintf("docs(v3): note about sync\n\nSynced-from-main: %s", m3))
+		f.git(f.cloneDir, "push", "origin", "v3")
+
+		f.clearGHLog()
+		out, err := f.run("--pr")
+		if err != nil {
+			t.Fatalf("sync after spoofed newer trailer failed: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, m2[:9]) {
+			t.Errorf("expected last synced to stay at %s (ignoring spoofed newer %s), got:\n%s", m2[:9], m3[:9], out)
+		}
+		if got := f.gitBare("show", "refs/heads/sync/main-to-v3:c.go"); !strings.Contains(got, "const C = 3") {
+			t.Errorf("expected c.go from m3 to be synced, got:\n%s", got)
+		}
+	})
+
+	t.Run("skips empty merge when v3 already matches main", func(t *testing.T) {
+		f := newSyncV3Fixture(t)
+		f.git(f.cloneDir, "checkout", "-b", "v3")
+		f.git(f.cloneDir, "push", "-u", "origin", "v3")
+
+		f.git(f.cloneDir, "checkout", "main")
+		f.writeFile("a.go", "package root\n\nconst A = 1\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat: add A")
+		f.git(f.cloneDir, "push", "origin", "main")
+
+		if out, err := f.run("--pr"); err != nil {
+			t.Fatalf("sync a.go failed: %v\n%s", err, out)
+		}
+		f.git(f.cloneDir, "fetch", "origin", "sync/main-to-v3")
+		f.git(f.cloneDir, "checkout", "v3")
+		f.git(f.cloneDir, "merge", "--ff-only", "FETCH_HEAD")
+		f.writeFile("c.go", "package root\n\nconst C = 3\n")
+		f.git(f.cloneDir, "add", "-A")
+		f.git(f.cloneDir, "commit", "-m", "feat(v3): add C ahead of main")
+		f.git(f.cloneDir, "push", "origin", "v3")
+		f.setOpenPR("")
+
 		f.git(f.cloneDir, "checkout", "main")
 		f.writeFile("c.go", "package root\n\nconst C = 3\n")
 		f.git(f.cloneDir, "add", "-A")
@@ -729,10 +1137,7 @@ func TestSyncV3GuardsAndEdgeCases(t *testing.T) {
 		f.clearGHLog()
 		out, err := f.run("--pr")
 		if err != nil {
-			t.Fatalf("sync after spoofed trailer + empty merge failed: %v\n%s", err, out)
-		}
-		if !strings.Contains(out, m2[:9]) {
-			t.Errorf("expected last synced to stay at %s (ignoring spoofed %s), got:\n%s", m2[:9], m1[:9], out)
+			t.Fatalf("empty merge sync failed: %v\n%s", err, out)
 		}
 		if !strings.Contains(out, "already matches") {
 			t.Errorf("expected empty-merge skip message, got:\n%s", out)
