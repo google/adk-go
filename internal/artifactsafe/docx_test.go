@@ -105,6 +105,12 @@ func TestExtractDOCXText_Cases(t *testing.T) {
 				wantText:     "Z",
 			},
 			{
+				name:         "uppercase_docx_mime_without_extension",
+				mimeType:     "APPLICATION/VND.OPENXMLFORMATS-OFFICEDOCUMENT.WORDPROCESSINGML.DOCUMENT",
+				artifactName: "blob",
+				wantText:     "Z",
+			},
+			{
 				name:         "empty_mime_defaults_to_octet_stream",
 				mimeType:     "",
 				artifactName: "blob",
@@ -191,6 +197,16 @@ func TestExtractDOCXText_Cases(t *testing.T) {
 			name:     "empty_wt_run_retained_as_empty_paragraph",
 			archive:  buildDeflateDOCX(t, wrapWordXML(`<w:p><w:t></w:t></w:p><w:p><w:t>second</w:t></w:p>`)),
 			wantText: "\nsecond",
+		},
+		{
+			name:     "multiple_empty_wt_runs_single_empty_paragraph",
+			archive:  buildDeflateDOCX(t, wrapWordXML(`<w:p><w:t></w:t><w:t></w:t></w:p><w:p><w:t>next</w:t></w:p>`)),
+			wantText: "\nnext",
+		},
+		{
+			name:     "malformed_nested_open_tags_before_valid_run",
+			archive:  buildDeflateDOCX(t, wrapWordXML(`<w:p foo <w:p bar><w:t attr="1" <w:t>X</w:t></w:p><w:p><w:t>aborted<w:t>Y</w:t></w:p>`)),
+			wantText: "X\nY",
 		},
 		{
 			name:     "tab_br_and_self_closing_wt_ignored",
@@ -503,5 +519,42 @@ func TestExtractDOCXText_InsecureSiblingPath(t *testing.T) {
 	}
 	if !bytes.Equal(archive, origArchive) {
 		t.Errorf("ExtractDOCXText(insecure sibling path) mutated input slice")
+	}
+}
+
+func TestExtractDOCXText_BoundedAllocationsOnRepeatedTags(t *testing.T) {
+	// Do not call t.Parallel: testing.AllocsPerRun requires serial execution.
+	cases := []struct {
+		name string
+		xml  []byte
+	}{
+		{
+			name: "repeated_empty_p_tags_10mib",
+			xml:  []byte(strings.Repeat("<w:p>", (10*1024*1024)/5)),
+		},
+		{
+			name: "repeated_empty_t_tags_10mib",
+			xml:  []byte(strings.Repeat("<w:t></w:t>", (10*1024*1024)/11)),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := buildDeflateDOCX(t, tc.xml)
+			var (
+				got string
+				ok  bool
+			)
+			allocs := testing.AllocsPerRun(1, func() {
+				got, ok = artifactsafe.ExtractDOCXText(archive)
+			})
+			if !ok || got != "" {
+				t.Fatalf("ExtractDOCXText(%s) = (%q, %v), want (\"\", true)", tc.name, got, ok)
+			}
+			const maxAllocs = 5000
+			if allocs > maxAllocs {
+				t.Errorf("ExtractDOCXText(%s) allocations = %.0f, want <= %d", tc.name, allocs, maxAllocs)
+			}
+		})
 	}
 }

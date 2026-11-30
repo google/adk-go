@@ -227,7 +227,7 @@ func artifactText(name string, part *genai.Part) string {
 	if part.InlineData == nil {
 		return part.Text
 	}
-	mimeType := normalizeMIMEType(part.InlineData.MIMEType)
+	mimeType := artifactsafe.NormalizeMIMEType(part.InlineData.MIMEType)
 	if artifactsafe.IsGeminiInlineMIMEType(mimeType) {
 		return part.Text
 	}
@@ -235,12 +235,6 @@ func artifactText(name string, part *genai.Part) string {
 		return strings.ToValidUTF8(string(part.InlineData.Data), "\uFFFD")
 	}
 	return part.Text
-}
-
-// normalizeMIMEType returns the lowercase media type without parameters such
-// as charset.
-func normalizeMIMEType(mimeType string) string {
-	return strings.ToLower(artifactsafe.NormalizeMIMEType(mimeType))
 }
 
 // isIdentifier reports whether s is an identifier under the Unicode ID_Start

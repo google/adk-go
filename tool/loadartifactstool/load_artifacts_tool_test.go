@@ -26,7 +26,9 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
@@ -878,6 +880,10 @@ func TestLoadArtifactsTool_ProcessRequest_SafePartConversions(t *testing.T) {
 		part *genai.Part
 	}{
 		{"photo.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "image/png")},
+		{"upper.pdf", genai.NewPartFromBytes([]byte("%PDF-1.7"), "APPLICATION/PDF")},
+		{"mixed.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "Image/PNG; charset=UTF-8")},
+		{"notes.bin", genai.NewPartFromBytes([]byte("plain text"), "TEXT/PLAIN")},
+		{"logo.svg", genai.NewPartFromBytes([]byte("<svg/>"), "Image/SVG+XML; charset=UTF-8")},
 		{"doc.docx", genai.NewPartFromBytes(docx.Bytes(), docxMIME)},
 		{"data.csv", genai.NewPartFromBytes([]byte("col1,col2\n1,2\n"), "application/csv")},
 		{"notes.zip", genai.NewPartFromBytes([]byte("\x00\x01zipbin"), "application/zip")},
@@ -907,6 +913,10 @@ func TestLoadArtifactsTool_ProcessRequest_SafePartConversions(t *testing.T) {
 	}
 	want := []*genai.Content{
 		loaded("photo.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "image/png")),
+		loaded("upper.pdf", genai.NewPartFromBytes([]byte("%PDF-1.7"), "application/pdf")),
+		loaded("mixed.png", genai.NewPartFromBytes([]byte{0x89, 0x50, 0x4e, 0x47}, "image/png; charset=UTF-8")),
+		loaded("notes.bin", genai.NewPartFromText("plain text")),
+		loaded("logo.svg", genai.NewPartFromText("<svg/>")),
 		loaded("doc.docx", genai.NewPartFromText("Hello DOCX")),
 		loaded("data.csv", genai.NewPartFromText("col1,col2\n1,2\n")),
 		loaded("notes.zip", genai.NewPartFromText("[Binary artifact: notes.zip, type: application/zip, size: 0.0 KB. Content cannot be displayed inline.]")),
@@ -1661,4 +1671,77 @@ func (s identifyingErrorService) GetArtifactVersion(ctx context.Context, req *ar
 // version listing nor a backing service is reachable through it.
 type unversionedArtifacts struct {
 	agent.Artifacts
+}
+
+// concurrencyTrackingService records peak concurrent Load calls while serving
+// synthetic text artifacts with a brief delay so overlapping loads register.
+type concurrencyTrackingService struct {
+	artifact.Service
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+}
+
+func (s *concurrencyTrackingService) List(context.Context, *artifact.ListRequest) (*artifact.ListResponse, error) {
+	return &artifact.ListResponse{FileNames: []string{"doc.txt"}}, nil
+}
+
+func (s *concurrencyTrackingService) Load(_ context.Context, req *artifact.LoadRequest) (*artifact.LoadResponse, error) {
+	cur := s.inFlight.Add(1)
+	for {
+		prev := s.maxInFlight.Load()
+		if cur <= prev || s.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer s.inFlight.Add(-1)
+	time.Sleep(15 * time.Millisecond)
+	return &artifact.LoadResponse{Part: genai.NewPartFromText("body:" + req.FileName)}, nil
+}
+
+func TestLoadArtifactsTool_ProcessRequest_BoundsConcurrentLoads(t *testing.T) {
+	svc := &concurrencyTrackingService{}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Artifacts: &artifactinternal.Artifacts{
+			Service:   svc,
+			AppName:   "app",
+			UserID:    "user",
+			SessionID: "session",
+		},
+	})
+	tc := agent.NewToolContext(ctx, "", nil, nil)
+
+	const total = 24
+	names := make([]string, total)
+	for i := range names {
+		names[i] = fmt.Sprintf("item-%02d.txt", i)
+	}
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{{
+			Role:  genai.RoleUser,
+			Parts: []*genai.Part{genai.NewPartFromFunctionResponse("load_artifacts", map[string]any{"artifact_names": names})},
+		}},
+	}
+
+	if err := loadartifactstool.New().(toolinternal.RequestProcessor).ProcessRequest(tc, req); err != nil {
+		t.Fatalf("ProcessRequest() error = %v", err)
+	}
+	if got := len(req.Contents) - 1; got != total {
+		t.Fatalf("appended %d contents, want %d", got, total)
+	}
+	for i, name := range names {
+		want := &genai.Content{
+			Role: genai.RoleUser,
+			Parts: []*genai.Part{
+				genai.NewPartFromText("Artifact " + name + " is:"),
+				genai.NewPartFromText("body:" + name),
+			},
+		}
+		if diff := cmp.Diff(want, req.Contents[i+1]); diff != "" {
+			t.Errorf("content[%d] mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+	const maxAllowed = 8
+	if got := svc.maxInFlight.Load(); got > maxAllowed {
+		t.Errorf("peak concurrent Load calls = %d, want <= %d", got, maxAllowed)
+	}
 }

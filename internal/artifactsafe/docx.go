@@ -100,21 +100,67 @@ func ExtractDOCXText(data []byte) (string, bool) {
 		prefix = m[1]
 	}
 
-	pRe := regexp.MustCompile("<" + prefix + ":p[^>]*>")
-	tRe := regexp.MustCompile("<" + prefix + ":t[^>]*>([^<]*)</" + prefix + ":t>")
+	return extractParagraphs(xmlContent, prefix), true
+}
 
-	pieces := pRe.Split(xmlContent, -1)
-	var paragraphs []string
-	for _, piece := range pieces {
-		matches := tRe.FindAllStringSubmatch(piece, -1)
-		var runBuf strings.Builder
-		for _, m := range matches {
-			runBuf.WriteString(m[1])
+// extractParagraphs scans xmlContent in one linear pass, joining the text of
+// each <P:p...> segment that contains at least one <P:t...>...</P:t> run with
+// "\n".
+func extractParagraphs(xmlContent, prefix string) string {
+	pOpen := "<" + prefix + ":p"
+	tOpen := "<" + prefix + ":t"
+	tClose := "</" + prefix + ":t>"
+
+	var out strings.Builder
+	hasParagraph := false
+	for rem := xmlContent; ; {
+		idx := strings.Index(rem, pOpen)
+		if idx < 0 {
+			extractPieceText(&out, &hasParagraph, rem, tOpen, tClose)
+			break
 		}
-		joined := runBuf.String()
-		if len(matches) > 0 {
-			paragraphs = append(paragraphs, joined)
+		gtRel := strings.IndexByte(rem[idx+len(pOpen):], '>')
+		if gtRel < 0 {
+			extractPieceText(&out, &hasParagraph, rem, tOpen, tClose)
+			break
 		}
+		extractPieceText(&out, &hasParagraph, rem[:idx], tOpen, tClose)
+		rem = rem[idx+len(pOpen)+gtRel+1:]
 	}
-	return strings.Join(paragraphs, "\n"), true
+	return out.String()
+}
+
+func extractPieceText(out *strings.Builder, hasParagraph *bool, piece, tOpen, tClose string) {
+	minMatchLen := len(tOpen) + 1 + len(tClose)
+	matched := false
+	for rem := piece; len(rem) >= minMatchLen; {
+		idx := strings.Index(rem, tOpen)
+		if idx < 0 {
+			return
+		}
+		afterOpen := idx + len(tOpen)
+		gtRel := strings.IndexByte(rem[afterOpen:], '>')
+		if gtRel < 0 {
+			return
+		}
+		textStart := afterOpen + gtRel + 1
+		ltRel := strings.IndexByte(rem[textStart:], '<')
+		if ltRel < 0 {
+			return
+		}
+		textEnd := textStart + ltRel
+		if !strings.HasPrefix(rem[textEnd:], tClose) {
+			rem = rem[textEnd:]
+			continue
+		}
+		if !matched {
+			if *hasParagraph {
+				out.WriteByte('\n')
+			}
+			*hasParagraph = true
+			matched = true
+		}
+		out.WriteString(rem[textStart:textEnd])
+		rem = rem[textEnd+len(tClose):]
+	}
 }

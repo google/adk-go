@@ -37,7 +37,9 @@ func TestNormalizeMIMETypeAndPredicates(t *testing.T) {
 			{in: "", want: ""},
 			{in: "   \t\n  ", want: ""},
 			{in: "; charset=utf-8", want: ""},
-			{in: "  Text/Plain ; charset=utf-8 ; boundary=x ", want: "Text/Plain"},
+			{in: "  Text/Plain ; charset=utf-8 ; boundary=x ", want: "text/plain"},
+			{in: "APPLICATION/PDF", want: "application/pdf"},
+			{in: "Image/PNG; charset=UTF-8", want: "image/png"},
 			{in: "application/json\u00a0; charset=utf-8", want: "application/json"},
 		}
 		for _, tc := range cases {
@@ -171,8 +173,8 @@ func TestSafePartForLLM_PassThroughAndNonInline(t *testing.T) {
 			artifactName: "clip.mp4",
 		},
 		{
-			name:         "pdf_with_params_over_docx_ext",
-			part:         genai.NewPartFromBytes([]byte("%PDF-1.7"), " application/pdf ; version=1.7 "),
+			name:         "pdf_already_canonical_over_docx_ext",
+			part:         genai.NewPartFromBytes([]byte("%PDF-1.7"), "application/pdf; version=1.7"),
 			artifactName: "fake.docx",
 		},
 	}
@@ -183,6 +185,74 @@ func TestSafePartForLLM_PassThroughAndNonInline(t *testing.T) {
 			got := artifactsafe.SafePartForLLM(tc.part, tc.artifactName)
 			if got != tc.part {
 				t.Errorf("SafePartForLLM(%s) returned pointer %p, want identical pointer %p", tc.name, got, tc.part)
+			}
+		})
+	}
+}
+
+func TestSafePartForLLM_CanonicalizesInlineMIMEType(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		part         *genai.Part
+		artifactName string
+		wantMIME     string
+	}{
+		{
+			name:         "uppercase_application_pdf",
+			part:         genai.NewPartFromBytes([]byte("%PDF-1.7"), "APPLICATION/PDF"),
+			artifactName: "report.pdf",
+			wantMIME:     "application/pdf",
+		},
+		{
+			name: "mixed_case_image_png_with_params_and_display_name",
+			part: &genai.Part{
+				InlineData: &genai.Blob{
+					DisplayName: "photo.png",
+					MIMEType:    "Image/PNG; charset=UTF-8",
+					Data:        []byte{0x89, 'P', 'N', 'G'},
+				},
+			},
+			artifactName: "photo.csv",
+			wantMIME:     "image/png; charset=UTF-8",
+		},
+		{
+			name:         "padded_pdf_with_params_over_docx_ext",
+			part:         genai.NewPartFromBytes([]byte("%PDF-1.7"), " application/pdf ; version=1.7 "),
+			artifactName: "fake.docx",
+			wantMIME:     "application/pdf; version=1.7 ",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			origMIME := tc.part.InlineData.MIMEType
+			origData := slices.Clone(tc.part.InlineData.Data)
+
+			got := artifactsafe.SafePartForLLM(tc.part, tc.artifactName)
+			if got == tc.part {
+				t.Fatalf("SafePartForLLM(%s) returned input part pointer, want copy with canonical MIME", tc.name)
+			}
+			if got == nil || got.InlineData == nil {
+				t.Fatalf("SafePartForLLM(%s) = %#v, want inline data part", tc.name, got)
+			}
+			if got.InlineData == tc.part.InlineData {
+				t.Errorf("SafePartForLLM(%s) aliased input Blob pointer", tc.name)
+			}
+			want := &genai.Part{
+				InlineData: &genai.Blob{
+					DisplayName: tc.part.InlineData.DisplayName,
+					MIMEType:    tc.wantMIME,
+					Data:        origData,
+				},
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("SafePartForLLM(%s) mismatch (-want +got):\n%s", tc.name, diff)
+			}
+			if tc.part.InlineData.MIMEType != origMIME || !bytes.Equal(tc.part.InlineData.Data, origData) {
+				t.Errorf("SafePartForLLM(%s) mutated input part", tc.name)
 			}
 		})
 	}
@@ -233,6 +303,30 @@ func TestSafePartForLLM_TextConversionAndUTF8Subparts(t *testing.T) {
 			part:         genai.NewPartFromBytes([]byte("{\"k\":1}\n"), "application/json; charset=utf-8"),
 			artifactName: "blob",
 			wantText:     "{\"k\":1}\n",
+		},
+		{
+			name:         "uppercase_text_plain",
+			part:         genai.NewPartFromBytes([]byte("hello"), "TEXT/PLAIN"),
+			artifactName: "a.bin",
+			wantText:     "hello",
+		},
+		{
+			name:         "mixed_case_image_svg_xml_with_charset",
+			part:         genai.NewPartFromBytes([]byte("<svg/>"), "Image/SVG+XML; charset=UTF-8"),
+			artifactName: "logo.bin",
+			wantText:     "<svg/>",
+		},
+		{
+			name:         "uppercase_application_svg_xml",
+			part:         genai.NewPartFromBytes([]byte("<svg/>"), "APPLICATION/SVG+XML"),
+			artifactName: "logo.bin",
+			wantText:     "<svg/>",
+		},
+		{
+			name:         "mixed_case_application_json",
+			part:         genai.NewPartFromBytes([]byte("{\"ok\":true}"), "application/JSON; charset=utf-8"),
+			artifactName: "data.bin",
+			wantText:     "{\"ok\":true}",
 		},
 		{
 			name:         "uppercase_txt_extension",
@@ -399,16 +493,10 @@ func TestSafePartForLLM_NilDataAndBinaryPlaceholder(t *testing.T) {
 			wantText:     "[Binary artifact: n.zip, type: application/zip, size: 0.0 KB. Content cannot be displayed inline.]",
 		},
 		{
-			name:         "uppercase_image_png_not_matched_case_insensitively",
-			part:         genai.NewPartFromBytes([]byte("hi"), "Image/PNG"),
-			artifactName: "a.png",
-			wantText:     "[Binary artifact: a.png, type: Image/PNG, size: 0.0 KB. Content cannot be displayed inline.]",
-		},
-		{
-			name:         "uppercase_text_plain_not_matched_case_insensitively",
-			part:         genai.NewPartFromBytes([]byte("hi"), "TEXT/PLAIN"),
-			artifactName: "a.bin",
-			wantText:     "[Binary artifact: a.bin, type: TEXT/PLAIN, size: 0.0 KB. Content cannot be displayed inline.]",
+			name:         "uppercase_binary_mime_normalized_to_lowercase",
+			part:         genai.NewPartFromBytes([]byte("hi"), "APPLICATION/ZIP; p=1"),
+			artifactName: "a.zip",
+			wantText:     "[Binary artifact: a.zip, type: application/zip, size: 0.0 KB. Content cannot be displayed inline.]",
 		},
 		{
 			name:         "empty_mime_with_params_160_bytes_0_2_kb",

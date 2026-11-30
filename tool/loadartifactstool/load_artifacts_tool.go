@@ -304,11 +304,17 @@ func (t *artifactsTool) processLoadArtifactsFunctionCall(ctx agent.Context, req 
 		return nil
 	}
 
+	const maxConcurrentArtifactLoads = 8
+
 	artifactsService := ctx.Artifacts()
 	results := make([]*genai.Content, len(jobs))
 	group, childCtx := errgroup.WithContext(ctx)
+	group.SetLimit(maxConcurrentArtifactLoads)
 	for i, job := range jobs {
 		group.Go(func() error {
+			if err := childCtx.Err(); err != nil {
+				return err
+			}
 			var content *genai.Content
 			var err error
 			if job.listVersions {

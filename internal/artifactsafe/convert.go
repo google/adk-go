@@ -34,9 +34,13 @@ import (
 //
 // Postconditions:
 //   - If part is nil, returns nil.
-//   - If part.InlineData is nil, or its normalized MIME type is accepted inline by
+//   - If part.InlineData is nil, returns part unchanged without copying.
+//   - If part.InlineData's normalized lowercase MIME type is accepted inline by
 //     Gemini (image/*, audio/*, video/*, or application/pdf, excluding SVG/XML
-//     image subtypes, case-sensitive), returns part unchanged without copying.
+//     image subtypes), returns part unchanged when its base media type is
+//     already trimmed and lowercase, or otherwise returns a shallow copy of part
+//     and InlineData with the base media type trimmed and lowercased while
+//     preserving any trailing parameters.
 //   - Otherwise, an empty/whitespace normalized MIME type defaults to
 //     "application/octet-stream".
 //   - If part.InlineData.Data is nil, returns a text part with
@@ -59,7 +63,15 @@ func SafePartForLLM(part *genai.Part, artifactName string) *genai.Part {
 	}
 	rawMIME := NormalizeMIMEType(part.InlineData.MIMEType)
 	if IsGeminiInlineMIMEType(rawMIME) {
-		return part
+		canonicalMIME := canonicalInlineMIMEType(part.InlineData.MIMEType, rawMIME)
+		if part.InlineData.MIMEType == canonicalMIME {
+			return part
+		}
+		blobCopy := *part.InlineData
+		blobCopy.MIMEType = canonicalMIME
+		partCopy := *part
+		partCopy.InlineData = &blobCopy
+		return &partCopy
 	}
 	mime := rawMIME
 	if mime == "" {
@@ -87,18 +99,26 @@ func SafePartForLLM(part *genai.Part, artifactName string) *genai.Part {
 	))
 }
 
-// NormalizeMIMEType strips parameters starting at the first ';' and trims
-// surrounding Unicode whitespace, preserving letter case.
+func canonicalInlineMIMEType(originalMIME, normalizedBase string) string {
+	_, params, hasSemi := strings.Cut(originalMIME, ";")
+	if !hasSemi {
+		return normalizedBase
+	}
+	return normalizedBase + ";" + params
+}
+
+// NormalizeMIMEType strips parameters starting at the first ';', trims
+// surrounding Unicode whitespace, and lowercases the media type.
 // Zero value: "" returns "". Total for any string; safe for concurrent use.
 func NormalizeMIMEType(mimeType string) string {
 	mediaType, _, _ := strings.Cut(mimeType, ";")
-	return strings.TrimSpace(mediaType)
+	return strings.ToLower(strings.TrimSpace(mediaType))
 }
 
 // IsGeminiInlineMIMEType reports whether normalizedMIME is accepted inline by
 // Gemini (image/*, audio/*, video/*, or application/pdf, excluding image/svg,
 // image/svg+xml, and image/xml). Callers are responsible for passing a
-// normalized MIME type; comparison is case-sensitive.
+// normalized lowercase MIME type (such as from NormalizeMIMEType).
 // Zero value: "" returns false. Total for any string; safe for concurrent use.
 func IsGeminiInlineMIMEType(normalizedMIME string) bool {
 	switch normalizedMIME {
@@ -115,8 +135,8 @@ func IsGeminiInlineMIMEType(normalizedMIME string) bool {
 // IsTextLikeMIMEType reports whether normalizedMIME is text/* or one of the
 // explicit text-like media types (application/csv, application/json,
 // application/svg+xml, application/xml, image/svg, image/svg+xml, image/xml).
-// Callers are responsible for passing a normalized MIME type; comparison is
-// case-sensitive.
+// Callers are responsible for passing a normalized lowercase MIME type (such as
+// from NormalizeMIMEType).
 // Zero value: "" returns false. Total for any string; safe for concurrent use.
 func IsTextLikeMIMEType(normalizedMIME string) bool {
 	if strings.HasPrefix(normalizedMIME, "text/") {
