@@ -187,11 +187,10 @@ func (m *anthropicModel) buildMessages(
 		// strictly alternate between user and assistant.
 		if len(messages) > 0 && messages[len(messages)-1].Role == role {
 			prev := messages[len(messages)-1].Content
-			if role == anthropic.MessageParamRoleAssistant {
-				// Claude requires thinking blocks in the latest assistant
-				// message to match a single original response. Drop thinking
-				// from earlier assistant turns when merging adjacent assistant turns.
-				prev = stripThinkingBlocks(prev)
+			if role == anthropic.MessageParamRoleAssistant && isThinkingBlock(blocks[0]) {
+				// The blocks are ordered above. Only replace earlier thinking
+				// when the new turn supplies thinking of its own.
+				prev = slices.DeleteFunc(prev, isThinkingBlock)
 			}
 			merged := append(prev, blocks...)
 			if role == anthropic.MessageParamRoleAssistant {
@@ -213,17 +212,8 @@ func (m *anthropicModel) buildMessages(
 	return messages, nil
 }
 
-// stripThinkingBlocks removes thinking and redacted_thinking blocks so a
-// later assistant turn's thinking can stand alone after a same-role merge.
-func stripThinkingBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
-	out := make([]anthropic.ContentBlockParamUnion, 0, len(blocks))
-	for _, b := range blocks {
-		if b.OfThinking != nil || b.OfRedactedThinking != nil {
-			continue
-		}
-		out = append(out, b)
-	}
-	return out
+func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {
+	return b.OfThinking != nil || b.OfRedactedThinking != nil
 }
 
 // orderAssistantBlocks places thinking and redacted_thinking blocks before
@@ -232,7 +222,7 @@ func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic
 	var thinkingBlocks []anthropic.ContentBlockParamUnion
 	var otherBlocks []anthropic.ContentBlockParamUnion
 	for _, b := range blocks {
-		if b.OfThinking != nil || b.OfRedactedThinking != nil {
+		if isThinkingBlock(b) {
 			thinkingBlocks = append(thinkingBlocks, b)
 		} else {
 			otherBlocks = append(otherBlocks, b)

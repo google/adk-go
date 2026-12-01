@@ -2192,16 +2192,77 @@ func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
 			}
 		}
 		if thinkingCount != 1 {
-			t.Fatalf("thinking blocks in merged assistant = %d (%v), want 1 from the latest turn", thinkingCount, content)
+			t.Fatalf("thinking blocks in merged assistant = %d, want 1 from the latest turn", thinkingCount)
 		}
 		joined := strings.Join(thinkingData, ",")
 		if !strings.Contains(joined, "sig_second_response") {
-			t.Errorf("merged thinking data/signature = %q, want sig_second_response", joined)
+			t.Error("merged thinking is missing the second response signature")
 		}
 		if strings.Contains(joined, "sig_first_response") {
-			t.Errorf("merged thinking still contains first response signature: %q", joined)
+			t.Error("merged thinking still contains the first response signature")
 		}
 	})
+
+	for _, tt := range []struct {
+		name  string
+		texts []string
+	}{
+		{"tool_only_after_one_thinking_turn", []string{"first"}},
+		{"tool_only_after_two_thinking_turns", []string{"first", "second"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			contents := []*genai.Content{genai.NewContentFromText("Compute 6*7", genai.RoleUser)}
+			for _, text := range tt.texts {
+				contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Thought: true, Text: text, ThoughtSignature: []byte("sig_" + text)},
+					genai.NewPartFromText(text),
+				}})
+			}
+			contents = append(contents,
+				&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+				}},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+				}},
+			)
+			req := &model.LLMRequest{
+				Contents: contents,
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: new(int32(1024))},
+				},
+			}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			msgs, _ := lastBody["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("got %d messages, want 3", len(msgs))
+			}
+			assistant, _ := msgs[1].(map[string]any)
+			blocks, _ := assistant["content"].([]any)
+			if len(blocks) != len(tt.texts)+2 {
+				t.Fatalf("got %d blocks, want thinking, %d text blocks, and tool_use", len(blocks), len(tt.texts))
+			}
+			thought, _ := blocks[0].(map[string]any)
+			latest := tt.texts[len(tt.texts)-1]
+			if thought["type"] != "thinking" || thought["signature"] != "sig_"+latest || thought["thinking"] != latest {
+				t.Error("first block did not retain the latest signed thought")
+			}
+			for i, text := range tt.texts {
+				block, _ := blocks[i+1].(map[string]any)
+				if block["type"] != "text" || block["text"] != text {
+					t.Errorf("text from turn %d is missing or out of order", i+1)
+				}
+			}
+			call, _ := blocks[len(blocks)-1].(map[string]any)
+			if call["type"] != "tool_use" || call["id"] != "toolu_calc" {
+				t.Error("last block did not retain the tool call")
+			}
+		})
+	}
 
 	t.Run("signed_thinking_with_text_and_tool_use", func(t *testing.T) {
 		// Second case: earlier turn has signed thinking with text plus a text part;
@@ -2245,22 +2306,22 @@ func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
 		asst2, _ := msgs2[1].(map[string]any)
 		content2, _ := asst2["content"].([]any)
 		if len(content2) != 3 {
-			t.Fatalf("second case merged blocks = %d (%+v), want 3 [thinking(later), text(earlier), tool_use]", len(content2), content2)
+			t.Fatalf("merged blocks = %d, want 3 [thinking, text, tool_use]", len(content2))
 		}
 		b0, _ := content2[0].(map[string]any)
 		b1, _ := content2[1].(map[string]any)
 		b2, _ := content2[2].(map[string]any)
 		if b0["type"] != "thinking" || b0["signature"] != "sig_later_thought" {
-			t.Errorf("second case block[0] = %+v, want thinking with sig_later_thought", b0)
+			t.Error("first block is missing the later turn's signed thought")
 		}
 		if b0["thinking"] != "Now invoke calc with expr." {
-			t.Errorf("second case block[0].thinking = %v, want later turn text", b0["thinking"])
+			t.Error("first block is missing the later turn's thought text")
 		}
 		if b1["type"] != "text" || b1["text"] != "Calling calc." {
-			t.Errorf("second case block[1] = %+v, want earlier turn text", b1)
+			t.Error("second block is missing the earlier turn's text")
 		}
 		if b2["type"] != "tool_use" || b2["name"] != "calc" {
-			t.Errorf("second case block[2] = %+v, want tool_use calc", b2)
+			t.Error("third block is missing the tool call")
 		}
 		// Ensure earlier thinking signature did not survive.
 		for _, block := range content2 {
@@ -2269,7 +2330,7 @@ func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
 				sig, _ := b["signature"].(string)
 				data, _ := b["data"].(string)
 				if strings.Contains(sig+data, "sig_earlier_thought") {
-					t.Errorf("second case still has earlier thinking: %+v", b)
+					t.Error("merged content still contains the earlier turn's signature")
 				}
 			}
 		}

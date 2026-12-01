@@ -209,8 +209,8 @@
 // history, signed `thinking` and `redacted_thinking` blocks are placed at the
 // start of the assistant message as Claude requires, while unsigned thought
 // parts and content-free foreign signatures are stripped. When adjacent
-// assistant turns are merged, signed thinking from earlier turns is dropped as
-// well, keeping only the latest turn's thinking blocks.
+// assistant turns are merged, the result keeps the thinking blocks from the
+// most recent turn that supplied them, even if a later turn only calls a tool.
 //
 // # Prompt Caching and Token Usage Metadata
 //
