@@ -193,7 +193,11 @@ func encode(v any, extra map[string]any, pythonNames bool) ([]byte, error) {
 	if err != nil || len(extra) == 0 {
 		return b, err
 	}
-	fields := fieldsOf(reflect.TypeOf(v))
+	return appendExtra(b, reflect.TypeOf(v), extra, pythonNames)
+}
+
+func appendExtra(b []byte, t reflect.Type, extra map[string]any, pythonNames bool) ([]byte, error) {
+	fields := fieldsOf(t)
 	var buf bytes.Buffer
 	buf.Write(b[:len(b)-1]) // everything but the closing brace
 	wrote := len(b) > len("{}")
