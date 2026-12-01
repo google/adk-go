@@ -18,10 +18,13 @@
 package plugin
 
 import (
+	"context"
+
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -229,3 +232,35 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
+
+// pluginLister decouples package plugin from internal/plugininternal to avoid
+// an import cycle. Unlike adk-python, which exposes
+// invocation_context.plugin_manager directly (invocation_context.py:224), Go
+// keeps PluginManager internal and exposes the active plugins through ctx so
+// agent.InvocationContext stays backward-compatible.
+type pluginLister interface {
+	Plugins() []*Plugin
+}
+
+// FromContext returns a shallow copy of the plugins active on the runner
+// driving ctx, in registration order. It returns nil if ctx is nil or carries
+// no plugins.
+//
+// Custom agents that run models or tools outside ADK's built-in LLM loop can
+// pass an [agent.InvocationContext], an [agent.Context], or any context derived
+// from them to FromContext and invoke callbacks (such as model and tool hooks)
+// on the runner's plugins without requiring callers to register plugins
+// separately.
+//
+// FromContext is safe for concurrent use. The runner owns the returned plugins'
+// lifecycle; callers must not call [Plugin.Close] on them.
+func FromContext(ctx context.Context) []*Plugin {
+	if ctx == nil {
+		return nil
+	}
+	pm, ok := ctx.Value(plugincontext.PluginManagerCtxKey).(pluginLister)
+	if !ok {
+		return nil
+	}
+	return pm.Plugins()
+}
