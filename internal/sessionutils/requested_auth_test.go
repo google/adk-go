@@ -74,3 +74,23 @@ func TestCheckRequestedAuthConfigsReadsNumbersAsFloat64(t *testing.T) {
 		})
 	}
 }
+
+// A request whose flow has an empty TokenURL passes the check, since its JSON
+// form, tokenUrl "", reads back.
+func TestCheckRequestedAuthConfigsAcceptsAFlowWithAnEmptyTokenURL(t *testing.T) {
+	config := toolauth.Config{
+		AuthScheme: toolauth.Scheme{
+			Type: toolauth.SchemeTypeOAuth2,
+			Flows: &toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{
+				AuthorizationURL: "https://example.com/oauth2/authorize",
+			}},
+		},
+		RawAuthCredential: &toolauth.Credential{
+			AuthType: toolauth.CredentialTypeOAuth2,
+			OAuth2:   &toolauth.OAuth2Auth{ClientID: "mock_client_id"},
+		},
+	}
+	if err := sessionutils.CheckRequestedAuthConfigs(map[string]toolauth.Config{"call-1": config}); err != nil {
+		t.Errorf("CheckRequestedAuthConfigs() error = %v, want nil", err)
+	}
+}

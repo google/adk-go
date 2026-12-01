@@ -1,0 +1,243 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package llminternal
+
+import (
+	"errors"
+	"fmt"
+	"iter"
+	"maps"
+	"strings"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/authhandler"
+	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/authtool"
+	"google.golang.org/adk/v2/tool/toolauth"
+)
+
+// toolsetAuthIDPrefix starts the functionCallId of a toolset's credential
+// request. No tool call has such an ID, so authPreprocessor reruns nothing
+// for the answer.
+const toolsetAuthIDPrefix = "_adk_toolset_auth_"
+
+// toolsetAuthProcessor resolves the credential of every toolset of the agent
+// that is a tool.AuthenticatedToolset with a config, before the toolsets list
+// their tools. A resolved credential goes to the run's resolved credentials
+// (agent.ResolvedCredential). When any toolset has none, it yields one
+// request event for those toolsets and ends the invocation. It uses the
+// step's resolution when listToolsForRerun has already made it, so that each
+// step resolves once and yields its request or error here, after the rerun's
+// events.
+func toolsetAuthProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
+	return func(yield func(*session.Event, error) bool) {
+		step := f.resolveToolsetCredentials(ctx)
+		if step.err != nil {
+			yield(nil, step.err)
+			return
+		}
+		if len(step.pending) == 0 {
+			return
+		}
+		pending := make([]authRequest, len(step.pending))
+		for i, p := range step.pending {
+			r, err := authhandler.GenerateAuthRequest(&p.cfg)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			pending[i] = authRequest{functionCallID: p.functionCallID, cfg: *r}
+		}
+		ev, err := authRequestEvent(ctx, pending, "")
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		f.mergeToolsetAuthStateDelta(&ev.Actions)
+		ctx.EndInvocation()
+		yield(ev, nil)
+	}
+}
+
+// toolsetAuthStep holds the outcome of resolving toolset credentials in one
+// step: a request for each toolset with no credential, durable session-state
+// writes made by a session-state credential service, or the stopping error.
+type toolsetAuthStep struct {
+	pending    []authRequest
+	stateDelta map[string]any
+	err        error
+}
+
+// takeToolsetAuthStateDelta returns and clears durable session-state writes
+// recorded while resolving toolset credentials in the step.
+func (f *Flow) takeToolsetAuthStateDelta() map[string]any {
+	if f.toolsetAuth == nil || len(f.toolsetAuth.stateDelta) == 0 {
+		return nil
+	}
+	delta := f.toolsetAuth.stateDelta
+	f.toolsetAuth.stateDelta = nil
+	return delta
+}
+
+// mergeToolsetAuthStateDelta copies durable session-state writes from toolset
+// credential resolution into actions without overwriting keys already set in
+// actions.
+func (f *Flow) mergeToolsetAuthStateDelta(actions *session.EventActions) {
+	delta := f.takeToolsetAuthStateDelta()
+	if len(delta) == 0 {
+		return
+	}
+	if actions.StateDelta == nil {
+		actions.StateDelta = delta
+		return
+	}
+	for k, v := range delta {
+		if _, exists := actions.StateDelta[k]; !exists {
+			actions.StateDelta[k] = v
+		}
+	}
+}
+
+// resolveToolsetCredentials resolves the credential of every authenticated
+// toolset of the agent into the run's resolved credentials, once per step:
+// the first call of a step resolves and keeps the result in f.toolsetAuth,
+// and later calls of that step return it.
+func (f *Flow) resolveToolsetCredentials(ctx agent.InvocationContext) *toolsetAuthStep {
+	if f.toolsetAuth == nil {
+		f.toolsetAuth = resolveToolsetAuth(ctx)
+	}
+	return f.toolsetAuth
+}
+
+// listToolsForRerun lists the agent's tools for a call the user's answer
+// reruns, once this step's toolset credentials are resolved, so that a
+// toolset lists the tools it offers with its credential.
+func (f *Flow) listToolsForRerun(ctx agent.InvocationContext) error {
+	f.resolveToolsetCredentials(ctx)
+	return f.listTools(ctx)
+}
+
+// resolveToolsetAuth resolves the credential of each authenticated toolset of
+// ctx's agent. Two toolsets with one name make one request: the first one's
+// place and the last one's config.
+func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
+	step := &toolsetAuthStep{}
+	llmAgent := asLLMAgent(ctx.Agent())
+	if llmAgent == nil {
+		return step
+	}
+	actions := &session.EventActions{StateDelta: map[string]any{}}
+	cctx := agent.NewCallbackContext(ctx, actions)
+	defer func() {
+		for k, v := range actions.StateDelta {
+			if strings.HasPrefix(k, session.KeyPrefixTemp) {
+				continue
+			}
+			if step.stateDelta == nil {
+				step.stateDelta = map[string]any{}
+			}
+			step.stateDelta[k] = v
+		}
+	}()
+	resolved := icredentialservice.ResolvedFrom(ctx)
+	index := map[string]int{}
+	for _, ts := range Reveal(llmAgent).Toolsets {
+		a, ok := ts.(tool.AuthenticatedToolset)
+		if !ok {
+			continue
+		}
+		cfg := a.AuthConfig()
+		if cfg == nil {
+			continue
+		}
+		cred, resolvedCfg, err := ResolveCredential(cctx, cfg)
+		if err != nil {
+			step.err = fmt.Errorf("toolset %q: %w", ts.Name(), err)
+			return step
+		}
+		if cred != nil {
+			key, err := cfg.Key()
+			if err != nil {
+				step.err = fmt.Errorf("toolset %q: credential key: %w", ts.Name(), err)
+				return step
+			}
+			resolved.Set(key, cred)
+			continue
+		}
+		id := toolsetAuthIDPrefix + ts.Name()
+		if i, ok := index[id]; ok {
+			step.pending[i].cfg = *resolvedCfg
+			continue
+		}
+		index[id] = len(step.pending)
+		step.pending = append(step.pending, authRequest{functionCallID: id, cfg: *resolvedCfg})
+	}
+	return step
+}
+
+// ResolveCredential returns the credential cfg describes together with the
+// credential manager's effective auth config (carrying any OAuth2 flow URLs
+// populated by metadata discovery and the pinned pre-discovery credential key),
+// or (nil, effectiveCfg, nil) when the user has to provide a credential. A
+// config the manager reports as invalid or unsupported with an
+// *authhandler.ConfigError also returns (nil, effectiveCfg, nil), so that the
+// user is asked for the credential. A credential that comes with an error of a
+// failed exchange or refresh is returned without the error. Every other error
+// is returned as (nil, nil, err), including the manager's refusal of a config
+// with no scheme type and parent context cancellation during discovery,
+// exchange, or refresh.
+func ResolveCredential(ctx agent.Context, cfg *toolauth.Config) (*toolauth.Credential, *toolauth.Config, error) {
+	m, err := authtool.NewCredentialManager(cfg, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	cred, err := m.GetAuthCredential(ctx)
+	if cred != nil {
+		return cred, m.AuthConfig(), nil
+	}
+	if _, ok := errors.AsType[*authhandler.ConfigError](err); ok {
+		return nil, m.AuthConfig(), nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return nil, m.AuthConfig(), nil
+}
+
+// CredentialRequestEvent returns the event that asks the client for the
+// credential cfg describes. The event sets Author to ctx.Agent().Name() on
+// ctx.Branch(), holds one long-running adk_request_credential call whose
+// functionCallId argument is toolsetAuthIDPrefix + name and whose authConfig
+// is cfg without its secrets (authhandler.GenerateAuthRequest), and has an
+// empty content role, as toolsetAuthProcessor's event has. It returns an
+// error when the request cannot be built, such as for an OAuth2 scheme with no
+// raw credential. It does not end the invocation.
+func CredentialRequestEvent(ctx agent.InvocationContext, name string, cfg *toolauth.Config) (*session.Event, error) {
+	stripped, err := authhandler.GenerateAuthRequest(cfg)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := authRequestEvent(ctx, []authRequest{{functionCallID: toolsetAuthIDPrefix + name, cfg: *stripped}}, "")
+	if err != nil || ev == nil {
+		return ev, err
+	}
+	if len(ev.Actions.StateDelta) > 0 {
+		ev.Actions.StateDelta = maps.Clone(ev.Actions.StateDelta)
+	}
+	return ev, nil
+}
