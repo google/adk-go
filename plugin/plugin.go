@@ -44,6 +44,8 @@ type Config struct {
 	AfterAgentCallback   agent.AfterAgentCallback
 	OnAgentErrorCallback OnAgentErrorCallback
 
+	OnRunErrorCallback OnRunErrorCallback
+
 	BeforeModelCallback  llmagent.BeforeModelCallback
 	AfterModelCallback   llmagent.AfterModelCallback
 	OnModelErrorCallback llmagent.OnModelErrorCallback
@@ -66,6 +68,7 @@ func New(cfg Config) (*Plugin, error) {
 		beforeAgentCallback:   cfg.BeforeAgentCallback,
 		afterAgentCallback:    cfg.AfterAgentCallback,
 		onAgentErrorCallback:  cfg.OnAgentErrorCallback,
+		onRunErrorCallback:    cfg.OnRunErrorCallback,
 		beforeModelCallback:   cfg.BeforeModelCallback,
 		afterModelCallback:    cfg.AfterModelCallback,
 		onModelErrorCallback:  cfg.OnModelErrorCallback,
@@ -100,6 +103,8 @@ type Plugin struct {
 	afterAgentCallback  agent.AfterAgentCallback
 
 	onAgentErrorCallback OnAgentErrorCallback
+
+	onRunErrorCallback OnRunErrorCallback
 
 	beforeModelCallback  llmagent.BeforeModelCallback
 	afterModelCallback   llmagent.AfterModelCallback
@@ -157,6 +162,11 @@ func (p *Plugin) AfterAgentCallback() agent.AfterAgentCallback {
 // OnAgentErrorCallback returns the plugin's OnAgentErrorCallback.
 func (p *Plugin) OnAgentErrorCallback() OnAgentErrorCallback {
 	return p.onAgentErrorCallback
+}
+
+// OnRunErrorCallback returns the plugin's OnRunErrorCallback.
+func (p *Plugin) OnRunErrorCallback() OnRunErrorCallback {
+	return p.onRunErrorCallback
 }
 
 // BeforeModelCallback returns the plugin's BeforeModelCallback.
@@ -229,6 +239,20 @@ type AfterRunCallback func(agent.InvocationContext)
 // dedupe with errors.Is because ancestors wrap the child's error. RunLive
 // bypasses the non-live run loop, so it does not invoke this callback.
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
+
+// OnRunErrorCallback is invoked when an unhandled error ends a runner
+// invocation. It is notification-only: callbacks are called in registration
+// order and the error is yielded to the caller unchanged, matching
+// adk-python's on_run_error_callback. It fires at most once per run, for the
+// first error that ends it, whether that error escaped the before-run,
+// user-message, event or after-run callbacks, the agent's execution, or
+// post-invocation compaction.
+//
+// ctx is the invocation context of the failed run; err is the error that ended
+// it. A panicking callback is recovered so the remaining callbacks still run
+// and the original error still propagates. Callbacks may be invoked
+// concurrently by nested runs and must be safe for concurrent use.
+type OnRunErrorCallback func(ctx agent.InvocationContext, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)

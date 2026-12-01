@@ -84,10 +84,15 @@ func (r *Runner) runNode(
 	defer r.settleContextCaches(ctx, storedSession)
 
 	invocationFailed := false
+	runErrorNotified := false
+	// Assigned once the invocation context exists, below; the on_run_error and
+	// compaction hooks read whatever it holds by the time they run.
+	var invocationCtx agent.InvocationContext
 	emit := yield
 	yield = func(ev *session.Event, err error) bool {
 		if err != nil {
 			invocationFailed = true
+			r.notifyRunError(invocationCtx, err, &runErrorNotified)
 		}
 		return emit(ev, err)
 	}
@@ -106,9 +111,7 @@ func (r *Runner) runNode(
 	//
 	// On an early exit the error cannot be yielded, because yield must not be
 	// called once it has returned false, so it is logged instead.
-	// Assigned once the invocation context exists, below. The compaction hook
-	// runs from a defer, so it reads whatever this holds by then.
-	var invocationCtx agent.InvocationContext
+	// invocationCtx is declared above, next to the run-error hook that reads it.
 
 	compacted := false
 	compactOnce := func() error {
@@ -155,10 +158,29 @@ func (r *Runner) runNode(
 		}
 	}
 
-	// Plugin lifecycle: defer after_run, run before_run, honor early exit.
+	// Plugin lifecycle: after_run (however iteration ends), before_run, early
+	// exit. after_run runs explicitly on the drained path (below) so a failure
+	// fails the run and notifies on_run_error; the defer covers an early caller
+	// exit, where the error cannot be yielded and is logged.
 	pluginManager := r.pluginManager
+	afterRunDone := false
+	runAfterRunOnce := func() error {
+		// after_run runs only when the run has not already failed, matching
+		// adk-python (run_error is None). A failed run skips after_run and has
+		// already notified on_run_error.
+		if pluginManager == nil || afterRunDone || invocationFailed {
+			return nil
+		}
+		afterRunDone = true
+		return pluginManager.RunAfterRunCallback(ictx)
+	}
 	if pluginManager != nil {
-		defer pluginManager.RunAfterRunCallback(ictx)
+		defer func() {
+			if aerr := runAfterRunOnce(); aerr != nil {
+				r.notifyRunError(invocationCtx, aerr, &runErrorNotified)
+				log.Printf("adk: after run callback failed after the run ended early: %v", aerr) //nolint:forbidigo // pre-slog call site
+			}
+		}()
 
 		if event, err := r.runBeforeRunCallback(ictx); event != nil || err != nil {
 			yield(event, err)
@@ -235,6 +257,14 @@ func (r *Runner) runNode(
 		if !yield(event, nil) {
 			return
 		}
+	}
+
+	// Run after_run on the drained path before compaction, matching adk-python's
+	// order (after_run in the finally, then compaction). A failure fails the run
+	// and notifies on_run_error through yield.
+	if aerr := runAfterRunOnce(); aerr != nil {
+		yield(nil, aerr)
+		return
 	}
 
 	// Compact once the invocation is done and every event it produced has been
