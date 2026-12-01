@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 
 	"google.golang.org/adk/v2/agent"
@@ -87,8 +88,9 @@ func (c *EventarcController) EventarcTriggerHandler(w http.ResponseWriter, r *ht
 	var event models.EventarcTriggerRequest
 	contentType := r.Header.Get("Content-Type")
 	// The HTTP Content-Type header MUST be set to the media type of an event format for structured mode.
+	// Parse with mime.ParseMediaType so parameters such as "; charset=utf-8" and case differences are handled per RFC 9110.
 	// https://github.com/cloudevents/spec/blob/main/cloudevents/bindings/http-protocol-binding.md#321-http-content-type
-	if contentType == "application/cloudevents+json" {
+	if mediaType, _, err := mime.ParseMediaType(contentType); err == nil && mediaType == "application/cloudevents+json" {
 		// --- STRUCTURED MODE ---
 		// The entire event is in the body. Decode it.
 		// The payload (Storage or Pub/Sub) gets safely trapped in event.Data as bytes.
