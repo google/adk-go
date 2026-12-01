@@ -141,15 +141,19 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 		return
 	}
 	fc := part.FunctionCall
-	// As in adk-python, a chunk is part of a streamed call when it carries
-	// partial arguments or any WillContinue value, or when a call is open and
-	// the chunk has no arguments of its own (nil or empty). The chunk closing a
-	// call sets WillContinue to false, or omits it, and must close the call
-	// right away: left open, the next streamed call would take it over.
+	// A chunk is part of a streamed call when it carries partial arguments or
+	// WillContinue set to true, or when a call is open and the chunk has no
+	// arguments of its own (nil or empty). The chunk closing a call sets
+	// WillContinue to false, or omits it, and must close the call right away:
+	// left open, the next streamed call would take it over. A complete call
+	// sent with WillContinue false and no call open is not streamed, so it
+	// keeps its Args.
 	streamOpen := s.currentFunctionName != ""
-	if fc.PartialArgs != nil || fc.WillContinue != nil || (streamOpen && len(fc.Args) == 0) {
-		// A new named call while another is open closes the open one first.
-		if fc.Name != "" && streamOpen && fc.Name != s.currentFunctionName {
+	if fc.PartialArgs != nil || (fc.WillContinue != nil && *fc.WillContinue) || (streamOpen && len(fc.Args) == 0) {
+		// A new call while another is open, named for another tool or carrying
+		// another ID, closes the open one first.
+		if streamOpen && ((fc.Name != "" && fc.Name != s.currentFunctionName) ||
+			(fc.ID != "" && s.currentFunctionID != "" && fc.ID != s.currentFunctionID)) {
 			s.flushTextBufferToSequence()
 			s.flushFunctionCallToSequence()
 		}
@@ -464,12 +468,13 @@ func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 		}
 
 		s.sequence = append(s.sequence, fcPart)
-
-		s.currentFunctionName = ""
-		s.currentFunctionID = ""
-		s.currentFunctionThoughtSignature = nil
-		s.currentFunctionArgs = make(map[string]any)
 	}
+	// Reset the call state even when no call was open, so that an ID or
+	// signature set by a stray end chunk does not leak into the next call.
+	s.currentFunctionName = ""
+	s.currentFunctionID = ""
+	s.currentFunctionThoughtSignature = nil
+	s.currentFunctionArgs = make(map[string]any)
 }
 
 // Close generates an aggregated response at the end, if needed,
