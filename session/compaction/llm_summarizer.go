@@ -594,17 +594,18 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 			size, s.maxTranscriptChars, len(events))
 	}
 
-	// Hand the room left in the budget to the prior summary. The first guess
-	// can overshoot, because escaping a line break doubles its width, so each
-	// retry gives back the overshoot. Every retry lowers summaryCap, so the
-	// loop ends, at worst back at partCap with the transcript already chosen.
-	for summaryCap := partCap + s.maxTranscriptChars - size; summaryCap > partCap; {
-		wider := s.formatEvents(events, partCap, summaryCap)
-		over := utf8.RuneCountInString(wider) - s.maxTranscriptChars
-		if over <= 0 {
-			return wider, nil
+	// Widen the prior summary into the room left in the budget. The cap that
+	// fits is searched for rather than computed, because rendered size does
+	// not track the cap one for one: an escaped line break renders two
+	// characters wide, and a summary in several parts grows in each of them.
+	// lo always fits, and no part can render longer than the whole budget.
+	for lo, hi := partCap, s.maxTranscriptChars+1; hi-lo > 1; {
+		mid := lo + (hi-lo)/2
+		if wider := s.formatEvents(events, partCap, mid); utf8.RuneCountInString(wider) <= s.maxTranscriptChars {
+			lo, transcript = mid, wider
+		} else {
+			hi = mid
 		}
-		summaryCap -= over
 	}
 	return transcript, nil
 }

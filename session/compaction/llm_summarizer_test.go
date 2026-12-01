@@ -1214,6 +1214,9 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 	// this summary overshoots on the first try.
 	multiline := seedOf(0)
 	multiline.LLMResponse.Content.Parts[0].Text = strings.Repeat("s\n", 3000)
+	// Each part grows with the cap, so the budget runs out twice as fast.
+	twoPart := seedOf(3000)
+	twoPart.LLMResponse.Content.Parts = append(twoPart.LLMResponse.Content.Parts, &genai.Part{Text: strings.Repeat("s", 3000)})
 
 	tests := []struct {
 		name   string
@@ -1267,6 +1270,12 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 			wantRuns:    map[rune]int{'x': 5000/4 - len("model") - 3 - truncationSuffixBudget},
 		},
 		{
+			name:        "summary in two parts",
+			budget:      5000,
+			events:      []*session.Event{twoPart, textEvent("u", "inv2", 2, "next question")},
+			wantSummary: 2400,
+		},
+		{
 			// The per-item cap alone keeps 1,000 of its lines.
 			name:      "multiline summary",
 			budget:    5000,
@@ -1296,9 +1305,9 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 				t.Errorf("prior summary kept %d lines, want at least %d", got, tc.wantLines)
 			}
 			// A summary that was cut should have been given what the budget
-			// had left. The slack covers the truncation suffix, whose count
-			// can lose a digit as the cut shrinks.
-			if tc.wantSummary > 0 && strings.Contains(transcript, "s... [truncated") {
+			// had left. The slack covers one more step of the cap, which can
+			// add a character to each summary part plus its escaping.
+			if summary, _, _ := strings.Cut(transcript, "\n"); strings.Contains(summary, "... [truncated") {
 				if got := utf8.RuneCountInString(transcript); got < s.maxTranscriptChars-5 {
 					t.Errorf("summary was cut but the transcript is %d characters, leaving room in the %d budget unused", got, s.maxTranscriptChars)
 				}
@@ -1309,6 +1318,37 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestShrinkPassNeverRaisesThePerItemCap pins that the pass shrinking an
+// oversized window only ever lowers the cap. Escaped line breaks render two
+// characters wide, so a window can be over budget at the per-item cap while
+// its derived cap is above it; using that cap would render the plain parts
+// past MaxToolContentChars.
+func TestShrinkPassNeverRaisesThePerItemCap(t *testing.T) {
+	t.Parallel()
+
+	var events []*session.Event
+	for i := range 5 {
+		events = append(events, textEvent(fmt.Sprintf("n%d", i), "inv1", i+1, strings.Repeat("\n", 100)))
+	}
+	for i := range 10 {
+		events = append(events, textEvent(fmt.Sprintf("y%d", i), "inv1", i+6, strings.Repeat("y", 105)))
+	}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: &fakeModel{}, MaxToolContentChars: 100, MaxTranscriptChars: 2160})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer() error = %v", err)
+	}
+	// Refusing the window is the right answer here: with every part at the
+	// per-item cap it is still over budget, and the derived cap would not
+	// shrink it.
+	transcript, err := s.renderTranscript(events)
+	if err == nil {
+		t.Errorf("renderTranscript() error = nil, want the window refused")
+	}
+	if got := longestRun(transcript, 'y'); got > 100 {
+		t.Errorf("a part rendered %d characters, over the 100 MaxToolContentChars", got)
 	}
 }
 
