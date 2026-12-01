@@ -939,3 +939,176 @@ func TestFileSystemSource_LoadResource_SymlinkTargetThroughRegularFileRejected(t
 		_ = resource.Close()
 	}
 }
+
+// putTestFile adds a regular file to mapFS.
+func putTestFile(mapFS fstest.MapFS, name, content string) {
+	mapFS[name] = &fstest.MapFile{Data: []byte(content)}
+}
+
+// putTestLink adds a symlink with the given target to mapFS.
+func putTestLink(mapFS fstest.MapFS, name, target string) {
+	mapFS[name] = &fstest.MapFile{Mode: fs.ModeSymlink, Data: []byte(target)}
+}
+
+// lstatFailFS is an fstest.MapFS whose Lstat fails with a permission error
+// for one path, the way a directory that can be read but not searched does.
+type lstatFailFS struct {
+	fstest.MapFS
+	failPath string
+}
+
+func (l lstatFailFS) Lstat(name string) (fs.FileInfo, error) {
+	if name == l.failPath {
+		return nil, &fs.PathError{Op: "lstat", Path: name, Err: fs.ErrPermission}
+	}
+	return l.MapFS.Lstat(name)
+}
+
+// TestFileSystemSource_LoadResource_PathPastPlainFile checks that a path that
+// continues below an ordinary file, with no symlink involved, is reported as
+// not found. That is the answer a filesystem that does not report symlinks
+// and the Cloud Storage source give for the same path, so the three must
+// agree. The map is unwrapped so that fs.ReadLinkFS is visible and
+// resolveWithinSkill runs.
+func TestFileSystemSource_LoadResource_PathPastPlainFile(t *testing.T) {
+	mapFS := fstest.MapFS{}
+	putTestFile(mapFS, "test-skill/SKILL.md", "---\nname: test-skill\ndescription: test\n---\n")
+	putTestFile(mapFS, "test-skill/references/a.md", "a file")
+
+	source := NewFileSystemSource(mapFS)
+	resource, err := source.LoadResource(t.Context(), "test-skill", "references/a.md/x")
+	if resource != nil {
+		_ = resource.Close()
+	}
+	if !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("LoadResource(references/a.md/x) error = %v, want %v", err, ErrResourceNotFound)
+	}
+	if errors.Is(err, ErrInvalidResourcePath) {
+		t.Errorf("LoadResource(references/a.md/x) error = %v, must not be %v", err, ErrInvalidResourcePath)
+	}
+}
+
+// TestFileSystemSource_ListResources_ReturnsNonContainmentErrors checks that
+// ListResources leaves out only paths that fail the containment check. Any
+// other failure, such as permission denied, is returned rather than hidden,
+// so a caller such as WithCompletePreloadSource does not quietly end up with
+// fewer resources than the skill has.
+func TestFileSystemSource_ListResources_ReturnsNonContainmentErrors(t *testing.T) {
+	mapFS := fstest.MapFS{}
+	putTestFile(mapFS, "test-skill/SKILL.md", "---\nname: test-skill\ndescription: test\n---\n")
+	putTestFile(mapFS, "test-skill/assets/a.txt", "a")
+
+	source := NewFileSystemSource(lstatFailFS{MapFS: mapFS, failPath: "test-skill/assets/a.txt"})
+	_, err := source.ListResources(t.Context(), "test-skill", ".")
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("ListResources() error = %v, want an error wrapping %v", err, fs.ErrPermission)
+	}
+}
+
+// TestFileSystemSource_ListResources_OmitsDanglingAndLoopingSymlinks checks
+// that a symlink whose target does not exist, and one that points at itself,
+// are left out of the list instead of making it fail, and that LoadResource
+// refuses them with the matching errors.
+func TestFileSystemSource_ListResources_OmitsDanglingAndLoopingSymlinks(t *testing.T) {
+	mapFS := fstest.MapFS{}
+	putTestFile(mapFS, "test-skill/SKILL.md", "---\nname: test-skill\ndescription: test\n---\n")
+	putTestFile(mapFS, "test-skill/references/a.md", "a file")
+	putTestLink(mapFS, "test-skill/assets/dangling.md", "missing.md")
+	putTestLink(mapFS, "test-skill/assets/loop", "loop")
+
+	source := NewFileSystemSource(mapFS)
+	got, err := source.ListResources(t.Context(), "test-skill", ".")
+	if err != nil {
+		t.Fatalf("ListResources() error = %v, want nil", err)
+	}
+	want := []string{"references/a.md"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ListResources() mismatch (-want +got):\n%s", diff)
+	}
+
+	resource, err := source.LoadResource(t.Context(), "test-skill", "assets/dangling.md")
+	if resource != nil {
+		_ = resource.Close()
+	}
+	if !errors.Is(err, ErrResourceNotFound) {
+		t.Errorf("LoadResource(assets/dangling.md) error = %v, want %v", err, ErrResourceNotFound)
+	}
+
+	resource, err = source.LoadResource(t.Context(), "test-skill", "assets/loop")
+	if resource != nil {
+		_ = resource.Close()
+	}
+	if !errors.Is(err, ErrInvalidResourcePath) {
+		t.Errorf("LoadResource(assets/loop) error = %v, want %v", err, ErrInvalidResourcePath)
+	}
+}
+
+// TestFileSystemSource_SymlinkedSkillDirectory checks a skill whose own
+// directory is a symlink (test-skill -> real/test-skill). Only the symlinks
+// inside the skill matter for containment, so the skill keeps working: its
+// files are listed and served, a link that stays inside it is followed, and
+// a link that climbs out of it is still refused.
+func TestFileSystemSource_SymlinkedSkillDirectory(t *testing.T) {
+	root := t.TempDir()
+	skillDir := filepath.Join(root, "real", "test-skill")
+	for _, dir := range []string{"references", "assets"} {
+		if err := os.MkdirAll(filepath.Join(skillDir, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"),
+		[]byte("---\nname: test-skill\ndescription: test\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "references", "a.md"), []byte("a-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Outside the skill's own directory, next to it.
+	if err := os.WriteFile(filepath.Join(root, "real", "secret.txt"), []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "references", "a.md"), filepath.Join(skillDir, "assets", "inskill.md")); err != nil {
+		t.Skipf("symlinks not supported on this filesystem: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", "secret.txt"), filepath.Join(skillDir, "assets", "escape.txt")); err != nil {
+		t.Skipf("symlinks not supported on this filesystem: %v", err)
+	}
+	if err := os.Symlink(filepath.Join("real", "test-skill"), filepath.Join(root, "test-skill")); err != nil {
+		t.Skipf("symlinks not supported on this filesystem: %v", err)
+	}
+
+	source := NewFileSystemSource(os.DirFS(root))
+
+	for _, resourcePath := range []string{"references/a.md", "assets/inskill.md"} {
+		resource, err := source.LoadResource(t.Context(), "test-skill", resourcePath)
+		if err != nil {
+			t.Fatalf("LoadResource(%s) error = %v, want nil", resourcePath, err)
+		}
+		got, err := io.ReadAll(resource)
+		_ = resource.Close()
+		if err != nil {
+			t.Fatalf("read resource %s: %v", resourcePath, err)
+		}
+		if string(got) != "a-content" {
+			t.Errorf("LoadResource(%s) = %q, want %q", resourcePath, got, "a-content")
+		}
+	}
+
+	resource, err := source.LoadResource(t.Context(), "test-skill", "assets/escape.txt")
+	if resource != nil {
+		_ = resource.Close()
+	}
+	if !errors.Is(err, ErrInvalidResourcePath) {
+		t.Errorf("LoadResource(assets/escape.txt) error = %v, want %v", err, ErrInvalidResourcePath)
+	}
+
+	listed, err := source.ListResources(t.Context(), "test-skill", ".")
+	if err != nil {
+		t.Fatalf("ListResources() error = %v, want nil", err)
+	}
+	want := []string{"assets/inskill.md", "references/a.md"}
+	if diff := cmp.Diff(want, listed, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("ListResources() mismatch (-want +got):\n%s", diff)
+	}
+}
+ر
