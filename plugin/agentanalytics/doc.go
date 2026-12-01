@@ -216,16 +216,17 @@
 //     trace_id (unless a callback's context carries a different valid ambient
 //     OpenTelemetry trace_id, which overrides trace_id for that row), and
 //     invocation-span rows name the runner span, not the caller's span (its
-//     parent), as parent_span_id; without a runner span (for example, a nested
-//     run under the default schema), they name the caller's span. Because
-//     neither span has a row in the BigQuery table, root-row queries in Go
-//     cannot rely solely on parent_span_id IS NULL when tracing is active.
-//     When an invocation starts with no active span in its callback context
-//     (for example, a nested default-schema run without a caller span, or
-//     callbacks driven outside ADK's runner), rows written before a callback
-//     runs in an OpenTelemetry span keep the plugin's initial trace_id while
-//     subsequent spanless rows adopt the trace_id of the first spanned
-//     callback.
+//     parent), as parent_span_id; without a runner span (for example, a run
+//     started inside an enclosing invoke_workflow span under the default
+//     schema), they name the caller's span. Because neither span has a row in
+//     the BigQuery table, root-row queries in Go cannot rely solely on
+//     parent_span_id IS NULL when tracing is active. When an invocation starts
+//     with no active span in its callback context (for example, when callbacks
+//     are driven outside ADK's runner or when the runner uses a no-op
+//     TracerProvider and a later callback runs in a span), rows written before
+//     a callback runs in an OpenTelemetry span keep the plugin's initial
+//     trace_id while subsequent spanless rows adopt the trace_id of the first
+//     spanned callback.
 //     (Pinned by TestTraceManager_AmbientOTelTraceIDInherited and
 //     TestTraceManager_AdoptFirstAgentOTelSpanWhenCallerHasNoSpan in
 //     trace_manager_test.go, TestAttributes_OptionalSections in

@@ -12243,7 +12243,7 @@ func discoverUUIDProviderCtxKey() any {
 // falsely excluded. When self is nil (as in direct traceManager unit tests),
 // it falls back to matching pluginName once and reports false if ctx carries
 // no plugins.
-func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) bool {
+func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) (res bool) {
 	unknown := self != nil
 	if ctx == nil {
 		return unknown
@@ -12259,6 +12259,11 @@ func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) bo
 	if !ok || len(plugins) == 0 {
 		return unknown
 	}
+	defer func() {
+		if recover() != nil {
+			res = true
+		}
+	}()
 	selfIdx := -1
 	if self != nil {
 		for i, p := range plugins {
