@@ -99,6 +99,12 @@ func (f *streamingFunctionTool[TArgs]) IsLongRunning() bool {
 	return f.cfg.IsLongRunning
 }
 
+// CustomMetadata implements tool.CustomMetadataProvider. It returns the map
+// of Config.CustomMetadata itself, not a copy.
+func (f *streamingFunctionTool[TArgs]) CustomMetadata() map[string]any {
+	return f.cfg.CustomMetadata
+}
+
 // ProcessRequest packs the function tool's declaration into the LLM request.
 func (f *streamingFunctionTool[TArgs]) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, f)

@@ -865,3 +865,74 @@ End few-shot
 		}
 	})
 }
+
+// otherTool is a tool that is not an example tool.
+type otherTool struct{}
+
+func (otherTool) Name() string        { return "other" }
+func (otherTool) Description() string { return "Another tool." }
+func (otherTool) IsLongRunning() bool { return false }
+
+func TestExampleTool_Accessors(t *testing.T) {
+	ex1 := &Example{Input: genai.NewContentFromText("one", genai.RoleUser)}
+	ex2 := &Example{Input: genai.NewContentFromText("two", genai.RoleUser)}
+	fixed, err := New(ExampleToolConfig{Examples: []*Example{ex1, ex2}})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	withProvider, err := New(ExampleToolConfig{Provider: &fakeProvider{}})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	empty, err := New(ExampleToolConfig{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	tests := []struct {
+		name        string
+		tool        tool.Tool
+		wantExample []*Example
+		wantFixed   bool
+		wantIsTool  bool
+	}{
+		{name: "fixed examples", tool: fixed, wantExample: []*Example{ex1, ex2}, wantFixed: true, wantIsTool: true},
+		{name: "provider", tool: withProvider, wantExample: nil, wantFixed: false, wantIsTool: true},
+		{name: "neither", tool: empty, wantExample: nil, wantFixed: true, wantIsTool: true},
+		{name: "other tool", tool: otherTool{}, wantExample: nil, wantFixed: false, wantIsTool: false},
+		{name: "nil", tool: nil, wantExample: nil, wantFixed: false, wantIsTool: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := FixedExamples(tc.tool)
+			if ok != tc.wantFixed {
+				t.Errorf("FixedExamples() ok = %v, want %v", ok, tc.wantFixed)
+			}
+			if len(got) != len(tc.wantExample) {
+				t.Fatalf("FixedExamples() returned %d examples, want %d", len(got), len(tc.wantExample))
+			}
+			for i := range got {
+				if got[i] != tc.wantExample[i] {
+					t.Errorf("FixedExamples()[%d] = %p, want the configured example %p", i, got[i], tc.wantExample[i])
+				}
+			}
+			if isTool := IsExampleTool(tc.tool); isTool != tc.wantIsTool {
+				t.Errorf("IsExampleTool() = %v, want %v", isTool, tc.wantIsTool)
+			}
+		})
+	}
+}
+
+func TestExampleTool_FixedExamplesReturnsACopy(t *testing.T) {
+	ex1 := &Example{Input: genai.NewContentFromText("one", genai.RoleUser)}
+	et, err := New(ExampleToolConfig{Examples: []*Example{ex1}})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	got, _ := FixedExamples(et)
+	got[0] = nil
+	again, _ := FixedExamples(et)
+	if len(again) != 1 || again[0] != ex1 {
+		t.Errorf("FixedExamples() after the caller changed an earlier result = %v, want [%p]", again, ex1)
+	}
+}

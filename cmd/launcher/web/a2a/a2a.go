@@ -131,7 +131,7 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 			Streaming: true,
 			Extensions: []a2acore.AgentExtension{{
 				URI:         adka2a.ADKExtensionURI,
-				Description: "Content is spread across task artifacts and the status message, which carries long-running function calls.",
+				Description: "Content is spread across task artifacts and the status message, which carries long-running function calls, when the client requests this extension.",
 			}},
 		},
 	}

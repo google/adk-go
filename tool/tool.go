@@ -266,6 +266,8 @@ func (t *confirmationTool) Run(ctx agent.Context, args any) (map[string]any, err
 	return t.runnableTool.Run(ctx, args)
 }
 
+func (t *confirmationTool) CustomMetadata() map[string]any { return CustomMetadata(t.runnableTool) }
+
 // confirmationStreamingTool is the streaming counterpart of confirmationTool.
 // It embeds the streamingRunnableTool interface rather than the concrete tool so
 // that only the streaming surface is promoted: a tool that also has a Run method
@@ -311,4 +313,8 @@ func (t *confirmationStreamingTool) RunStream(ctx agent.Context, args any) iter.
 			}
 		}
 	}
+}
+
+func (t *confirmationStreamingTool) CustomMetadata() map[string]any {
+	return CustomMetadata(t.streamingRunnableTool)
 }

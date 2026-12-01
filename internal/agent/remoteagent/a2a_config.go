@@ -65,6 +65,14 @@ type A2AServerConfig struct {
 	// credential, so a card fetched on this agent's behalf is authenticated
 	// too. Set together with OwnsAuthScope.
 	CardFetchClient *http.Client
+
+	// SerializeRequest, when non-nil, converts req to the value marshaled into
+	// CustomMetadata["a2a:request"] (used by the A2A 0.3 wrapper package).
+	SerializeRequest func(req *a2a.SendMessageRequest) any
+	// SerializeResponse, when non-nil, converts rawResponse and responseTask
+	// (when non-nil, the streamTaskNormalizer snapshot) to the value marshaled
+	// into CustomMetadata["a2a:response"] (used by the A2A 0.3 wrapper package).
+	SerializeResponse func(rawResponse a2a.Event, responseTask *a2a.Task) (any, error)
 }
 
 func CreateA2AClient(ctx context.Context, cfg *A2AServerConfig) (*a2a.AgentCard, A2AClient, error) {

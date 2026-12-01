@@ -21,6 +21,9 @@
 //
 // The subpackages are:
 //
+//   - [google.golang.org/adk/v2/exp/a2aserve]: serves an agent over the A2A
+//     protocol from one http.Handler, with its agent card and JSON-RPC
+//     endpoint
 //   - [google.golang.org/adk/v2/exp/appinfo]: the app-info endpoint, which
 //     describes an app's agents, instructions and tools, and the web
 //     sublauncher that serves it

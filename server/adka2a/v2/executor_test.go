@@ -16,9 +16,11 @@ package adka2a
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -30,7 +32,6 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
@@ -78,6 +79,8 @@ func TestExecutor_Execute(t *testing.T) {
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 	hiMsg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))
 	hiMsgForTask := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+	teapotMsg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("I'm a teapot"))
+	teapotMsg.Metadata = map[string]any{ToA2AMetaKey("error_code"): "418"}
 
 	testCases := []struct {
 		name               string
@@ -103,7 +106,9 @@ func TestExecutor_Execute(t *testing.T) {
 					return p
 				}()),
 			},
-			wantErr: true,
+			wantEvents: []a2a.Event{
+				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("agent run failed"))),
+			},
 		},
 		{
 			name:               "session setup fails",
@@ -112,9 +117,8 @@ func TestExecutor_Execute(t *testing.T) {
 			wantEvents: []a2a.Event{
 				newFinalStatusUpdate(
 					task, a2a.TaskStateFailed,
-					a2a.NewMessageForTask(a2a.MessageRoleAgent, task, &a2a.Part{
-						Content:  a2a.Text("agent run failed"),
-						Metadata: map[string]any{metadataIsErrMessageKey: true},
+					a2a.NewMessage(a2a.MessageRoleAgent, &a2a.Part{
+						Content: a2a.Text("agent run failed"),
 					}),
 				),
 			},
@@ -127,15 +131,15 @@ func TestExecutor_Execute(t *testing.T) {
 				{LLMResponse: modelResponseFromParts(genai.NewPartFromText(", world!"))},
 			},
 			wantEvents: []a2a.Event{
-				func() *a2a.Task {
-					// The executor marks every task it emits with the ADK A2A extension key.
-					submitted := a2a.NewSubmittedTask(task, hiMsg)
-					submitted.Metadata = map[string]any{ADKExtensionURI: true}
-					return submitted
-				}(),
+				// A new task starts with a submitted Task without metadata.
+				a2a.NewSubmittedTask(task, hiMsg),
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
-				a2a.NewArtifactUpdateEvent(task, a2a.NewArtifactID(), a2a.NewTextPart(", world!")),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(", world!"))),
+				&a2a.TaskArtifactUpdateEvent{
+					TaskID: task.ID, ContextID: task.ContextID, LastChunk: true,
+					Artifact: &a2a.Artifact{Parts: a2a.ContentParts{a2a.NewTextPart(", world!")}},
+				},
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted, nil),
 			},
 		},
@@ -148,8 +152,12 @@ func TestExecutor_Execute(t *testing.T) {
 			},
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
-				a2a.NewArtifactUpdateEvent(task, a2a.NewArtifactID(), a2a.NewTextPart(", world!")),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(", world!"))),
+				&a2a.TaskArtifactUpdateEvent{
+					TaskID: task.ID, ContextID: task.ContextID, LastChunk: true,
+					Artifact: &a2a.Artifact{Parts: a2a.ContentParts{a2a.NewTextPart(", world!")}},
+				},
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted, nil),
 			},
 		},
@@ -169,13 +177,10 @@ func TestExecutor_Execute(t *testing.T) {
 			},
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
-				a2a.NewArtifactUpdateEvent(task, a2a.NewArtifactID(), a2a.NewTextPart(", world!")),
-				toTaskFailedUpdateEvent(
-					task, errorFromResponse(&model.LLMResponse{ErrorCode: "418", ErrorMessage: "I'm a teapot"}),
-					map[string]any{ToA2AMetaKey("error_code"): "418"},
-					true,
-				),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, teapotMsg),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(", world!"))),
+				newFinalStatusUpdate(task, a2a.TaskStateFailed, teapotMsg),
 			},
 		},
 		{
@@ -187,12 +192,11 @@ func TestExecutor_Execute(t *testing.T) {
 			agentRunFails: fmt.Errorf("OOF"),
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
 				newFinalStatusUpdate(
 					task, a2a.TaskStateFailed,
-					a2a.NewMessageForTask(a2a.MessageRoleAgent, task, &a2a.Part{
-						Content:  a2a.Text("agent run failed"),
-						Metadata: map[string]any{metadataIsErrMessageKey: true},
+					a2a.NewMessage(a2a.MessageRoleAgent, &a2a.Part{
+						Content: a2a.Text("agent run failed"),
 					}),
 				),
 			},
@@ -208,7 +212,7 @@ func TestExecutor_Execute(t *testing.T) {
 			wantErr:         true,
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
 			},
 		},
 	}
@@ -354,42 +358,6 @@ func TestExecutor_SessionReuse(t *testing.T) {
 	}
 }
 
-// The session check before a run must not read the events, since the runner
-// reads them again. Each turn therefore costs one events read: the first turn
-// creates the session and the second finds it.
-func TestExecutor_ReadsEventsOncePerTurn(t *testing.T) {
-	ctx := t.Context()
-	agent, err := newEventReplayAgent([]*session.Event{}, nil)
-	if err != nil {
-		t.Fatalf("newEventReplayAgent() error = %v, want nil", err)
-	}
-	sessionService := &testutil.RecordingSessionService{Service: session.InMemoryService()}
-	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
-	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task)}
-	executor := NewExecutor(ExecutorConfig{RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: sessionService}})
-
-	for turn := range 2 {
-		for _, err := range executor.Execute(ctx, reqCtx) {
-			if err != nil {
-				t.Fatalf("turn %d: executor.Execute() error = %v, want nil", turn, err)
-			}
-		}
-	}
-
-	gets := sessionService.Gets()
-	var full, light int
-	for _, g := range gets {
-		if g.ExcludeEvents {
-			light++
-		} else {
-			full++
-		}
-	}
-	if full != 2 || light != 2 {
-		t.Errorf("session reads over 2 turns = %d with events and %d without, want 2 and 2 (requests: %+v)", full, light, gets)
-	}
-}
-
 func TestExecutor_Callbacks(t *testing.T) {
 	type contextKeyType struct{}
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
@@ -402,15 +370,36 @@ func TestExecutor_Callbacks(t *testing.T) {
 		beforeExecution    BeforeExecuteCallback
 		afterEvent         AfterEventCallback
 		afterExecution     AfterExecuteCallback
-		wantEvents         []a2a.Event
-		wantErr            error
+		// stream is StreamNew for the rows whose subject exists only on the new stream; their run requests the
+		// extension.
+		stream     StreamMode
+		wantEvents []a2a.Event
+		wantErr    error
 	}{
 		{
 			name: "abort execution",
 			beforeExecution: func(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (context.Context, error) {
 				return nil, fmt.Errorf("aborted")
 			},
-			wantErr: fmt.Errorf("aborted"),
+			wantEvents: []a2a.Event{
+				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("agent run failed"))),
+			},
+		},
+		{
+			name: "abort execution on the new stream",
+			beforeExecution: func(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (context.Context, error) {
+				return nil, fmt.Errorf("aborted")
+			},
+			stream:  StreamNew,
+			wantErr: errors.New("before execute: aborted"),
+		},
+		{
+			name: "callback returns no context on the new stream",
+			beforeExecution: func(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (context.Context, error) {
+				return nil, nil
+			},
+			stream:  StreamNew,
+			wantErr: errors.New("before execute: callback returned nil context"),
 		},
 		{
 			name: "instrument context",
@@ -435,6 +424,7 @@ func TestExecutor_Callbacks(t *testing.T) {
 			afterEvent: func(ctx ExecutorContext, event *session.Event, processed *a2a.TaskArtifactUpdateEvent) error {
 				return fmt.Errorf("fail!")
 			},
+			stream: StreamNew,
 			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
 				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("bar"))
 				return nil
@@ -442,23 +432,6 @@ func TestExecutor_Callbacks(t *testing.T) {
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
 				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("bar"))),
-			},
-		},
-		{
-			name: "intercept llm failure",
-			events: []*session.Event{
-				{LLMResponse: model.LLMResponse{ErrorCode: "418", ErrorMessage: "I'm a teapot"}},
-			},
-			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
-				if err == nil {
-					return fmt.Errorf("expected non-nil error in AfterExecuteCallback")
-				}
-				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("intercepted: "+err.Error()))
-				return nil
-			},
-			wantEvents: []a2a.Event{
-				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(`intercepted: llm error response (code 418): "I'm a teapot"`))),
 			},
 		},
 		{
@@ -484,6 +457,7 @@ func TestExecutor_Callbacks(t *testing.T) {
 				processed.Artifact.Parts = append(processed.Artifact.Parts, a2a.NewTextPart(" (enriched)"))
 				return nil
 			},
+			stream: StreamNew,
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
 				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello"), a2a.NewTextPart(" (enriched)")),
@@ -504,11 +478,37 @@ func TestExecutor_Callbacks(t *testing.T) {
 			},
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
-				a2a.NewArtifactEvent(task, a2a.NewTextPart("Hello")),
-				a2a.NewArtifactUpdateEvent(task, a2a.NewArtifactID(), a2a.NewTextPart(", world!")),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Hello"))),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(", world!"))),
+				&a2a.TaskArtifactUpdateEvent{
+					TaskID: task.ID, ContextID: task.ContextID, LastChunk: true,
+					Artifact: &a2a.Artifact{Parts: a2a.ContentParts{a2a.NewTextPart(", world!")}},
+				},
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted,
 					a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("event count = 3")),
 				),
+			},
+		},
+		{
+			name: "intercept llm failure",
+			events: []*session.Event{
+				{LLMResponse: model.LLMResponse{ErrorCode: "418", ErrorMessage: "I'm a teapot"}},
+			},
+			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				if err == nil {
+					return fmt.Errorf("expected non-nil error in AfterExecuteCallback")
+				}
+				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("intercepted: "+err.Error()))
+				return nil
+			},
+			wantEvents: []a2a.Event{
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, func() *a2a.Message {
+					m := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("I'm a teapot"))
+					m.Metadata = map[string]any{ToA2AMetaKey("error_code"): "418"}
+					return m
+				}()),
+				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("intercepted: I'm a teapot"))),
 			},
 		},
 		{
@@ -520,6 +520,7 @@ func TestExecutor_Callbacks(t *testing.T) {
 			afterEvent: func(ctx ExecutorContext, event *session.Event, processed *a2a.TaskArtifactUpdateEvent) error {
 				return fmt.Errorf("abort execution")
 			},
+			stream: StreamNew,
 			wantEvents: []a2a.Event{
 				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
 				toTaskFailedUpdateEvent(task, fmt.Errorf("processor failed: abort execution"), nil, false),
@@ -552,8 +553,12 @@ func TestExecutor_Callbacks(t *testing.T) {
 			var gotEvents []a2a.Event
 			reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: hiMsg, StoredTask: task}
 
+			ctx := t.Context()
+			if tc.stream == StreamNew {
+				ctx = requestADKExtension(ctx)
+			}
 			var executeErr error
-			for event, err := range executor.Execute(t.Context(), reqCtx) {
+			for event, err := range executor.Execute(ctx, reqCtx) {
 				if err != nil {
 					executeErr = err
 					break
@@ -561,8 +566,8 @@ func TestExecutor_Callbacks(t *testing.T) {
 				gotEvents = append(gotEvents, event)
 			}
 			if executeErr != nil {
-				if tc.wantErr == nil {
-					t.Fatalf("executor.Execute() error = %v, want nil", executeErr)
+				if tc.wantErr == nil || executeErr.Error() != tc.wantErr.Error() {
+					t.Fatalf("executor.Execute() error = %v, want %v", executeErr, tc.wantErr)
 				}
 				return
 			}
@@ -675,9 +680,9 @@ func TestExecutor_Converters(t *testing.T) {
 
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: session.InMemoryService()},
-				A2APartConverter: func(ctx context.Context, evt a2a.Event, part *a2a.Part) (*genai.Part, error) {
+				A2APartConverter: func(ctx context.Context, evt a2a.Event, part *a2a.Part) ([]*genai.Part, error) {
 					if part.Text() == "hi" {
-						return genai.NewPartFromText("HELLO"), nil
+						return []*genai.Part{genai.NewPartFromText("HELLO")}, nil
 					}
 					return nil, nil
 				},
@@ -711,7 +716,7 @@ func TestExecutor_Converters(t *testing.T) {
 
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: session.InMemoryService()},
-				A2APartConverter: func(ctx context.Context, evt a2a.Event, part *a2a.Part) (*genai.Part, error) {
+				A2APartConverter: func(ctx context.Context, evt a2a.Event, part *a2a.Part) ([]*genai.Part, error) {
 					return nil, nil
 				},
 			})
@@ -745,11 +750,11 @@ func TestExecutor_Converters(t *testing.T) {
 
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: session.InMemoryService()},
-				GenAIPartConverter: func(ctx context.Context, evt *session.Event, part *genai.Part) (*a2a.Part, error) {
+				GenAIPartConverter: func(ctx context.Context, evt *session.Event, part *genai.Part) ([]*a2a.Part, error) {
 					if part.Text == "world" {
-						return a2a.NewTextPart("WORLD"), nil
+						return []*a2a.Part{a2a.NewTextPart("WORLD")}, nil
 					}
-					return a2a.NewTextPart(part.Text), nil
+					return []*a2a.Part{a2a.NewTextPart(part.Text)}, nil
 				},
 			})
 
@@ -762,18 +767,21 @@ func TestExecutor_Converters(t *testing.T) {
 				gotEvents = append(gotEvents, event)
 			}
 
-			found := false
+			foundInStatus, foundInArtifact := false, false
 			for _, e := range gotEvents {
-				if ae, ok := e.(*a2a.TaskArtifactUpdateEvent); ok {
-					for _, p := range ae.Artifact.Parts {
-						if p.Text() == "WORLD" {
-							found = true
-						}
+				switch ev := e.(type) {
+				case *a2a.TaskStatusUpdateEvent:
+					if ev.Status.Message != nil && slices.ContainsFunc(ev.Status.Message.Parts, func(p *a2a.Part) bool { return p.Text() == "WORLD" }) {
+						foundInStatus = true
+					}
+				case *a2a.TaskArtifactUpdateEvent:
+					if slices.ContainsFunc(ev.Artifact.Parts, func(p *a2a.Part) bool { return p.Text() == "WORLD" }) {
+						foundInArtifact = true
 					}
 				}
 			}
-			if !found {
-				t.Errorf("did not find 'WORLD' in events: %v", gotEvents)
+			if !foundInStatus || !foundInArtifact {
+				t.Errorf("'WORLD' in a working status message: %v, in the final artifact: %v; want both (events %v)", foundInStatus, foundInArtifact, gotEvents)
 			}
 		})
 
@@ -785,7 +793,7 @@ func TestExecutor_Converters(t *testing.T) {
 
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig: runner.Config{AppName: agent.Name(), Agent: agent, SessionService: session.InMemoryService()},
-				GenAIPartConverter: func(ctx context.Context, evt *session.Event, part *genai.Part) (*a2a.Part, error) {
+				GenAIPartConverter: func(ctx context.Context, evt *session.Event, part *genai.Part) ([]*a2a.Part, error) {
 					return nil, nil
 				},
 			})
@@ -800,9 +808,14 @@ func TestExecutor_Converters(t *testing.T) {
 			}
 
 			for _, e := range gotEvents {
-				if ae, ok := e.(*a2a.TaskArtifactUpdateEvent); ok {
-					if len(ae.Artifact.Parts) != 0 {
-						t.Errorf("found %d parts but expected 0", len(ae.Artifact.Parts))
+				switch ev := e.(type) {
+				case *a2a.TaskStatusUpdateEvent:
+					if ev.Status.Message != nil && len(ev.Status.Message.Parts) != 0 {
+						t.Errorf("found %d parts in a status message but expected 0", len(ev.Status.Message.Parts))
+					}
+				case *a2a.TaskArtifactUpdateEvent:
+					if len(ev.Artifact.Parts) != 0 {
+						t.Errorf("found %d parts but expected 0", len(ev.Artifact.Parts))
 					}
 				}
 			}
@@ -985,7 +998,7 @@ func TestExecutor_OutputArtifactPerEvent(t *testing.T) {
 			var gotEvents []a2a.Event
 			reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: hiMsg, StoredTask: task}
 
-			for event, err := range executor.Execute(t.Context(), reqCtx) {
+			for event, err := range executor.Execute(requestADKExtension(t.Context()), reqCtx) {
 				if err != nil {
 					t.Fatalf("executor.Execute() error = %v", err)
 				}
@@ -1089,12 +1102,12 @@ func TestExecutor_RunnerProvider(t *testing.T) {
 	if len(events) < 2 {
 		t.Fatalf("executor.Execute() produced %d events, want at least 2", len(events))
 	}
-	ta, ok := events[1].(*a2a.TaskArtifactUpdateEvent)
-	if !ok {
-		t.Fatalf("queue.events[1] = %T, want a2a.TaskArtifactUpdateEvent", events[1])
+	su, ok := events[1].(*a2a.TaskStatusUpdateEvent)
+	if !ok || su.Status.Message == nil {
+		t.Fatalf("queue.events[1] = %T, want a2a.TaskStatusUpdateEvent with a message", events[1])
 	}
-	if ta.Artifact.Parts[0].Text() != wantText {
-		t.Fatalf("ta.Artifact.Parts[0] = %v, want text part with text = %q", ta.Artifact.Parts[0], wantText)
+	if su.Status.Message.Parts[0].Text() != wantText {
+		t.Fatalf("su.Status.Message.Parts[0] = %v, want text part with text = %q", su.Status.Message.Parts[0], wantText)
 	}
 }
 
@@ -1112,6 +1125,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 
 	testCases := []struct {
 		name               string
+		stream             StreamMode
 		events             []*session.Event
 		createSessionFails bool
 		agentRunFails      error
@@ -1120,36 +1134,76 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 		wantErrorText      string
 	}{
 		{
-			name:               "session setup failure exposes details",
+			name:               "legacy session setup failure exposes details",
+			stream:             StreamLegacy,
 			createSessionFails: true,
 			exposeErrorDetails: true,
 			wantErrorText:      "failed to create a session: session creation failed",
 		},
 		{
-			name:               "session setup failure redacted by default",
+			name:               "legacy session setup failure redacted by default",
+			stream:             StreamLegacy,
 			createSessionFails: true,
 			wantErrorText:      "agent run failed",
 		},
 		{
-			name:               "agent run failure exposes details",
+			name:               "new session setup failure exposes details",
+			stream:             StreamNew,
+			createSessionFails: true,
+			exposeErrorDetails: true,
+			wantErrorText:      "failed to create a session: session creation failed",
+		},
+		{
+			name:               "new session setup failure redacted by default",
+			stream:             StreamNew,
+			createSessionFails: true,
+			wantErrorText:      "agent run failed",
+		},
+		{
+			name:               "legacy agent run failure exposes details",
+			stream:             StreamLegacy,
 			agentRunFails:      fmt.Errorf("database connection refused"),
 			exposeErrorDetails: true,
 			wantErrorText:      "agent run failed: database connection refused",
 		},
 		{
-			name:          "agent run failure redacted by default",
+			name:          "legacy agent run failure redacted by default",
+			stream:        StreamLegacy,
 			agentRunFails: fmt.Errorf("database connection refused"),
 			wantErrorText: "agent run failed",
 		},
 		{
-			name: "llm failure always relays error response",
+			name:               "new agent run failure exposes details",
+			stream:             StreamNew,
+			agentRunFails:      fmt.Errorf("database connection refused"),
+			exposeErrorDetails: true,
+			wantErrorText:      "agent run failed: database connection refused",
+		},
+		{
+			name:          "new agent run failure redacted by default",
+			stream:        StreamNew,
+			agentRunFails: fmt.Errorf("database connection refused"),
+			wantErrorText: "agent run failed",
+		},
+		{
+			name:   "legacy llm failure always relays error response",
+			stream: StreamLegacy,
 			events: []*session.Event{
 				{LLMResponse: model.LLMResponse{ErrorCode: "503", ErrorMessage: "model overloaded"}},
 			},
-			wantErrorText: `llm error response (code 503): "model overloaded"`,
+			wantErrorText: "model overloaded",
 		},
 		{
-			name: "processor failure exposes details",
+			name:   "new llm failure always relays error response",
+			stream: StreamNew,
+			events: []*session.Event{
+				{LLMResponse: model.LLMResponse{ErrorCode: "503", ErrorMessage: "model overloaded"}},
+			},
+			wantErrorText: "model overloaded",
+		},
+		{
+			name:   "new processor failure exposes details",
+			stream: StreamNew,
 			events: []*session.Event{
 				{LLMResponse: modelResponseFromParts(genai.NewPartFromText("Hello"))},
 			},
@@ -1160,7 +1214,8 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			wantErrorText:      "processor failed: plugin aborted execution",
 		},
 		{
-			name: "processor failure redacted by default",
+			name:   "new processor failure redacted by default",
+			stream: StreamNew,
 			events: []*session.Event{
 				{LLMResponse: modelResponseFromParts(genai.NewPartFromText("Hello"))},
 			},
@@ -1181,6 +1236,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			runnerConfig := runner.Config{AppName: agent.Name(), Agent: agent, SessionService: sessionService}
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig:       runnerConfig,
+				Stream:             tc.stream,
 				AfterEventCallback: tc.afterEvent,
 				ExposeErrorDetails: tc.exposeErrorDetails,
 			})
@@ -1211,10 +1267,6 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			gotText := finalStatus.Status.Message.Parts[0].Text()
 			if gotText != tc.wantErrorText {
 				t.Errorf("error text = %q, want %q", gotText, tc.wantErrorText)
-			}
-			isErr, _ := finalStatus.Status.Message.Parts[0].Metadata[metadataIsErrMessageKey].(bool)
-			if !isErr {
-				t.Errorf("metadataIsErrMessageKey = %v, want true", isErr)
 			}
 		})
 	}

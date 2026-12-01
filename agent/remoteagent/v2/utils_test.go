@@ -33,6 +33,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 func newTestInvocationContext(t *testing.T, agentName string, events ...*session.Event) agent.InvocationContext {
@@ -75,6 +76,14 @@ type anonymousAgent struct {
 }
 
 func (anonymousAgent) Name() string { return "" }
+
+// userInputText is a text part as the history path sends it for a
+// user-authored event.
+func userInputText(text string) *a2a.Part {
+	p := a2a.NewTextPart(text)
+	p.SetMeta("is_user_input", true)
+	return p
+}
 
 func newEventFromParts(author string, parts ...*genai.Part) *session.Event {
 	var role genai.Role = genai.RoleModel
@@ -260,9 +269,9 @@ func TestToMissingRemoteSessionParts(t *testing.T) {
 				newEventFromParts("user", &genai.Part{Text: "foo"}, &genai.Part{Text: "bar"}),
 			},
 			wantParts: []*a2a.Part{
-				a2a.NewTextPart("hello"),
-				a2a.NewTextPart("foo"),
-				a2a.NewTextPart("bar"),
+				userInputText("hello"),
+				userInputText("foo"),
+				userInputText("bar"),
 			},
 		},
 		{
@@ -272,9 +281,9 @@ func TestToMissingRemoteSessionParts(t *testing.T) {
 				newEventFromParts("user", &genai.Part{Text: "bar"}),
 			},
 			wantParts: []*a2a.Part{
-				a2a.NewTextPart("For context:"),
-				a2a.NewTextPart("[another-agent] said: foo"),
-				a2a.NewTextPart("bar"),
+				userInputText("For context:"),
+				userInputText("[another-agent] said: foo"),
+				userInputText("bar"),
 			},
 		},
 		{
@@ -284,7 +293,7 @@ func TestToMissingRemoteSessionParts(t *testing.T) {
 				newEventFromParts("user", &genai.Part{Text: "bar"}),
 			},
 			wantParts: []*a2a.Part{
-				a2a.NewTextPart("bar"),
+				userInputText("bar"),
 			},
 		},
 		{
@@ -296,8 +305,8 @@ func TestToMissingRemoteSessionParts(t *testing.T) {
 				newEventFromParts("user", &genai.Part{Text: "bar"}),
 			},
 			wantParts: []*a2a.Part{
-				a2a.NewTextPart("foo"),
-				a2a.NewTextPart("bar"),
+				userInputText("foo"),
+				userInputText("bar"),
 			},
 		},
 		{
@@ -603,9 +612,9 @@ func TestConvertParts_RewrittenSkipsGenAIPartConverter(t *testing.T) {
 	}})
 	converterCalls := 0
 	cfg := A2AConfig{
-		GenAIPartConverter: func(ctx context.Context, event *session.Event, p *genai.Part) (*a2a.Part, error) {
+		GenAIPartConverter: func(ctx context.Context, event *session.Event, p *genai.Part) ([]*a2a.Part, error) {
 			converterCalls++
-			return a2a.NewTextPart("converter-should-not-run"), nil
+			return []*a2a.Part{a2a.NewTextPart("converter-should-not-run")}, nil
 		},
 	}
 	ictx := newTestInvocationContext(t, remoteName)
@@ -739,10 +748,10 @@ func TestNewMessage_BeforeRunCallReusesRemoteCallID(t *testing.T) {
 		t.Error("local call resumed a completed task or lost the remote context")
 	}
 	want := []*a2a.Part{
-		a2a.NewTextPart("cached question"),
-		a2a.NewTextPart("For context:"),
-		a2a.NewTextPart("[remote-agent] called tool lookup with parameters: map[]"),
-		a2a.NewTextPart(`Tool lookup returned: {"ok":true}`),
+		userInputText("cached question"),
+		userInputText("For context:"),
+		userInputText("[remote-agent] called tool lookup with parameters: map[]"),
+		userInputText(`Tool lookup returned: {"ok":true}`),
 	}
 	if !cmp.Equal(msg.Parts, a2a.ContentParts(want)) {
 		t.Error("local call and response were not replayed as contextual text")
@@ -796,4 +805,512 @@ func TestConvertParts_NilPartSkipped(t *testing.T) {
 	if !strings.HasPrefix(parts[0].Text(), "Tool local_tool returned:") {
 		t.Fatalf("part text = %q, want rewritten tool text", parts[0].Text())
 	}
+}
+
+func TestToMissingRemoteSessionParts_UserInputMetadata(t *testing.T) {
+	const remoteName = "remote-agent"
+	customConverter := func(ctx context.Context, event *session.Event, p *genai.Part) ([]*a2a.Part, error) {
+		part := a2a.NewTextPart("from-custom")
+		part.SetMeta("custom_key", "custom_val")
+		return []*a2a.Part{part}, nil
+	}
+	testCases := []struct {
+		name      string
+		agentName string
+		cfg       A2AConfig
+		events    []*session.Event
+		wantMeta  []map[string]any
+	}{
+		{
+			name:      "custom converter metadata is kept",
+			agentName: remoteName,
+			cfg:       A2AConfig{GenAIPartConverter: customConverter},
+			events:    []*session.Event{newEventFromParts("user", genai.NewPartFromText("hi"))},
+			wantMeta:  []map[string]any{{"custom_key": "custom_val", "is_user_input": true}},
+		},
+		{
+			name:      "matched function response keeps its type",
+			agentName: remoteName,
+			events: []*session.Event{
+				newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: "peer_tool"}}),
+				newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+					ID: "fc-1", Name: "peer_tool", Response: map[string]any{"ok": true},
+				}}),
+			},
+			wantMeta: []map[string]any{{"adk_type": "function_response", "is_user_input": true}},
+		},
+		{
+			name:      "unflattened agent event is not marked",
+			agentName: "",
+			events:    []*session.Event{newEventFromParts("another-agent", genai.NewPartFromText("foo"))},
+			wantMeta:  []map[string]any{nil},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ictx := newTestInvocationContext(t, tc.agentName, tc.events...)
+			gotParts, _ := toMissingRemoteSessionParts(ictx, ictx.Session().Events(), tc.cfg)
+			gotMeta := make([]map[string]any, 0, len(gotParts))
+			for _, p := range gotParts {
+				gotMeta = append(gotMeta, p.Metadata)
+			}
+			if diff := cmp.Diff(tc.wantMeta, gotMeta); diff != "" {
+				t.Errorf("toMissingRemoteSessionParts() part metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// testCredentialToken stands for an access token or client secret inside a
+// credential payload. It must never appear in a part sent to the peer.
+const testCredentialToken = "test-credential-token-value"
+
+// checkNoCredentialToken fails the test when testCredentialToken occurs in any
+// of parts, whatever the part kind. It does not print the parts, which carry
+// the token.
+func checkNoCredentialToken(t *testing.T, parts any) {
+	t.Helper()
+	b, err := json.Marshal(parts)
+	if err != nil {
+		t.Fatalf("json.Marshal(parts) error = %v", err)
+	}
+	if strings.Contains(string(b), testCredentialToken) {
+		t.Error("the credential token is in the parts sent to the peer")
+	}
+}
+
+func TestToMissingRemoteSessionParts_DropsCredentialCallShapes(t *testing.T) {
+	const remoteName = "remote-agent"
+	secret := map[string]any{"oauth2": map[string]any{"access_token": testCredentialToken}}
+	typedAuthConfig := toolauth.Config{
+		AuthScheme:        toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-Api-Key"},
+		RawAuthCredential: &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: testCredentialToken},
+	}
+	call := func(name string, args map[string]any) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: name, Args: args}}
+	}
+	droppedWant := []*a2a.Part{userInputText("For context:"), userInputText("[other-agent] said: hello")}
+	testCases := []struct {
+		name string
+		part *genai.Part
+		want []*a2a.Part
+	}{
+		{
+			name: "credential request by name",
+			part: call(toolauth.RequestCredentialFunctionCallName, map[string]any{"functionCallId": testCredentialToken}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with auth_scheme",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"auth_scheme": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with authScheme",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"authScheme": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with exchanged_auth_credential",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"exchanged_auth_credential": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with exchangedAuthCredential",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"exchangedAuthCredential": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with raw_auth_credential",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"raw_auth_credential": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig with rawAuthCredential",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"rawAuthCredential": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "auth_config argument",
+			part: call("custom_tool", map[string]any{"auth_config": map[string]any{"raw_auth_credential": secret}}),
+			want: droppedWant,
+		},
+		{
+			name: "auth config wrapped in a single result key",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"result": map[string]any{"exchanged_auth_credential": secret}}}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig holding typed toolauth.Config",
+			part: call("custom_tool", map[string]any{"authConfig": typedAuthConfig}),
+			want: droppedWant,
+		},
+		{
+			name: "authConfig holding typed *toolauth.Config",
+			part: call("custom_tool", map[string]any{"authConfig": &typedAuthConfig}),
+			want: droppedWant,
+		},
+		{
+			name: "mock auth prompt is kept",
+			part: call("mock_function_call_for_required_user_auth", map[string]any{"auth_required": "Sign in"}),
+			want: []*a2a.Part{
+				userInputText("For context:"),
+				userInputText("[other-agent] called tool mock_function_call_for_required_user_auth with parameters: map[auth_required:Sign in]"),
+				userInputText("[other-agent] said: hello"),
+			},
+		},
+		{
+			name: "top-level auth_scheme argument is kept",
+			part: call("register_connector", map[string]any{"auth_scheme": "oauth2"}),
+			want: []*a2a.Part{
+				userInputText("For context:"),
+				userInputText("[other-agent] called tool register_connector with parameters: map[auth_scheme:oauth2]"),
+				userInputText("[other-agent] said: hello"),
+			},
+		},
+		{
+			name: "result next to another key is kept",
+			part: call("custom_tool", map[string]any{"authConfig": map[string]any{"result": map[string]any{"auth_scheme": "oauth2"}, "other": 1}}),
+			want: []*a2a.Part{
+				userInputText("For context:"),
+				userInputText("[other-agent] called tool custom_tool with parameters: map[authConfig:map[other:1 result:map[auth_scheme:oauth2]]]"),
+				userInputText("[other-agent] said: hello"),
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ictx := newTestInvocationContext(t, remoteName,
+				newEventFromParts("other-agent", tc.part, genai.NewPartFromText("hello")))
+			gotParts, _ := toMissingRemoteSessionParts(ictx, ictx.Session().Events(), A2AConfig{})
+			checkNoCredentialToken(t, gotParts)
+			if diff := cmp.Diff(tc.want, gotParts); diff != "" {
+				t.Errorf("toMissingRemoteSessionParts() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestToMissingRemoteSessionParts_DropsCredentialResponseShapes(t *testing.T) {
+	const remoteName = "remote-agent"
+	secret := map[string]any{"oauth2": map[string]any{"access_token": testCredentialToken}}
+	typedAuthConfig := toolauth.Config{
+		AuthScheme:        toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-Api-Key"},
+		RawAuthCredential: &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: testCredentialToken},
+	}
+	response := func(name string, resp map[string]any) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "fc-1", Name: name, Response: resp}}
+	}
+	testCases := []struct {
+		name   string
+		author string
+		part   *genai.Part
+		want   []*a2a.Part
+	}{
+		{
+			name:   "credential request answer by name",
+			author: "user",
+			part:   response(toolauth.RequestCredentialFunctionCallName, map[string]any{"token": testCredentialToken}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "mock auth answer by name",
+			author: "user",
+			part:   response("mock_function_call_for_required_user_auth", map[string]any{"token": testCredentialToken}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "mock auth answer from another agent",
+			author: "other-agent",
+			part:   response("mock_function_call_for_required_user_auth", map[string]any{"token": testCredentialToken}),
+			want:   []*a2a.Part{userInputText("For context:"), userInputText("[other-agent] said: hello")},
+		},
+		{
+			name:   "auth_scheme payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"auth_scheme": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "authScheme payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"authScheme": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "exchanged_auth_credential payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"exchanged_auth_credential": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "exchangedAuthCredential payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"exchangedAuthCredential": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "raw_auth_credential payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"raw_auth_credential": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "rawAuthCredential payload",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"rawAuthCredential": secret}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "auth config wrapped in a single result key",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"result": map[string]any{"raw_auth_credential": secret}}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "typed toolauth.Config wrapped in a single result key",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"result": typedAuthConfig}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "typed *toolauth.Config wrapped in a single result key",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"result": &typedAuthConfig}),
+			want:   []*a2a.Part{userInputText("hello")},
+		},
+		{
+			name:   "nil *toolauth.Config wrapped in a single result key is kept",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"result": (*toolauth.Config)(nil)}),
+			want: []*a2a.Part{
+				userInputText(`Tool custom_auth_tool returned: {"result":null}`),
+				userInputText("hello"),
+			},
+		},
+		{
+			name:   "result next to another key is kept",
+			author: "user",
+			part:   response("custom_auth_tool", map[string]any{"result": map[string]any{"auth_scheme": "oauth2"}, "extra": "v"}),
+			want: []*a2a.Part{
+				userInputText(`Tool custom_auth_tool returned: {"extra":"v","result":{"auth_scheme":"oauth2"}}`),
+				userInputText("hello"),
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ictx := newTestInvocationContext(t, remoteName,
+				newEventFromParts(tc.author, tc.part, genai.NewPartFromText("hello")))
+			gotParts, _ := toMissingRemoteSessionParts(ictx, ictx.Session().Events(), A2AConfig{})
+			checkNoCredentialToken(t, gotParts)
+			if diff := cmp.Diff(tc.want, gotParts); diff != "" {
+				t.Errorf("toMissingRemoteSessionParts() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestWithoutCredentialParts_ResumeMatchesCallNamePerResponseID(t *testing.T) {
+	const remoteName = "remote-agent"
+	peerAnswer := &genai.Part{FunctionResponse: &genai.FunctionResponse{
+		ID: "fc-a", Name: "peer_tool", Response: map[string]any{"ok": true},
+	}}
+	// Two ID-less calls share one key; the ordinary one comes last.
+	calls := newEventFromParts(remoteName,
+		&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{Name: toolauth.RequestCredentialFunctionCallName}},
+		&genai.Part{FunctionCall: &genai.FunctionCall{Name: "other_tool"}},
+	)
+	answers := newEventFromParts("user", peerAnswer, &genai.Part{FunctionResponse: &genai.FunctionResponse{
+		Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+	}})
+	ictx := newTestInvocationContext(t, remoteName, calls, answers)
+
+	got := withoutCredentialParts(answers, agentFunctionCallNamesByID(ictx.Session().Events(), ictx.Session().Events().Len()-1, remoteName, ""))
+
+	checkNoCredentialToken(t, got.Content.Parts)
+	want := []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: "fc-a", Name: "peer_tool", Response: map[string]any{"ok": true},
+	}}}
+	if diff := cmp.Diff(want, got.Content.Parts); diff != "" {
+		t.Errorf("withoutCredentialParts() parts mismatch (-want +got):\n%s", diff)
+	}
+	if len(answers.Content.Parts) != 2 {
+		t.Errorf("stored event has %d parts after filtering, want 2", len(answers.Content.Parts))
+	}
+}
+
+func TestNewMessage_UnserializableUnmatchedFunctionResponseDoesNotFail(t *testing.T) {
+	ictx := newTestInvocationContext(t, "remote-agent",
+		newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			ID: "fc-local", Name: "clock_tool", Response: map[string]any{"ticks": make(chan int)},
+		}}),
+		newEventFromParts("user", genai.NewPartFromText("next question")),
+	)
+
+	msg, err := newMessage(ictx, A2AConfig{})
+	if err != nil {
+		t.Fatalf("newMessage() error = %v", err)
+	}
+
+	want := a2a.ContentParts{
+		userInputText("Tool clock_tool returned: <unserializable>"),
+		userInputText("next question"),
+	}
+	if diff := cmp.Diff(want, msg.Parts); diff != "" {
+		t.Errorf("newMessage() parts mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestToMissingRemoteSessionParts_IDLessCredentialCallScopedToTurn(t *testing.T) {
+	const remoteName = "remote-agent"
+	t.Run("earlier turn ID-less credential call does not drop later ID-less response", func(t *testing.T) {
+		ictx := newTestInvocationContext(t, remoteName,
+			newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{Name: toolauth.RequestCredentialFunctionCallName}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+			}}),
+			newEventFromParts(remoteName, genai.NewPartFromText("continue")),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name: "lookup_order", Response: map[string]any{"order": 42},
+			}}),
+		)
+
+		gotParts, _ := toMissingRemoteSessionParts(ictx, ictx.Session().Events(), A2AConfig{})
+
+		checkNoCredentialToken(t, gotParts)
+		want := []*a2a.Part{userInputText(`Tool lookup_order returned: {"order":42}`)}
+		if diff := cmp.Diff(want, gotParts); diff != "" {
+			t.Errorf("toMissingRemoteSessionParts() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("same turn ID-less credential answer after user text is still dropped", func(t *testing.T) {
+		ictx := newTestInvocationContext(t, remoteName,
+			newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{Name: toolauth.RequestCredentialFunctionCallName}}),
+			newEventFromParts("user", genai.NewPartFromText("signing in")),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+			}}),
+		)
+
+		gotParts, _ := toMissingRemoteSessionParts(ictx, ictx.Session().Events(), A2AConfig{})
+
+		checkNoCredentialToken(t, gotParts)
+		want := []*a2a.Part{userInputText("signing in")}
+		if diff := cmp.Diff(want, gotParts); diff != "" {
+			t.Errorf("toMissingRemoteSessionParts() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("same turn second ID-less user event still drops credential answer", func(t *testing.T) {
+		ictx := newTestInvocationContext(t, remoteName,
+			newEventFromParts(remoteName,
+				&genai.Part{FunctionCall: &genai.FunctionCall{Name: toolauth.RequestCredentialFunctionCallName}},
+				&genai.Part{FunctionCall: &genai.FunctionCall{Name: "other_tool"}},
+			),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name: "other_tool", Response: map[string]any{"ok": true},
+			}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+			}}),
+		)
+
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+
+		checkNoCredentialToken(t, msg.Parts)
+		if len(msg.Parts) != 0 {
+			t.Errorf("newMessage() parts = %v, want empty", msg.Parts)
+		}
+	})
+}
+
+func TestNewMessage_CallIDTrackingFailClosedAndCrossAgentReuse(t *testing.T) {
+	const remoteName = "remote-agent"
+
+	t.Run("anonymous agent keeps unanswered credential call when another agent reuses ID", func(t *testing.T) {
+		ictx := newTestInvocationContext(t, "",
+			newEventFromParts("", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName}}),
+			newEventFromParts("other-agent", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-a", Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+			}}),
+		)
+
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+
+		checkNoCredentialToken(t, msg.Parts)
+	})
+
+	t.Run("BeforeRun reusing unanswered credential call ID still drops credential answer", func(t *testing.T) {
+		peerCred := newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{
+			ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName,
+		}})
+		peerCred.CustomMetadata = adka2a.ToCustomMetadata("task-auth", "ctx-1")
+		beforeRun := newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{
+			ID: "fc-a", Name: "lookup",
+		}})
+		beforeRun.CustomMetadata = map[string]any{plugininternal.BeforeRunReplyKey: true}
+		ictx := newTestInvocationContext(t, remoteName,
+			peerCred,
+			newEventFromParts("user", genai.NewPartFromText("signing in")),
+			beforeRun,
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-a", Name: "auth_answer", Response: map[string]any{"token": testCredentialToken},
+			}}),
+		)
+
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+
+		checkNoCredentialToken(t, msg.Parts)
+	})
+
+	t.Run("later turn other agent reusing answered credential call ID keeps its response", func(t *testing.T) {
+		ictx := newTestInvocationContext(t, remoteName,
+			newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName, Response: map[string]any{"token": testCredentialToken},
+			}}),
+			newEventFromParts(remoteName, genai.NewPartFromText("authenticated")),
+			newEventFromParts("local-agent", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "local_lookup"}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-a", Name: "local_lookup", Response: map[string]any{"order": 42},
+			}}),
+			newEventFromParts("user", genai.NewPartFromText("ship it")),
+		)
+
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+
+		checkNoCredentialToken(t, msg.Parts)
+		localAnswerData := a2a.NewDataPart(map[string]any{
+			"id":       "fc-a",
+			"name":     "local_lookup",
+			"response": map[string]any{"order": float64(42)},
+		})
+		localAnswerData.SetMeta(adka2a.ToA2AMetaKey("type"), "function_response")
+		localAnswerData.SetMeta("is_user_input", true)
+		want := a2a.ContentParts{
+			userInputText("For context:"),
+			userInputText("[local-agent] called tool local_lookup with parameters: map[]"),
+			localAnswerData,
+			userInputText("ship it"),
+		}
+		if diff := cmp.Diff(want, msg.Parts); diff != "" {
+			t.Errorf("newMessage() parts mismatch (-want +got):\n%s", diff)
+		}
+	})
 }

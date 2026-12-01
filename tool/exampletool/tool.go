@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool"
 )
 
 // Example is a single few-shot example, pairing an input with its expected output.
@@ -67,6 +68,32 @@ func New(config ExampleToolConfig) (*exampleTool, error) {
 		examples: config.Examples,
 		provider: config.Provider,
 	}, nil
+}
+
+// IsExampleTool reports whether t is an example tool made by New. It returns
+// false for a nil t. A host that lists an agent's tools uses it to skip the
+// example tool, which is never declared to the model; the A2A agent card does
+// not describe it as a skill. It is safe for concurrent use.
+func IsExampleTool(t tool.Tool) bool {
+	_, ok := t.(*exampleTool)
+	return ok
+}
+
+// FixedExamples returns the examples of t, and true, when t is an example
+// tool made by New without a Provider. For any other tool, including an
+// example tool with a Provider, it returns nil and false.
+//
+// A tool made with neither Examples nor a Provider is a fixed tool with no
+// examples: FixedExamples returns an empty result and true. The result is a
+// new slice that the caller may modify, but the *Example values in it are
+// the configured ones, which the caller must not modify. FixedExamples never
+// calls a Provider. It is safe for concurrent use.
+func FixedExamples(t tool.Tool) ([]*Example, bool) {
+	et, ok := t.(*exampleTool)
+	if !ok || et.provider != nil {
+		return nil, false
+	}
+	return slices.Clone(et.examples), true
 }
 
 // Name implements tool.Tool.
