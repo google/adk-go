@@ -16,6 +16,7 @@ package workflowinternal
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -76,9 +77,10 @@ func NewFinishTaskTool(taskAgent agent.Agent) (tool.Tool, error) {
 		// The unwrapped value becomes the task's output, and a nil output reads
 		// as "the task did not finish", so the delegation would never close.
 		// Declare and validate the result as non-nullable. Copy the schema so
-		// the agent's own OutputSchema keeps the Nullable the user set.
+		// the agent's own OutputSchema keeps the Nullable and AnyOf the user set.
 		result := *newTool.userSchema
 		result.Nullable = nil
+		result.AnyOf = slices.DeleteFunc(slices.Clone(result.AnyOf), isNullSchema)
 		newTool.wrapperKey = defaultWrapperKey
 		newTool.wrappedSchema = &genai.Schema{
 			Type: genai.TypeObject,
@@ -117,6 +119,10 @@ func isObjectSchema(s *genai.Schema) bool {
 		return false
 	}
 	return genai.Type(strings.ToUpper(string(s.Type))) == genai.TypeObject
+}
+
+func isNullSchema(s *genai.Schema) bool {
+	return s != nil && genai.Type(strings.ToUpper(string(s.Type))) == genai.TypeNULL
 }
 
 func (t *FinishTaskTool) Name() string {
@@ -186,8 +192,11 @@ func (t *FinishTaskTool) validateArgs(args map[string]any) error {
 		return utils.ValidateMapOnSchema(args, t.userSchema, false)
 	}
 
-	// wrappedSchema is the declared schema, whose result is non-nullable,
-	// so a null result is rejected here as well.
+	// The declared result is non-nullable, but a NULL Type or a nullable
+	// anyOf branch would still accept null, so reject it here.
+	if v, ok := args[t.wrapperKey]; ok && v == nil {
+		return fmt.Errorf("%s must not be null", t.wrapperKey)
+	}
 	return utils.ValidateMapOnSchema(
 		args,
 		t.wrappedSchema,
