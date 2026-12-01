@@ -24,11 +24,13 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 )
 
 const (
@@ -294,5 +296,190 @@ func TestWithContextCacheConfig_NilOverrides(t *testing.T) {
 	}
 	if req.CacheConfig != nil {
 		t.Errorf("CacheConfig = %v under a nil override, want nil", req.CacheConfig)
+	}
+}
+
+type stubCacheSummarizer struct {
+	text         string
+	promptTokens int32
+}
+
+func (s stubCacheSummarizer) SummarizeEvents(_ context.Context, events []*session.Event) (compaction.SummarizeResult, error) {
+	if len(events) == 0 {
+		return compaction.SummarizeResult{}, nil
+	}
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText(s.text, genai.RoleModel),
+		Usage:   &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: s.promptTokens},
+	}, nil
+}
+
+func TestContextCacheRequestProcessor_WithCompactedContents(t *testing.T) {
+	svc := session.InMemoryService()
+	created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	sess := created.Session
+
+	base := time.Unix(1, 0)
+	seed := []*session.Event{
+		{
+			ID:           "q1",
+			InvocationID: "inv1",
+			Author:       "user",
+			Branch:       cacheTestBranch,
+			Timestamp:    base,
+			LLMResponse:  model.LLMResponse{Content: genai.NewContentFromText("q1", genai.RoleUser)},
+		},
+		{
+			ID:           "a1",
+			InvocationID: "inv1",
+			Author:       cacheTestAgent,
+			Branch:       cacheTestBranch,
+			Timestamp:    base.Add(time.Second),
+			LLMResponse:  model.LLMResponse{Content: genai.NewContentFromText("a1", genai.RoleModel)},
+		},
+		{
+			ID:           "q2",
+			InvocationID: "inv2",
+			Author:       "user",
+			Branch:       cacheTestBranch,
+			Timestamp:    base.Add(2 * time.Second),
+			LLMResponse:  model.LLMResponse{Content: genai.NewContentFromText("q2", genai.RoleUser)},
+		},
+		{
+			ID:           "a2",
+			InvocationID: "inv2",
+			Author:       cacheTestAgent,
+			Branch:       cacheTestBranch,
+			Timestamp:    base.Add(3 * time.Second),
+			LLMResponse: model.LLMResponse{
+				Content:       genai.NewContentFromText("a2", genai.RoleModel),
+				CacheMetadata: activeCache(1),
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5000},
+			},
+		},
+		{
+			ID:           "q3",
+			InvocationID: "current",
+			Author:       "user",
+			Branch:       cacheTestBranch,
+			Timestamp:    base.Add(4 * time.Second),
+			LLMResponse: model.LLMResponse{
+				Content:       genai.NewContentFromText("q3", genai.RoleUser),
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5000},
+			},
+		},
+	}
+	for _, ev := range seed {
+		if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
+			t.Fatalf("AppendEvent(%s) error = %v", ev.ID, err)
+		}
+	}
+
+	compCfg := &compaction.Config{
+		TokenThreshold:     1000,
+		EventRetentionSize: 2,
+		Summarizer: stubCacheSummarizer{
+			text:         "Summary of inv1.",
+			promptTokens: 42,
+		},
+	}
+	cacheCfg := &model.ContextCacheConfig{CacheIntervals: 3, TTL: time.Hour}
+
+	ctx := compactionctx.ToContext(t.Context(), compactionctx.New(compCfg, svc))
+	ctx = llminternal.WithContextCacheConfig(ctx, cacheCfg)
+
+	ictx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+		Agent:        utils.Must(llmagent.New(llmagent.Config{Name: cacheTestAgent, Model: &testModel{}})),
+		Session:      sess,
+		Branch:       cacheTestBranch,
+		InvocationID: "current",
+	})
+
+	req := &model.LLMRequest{}
+	flow := &llminternal.Flow{}
+	for ev, err := range llminternal.CompactionRequestProcessor(ictx, req, flow) {
+		if ev != nil || err != nil {
+			t.Fatalf("CompactionRequestProcessor yielded (%v, %v), want nothing", ev, err)
+		}
+	}
+	for ev, err := range llminternal.ContentsRequestProcessor(ictx, req, flow) {
+		if ev != nil || err != nil {
+			t.Fatalf("ContentsRequestProcessor yielded (%v, %v), want nothing", ev, err)
+		}
+	}
+	for ev, err := range llminternal.ContextCacheRequestProcessor(ictx, req, flow) {
+		if ev != nil || err != nil {
+			t.Fatalf("ContextCacheRequestProcessor yielded (%v, %v), want nothing", ev, err)
+		}
+	}
+
+	wantContents := []*genai.Content{
+		genai.NewContentFromText("Summary of inv1.", genai.RoleModel),
+		genai.NewContentFromText("q2", genai.RoleUser),
+		genai.NewContentFromText("a2", genai.RoleModel),
+		genai.NewContentFromText("q3", genai.RoleUser),
+	}
+	if diff := cmp.Diff(wantContents, req.Contents); diff != "" {
+		t.Errorf("Contents mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(cacheCfg, req.CacheConfig); diff != "" {
+		t.Errorf("CacheConfig mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(activeCache(2), req.CacheMetadata); diff != "" {
+		t.Errorf("CacheMetadata mismatch (-want +got):\n%s", diff)
+	}
+	if req.PreviousPromptTokenCount != 5000 {
+		t.Errorf("PreviousPromptTokenCount = %d, want 5000", req.PreviousPromptTokenCount)
+	}
+}
+
+func TestContextCacheConfigFromContext(t *testing.T) {
+	cfg := &model.ContextCacheConfig{
+		CacheIntervals: 7,
+		TTL:            240 * time.Second,
+		MinTokens:      512,
+	}
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		want *model.ContextCacheConfig
+	}{
+		{
+			name: "nil context",
+			ctx:  nil,
+			want: nil,
+		},
+		{
+			name: "bare context",
+			ctx:  t.Context(),
+			want: nil,
+		},
+		{
+			name: "attached config",
+			ctx:  llminternal.WithContextCacheConfig(t.Context(), cfg),
+			want: &model.ContextCacheConfig{
+				CacheIntervals: 7,
+				TTL:            240 * time.Second,
+				MinTokens:      512,
+			},
+		},
+		{
+			name: "inner nil override",
+			ctx:  llminternal.WithContextCacheConfig(llminternal.WithContextCacheConfig(t.Context(), cfg), nil),
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := llminternal.ContextCacheConfigFromContext(tt.ctx)
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ContextCacheConfigFromContext() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

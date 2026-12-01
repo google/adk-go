@@ -231,6 +231,9 @@ type AfterRunCallback func(agent.InvocationContext)
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
+// Callbacks may be invoked concurrently across runs and within a single run
+// when parallel sub-agents or parallel tool calls execute nested agent tools,
+// so implementations must be safe for concurrent use.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
 
 // pluginLister decouples package plugin from internal/plugininternal to avoid

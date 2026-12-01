@@ -16,8 +16,10 @@ package utils
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 )
 
@@ -364,6 +366,297 @@ func TestValidateOutputSchema(t *testing.T) {
 			}
 			if !tt.wantErr && !reflect.DeepEqual(gotOutput, tt.wantOutput) {
 				t.Errorf("ValidateOutputSchema() = %v, want %v", gotOutput, tt.wantOutput)
+			}
+		})
+	}
+}
+
+func TestValidateOutputSchemaValue(t *testing.T) {
+	tests := []struct {
+		name           string
+		output         string
+		schema         *genai.Schema
+		want           any
+		wantErrSubstr  string
+		forbidInErrStr string
+	}{
+		{
+			name:   "typeless_object_with_properties",
+			output: `{"k": "v"}`,
+			schema: &genai.Schema{
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+				Required: []string{"k"},
+			},
+			want: map[string]any{"k": "v"},
+		},
+		{
+			name:   "typeless_object_with_required_only_missing_key",
+			output: `{}`,
+			schema: &genai.Schema{
+				Required: []string{"k"},
+			},
+			wantErrSubstr: `"output" args does not contain required key`,
+		},
+		{
+			name:   "typeless_object_array_mismatch",
+			output: `[1, 2]`,
+			schema: &genai.Schema{
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+			},
+			wantErrSubstr: "output type mismatch",
+		},
+		{
+			name:   "typeless_nullable_object_null_accepted",
+			output: "null",
+			schema: &genai.Schema{
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+				Nullable: new(true),
+			},
+			want: nil,
+		},
+		{
+			name:   "array_of_objects",
+			output: `[{"item": "a"}, {"item": "b"}]`,
+			schema: &genai.Schema{
+				Type: genai.TypeArray,
+				Items: &genai.Schema{
+					Type: genai.TypeObject,
+					Properties: map[string]*genai.Schema{
+						"item": {Type: genai.TypeString},
+					},
+					Required: []string{"item"},
+				},
+			},
+			want: []any{
+				map[string]any{"item": "a"},
+				map[string]any{"item": "b"},
+			},
+		},
+		{
+			name:   "empty_array",
+			output: "[]",
+			schema: &genai.Schema{
+				Type:  genai.TypeArray,
+				Items: &genai.Schema{Type: genai.TypeString},
+			},
+			want: []any{},
+		},
+		{
+			name:   "scalar_string",
+			output: `"hello"`,
+			schema: &genai.Schema{Type: genai.TypeString},
+			want:   "hello",
+		},
+		{
+			name:   "scalar_integer",
+			output: "42",
+			schema: &genai.Schema{Type: genai.TypeInteger},
+			want:   float64(42),
+		},
+		{
+			name:   "scalar_number",
+			output: "3.5",
+			schema: &genai.Schema{Type: genai.TypeNumber},
+			want:   float64(3.5),
+		},
+		{
+			name:   "scalar_boolean",
+			output: "true",
+			schema: &genai.Schema{Type: genai.TypeBoolean},
+			want:   true,
+		},
+		{
+			name:   "explicit_object_nullable_null_accepted",
+			output: "null",
+			schema: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+				Nullable: new(true),
+			},
+			want: nil,
+		},
+		{
+			name:   "non_nullable_null_rejected",
+			output: "null",
+			schema: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+			},
+			wantErrSubstr: "output type mismatch",
+		},
+		{
+			name:          "nil_schema",
+			output:        `{}`,
+			schema:        nil,
+			wantErrSubstr: "schema cannot be nil",
+		},
+		{
+			name:          "empty_output_invalid_json",
+			output:        "",
+			schema:        &genai.Schema{Type: genai.TypeString},
+			wantErrSubstr: "failed to parse output JSON",
+		},
+		{
+			name:   "array_item_mismatch",
+			output: `["ok", 9]`,
+			schema: &genai.Schema{
+				Type:  genai.TypeArray,
+				Items: &genai.Schema{Type: genai.TypeString},
+			},
+			wantErrSubstr: "output type mismatch",
+		},
+		{
+			name:          "array_missing_items",
+			output:        `[]`,
+			schema:        &genai.Schema{Type: genai.TypeArray},
+			wantErrSubstr: "array schema missing items definition",
+		},
+		{
+			name:          "empty_schema_unsupported_type",
+			output:        `{}`,
+			schema:        &genai.Schema{},
+			wantErrSubstr: "unsupported type",
+		},
+		{
+			name:           "root_scalar_mismatch_omits_payload",
+			output:         `"TOP_SECRET_TEXT"`,
+			schema:         &genai.Schema{Type: genai.TypeInteger},
+			wantErrSubstr:  "output type mismatch, expected schema type INTEGER, got value of type string",
+			forbidInErrStr: "TOP_SECRET_TEXT",
+		},
+		{
+			name:   "object_property_mismatch_omits_payload",
+			output: `{"k": "TOP_SECRET_TEXT"}`,
+			schema: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeInteger},
+				},
+			},
+			wantErrSubstr:  "type mismatch, expected schema type INTEGER, got value of type string",
+			forbidInErrStr: "TOP_SECRET_TEXT",
+		},
+		{
+			name:   "array_of_objects_property_mismatch_omits_payload",
+			output: `[{"k": "TOP_SECRET_TEXT"}]`,
+			schema: &genai.Schema{
+				Type: genai.TypeArray,
+				Items: &genai.Schema{
+					Type: genai.TypeObject,
+					Properties: map[string]*genai.Schema{
+						"k": {Type: genai.TypeInteger},
+					},
+				},
+			},
+			wantErrSubstr:  "array item 0:",
+			forbidInErrStr: "TOP_SECRET_TEXT",
+		},
+		{
+			name:   "fenced_json_object_with_lang",
+			output: "```json\n{\"k\": \"v\"}\n```",
+			schema: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+				Required: []string{"k"},
+			},
+			want: map[string]any{"k": "v"},
+		},
+		{
+			name:   "fenced_json_array_without_lang",
+			output: "```\n[\"a\", \"b\"]\n```",
+			schema: &genai.Schema{
+				Type:  genai.TypeArray,
+				Items: &genai.Schema{Type: genai.TypeString},
+			},
+			want: []any{"a", "b"},
+		},
+		{
+			name:   "fenced_json_with_surrounding_whitespace_and_crlf",
+			output: "  \r\n```JSON  \r\n{\"k\": \"v\"}\r\n```  \n",
+			schema: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"k": {Type: genai.TypeString},
+				},
+			},
+			want: map[string]any{"k": "v"},
+		},
+		{
+			name:          "unclosed_fence_rejected",
+			output:        "```json\n{\"k\": \"v\"}",
+			schema:        &genai.Schema{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"k": {Type: genai.TypeString}}},
+			wantErrSubstr: "failed to parse output JSON",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var before *genai.Schema
+			if tt.schema != nil {
+				cp := *tt.schema
+				if tt.schema.Nullable != nil {
+					n := *tt.schema.Nullable
+					cp.Nullable = &n
+				}
+				if tt.schema.Properties != nil {
+					cp.Properties = make(map[string]*genai.Schema, len(tt.schema.Properties))
+					for k, v := range tt.schema.Properties {
+						if v != nil {
+							vcp := *v
+							cp.Properties[k] = &vcp
+						} else {
+							cp.Properties[k] = nil
+						}
+					}
+				}
+				if tt.schema.Required != nil {
+					cp.Required = append([]string(nil), tt.schema.Required...)
+				}
+				if tt.schema.Items != nil {
+					icp := *tt.schema.Items
+					cp.Items = &icp
+				}
+				before = &cp
+			}
+
+			got, err := ValidateOutputSchemaValue(tt.output, tt.schema)
+			if diff := cmp.Diff(before, tt.schema); diff != "" {
+				t.Errorf("ValidateOutputSchemaValue() mutated input schema (-before +after):\n%s", diff)
+			}
+
+			if tt.wantErrSubstr != "" {
+				if err == nil {
+					t.Fatalf("ValidateOutputSchemaValue() error = nil, want error containing %q", tt.wantErrSubstr)
+				}
+				if got != nil {
+					t.Errorf("ValidateOutputSchemaValue() = %#v, want nil on error", got)
+				}
+				if !strings.Contains(err.Error(), tt.wantErrSubstr) {
+					t.Errorf("ValidateOutputSchemaValue() error = %q, want substring %q", err.Error(), tt.wantErrSubstr)
+				}
+				if tt.forbidInErrStr != "" && strings.Contains(err.Error(), tt.forbidInErrStr) {
+					t.Errorf("ValidateOutputSchemaValue() error leaked forbidden text %q", tt.forbidInErrStr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("ValidateOutputSchemaValue() unexpected error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("ValidateOutputSchemaValue() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
