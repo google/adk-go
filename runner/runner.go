@@ -1363,6 +1363,9 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				record := event.Actions.Compaction
 				modifiedEvent, pluginErr := r.pluginManager.RunOnEventCallback(iCtx, event)
 				if pluginErr != nil {
+					if isTransferEv {
+						liveSess.markTransferEventCommitted(transferEvID, false)
+					}
 					if !yield(nil, pluginErr) {
 						return
 					}

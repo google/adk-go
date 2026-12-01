@@ -1102,66 +1102,48 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		lastConnWasBrief := false
 		var lastErr error
 		isReconnect := false
-		proactiveReconnect := false
-		var (
-			connectedAt time.Time
-			goAwayAt    time.Time
-		)
+		var connectedAt time.Time
 
 		for {
 			if isReconnect {
-				if proactiveReconnect {
-					if clientClosed() || tornDown(ctx, sess) {
-						if err := ctx.Err(); err != nil {
-							sess.setFinalError(err)
-						}
-						return
+				if clientClosed() {
+					if lastErr != nil && !isNormalClose(lastErr) {
+						sess.setFinalError(lastErr)
 					}
-					proactiveReconnect = false
-					if goAwayAt.Sub(connectedAt) >= policy.healthyUptime {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
-					}
-				} else {
-					if clientClosed() {
-						if lastErr != nil && !isNormalClose(lastErr) {
-							sess.setFinalError(lastErr)
-						}
-						return
-					}
-					reconnectAttempts++
-					if lastConnWasBrief {
-						shortLivedReconnects++
-					}
-					if reconnectAttempts > policy.maxAttempts {
-						sess.setFinalError(liveReconnectGaveUpError(
-							fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
-						return
-					}
-					if shortLivedReconnects > policy.maxTotal {
-						sess.setFinalError(liveReconnectGaveUpError(
-							fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
-						return
-					}
-					sleepDuration := policy.jittered(currentBackoff)
-					currentBackoff = policy.nextBackoff(currentBackoff)
+					return
+				}
+				reconnectAttempts++
+				if lastConnWasBrief {
+					shortLivedReconnects++
+				}
+				if reconnectAttempts > policy.maxAttempts {
+					sess.setFinalError(liveReconnectGaveUpError(
+						fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
+					return
+				}
+				if shortLivedReconnects > policy.maxTotal {
+					sess.setFinalError(liveReconnectGaveUpError(
+						fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
+					return
+				}
+				sleepDuration := policy.jittered(currentBackoff)
+				currentBackoff = policy.nextBackoff(currentBackoff)
 
-					if !tornDown(ctx, sess) {
-						log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-							reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
+				if !tornDown(ctx, sess) {
+					log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
+						reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
+				}
+				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
+					if err := ctx.Err(); err != nil {
+						sess.setFinalError(err)
 					}
-					if !waitBeforeReconnect(ctx, sess, sleepDuration) {
-						if err := ctx.Err(); err != nil {
-							sess.setFinalError(err)
-						}
-						return
+					return
+				}
+				if clientClosed() {
+					if lastErr != nil && !isNormalClose(lastErr) {
+						sess.setFinalError(lastErr)
 					}
-					if clientClosed() {
-						if lastErr != nil && !isNormalClose(lastErr) {
-							sess.setFinalError(lastErr)
-						}
-						return
-					}
+					return
 				}
 			}
 			handle := activeHandle()
@@ -1216,7 +1198,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
 				if isReconnect {
-					proactiveReconnect = false
 					lastErr = err
 					lastConnWasBrief = true
 					continue
@@ -1254,6 +1235,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 
 			eventsChan := make(chan *session.Event, 16)
 			errChan := make(chan liveConnError)
+			var goAwayAt time.Time
 
 			if len(nreq.Contents) > 0 && handle == "" {
 				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
@@ -1290,6 +1272,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						ev.Author = liveEventAuthor(ctx, resp)
 						ev.Branch = ctx.Branch()
 						ev.LLMResponse = *resp
+						if resp.GoAway != nil {
+							goAwayAt = time.Now()
+						}
 						select {
 						case eventsChan <- ev:
 							if resp.GoAway != nil {
@@ -1624,8 +1609,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			reconnect := false
 			handleModelEvent := func(ev *session.Event) bool {
 				if ev.LLMResponse.GoAway != nil {
-					proactiveReconnect = true
-					goAwayAt = time.Now()
+					lastErr = nil
+					lastConnWasBrief = goAwayAt.Sub(connectedAt) < policy.healthyUptime
+					if !lastConnWasBrief {
+						reconnectAttempts = 0
+						currentBackoff = policy.initialBackoff
+					}
 					reconnect = true
 					return true
 				}
@@ -1820,10 +1809,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				eventCase := eventsChan
 				var inputCase chan agent.LiveRequest
 				var inputReq agent.LiveRequest
+				var senderDoneCase <-chan struct{}
 				if pendingSend != nil {
 					inputCase = sess.inputCh
 					inputReq = agent.LiveRequest{Content: pendingSend}
 					eventCase = nil
+					senderDoneCase = senderDone
 				}
 				select {
 				case ev := <-eventCase:
@@ -1832,10 +1823,13 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					}
 				case inputCase <- inputReq:
 					pendingSend = nil
-					if pendingStartGate != nil {
-						pendingStartGate()
-						pendingStartGate = nil
+					releasePendingStartGate()
+					if !drainReadyEvents() {
+						return
 					}
+				case <-senderDoneCase:
+					pendingSend = nil
+					releasePendingStartGate()
 					if !drainReadyEvents() {
 						return
 					}
@@ -1856,7 +1850,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					hasHandle := activeHandle() != ""
 					if !ce.fatal && !clientClosed() && (isResumable(ce.err) || (hasHandle && isResumableWithHandle(ce.err))) {
 						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-						proactiveReconnect = false
 						lastErr = ce.err
 						lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
 						if !lastConnWasBrief {

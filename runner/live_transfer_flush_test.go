@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
 )
@@ -225,5 +228,158 @@ func TestRunner_RunLive_HeldEventPersistFailureDoesNotCommitTransfer(t *testing.
 	}
 	if len(streamErrs) != 1 || !errors.Is(streamErrs[0], errCallAppend) {
 		t.Errorf("stream errors = %v, want exactly one wrapping %v", streamErrs, errCallAppend)
+	}
+}
+
+type transferTestLiveConn struct {
+	closedCh chan struct{}
+	closed   atomic.Bool
+	recvFn   func(ctx context.Context) (*model.LLMResponse, error)
+}
+
+func (c *transferTestLiveConn) SendHistory(context.Context, []*genai.Content) error { return nil }
+func (c *transferTestLiveConn) SendContent(context.Context, *genai.Content, bool) error {
+	return nil
+}
+func (c *transferTestLiveConn) SendRealtime(context.Context, any) error  { return nil }
+func (c *transferTestLiveConn) SendAudioStreamEnd(context.Context) error { return nil }
+func (c *transferTestLiveConn) SendContextUpdate(context.Context, model.LiveContextUpdate) error {
+	return nil
+}
+
+func (c *transferTestLiveConn) Recv(ctx context.Context) (*model.LLMResponse, error) {
+	if c.recvFn != nil {
+		return c.recvFn(ctx)
+	}
+	select {
+	case <-c.closedCh:
+		return nil, model.ErrLiveConnectionClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *transferTestLiveConn) Close() error {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.closedCh)
+	}
+	return nil
+}
+
+type transferTestLiveModel struct {
+	name      string
+	connectFn func(ctx context.Context, req *model.LLMRequest) (model.LiveConnection, error)
+}
+
+func (*transferTestLiveModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (m *transferTestLiveModel) Name() string                   { return m.name }
+func (*transferTestLiveModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(func(*model.LLMResponse, error) bool) {}
+}
+
+func (m *transferTestLiveModel) Connect(ctx context.Context, req *model.LLMRequest) (model.LiveConnection, error) {
+	return m.connectFn(ctx, req)
+}
+
+func TestRunner_RunLive_PluginErrorOnTransferDoesNotCommit(t *testing.T) {
+	const appName, userID, sessionID = "testApp", "testUser", "testSessionPluginTransferErr"
+	svc := session.InMemoryService()
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: appName, UserID: userID, SessionID: sessionID}); err != nil {
+		t.Fatal(err)
+	}
+
+	var helperDials atomic.Int32
+	helperModel := &transferTestLiveModel{
+		name: "helper-live",
+		connectFn: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+			helperDials.Add(1)
+			return &transferTestLiveConn{closedCh: make(chan struct{})}, nil
+		},
+	}
+	rootModel := &transferTestLiveModel{
+		name: "root-live",
+		connectFn: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+			var sent atomic.Bool
+			conn := &transferTestLiveConn{closedCh: make(chan struct{})}
+			conn.recvFn = func(ctx context.Context) (*model.LLMResponse, error) {
+				if sent.CompareAndSwap(false, true) {
+					return &model.LLMResponse{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{{
+								FunctionCall: &genai.FunctionCall{
+									ID:   "t1",
+									Name: "transfer_to_agent",
+									Args: map[string]any{"agent_name": "helper"},
+								},
+							}},
+						},
+					}, nil
+				}
+				select {
+				case <-conn.closedCh:
+					return nil, model.ErrLiveConnectionClosed
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return conn, nil
+		},
+	}
+
+	helper := must(llmagent.New(llmagent.Config{Name: "helper", Model: helperModel}))
+	root := must(llmagent.New(llmagent.Config{Name: "root", Model: rootModel, SubAgents: []agent.Agent{helper}}))
+
+	errPlugin := errors.New("plugin rejected transfer")
+	p, err := plugin.New(plugin.Config{
+		Name: "reject_transfer",
+		OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+			if ev.Actions.TransferToAgent != "" {
+				return nil, errPlugin
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := New(Config{
+		AppName:        appName,
+		Agent:          root,
+		SessionService: svc,
+		PluginConfig:   PluginConfig{Plugins: []*plugin.Plugin{p}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	sess, stream, err := r.RunLive(ctx, userID, sessionID, agent.LiveRunConfig{})
+	if err != nil {
+		t.Fatalf("RunLive() error = %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	var streamErrs []error
+	for _, err := range stream {
+		if err != nil {
+			streamErrs = append(streamErrs, err)
+		}
+	}
+
+	if ctx.Err() != nil {
+		t.Fatalf("stream hung until context deadline: %v", ctx.Err())
+	}
+	if len(streamErrs) != 1 || !errors.Is(streamErrs[0], errPlugin) {
+		t.Errorf("stream errors = %v, want [%v]", streamErrs, errPlugin)
+	}
+	if got := helperDials.Load(); got != 0 {
+		t.Errorf("helper dials = %d, want 0 after rejected transfer", got)
+	}
+	want := []string{"call:transfer_to_agent"}
+	if diff := cmp.Diff(want, persistedLabels(t, svc, sessionID)); diff != "" {
+		t.Errorf("persisted events mismatch (-want +got):\n%s", diff)
 	}
 }
