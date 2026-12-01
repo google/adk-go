@@ -12,7 +12,9 @@ asynchronously to BigQuery through the BigQuery Storage Write API.
 
 This package lives in its own Go module
 (`google.golang.org/adk/plugin/agentanalytics`) so BigQuery and Apache Arrow
-dependencies remain opt-in for `google.golang.org/adk/v2` users.
+dependencies remain opt-in for `google.golang.org/adk/v2` users; the module
+also declares `cloud.google.com/go/storage` directly for optional Cloud
+Storage payload offloading.
 
 ## Requirements and Installation
 
@@ -251,13 +253,18 @@ recorded in the `adk_schema_version` table label, while per-row
 as `adk-python`'s BigQuery Agent Analytics plugin so Go and Python agents can
 share one events table. Key cross-language details to note:
 
-- **OpenTelemetry invocation `parent_span_id` linkage:** When a run starts
-  inside an active OpenTelemetry span (for example, with an active
-  `TracerProvider`), invocation-span rows inherit that `trace_id` and link
-  `parent_span_id` to the enclosing OpenTelemetry span so separate invocations
-  sharing one request span stay distinct. Because that enclosing span has no
-  row in the BigQuery table, SQL root-row queries should not rely solely on
-  `parent_span_id IS NULL`.
+- **OpenTelemetry invocation `parent_span_id` linkage:** When a run's callbacks
+  start inside an active span from a configured OpenTelemetry `TracerProvider`
+  (either a caller span or a runner-opened span), invocation-span rows inherit
+  that `trace_id` and link `parent_span_id` to the enclosing OpenTelemetry span
+  so separate invocations sharing one request span stay distinct. Because that
+  enclosing span has no row in the BigQuery table, SQL root-row queries should
+  not rely solely on `parent_span_id IS NULL`. In addition, upgrading
+  `google.golang.org/adk/v2` past `v2.8.0` (#1898, queued for `v2.9.0`) with
+  tracing configured causes `workflowagent.New` roots, legacy-schema
+  (`otel_semconv_1_36`) runs, and `RunLive` to link invocation `parent_span_id`
+  to the runner's enclosing span (instead of `NULL` or a caller span), so SQL
+  queries filtering on `parent_span_id IS NULL` should be updated when upgrading.
 - **Full behavioral-differences reference:** See [doc.go](doc.go) (also
   rendered on
   [pkg.go.dev](https://pkg.go.dev/google.golang.org/adk/plugin/agentanalytics))
