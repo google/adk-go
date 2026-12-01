@@ -3494,11 +3494,11 @@ type invocationTrace struct {
 	// set, so callers can skip walking ctx for a parent map before taking mu.
 	ancestryFromContextAtomic atomic.Bool
 	// adoptedTraceID holds the trace ID of the first OpenTelemetry span that a
-	// callback of the invocation ran in, when the invocation's own traceID was
-	// not taken from a span: ADK opens its first span after the callbacks that
-	// precede the agents, so the trace is only known from then on. Rows of
-	// callbacks that run in no span use it. Eviction reads it without holding
-	// mu.
+	// callback of the invocation ran in when no OpenTelemetry span was active
+	// at invocation start (for example, when neither the caller nor the runner
+	// opened a span before plugin callbacks). Later callbacks that run in no
+	// span adopt this trace ID once an agent or model span establishes one.
+	// Eviction reads it without holding mu.
 	adoptedTraceID atomic.Value
 
 	// traceID, rootSpanID and rootParentSpanID are initialized before inv is
@@ -3726,16 +3726,18 @@ func newInvocationTraceWithKnownSpanAndUUID(sc trace.SpanContext, traceID, spanI
 		unrecoveredErrors: map[string]recordedError{},
 		newUUID:           newUUID,
 	}
-	// Continue the caller's OpenTelemetry trace, if any, with an invocation
-	// span that is a child of the caller's span. adk-python reuses the ambient
-	// span ID as the invocation span ID, but ADK Go's runner opens no
-	// per-invocation OpenTelemetry span before it invokes plugin callbacks,
-	// so a caller's long-lived request or server span would be reused as the
-	// span_id of every invocation that it serves. A child invocation span
-	// keeps the span trees of those invocations apart.
+	// Continue the OpenTelemetry trace of the span that the invocation starts
+	// in, if any (the runner's invocation span when it opens one, otherwise
+	// the caller's), with an invocation span that is a child of that span.
+	// adk-python reuses the ambient span ID as the invocation span ID; when
+	// the runner does not open its own invocation span, reusing the caller's
+	// long-lived request or server span would give every invocation it serves
+	// the same span_id. A child invocation span keeps the span trees of those
+	// invocations apart.
 	//
-	// Apart from the parent_span_id of the invocation span, which is the
-	// caller's span ID when the invocation starts in a span, only the trace
+	// Apart from the parent_span_id of the invocation span, which is the ID of
+	// the span that the invocation starts in (the runner's invocation span
+	// when it opens one, and the caller's span otherwise), only the trace
 	// ID follows OpenTelemetry (see rowSpan), so that the rows keep joining
 	// the spans that ADK records for the same run. The other span_id and
 	// parent_span_id columns are the plugin's own execution tree, as in
@@ -3856,17 +3858,18 @@ func (inv *invocationTrace) rowSpan(rec *spanRecord, latency map[string]any, amb
 // callback runs in the OpenTelemetry span of the trace ambient, or in no span
 // if ambient is empty.
 //
-// The runner opens no span before the callbacks that precede the agents, and
-// ADK's own spans start with the agents', so the invocation has a trace ID of
-// its own until a callback runs in a span. The trace of the first such span
-// is adopted then, unless the caller's span already gave the invocation its
-// trace: the rows of callbacks that run in no span, such as the session
-// events and the end of the invocation, join the trace of the spans around
-// them instead of a trace that has no other span. Rows written earlier keep
-// the trace ID of their time, so when no span is active as the invocation
-// starts, USER_MESSAGE_RECEIVED and INVOCATION_STARTING are on another trace
-// than the rows after them. adk-python keeps every row of an invocation on
-// one trace instead.
+// An invocation that starts in a span (the runner's invocation span when it
+// opens one, otherwise the caller's) takes its trace ID from that span. One
+// that starts in no span, because neither the caller nor the runner opened a
+// span before plugin callbacks, has a trace ID of its own until a callback
+// runs in a span (for example, when ADK opens an agent span). The trace of
+// the first such span is adopted then: the rows of
+// callbacks that run in no span, such as the session events and the end of
+// the invocation, join the trace of the spans around them instead of a trace
+// that has no other span. Rows written earlier keep the trace ID of their
+// time, so USER_MESSAGE_RECEIVED and INVOCATION_STARTING are then on another
+// trace than the rows after them. adk-python keeps every row of an invocation
+// on one trace instead.
 func (inv *invocationTrace) rowTraceID(ambient string) string {
 	if ambient == "" {
 		return inv.currentTraceID()
