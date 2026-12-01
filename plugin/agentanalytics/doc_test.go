@@ -494,11 +494,11 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 			traceHex := runnerSpan.SpanContext.TraceID().String()
 			runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
 
-			invocation := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
-			agent := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
-			modelCall := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
+			invocationSpan := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
+			agentSpan := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
+			llmSpan := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
 			pluginSpans := map[string]bool{}
-			for _, s := range []string{invocation.span, agent.span, modelCall.span} {
+			for _, s := range []string{invocationSpan.span, agentSpan.span, llmSpan.span} {
 				if !spanIDPattern.MatchString(s) || otelSpanIDs[s] {
 					t.Errorf("span_id %q: want 16 hex digits of a span of the plugin's own tree, not an OpenTelemetry span", s)
 				}
@@ -508,10 +508,10 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 				t.Errorf("the invocation, agent and model call have %d distinct spans, want 3", len(pluginSpans))
 			}
 
-			inInvocation := tracePlace{trace: traceHex, span: invocation.span, parent: runnerSpanHex}
-			inAgent := tracePlace{trace: traceHex, span: agent.span, parent: invocation.span}
-			inModelCall := tracePlace{trace: traceHex, span: modelCall.span, parent: agent.span}
-			for _, want := range []struct {
+			inInvocation := tracePlace{trace: traceHex, span: invocationSpan.span, parent: runnerSpanHex}
+			inAgent := tracePlace{trace: traceHex, span: agentSpan.span, parent: invocationSpan.span}
+			inModelCall := tracePlace{trace: traceHex, span: llmSpan.span, parent: agentSpan.span}
+			places := []struct {
 				eventType string
 				place     tracePlace
 			}{
@@ -519,10 +519,15 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 				{EventInvocationStarting, inInvocation},
 				{EventInvocationCompleted, inInvocation},
 				{EventAgentStarting, inAgent},
+				{EventAgentResponse, inAgent},
 				{EventAgentCompleted, inAgent},
 				{EventLLMRequest, inModelCall},
 				{EventLLMResponse, inModelCall},
-			} {
+			}
+			if len(rows) != len(places) {
+				t.Errorf("got %d rows (%v), want %d", len(rows), eventTypes(rows), len(places))
+			}
+			for _, want := range places {
 				if got := placeOf(onlyRowOfType(t, rows, want.eventType)); got != want.place {
 					t.Errorf("%s row is at %+v, want %+v", want.eventType, got, want.place)
 				}

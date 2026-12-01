@@ -120,11 +120,12 @@
 //     [Config.PayloadColumnDenylist]) before deploying a release that adds
 //     them: until then every append fails and its rows are dropped.
 //   - Keeps the event_type value of each exported Event constant (such as
-//     [EventLLMRequest]) and what a row of that type records. A minor release
-//     may add event types and add keys to the JSON payloads (content,
-//     attributes, latency_ms, content_parts.part_attributes, and
-//     content_parts.object_ref.details), so queries should ignore event types
-//     and keys that they do not recognize.
+//     [EventLLMRequest]) and what a row of that type records; a bug fix may
+//     still change rows that did not record what the documentation specifies
+//     (noted in release notes). A minor release may add event types and add
+//     keys to the JSON payloads (content, attributes, latency_ms,
+//     content_parts.part_attributes, and content_parts.object_ref.details), so
+//     queries should ignore event types and keys that they do not recognize.
 //   - Keeps the names of the views that [Config.ViewDefinitions] and
 //     [Config.EvalViewDefinitions] return, and their output columns; minor
 //     releases may add views or output columns. Creating the views replaces
