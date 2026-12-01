@@ -3494,12 +3494,11 @@ type invocationTrace struct {
 	// set, so callers can skip walking ctx for a parent map before taking mu.
 	ancestryFromContextAtomic atomic.Bool
 	// adoptedTraceID holds the trace ID of the first OpenTelemetry span that a
-	// callback of the invocation ran in, when no OpenTelemetry span was active
-	// at invocation start (for example, workflowagent.New, legacy-schema, or
-	// RunLive runs in ADK Go v2.8.0 without a caller span, or non-runner
-	// callers). In those runs ADK opens its first span only when agents run, so
-	// the trace is not known until then; later callbacks that run in no span
-	// adopt it. Eviction reads it without holding mu.
+	// callback of the invocation ran in when no OpenTelemetry span was active
+	// at invocation start (for example, when neither the caller nor the runner
+	// opened a span before plugin callbacks). Later callbacks that run in no
+	// span adopt this trace ID once an agent or model span establishes one.
+	// Eviction reads it without holding mu.
 	adoptedTraceID atomic.Value
 
 	// traceID, rootSpanID and rootParentSpanID are initialized before inv is
@@ -3728,18 +3727,13 @@ func newInvocationTraceWithKnownSpanAndUUID(sc trace.SpanContext, traceID, spanI
 		newUUID:           newUUID,
 	}
 	// Continue the OpenTelemetry trace of the span that the invocation starts
-	// in, if any, with an invocation span that is a child of that span.
-	// adk-python reuses the ambient span ID, normally its runner's invocation
-	// span, as the invocation span ID. With a TracerProvider configured, ADK
-	// Go's runner also opens an invocation span before it invokes plugin
-	// callbacks, but v2.8.0 does so only in a top-level Runner.Run with the
-	// default schema and a root agent not created by workflowagent.New
-	// (adk/v2 after v2.8.0, #1898 queued for v2.9.0, opens invoke_workflow on
-	// top-level runs in the default schema and invocation on every run in the
-	// legacy schema, for both Runner.Run and Runner.RunLive). Otherwise the
-	// ambient span is the caller's, and a caller's long-lived request or server
-	// span would be reused as the span_id of every invocation that it serves. A
-	// child invocation span keeps the span trees of those invocations apart.
+	// in, if any (the runner's invocation span when it opens one, otherwise
+	// the caller's), with an invocation span that is a child of that span.
+	// adk-python reuses the ambient span ID as the invocation span ID; when
+	// the runner does not open its own invocation span, reusing the caller's
+	// long-lived request or server span would give every invocation it serves
+	// the same span_id. A child invocation span keeps the span trees of those
+	// invocations apart.
 	//
 	// Apart from the parent_span_id of the invocation span, which is the ID of
 	// the span that the invocation starts in (the runner's invocation span
@@ -3864,13 +3858,12 @@ func (inv *invocationTrace) rowSpan(rec *spanRecord, latency map[string]any, amb
 // callback runs in the OpenTelemetry span of the trace ambient, or in no span
 // if ambient is empty.
 //
-// An invocation that starts in a span, the runner's invocation span or the
-// caller's span, takes its trace ID from that span. One that starts in no
-// span, because the caller's context has none and the runner opens no
-// invocation span (as with ADK Go v2.8.0 for roots created by
-// workflowagent.New, legacy-schema runs, and RunLive), has a trace ID of its
-// own until a callback runs in a span, since ADK's own spans start with the
-// agents'. The trace of the first such span is adopted then: the rows of
+// An invocation that starts in a span (the runner's invocation span when it
+// opens one, otherwise the caller's) takes its trace ID from that span. One
+// that starts in no span, because neither the caller nor the runner opened a
+// span before plugin callbacks, has a trace ID of its own until a callback
+// runs in a span (for example, when ADK opens an agent span). The trace of
+// the first such span is adopted then: the rows of
 // callbacks that run in no span, such as the session events and the end of
 // the invocation, join the trace of the spans around them instead of a trace
 // that has no other span. Rows written earlier keep the trace ID of their
