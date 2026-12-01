@@ -35,8 +35,9 @@ examples target `main`.
 Ensure the destination BigQuery dataset (such as `"agent_analytics"`) already
 exists -- the plugin creates the table inside that dataset, not the dataset
 itself. Construct the plugin with `NewBigQueryAgentAnalyticsPlugin`, register
-it in `runner.PluginConfig.Plugins`, and call the returned shutdown function
-(`Close`) during application shutdown so queued events are flushed before exit:
+it in `runner.PluginConfig.Plugins`, and call `Close` on the returned plugin
+(exposed as `closeAnalytics` below) during application shutdown so queued
+events are flushed before exit:
 
 ```go
 package example
@@ -262,9 +263,10 @@ share one events table. Key cross-language details to note:
   not rely solely on `parent_span_id IS NULL`. In addition, upgrading
   `google.golang.org/adk/v2` past `v2.8.0` (#1898, queued for `v2.9.0`) with
   tracing configured causes `workflowagent.New` roots, legacy-schema
-  (`otel_semconv_1_36`) runs, and `RunLive` to link invocation `parent_span_id`
-  to the runner's enclosing span (instead of `NULL` or a caller span), so SQL
-  queries filtering on `parent_span_id IS NULL` should be updated when upgrading.
+  (`otel_semconv_1_36`) runs, and `Runner.RunLive` to link invocation
+  `parent_span_id` to the runner's enclosing span (instead of `NULL` or a
+  caller span), so SQL queries filtering on `parent_span_id IS NULL` should be
+  updated when upgrading.
 - **Full behavioral-differences reference:** See [doc.go](doc.go) (also
   rendered on
   [pkg.go.dev](https://pkg.go.dev/google.golang.org/adk/plugin/agentanalytics))
