@@ -566,7 +566,8 @@ const truncationSuffixBudget = 32
 //
 // A prior summary is rendered whole when the transcript fits that way. When it
 // does not, every part, the summary included, is first rendered against the
-// per-item cap, and the summary then gets whatever room is left in the budget.
+// per-item cap, and the summary then gets nearly all the room left in the
+// budget.
 // So an ordinary part never renders longer than MaxToolContentChars, and the
 // summary never renders shorter than an ordinary part is allowed to.
 //

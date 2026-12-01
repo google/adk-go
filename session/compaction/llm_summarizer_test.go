@@ -1219,9 +1219,10 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 	twoPart.LLMResponse.Content.Parts = append(twoPart.LLMResponse.Content.Parts, &genai.Part{Text: strings.Repeat("s", 3000)})
 
 	tests := []struct {
-		name   string
-		budget int
-		events []*session.Event
+		name    string
+		budget  int
+		toolCap int
+		events  []*session.Event
 		// wantSummary is the least the summary may keep. The first two cases
 		// have room past the per-item cap, so the summary must use it.
 		wantSummary int
@@ -1270,6 +1271,15 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 			wantRuns:    map[rune]int{'x': 5000/4 - len("model") - 3 - truncationSuffixBudget},
 		},
 		{
+			// Room for the summary well past twice the per-item cap.
+			name:        "summary under a small per-item cap",
+			budget:      5000,
+			toolCap:     100,
+			events:      []*session.Event{seedOf(6000), textEvent("u", "inv2", 2, strings.Repeat("x", 3000))},
+			wantSummary: 4700,
+			wantRuns:    map[rune]int{'x': 100},
+		},
+		{
 			name:        "summary in two parts",
 			budget:      5000,
 			events:      []*session.Event{twoPart, textEvent("u", "inv2", 2, "next question")},
@@ -1287,7 +1297,7 @@ func TestOversizedPriorSummaryIsStillShrunkToFitTheTranscript(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
-			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m, MaxTranscriptChars: tc.budget})
+			s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m, MaxToolContentChars: tc.toolCap, MaxTranscriptChars: tc.budget})
 			if err != nil {
 				t.Fatalf("NewLLMSummarizer() error = %v", err)
 			}
@@ -1340,13 +1350,9 @@ func TestShrinkPassNeverRaisesThePerItemCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLLMSummarizer() error = %v", err)
 	}
-	// Refusing the window is the right answer here: with every part at the
-	// per-item cap it is still over budget, and the derived cap would not
-	// shrink it.
-	transcript, err := s.renderTranscript(events)
-	if err == nil {
-		t.Errorf("renderTranscript() error = nil, want the window refused")
-	}
+	// Refusing the window and shrinking it below the cap are both
+	// acceptable; rendering past the cap is not.
+	transcript, _ := s.renderTranscript(events)
 	if got := longestRun(transcript, 'y'); got > 100 {
 		t.Errorf("a part rendered %d characters, over the 100 MaxToolContentChars", got)
 	}

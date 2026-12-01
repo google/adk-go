@@ -70,9 +70,9 @@
 // TokenThreshold has to clear everything a prompt carries after compaction,
 // with room to spare. The count it is compared against starts from the one the
 // model last reported, so it includes the system instruction and tool
-// declarations as well as the summary and the retained tail. If those alone already exceed the
-// threshold, the prompt is over it again the moment compaction finishes, and
-// the next turn compacts again. That costs a model call every turn and never
+// declarations as well as the summary and the retained tail. If those alone
+// already exceed the threshold, the prompt is over it again the moment
+// compaction finishes, and the next turn compacts again. That costs a model call every turn and never
 // gets under the line. An agent with 5,000 tokens of instruction and tools and
 // a 1,000-token summary re-triggers at a 6,000 threshold, six times the
 // summary size.
@@ -86,8 +86,8 @@
 // which is the case the strategy is for.
 //
 // Larger summaries are not cut at [LLMSummarizerConfig.MaxToolContentChars]
-// when they are summarized again, unless the window does not fit
-// MaxTranscriptChars: anything cut there would be lost for good. Summaries
+// when they are summarized again, because anything cut there would be lost for
+// good. Only a window too large for MaxTranscriptChars cuts one. Summaries
 // around twice its 2,000-character default were measured. A custom
 // [Summarizer] that caps the previous summary it is handed reintroduces that
 // loss.
