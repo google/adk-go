@@ -1,0 +1,166 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package contextfilter provides a plugin that reduces the contents sent to
+// the model, keeping only the most recent invocations and optionally applying
+// a custom filter.
+//
+//	p, err := contextfilter.New(contextfilter.Config{NumInvocationsToKeep: 3, RemoveAmount: 1})
+//	if err != nil {
+//		return err
+//	}
+//	r, err := runner.New(runner.Config{..., PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p}}})
+//
+// It is a port of adk-python's ContextFilterPlugin
+// (src/google/adk/plugins/context_filter_plugin.py).
+//
+// EXPERIMENTAL: this package is not yet stable API. Anything here may change or
+// be removed in a later version without notice.
+package contextfilter
+
+import (
+	"errors"
+	"slices"
+
+	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/plugin"
+)
+
+// DefaultName is the plugin name used when [Config.Name] is empty.
+const DefaultName = "context_filter_plugin"
+
+// Config configures the plugin returned by [New].
+type Config struct {
+	// NumInvocationsToKeep is the number of most recent invocations to keep.
+	// An invocation starts with one or more consecutive user contents that
+	// are not function responses, and runs until the next such start, so it
+	// can hold several model turns and tool calls. Zero or a negative value
+	// disables the truncation.
+	NumInvocationsToKeep int
+
+	// RemoveAmount is the number of invocations above NumInvocationsToKeep
+	// the contents must reach before they are truncated: the truncation runs
+	// only when the contents hold at least NumInvocationsToKeep +
+	// RemoveAmount invocations, and then cuts them back to the last
+	// NumInvocationsToKeep. It must be at least 1; 1 truncates as soon as
+	// there are more invocations than kept.
+	RemoveAmount int
+
+	// CustomFilter, if set, is applied to the contents after the truncation.
+	// If it returns an error, the request's contents are left unchanged.
+	CustomFilter func(contents []*genai.Content) ([]*genai.Content, error)
+
+	// Name is the plugin name. It defaults to [DefaultName].
+	Name string
+}
+
+// New returns a plugin whose BeforeModelCallback filters the request's
+// contents as cfg describes and lets the model call proceed. It returns an
+// error if cfg.RemoveAmount is less than 1.
+//
+// If filtering fails, for example because CustomFilter returns an error, the
+// request's contents are left exactly as they were and the run continues.
+// adk-python logs such a failure; this plugin drops it, since ADK has no
+// logger for library code.
+func New(cfg Config) (*plugin.Plugin, error) {
+	if cfg.RemoveAmount < 1 {
+		return nil, errors.New("remove_amount must be at least 1")
+	}
+	name := cfg.Name
+	if name == "" {
+		name = DefaultName
+	}
+	return plugin.New(plugin.Config{
+		Name: name,
+		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			if contents, err := filter(cfg, req.Contents); err == nil {
+				req.Contents = contents
+			}
+			return nil, nil
+		},
+	})
+}
+
+func filter(cfg Config, contents []*genai.Content) ([]*genai.Content, error) {
+	if keep := cfg.NumInvocationsToKeep; keep > 0 {
+		starts := invocationStartIndices(contents)
+		if len(starts) >= keep+cfg.RemoveAmount {
+			split := adjustSplitIndex(contents, starts[len(starts)-keep])
+			contents = contents[split:]
+		}
+	}
+	if cfg.CustomFilter != nil {
+		return cfg.CustomFilter(contents)
+	}
+	return contents, nil
+}
+
+// adjustSplitIndex moves split left until no kept function response is
+// separated from its function call, and returns it. Calls and responses
+// without an ID are not paired.
+func adjustSplitIndex(contents []*genai.Content, split int) int {
+	needed := map[string]bool{}
+	for i, c := range slices.Backward(contents) {
+		if c != nil {
+			for _, p := range slices.Backward(c.Parts) {
+				if p == nil {
+					continue
+				}
+				if p.FunctionResponse != nil && p.FunctionResponse.ID != "" {
+					needed[p.FunctionResponse.ID] = true
+				}
+				if p.FunctionCall != nil && p.FunctionCall.ID != "" {
+					delete(needed, p.FunctionCall.ID)
+				}
+			}
+		}
+		if i <= split && len(needed) == 0 {
+			return i
+		}
+	}
+	return 0
+}
+
+// invocationStartIndices returns the index of the first content of each
+// invocation: the first of each run of consecutive user contents that are
+// not function responses.
+func invocationStartIndices(contents []*genai.Content) []int {
+	var starts []int
+	prevUser := false
+	for i, c := range contents {
+		user := isUserInput(c)
+		if user && !prevUser {
+			starts = append(starts, i)
+		}
+		prevUser = user
+	}
+	return starts
+}
+
+// isUserInput reports whether c is user input rather than tool output, which
+// also has the user role.
+func isUserInput(c *genai.Content) bool {
+	if c == nil || c.Role != genai.RoleUser {
+		return false
+	}
+	for _, p := range c.Parts {
+		if p != nil && p.FunctionResponse != nil {
+			return false
+		}
+	}
+	return true
+}
