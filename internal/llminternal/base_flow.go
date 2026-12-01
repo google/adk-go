@@ -1627,6 +1627,12 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 							cancelCtx: cancelCtx,
 						}
 						liveImpl, _ := liveSess.(*liveSessionImpl)
+						// The stream outlives this call, so it gets its own copy
+						// of the arguments: the before-tool callbacks' rewrites
+						// reach it, but a callback that keeps args, or an
+						// after-tool callback that edits them, never shares a
+						// map with the background goroutine.
+						streamArgs := cloneArgs(args)
 						// Registering before the after-tool callbacks run keeps a
 						// stop_streaming call from the same batch able to find
 						// this one, as it was before the callbacks ran here.
@@ -1665,7 +1671,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								}
 								cancel()
 							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
+							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
 								select {
 								case <-cancelCtx.Done():
 									return

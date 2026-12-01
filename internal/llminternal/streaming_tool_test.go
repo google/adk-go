@@ -613,6 +613,89 @@ func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *
 	}
 }
 
+// A live stream runs after handleFunctionCalls returns, so it gets its own
+// copy of the arguments. A before-tool callback that keeps args does not see
+// the tool's edits, and is not racing with them; an after-tool callback that
+// edits args does not change what the tool runs with.
+func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
+	invCtx := func(t *testing.T) agent.InvocationContext {
+		t.Helper()
+		return icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+	}
+
+	t.Run("a before-tool callback that keeps args", func(t *testing.T) {
+		sent := make(chan struct{}, 1)
+		liveSess := &mockLiveSession{sendFunc: func(agent.LiveRequest) error {
+			sent <- struct{}{}
+			return nil
+		}}
+		st := argEditingStreamTool{}
+		var kept map[string]any
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				kept = args
+				return nil, nil
+			},
+		}}
+		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
+		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
+
+		if _, err := flow.handleFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, nil, liveSess); err != nil {
+			t.Fatal(err)
+		}
+		// Read while the stream may still be running, as a plugin that
+		// records its args does; -race reports a shared map here.
+		got := kept["input_str"]
+
+		select {
+		case <-sent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming tool sent no result")
+		}
+		if got != "original" || kept["input_str"] != "original" {
+			t.Errorf("kept args input_str = %v, then %v; want original", got, kept["input_str"])
+		}
+	})
+
+	t.Run("an after-tool callback that edits args", func(t *testing.T) {
+		st := &argsCapturingStreamTool{gotArgs: make(chan any, 1)}
+		flow := &Flow{
+			BeforeToolCallbacks: []BeforeToolCallback{
+				func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+					args["added"] = "by before-tool"
+					return nil, nil
+				},
+			},
+			AfterToolCallbacks: []AfterToolCallback{
+				func(_ agent.Context, _ tool.Tool, args, _ map[string]any, _ error) (map[string]any, error) {
+					args["secret"] = "[REDACTED]"
+					return nil, nil
+				},
+			},
+		}
+		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"secret": "s3cr3t"}}
+		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
+
+		if _, err := flow.handleFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, nil, &mockLiveSession{}); err != nil {
+			t.Fatal(err)
+		}
+
+		var got any
+		select {
+		case got = <-st.gotArgs:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming tool did not run")
+		}
+		want := map[string]any{"secret": "s3cr3t", "added": "by before-tool"}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("streaming tool args mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
 // noRunTool is a tool that is neither a function tool nor a streaming one.
 type noRunTool struct{}
 
