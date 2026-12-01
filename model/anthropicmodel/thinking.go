@@ -169,16 +169,15 @@ func rewriteWrappedSchemaRefs(node any) {
 
 // supportedOutputSchemaKeywords is the set of JSON Schema keywords Claude
 // accepts in output_config.format. It is supportedSchemaKeys from
-// anthropic-sdk-go's schemautil.go plus "default" and "definitions", which
-// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations
-// lists as supported.
+// anthropic-sdk-go's schemautil.go without "oneOf", plus "default" and
+// "definitions", following
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations.
 var supportedOutputSchemaKeywords = map[string]bool{
 	"$ref":                 true,
 	"$defs":                true,
 	"definitions":          true,
 	"type":                 true,
 	"anyOf":                true,
-	"oneOf":                true,
 	"allOf":                true,
 	"description":          true,
 	"title":                true,
@@ -211,12 +210,24 @@ var supportedOutputSchemaFormats = map[string]bool{
 // moveUnsupportedSchemaKeywords removes the keywords Claude rejects in
 // output_config.format from schema and its subschemas, and appends them to
 // that schema's description as "{keyword: value, ...}" so the model still sees
-// the constraint. A format outside supportedOutputSchemaFormats and a minItems
-// other than 0 or 1 are moved the same way. This is the keyword step of
-// transformSchema in anthropic-sdk-go, with two differences: default and
-// definitions are kept, and format is checked on every type rather than only
-// on strings, since the API documents no formats for other types.
+// the constraint. A format outside supportedOutputSchemaFormats, a minItems
+// other than 0 or 1, and an items array (the tuple form) are moved the same
+// way. oneOf becomes anyOf when the schema has no anyOf, and is moved
+// otherwise. On a schema with $ref the rejected keywords are dropped without a
+// note, as anthropic-sdk-go does, so no description is added beside a
+// reference.
+//
+// This follows the keyword step of transformSchema in anthropic-sdk-go,
+// except that default and definitions are kept, supported keywords beside a
+// $ref are kept, and format and minItems are checked on every type rather
+// than only on strings and arrays.
 func moveUnsupportedSchemaKeywords(schema map[string]any) {
+	if oneOf, ok := schema["oneOf"]; ok {
+		if _, hasAnyOf := schema["anyOf"]; !hasAnyOf {
+			schema["anyOf"] = oneOf
+			delete(schema, "oneOf")
+		}
+	}
 	moved := map[string]any{}
 	for k, v := range schema {
 		if !supportedOutputSchemaKeywords[k] {
@@ -236,6 +247,10 @@ func moveUnsupportedSchemaKeywords(schema map[string]any) {
 			delete(schema, "minItems")
 		}
 	}
+	if v, ok := schema["items"].([]any); ok {
+		moved["items"] = v
+		delete(schema, "items")
+	}
 
 	// Recurse only where a keyword holds subschemas. The keys of properties and
 	// $defs are names, and enum, const and default hold values, so a nested
@@ -248,7 +263,7 @@ func moveUnsupportedSchemaKeywords(schema map[string]any) {
 			}
 		}
 	}
-	for _, k := range []string{"items", "additionalProperties", "anyOf", "oneOf", "allOf"} {
+	for _, k := range []string{"items", "additionalProperties", "anyOf", "allOf"} {
 		switch v := schema[k].(type) {
 		case map[string]any:
 			moveUnsupportedSchemaKeywords(v)
@@ -261,7 +276,7 @@ func moveUnsupportedSchemaKeywords(schema map[string]any) {
 		}
 	}
 
-	if len(moved) == 0 {
+	if _, isRef := schema["$ref"]; len(moved) == 0 || isRef {
 		return
 	}
 	parts := make([]string, 0, len(moved))

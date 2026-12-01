@@ -307,7 +307,8 @@
 //     `minimum`, `maxLength`, `nullable` or `propertyOrdering`, are removed
 //     and appended to the schema's `description` as `{keyword: value}`, as
 //     Anthropic's SDK helpers do. Claude sees them as guidance but does not
-//     enforce them.
+//     enforce them, so a `nullable` field never comes back as `null`. `oneOf`
+//     is sent as `anyOf` unless the schema already has `anyOf`.
 //   - Strict `ThinkingLevel` rejection: Setting
 //     `ThinkingConfig.ThinkingLevel` returns an error wrapping
 //     [ErrInvalidConfig] naming `ThinkingLevel`, whereas `adk-python` logs a
