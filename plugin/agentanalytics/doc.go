@@ -206,22 +206,26 @@
 //     invocations sharing a server or request span remain separate span trees,
 //     whereas adk-python reuses the ambient span's ID as the invocation span
 //     ID. When an OpenTelemetry TracerProvider is configured, ADK Go's runner
-//     opens such a span itself before any plugin callback: v2.8.0 does so only
-//     in a top-level Runner.Run with the default schema and a root agent not
-//     created by workflowagent.New (invoke_workflow), whereas starting with
-//     #1898 (released in v2.9.0) it does so in both Runner.Run and
-//     Runner.RunLive (invoke_workflow on top-level runs in the default schema,
-//     and invocation on every run in the legacy telemetry schema). Every row
-//     of such a run shares the runner span's trace_id (unless a callback's
-//     context carries a different valid ambient OpenTelemetry trace_id, which
-//     overrides trace_id for that row), and invocation-span rows name the
-//     runner span, not the caller's span (its parent), as parent_span_id;
-//     without a runner span, they name the caller's span. Because neither span has a row in the
-//     BigQuery table, root-row queries in Go cannot rely solely on
-//     parent_span_id IS NULL when tracing is active. When no span is active as
-//     a run starts, rows written before ADK opens its first agent span
-//     ([EventUserMessageReceived] and [EventInvocationStarting]) keep the
-//     plugin's initial trace_id while subsequent rows adopt ADK's trace_id.
+//     (v2.9.0+, required by this module; see #1898) opens such a span itself
+//     before any plugin callback in both Runner.Run and Runner.RunLive:
+//     invoke_workflow on top-level runs in the default schema, and invocation
+//     on every run in the legacy telemetry schema. (Earlier module releases
+//     built against ADK Go v2.8.0 opened it only in a top-level Runner.Run
+//     under the default schema with a root agent not created by
+//     workflowagent.New.) Every row of such a run shares the runner span's
+//     trace_id (unless a callback's context carries a different valid ambient
+//     OpenTelemetry trace_id, which overrides trace_id for that row), and
+//     invocation-span rows name the runner span, not the caller's span (its
+//     parent), as parent_span_id; without a runner span (for example, a nested
+//     run under the default schema), they name the caller's span. Because
+//     neither span has a row in the BigQuery table, root-row queries in Go
+//     cannot rely solely on parent_span_id IS NULL when tracing is active.
+//     When an invocation starts with no active span in its callback context
+//     (for example, a nested default-schema run without a caller span, or
+//     callbacks driven outside ADK's runner), rows written before a callback
+//     runs in an OpenTelemetry span keep the plugin's initial trace_id while
+//     subsequent spanless rows adopt the trace_id of the first spanned
+//     callback.
 //     (Pinned by TestTraceManager_AmbientOTelTraceIDInherited and
 //     TestTraceManager_AdoptFirstAgentOTelSpanWhenCallerHasNoSpan in
 //     trace_manager_test.go, TestAttributes_OptionalSections in
