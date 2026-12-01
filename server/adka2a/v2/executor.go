@@ -135,15 +135,15 @@ type ExecutorConfig struct {
 	// If not provided, the default behavior is to log the failure cause, if any.
 	A2AExecutionCleanupCallback A2AExecutionCleanupCallback
 
-	// ExposeErrorDetails controls whether raw error details from a failed agent run
-	// are sent to the peer in the final failed task status message.
-	// When false (the default), a generic message ("agent run failed") is sent to
-	// avoid exposing internal details across trust domains. The original error is
-	// logged server-side and passed to AfterExecuteCallback.
+	// ExposeErrorDetails controls whether the final failed task status message
+	// includes details from execution errors and relayed A2A failures.
+	// When false (the default), the peer receives "agent run failed", the executor
+	// logs a warning, and AfterExecuteCallback receives the original error.
+	// Local model error responses include their details regardless of this setting.
 	//
-	// Note that this only applies to task status updates. Errors yielded directly by
-	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered
-	// as transport-level JSON-RPC errors; use [a2asrv.NewErrorSanitizer] to sanitize those.
+	// Errors yielded directly by Execute, such as a failing RunnerProvider or
+	// BeforeExecuteCallback, are delivered as transport-level JSON-RPC errors.
+	// Use [a2asrv.NewErrorSanitizer] to sanitize those errors.
 	ExposeErrorDetails bool
 }
 
@@ -408,6 +408,9 @@ func (e *Executor) process(ctx ExecutorContext, r Runner, processor *eventProces
 	}
 
 	finalStatus := processor.makeFinalStatusUpdate()
+	if processor.failedDetailsRedacted {
+		log.Warn(ctx, "agent run failed")
+	}
 	e.writeFinalTaskStatus(ctx, yield, processor.makeFinalArtifactUpdate(), finalStatus, processor.failedCause)
 }
 

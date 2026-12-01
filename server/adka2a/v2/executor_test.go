@@ -15,9 +15,11 @@
 package adka2a
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"iter"
+	"log/slog"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
@@ -436,6 +439,9 @@ func TestExecutor_Callbacks(t *testing.T) {
 				return fmt.Errorf("fail!")
 			},
 			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				if err == nil || err.Error() != "fail!" {
+					return fmt.Errorf("AfterExecuteCallback did not receive the original error")
+				}
 				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("bar"))
 				return nil
 			},
@@ -465,6 +471,9 @@ func TestExecutor_Callbacks(t *testing.T) {
 			name:               "intercept session setup failure",
 			createSessionFails: true,
 			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				if err == nil || err.Error() != "failed to create a session: session creation failed" {
+					return fmt.Errorf("AfterExecuteCallback did not receive the original error")
+				}
 				eventCount := 0
 				for range ctx.ReadonlyState().All() {
 					eventCount++
@@ -1118,35 +1127,65 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 		afterEvent         AfterEventCallback
 		exposeErrorDetails bool
 		wantErrorText      string
+		wantCallbackError  string
+		wantWarning        bool
 	}{
 		{
 			name:               "session setup failure exposes details",
 			createSessionFails: true,
 			exposeErrorDetails: true,
 			wantErrorText:      "failed to create a session: session creation failed",
+			wantCallbackError:  "failed to create a session: session creation failed",
 		},
 		{
 			name:               "session setup failure redacted by default",
 			createSessionFails: true,
 			wantErrorText:      "agent run failed",
+			wantCallbackError:  "failed to create a session: session creation failed",
+			wantWarning:        true,
 		},
 		{
 			name:               "agent run failure exposes details",
 			agentRunFails:      fmt.Errorf("database connection refused"),
 			exposeErrorDetails: true,
 			wantErrorText:      "agent run failed: database connection refused",
+			wantCallbackError:  "database connection refused",
 		},
 		{
-			name:          "agent run failure redacted by default",
-			agentRunFails: fmt.Errorf("database connection refused"),
-			wantErrorText: "agent run failed",
+			name:              "agent run failure redacted by default",
+			agentRunFails:     fmt.Errorf("database connection refused"),
+			wantErrorText:     "agent run failed",
+			wantCallbackError: "database connection refused",
+			wantWarning:       true,
 		},
 		{
-			name: "llm failure always relays error response",
+			name: "local model failures relay the first error",
 			events: []*session.Event{
 				{LLMResponse: model.LLMResponse{ErrorCode: "503", ErrorMessage: "model overloaded"}},
+				{LLMResponse: model.LLMResponse{ErrorCode: "500", ErrorMessage: "model failed again"}},
 			},
-			wantErrorText: `llm error response (code 503): "model overloaded"`,
+			wantErrorText:     `llm error response (code 503): "model overloaded"`,
+			wantCallbackError: `llm error response (code 503): "model overloaded"`,
+		},
+		{
+			name: "relayed failures redact the first error and warn once",
+			events: []*session.Event{
+				{
+					LLMResponse: model.LLMResponse{
+						ErrorCode: "503", ErrorMessage: "peer detail",
+						CustomMetadata: ToCustomMetadata("peer-task", "peer-context"),
+					},
+				},
+				{
+					LLMResponse: model.LLMResponse{
+						ErrorMessage:   "another peer detail",
+						CustomMetadata: ToCustomMetadata("peer-task", "peer-context"),
+					},
+				},
+			},
+			wantErrorText:     "agent run failed",
+			wantCallbackError: `llm error response (code 503): "peer detail"`,
+			wantWarning:       true,
 		},
 		{
 			name: "processor failure exposes details",
@@ -1158,6 +1197,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			},
 			exposeErrorDetails: true,
 			wantErrorText:      "processor failed: plugin aborted execution",
+			wantCallbackError:  "plugin aborted execution",
 		},
 		{
 			name: "processor failure redacted by default",
@@ -1167,7 +1207,30 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			afterEvent: func(ctx ExecutorContext, event *session.Event, processed *a2a.TaskArtifactUpdateEvent) error {
 				return fmt.Errorf("plugin aborted execution")
 			},
-			wantErrorText: "agent run failed",
+			wantErrorText:     "agent run failed",
+			wantCallbackError: "plugin aborted execution",
+			wantWarning:       true,
+		},
+		{
+			name: "processor failure on relayed event redacts peer metadata",
+			events: []*session.Event{
+				{
+					LLMResponse: model.LLMResponse{
+						ErrorCode:    "503",
+						ErrorMessage: "peer detail",
+						Content:      genai.NewContentFromParts([]*genai.Part{genai.NewPartFromText("structured context")}, genai.RoleModel),
+						CustomMetadata: map[string]any{
+							ToADKMetaKey("response"): map[string]any{"status": "peer detail"},
+						},
+					},
+				},
+			},
+			afterEvent: func(ExecutorContext, *session.Event, *a2a.TaskArtifactUpdateEvent) error {
+				return fmt.Errorf("plugin aborted execution")
+			},
+			wantErrorText:     "agent run failed",
+			wantCallbackError: "plugin aborted execution",
+			wantWarning:       true,
 		},
 	}
 
@@ -1179,10 +1242,15 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			}
 			sessionService := &testSessionService{Service: session.InMemoryService(), createErr: tc.createSessionFails}
 			runnerConfig := runner.Config{AppName: agent.Name(), Agent: agent, SessionService: sessionService}
+			var callbackErr error
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig:       runnerConfig,
 				AfterEventCallback: tc.afterEvent,
 				ExposeErrorDetails: tc.exposeErrorDetails,
+				AfterExecuteCallback: func(_ ExecutorContext, _ *a2a.TaskStatusUpdateEvent, err error) error {
+					callbackErr = err
+					return nil
+				},
 			})
 
 			reqCtx := &a2asrv.ExecutorContext{
@@ -1192,8 +1260,10 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 				StoredTask: task,
 			}
 
+			var logs bytes.Buffer
+			ctx := log.AttachLogger(t.Context(), slog.New(slog.NewJSONHandler(&logs, nil)))
 			var finalStatus *a2a.TaskStatusUpdateEvent
-			for event, err := range executor.Execute(t.Context(), reqCtx) {
+			for event, err := range executor.Execute(ctx, reqCtx) {
 				if err != nil {
 					t.Fatalf("executor.Execute() error = %v, want nil", err)
 				}
@@ -1202,6 +1272,17 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 				}
 			}
 
+			if callbackErr == nil || callbackErr.Error() != tc.wantCallbackError {
+				t.Error("AfterExecuteCallback did not receive the original error")
+			}
+
+			wantWarnings := 0
+			if tc.wantWarning {
+				wantWarnings = 1
+			}
+			if got := bytes.Count(logs.Bytes(), []byte(`"level":"WARN","msg":"agent run failed"`)); got != wantWarnings {
+				t.Errorf("agent failure warning count = %d, want %d", got, wantWarnings)
+			}
 			if finalStatus == nil {
 				t.Fatalf("executor.Execute() did not emit a failed TaskStatusUpdateEvent")
 			}
@@ -1213,6 +1294,15 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 				t.Errorf("error text = %q, want %q", gotText, tc.wantErrorText)
 			}
 			isErr, _ := finalStatus.Status.Message.Parts[0].Metadata[metadataIsErrMessageKey].(bool)
+			if tc.wantWarning {
+				if finalStatus.Metadata[metadataErrorCodeKey] != nil {
+					t.Error("redacted failure exposes the error code in metadata")
+				}
+				customMeta, _ := finalStatus.Metadata[metadataCustomMetaKey].(map[string]any)
+				if customMeta[ToADKMetaKey("response")] != nil {
+					t.Error("redacted failure exposes the response snapshot in metadata")
+				}
+			}
 			if !isErr {
 				t.Errorf("metadataIsErrMessageKey = %v, want true", isErr)
 			}
