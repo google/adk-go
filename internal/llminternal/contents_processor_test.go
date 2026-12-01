@@ -135,7 +135,7 @@ func TestContentsRequestProcessor_IncludeContents(t *testing.T) {
 		},
 		{
 			name:            "helloAndGoodBye",
-			includeContents: "default", // default == ""
+			includeContents: "default", // same as "" here: nothing is bound, so there is no placement to opt out of
 			events:          helloAndGoodBye,
 			want: []*genai.Content{
 				genai.NewContentFromText("hello", "user"),
@@ -338,6 +338,427 @@ func TestContentsRequestProcessor_IncludeContentsNone_IgnoresSiblingBranchPivot(
 	want := []*genai.Content{genai.NewContentFromText("good morning", genai.RoleUser)}
 	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// An event with nothing for the model to read, such as another agent's reply
+// that carried only grounding metadata or an error, cannot start the current
+// turn: the user input before it must stay in the request, and the turn still
+// starts at that input rather than at the first event of the session.
+func TestContentsRequestProcessor_IncludeContentsNone_SkipsEmptyPivot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply model.LLMResponse
+	}{
+		{
+			name:  "grounding-only reply",
+			reply: model.LLMResponse{GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"X"}}},
+		},
+		{
+			name:  "error reply",
+			reply: model.LLMResponse{ErrorCode: "UNAVAILABLE", ErrorMessage: "model unavailable"},
+		},
+		{
+			name:  "reply with no parts",
+			reply: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find W", genai.RoleUser)},
+				},
+				{
+					Author:      "summarizer",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("W is found.", genai.RoleModel)},
+				},
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find X", genai.RoleUser)},
+				},
+				{Author: "researcher", LLMResponse: tc.reply},
+			}
+			summarizer := utils.Must(llmagent.New(llmagent.Config{
+				Name:            "summarizer",
+				Model:           &testModel{},
+				IncludeContents: llmagent.IncludeContentsNone,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:   summarizer,
+				Session: &fakeSession{events: events},
+			})
+
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+
+			want := []*genai.Content{genai.NewContentFromText("Find X", genai.RoleUser)}
+			if diff := cmp.Diff(want, req.Contents); diff != "" {
+				t.Errorf("ContentsRequestProcessor() contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult pins
+// that a tool result the caller posts back does not start the current turn.
+// A long-running tool is finished by running the agent again with its result
+// as the new, user-authored message. Anchoring there would cut the call the
+// result answers out of the request. Mirrors adk-python's
+// _is_submitted_tool_result in _get_current_turn_contents.
+func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *testing.T) {
+	t.Parallel()
+	const agentName = "testAgent"
+
+	start := genai.NewContentFromText("start the job", genai.RoleUser)
+	call := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "long_job", Args: map[string]any{}},
+	}}}
+	result := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "long_job", Response: map[string]any{"status": "done"}},
+	}}}
+	callWithoutID := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{Name: "long_job", Args: map[string]any{}},
+	}}}
+	resultWithoutID := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{Name: "long_job", Response: map[string]any{"status": "done"}},
+	}}}
+	orphan := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "no-such-call", Name: "long_job", Response: map[string]any{"status": "done"}},
+	}}}
+	question := genai.NewContentFromText("is it done yet?", genai.RoleUser)
+	notYet := genai.NewContentFromText("not yet", genai.RoleModel)
+	earlier := genai.NewContentFromText("hello", genai.RoleUser)
+	earlierReply := genai.NewContentFromText("hi, what should I run?", genai.RoleModel)
+	// A tool that asks for confirmation answers with an error, the agent asks
+	// the user, and the user's approval comes back as a function response.
+	confirmationError := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "long_job", Response: map[string]any{"error": "confirmation required"}},
+	}}}
+	confirmationRequest := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "confirm-1", Name: toolconfirmation.FunctionCallName, Args: map[string]any{}},
+	}}}
+	approval := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "confirm-1", Name: toolconfirmation.FunctionCallName, Response: map[string]any{"confirmed": true}},
+	}}}
+
+	ev := func(author string, c *genai.Content) *session.Event {
+		e := &session.Event{Author: author, LLMResponse: model.LLMResponse{Content: c}}
+		if author == agentName {
+			for _, call := range utils.FunctionCalls(c) {
+				e.LongRunningToolIDs = append(e.LongRunningToolIDs, call.ID)
+			}
+		}
+		return e
+	}
+
+	testCases := []struct {
+		name   string
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name:   "result right after the call",
+			events: []*session.Event{ev("user", start), ev(agentName, call), ev("user", result)},
+			want:   []*genai.Content{start, call, result},
+		},
+		{
+			name: "user turn while the tool was pending",
+			events: []*session.Event{
+				ev("user", start), ev(agentName, call),
+				ev("user", question), ev(agentName, notYet),
+				ev("user", result),
+			},
+			want: []*genai.Content{start, call, result},
+		},
+		{
+			// A finished turn ahead of the call: the anchor is the user
+			// message that led to the call, not the first event.
+			name: "earlier turn ahead of the call",
+			events: []*session.Event{
+				ev("user", earlier), ev(agentName, earlierReply),
+				ev("user", start), ev(agentName, call),
+				ev("user", question), ev(agentName, notYet),
+				ev("user", result),
+			},
+			want: []*genai.Content{start, call, result},
+		},
+		{
+			// Full-history mode pairs a call and a result that both lack an
+			// ID, so none mode reaches back to such a call too.
+			name: "call and result without IDs",
+			events: []*session.Event{
+				ev("user", start), ev(agentName, callWithoutID),
+				ev("user", question), ev(agentName, notYet),
+				ev("user", resultWithoutID),
+			},
+			want: []*genai.Content{start, callWithoutID, resultWithoutID},
+		},
+		{
+			name: "tool resumed after the user confirms it",
+			events: []*session.Event{
+				ev("user", start), ev(agentName, call), ev(agentName, confirmationError),
+				ev(agentName, confirmationRequest), ev("user", approval),
+				ev(agentName, result),
+			},
+			want: []*genai.Content{start, call, result},
+		},
+		{
+			name:   "result with no call stays out of the anchor search",
+			events: []*session.Event{ev("user", start), ev(agentName, call), ev("user", question), ev("user", orphan)},
+			want:   []*genai.Content{question},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name:            agentName,
+				Model:           &testModel{},
+				IncludeContents: llmagent.IncludeContentsNone,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:   a,
+				Session: &fakeSession{events: tc.events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(wantWithContinuation(tc.want), req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestContentsRequestProcessor_IncludeContentsNone_TransferredFromParent pins
+// that the parent's transfer_to_agent call and response do not start the
+// current turn of the agent it hands over to. Anchoring there would leave the
+// user's request out of that agent's prompt. Mirrors adk-python's
+// _is_direct_transfer in _get_current_turn_contents. With nothing earlier to
+// start the turn, the latest hand-over still starts it.
+func TestContentsRequestProcessor_IncludeContentsNone_TransferredFromParent(t *testing.T) {
+	t.Parallel()
+	const (
+		parentName = "coordinator"
+		agentName  = "geography"
+	)
+
+	question := genai.NewContentFromText("What is the capital of France?", genai.RoleUser)
+	transferCallPart := &genai.Part{
+		FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "transfer_to_agent", Args: map[string]any{"agent_name": agentName}},
+	}
+	transferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{transferCallPart}}
+	textThenTransferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Handing over."}, transferCallPart}}
+	transferResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "transfer_to_agent", Response: map[string]any{}},
+	}}}
+	ownCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-2", Name: "lookup", Args: map[string]any{"country": "France"}},
+	}}}
+	ownResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-2", Name: "lookup", Response: map[string]any{"capital": "Paris"}},
+	}}}
+
+	userEvent := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: question}}
+	transferCallEvent := &session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: transferCall}}
+	transferResponseEvent := &session.Event{
+		Author:      parentName,
+		LLMResponse: model.LLMResponse{Content: transferResponse},
+		Actions:     session.EventActions{TransferToAgent: agentName},
+	}
+	// An earlier turn ahead of the request. It stays out of the prompt, so a
+	// test passes only if the turn starts at the request, not at the first
+	// event of the session.
+	earlierAnswerEvent := &session.Event{
+		Author:      agentName,
+		LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Madrid.", genai.RoleModel)},
+	}
+	earlierTurn := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("What is the capital of Spain?", genai.RoleUser)}},
+		earlierAnswerEvent,
+	}
+	ownTransferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-4", Name: "transfer_to_agent", Args: map[string]any{"agent_name": "history"}},
+	}}}
+	ownTransferError := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-4", Name: "transfer_to_agent", Response: map[string]any{"error": "agent history not found"}},
+	}}}
+	// A custom tool that hands over by setting Actions.TransferToAgent, with
+	// a call and response named something other than transfer_to_agent.
+	handoffCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-3", Name: "handoff", Args: map[string]any{"to": agentName}},
+	}}}
+	handoffResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-3", Name: "handoff", Response: map[string]any{}},
+	}}}
+	// The transfer itself stays in the prompt, as context from another agent.
+	transferCallContext := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+		{Text: "For context:"},
+		{Text: `[coordinator] called tool ` + "`transfer_to_agent`" + ` with parameters: {"agent_name":"geography"}`},
+	}}
+	transferResponseContext := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+		{Text: "For context:"},
+		{Text: "[coordinator] `transfer_to_agent` tool returned result: {}"},
+	}}
+
+	withEarlierTurn := func(events ...*session.Event) []*session.Event {
+		return append(slices.Clone(earlierTurn), events...)
+	}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		// placedSingleTurn runs the agent with IncludeContents unset at a
+		// placement bound to single_turn, as a graph node binds an LlmAgent
+		// that declares no mode. It builds the turn the same way as none.
+		placedSingleTurn bool
+		want             []*genai.Content
+	}{
+		{
+			name:   "transfer is the latest event",
+			events: withEarlierTurn(userEvent, transferCallEvent, transferResponseEvent),
+			want:   []*genai.Content{question, transferCallContext, transferResponseContext},
+		},
+		{
+			// The call is not the event's first part.
+			name: "parent writes text before the transfer call",
+			events: withEarlierTurn(
+				userEvent,
+				&session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: textThenTransferCall}},
+				transferResponseEvent,
+			),
+			want: []*genai.Content{
+				question,
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: "[coordinator] said: Handing over."},
+					{Text: `[coordinator] called tool ` + "`transfer_to_agent`" + ` with parameters: {"agent_name":"geography"}`},
+				}},
+				transferResponseContext,
+			},
+		},
+		{
+			// The transfer is no longer the latest event on the agent's next
+			// model call, after its own tool call.
+			name: "agent's own tool call after the transfer",
+			events: withEarlierTurn(
+				userEvent,
+				transferCallEvent,
+				transferResponseEvent,
+				&session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: ownCall}},
+				&session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: ownResponse}},
+			),
+			want: []*genai.Content{question, transferCallContext, transferResponseContext, ownCall, ownResponse},
+		},
+		{
+			// The session has no user event, so nothing ahead of the
+			// hand-over starts a turn. The turn starts at the latest
+			// hand-over, as before hand-overs were skipped, so the agent's
+			// own earlier answer stays out.
+			name:   "no user event in the session",
+			events: []*session.Event{earlierAnswerEvent, transferCallEvent, transferResponseEvent},
+			want:   []*genai.Content{transferResponseContext},
+		},
+		{
+			// A later hand-over the agent cannot see, here one whose only
+			// part is a thought that foreign conversion drops, is not the
+			// hand-over the turn falls back to. The checks that hide an
+			// event from the agent run before the skip.
+			name: "hand-over the agent cannot see after the hand-over",
+			events: []*session.Event{
+				earlierAnswerEvent, transferCallEvent, transferResponseEvent,
+				{
+					Author:      "router",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Routing elsewhere.", Thought: true}}}},
+					Actions:     session.EventActions{TransferToAgent: "history"},
+				},
+			},
+			want: []*genai.Content{transferResponseContext},
+		},
+		{
+			// The agent's own transfer_to_agent call never starts its turn,
+			// so the turn does not fall back to it either. Here the agent
+			// named an unknown agent and is called again with the error.
+			name: "agent's own failed transfer after the hand-over",
+			events: []*session.Event{
+				earlierAnswerEvent, transferCallEvent, transferResponseEvent,
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: ownTransferCall}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: ownTransferError}},
+			},
+			want: []*genai.Content{transferResponseContext, ownTransferCall, ownTransferError},
+		},
+		{
+			// The response is skipped through Actions.TransferToAgent alone.
+			// The call is not named transfer_to_agent, so it starts the turn,
+			// as in adk-python.
+			name: "custom tool hands over through Actions.TransferToAgent",
+			events: withEarlierTurn(
+				userEvent,
+				&session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: handoffCall}},
+				&session.Event{
+					Author:      parentName,
+					LLMResponse: model.LLMResponse{Content: handoffResponse},
+					Actions:     session.EventActions{TransferToAgent: agentName},
+				},
+			),
+			want: []*genai.Content{
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: `[coordinator] called tool ` + "`handoff`" + ` with parameters: {"to":"geography"}`},
+				}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: "[coordinator] `handoff` tool returned result: {}"},
+				}},
+			},
+		},
+		{
+			name:             "single_turn placement with IncludeContents unset",
+			events:           withEarlierTurn(userEvent, transferCallEvent, transferResponseEvent),
+			placedSingleTurn: true,
+			want:             []*genai.Content{question, transferCallContext, transferResponseContext},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			includeContents := llmagent.IncludeContentsNone
+			if tc.placedSingleTurn {
+				includeContents = ""
+			}
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name:            agentName,
+				Model:           &testModel{},
+				IncludeContents: includeContents,
+			}))
+			stdCtx := t.Context()
+			if tc.placedSingleTurn {
+				stdCtx = llminternal.WithBoundMode(stdCtx, agentName, stateOf(t, a), llminternal.ModeSingleTurn)
+			}
+			ctx := icontext.NewInvocationContext(stdCtx, icontext.InvocationContextParams{
+				Agent:   a,
+				Session: &fakeSession{events: tc.events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -586,6 +1007,189 @@ func TestContentsRequestProcessor(t *testing.T) {
 			},
 		},
 		{
+			name: "FilterAdkLiveArtifacts",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "user",
+							Parts: []*genai.Part{
+								{Text: "Some text"},
+								{FileData: &genai.FileData{FileURI: "artifact://app/user/session/_adk_live/audio.pcm#1"}},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role: "user",
+					Parts: []*genai.Part{
+						{Text: "Some text"},
+					},
+				},
+			},
+		},
+		{
+			// The audio cache manager writes an event whose only part is the
+			// internal reference, so the whole content has to go.
+			name: "FilterAdkLiveArtifactOnlyContent",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "user",
+							Parts: []*genai.Part{
+								{Text: "before"},
+							},
+						},
+					},
+				},
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "user",
+							Parts: []*genai.Part{
+								{FileData: &genai.FileData{
+									FileURI:  "artifact://app/user/session/_adk_live/adk_live_audio_storage_input_audio_1700000000000.pcm#0",
+									MIMEType: "audio/pcm",
+								}},
+							},
+						},
+					},
+				},
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "user",
+							Parts: []*genai.Part{
+								{Text: "after"},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role:  "user",
+					Parts: []*genai.Part{{Text: "before"}},
+				},
+				{
+					Role:  "user",
+					Parts: []*genai.Part{{Text: "after"}},
+				},
+			},
+		},
+		{
+			// With SaveLiveBlob on, the output-audio event is authored by the
+			// agent that spoke, so another agent sees it as a foreign event.
+			// ConvertForeignEvent must not turn it into a bare "For context:"
+			// turn: an event whose only parts are internal live refs has to
+			// behave as if it were not in the session at all.
+			name: "DropForeignAdkLiveArtifactOnlyContent",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: genai.NewContentFromText("hi", "user"),
+					},
+				},
+				{
+					Author: "otherAgent",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "model",
+							Parts: []*genai.Part{
+								{FileData: &genai.FileData{
+									FileURI:  "artifact://app/user/session/_adk_live/adk_live_audio_storage_output_audio_1700000000000.pcm#0",
+									MIMEType: "audio/pcm",
+								}},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("hi", "user"),
+			},
+		},
+		{
+			// A foreign event that also says something keeps the spoken part
+			// and loses only the internal ref.
+			name: "FilterForeignAdkLiveArtifactKeepsText",
+			events: []*session.Event{
+				{
+					Author: "otherAgent",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "model",
+							Parts: []*genai.Part{
+								{Text: "here is the summary"},
+								{FileData: &genai.FileData{
+									FileURI:  "artifact://app/user/session/_adk_live/adk_live_audio_storage_output_audio_1700000000000.pcm#0",
+									MIMEType: "audio/pcm",
+								}},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role: "user",
+					Parts: []*genai.Part{
+						{Text: "For context:"},
+						{Text: "[otherAgent] said: here is the summary"},
+					},
+				},
+			},
+		},
+		{
+			// A user-visible artifact outside the _adk_live namespace stays.
+			name: "KeepNonLiveArtifactRefs",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "user",
+							Parts: []*genai.Part{
+								{Text: "look at this"},
+								{FileData: &genai.FileData{
+									FileURI:  "artifact://app/user/session/report.pdf#1",
+									MIMEType: "application/pdf",
+								}},
+								{FileData: &genai.FileData{
+									FileURI:  "gs://bucket/recording.mp3",
+									MIMEType: "audio/mp3",
+								}},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role: "user",
+					Parts: []*genai.Part{
+						{Text: "look at this"},
+						{FileData: &genai.FileData{
+							FileURI:  "artifact://app/user/session/report.pdf#1",
+							MIMEType: "application/pdf",
+						}},
+						{FileData: &genai.FileData{
+							FileURI:  "gs://bucket/recording.mp3",
+							MIMEType: "audio/mp3",
+						}},
+					},
+				},
+			},
+		},
+		{
 			name: "ExcludeToolConfirmation",
 			events: []*session.Event{
 				{
@@ -746,6 +1350,41 @@ func TestContentsRequestProcessor(t *testing.T) {
 			name: "EventWithoutContent",
 			events: []*session.Event{
 				{Author: "user"},
+			},
+			want: nil,
+		},
+		{
+			name: "NilPartInUserEvent",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role:  "user",
+							Parts: []*genai.Part{nil, {Text: "Hello"}},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+			},
+		},
+		{
+			name: "AuthEventAfterNilPart",
+			events: []*session.Event{
+				{
+					Author: agentName,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "model",
+							Parts: []*genai.Part{
+								nil,
+								{FunctionCall: &genai.FunctionCall{Name: "adk_request_credential"}},
+							},
+						},
+					},
+				},
 			},
 			want: nil,
 		},
@@ -917,13 +1556,145 @@ func TestConvertForeignEvent(t *testing.T) {
 				Branch: "b",
 			},
 		},
+		{
+			// A thought part (with text) must be excluded so another agent's
+			// private reasoning never leaks into the current agent's context;
+			// the non-thought text is still presented.
+			name: "ThoughtWithTextExcluded",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "model",
+						Parts: []*genai.Part{
+							{Text: "secret reasoning", Thought: true},
+							{Text: "the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
+			want: &session.Event{
+				Timestamp: now,
+				Author:    "user",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "user",
+						Parts: []*genai.Part{
+							{Text: "For context:"},
+							{Text: "[foreign] said: the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
+		},
+		{
+			// An empty-text thought part previously fell through to the default
+			// branch and was copied verbatim; it must now be dropped too.
+			name: "EmptyTextThoughtExcluded",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "model",
+						Parts: []*genai.Part{
+							{Thought: true},
+							{Text: "the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
+			want: &session.Event{
+				Timestamp: now,
+				Author:    "user",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "user",
+						Parts: []*genai.Part{
+							{Text: "For context:"},
+							{Text: "[foreign] said: the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
+		},
+		{
+			// A foreign turn made up entirely of thoughts leaves only the
+			// "For context:" header, so the event is dropped (nil) rather than
+			// emitting a bare header.
+			name: "ThoughtOnlyDropped",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "model",
+						Parts: []*genai.Part{
+							{Text: "only reasoning", Thought: true},
+						},
+					},
+				},
+				Branch: "b",
+			},
+			want: nil,
+		},
+		{
+			// Retain the two-thought regression from nuthalapativarun's #1104.
+			name: "MultipleThoughtsOnlyDropped",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{Content: &genai.Content{
+					Role: "model",
+					Parts: []*genai.Part{
+						{Text: "internal reasoning", Thought: true},
+						{Text: "more thoughts", Thought: true},
+					},
+				}},
+				Branch: "b",
+			},
+			want: nil,
+		},
+		{
+			name: "NilPartExcluded",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role:  "model",
+						Parts: []*genai.Part{nil, {Text: "the answer"}},
+					},
+				},
+				Branch: "b",
+			},
+			want: &session.Event{
+				Timestamp: now,
+				Author:    "user",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "user",
+						Parts: []*genai.Part{
+							{Text: "For context:"},
+							{Text: "[foreign] said: the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := llminternal.ConvertForeignEvent(tc.event)
-			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(genai.FunctionCall{}, genai.FunctionResponse{})); diff != "" {
-				t.Errorf("convertForeignEvent() mismatch (-want +got):\n%s", diff)
+			if !cmp.Equal(tc.want, got, cmp.AllowUnexported(genai.FunctionCall{}, genai.FunctionResponse{})) {
+				t.Error("converted event does not match the expected public content and metadata")
 			}
 		})
 	}
@@ -1141,19 +1912,67 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 		Response: map[string]any{"confirmed": false},
 	}
 
+	// Late async completion: a long-running call whose final response arrives
+	// as the latest event, after an unrelated tool exchange.
+	fcAsyncPlan := &genai.FunctionCall{
+		ID:   "async_plan_1",
+		Name: "plan_tool",
+		Args: map[string]any{"feature": "Q"},
+	}
+	frAsyncPlanAck := &genai.FunctionResponse{
+		ID:       "async_plan_1",
+		Name:     "plan_tool",
+		Response: map[string]any{"status": "accepted"},
+	}
+	frAsyncPlanFinal := &genai.FunctionResponse{
+		ID:       "async_plan_1",
+		Name:     "plan_tool",
+		Response: map[string]any{"status": "completed", "plan": "add the flag, then wire it up"},
+	}
+	fcAsyncStatus := &genai.FunctionCall{
+		ID:   "async_status_1",
+		Name: "status_tool",
+		Args: map[string]any{"job": "plan"},
+	}
+	frAsyncStatus := &genai.FunctionResponse{
+		ID:       "async_status_1",
+		Name:     "status_tool",
+		Response: map[string]any{"status": "running", "elapsed": "21s"},
+	}
+	fcAsyncUnanswered := &genai.FunctionCall{
+		ID:   "async_unanswered_1",
+		Name: "notify_tool",
+		Args: map[string]any{"channel": "ops"},
+	}
+
 	// Error Call/Response
 	frOrphaned := &genai.FunctionResponse{
 		ID:       "no_matching_call",
 		Name:     "orphaned_tool",
 		Response: map[string]any{"error": "no matching call"},
 	}
+	frWithoutID := &genai.FunctionResponse{
+		Name:     "legacy_tool",
+		Response: map[string]any{"result": "ok"},
+	}
+	fcOther := &genai.FunctionCall{
+		ID:   "call_456",
+		Name: "other_tool",
+		Args: map[string]any{"query": "other"},
+	}
+	frOther := &genai.FunctionResponse{
+		ID:       "call_456",
+		Name:     "other_tool",
+		Response: map[string]any{"result": "other"},
+	}
 
 	// --- Test Cases ---
 	testCases := []struct {
-		name    string
-		events  []*session.Event
-		want    []*genai.Content
-		wantErr string // Use string to check for specific error messages
+		name            string
+		events          []*session.Event
+		want            []*genai.Content
+		wantErr         string // Use string to check for specific error messages
+		includeContents llmagent.IncludeContents
 	}{
 		{
 			name:   "NilEvent",
@@ -1201,6 +2020,36 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			},
 		},
 		{
+			name: "Rearrangement with nil part in intermediate response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROInter}}}}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Rearrangement with nil part in final response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROFinal}}}}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
 			name: "Rearrangement preserves unrelated function events",
 			events: []*session.Event{
 				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process and search", "user")}},
@@ -1210,12 +2059,162 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
 			},
+			// The unrelated search exchange survives (the property #767
+			// established) but sits before the completion, so the freshest
+			// response is the final content.
 			want: []*genai.Content{
 				genai.NewContentFromText("Run long process and search", "user"),
-				NewContentFromFunctionCall(fcLRO, "model"),
-				NewContentFromFunctionResponse(frLROFinal, "user"),
 				NewContentFromFunctionCall(fcBasic, "model"),
 				NewContentFromFunctionResponse(frBasic, "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			// Regression test for #1181: the completion of a long-running tool
+			// must stay the final content, not be dragged back next to its much
+			// earlier call while a stale status exchange takes the tail.
+			name: "Late async completion stays the final content",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncPlan, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanAck, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("I dispatched the planning task.", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("What is the status?", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncStatus, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncStatus, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still running.", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanFinal, "user")}},
+			},
+			// Nine events produce five contents. The three text turns between
+			// the async call and its completion — including the user asking
+			// "What is the status?" — are dropped by
+			// rearrangeEventsForLatestFunctionResponse, whose preservation loop
+			// keeps events carrying calls or responses and orphan remnants.
+			// Filtering ordinary text is pre-existing behavior and not what
+			// this row is testing.
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncStatus, "model"),
+				NewContentFromFunctionResponse(frAsyncStatus, "user"),
+				NewContentFromFunctionCall(fcAsyncPlan, "model"),
+				NewContentFromFunctionResponse(frAsyncPlanFinal, "user"),
+			},
+		},
+		{
+			// A call that never receives a response is reachable: base_flow
+			// creates no response event for a long-running tool, which it
+			// lists in LongRunningToolIDs so that dropOrphanedFunctionCalls
+			// keeps it. Such a call has an empty responseEventIndicesSet,
+			// so it is never routed to the tail. It keeps its order relative to
+			// the other events that stay put, which leaves it ahead of the
+			// completed pair that does move to the tail.
+			//
+			// This also changes what the model is asked to do while a call is
+			// pending. On main the contents ended on the unanswered call, a
+			// model turn, so a synthetic "Continue processing..." user turn was
+			// appended. They now end on the real tool result instead:
+			//
+			//	main: user text | CALL(plan) | RESP(plan) | CALL(unanswered) | "Continue processing..."
+			//	now:  user text | CALL(unanswered) | CALL(plan) | RESP(plan)
+			name: "Late async completion stays final with an unanswered call in history",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncPlan, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanAck, "user")}},
+				{Author: agentName, LongRunningToolIDs: []string{fcAsyncUnanswered.ID}, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncUnanswered, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncUnanswered, "model"),
+				NewContentFromFunctionCall(fcAsyncPlan, "model"),
+				NewContentFromFunctionResponse(frAsyncPlanFinal, "user"),
+			},
+		},
+		{
+			// The same history when the unanswered call is not pending: a
+			// turn interrupted before the tool ran. The call is dropped.
+			name: "Late async completion drops an interrupted call from history",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncPlan, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanAck, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncUnanswered, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncPlan, "model"),
+				NewContentFromFunctionResponse(frAsyncPlanFinal, "user"),
+			},
+		},
+		{
+			// A turn that ended between a call and its result, followed by a
+			// new user message.
+			name: "Unanswered call at the end of a turn is dropped",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("search for test", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncUnanswered, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("are you still there?", "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("search for test", "user"),
+				genai.NewContentFromText("are you still there?", "user"),
+			},
+		},
+		{
+			name: "Unanswered call mid-history is dropped and the text around it kept",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncStatus, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncStatus, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+					{Text: "Notifying ops first."},
+					{FunctionCall: fcAsyncUnanswered},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Cancel that", "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncStatus, "model"),
+				NewContentFromFunctionResponse(frAsyncStatus, "user"),
+				genai.NewContentFromText("Notifying ops first.", "model"),
+				genai.NewContentFromText("Cancel that", "user"),
+			},
+		},
+		{
+			// Dropping the trailing call must not leave the async response as
+			// the last event, which would let the latest-response
+			// rearrangement discard the text turns between it and its call.
+			name: "Trailing unanswered call after an async completion keeps the interleaved turns",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncPlan, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("While waiting, tell me a joke", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Why did the chicken cross the road?", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frAsyncPlanFinal, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncUnanswered, "model")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncPlan, "model"),
+				NewContentFromFunctionResponse(frAsyncPlanFinal, "user"),
+				genai.NewContentFromText("While waiting, tell me a joke", "user"),
+				genai.NewContentFromText("Why did the chicken cross the road?", "model"),
+			},
+		},
+		{
+			name: "Pending long-running call stays in history",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Plan how to add feature Q", "user")}},
+				{Author: agentName, LongRunningToolIDs: []string{fcAsyncUnanswered.ID}, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcAsyncUnanswered, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Any update?", "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Plan how to add feature Q", "user"),
+				NewContentFromFunctionCall(fcAsyncUnanswered, "model"),
+				genai.NewContentFromText("Any update?", "user"),
 			},
 		},
 		{
@@ -1383,21 +2382,256 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			},
 		},
 		{
-			name: "Error on function response without matching call",
+			name: "Orphaned function response without matching call is dropped",
 			events: []*session.Event{
 				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "Regular message"}}}}},
 				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: frOrphaned}}}}},
 			},
-			want:    nil,
+			want: []*genai.Content{
+				genai.NewContentFromText("Regular message", "user"),
+			},
+		},
+		{
+			name: "Orphaned function response after text reply is dropped",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hello", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hi there", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{{FunctionResponse: frOrphaned}}}}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+				genai.NewContentFromText("Hi there", "model"),
+			},
+		},
+		{
+			name: "Orphaned function response is removed from mixed content",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hello", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hi there", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "What is the weather?"},
+					{FunctionResponse: frOrphaned},
+				}}}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+				genai.NewContentFromText("Hi there", "model"),
+				genai.NewContentFromText("What is the weather?", "user"),
+			},
+		},
+		{
+			name: "Orphaned function response sharing a part preserves text",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hello", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hi", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "What is the weather?", FunctionResponse: frOrphaned},
+				}}}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+				genai.NewContentFromText("Hi", "model"),
+				genai.NewContentFromText("What is the weather?", "user"),
+			},
+		},
+		{
+			name: "Rearrangement preserves text sharing an orphaned response part",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "note", FunctionResponse: frOrphaned},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("note", "user"),
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+			},
+		},
+		{
+			name: "Rearrangement preserves separate text beside an orphaned response",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				// Ordinary text without an orphaned response still follows the
+				// existing intermediate-event filtering rule.
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("plain note", "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "note"}, {FunctionResponse: frOrphaned},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("note", "user"),
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+			},
+		},
+		{
+			name: "Rearrangement preserves model orphan remnant without continuation",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+					{Text: "note", FunctionResponse: frOrphaned},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+			},
+			// The latest call/response pair stays last, so retaining model text
+			// does not trigger a synthetic user continuation.
+			want: []*genai.Content{
+				genai.NewContentFromText("note", "model"),
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+			},
+		},
+		{
+			name: "Rearrangement preserves orphan remnants around unrelated tools",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "first note", FunctionResponse: frOrphaned},
+				}}}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("image")}, FunctionResponse: frOrphaned},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frOrphaned, "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("first note", "user"),
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+				{Role: "user", Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("image")}}}},
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Mid-history mixed content preserves user text",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Before", "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{Text: "My question"}, {FunctionResponse: frOrphaned},
+				}}}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("After", "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Before", "user"),
+				genai.NewContentFromText("My question", "user"),
+				genai.NewContentFromText("After", "user"),
+			},
+		},
+		{
+			name: "Orphaned function response is removed beside matching response",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{FunctionResponse: frBasic},
+					{FunctionResponse: frOrphaned},
+				}}}},
+			},
+			want: []*genai.Content{
+				NewContentFromFunctionCall(fcBasic, "model"),
+				NewContentFromFunctionResponse(frBasic, "user"),
+			},
+		},
+		{
+			name: "Only orphaned function response is dropped",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frOrphaned, "user")}},
+			},
+			want: nil,
+		},
+		{
+			name: "Consecutive orphaned function responses are dropped",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Keep this", "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frOrphaned, "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frOrphaned, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Keep this", "user"),
+			},
+		},
+		{
+			name: "Mid-history orphaned function response is dropped",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Before", "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frOrphaned, "user")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("After", "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Before", "user"),
+				genai.NewContentFromText("After", "user"),
+			},
+		},
+		{
+			name: "Function response without ID is preserved",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frWithoutID, "user")}},
+			},
+			want: []*genai.Content{
+				NewContentFromFunctionResponse(frWithoutID, "user"),
+			},
+		},
+		{
+			name: "Function response with filtered matching call remains an error",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Regular message", "user")}},
+				{Author: agentName, IsolationScope: "task", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+			},
 			wantErr: "no function call event found",
+		},
+		{
+			name:            "Current turn retains validation for a call from an earlier turn",
+			includeContents: llmagent.IncludeContentsNone,
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Next question", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frBasic, "user")}},
+			},
+			wantErr: "no function call event found",
+		},
+		{
+			name: "Responses for different function call events remain an error",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run both", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcBasic, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcOther, "model")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Working", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+					{FunctionResponse: frBasic},
+					{FunctionResponse: frOther},
+				}}}},
+			},
+			wantErr: "validation failed: last response event has IDs not in the matching call event",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			before, err := json.Marshal(tc.events)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				after, err := json.Marshal(tc.events)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(before) != string(after) {
+					t.Errorf("ContentsRequestProcessor mutated session events (-before +after):\n%s", cmp.Diff(string(before), string(after)))
+				}
+			})
 			testAgent := utils.Must(llmagent.New(llmagent.Config{
-				Name:  agentName,
-				Model: testModel,
+				Name:            agentName,
+				Model:           testModel,
+				IncludeContents: tc.includeContents,
 			}))
 
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{

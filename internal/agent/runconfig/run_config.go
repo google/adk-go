@@ -16,6 +16,9 @@ package runconfig
 
 import (
 	"context"
+	"sync/atomic"
+
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 )
@@ -28,9 +31,32 @@ const (
 	StreamingModeBidi StreamingMode = "bidi"
 )
 
+// RunConfig carries the per-invocation runtime settings that the flow needs but
+// that are not part of any single agent's configuration. It is stored on the Go
+// context by the runner and must be used by pointer: it holds the invocation's
+// model-call counter.
 type RunConfig struct {
 	StreamingMode StreamingMode
 	Live          *agent.LiveRunConfig
+
+	// MaxLLMCalls is the resolved model-call budget for this invocation. See
+	// ResolveMaxLLMCalls. Non-positive means no limit.
+	MaxLLMCalls int
+
+	// HTTPOptions is the invocation's agent.RunConfig.HTTPOptions. The flow
+	// reads it from the invocation context; it is kept here for
+	// tool/agenttool, whose tool context has no run config, to forward to the
+	// nested run.
+	HTTPOptions *genai.HTTPOptions
+
+	// Labels is the invocation's agent.RunConfig.Labels, kept here for
+	// tool/agenttool to forward to the nested run, as HTTPOptions is.
+	Labels *map[string]string
+
+	// llmCalls counts model calls made during this invocation, across every
+	// agent it runs, so one budget covers the whole invocation rather than one
+	// budget per agent.
+	llmCalls atomic.Int64
 }
 
 func ToContext(ctx context.Context, cfg *RunConfig) context.Context {

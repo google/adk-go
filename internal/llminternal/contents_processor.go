@@ -18,15 +18,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
-	"reflect"
+	"log"
+	"maps"
 	"slices"
-	"sort"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -44,18 +45,44 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return // In python, no error is yielded.
 		}
 		state := llmAgent.internal()
-		fn := buildContentsDefault // "" or "default".
-		if state.IncludeContents == "none" {
-			// Include current turn context only (no conversation history)
+		name := ctx.Agent().Name()
+		// Two questions, deliberately answered from different sources.
+		//
+		// Whether to hide history follows the placement — a mode this invocation
+		// bound to THIS agent — or an explicit IncludeContentsNone, which hides
+		// it with or without one. An agent that merely declares
+		// single_turn keeps the conversation when it is run without one, which
+		// in practice means a child a composite agent runs directly rather than
+		// through the node wrapper. Reaching it through the wrapper does not
+		// count: the wrapper binds the mode it resolved, declaration included.
+		// The placement also loses to an explicit IncludeContents: asking
+		// for history beats being placed somewhere that hides it, as in
+		// adk-python, where _llm_agent_wrapper.py gates the same override on
+		// include_contents being absent from model_fields_set.
+		//
+		// How to shape the turn also honors the declaration, since the
+		// single-turn nudge describes the agent rather than its placement.
+		boundMode, bound := BoundMode(ctx, name, state)
+		// Only "default" opts out of the placement. Testing for "" instead
+		// would let any unrecognized value opt out too, and IncludeContents is
+		// an unvalidated string, so a typo — "None", "defualt" //nolint:misspell — would hand a
+		// one-shot node the whole transcript. The merge base forced "none" here
+		// and so could not be misconfigured this way.
+		placementHidesHistory := bound && boundMode == ModeSingleTurn &&
+			state.IncludeContents != IncludeContentsDefault
+		fn := buildContentsDefault // anything but "none", unless the placement hides it.
+		if state.IncludeContents == IncludeContentsNone || placementHidesHistory {
 			fn = buildContentsCurrentTurnContextOnly
 		}
+		isSingleTurn := ModeFor(ctx, name, state) == ModeSingleTurn
+
 		// A compaction record instructs prompt assembly to drop a span of
 		// history and substitute content in its place. EventActions is
 		// writable by tool code, and the REST create-session body maps it
-		// verbatim onto the stored event, so honouring any record found in a
+		// verbatim onto the stored event, so honoring any record found in a
 		// session would be an erase-and-inject primitive that works even for an
 		// application that never enabled compaction. Records are therefore only
-		// honoured when this run actually has compaction configured.
+		// honored when this run actually has compaction configured.
 		compactionEnabled := compactionctx.FromContext(ctx).Configured()
 
 		var events []*session.Event
@@ -67,7 +94,6 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 				events = append(events, e)
 			}
 		}
-		isSingleTurn := state.Mode == ModeSingleTurn
 		contents, err := fn(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope(), events, isSingleTurn, ctx.UserContent())
 		if err != nil {
 			yield(nil, err)
@@ -89,41 +115,73 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 // buildContentsDefault returns the contents for the LLM request by applying
 // filtering, rearrangement, and content processing to the given events.
 func buildContentsDefault(agentName, invocationBranch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
+	return buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope, events, events, isSingleTurn, userContent)
+}
+
+func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope string, events, allEvents []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
 	// parse the events, leaving the contents and the function calls and responses from the current agent.
 	var filtered []*session.Event
-	for _, ev := range events {
-		content := utils.Content(ev)
+	callIDs := functionCallIDs(allEvents)
+	// visible reports whether the agent sees ev at all: it has content (or a
+	// transcription or compaction summary), and it is on the agent's branch,
+	// not on a tool sub-branch below it, in its isolation scope, and not
+	// excluded.
+	visible := func(ev *session.Event) bool {
 		// Skip events without content or generated neither by user nor
 		// by model, UNLESS they have transcriptions.
 		//
 		// Compaction events are exempt: they carry their summary on
 		// Actions.Compaction rather than on Content, and compaction.Apply
 		// below expands them into content.
-		if (content == nil || content.Role == "" || len(content.Parts) == 0) &&
-			ev.LLMResponse.InputTranscription == nil && ev.LLMResponse.OutputTranscription == nil &&
-			!compactioninternal.HasUsableSummary(ev) {
+		if isEmptyEvent(ev) {
 			// TODO: log a bad event with content but no Role is skipped
 			// Note: python checks here if content.Parts[0] is an empty string and skip if so.
 			// But unlike python that distinguishes None vs empty string, two cases are indistinguishable in Go.
-			continue
+			return false
 		}
-		// Skip events that do not belong to the current branch.
 		// TODO: can we use a richer type for branch (e.g. []string) instead of using string prefix test?
-		if !eventBelongsToBranch(invocationBranch, ev) {
+		return eventBelongsToBranch(invocationBranch, ev) &&
+			!isToolSubBranchEvent(invocationBranch, ev, agentName, callIDs) &&
+			// Unlike branch (where empty is universally visible), isolation
+			// scope is an exact match: a scoped agent sees only its own scope,
+			// an unscoped agent sees only unscoped events.
+			ev.IsolationScope == isolationScope &&
+			!shouldExcludeEvent(ev)
+	}
+	// The author of the latest visible call with each id, filled in as the
+	// events are read so a response pairs with the call before it. When events
+	// is a suffix of allEvents, as for the compaction token estimate, the calls
+	// before the suffix are recorded first, so a response in the suffix pairs
+	// the same way it does when the whole session is built.
+	callAuthors := make(map[string]string)
+	if len(events) > 0 {
+		if start := slices.Index(allEvents, events[0]); start > 0 {
+			for _, ev := range allEvents[:start] {
+				if visible(ev) {
+					recordCallAuthors(callAuthors, ev)
+				}
+			}
+		}
+	}
+	for _, ev := range events {
+		if !visible(ev) {
 			continue
 		}
-		// Skip events outside the agent's isolation scope. Unlike branch
-		// (where empty is universally visible), isolation scope is an
-		// exact match: a scoped agent sees only its own scope, an
-		// unscoped agent sees only unscoped events.
-		if ev.IsolationScope != isolationScope {
-			continue
-		}
-		if shouldExcludeEvent(ev) {
-			continue
-		}
-		if isOtherAgentReply(agentName, ev) && !compactioninternal.HasUsableSummary(ev) {
-			filtered = append(filtered, ConvertForeignEvent(ev))
+		// A function response to a call another agent made is that agent's
+		// exchange, so it is presented as context like the call itself, as in
+		// adk-python's _get_contents. Left as a raw response, its call is
+		// missing from this agent's history. Unlike adk-python, which keeps the
+		// last author seen for an id anywhere in the history, a response pairs
+		// with the latest visible call before it, so a later call that reuses
+		// the id does not turn the agent's own finished exchange into context.
+		foreign := isOtherAgentReply(agentName, ev) || answersOtherAgentCall(agentName, ev, callAuthors)
+		recordCallAuthors(callAuthors, ev)
+		if foreign && !compactioninternal.HasUsableSummary(ev) {
+			// ConvertForeignEvent returns nil to signal the foreign event
+			// should be dropped (e.g. a thought-only turn).
+			if converted := ConvertForeignEvent(ev); converted != nil {
+				filtered = append(filtered, converted)
+			}
 		} else {
 			filtered = append(filtered, ev)
 		}
@@ -142,8 +200,7 @@ func buildContentsDefault(agentName, invocationBranch, isolationScope string, ev
 	var accumulatedInputTranscription string
 	var accumulatedOutputTranscription string
 
-	for i := 0; i < len(filtered); i++ {
-		ev := filtered[i]
+	for i, ev := range filtered {
 		content := utils.Content(ev)
 		if content == nil || len(content.Parts) == 0 {
 			if ev.LLMResponse.InputTranscription != nil && ev.LLMResponse.InputTranscription.Text != "" {
@@ -184,9 +241,11 @@ func buildContentsDefault(agentName, invocationBranch, isolationScope string, ev
 	}
 	filtered = processedEvents
 
+	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, allEvents)
+
 	//  src/google/adk/flows/llm_flows/contents.py
 	// 	 - _rearrange_events_for_async_function_response
-	filtered, err := rearrangeEventsForLatestFunctionResponse(filtered)
+	filtered, err := rearrangeEventsForLatestFunctionResponse(filtered, orphanRemnants)
 	if err != nil {
 		return nil, err
 	}
@@ -195,17 +254,28 @@ func buildContentsDefault(agentName, invocationBranch, isolationScope string, ev
 	if err != nil {
 		return nil, err
 	}
+	// Runs after both rearrangements: dropping a trailing unanswered call
+	// first would leave a function response as the last event and let
+	// rearrangeEventsForLatestFunctionResponse discard the turns between it
+	// and its call.
+	filtered = dropOrphanedFunctionCalls(filtered)
 
 	var contents []*genai.Content
 	for _, ev := range filtered {
-		content := clone(utils.Content(ev))
+		content := copyContent(utils.Content(ev))
 		if content == nil {
 			continue
 		}
 
-		// gemini 3 in streaming returns a last response with an empty part. We need to filter it out.
 		content.Parts = slices.DeleteFunc(content.Parts, func(p *genai.Part) bool {
-			return p == nil || reflect.ValueOf(*p).IsZero()
+			// gemini 3 in streaming returns a last response with an empty part. We need to filter it out.
+			if p == nil || isZeroPart(p) {
+				return true
+			}
+			// The live audio cache records its blobs as artifact:// refs that
+			// are ADK bookkeeping, not conversation content; replaying one
+			// fails the request (#1764).
+			return googlellm.IsInternalLiveArtifactPart(p)
 		})
 		if len(content.Parts) == 0 {
 			continue
@@ -234,13 +304,137 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 	return utils.EventBelongsToBranch(invocationBranch, event.Branch)
 }
 
-// rearrangeEventsForLatestFunctionResponse
-// This function only acts if the very last event is a function response.
-// It searches backward for the matching call, deletes all intervening events,
-// and appends a single (merged) response.
-// If the latest function_response is for an async function_call, all events
-// between the initial function_call and the latest function_response will be removed.
-func rearrangeEventsForLatestFunctionResponse(events []*session.Event) ([]*session.Event, error) {
+// dropOrphanedFunctionResponses also identifies surviving events whose orphaned
+// responses were removed, so later rearrangement preserves their remaining content.
+func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
+	callIDs := make(map[string]struct{})
+	for _, event := range allEvents {
+		for _, call := range utils.FunctionCalls(utils.Content(event)) {
+			if call.ID != "" {
+				callIDs[call.ID] = struct{}{}
+			}
+		}
+	}
+
+	isOrphan := func(part *genai.Part) bool {
+		if part == nil || part.FunctionResponse == nil || part.FunctionResponse.ID == "" {
+			return false
+		}
+		_, found := callIDs[part.FunctionResponse.ID]
+		return !found
+	}
+
+	var orphanedIDs []string
+	result := make([]*session.Event, 0, len(events))
+	orphanRemnants := make(map[*session.Event]bool)
+	for _, event := range events {
+		content := utils.Content(event)
+		if content == nil {
+			result = append(result, event)
+			continue
+		}
+
+		if !slices.ContainsFunc(content.Parts, isOrphan) {
+			result = append(result, event)
+			continue
+		}
+
+		cloned := cloneEvent(event)
+		parts := cloned.LLMResponse.Content.Parts[:0]
+		for _, part := range content.Parts {
+			if isOrphan(part) {
+				orphanedIDs = append(orphanedIDs, part.FunctionResponse.ID)
+				cleaned := *part
+				cleaned.FunctionResponse = nil
+				if isZeroPart(&cleaned) {
+					continue
+				}
+				part = &cleaned
+			}
+			parts = append(parts, part)
+		}
+		cloned.LLMResponse.Content.Parts = parts
+		if len(cloned.LLMResponse.Content.Parts) > 0 {
+			result = append(result, cloned)
+			orphanRemnants[cloned] = true
+		}
+	}
+
+	if len(orphanedIDs) > 0 {
+		log.Printf("adk: dropping function responses with no matching function call: %q", orphanedIDs) //nolint:forbidigo // pre-slog call site
+	}
+	return result, orphanRemnants
+}
+
+// dropOrphanedFunctionCalls removes function calls that no function response
+// in events answers, such as a call left behind by a turn interrupted before
+// its tool ran. Providers that require every call to be answered reject such
+// a history, and it would otherwise be replayed on every later turn.
+//
+// A call without an ID is kept, because there is no ID to match a response
+// against, so a missing response proves nothing. A call listed in an event's
+// LongRunningToolIDs is kept, because it is legitimately awaiting a response.
+//
+// Events carrying a dropped call are cloned, so the session history is not
+// modified, and an event left with no parts is removed.
+func dropOrphanedFunctionCalls(events []*session.Event) []*session.Event {
+	answered := make(map[string]struct{})
+	for _, event := range events {
+		for _, response := range utils.FunctionResponses(utils.Content(event)) {
+			if response.ID != "" {
+				answered[response.ID] = struct{}{}
+			}
+		}
+		for _, id := range event.LongRunningToolIDs {
+			answered[id] = struct{}{}
+		}
+	}
+
+	isOrphan := func(part *genai.Part) bool {
+		if part == nil || part.FunctionCall == nil || part.FunctionCall.ID == "" {
+			return false
+		}
+		_, found := answered[part.FunctionCall.ID]
+		return !found
+	}
+
+	var orphanedIDs []string
+	result := make([]*session.Event, 0, len(events))
+	for _, event := range events {
+		content := utils.Content(event)
+		if content == nil || !slices.ContainsFunc(content.Parts, isOrphan) {
+			result = append(result, event)
+			continue
+		}
+
+		// The whole part goes, thought signature included, as in adk-python.
+		cloned := cloneEvent(event)
+		parts := cloned.LLMResponse.Content.Parts[:0]
+		for _, part := range content.Parts {
+			if isOrphan(part) {
+				orphanedIDs = append(orphanedIDs, part.FunctionCall.ID)
+				continue
+			}
+			parts = append(parts, part)
+		}
+		cloned.LLMResponse.Content.Parts = parts
+		if len(parts) > 0 {
+			result = append(result, cloned)
+		}
+	}
+
+	if len(orphanedIDs) > 0 {
+		log.Printf("adk: dropping function calls with no matching function response: %q", orphanedIDs) //nolint:forbidigo // pre-slog call site
+	}
+	return result
+}
+
+// rearrangeEventsForLatestFunctionResponse merges responses to the latest event's
+// matching call while preserving unrelated tool events and orphanRemnants.
+// Retaining orphanRemnants is an exception for content left by orphan pruning;
+// other intervening non-tool events, including ordinary user and model text,
+// are still dropped.
+func rearrangeEventsForLatestFunctionResponse(events []*session.Event, orphanRemnants map[*session.Event]bool) ([]*session.Event, error) {
 	if len(events) < 2 {
 		return events, nil
 	}
@@ -334,6 +528,11 @@ SearchLoop: // A label to allow breaking out of the nested loop
 
 		responses := utils.FunctionResponses(event.Content)
 		if len(responses) == 0 {
+			// Unlike Python's blanket intermediate-event removal, retain content
+			// deliberately preserved when pruning unrelated orphaned responses.
+			if orphanRemnants[event] {
+				resultEvents = append(resultEvents, event)
+			}
 			continue
 		}
 
@@ -372,7 +571,15 @@ SearchLoop: // A label to allow breaking out of the nested loop
 // pair function calls with their corresponding responses, which is especially
 // useful for histories involving long running tool calls where
 // responses may not have originally been consecutive. It preserves all
-// non-tool-call events (like user messages) in their original order.
+// non-tool-call events (like user messages) in their original order relative
+// to one another. Their position relative to the surrounding tool exchanges
+// can change, because a pair routed to the tail moves past them.
+//
+// Adjacency alone is not enough. When the last event is a function response —
+// a long running tool completing after unrelated tool exchanges were already
+// recorded — pairing it with its much earlier call would bury it mid-history
+// and leave a stale exchange as the final content, which is what the model
+// answers. So the pair(s) answered by the last event are emitted last.
 //
 // It returns a new, correctly ordered slice of events or an error if the
 // history is malformed (e.g., a response is found without a corresponding call).
@@ -393,8 +600,18 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		}
 	}
 
-	// Rebuild the event list
-	var resultEvents []*session.Event
+	// Index of the last event when it is a function response, otherwise -1.
+	// Only a response event's index can appear in callIDToResponseEventIndex,
+	// so leaving this at -1 makes the relocation below a no-op for every
+	// history that does not end on a function response.
+	lastResponseEventIdx := -1
+	if len(utils.FunctionResponses(events[len(events)-1].Content)) > 0 {
+		lastResponseEventIdx = len(events) - 1
+	}
+
+	// Rebuild the event list. tailEvents holds the call/response pair(s)
+	// answered by the last event; it is appended after everything else.
+	var resultEvents, tailEvents []*session.Event
 
 	for _, event := range events {
 		// If the event contains responses, skip it. It will be handled
@@ -407,55 +624,71 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		if len(calls) == 0 {
 			// This is a regular event (e.g., user message). Just append it.
 			resultEvents = append(resultEvents, event)
+			continue
+		}
+
+		// This is a function call event. The call and its consolidated
+		// response move together as one unit, so the pair holds at most two
+		// events.
+		pair := make([]*session.Event, 0, 2)
+		pair = append(pair, event)
+
+		// Find the unique indices of all corresponding response events.
+		// Using a map[int]struct{} as a set.
+		responseEventIndicesSet := make(map[int]struct{})
+		for _, call := range calls {
+			if index, found := callIDToResponseEventIndex[call.ID]; found {
+				responseEventIndicesSet[index] = struct{}{}
+			}
+		}
+
+		switch len(responseEventIndicesSet) {
+		case 0:
+			// No responses were found for any call in this event. This is
+			// reachable: a long running tool or a deferring ResponseDeferrer
+			// produces a call with no response event of its own.
+		case 1:
+			// A single unique response event, so use it directly.
+			for index := range responseEventIndicesSet { // A trick to get the single key
+				pair = append(pair, events[index])
+			}
+		default:
+			// Multiple response events exist for that function call so we merge them.
+			//
+			// This branch does reach the tail routing below, on well-formed
+			// input. It needs one call event whose siblings are answered by two
+			// different response events, plus pass 1 leaving the history alone:
+			// rearrangeEventsForLatestFunctionResponse returns early when the
+			// event before the last one carries any call the last event
+			// answers, so it merges nothing. CALL(c1,c2) | RESP(c2) | CALL(c3)
+			// | RESP(c1,c3) does both, and CALL(c1,c2) merges here and then
+			// moves to the tail.
+			//
+			// Collect and sort the indices to process events in order.
+			sortedIndices := slices.Sorted(maps.Keys(responseEventIndicesSet))
+
+			// Collect the actual event objects to be merged.
+			eventsToMerge := make([]*session.Event, len(sortedIndices))
+			for i, index := range sortedIndices {
+				eventsToMerge[i] = events[index]
+			}
+
+			// Merge the events into a single response.
+			mergedEvent, err := mergeFunctionResponseEvents(eventsToMerge)
+			if err != nil {
+				return nil, fmt.Errorf("failed to merge response events: %w", err)
+			}
+			pair = append(pair, mergedEvent)
+		}
+
+		if _, answeredByLastEvent := responseEventIndicesSet[lastResponseEventIdx]; answeredByLastEvent {
+			tailEvents = append(tailEvents, pair...)
 		} else {
-			// This is a function call event, append it and search for responses
-			resultEvents = append(resultEvents, event)
-
-			// Find the unique indices of all corresponding response events.
-			// Using a map[int]struct{} as a set.
-			responseEventIndicesSet := make(map[int]struct{})
-			for _, call := range calls {
-				if index, found := callIDToResponseEventIndex[call.ID]; found {
-					responseEventIndicesSet[index] = struct{}{}
-				}
-			}
-
-			// If no responses were found for any calls in this event, continue.
-			if len(responseEventIndicesSet) == 0 {
-				continue
-			}
-
-			// If there's only one unique response event, append it directly.
-			if len(responseEventIndicesSet) == 1 {
-				for index := range responseEventIndicesSet { // A trick to get the single key
-					resultEvents = append(resultEvents, events[index])
-				}
-			} else {
-				// Multiple response events exist for that function call so we merge them.
-				// Collect and sort the indices to process events in order.
-				var sortedIndices []int
-				for index := range responseEventIndicesSet {
-					sortedIndices = append(sortedIndices, index)
-				}
-				sort.Ints(sortedIndices)
-
-				// Collect the actual event objects to be merged.
-				eventsToMerge := make([]*session.Event, len(sortedIndices))
-				for i, index := range sortedIndices {
-					eventsToMerge[i] = events[index]
-				}
-
-				// Merge the events and append the single result.
-				mergedEvent, err := mergeFunctionResponseEvents(eventsToMerge)
-				if err != nil {
-					return nil, fmt.Errorf("failed to merge response events: %w", err)
-				}
-				resultEvents = append(resultEvents, mergedEvent)
-			}
+			resultEvents = append(resultEvents, pair...)
 		}
 	}
 
-	return resultEvents, nil
+	return append(resultEvents, tailEvents...), nil
 }
 
 // mergeFunctionResponseEvents merges a list of function response events into one.
@@ -499,7 +732,7 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 	// 2. Create an index (map) of function_response parts by their ID
 	partIndicesInMergedEvent := make(map[string]int)
 	for idx, part := range partsInMergedEvent {
-		if part.FunctionResponse != nil {
+		if part != nil && part.FunctionResponse != nil {
 			functionCallID := part.FunctionResponse.ID
 			partIndicesInMergedEvent[functionCallID] = idx
 		}
@@ -513,7 +746,7 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 
 		// 4. Update or Append parts
 		for _, part := range event.LLMResponse.Content.Parts {
-			if part.FunctionResponse != nil {
+			if part != nil && part.FunctionResponse != nil {
 				functionCallID := part.FunctionResponse.ID
 				// If we've seen this response ID before, replace it
 				if idx, found := partIndicesInMergedEvent[functionCallID]; found {
@@ -547,14 +780,43 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 //	In multi-agent scenarios, the "current turn" for an agent starts from an
 //	actual user or from another agent.
 func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
-	// Find the latest event that starts the current turn and process from there
-	for i := len(events) - 1; i >= 0; i-- {
-		event := events[i]
+	// The IDs of every call in the session, an empty one included. Full-history
+	// mode pairs a result and a call that both lack an ID, so none mode tracks
+	// them too; skipping them, as adk-python does, would leave such a result
+	// with no call once a user turn sits between them.
+	callIDs := make(map[string]struct{})
+	for _, event := range events {
+		for _, call := range utils.FunctionCalls(utils.Content(event)) {
+			callIDs[call.ID] = struct{}{}
+		}
+	}
+	// Find the latest event that starts the current turn and process from there.
+	// A tool result the caller posted back (a long-running tool's, say) is not
+	// a turn start, and the turn has to reach back to the call it answers, past
+	// any user turn sent while the tool was pending. This follows adk-python's
+	// _get_current_turn_contents, in a different order: adk-python records a
+	// posted-back result before its _should_include_event_in_context check and,
+	// for single-turn agents, collects call IDs from branch-filtered events.
+	// Here a result counts only once it passes the branch and isolation-scope
+	// checks below, and call IDs come from every event.
+	unanswered := make(map[string]struct{})
+	// The latest hand-over skipped as a turn start below, if any.
+	handover := -1
+	for i, event := range slices.Backward(events) {
+		for _, call := range utils.FunctionCalls(utils.Content(event)) {
+			delete(unanswered, call.ID)
+		}
 		// Events from a sibling branch are not part of this agent's
 		// current turn. In parallel delegations, a sibling may append its
 		// response after this agent's user input; treating that response as
 		// the pivot would slice the input out of the request.
 		if !eventBelongsToBranch(branch, event) {
+			continue
+		}
+		// A tool's sub-branch event is skipped in the contents, so it
+		// cannot start the turn either: it would cut off the call and
+		// the response that came before it.
+		if isToolSubBranchEvent(branch, event, agentName, callIDs) {
 			continue
 		}
 		// An out-of-scope event cannot start this agent's turn: it is
@@ -563,24 +825,118 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		if event.IsolationScope != isolationScope {
 			continue
 		}
-		if event.Author == "user" || isOtherAgentReply(agentName, event) {
-			return buildContentsDefault(agentName, branch, isolationScope, events[i:], isSingleTurn, userContent)
+		if isSubmittedToolResult(event) {
+			for _, response := range utils.FunctionResponses(utils.Content(event)) {
+				if _, ok := callIDs[response.ID]; ok {
+					unanswered[response.ID] = struct{}{}
+				}
+			}
+			continue
 		}
+		if len(unanswered) > 0 {
+			continue
+		}
+		// An event that gives the model nothing to read is left out of the
+		// contents, so it cannot start the turn either: it would slice out
+		// the input before it. This matches adk-python's
+		// _should_include_event_in_context gate for an event with no content,
+		// role or parts. An event whose parts are all empty still starts the
+		// turn here, because isEmptyEvent does not look inside the parts.
+		if isEmptyEvent(event) {
+			continue
+		}
+		// An event discarded by foreign conversion cannot start a visible
+		// turn: keep searching so it does not slice out the preceding input.
+		if isOtherAgentReply(agentName, event) && !compactioninternal.HasUsableSummary(event) && ConvertForeignEvent(event) == nil {
+			continue
+		}
+		if event.Author != "user" && !isOtherAgentReply(agentName, event) {
+			continue
+		}
+		// A transfer_to_agent hand-over continues the turn of the request it
+		// hands over, so it stays in the prompt as context rather than
+		// starting the turn and slicing that request out. As in adk-python's
+		// _is_direct_transfer.
+		if isDirectTransfer(event) {
+			if handover < 0 {
+				handover = i
+			}
+			continue
+		}
+		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
+	}
+	// With no earlier turn start, the turn starts at the latest hand-over, the
+	// event it started at before hand-overs were skipped. Falling back to the
+	// whole session instead would show the agent its own earlier turns.
+	// adk-python returns [] here.
+	if handover >= 0 {
+		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[handover:], events, isSingleTurn, userContent)
 	}
 	// NOTE: in Python, it returns [] if there is no event authored by a user or another agent,
 	// but that may be a bug.
 	return buildContentsDefault(agentName, branch, isolationScope, events, isSingleTurn, userContent)
 }
 
+// isEmptyEvent reports whether ev gives the model nothing to read: no content
+// with a role and parts, no transcription and no usable compaction summary.
+func isEmptyEvent(ev *session.Event) bool {
+	content := utils.Content(ev)
+	return (content == nil || content.Role == "" || len(content.Parts) == 0) &&
+		ev.LLMResponse.InputTranscription == nil && ev.LLMResponse.OutputTranscription == nil &&
+		!compactioninternal.HasUsableSummary(ev)
+}
+
+// isSubmittedToolResult reports whether ev is a tool result the caller posted
+// back as a user-authored function response.
+func isSubmittedToolResult(ev *session.Event) bool {
+	return ev.Author == "user" && len(utils.FunctionResponses(utils.Content(ev))) > 0
+}
+
+// isDirectTransfer reports whether ev is a transfer_to_agent call or the
+// response that carries out the transfer.
+func isDirectTransfer(ev *session.Event) bool {
+	if ev.Actions.TransferToAgent != "" {
+		return true
+	}
+	return slices.ContainsFunc(utils.FunctionCalls(utils.Content(ev)), func(call *genai.FunctionCall) bool {
+		return call.Name == transferAgentName
+	})
+}
+
 func isOtherAgentReply(currentAgentName string, ev *session.Event) bool {
 	return ev.Author != currentAgentName && ev.Author != "user"
 }
 
+// recordCallAuthors sets ev's author as the author of each function call with
+// an id in ev. A call without one is skipped, so a response without an id never
+// matches it.
+func recordCallAuthors(authors map[string]string, ev *session.Event) {
+	for _, call := range utils.FunctionCalls(utils.Content(ev)) {
+		if call.ID != "" {
+			authors[call.ID] = ev.Author
+		}
+	}
+}
+
+// answersOtherAgentCall reports whether ev holds a function response to a call
+// that an agent other than currentAgentName made.
+func answersOtherAgentCall(currentAgentName string, ev *session.Event, callAuthors map[string]string) bool {
+	for _, response := range utils.FunctionResponses(utils.Content(ev)) {
+		author, ok := callAuthors[response.ID]
+		if ok && author != currentAgentName && author != "user" {
+			return true
+		}
+	}
+	return false
+}
+
 // ConvertForeignEvent converts an event authored by another agent as
 // a user-content event.
-// This is to provide another aget's output as context to the current agent,
+// This is to provide another agent's output as context to the current agent,
 // so that the current agent can continue to respond, such as summarizing
 // the previous agent's reply, etc.
+// Thought parts, nil parts and standalone metadata are omitted. A non-empty
+// event with no remaining payload returns nil.
 func ConvertForeignEvent(ev *session.Event) *session.Event {
 	content := utils.Content(ev)
 	if content == nil || len(content.Parts) == 0 {
@@ -592,6 +948,24 @@ func ConvertForeignEvent(ev *session.Event) *session.Event {
 		Parts: []*genai.Part{{Text: "For context:"}},
 	}
 	for _, p := range content.Parts {
+		if p == nil {
+			continue
+		}
+		// Never replay another agent's private reasoning into the current
+		// agent's context. Matches adk-python's _present_other_agent_message,
+		// which drops thought parts as the first step of its per-part loop.
+		if p.Thought {
+			continue
+		}
+		// The live audio cache authors its blob events as the agent that
+		// spoke, so another agent sees them as foreign events. Skipping the
+		// refs here, rather than only after conversion, lets an event whose
+		// only parts are internal refs convert to nil: the default arm below
+		// would otherwise carry the ref past the header-only check and leave
+		// a bare "For context:" turn once the part filter strips it.
+		if googlellm.IsInternalLiveArtifactPart(p) {
+			continue
+		}
 		switch {
 		case p.Text != "":
 			converted.Parts = append(converted.Parts, &genai.Part{
@@ -605,9 +979,19 @@ func ConvertForeignEvent(ev *session.Event) *session.Event {
 			converted.Parts = append(converted.Parts, &genai.Part{
 				Text: fmt.Sprintf("[%s] `%s` tool returned result: %v", ev.Author, p.FunctionResponse.Name, stringify(p.FunctionResponse.Response)),
 			})
-		default: // fallback to the original part for non-text and non-functionCall parts.
+		case p.InlineData != nil || p.FileData != nil || p.ExecutableCode != nil || p.CodeExecutionResult != nil ||
+			p.ToolCall != nil || p.ToolResponse != nil || p.AudioTranscription != nil:
+			// Keep Go's server-tool and transcript parts alongside Python's
+			// media/code payloads. Standalone metadata has no relay payload.
 			converted.Parts = append(converted.Parts, p)
 		}
+	}
+
+	// If only the "For context:" header remains (e.g. a thought-only foreign
+	// turn), drop the event entirely rather than emitting a bare header, as
+	// adk-python's _present_other_agent_message returns None in this case.
+	if len(converted.Parts) == 1 {
+		return nil
 	}
 
 	return &session.Event{ // made-up event. Don't go through types.NewEvent.
@@ -642,6 +1026,12 @@ func shouldExcludeEvent(ev *session.Event) bool {
 		return false
 	}
 	for _, p := range c.Parts {
+		// adk-python rejects a null part when decoding a request or building
+		// Content, but here a nil part can already be in the session, for
+		// example from an SDK caller.
+		if p == nil {
+			continue
+		}
 		if p.FunctionCall != nil {
 			switch p.FunctionCall.Name {
 			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName:
@@ -739,6 +1129,7 @@ func cloneEvent(e *session.Event) *session.Event {
 		IsolationScope: e.IsolationScope,
 		Author:         e.Author,
 		Actions:        e.Actions,
+		LLMResponse:    e.LLMResponse,
 	}
 
 	// 2. Deep copy the LongRunningToolIDs slice
@@ -747,8 +1138,7 @@ func cloneEvent(e *session.Event) *session.Event {
 		copy(newEvent.LongRunningToolIDs, e.LongRunningToolIDs)
 	}
 
-	// TODO check if copy parts is needed
-	// 3. Deep copy the LLMResponse pointer struct and content
+	// Own the parts array so pruning and rearrangement cannot mutate session history.
 	if e.LLMResponse.Content != nil {
 		newEvent.LLMResponse.Content = &genai.Content{
 			Parts: make([]*genai.Part, len(e.LLMResponse.Content.Parts)),
@@ -758,4 +1148,101 @@ func cloneEvent(e *session.Event) *session.Event {
 	}
 
 	return newEvent
+}
+
+// copyContent returns the same copy as clone(c): pointers, slices (with the
+// same length and capacity) and maps are fresh, while values held in
+// interface-typed fields, such as the entries of FunctionCall.Args, stay
+// shared. It copies Content and Part field by field and byte slices in one
+// block, and leaves the less common nested types to clone.
+func copyContent(c *genai.Content) *genai.Content {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.Parts != nil {
+		out.Parts = make([]*genai.Part, len(c.Parts), cap(c.Parts))
+		for i, p := range c.Parts {
+			out.Parts[i] = copyPart(p)
+		}
+	}
+	return &out
+}
+
+func copyPart(p *genai.Part) *genai.Part {
+	if p == nil {
+		return nil
+	}
+	// Assign every field, then replace each one that refers to memory.
+	// TestCopyPartCoversEveryField fails when genai.Part gains such a field
+	// that is not replaced here.
+	out := *p
+	out.ThoughtSignature = cloneSlice(p.ThoughtSignature)
+	if p.InlineData != nil {
+		blob := *p.InlineData
+		blob.Data = cloneSlice(blob.Data)
+		out.InlineData = &blob
+	}
+	if p.FileData != nil {
+		fd := *p.FileData
+		out.FileData = &fd
+	}
+	if p.FunctionCall != nil {
+		fc := *p.FunctionCall
+		fc.Args = maps.Clone(fc.Args)
+		fc.PartialArgs = clone(fc.PartialArgs)
+		fc.WillContinue = clone(fc.WillContinue)
+		out.FunctionCall = &fc
+	}
+	if p.FunctionResponse != nil {
+		fr := *p.FunctionResponse
+		fr.Response = maps.Clone(fr.Response)
+		fr.Parts = clone(fr.Parts)
+		fr.WillContinue = clone(fr.WillContinue)
+		out.FunctionResponse = &fr
+	}
+	out.MediaResolution = clone(p.MediaResolution)
+	out.CodeExecutionResult = clone(p.CodeExecutionResult)
+	out.ExecutableCode = clone(p.ExecutableCode)
+	out.VideoMetadata = clone(p.VideoMetadata)
+	out.ToolCall = clone(p.ToolCall)
+	out.ToolResponse = clone(p.ToolResponse)
+	out.PartMetadata = maps.Clone(p.PartMetadata)
+	out.AudioTranscription = clone(p.AudioTranscription)
+	out.SpeechMetadata = clone(p.SpeechMetadata)
+	return &out
+}
+
+// cloneSlice copies s into a new slice of the same length and capacity, and
+// keeps nil and empty apart.
+func cloneSlice[S ~[]E, E any](s S) S {
+	if s == nil {
+		return nil
+	}
+	out := make(S, len(s), cap(s))
+	copy(out, s)
+	return out
+}
+
+// isZeroPart reports whether reflect.ValueOf(*p).IsZero() would, without
+// reflection. TestIsZeroPartCoversEveryField fails when genai.Part gains a
+// field this list does not name.
+func isZeroPart(p *genai.Part) bool {
+	return p.Text == "" &&
+		!p.Thought &&
+		p.ThoughtSignature == nil &&
+		p.InlineData == nil &&
+		p.FileData == nil &&
+		p.FunctionCall == nil &&
+		p.FunctionResponse == nil &&
+		p.ToolCall == nil &&
+		p.ToolResponse == nil &&
+		p.ExecutableCode == nil &&
+		p.CodeExecutionResult == nil &&
+		p.VideoMetadata == nil &&
+		p.MediaResolution == nil &&
+		p.AudioTranscription == nil &&
+		p.SpeechMetadata == nil &&
+		p.MediaProcessing == "" &&
+		p.PartMetadata == nil
 }

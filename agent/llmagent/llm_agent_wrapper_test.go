@@ -16,20 +16,30 @@ package llmagent_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 // TestDispatchTaskFC_IsolationScope exercises the full
@@ -76,7 +86,7 @@ func TestDispatchTaskFC_IsolationScope(t *testing.T) {
 
 	// Coordinator: a chat-mode LlmAgent that on its first turn emits
 	// a TaskAgentTool FC to delegate to the task sub-agent, then on
-	// its second turn (after the wrapper synthesises the task's FR)
+	// its second turn (after the wrapper synthesizes the task's FR)
 	// emits a final text "delegation complete" and exits.
 	coordLLM := &scriptedLLM{
 		turns: []*model.LLMResponse{
@@ -172,6 +182,8 @@ type scriptedLLM struct {
 
 func (s *scriptedLLM) Name() string { return "scripted-mock" }
 
+func (*scriptedLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (s *scriptedLLM) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	idx := s.callIdx
 	s.callIdx++
@@ -255,6 +267,17 @@ func TestPrepareLLMAgentInput(t *testing.T) {
 		}
 	})
 
+	// The function is exported, and both things it does with ctx — resolving the
+	// mode, and reading InvocationID for the event — dereference it. Every other
+	// subtest supplies a real context, so without this one the guard never runs.
+	t.Run("nil ctx returns nil instead of panicking", func(t *testing.T) {
+		t.Parallel()
+		a := makeLLMAgent(t, "x", withMode(llmagent.ModeSingleTurn))
+		if got := llmagent.PrepareLLMAgentInput(a, nil, "some input"); got != nil {
+			t.Errorf("llmagent.PrepareLLMAgentInput with a nil ctx = %v, want nil", got)
+		}
+	})
+
 	t.Run("non-LlmAgent returns nil", func(t *testing.T) {
 		t.Parallel()
 		a, err := agent.New(agent.Config{Name: "plain"})
@@ -327,7 +350,7 @@ func TestPrepareLLMAgentInput(t *testing.T) {
 		}
 	})
 
-	t.Run("single_turn + struct input is JSON-marshalled", func(t *testing.T) {
+	t.Run("single_turn + struct input is JSON-marshaled", func(t *testing.T) {
 		t.Parallel()
 		a := makeLLMAgent(t, "st", withMode(llmagent.ModeSingleTurn))
 		ctx := newStubNodeContext(t, a, "")
@@ -345,7 +368,7 @@ func TestPrepareLLMAgentInput(t *testing.T) {
 		// JSON map iteration order is non-deterministic; check both keys present.
 		if !strings.Contains(text, `"task":"summarize"`) ||
 			!strings.Contains(text, `"limit":5`) {
-			t.Errorf("text %q does not look like marshalled %+v", text, input)
+			t.Errorf("text %q does not look like marshaled %+v", text, input)
 		}
 	})
 
@@ -375,6 +398,42 @@ func TestPrepareLLMAgentInput(t *testing.T) {
 		}
 		if got.IsolationScope != "" {
 			t.Errorf("IsolationScope = %q, want empty", got.IsolationScope)
+		}
+	})
+
+	// What this function's change actually did: it reads the resolved mode
+	// rather than the declaration, so an UNDECLARED agent seeds when a
+	// placement bound it single_turn and does not otherwise. Every row above
+	// declares a mode, so none of them can tell the two apart.
+	//
+	// Only the second row discriminates — the first passes on the merge base
+	// too, where an undeclared agent simply failed the declaration test. It is
+	// the control, and it is here because there was no unset-mode row at all.
+	t.Run("undeclared with no binding returns nil", func(t *testing.T) {
+		t.Parallel()
+		a := makeLLMAgent(t, "u")
+		ctx := newStubNodeContext(t, a, "")
+		if got := llmagent.PrepareLLMAgentInput(a, ctx, "hello"); got != nil {
+			t.Errorf("PrepareLLMAgentInput for an unplaced undeclared agent = %v, want nil", got)
+		}
+	})
+
+	t.Run("undeclared bound single_turn by a placement seeds", func(t *testing.T) {
+		t.Parallel()
+		a := makeLLMAgent(t, "u")
+		internalAgent, ok := a.(llminternal.Agent)
+		if !ok {
+			t.Fatal("agent is not an llminternal.Agent")
+		}
+		state := llminternal.Reveal(internalAgent)
+		bound := llminternal.WithBoundMode(t.Context(), a.Name(), state, llminternal.ModeSingleTurn)
+		ic := icontext.NewInvocationContext(bound, icontext.InvocationContextParams{
+			Agent:        a,
+			InvocationID: "inv-bound",
+		})
+		got := llmagent.PrepareLLMAgentInput(a, agent.NewContext(ic), "hello")
+		if got == nil {
+			t.Fatal("expected a seed event for an agent a placement bound single_turn; got nil")
 		}
 	})
 }
@@ -564,6 +623,92 @@ func TestProcessLLMAgentOutput(t *testing.T) {
 		}
 	})
 
+	t.Run("OutputSchema valid JSON: parsed Output is not marked MessageAsOutput", func(t *testing.T) {
+		t.Parallel()
+		schema := &genai.Schema{
+			Type: genai.TypeObject,
+			Properties: map[string]*genai.Schema{
+				"title": {Type: genai.TypeString},
+			},
+		}
+		const key = "story"
+		a := makeLLMAgent(t, "x", withOutputSchema(schema), withOutputKey(key))
+		ev := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content: &genai.Content{
+					Role:  "model",
+					Parts: []*genai.Part{{Text: `{"title":"T"}`}},
+				},
+			},
+		}
+		if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		want := map[string]any{"title": "T"}
+		if diff := cmp.Diff(want, ev.Output); diff != "" {
+			t.Errorf("Output mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(want, ev.Actions.StateDelta[key]); diff != "" {
+			t.Errorf("StateDelta[%q] mismatch (-want +got):\n%s", key, diff)
+		}
+		if ev.NodeInfo != nil && ev.NodeInfo.MessageAsOutput {
+			t.Errorf("MessageAsOutput = true, want unset (the parsed Output is the node output)")
+		}
+	})
+
+	t.Run("OutputSchema empty object reply: Output is the empty map, not marked MessageAsOutput", func(t *testing.T) {
+		t.Parallel()
+		schema := &genai.Schema{
+			Type: genai.TypeObject,
+			Properties: map[string]*genai.Schema{
+				"title": {Type: genai.TypeString},
+			},
+		}
+		a := makeLLMAgent(t, "x", withOutputSchema(schema))
+		ev := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content: &genai.Content{
+					Role:  "model",
+					Parts: []*genai.Part{{Text: "{}"}},
+				},
+			},
+		}
+		if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if diff := cmp.Diff(map[string]any{}, ev.Output); diff != "" {
+			t.Errorf("Output mismatch (-want +got):\n%s", diff)
+		}
+		if ev.NodeInfo != nil && ev.NodeInfo.MessageAsOutput {
+			t.Errorf("MessageAsOutput = true, want unset (the empty map is the node output)")
+		}
+	})
+
+	t.Run("OutputSchema null reply: marked MessageAsOutput", func(t *testing.T) {
+		t.Parallel()
+		schema := &genai.Schema{
+			Type: genai.TypeObject,
+			Properties: map[string]*genai.Schema{
+				"title": {Type: genai.TypeString},
+			},
+		}
+		a := makeLLMAgent(t, "x", withOutputSchema(schema))
+		ev := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content: &genai.Content{
+					Role:  "model",
+					Parts: []*genai.Part{{Text: "null"}},
+				},
+			},
+		}
+		if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+			t.Fatalf("err = %v, want nil", err)
+		}
+		if ev.NodeInfo == nil || !ev.NodeInfo.MessageAsOutput {
+			t.Errorf("MessageAsOutput is unset, want true (a null reply has no parsed value to keep)")
+		}
+	})
+
 	t.Run("OutputSchema invalid JSON: returns validation error", func(t *testing.T) {
 		t.Parallel()
 		schema := &genai.Schema{
@@ -683,6 +828,117 @@ func TestRunLLMAgentAsNode_UnsupportedMode_Errors(t *testing.T) {
 		t.Errorf("err = %q, want it to enumerate the supported modes", gotErr.Error())
 	}
 }
+
+// Resolving the mode reads ctx, so an exported entry point has to reject a nil
+// one rather than dereference it. This agent declares single_turn, so on the
+// merge base it passed the mode check and then panicked at ctx.UserContent().
+// Erroring before any of that is better. (The bogus-mode test above is the case
+// where the base did error at the check.)
+func TestRunLLMAgentAsNode_NilContext_Errors(t *testing.T) {
+	t.Parallel()
+	a := makeLLMAgent(t, "x", withMode(llmagent.ModeSingleTurn))
+
+	var gotErr error
+	for _, err := range llmagent.RunLLMAgentAsNode(a, nil, nil) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected an error for a nil context; got nil")
+	}
+	if !strings.Contains(gotErr.Error(), "nil context") {
+		t.Errorf("err = %q, want it to mention a nil context", gotErr.Error())
+	}
+}
+
+// A declared single_turn agent can reach the wrapper with nothing bound for
+// it: runner.findAgentToRun picks such a sub-agent to handle the next turn,
+// and no graph node is involved. The wrapper binds the mode it resolved before
+// running the agent, so the request processors take the same branch it did.
+// Without that, the wrapper drives one turn while the contents processor still
+// assembles the whole conversation.
+func TestRunLLMAgentAsNode_DeclaredSingleTurn_BindsForTheRequestProcessors(t *testing.T) {
+	t.Parallel()
+
+	llm := &recordingLLM{}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "worker",
+		Model: llm,
+		Mode:  llmagent.ModeSingleTurn,
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+
+	svc := session.InMemoryService()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u"})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	// The current user turn has to be in the session, as the runner puts it
+	// there before running the agent: the backward scan that isolates the
+	// current turn skips this agent's own events, so a history ending on one
+	// pivots at index 0 and returns everything either way.
+	prior := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("EARLIER_TURN", "user")}},
+		{Author: "worker", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("earlier answer", "model")}},
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("current question", "user")}},
+	}
+	for _, ev := range prior {
+		if err := svc.AppendEvent(t.Context(), resp.Session, ev); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:        a,
+		Session:      resp.Session,
+		UserContent:  genai.NewContentFromText("current question", "user"),
+		InvocationID: "inv-declared-single-turn",
+	})
+	// nodeInput is nil, which is the resume shape of the runner path rather than
+	// every turn of it — a fresh turn passes the user text down. Nil is what
+	// this test wants either way: with nothing to seed, hiding history rests on
+	// the binding alone.
+	for _, err := range llmagent.RunLLMAgentAsNode(a, agent.NewContext(ic), nil) {
+		if err != nil {
+			t.Fatalf("RunLLMAgentAsNode: %v", err)
+		}
+	}
+
+	if llm.got == nil {
+		t.Fatal("model was never called")
+	}
+	for _, c := range llm.got.Contents {
+		for _, p := range c.Parts {
+			if p != nil && strings.Contains(p.Text, "EARLIER_TURN") {
+				t.Errorf("declared single_turn agent saw conversation history; contents = %v", llm.got.Contents)
+			}
+		}
+	}
+}
+
+// recordingLLM keeps the first request it serves and always answers with text.
+type recordingLLM struct{ got *model.LLMRequest }
+
+func (*recordingLLM) Name() string { return "recording" }
+
+func (*recordingLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *recordingLLM) GenerateContent(_ context.Context, r *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	if m.got == nil {
+		m.got = r
+	}
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{Content: &genai.Content{
+			Role:  "model",
+			Parts: []*genai.Part{{Text: "answer"}},
+		}}, nil)
+	}
+}
+
+var _ model.LLM = (*recordingLLM)(nil)
 
 // TestRunLLMAgentAsNode_Task_HappyPath drives a task-mode agent
 // end-to-end via the runner. The scripted LLM emits finish_task
@@ -823,11 +1079,11 @@ func runChatCoordinatorOneTurn(t *testing.T, coord agent.Agent, userText string)
 // the coordinator must see both FRs before producing its final reply.
 //
 // Note on chat-loop semantics: the coordinator's first LLM turn emits
-// ONE task FC (to sub_a); the wrapper dispatches it and synthesises
+// ONE task FC (to sub_a); the wrapper dispatches it and synthesizes
 // the FR; the loop re-enters Agent.Run; the second LLM turn emits the
 // FC for sub_b; same dispatch; loop re-enters once more; the third
 // LLM turn emits the final coordinator reply. So this test pins
-// runChat's sequential dispatch-and-re-enter behaviour.
+// runChat's sequential dispatch-and-re-enter behavior.
 func TestChatRoot_TwoTaskSubAgents_Sequential(t *testing.T) {
 	t.Parallel()
 	const (
@@ -862,7 +1118,7 @@ func TestChatRoot_TwoTaskSubAgents_Sequential(t *testing.T) {
 	subB := makeTaskAgent(nameB)
 
 	// Coordinator emits FC-A first, then FC-B (after seeing FR-A
-	// synthesised into session), then a final "all done" reply.
+	// synthesized into session), then a final "all done" reply.
 	coordLLM := &scriptedLLM{
 		turns: []*model.LLMResponse{
 			{Content: fcContent(fcIDA, nameA, map[string]any{"q": "first"})},
@@ -1017,7 +1273,7 @@ func TestChatTask_ValidationErrorDrivesRetry(t *testing.T) {
 // TestChatCoordinator_ResumesUnresolvedTaskFC verifies that on
 // the first user turn, the coordinator emits a task FC but no
 // matching FR is produced (we simulate this by stopping the runner
-// before the FR can be synthesised — in this Go variant we instead
+// before the FR can be synthesized — in this Go variant we instead
 // rely on the fact that a fresh runner.Run on a SECOND user turn
 // triggers the wrapper's findUnresolvedTaskDelegations pre-LLM
 // scan, which re-dispatches the still-pending FC before letting the
@@ -1055,7 +1311,7 @@ func TestChatCoordinator_ResumesUnresolvedTaskFC(t *testing.T) {
 	//     FC and re-enter, but to simulate "the session has an
 	//     unresolved FC from a prior turn" we have the coordinator's
 	//     second-turn script emit a terminal text "first done" — this
-	//     happens AFTER the wrapper synthesises the FR on its first
+	//     happens AFTER the wrapper synthesizes the FR on its first
 	//     re-entry, so by the time the second user turn fires below,
 	//     the FC is resolved already.
 	//
@@ -1111,7 +1367,7 @@ func TestChatCoordinator_ResumesUnresolvedTaskFC(t *testing.T) {
 	}
 
 	// Now drive a user turn. The wrapper's pre-LLM scan must find
-	// the pending FC, dispatch it, and synthesise an FR — all
+	// the pending FC, dispatch it, and synthesize an FR — all
 	// BEFORE the coordinator's LLM is called.
 	events := []*session.Event{}
 	for ev, err := range r.Run(t.Context(), "u", "s",
@@ -1159,5 +1415,989 @@ func fcContent(id, name string, args map[string]any) *genai.Content {
 		Parts: []*genai.Part{{
 			FunctionCall: &genai.FunctionCall{ID: id, Name: name, Args: args},
 		}},
+	}
+}
+
+// RunLLMAgentAsNode is exported, and agent.Context.WithAgentContext returns nil
+// for the tool and callback wrappers rather than erroring, so routing the mode
+// binding back through it nils the context out. This pins that the single_turn
+// branch does not do that: it panics if the binding is routed back unguarded.
+//
+// It does not pin the binding itself — the agent declares single_turn, so
+// deleting the bind selects the same branch. Another test in this file covers
+// that.
+func TestRunLLMAgentAsNode_SingleTurnAcceptsAToolContext(t *testing.T) {
+	t.Parallel()
+
+	llm := &recordingLLM{}
+	a := makeLLMAgent(t, "worker", withMode(llmagent.ModeSingleTurn),
+		func(c *llmagent.Config) { c.Model = llm })
+
+	svc := session.InMemoryService()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u"})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:        a,
+		Session:      resp.Session,
+		UserContent:  genai.NewContentFromText("hi", "user"),
+		InvocationID: "inv-tool-ctx",
+	})
+	toolCtx := agent.NewToolContext(ic, "fc-1", &session.EventActions{}, nil)
+
+	for _, err := range llmagent.RunLLMAgentAsNode(a, toolCtx, nil) {
+		if err != nil {
+			t.Fatalf("RunLLMAgentAsNode: %v", err)
+		}
+	}
+	// Not panicking is most of the point, but a branch that quietly stopped
+	// running the agent would satisfy that too. A tool context reports no
+	// session and no run config, so an early bail on either is the plausible
+	// regression, and only reaching the model rules it out.
+	if llm.got == nil {
+		t.Error("the model was never called; the single_turn branch did not run the agent")
+	}
+}
+
+// The regression this change came closest to shipping, and the one case where
+// the chat fallback is not free.
+//
+// An UNDECLARED agent driven from a tool or callback context worked on the merge
+// base: the wrapper stamped it single_turn, and that branch builds its own
+// InvocationContext, which a tool context survives. Resolving to chat instead
+// sends it to runChat, which hands the tool context to agent.Run, whose
+// ctx.WithContext returns nil for that wrapper — a nil dereference several
+// frames down. Measured both ways: the same call completes on the merge base
+// and panicked here until the chat branch started reporting it.
+//
+// So the mode flip is kept, deliberately and documented, and the failure it
+// exposes is made legible instead of fatal. A caller that needs this agent to
+// run over a tool context must declare single_turn or place it at a node.
+func TestRunLLMAgentAsNode_UndeclaredOverAToolContext_ErrorsRatherThanPanics(t *testing.T) {
+	t.Parallel()
+
+	a := makeLLMAgent(t, "worker") // undeclared: resolves to chat with nothing bound
+
+	svc := session.InMemoryService()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u"})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:        a,
+		Session:      resp.Session,
+		UserContent:  genai.NewContentFromText("hi", "user"),
+		InvocationID: "inv-undeclared-tool-ctx",
+	})
+	toolCtx := agent.NewToolContext(ic, "fc-1", &session.EventActions{}, nil)
+
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("panicked instead of reporting the unusable context: %v", r)
+		}
+	}()
+
+	var gotErr error
+	for _, err := range llmagent.RunLLMAgentAsNode(a, toolCtx, nil) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("expected an error for a chat run over a tool context; got nil")
+	}
+	if !strings.Contains(gotErr.Error(), "tool or callback context") {
+		t.Errorf("err = %q, want it to name the unusable context", gotErr.Error())
+	}
+}
+
+// The wrapper's two removed writes are pinned from workflow_test, which leaves
+// `go test ./agent/llmagent/` — the loop someone editing this file runs — unable
+// to see one of them come back. The mode write needs no pin of its own:
+// restoring it fails TestCompactionE2E, TestAgentTransfer and
+// TestToolCallbacksAgent right here, because each drives an undeclared agent
+// whose system instruction changes once it is stamped single_turn. Restoring
+// the IncludeContents write in its guarded form fails nothing in this package
+// at all, hence this test.
+func TestRunLLMAgentAsNode_DoesNotMutateTheAgentsIncludeContents(t *testing.T) {
+	t.Parallel()
+
+	llm := &recordingLLM{}
+	a := makeLLMAgent(t, "worker", withMode(llmagent.ModeSingleTurn),
+		func(c *llmagent.Config) { c.Model = llm })
+
+	internalAgent, ok := a.(llminternal.Agent)
+	if !ok {
+		t.Fatal("agent is not an llminternal.Agent")
+	}
+	if got := llminternal.Reveal(internalAgent).IncludeContents; got != "" {
+		t.Fatalf("precondition: IncludeContents = %q, want empty", got)
+	}
+
+	svc := session.InMemoryService()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u"})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:        a,
+		Session:      resp.Session,
+		UserContent:  genai.NewContentFromText("hi", "user"),
+		InvocationID: "inv-ic",
+	})
+	for _, err := range llmagent.RunLLMAgentAsNode(a, agent.NewContext(ic), "go") {
+		if err != nil {
+			t.Fatalf("RunLLMAgentAsNode: %v", err)
+		}
+	}
+	if llm.got == nil {
+		t.Fatal("the model was never called, so the single_turn path was not exercised")
+	}
+
+	if got := llminternal.Reveal(internalAgent).IncludeContents; got != "" {
+		t.Errorf("IncludeContents after a single_turn run = %q, want empty (a run must not mutate the agent)", got)
+	}
+}
+
+// The third write this PR removes that lives in this package, and the third
+// pinned only from workflow_test. installTaskTools used to stamp chat onto an
+// undeclared sub-agent while building a coordinator's tool list, which is what
+// made a coordinator's view of a shared sub-agent depend on construction order.
+// `go test ./agent/llmagent/` was green with that write restored — the whole
+// suite catches it, but not from the package that owns it.
+func TestLlmAgent_New_DoesNotMutateASubAgentsMode(t *testing.T) {
+	t.Parallel()
+
+	sub, err := llmagent.New(llmagent.Config{Name: "worker"})
+	if err != nil {
+		t.Fatalf("llmagent.New(worker): %v", err)
+	}
+	internalSub, ok := sub.(llminternal.Agent)
+	if !ok {
+		t.Fatal("sub-agent is not an llminternal.Agent")
+	}
+	if got := llminternal.Reveal(internalSub).Mode; got != llminternal.ModeUnset {
+		t.Fatalf("precondition: declared mode = %q, want unset", got)
+	}
+
+	// A declared task sibling, so installTaskTools has something to install and
+	// the loop that used to carry the write actually runs over the undeclared one.
+	task, err := llmagent.New(llmagent.Config{Name: "tasker", Mode: llmagent.ModeTask})
+	if err != nil {
+		t.Fatalf("llmagent.New(tasker): %v", err)
+	}
+	coord, err := llmagent.New(llmagent.Config{
+		Name:      "coordinator",
+		Mode:      llmagent.ModeChat,
+		SubAgents: []agent.Agent{sub, task},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(coordinator): %v", err)
+	}
+	if len(llminternal.Reveal(coord.(llminternal.Agent)).Tools) == 0 {
+		t.Fatal("the coordinator installed no tools, so installTaskTools did not run")
+	}
+
+	if got := llminternal.Reveal(internalSub).Mode; got != llminternal.ModeUnset {
+		t.Errorf("the undeclared sub-agent's mode after building a coordinator = %q, want unset", got)
+	}
+}
+
+type recordingStaticModel struct {
+	replies  []string
+	requests []*model.LLMRequest
+}
+
+func (m *recordingStaticModel) Name() string { return "recording-static" }
+
+func (m *recordingStaticModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *recordingStaticModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		cloned := *req
+		cloned.Contents = append([]*genai.Content(nil), req.Contents...)
+		m.requests = append(m.requests, &cloned)
+		idx := len(m.requests) - 1
+		reply := "default"
+		if idx < len(m.replies) {
+			reply = m.replies[idx]
+		}
+		yield(&model.LLMResponse{
+			Content: genai.NewContentFromText(reply, genai.RoleModel),
+		}, nil)
+	}
+}
+
+func TestLlmAgent_OutputArtifact_MultiTurnDoesNotReplayBody(t *testing.T) {
+	t.Parallel()
+
+	const (
+		rev1Body = "REVISION_ONE_UNIQUE_BODY_MARKER"
+		rev2Body = "REVISION_TWO_UNIQUE_BODY_MARKER"
+	)
+	mockLLM := &recordingStaticModel{replies: []string{rev1Body, rev2Body}}
+	a, err := llmagent.New(llmagent.Config{
+		Name:           "designer",
+		Model:          mockLLM,
+		OutputArtifact: "design.md",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+
+	sessionSvc := session.InMemoryService()
+	artifactSvc := artifact.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             a,
+		SessionService:    sessionSvc,
+		ArtifactService:   artifactSvc,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	for _, prompt := range []string{"draft v1", "draft v2"} {
+		for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText(prompt, genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("r.Run(%q): %v", prompt, err)
+			}
+		}
+	}
+
+	if len(mockLLM.requests) != 2 {
+		t.Fatalf("len(mockLLM.requests) = %d, want 2", len(mockLLM.requests))
+	}
+	for _, content := range mockLLM.requests[1].Contents {
+		for _, part := range content.Parts {
+			if part != nil && strings.Contains(part.Text, rev1Body) {
+				t.Fatalf("second turn prompt replayed revision 1 body: %q", part.Text)
+			}
+		}
+	}
+
+	sessResp, err := sessionSvc.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessionSvc.Get: %v", err)
+	}
+	for ev := range sessResp.Session.Events().All() {
+		if ev.Content == nil {
+			continue
+		}
+		for _, part := range ev.Content.Parts {
+			if part != nil && (strings.Contains(part.Text, rev1Body) || strings.Contains(part.Text, rev2Body)) {
+				t.Fatalf("persisted session event retained artifact body: %q", part.Text)
+			}
+		}
+	}
+
+	for wantVer, wantBody := range map[int64]string{0: rev1Body, 1: rev2Body} {
+		loaded, err := artifactSvc.Load(t.Context(), &artifact.LoadRequest{
+			AppName: "app", UserID: "u", SessionID: "s", FileName: "design.md", Version: new(wantVer),
+		})
+		if err != nil {
+			t.Fatalf("artifactSvc.Load(version=%d): %v", wantVer, err)
+		}
+		if loaded.Part.Text != wantBody {
+			t.Errorf("version %d text = %q, want %q", wantVer, loaded.Part.Text, wantBody)
+		}
+	}
+}
+
+func TestLlmAgent_OutputArtifact_SingleTurnSchemaBodyNotPersisted(t *testing.T) {
+	t.Parallel()
+
+	writer, err := llmagent.New(llmagent.Config{
+		Name: "spec_writer",
+		Mode: llmagent.ModeSingleTurn,
+		Model: &scriptedLLM{
+			turns: []*model.LLMResponse{
+				{Content: genai.NewContentFromText(`{"title":"BODY"}`, genai.RoleModel)},
+			},
+		},
+		OutputSchema: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{"title": {Type: genai.TypeString}},
+		},
+		OutputArtifact: "spec.json",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(writer): %v", err)
+	}
+	coord, err := llmagent.New(llmagent.Config{
+		Name:      "coord",
+		SubAgents: []agent.Agent{writer},
+		Model: &scriptedLLM{
+			turns: []*model.LLMResponse{
+				{
+					Content: &genai.Content{
+						Role: genai.RoleModel,
+						Parts: []*genai.Part{{
+							FunctionCall: &genai.FunctionCall{
+								ID:   "1",
+								Name: "spec_writer",
+								Args: map[string]any{"request": "go"},
+							},
+						}},
+					},
+				},
+				{Content: genai.NewContentFromText("done", genai.RoleModel)},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(coord): %v", err)
+	}
+	sessions := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             coord,
+		SessionService:    sessions,
+		ArtifactService:   artifact.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run: %v", err)
+		}
+	}
+	got, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessions.Get: %v", err)
+	}
+	for ev := range got.Session.Events().All() {
+		if b, err := json.Marshal(ev.Content); err == nil && strings.Contains(string(b), "BODY") {
+			t.Errorf("persisted event by %s carries the artifact body: %s", ev.Author, b)
+		}
+	}
+}
+
+func TestLlmAgent_OutputArtifact_ModelCallbackSaveOfSameName(t *testing.T) {
+	t.Parallel()
+
+	writer, err := llmagent.New(llmagent.Config{
+		Name: "writer",
+		Model: &scriptedLLM{turns: []*model.LLMResponse{
+			{Content: genai.NewContentFromText("final reply", genai.RoleModel)},
+		}},
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+			func(cctx agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+				_, err := cctx.Artifacts().Save(cctx, "design.md", genai.NewPartFromText("callback draft"))
+				return nil, err
+			},
+		},
+		OutputArtifact: "design.md",
+		OutputKey:      "latest_design",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	arts := artifact.InMemoryService()
+	sessions := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             writer,
+		SessionService:    sessions,
+		ArtifactService:   arts,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run: %v", err)
+		}
+	}
+
+	loaded, err := arts.Load(t.Context(), &artifact.LoadRequest{AppName: "app", UserID: "u", SessionID: "s", FileName: "design.md"})
+	if err != nil {
+		t.Fatalf("arts.Load: %v", err)
+	}
+	if got, want := loaded.Part.Text, "final reply"; got != want {
+		t.Errorf("latest design.md = %q, want %q", got, want)
+	}
+	got, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessions.Get: %v", err)
+	}
+	state, err := got.Session.State().Get("latest_design")
+	if err != nil {
+		t.Fatalf("State.Get(latest_design): %v", err)
+	}
+	if state != "final reply" {
+		t.Errorf("latest_design = %v, want %q", state, "final reply")
+	}
+	for ev := range got.Session.Events().All() {
+		if b, err := json.Marshal(ev.Content); err == nil && strings.Contains(string(b), "final reply") {
+			t.Errorf("persisted event by %s carries the reply body: %s", ev.Author, b)
+		}
+	}
+}
+
+func TestLlmAgent_OutputArtifact_TransferBackReentry(t *testing.T) {
+	t.Parallel()
+
+	for _, withSchema := range []bool{false, true} {
+		final := "# Final Design"
+		if withSchema {
+			final = `{"title":"BODY"}`
+		}
+		helper, err := llmagent.New(llmagent.Config{
+			Name: "helper",
+			Model: &scriptedLLM{
+				turns: []*model.LLMResponse{
+					{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{{
+								FunctionCall: &genai.FunctionCall{
+									ID:   "h1",
+									Name: "transfer_to_agent",
+									Args: map[string]any{"agent_name": "writer"},
+								},
+							}},
+						},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("llmagent.New(helper): %v", err)
+		}
+		cfg := llmagent.Config{
+			Name:      "writer",
+			SubAgents: []agent.Agent{helper},
+			Model: &scriptedLLM{
+				turns: []*model.LLMResponse{
+					{
+						Content: &genai.Content{
+							Role: genai.RoleModel,
+							Parts: []*genai.Part{{
+								FunctionCall: &genai.FunctionCall{
+									ID:   "w1",
+									Name: "transfer_to_agent",
+									Args: map[string]any{"agent_name": "helper"},
+								},
+							}},
+						},
+					},
+					{Content: genai.NewContentFromText(final, genai.RoleModel)},
+				},
+			},
+			OutputArtifact: "design.md",
+			OutputKey:      "latest_design",
+		}
+		if withSchema {
+			cfg.OutputSchema = &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"title": {Type: genai.TypeString}},
+				Required:   []string{"title"},
+			}
+		}
+		writer, err := llmagent.New(cfg)
+		if err != nil {
+			t.Fatalf("llmagent.New(writer): %v", err)
+		}
+		arts := artifact.InMemoryService()
+		sessions := session.InMemoryService()
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             writer,
+			SessionService:    sessions,
+			ArtifactService:   arts,
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+		for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("schema=%v: r.Run failed: %v", withSchema, err)
+			}
+		}
+		vers, err := arts.Versions(t.Context(), &artifact.VersionsRequest{
+			AppName: "app", UserID: "u", SessionID: "s", FileName: "design.md",
+		})
+		if err != nil {
+			t.Fatalf("schema=%v: arts.Versions: %v", withSchema, err)
+		}
+		if len(vers.Versions) != 1 {
+			t.Fatalf("schema=%v: got %d revisions, want 1", withSchema, len(vers.Versions))
+		}
+		loaded, err := arts.Load(t.Context(), &artifact.LoadRequest{
+			AppName: "app", UserID: "u", SessionID: "s", FileName: "design.md", Version: new(int64(0)),
+		})
+		if err != nil {
+			t.Fatalf("schema=%v: arts.Load: %v", withSchema, err)
+		}
+		if loaded.Part.Text != final {
+			t.Errorf("schema=%v: version 0 text = %q, want %q", withSchema, loaded.Part.Text, final)
+		}
+		gotSess, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+		if err != nil {
+			t.Fatalf("schema=%v: sessions.Get: %v", withSchema, err)
+		}
+		gotState, err := gotSess.Session.State().Get("latest_design")
+		if err != nil {
+			t.Fatalf("schema=%v: State.Get(latest_design): %v", withSchema, err)
+		}
+		wantState := any(final)
+		if withSchema {
+			wantState = map[string]any{"title": "BODY"}
+		}
+		if diff := cmp.Diff(wantState, gotState); diff != "" {
+			t.Errorf("schema=%v: latest_design state mismatch (-want +got):\n%s", withSchema, diff)
+		}
+	}
+}
+
+type liveTestModel struct {
+	client *genai.Client
+}
+
+func (m *liveTestModel) Name() string { return "live-test-model" }
+
+func (m *liveTestModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *liveTestModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(func(*model.LLMResponse, error) bool) {}
+}
+
+func (m *liveTestModel) Client() *genai.Client { return m.client }
+
+func TestLlmAgent_OutputArtifact_RunLiveRejected(t *testing.T) {
+	t.Parallel()
+
+	var upgrader websocket.Upgrader
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"serverContent":{"modelTurn":{"parts":[{"text":"LIVE_BODY"}],"role":"model"},"turnComplete":true}}`))
+	}))
+	t.Cleanup(ts.Close)
+
+	client, err := genai.NewClient(t.Context(), &genai.ClientConfig{
+		Backend:     genai.BackendGeminiAPI,
+		APIKey:      "test-api-key",
+		HTTPOptions: genai.HTTPOptions{BaseURL: strings.Replace(ts.URL, "http", "ws", 1)},
+	})
+	if err != nil {
+		t.Fatalf("genai.NewClient: %v", err)
+	}
+
+	writer, err := llmagent.New(llmagent.Config{
+		Name:           "writer",
+		Model:          &liveTestModel{client: client},
+		OutputArtifact: "reply.md",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	sessions := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             writer,
+		SessionService:    sessions,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	liveSess, events, err := r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+	if err == nil {
+		defer func() { _ = liveSess.Close() }()
+		for ev, iterErr := range events {
+			if iterErr != nil {
+				err = iterErr
+				break
+			}
+			if ev != nil && ev.TurnComplete {
+				break
+			}
+		}
+	}
+	if err == nil {
+		t.Fatal("r.RunLive succeeded with OutputArtifact set and no ArtifactService, want error")
+	}
+	if !strings.Contains(err.Error(), "OutputArtifact") {
+		t.Errorf("r.RunLive error = %v, want mention of OutputArtifact", err)
+	}
+	got, getErr := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if getErr != nil {
+		t.Fatalf("sessions.Get: %v", getErr)
+	}
+	for ev := range got.Session.Events().All() {
+		if b, mErr := json.Marshal(ev.Content); mErr == nil && strings.Contains(string(b), "LIVE_BODY") {
+			t.Errorf("persisted live event by %s carries the artifact body: %s", ev.Author, b)
+		}
+	}
+}
+
+func TestLlmAgent_OutputArtifact_SequentialSingleTurnSchemaBodyNotPersisted(t *testing.T) {
+	t.Parallel()
+
+	w, err := llmagent.New(llmagent.Config{
+		Name: "writer",
+		Mode: llmagent.ModeSingleTurn,
+		Model: &scriptedLLM{
+			turns: []*model.LLMResponse{
+				{Content: genai.NewContentFromText(`{"title":"BODY"}`, genai.RoleModel)},
+			},
+		},
+		OutputSchema: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{"title": {Type: genai.TypeString}},
+		},
+		OutputArtifact: "spec.json",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(writer): %v", err)
+	}
+	seq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq", SubAgents: []agent.Agent{w}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New: %v", err)
+	}
+	sessions := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             seq,
+		SessionService:    sessions,
+		ArtifactService:   artifact.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run: %v", err)
+		}
+	}
+	got, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessions.Get: %v", err)
+	}
+	for ev := range got.Session.Events().All() {
+		c, _ := json.Marshal(ev.Content)
+		o, _ := json.Marshal(ev.Output)
+		if strings.Contains(string(c), "BODY") || strings.Contains(string(o), "BODY") {
+			t.Errorf("persisted event by %s carries BODY: content=%s output=%s", ev.Author, c, o)
+		}
+	}
+}
+
+type namedToolset struct{ name string }
+
+func (s namedToolset) Name() string { return s.name }
+
+func (s namedToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) { return nil, nil }
+
+type namedVariantLLM struct {
+	*scriptedLLM
+	name                string
+	caps                model.Capabilities
+	sawSetModelResponse bool
+}
+
+func (m *namedVariantLLM) Name() string { return m.name }
+
+func (m *namedVariantLLM) Capabilities() model.Capabilities { return m.caps }
+
+func (m *namedVariantLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	if _, ok := req.Tools["set_model_response"]; ok {
+		m.sawSetModelResponse = true
+	}
+	return m.scriptedLLM.GenerateContent(ctx, req, stream)
+}
+
+func TestLlmAgent_OutputArtifact_SetModelResponseWorkaroundRejected(t *testing.T) {
+	t.Parallel()
+
+	type noopArgs struct{}
+	noopTool, err := functiontool.New(functiontool.Config{
+		Name:        "noop",
+		Description: "no-op tool",
+	}, func(_ agent.Context, _ noopArgs) (map[string]any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+	schema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"title": {Type: genai.TypeString}},
+		Required:   []string{"title"},
+	}
+
+	_, err = llmagent.New(llmagent.Config{
+		Name: "writer",
+		Model: &namedVariantLLM{
+			scriptedLLM: &scriptedLLM{},
+			name:        "gemini-1.5-flash",
+		},
+		Tools:          []tool.Tool{noopTool},
+		OutputSchema:   schema,
+		OutputArtifact: "design.md",
+	})
+	if err == nil {
+		t.Fatal("llmagent.New succeeded when set_model_response workaround would be injected with OutputArtifact, want error")
+	}
+	wantErr := `agent "writer" cannot combine OutputArtifact "design.md" with OutputSchema: model "gemini-1.5-flash" cannot use OutputSchema together with tools [noop] without the set_model_response tool, which OutputArtifact does not support; remove OutputSchema or OutputArtifact, or use a model that supports OutputSchema with tools, such as Gemini 2.0 or later on Vertex AI`
+	if got := err.Error(); got != wantErr {
+		t.Errorf("llmagent.New error = %q, want %q", got, wantErr)
+	}
+
+	helper, err := llmagent.New(llmagent.Config{
+		Name:  "helper",
+		Mode:  llmagent.ModeSingleTurn,
+		Model: &scriptedLLM{},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(helper): %v", err)
+	}
+	_, err = llmagent.New(llmagent.Config{
+		Name: "coordinator",
+		Model: &namedVariantLLM{
+			scriptedLLM: &scriptedLLM{},
+			name:        "gemini-1.5-flash",
+		},
+		SubAgents:      []agent.Agent{helper},
+		Toolsets:       []tool.Toolset{namedToolset{name: "search"}},
+		OutputSchema:   schema,
+		OutputArtifact: "design.md",
+	})
+	wantErr = `agent "coordinator" cannot combine OutputArtifact "design.md" with OutputSchema: model "gemini-1.5-flash" cannot use OutputSchema together with tools [helper (single-turn sub-agent)] and toolsets [search] without the set_model_response tool, which OutputArtifact does not support; remove OutputSchema or OutputArtifact, or use a model that supports OutputSchema with tools, such as Gemini 2.0 or later on Vertex AI`
+	if got := fmt.Sprint(err); got != wantErr {
+		t.Errorf("llmagent.New(coordinator) error = %q, want %q", got, wantErr)
+	}
+
+	// A model that supports OutputSchema + tools natively (Vertex AI Gemini 2.0+) must still succeed.
+	nativeWriter, err := llmagent.New(llmagent.Config{
+		Name: "native_writer",
+		Model: &namedVariantLLM{
+			scriptedLLM: &scriptedLLM{
+				turns: []*model.LLMResponse{
+					{Content: genai.NewContentFromText(`{"title":"NATIVE_BODY"}`, genai.RoleModel)},
+				},
+			},
+			name: "gemini-2.5-flash",
+			caps: model.Capabilities{AcceptsOutputSchemaAndTools: true},
+		},
+		Tools:          []tool.Tool{noopTool},
+		OutputSchema:   schema,
+		OutputArtifact: "design.md",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(native_writer) failed: %v", err)
+	}
+	sessions := session.InMemoryService()
+	arts := artifact.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             nativeWriter,
+		SessionService:    sessions,
+		ArtifactService:   arts,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run: %v", err)
+		}
+	}
+	got, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessions.Get: %v", err)
+	}
+	for ev := range got.Session.Events().All() {
+		if b, err := json.Marshal(ev.Content); err == nil && strings.Contains(string(b), "NATIVE_BODY") {
+			t.Errorf("persisted event by %s carries NATIVE_BODY: %s", ev.Author, b)
+		}
+	}
+}
+
+func runSequentialWithOptionalLive(t *testing.T, doLive bool, turn *model.LLMResponse) (*namedVariantLLM, int, error) {
+	t.Helper()
+
+	m := &namedVariantLLM{
+		scriptedLLM: &scriptedLLM{turns: []*model.LLMResponse{turn}},
+		name:        "gemini-2.5-flash",
+	}
+	writer, err := llmagent.New(llmagent.Config{
+		Name:  "writer",
+		Model: m,
+		OutputSchema: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{"title": {Type: genai.TypeString}},
+			Required:   []string{"title"},
+		},
+		OutputArtifact: "design.md",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(writer): %v", err)
+	}
+	seq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq", SubAgents: []agent.Agent{writer}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New: %v", err)
+	}
+	sessions := session.InMemoryService()
+	arts := artifact.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             seq,
+		SessionService:    sessions,
+		ArtifactService:   arts,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	if doLive {
+		ls, evs, liveErr := r.RunLive(t.Context(), "u", "live", agent.LiveRunConfig{})
+		if liveErr == nil {
+			for _, iterErr := range evs {
+				if iterErr != nil {
+					liveErr = iterErr
+					break
+				}
+			}
+			if ls != nil {
+				_ = ls.Close()
+			}
+		}
+		if liveErr == nil {
+			t.Fatal("r.RunLive succeeded on sequential parent with OutputArtifact child, want error")
+		}
+	}
+	var runErr error
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			runErr = err
+			break
+		}
+	}
+	got, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("sessions.Get: %v", err)
+	}
+	persistedWithBody := 0
+	for ev := range got.Session.Events().All() {
+		if b, err := json.Marshal(ev.Content); err == nil && strings.Contains(string(b), "BODY") {
+			persistedWithBody++
+		}
+	}
+	if runErr == nil {
+		loaded, err := arts.Load(t.Context(), &artifact.LoadRequest{
+			AppName: "app", UserID: "u", SessionID: "s", FileName: "design.md", Version: new(int64(0)),
+		})
+		if err != nil {
+			t.Fatalf("arts.Load(design.md): %v", err)
+		}
+		if got, want := loaded.Part.Text, `{"title":"BODY_TXT"}`; got != want {
+			t.Errorf("saved design.md = %q, want %q", got, want)
+		}
+	}
+	return m, persistedWithBody, runErr
+}
+
+func TestLlmAgent_OutputArtifact_SequentialRunLiveThenRunNoSetModelResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("control_no_live", func(t *testing.T) {
+		t.Parallel()
+		m, n, runErr := runSequentialWithOptionalLive(t, false, &model.LLMResponse{
+			Content: genai.NewContentFromText(`{"title":"BODY_TXT"}`, genai.RoleModel),
+		})
+		if m.sawSetModelResponse || n != 0 || runErr != nil {
+			t.Errorf("control: sawSetModelResponse=%v persistedWithBody=%d err=%v; want false, 0, nil", m.sawSetModelResponse, n, runErr)
+		}
+	})
+
+	t.Run("after_failed_live", func(t *testing.T) {
+		t.Parallel()
+		m, n, runErr := runSequentialWithOptionalLive(t, true, &model.LLMResponse{
+			Content: genai.NewContentFromText(`{"title":"BODY_TXT"}`, genai.RoleModel),
+		})
+		if m.sawSetModelResponse || n != 0 || runErr != nil {
+			t.Errorf("after_failed_live: sawSetModelResponse=%v persistedWithBody=%d err=%v; want false, 0, nil", m.sawSetModelResponse, n, runErr)
+		}
+	})
+}
+
+// A task agent whose OutputSchema is a nullable non-object type must not
+// finish with a null result: a nil Output reads as "the task did not finish",
+// so the coordinator would never get a function response. finish_task rejects
+// the null and the model retries with a value, which closes the delegation.
+func TestTaskAgent_NullableResultClosesDelegation(t *testing.T) {
+	fcTurn := func(id, name string, args map[string]any) *model.LLMResponse {
+		return &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{ID: id, Name: name, Args: args},
+		}}}}
+	}
+	taskLLM := &scriptedLLM{turns: []*model.LLMResponse{
+		fcTurn("finish-1", "finish_task", map[string]any{"result": nil}),
+		fcTurn("finish-2", "finish_task", map[string]any{"result": "retry-value"}),
+	}}
+	task, err := llmagent.New(llmagent.Config{
+		Name: "doer", Description: "d", Model: taskLLM, Mode: llmagent.ModeTask,
+		OutputSchema: &genai.Schema{Type: genai.TypeString, Nullable: new(true)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordLLM := &scriptedLLM{turns: []*model.LLMResponse{
+		fcTurn("fc-1", "doer", map[string]any{"request": "x"}),
+	}}
+	coord, err := llmagent.New(llmagent.Config{Name: "coord", Model: coordLLM, Mode: llmagent.ModeChat, SubAgents: []agent.Agent{task}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{Agent: coord, SessionService: session.InMemoryService(), AppName: "app", AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var delegationFR *genai.FunctionResponse
+	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == "doer" {
+				delegationFR = p.FunctionResponse
+			}
+		}
+	}
+
+	if delegationFR == nil {
+		t.Fatal("no function response closed the delegation to doer")
+	}
+	if diff := cmp.Diff(map[string]any{"output": "retry-value"}, delegationFR.Response); diff != "" {
+		t.Errorf("delegation response mismatch (-want +got):\n%s", diff)
+	}
+	if taskLLM.callIdx != 2 {
+		t.Errorf("task model called %d times, want 2: the null result should be rejected and retried", taskLLM.callIdx)
 	}
 }

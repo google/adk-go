@@ -17,6 +17,8 @@
 package sessiontestsuite
 
 import (
+	"errors"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,6 +32,7 @@ import (
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 // ExpectedSession represents a snapshot of a session's public state for test comparisons.
@@ -49,9 +52,7 @@ func Snapshot(s session.Session) ExpectedSession {
 
 	state := make(map[string]any)
 	if s.State() != nil {
-		for k, v := range s.State().All() {
-			state[k] = v
-		}
+		maps.Insert(state, s.State().All())
 	}
 
 	var events []*session.Event
@@ -74,7 +75,11 @@ func Snapshot(s session.Session) ExpectedSession {
 type SuiteOptions struct {
 	SupportsUserProvidedSessionID bool
 	ProvidesServerAssignedEventID bool
-	AppName                       string
+	// ChecksRequestedAuthConfigs runs the case that requires AppendEvent to
+	// refuse an event whose requested auth config does not decode as a
+	// toolauth.Config. session.Service does not require that check.
+	ChecksRequestedAuthConfigs bool
+	AppName                    string
 }
 
 // RunServiceTests runs a battery of standard tests against a Session.Service.
@@ -303,6 +308,45 @@ func RunServiceTests(t *testing.T, opts SuiteOptions, setup func(t *testing.T) s
 				t.Errorf("Get Combined filters len = %d, want 2", gotCombined.Session.Events().Len())
 			}
 		})
+
+		// ExcludeEvents is part of the Get contract, as num_recent_events=0
+		// is in adk-python, so every Service runs this case.
+		t.Run("exclude_events", func(t *testing.T) {
+			s := setup(t)
+			ctx := t.Context()
+			created, err := s.Create(ctx, &session.CreateRequest{
+				AppName: testAppName,
+				UserID:  "user1",
+				State:   map[string]any{"k1": "v1", session.KeyPrefixApp + "a": "app", session.KeyPrefixUser + "u": "user"},
+			})
+			if err != nil {
+				t.Fatalf("Setup: Create failed: %v", err)
+			}
+			if err := s.AppendEvent(ctx, created.Session, &session.Event{ID: "1", Author: "user", InvocationID: "inv1", Timestamp: time.Now()}); err != nil {
+				t.Fatalf("AppendEvent failed: %v", err)
+			}
+
+			// The filters are set too, to show they do not bring events back.
+			got, err := s.Get(ctx, &session.GetRequest{AppName: testAppName, UserID: "user1", SessionID: created.Session.ID(), ExcludeEvents: true, NumRecentEvents: 5, After: time.Unix(0, 0)})
+			if err != nil {
+				t.Fatalf("Get(ExcludeEvents) error = %v", err)
+			}
+			if n := got.Session.Events().Len(); n != 0 {
+				t.Errorf("Get(ExcludeEvents) events len = %d, want 0", n)
+			}
+			// State still carries the merged app and user state.
+			snap := Snapshot(got.Session)
+			for k, want := range map[string]any{"k1": "v1", session.KeyPrefixApp + "a": "app", session.KeyPrefixUser + "u": "user"} {
+				if snap.State[k] != want {
+					t.Errorf("Get(ExcludeEvents) State[%q] = %v, want %v", k, snap.State[k], want)
+				}
+			}
+
+			_, err = s.Get(ctx, &session.GetRequest{AppName: testAppName, UserID: "user1", SessionID: "missing", ExcludeEvents: true})
+			if !errors.Is(err, session.ErrNotFound) {
+				t.Errorf("Get(ExcludeEvents, missing session) error = %v, want session.ErrNotFound", err)
+			}
+		})
 	})
 
 	t.Run("List", func(t *testing.T) {
@@ -381,6 +425,11 @@ func RunServiceTests(t *testing.T, opts SuiteOptions, setup func(t *testing.T) s
 		})
 		if err == nil {
 			t.Errorf("Expected error when getting deleted session")
+		} else if !errors.Is(err, session.ErrNotFound) {
+			// A Service that reports a missing session as a plain error leaves
+			// callers unable to tell it from a storage failure, so the REST
+			// layer answers 500 where it owes the client a 404.
+			t.Errorf("Get(deleted session) error = %v, want an error wrapping session.ErrNotFound", err)
 		}
 
 		if opts.SupportsUserProvidedSessionID {
@@ -439,6 +488,41 @@ func RunServiceTests(t *testing.T, opts SuiteOptions, setup func(t *testing.T) s
 			err := s.AppendEvent(ctx, m, event)
 			if err == nil {
 				t.Errorf("AppendEvent() expected error for non-existent session, got nil")
+			}
+		})
+
+		t.Run("when_session_deleted_returns_ErrNotFound", func(t *testing.T) {
+			s := setup(t)
+			ctx := t.Context()
+
+			created, err := s.Create(ctx, &session.CreateRequest{AppName: testAppName, UserID: "user1"})
+			if err != nil {
+				t.Fatalf("Setup: Create failed: %v", err)
+			}
+			if err := s.Delete(ctx, &session.DeleteRequest{
+				AppName:   testAppName,
+				UserID:    "user1",
+				SessionID: created.Session.ID(),
+			}); err != nil {
+				t.Fatalf("Setup: Delete failed: %v", err)
+			}
+
+			// Unlike the case above, this passes the service a session of its
+			// own type, so it reaches the storage lookup instead of stopping at
+			// a type check. A session can disappear between a caller reading it
+			// and appending to it — the REST UpdateSessionHandler does exactly
+			// that Get-then-append — and the handler owes the client a 404 for
+			// it, which it can only tell from a storage failure by the sentinel.
+			err = s.AppendEvent(ctx, created.Session, &session.Event{
+				ID:           "event1",
+				Author:       "user",
+				InvocationID: "inv1",
+			})
+			if err == nil {
+				t.Fatalf("AppendEvent(deleted session) error = nil, want an error wrapping session.ErrNotFound")
+			}
+			if !errors.Is(err, session.ErrNotFound) {
+				t.Errorf("AppendEvent(deleted session) error = %v, want an error wrapping session.ErrNotFound", err)
 			}
 		})
 
@@ -556,6 +640,133 @@ func RunServiceTests(t *testing.T, opts SuiteOptions, setup func(t *testing.T) s
 			}
 			if diff := cmp.Diff(want, c.ExcludedEvents); diff != "" {
 				t.Errorf("excluded events mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("requested_auth_configs_round_trip", func(t *testing.T) {
+			// A pending credential request is recorded only on the event that
+			// made it. The user may answer after a restart or on another
+			// server, and a backend that drops the config leaves nothing to
+			// match the answer against.
+			s := setup(t)
+			ctx := t.Context()
+
+			created, err := s.Create(ctx, &session.CreateRequest{AppName: testAppName, UserID: "user1"})
+			if err != nil {
+				t.Fatalf("Setup: Create failed: %v", err)
+			}
+			requested := func() map[string]toolauth.Config {
+				return map[string]toolauth.Config{"call-1": {
+					AuthScheme: toolauth.Scheme{
+						Type: toolauth.SchemeTypeOAuth2,
+						Flows: &toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{
+							AuthorizationURL: "https://example.com/authorize",
+							TokenURL:         "https://example.com/token",
+							Scopes:           map[string]string{"read": "Read"},
+						}},
+					},
+					RawAuthCredential: &toolauth.Credential{
+						AuthType: toolauth.CredentialTypeOAuth2,
+						OAuth2:   &toolauth.OAuth2Auth{ClientID: "cid", TokenEndpointAuthMethod: "client_secret_basic"},
+					},
+					CredentialKey: "my_tool_tokens",
+				}}
+			}
+			event := &session.Event{
+				ID:           "auth_request_event",
+				Author:       "agent",
+				InvocationID: "inv-auth",
+				Actions:      session.EventActions{RequestedAuthConfigs: requested()},
+			}
+			if err := s.AppendEvent(ctx, created.Session, event); err != nil {
+				t.Fatalf("AppendEvent() error = %v", err)
+			}
+
+			got, err := s.Get(ctx, &session.GetRequest{
+				AppName:   testAppName,
+				UserID:    "user1",
+				SessionID: created.Session.ID(),
+			})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+
+			snap := Snapshot(got.Session)
+			if len(snap.Events) != 1 {
+				t.Fatalf("Expected 1 event, got %d", len(snap.Events))
+			}
+			if diff := cmp.Diff(requested(), snap.Events[0].Actions.RequestedAuthConfigs); diff != "" {
+				t.Errorf("RequestedAuthConfigs mismatch after a round trip (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("requested_auth_config_that_does_not_decode_is_refused", func(t *testing.T) {
+			// A toolauth.Config struct literal is not checked when it is
+			// built, and its encoder accepts configs its decoder refuses. A
+			// backend that stored one could not read the session back. A
+			// backend that opts in refuses the append, even if it never
+			// decodes.
+			if !opts.ChecksRequestedAuthConfigs {
+				t.Skip("Skipping: the backend does not check requested auth configs on append")
+			}
+			s := setup(t)
+			for _, tc := range []struct {
+				name   string
+				config toolauth.Config
+			}{
+				{
+					name:   "zero_scheme",
+					config: toolauth.Config{CredentialKey: "k"},
+				},
+				{
+					name: "oauth2_flow_without_urls",
+					config: toolauth.Config{AuthScheme: toolauth.Scheme{
+						Type:  toolauth.SchemeTypeOAuth2,
+						Flows: &toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{}},
+					}},
+				},
+				{
+					name: "credential_without_auth_type",
+					config: toolauth.Config{
+						AuthScheme:        toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-Key"},
+						RawAuthCredential: &toolauth.Credential{APIKey: "k"},
+					},
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx := t.Context()
+
+					created, err := s.Create(ctx, &session.CreateRequest{AppName: testAppName, UserID: "user1"})
+					if err != nil {
+						t.Fatalf("Setup: Create failed: %v", err)
+					}
+					event := &session.Event{
+						ID:           "bad_auth_request_event",
+						Author:       "agent",
+						InvocationID: "inv-auth",
+						Actions: session.EventActions{
+							RequestedAuthConfigs: map[string]toolauth.Config{"call-1": tc.config},
+						},
+					}
+					if err := s.AppendEvent(ctx, created.Session, event); err == nil {
+						t.Error("AppendEvent() succeeded, want an error for a request that does not decode")
+					}
+
+					got, err := s.Get(ctx, &session.GetRequest{
+						AppName:   testAppName,
+						UserID:    "user1",
+						SessionID: created.Session.ID(),
+					})
+					if err != nil {
+						t.Fatalf("Get() after the refused append failed: %v", err)
+					}
+					if n := got.Session.Events().Len(); n != 0 {
+						t.Errorf("Get() returned %d events, want 0", n)
+					}
+					if n := created.Session.Events().Len(); n != 0 {
+						t.Errorf("the caller's session holds %d events after the refused append, want 0", n)
+					}
+				})
 			}
 		})
 
@@ -987,20 +1198,44 @@ func RunServiceTests(t *testing.T, opts SuiteOptions, setup func(t *testing.T) s
 		t.Run("temp_state_is_not_persisted", func(t *testing.T) {
 			s := setup(t)
 			s1, _ := s.Create(ctx, &session.CreateRequest{AppName: appName, UserID: "u1"})
-			_ = s.AppendEvent(ctx, s1.Session, &session.Event{
+			if err := s.AppendEvent(ctx, s1.Session, &session.Event{
 				ID:           "event1",
 				Author:       "user",
 				InvocationID: "inv1",
 				Actions:      session.EventActions{StateDelta: map[string]any{"temp:k1": "v1", "sk": "v2"}},
-			})
+			}); err != nil {
+				t.Fatalf("AppendEvent failed: %v", err)
+			}
 
-			got, _ := s.Get(ctx, &session.GetRequest{AppName: appName, UserID: "u1", SessionID: s1.Session.ID()})
+			got, err := s.Get(ctx, &session.GetRequest{AppName: appName, UserID: "u1", SessionID: s1.Session.ID()})
+			if err != nil {
+				t.Fatalf("Get failed: %v", err)
+			}
 			snap := Snapshot(got.Session)
 			if _, exists := snap.State["temp:k1"]; exists {
 				t.Errorf("Temp state leaked to persist step, got: %v", snap.State)
 			}
 			if snap.State["sk"] != "v2" {
 				t.Errorf("Standard state update missing: got %v", snap.State)
+			}
+
+			// Session state can never hold a temp: key (ExtractStateDeltas drops
+			// them before the merge), so the assertions above cannot fail on their
+			// own. The leak lives in the persisted event's Actions.StateDelta.
+			if len(snap.Events) != 1 {
+				t.Fatalf("read back %d events, want the 1 appended; the temp: assertions below need it", len(snap.Events))
+			}
+			stored := snap.Events[0]
+			if stored == nil {
+				t.Fatalf("stored event is nil")
+			}
+			for k := range stored.Actions.StateDelta {
+				if strings.HasPrefix(k, session.KeyPrefixTemp) {
+					t.Errorf("temp key leaked into the stored event delta: key %q, delta %v", k, stored.Actions.StateDelta)
+				}
+			}
+			if got := stored.Actions.StateDelta["sk"]; got != "v2" {
+				t.Errorf("non-temp key dropped from the stored event delta: got %v, want %q", stored.Actions.StateDelta, "v2")
 			}
 		})
 	})

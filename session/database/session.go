@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +32,10 @@ type localSession struct {
 	userID    string
 	sessionID string
 
-	// guards all mutable fields
+	// Keeps database commits and persistent local updates in the same order.
+	appendGate chan struct{}
+
+	// guards state, events, updatedAt and appendGate initialization
 	mu        sync.RWMutex
 	events    []*session.Event
 	state     map[string]any
@@ -58,7 +62,11 @@ func (s *localSession) State() session.State {
 }
 
 func (s *localSession) Events() session.Events {
-	return events(s.events)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	// Return a snapshot so callers can iterate without holding the session lock.
+	return events(slices.Clone(s.events))
 }
 
 func (s *localSession) LastUpdateTime() time.Time {
@@ -82,6 +90,7 @@ func (s *localSession) appendEvent(event *session.Event) error {
 
 	processedEvent := trimTempDeltaState(event)
 	s.events = append(s.events, processedEvent)
+	s.updatedAt = event.Timestamp
 	return nil
 }
 

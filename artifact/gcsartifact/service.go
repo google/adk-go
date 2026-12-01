@@ -29,7 +29,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +97,10 @@ func buildSessionPrefix(appName, userID, sessionID string) string {
 }
 
 func buildUserPrefix(appName, userID string) string {
-	return fmt.Sprintf("%s/%s/user/", appName, userID)
+	// Session ID "user" shares this path with user-scoped artifacts, so include
+	// the filename namespace to exclude its private files. Python rejects the
+	// ID instead, but Go already accepts it.
+	return fmt.Sprintf("%s/%s/user/user:", appName, userID)
 }
 
 const (
@@ -134,6 +136,13 @@ func (s *gcsService) Save(ctx context.Context, req *artifact.SaveRequest) (*arti
 		return nil, fmt.Errorf("request validation failed: %w", err)
 	}
 	appName, userID, sessionID, fileName := req.AppName, req.UserID, req.SessionID, req.FileName
+	var customMetadata map[string]string
+	if req.CustomMetadata != nil {
+		customMetadata = make(map[string]string, len(req.CustomMetadata))
+		for key, value := range req.CustomMetadata {
+			customMetadata[key] = fmt.Sprint(value)
+		}
+	}
 
 	var lastErr error
 	for attempt := range maxSaveAttempts {
@@ -143,14 +152,14 @@ func (s *gcsService) Save(ctx context.Context, req *artifact.SaveRequest) (*arti
 		if err != nil {
 			return nil, fmt.Errorf("failed to list artifact versions: %w", err)
 		}
-		nextVersion := int64(1)
+		nextVersion := int64(0)
 		if len(response.Versions) > 0 {
 			nextVersion = slices.Max(response.Versions) + 1
 		}
 
 		blobName := buildBlobName(appName, userID, sessionID, fileName, nextVersion)
 		obj := s.bucket.object(blobName).ifNotExist()
-		err = writeArtifact(ctx, obj, req.Part)
+		err = writeArtifact(ctx, obj, req.Part, customMetadata)
 		if err == nil {
 			return &artifact.SaveResponse{Version: nextVersion}, nil
 		}
@@ -202,13 +211,14 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 
 // writeArtifact streams part to obj. A precondition on obj surfaces as an error
 // from Close, not Write.
-func writeArtifact(ctx context.Context, obj gcsObject, part *genai.Part) (err error) {
+func writeArtifact(ctx context.Context, obj gcsObject, part *genai.Part, metadata map[string]string) (err error) {
 	writer := obj.newWriter(ctx)
 	defer func() {
 		if closeErr := writer.Close(); closeErr != nil && err == nil {
 			err = fmt.Errorf("failed to close blob writer: %w", closeErr)
 		}
 	}()
+	writer.SetMetadata(metadata)
 
 	if part.InlineData != nil {
 		writer.SetContentType(part.InlineData.MIMEType)
@@ -228,8 +238,7 @@ func writeArtifact(ctx context.Context, obj gcsObject, part *genai.Part) (err er
 // 412 (*googleapi.Error) on the JSON API, or codes.FailedPrecondition on the
 // gRPC transport. Both status.FromError and errors.As unwrap wrapped errors.
 func isPreconditionFailed(err error) bool {
-	var apiErr *googleapi.Error
-	if errors.As(err, &apiErr) {
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
 		return apiErr.Code == http.StatusPreconditionFailed
 	}
 	return status.Code(err) == codes.FailedPrecondition
@@ -242,11 +251,10 @@ func (s *gcsService) Delete(ctx context.Context, req *artifact.DeleteRequest) er
 		return fmt.Errorf("request validation failed: %w", err)
 	}
 	appName, userID, sessionID, fileName := req.AppName, req.UserID, req.SessionID, req.FileName
-	version := req.Version
 
 	// Delete specific version
-	if version != 0 {
-		blobName := buildBlobName(appName, userID, sessionID, fileName, version)
+	if req.Version != nil {
+		blobName := buildBlobName(appName, userID, sessionID, fileName, *req.Version)
 		if err := s.bucket.object(blobName).delete(ctx); err != nil {
 			return fmt.Errorf("failed to delete artifact: %w", err)
 		}
@@ -264,9 +272,7 @@ func (s *gcsService) Delete(ctx context.Context, req *artifact.DeleteRequest) er
 	g, gctx := errgroup.WithContext(ctx)
 
 	// delete versions in parallel
-	for _, version := range response.Versions {
-		v := version // capture loop variable for goroutine
-
+	for _, v := range response.Versions {
 		g.Go(func() error {
 			blobName := buildBlobName(appName, userID, sessionID, fileName, v)
 			obj := s.bucket.object(blobName)
@@ -386,8 +392,7 @@ func (s *gcsService) List(ctx context.Context, req *artifact.ListRequest) (*arti
 		return nil, fmt.Errorf("failed to fetch user filenames: %w", err)
 	}
 
-	filenames := slices.Collect(maps.Keys(filenamesSet))
-	sort.Strings(filenames)
+	filenames := slices.Sorted(maps.Keys(filenamesSet))
 	return &artifact.ListResponse{FileNames: filenames}, nil
 }
 
@@ -440,21 +445,21 @@ func (s *gcsService) Versions(ctx context.Context, req *artifact.VersionsRequest
 	return response, nil
 }
 
-// resolveVersion returns the provided version if non-zero, otherwise finds the latest version.
-func (s *gcsService) resolveVersion(ctx context.Context, appName, userID, sessionID, fileName string, version int64) (int64, error) {
-	if version == 0 {
-		response, err := s.versions(ctx, &artifact.VersionsRequest{
-			AppName: appName, UserID: userID, SessionID: sessionID, FileName: fileName,
-		})
-		if err != nil {
-			return 0, fmt.Errorf("failed to list artifact versions: %w", err)
-		}
-		if len(response.Versions) == 0 {
-			return 0, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
-		}
-		version = slices.Max(response.Versions)
+// resolveVersion returns *version if non-nil, otherwise finds the latest version.
+func (s *gcsService) resolveVersion(ctx context.Context, appName, userID, sessionID, fileName string, version *int64) (int64, error) {
+	if version != nil {
+		return *version, nil
 	}
-	return version, nil
+	response, err := s.versions(ctx, &artifact.VersionsRequest{
+		AppName: appName, UserID: userID, SessionID: sessionID, FileName: fileName,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("failed to list artifact versions: %w", err)
+	}
+	if len(response.Versions) == 0 {
+		return 0, fmt.Errorf("artifact not found: %w", fs.ErrNotExist)
+	}
+	return slices.Max(response.Versions), nil
 }
 
 // GetArtifactVersion implements [artifact.Service] and returns the metadata for a specific version.
@@ -480,12 +485,13 @@ func (s *gcsService) GetArtifactVersion(ctx context.Context, req *artifact.GetAr
 		return nil, fmt.Errorf("could not get blob attributes: %w", err)
 	}
 
-	var canonicalURI string
-	if attrs.MediaLink != "" {
-		canonicalURI = attrs.MediaLink
-	} else {
-		canonicalURI = fmt.Sprintf("gs://%s/%s", s.bucketName, blobName)
-	}
+	// Always use the gs:// form, matching adk-python's GCS artifact service. The
+	// object's MediaLink is an authenticated JSON API download URL, which a
+	// consumer handed the URI cannot fetch: a model given it as the file_uri of
+	// a file_data part treats it as a web page and fails to read it. Keep the
+	// object name literal so the URI names the object Save wrote, including any
+	// spaces or non-ASCII characters.
+	canonicalURI := fmt.Sprintf("gs://%s/%s", s.bucketName, blobName)
 
 	customMeta := make(map[string]any)
 	if attrs.Metadata != nil {

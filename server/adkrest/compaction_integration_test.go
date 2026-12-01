@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/server/adkrest"
+	"google.golang.org/adk/v2/server/authn"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -48,6 +50,8 @@ type echoModel struct {
 }
 
 func (m *echoModel) Name() string { return "echo" }
+
+func (*echoModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *echoModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
@@ -113,7 +117,7 @@ func TestRESTCompaction_EnabledViaServerConfig(t *testing.T) {
 }
 
 // TestRESTCompaction_DisabledByDefault pins that leaving the field unset keeps
-// the previous behaviour exactly.
+// the previous behavior exactly.
 func TestRESTCompaction_DisabledByDefault(t *testing.T) {
 	m := &echoModel{}
 	sessionService := session.InMemoryService()
@@ -144,6 +148,7 @@ func newCompactionServer(t *testing.T, m model.LLM, sessionService session.Servi
 		SessionService: sessionService,
 		AgentLoader:    agent.NewSingleLoader(root),
 		Compaction:     cfg,
+		Authenticator:  authn.NewCustom(func(r *http.Request) (*authn.Caller, error) { return &authn.Caller{UserID: "u"}, nil }),
 	})
 	if err != nil {
 		t.Fatalf("adkrest.NewServer() error = %v", err)

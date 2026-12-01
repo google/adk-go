@@ -141,8 +141,7 @@ func NewFunctionNodeFromState[Params, OUT any](
 	}
 	var bindings []fieldBinding
 
-	for i := 0; i < paramType.NumField(); i++ {
-		field := paramType.Field(i)
+	for field := range paramType.Fields() {
 		if !field.IsExported() {
 			continue
 		}
@@ -214,8 +213,7 @@ func NewFunctionNodeFromState[Params, OUT any](
 
 		p, err := typeutil.ConvertToWithJSONSchema[any, Params](stateMap, nil)
 		if err != nil {
-			var typeErr *json.UnmarshalTypeError
-			if errors.As(err, &typeErr) {
+			if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 				parts := strings.Split(typeErr.Field, ".")
 				fieldName := parts[len(parts)-1]
 				if hasNodeInput && fieldName == nodeInputField.Name {
@@ -359,8 +357,11 @@ func (n *FunctionNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Even
 // event was already emitted), any other error fails the node, and a
 // nil output suppresses the terminal event.
 func (n *FunctionNode) runEmitting(ctx agent.Context, input any, yield func(*session.Event, error) bool) {
-	emit := makeEmit(yield, ctx)
+	emit, consumerGone := makeEmit(yield, ctx)
 	output, err := n.emittingFn(ctx, input, emit)
+	if consumerGone() {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrNodeInterrupted) {
 			return

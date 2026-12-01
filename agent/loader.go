@@ -16,9 +16,14 @@ package agent
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 )
 
-// Loader allows to load a particular agent by name and get the root agent
+// Loader allows to load a particular agent by name and get the root agent.
+//
+// TODO(hyangah): move Loader/NewSingleLoader/NewMultiLoader to a separate,
+// experimental package.
 type Loader interface {
 	// ListAgents returns a list of names of all agents
 	ListAgents() []string
@@ -27,6 +32,11 @@ type Loader interface {
 	// RootAgent returns the root agent
 	RootAgent() Agent
 }
+
+var (
+	_ Loader = (*multiLoader)(nil)
+	_ Loader = (*singleLoader)(nil)
+)
 
 // multiLoader should be used when you have multiple agents
 type multiLoader struct {
@@ -39,17 +49,18 @@ type singleLoader struct {
 	root Agent
 }
 
-// NewSingleLoader returns a loader with only one agent, which becomes the root agent
+// NewSingleLoader returns a loader with only one agent, which becomes the root agent.
 func NewSingleLoader(a Agent) Loader {
 	return &singleLoader{root: a}
 }
 
-// singleAgentLoader implements AgentLoader. Returns root agent's name
+// ListAgents returns the root agent's name.
 func (s *singleLoader) ListAgents() []string {
 	return []string{s.root.Name()}
 }
 
-// singleAgentLoader implements AgentLoader. Returns root for empty name and for root.Name(), error otherwise.
+// LoadAgent returns the root agent for an empty name or for the root's own
+// name, and an error otherwise.
 func (s *singleLoader) LoadAgent(name string) (Agent, error) {
 	if name == "" {
 		return s.root, nil
@@ -60,13 +71,13 @@ func (s *singleLoader) LoadAgent(name string) (Agent, error) {
 	return nil, fmt.Errorf("cannot load agent '%s' - provide an empty string or use '%s'", name, s.root.Name())
 }
 
-// singleAgentLoader implements AgentLoader. Returns the root agent.
+// RootAgent returns the root agent.
 func (s *singleLoader) RootAgent() Agent {
 	return s.root
 }
 
-// NewMultiLoader returns a new AgentLoader with the given root Agent and other agents.
-// Returns an error if more than one agent (including root) shares the same name
+// NewMultiLoader returns a new Loader with the given root Agent and other agents.
+// Returns an error if more than one agent (including root) shares the same name.
 func NewMultiLoader(root Agent, agents ...Agent) (Loader, error) {
 	m := make(map[string]Agent)
 	m[root.Name()] = root
@@ -83,13 +94,10 @@ func NewMultiLoader(root Agent, agents ...Agent) (Loader, error) {
 	}, nil
 }
 
-// multiAgentLoader implements AgentLoader. Returns the list of all agents' names (including root agent)
+// ListAgents returns the names of all agents, including the root agent,
+// sorted alphabetically.
 func (m *multiLoader) ListAgents() []string {
-	agents := make([]string, 0, len(m.agentMap))
-	for name := range m.agentMap {
-		agents = append(agents, name)
-	}
-	return agents
+	return slices.Sorted(maps.Keys(m.agentMap))
 }
 
 // multiAgentLoader implements LoadAgent. Returns an agent with given name or error if no such an agent is found

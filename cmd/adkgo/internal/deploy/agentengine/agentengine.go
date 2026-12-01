@@ -41,6 +41,13 @@ import (
 	"google.golang.org/adk/v2/server/agentengine"
 )
 
+// agentEngineOperationTimeout bounds how long we wait for a
+// CreateReasoningEngine/UpdateReasoningEngine long-running operation to
+// complete. Building and deploying the container image typically takes
+// 15-30 minutes, well over the client's default per-RPC timeout, even on a
+// successful deployment.
+const agentEngineOperationTimeout = 45 * time.Minute
+
 type gCloudFlags struct {
 	region      string
 	projectName string
@@ -58,6 +65,10 @@ type agentEngineServiceFlags struct {
 	serverPort    int
 	agentEngineID string
 	memoryBank    memoryBankFlags
+	env           []string
+	defaultEnv    bool
+	envVars       []*aiplatformpb.EnvVar
+	updateEnv     bool
 }
 
 type buildFlags struct {
@@ -89,7 +100,9 @@ var agentEngineCmd = &cobra.Command{
 	Use:   "agentengine",
 	Short: "Deploys the application to Agent Engine.",
 	Long:  `Deploys the application to Agent Engine. It creates a source archive, uploads it to create a Reasoning Engine, and cleans up temporary files.`,
+	Args:  cobra.ExactArgs(0),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		flags.agentEngine.updateEnv = cmd.Flags().Changed("env") || cmd.Flags().Changed("default_env")
 		return flags.deployOnAgentEngine()
 	},
 }
@@ -107,37 +120,36 @@ func init() {
 	agentEngineCmd.PersistentFlags().StringVarP(&flags.source.sourceDir, "source_dir", "d", "", "Directory to archive, defaults to current working directory")
 	agentEngineCmd.PersistentFlags().StringVar(&flags.agentEngine.agentEngineID, "agent_engine_id", "", "ID of the Agent Engine instance to update if it exists (default: \"\", which means a new instance will be created).")
 	agentEngineCmd.PersistentFlags().BoolVar(&flags.agentEngine.memoryBank.deploy, "mem_deploy", false, "If set to true then memory bank will be deployed too")
-	agentEngineCmd.PersistentFlags().StringVar(&flags.agentEngine.memoryBank.model, "mem_model", "publishers/google/models/gemini-2.5-flash", "Name of the model to be used for memory generation - for list you can GET"+
-		" https://${LOCATION_ID}-aiplatform.googleapis.com/v1beta1/publishers/google/models. It will be prefixed with projects/<project_name>/locations/<region> forming for instance full model name like "+
-		" 'projects/project_name/locations/us-central1/publishers/google/models/gemini-2.5-flash'")
+	agentEngineCmd.PersistentFlags().StringVar(&flags.agentEngine.memoryBank.model, "mem_model", "", "Name of the model to be used for memory generation, as publishers/google/models/<model_id>. If empty, Memory Bank uses its own default model."+
+		" A non-empty value is prefixed with projects/<project_name>/locations/<region>, so the model must be available in that region. To list models, GET"+
+		" https://${LOCATION_ID}-aiplatform.googleapis.com/v1beta1/publishers/google/models")
 	agentEngineCmd.PersistentFlags().DurationVar(&flags.agentEngine.memoryBank.ttl, "mem_ttl", time.Hour*24*365, "Time-To-Live for memories")
+	registerEnvironmentFlags(agentEngineCmd, &flags.agentEngine)
 }
 
 // computeFlags uses command line arguments to create a full config
 func (f *deployAgentEngineFlags) computeFlags() error {
 	return util.LogStartStop("Computing flags & preparing temp",
 		func(p util.Printer) error {
-			f.source.origEntryPointPath = flags.source.entryPointPath
-			absp, err := filepath.Abs(flags.source.entryPointPath)
+			env, err := f.environmentVariables()
+			if err != nil {
+				return err
+			}
+			f.agentEngine.envVars = env
+			f.source.origEntryPointPath = f.source.entryPointPath
+			absp, err := filepath.Abs(f.source.entryPointPath)
 			if err != nil {
 				return fmt.Errorf("cannot make an absolute path from '%v': %w", f.source.entryPointPath, err)
 			}
 			f.source.entryPointPath = absp
 
-			if flags.build.tempDir == "" {
-				flags.build.tempDir = os.TempDir()
-			}
-			absp, err = filepath.Abs(flags.build.tempDir)
-			if err != nil {
-				return fmt.Errorf("cannot make an absolute path from '%v': %w", f.build.tempDir, err)
-			}
-			f.build.tempDir, err = os.MkdirTemp(absp, "agentEngine_"+time.Now().Format("20060102_150405__")+"*")
-			if err != nil {
-				return fmt.Errorf("cannot create a temporary sub directory in '%v': %w", absp, err)
-			}
-			p("Using temp dir:", f.build.tempDir)
-
-			// come up with a executable name based on entry point path
+			// come up with a executable name based on entry point path.
+			// Deriving and checking it happens before the temp dir is created:
+			// everything here can fail, and cleanTemp only runs after a fully
+			// successful deploy, so a rejected value would otherwise leave an
+			// empty agentEngine_<timestamp>_* directory behind. Nothing above
+			// needs the directory; every field that resolves against it
+			// (execPath, dockerfileBuildPath, archivePath) is assigned below.
 			dir, file := path.Split(f.source.entryPointPath)
 			f.source.srcBasePath = dir
 			f.source.entryPointPath = file
@@ -147,7 +159,35 @@ func (f *deployAgentEngineFlags) computeFlags() error {
 					return fmt.Errorf("cannot strip '.go' extension from entry point path '%v': %w", f.source.entryPointPath, err)
 				}
 				f.build.execFile = exec
-				f.build.execPath = path.Join(f.build.tempDir, exec)
+			}
+
+			// Both values are embedded in a Dockerfile RUN (shell-form)
+			// instruction, so they need the stricter shell-safe allowlist,
+			// not just the quote/newline blocklist used where a value only
+			// reaches a non-shell-form context (COPY path, CMD exec array).
+			if err := util.ValidateShellArgSafe(f.build.execFile,
+				fmt.Sprintf("executable name derived from --entry_point_path %q:", f.source.origEntryPointPath)); err != nil {
+				return err
+			}
+			if err := util.ValidateShellArgSafe(f.source.origEntryPointPath, "--entry_point_path"); err != nil {
+				return err
+			}
+
+			if f.build.tempDir == "" {
+				f.build.tempDir = os.TempDir()
+			}
+			absp, err = filepath.Abs(f.build.tempDir)
+			if err != nil {
+				return fmt.Errorf("cannot make an absolute path from '%v': %w", f.build.tempDir, err)
+			}
+			f.build.tempDir, err = os.MkdirTemp(absp, "agentEngine_"+time.Now().Format("20060102_150405__")+"*")
+			if err != nil {
+				return fmt.Errorf("cannot create a temporary sub directory in '%v': %w", absp, err)
+			}
+			p("Using temp dir:", f.build.tempDir)
+
+			if f.build.execPath == "" {
+				f.build.execPath = path.Join(f.build.tempDir, f.build.execFile)
 			}
 			f.build.dockerfileBuildPath = path.Join(f.build.tempDir, "Dockerfile")
 			f.build.archivePath = path.Join(f.build.tempDir, "archive.tgz")
@@ -158,8 +198,10 @@ func (f *deployAgentEngineFlags) computeFlags() error {
 				f.agentEngine.displayName = "ADK Agent: " + dateTimeString
 			}
 
-			// add provided model as suffix
-			f.agentEngine.memoryBank.model = fmt.Sprintf("projects/%s/locations/%s/%s", f.gcloud.projectName, f.gcloud.region, f.agentEngine.memoryBank.model)
+			// prefix an explicit model with the project and region
+			if f.agentEngine.memoryBank.model != "" {
+				f.agentEngine.memoryBank.model = fmt.Sprintf("projects/%s/locations/%s/%s", f.gcloud.projectName, f.gcloud.region, f.agentEngine.memoryBank.model)
+			}
 
 			return nil
 		})
@@ -211,7 +253,7 @@ func builderGoVersion(sourceDir string) string {
 // goVersionFromModFile extracts the value of the top-level `go` directive
 // (e.g. "1.26.5") from go.mod contents, or "" if it is absent or malformed.
 func goVersionFromModFile(data []byte) string {
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "go ")
 		if !ok {
 			continue
@@ -245,6 +287,10 @@ func (f *deployAgentEngineFlags) prepareDockerfile() error {
 		func(p util.Printer) error {
 			p("Writing:", f.build.dockerfileBuildPath)
 
+			// Every value below is read off the receiver, not off the package
+			// global. computeFlags validates the receiver, so a read of the
+			// global here would let the guard and the line it guards come apart
+			// for any caller that is not the cobra RunE.
 			var b strings.Builder
 			b.WriteString("\nFROM golang:" + builderGoVersion(f.source.sourceDir) + " AS builder\n")
 			// GOTOOLCHAIN=auto lets the in-image go command fetch the toolchain
@@ -260,9 +306,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o ` + f.bui
 FROM gcr.io/distroless/static-debian11
 
 COPY --from=builder /app/` + f.build.execFile + `  /app/` + f.build.execFile + `
-EXPOSE ` + strconv.Itoa(flags.agentEngine.serverPort) + `
+EXPOSE ` + strconv.Itoa(f.agentEngine.serverPort) + `
 # Command to run the executable when the container starts
-CMD ["/app/` + f.build.execFile + `", "web", "-port", "` + strconv.Itoa(flags.agentEngine.serverPort) + `"`)
+CMD ["/app/` + f.build.execFile + `", "web", "-host", "0.0.0.0", "-port", "` + strconv.Itoa(f.agentEngine.serverPort) + `"`)
 
 			b.WriteString(`, "agentengine"`)
 
@@ -291,14 +337,35 @@ func (f *deployAgentEngineFlags) createArchive() error {
 		})
 }
 
+// memoryBankContextSpec returns the Memory Bank configuration that a deployment
+// with --mem_deploy sends. When --mem_model is empty it leaves GenerationConfig
+// unset, so Memory Bank picks the model and its endpoint, as it does for
+// adk-python's deploy, rather than the CLI hardcoding a model that retires.
+func (f *deployAgentEngineFlags) memoryBankContextSpec() *aiplatformpb.ReasoningEngineContextSpec {
+	cfg := &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig{
+		TtlConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig{
+			Ttl: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig_DefaultTtl{
+				DefaultTtl: durationpb.New(f.agentEngine.memoryBank.ttl),
+			},
+		},
+	}
+	if f.agentEngine.memoryBank.model != "" {
+		cfg.GenerationConfig = &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_GenerationConfig{
+			Model: f.agentEngine.memoryBank.model,
+		}
+	}
+	return &aiplatformpb.ReasoningEngineContextSpec{MemoryBankConfig: cfg}
+}
+
 // gcloudDeployToAgentEngine invokes gcloud to deploy source on agentEngine
-func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine() error {
+func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine(opts ...option.ClientOption) error {
 	return util.LogStartStop("Deploying to Agent Engine",
 		func(p util.Printer) error {
 			ctx := context.Background()
 			parent := fmt.Sprintf("projects/%s/locations/%s", f.gcloud.projectName, f.gcloud.region)
 			endpoint := fmt.Sprintf("%s-aiplatform.googleapis.com:443", f.gcloud.region)
-			client, err := aiplatform.NewReasoningEngineClient(ctx, option.WithEndpoint(endpoint))
+			opts = append([]option.ClientOption{option.WithEndpoint(endpoint)}, opts...)
+			client, err := aiplatform.NewReasoningEngineClient(ctx, opts...)
 			if err != nil {
 				return fmt.Errorf("cannot create ReasoningEngineClient: %w", err)
 			}
@@ -342,12 +409,7 @@ func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine() error {
 						},
 						AgentFramework: "google-adk",
 						DeploymentSpec: &aiplatformpb.ReasoningEngineSpec_DeploymentSpec{
-							Env: []*aiplatformpb.EnvVar{
-								{Name: "GOOGLE_CLOUD_REGION", Value: f.gcloud.region},
-								{Name: "NUM_WORKERS", Value: "1"},
-								{Name: "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY", Value: "true"},
-								{Name: "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", Value: "true"},
-							},
+							Env: f.agentEngine.envVars,
 						},
 						ClassMethods: methods,
 					},
@@ -355,18 +417,7 @@ func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine() error {
 			}
 
 			if f.agentEngine.memoryBank.deploy {
-				req.ReasoningEngine.ContextSpec = &aiplatformpb.ReasoningEngineContextSpec{
-					MemoryBankConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig{
-						GenerationConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_GenerationConfig{
-							Model: f.agentEngine.memoryBank.model,
-						},
-						TtlConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig{
-							Ttl: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig_DefaultTtl{
-								DefaultTtl: durationpb.New(f.agentEngine.memoryBank.ttl),
-							},
-						},
-					},
-				}
+				req.ReasoningEngine.ContextSpec = f.memoryBankContextSpec()
 			}
 
 			p("Sending CreateReasoningEngine request...")
@@ -376,7 +427,13 @@ func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine() error {
 			}
 
 			p("Waiting for operation to complete...")
-			re, err := op.Wait(ctx)
+			// Agent Engine deployments build and push a container image, which can
+			// take well beyond the client's default per-RPC timeout even though the
+			// deployment itself succeeds. Give the poll loop a long, explicit
+			// deadline instead of letting it inherit the default.
+			waitCtx, cancel := context.WithTimeout(ctx, agentEngineOperationTimeout)
+			defer cancel()
+			re, err := op.Wait(waitCtx)
 			if err != nil {
 				return fmt.Errorf("operation failed: %w", err)
 			}
@@ -389,13 +446,14 @@ func (f *deployAgentEngineFlags) gcloudDeployToAgentEngine() error {
 }
 
 // gcloudUpdateAgentEngine invokes gcloud to update source on agentEngine
-func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine() error {
+func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine(opts ...option.ClientOption) error {
 	return util.LogStartStop("Updating Agent Engine",
 		func(p util.Printer) error {
 			ctx := context.Background()
 			name := fmt.Sprintf("projects/%s/locations/%s/reasoningEngines/%s", f.gcloud.projectName, f.gcloud.region, f.agentEngine.agentEngineID)
 			endpoint := fmt.Sprintf("%s-aiplatform.googleapis.com:443", f.gcloud.region)
-			client, err := aiplatform.NewReasoningEngineClient(ctx, option.WithEndpoint(endpoint))
+			opts = append([]option.ClientOption{option.WithEndpoint(endpoint)}, opts...)
+			client, err := aiplatform.NewReasoningEngineClient(ctx, opts...)
 			if err != nil {
 				return fmt.Errorf("cannot create ReasoningEngineClient: %w", err)
 			}
@@ -442,19 +500,13 @@ func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine() error {
 				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"spec.source_code_spec", "spec.class_methods"}},
 			}
 
+			if f.agentEngine.updateEnv {
+				req.ReasoningEngine.Spec.DeploymentSpec = &aiplatformpb.ReasoningEngineSpec_DeploymentSpec{Env: f.agentEngine.envVars}
+				req.UpdateMask.Paths = append(req.UpdateMask.Paths, "spec.deployment_spec.env")
+			}
+
 			if f.agentEngine.memoryBank.deploy {
-				req.ReasoningEngine.ContextSpec = &aiplatformpb.ReasoningEngineContextSpec{
-					MemoryBankConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig{
-						GenerationConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_GenerationConfig{
-							Model: f.agentEngine.memoryBank.model,
-						},
-						TtlConfig: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig{
-							Ttl: &aiplatformpb.ReasoningEngineContextSpec_MemoryBankConfig_TtlConfig_DefaultTtl{
-								DefaultTtl: durationpb.New(f.agentEngine.memoryBank.ttl),
-							},
-						},
-					},
-				}
+				req.ReasoningEngine.ContextSpec = f.memoryBankContextSpec()
 				req.UpdateMask.Paths = append(req.UpdateMask.Paths, "spec.context_spec")
 			}
 
@@ -465,7 +517,11 @@ func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine() error {
 			}
 
 			p("Waiting for operation to complete...")
-			re, err := op.Wait(ctx)
+			// See the matching comment in gcloudDeployToAgentEngine: the default
+			// per-RPC timeout is shorter than a real deployment can take.
+			waitCtx, cancel := context.WithTimeout(ctx, agentEngineOperationTimeout)
+			defer cancel()
+			re, err := op.Wait(waitCtx)
 			if err != nil {
 				return fmt.Errorf("operation failed: %w", err)
 			}
@@ -479,8 +535,6 @@ func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine() error {
 
 // deployOnAgentEngine executes the sequence of actions preparing and deploying the agent to agentEngine
 func (f *deployAgentEngineFlags) deployOnAgentEngine() error {
-	fmt.Println(flags)
-
 	err := f.computeFlags()
 	if err != nil {
 		return err

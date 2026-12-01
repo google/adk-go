@@ -18,6 +18,8 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +30,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -328,6 +331,8 @@ func (f *FakeLLM) Name() string {
 	return "fake-llm"
 }
 
+func (*FakeLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (f *FakeLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		f.callCounter++
@@ -393,6 +398,19 @@ func (m *mockInvocationContext) Done() <-chan struct{}       { return m.ctx.Done
 func (m *mockInvocationContext) Err() error                  { return m.ctx.Err() }
 func (m *mockInvocationContext) Value(key any) any           { return m.ctx.Value(key) }
 
+func (m *mockInvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
+	cp := *m
+	if d != nil {
+		if d.Agent != nil {
+			cp.agent = *d.Agent
+		}
+		if d.Context != nil {
+			cp.ctx = *d.Context
+		}
+	}
+	return &cp
+}
+
 func TestSequentialAgent_RunLive_Injection(t *testing.T) {
 	subAgent1 := newCustomAgent(t, 1)
 	subAgent2 := newCustomAgent(t, 2)
@@ -448,6 +466,116 @@ func TestSequentialAgent_RunLive_Injection(t *testing.T) {
 		if !hasTaskCompleted {
 			t.Errorf("sub-agent 1 does not have task_completed tool injected after RunLive")
 		}
+	} else {
+		t.Fatalf("subAgent1 is not an llminternal.Agent")
+	}
+}
+
+func TestSequentialAgent_RunLive_NestedSequentialInjection(t *testing.T) {
+	subAgentA := newCustomAgent(t, 1)
+	subAgentB := newCustomAgent(t, 2)
+
+	innerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "inner_seq",
+			SubAgents: []agent.Agent{subAgentB},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create inner sequential agent: %v", err)
+	}
+
+	outerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "outer_seq",
+			SubAgents: []agent.Agent{subAgentA, innerSeq},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create outer sequential agent: %v", err)
+	}
+
+	invCtx := &mockInvocationContext{
+		agent:        outerSeq,
+		invocationID: "test_id",
+		ctx:          t.Context(),
+	}
+
+	liveAgent, ok := outerSeq.(interface {
+		RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
+	})
+	if !ok {
+		t.Fatalf("sequential agent does not implement RunLive")
+	}
+
+	_, _, _ = liveAgent.RunLive(invCtx)
+
+	// subAgentB inside innerSeq must have task_completed injected!
+	if llmAgentB, ok := subAgentB.(llminternal.Agent); ok {
+		state := llminternal.Reveal(llmAgentB)
+		hasTaskCompleted := false
+		for _, tool := range state.Tools {
+			if tool.Name() == "task_completed" {
+				hasTaskCompleted = true
+				break
+			}
+		}
+		if !hasTaskCompleted {
+			t.Errorf("nested sub-agent B does not have task_completed tool injected after RunLive")
+		}
+	} else {
+		t.Fatalf("subAgentB is not an llminternal.Agent")
+	}
+}
+
+func TestSequentialAgent_RunLive_NonLiveCompositeNotMutated(t *testing.T) {
+	subAgentA := newCustomAgent(t, 1)
+	subAgentB := newCustomAgent(t, 2)
+
+	// A composite agent that does not implement liveRunner (standard agent without RunLive)
+	nonLiveComposite, err := agent.New(agent.Config{
+		Name:      "non_live_composite",
+		SubAgents: []agent.Agent{subAgentB},
+	})
+	if err != nil {
+		t.Fatalf("failed to create non_live_composite agent: %v", err)
+	}
+
+	outerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "outer_seq",
+			SubAgents: []agent.Agent{subAgentA, nonLiveComposite},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create outer sequential agent: %v", err)
+	}
+
+	invCtx := &mockInvocationContext{
+		agent:        outerSeq,
+		invocationID: "test_id",
+		ctx:          t.Context(),
+	}
+
+	liveAgent, ok := outerSeq.(interface {
+		RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
+	})
+	if !ok {
+		t.Fatalf("sequential agent does not implement RunLive")
+	}
+
+	_, _, _ = liveAgent.RunLive(invCtx)
+
+	// subAgentB inside nonLiveComposite must NOT have task_completed injected!
+	if llmAgentB, ok := subAgentB.(llminternal.Agent); ok {
+		state := llminternal.Reveal(llmAgentB)
+		for _, tool := range state.Tools {
+			if tool.Name() == "task_completed" {
+				t.Errorf("nested sub-agent B inside non-live composite must not have task_completed tool injected")
+			}
+		}
+	} else {
+		t.Fatalf("subAgentB is not an llminternal.Agent")
 	}
 }
 
@@ -531,7 +659,12 @@ func TestSequentialAgent_RunLive_SequentialOrchestration(t *testing.T) {
 	if err := sess.Send(req1); err != nil {
 		t.Fatalf("failed to Send to sess: %v", err)
 	}
-	gotReq1 := <-sendChan1
+	var gotReq1 agent.LiveRequest
+	select {
+	case gotReq1 = <-sendChan1:
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for request to subSess1: %v", ctx.Err())
+	}
 	if gotReq1.Content.Parts[0].Text != "to agent 1" {
 		t.Errorf("expected request to subSess1, got: %v", gotReq1)
 	}
@@ -542,7 +675,7 @@ func TestSequentialAgent_RunLive_SequentialOrchestration(t *testing.T) {
 		t.Fatalf("expected second event, got ok=%v, err=%v", ok, err2)
 	}
 	if ev2.Author != "sub_agent_2" {
-		t.Errorf("expected event from sub_agent_2, got %s", ev2.Author)
+		t.Fatalf("expected event from sub_agent_2, got %s", ev2.Author)
 	}
 
 	// Now seqSess should route to subSess2
@@ -550,7 +683,12 @@ func TestSequentialAgent_RunLive_SequentialOrchestration(t *testing.T) {
 	if err := sess.Send(req2); err != nil {
 		t.Fatalf("failed to Send to sess: %v", err)
 	}
-	gotReq2 := <-sendChan2
+	var gotReq2 agent.LiveRequest
+	select {
+	case gotReq2 = <-sendChan2:
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for request to subSess2: %v", ctx.Err())
+	}
 	if gotReq2.Content.Parts[0].Text != "to agent 2" {
 		t.Errorf("expected request to subSess2, got: %v", gotReq2)
 	}
@@ -569,5 +707,404 @@ func TestSequentialAgent_RunLive_SequentialOrchestration(t *testing.T) {
 	// Verify subSess2 is closed
 	if !subSess2.closed {
 		t.Errorf("expected sub_agent_2 session to be closed at the end")
+	}
+}
+
+func TestSequentialAgent_RunLive_NestedSequentialOrchestration(t *testing.T) {
+	ctx := t.Context()
+
+	sendChan1 := make(chan agent.LiveRequest, 10)
+	sendChan2 := make(chan agent.LiveRequest, 10)
+
+	subSess1 := &dummyLiveSession{sendChan: sendChan1}
+	subSess2 := &dummyLiveSession{sendChan: sendChan2}
+
+	agent1 := mustAgent(agent.New(agent.Config{Name: "sub_agent_1"}))
+	liveAgent1 := &mockLiveAgent{
+		Agent: agent1,
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			iterFn := func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "sub_agent_1"
+				yield(ev, nil)
+			}
+			return subSess1, iterFn, nil
+		},
+	}
+
+	agent2 := mustAgent(agent.New(agent.Config{Name: "sub_agent_2"}))
+	liveAgent2 := &mockLiveAgent{
+		Agent: agent2,
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			iterFn := func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "sub_agent_2"
+				yield(ev, nil)
+			}
+			return subSess2, iterFn, nil
+		},
+	}
+
+	innerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "inner_seq",
+			SubAgents: []agent.Agent{liveAgent2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create inner sequential agent: %v", err)
+	}
+
+	outerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "outer_seq",
+			SubAgents: []agent.Agent{liveAgent1, innerSeq},
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to create outer sequential agent: %v", err)
+	}
+
+	invCtx := &mockInvocationContext{
+		agent:        outerSeq,
+		invocationID: "test_inv_id",
+		ctx:          ctx,
+	}
+
+	liveAgent, ok := outerSeq.(interface {
+		RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
+	})
+	if !ok {
+		t.Fatalf("sequential agent does not implement RunLive")
+	}
+
+	sess, seqIter, err := liveAgent.RunLive(invCtx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+
+	next, stop := iter.Pull2(seqIter)
+	defer stop()
+
+	// Consume first sub-agent event
+	ev1, err1, ok := next()
+	if !ok || err1 != nil {
+		t.Fatalf("expected first event, got ok=%v, err=%v", ok, err1)
+	}
+	if ev1.Author != "sub_agent_1" {
+		t.Errorf("expected event from sub_agent_1, got %s", ev1.Author)
+	}
+
+	// Route to subSess1
+	req1 := agent.LiveRequest{Content: genai.NewContentFromText("to agent 1", "")}
+	if err := sess.Send(req1); err != nil {
+		t.Fatalf("failed to Send to sess: %v", err)
+	}
+	var gotReq1 agent.LiveRequest
+	select {
+	case gotReq1 = <-sendChan1:
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for request to subSess1: %v", ctx.Err())
+	}
+	if gotReq1.Content.Parts[0].Text != "to agent 1" {
+		t.Errorf("expected request to subSess1, got: %v", gotReq1)
+	}
+
+	// The subSess1 completes, transitioning to nested innerSeq -> agent2
+	ev2, err2, ok := next()
+	if !ok || err2 != nil {
+		t.Fatalf("expected second event, got ok=%v, err=%v", ok, err2)
+	}
+	if ev2.Author != "sub_agent_2" {
+		t.Fatalf("expected event from sub_agent_2, got %s", ev2.Author)
+	}
+
+	// Route to subSess2
+	req2 := agent.LiveRequest{Content: genai.NewContentFromText("to agent 2", "")}
+	if err := sess.Send(req2); err != nil {
+		t.Fatalf("failed to Send to sess: %v", err)
+	}
+	var gotReq2 agent.LiveRequest
+	select {
+	case gotReq2 = <-sendChan2:
+	case <-ctx.Done():
+		t.Fatalf("timeout waiting for request to subSess2: %v", ctx.Err())
+	}
+	if gotReq2.Content.Parts[0].Text != "to agent 2" {
+		t.Errorf("expected request to subSess2, got: %v", gotReq2)
+	}
+
+	// Verify that subSess1 is closed
+	if !subSess1.closed {
+		t.Errorf("expected sub_agent_1 session to be closed after transition")
+	}
+
+	// Sequence completes
+	_, _, ok = next()
+	if ok {
+		t.Errorf("expected iterator to be exhausted")
+	}
+
+	// Verify subSess2 is closed
+	if !subSess2.closed {
+		t.Errorf("expected sub_agent_2 session to be closed at the end")
+	}
+}
+
+// closeSignalingLiveSession unblocks the paired event stream when Close is called.
+type closeSignalingLiveSession struct {
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *closeSignalingLiveSession) Send(agent.LiveRequest) error { return nil }
+
+func (s *closeSignalingLiveSession) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestSequentialAgent_RunLive_CloseDuringSubAgentRunLive(t *testing.T) {
+	subSess := &closeSignalingLiveSession{closed: make(chan struct{})}
+	t.Cleanup(func() { _ = subSess.Close() })
+	runLiveStarted := make(chan struct{})
+	releaseRunLive := make(chan struct{})
+	subEventsStarted := make(chan struct{})
+	subAgent := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "sub_agent"})),
+		runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			close(runLiveStarted)
+			<-releaseRunLive
+			return subSess, func(func(*session.Event, error) bool) {
+				close(subEventsStarted)
+				<-subSess.closed
+			}, nil
+		},
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "test_app",
+		Agent:             newSequentialAgent(t, []agent.Agent{subAgent}, "pipeline"),
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveSess, events, err := r.RunLive(t.Context(), "user_id", "session_id", agent.LiveRunConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		for _, err := range events {
+			_ = err
+		}
+	}()
+
+	select {
+	case <-runLiveStarted:
+	case <-time.After(time.Second):
+		t.Fatal("sub-agent RunLive did not start")
+	}
+	// The sub-agent has no session yet, so this Close has nothing to close.
+	if err := liveSess.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+	close(releaseRunLive)
+
+	select {
+	case <-eventsDone:
+	case <-subEventsStarted:
+		t.Fatal("closed sequence started reading the sub-agent session returned after Close")
+	case <-time.After(time.Second):
+		t.Fatal("live events did not end after Close")
+	}
+	select {
+	case <-subSess.closed:
+	default:
+		t.Error("sub-agent session returned after Close was left open")
+	}
+}
+
+// failingLLM fails every call, as a model does on a quota or auth error.
+type failingLLM struct {
+	calls int
+}
+
+func (f *failingLLM) Name() string {
+	return "failing-llm"
+}
+
+func (*failingLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (f *failingLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		f.calls++
+		yield(nil, fmt.Errorf("model unavailable"))
+	}
+}
+
+func TestSequentialAgentStopsOnSubAgentError(t *testing.T) {
+	firstLLM := &failingLLM{}
+	first, err := llmagent.New(llmagent.Config{Name: "first", Model: firstLLM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLLM := &FakeLLM{id: 1}
+	second, err := llmagent.New(llmagent.Config{Name: "second", Model: secondLLM})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "test_app",
+		Agent:             newSequentialAgent(t, []agent.Agent{first, second}, "pipeline"),
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep reading after an error, as the run_sse handler and the console
+	// launcher do.
+	var errs []error
+	for _, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "model unavailable") {
+		t.Errorf("got errors %v, want exactly one from the first agent's model", errs)
+	}
+	if firstLLM.calls != 1 {
+		t.Errorf("first agent's model called %d times, want 1", firstLLM.calls)
+	}
+	if secondLLM.callCounter != 0 {
+		t.Errorf("second agent's model called %d times after the first agent failed, want 0", secondLLM.callCounter)
+	}
+}
+
+// TestSequentialAgent_RunLive_StopsOnSubAgentError is the live counterpart of
+// TestSequentialAgentStopsOnSubAgentError: a sub-agent whose live stream yields
+// an error ends the sequence, and the next sub-agent is never started.
+func TestSequentialAgent_RunLive_StopsOnSubAgentError(t *testing.T) {
+	firstSess := &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}
+	first := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "first"})),
+		runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			return firstSess, func(yield func(*session.Event, error) bool) {
+				yield(nil, fmt.Errorf("live connection failed"))
+			}, nil
+		},
+	}
+	secondStarted := false
+	second := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "second"})),
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			secondStarted = true
+			return &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}, func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "second"
+				yield(ev, nil)
+			}, nil
+		},
+	}
+
+	seqAgent, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "pipeline", SubAgents: []agent.Agent{first, second}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveAgent, ok := seqAgent.(interface {
+		RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
+	})
+	if !ok {
+		t.Fatal("sequential agent does not implement RunLive")
+	}
+	_, seqIter, err := liveAgent.RunLive(&mockInvocationContext{agent: seqAgent, invocationID: "inv", ctx: t.Context()})
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+
+	// Keep reading after an error, as the runner does.
+	var errs []error
+	var authors []string
+	for ev, err := range seqIter {
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		authors = append(authors, ev.Author)
+	}
+
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "live connection failed") {
+		t.Errorf("got errors %v, want exactly one from the first sub-agent", errs)
+	}
+	if secondStarted {
+		t.Errorf("second sub-agent was started after the first one failed; events from: %v", authors)
+	}
+	if !firstSess.closed {
+		t.Error("first sub-agent's live session was not closed after its error")
+	}
+}
+
+// TestSequentialAgent_RunWithoutSessionOrFunctionResponse checks that an
+// ordinary turn does not read the session to look for a resume target.
+func TestSequentialAgent_RunWithoutSessionOrFunctionResponse(t *testing.T) {
+	ran := false
+	sub, err := agent.New(agent.Config{Name: "sub", Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+		return func(func(*session.Event, error) bool) { ran = true }
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := sequentialagent.New(sequentialagent.Config{AgentConfig: agent.Config{Name: "root", SubAgents: []agent.Agent{sub}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: root})
+	for _, err := range root.Run(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !ran {
+		t.Error("sub-agent did not run")
+	}
+}
+
+func TestSequentialAgent_FindAgentReturnsSequentialAgent(t *testing.T) {
+	child := newCustomAgent(t, 0)
+	seq := newSequentialAgent(t, []agent.Agent{child}, "seq")
+	llmParent, err := llmagent.New(llmagent.Config{Name: "llm_parent", SubAgents: []agent.Agent{seq}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseParent, err := agent.New(agent.Config{Name: "base_parent", SubAgents: []agent.Agent{seq}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		root       agent.Agent
+		targetName string
+		want       agent.Agent
+	}{
+		{name: "own name", root: seq, targetName: "seq", want: seq},
+		{name: "through llm agent parent", root: llmParent, targetName: "seq", want: seq},
+		{name: "through base agent parent", root: baseParent, targetName: "seq", want: seq},
+		{name: "sub-agent", root: seq, targetName: "custom_agent_0", want: child},
+		{name: "unknown name", root: seq, targetName: "unknown", want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.root.FindAgent(tc.targetName); got != tc.want {
+				t.Errorf("FindAgent(%q) = %T(%p), want %T(%p)", tc.targetName, got, got, tc.want, tc.want)
+			}
+		})
 	}
 }

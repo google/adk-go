@@ -16,6 +16,7 @@
 package functiontool
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -25,6 +26,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/schemacache"
+	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -41,9 +44,12 @@ type Config struct {
 	Description string
 	// An optional JSON schema object defining the expected parameters for the tool.
 	// If it is nil, FunctionTool tries to infer the schema based on the handler type.
+	// The schema must not be modified once the tool is created: the Gemini
+	// model's generateContent requests send the encoding taken at that point.
 	InputSchema *jsonschema.Schema
 	// An optional JSON schema object defining the structure of the tool's output.
 	// If it is nil, FunctionTool tries to infer the schema based on the handler type.
+	// Like InputSchema, it must not be modified once the tool is created.
 	OutputSchema *jsonschema.Schema
 	// IsLongRunning makes a FunctionTool a long-running operation.
 	IsLongRunning bool
@@ -156,7 +162,7 @@ func (f *functionTool[TArgs, TResults]) ProcessRequest(ctx agent.Context, req *m
 	return toolutils.PackTool(req, f)
 }
 
-// FunctionDeclaration implements interfaces.FunctionTool.
+// Declaration implements interfaces.FunctionTool.
 func (f *functionTool[TArgs, TResults]) Declaration() *genai.FunctionDeclaration {
 	decl := &genai.FunctionDeclaration{
 		Name:        f.Name(),
@@ -186,7 +192,7 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 	// TODO: Handle function call request from tc.InvocationContext.
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("panic in tool %q: %v\nstack: %s", f.Name(), r, debug.Stack())
+			err = toolinternal.NewPanicError(f.Name(), r, debug.Stack())
 		}
 	}()
 
@@ -237,8 +243,15 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 	// functions.py __build_response_event does the following
 	// if not isinstance(function_result, dict):
 	// 		function_result = {'result': function_result}
-	if f.outputSchema != nil {
-		if err1 := f.outputSchema.Validate(output); err1 != nil {
+	// Diverges from the python impl above: a result encoding/json cannot represent
+	// must not be wrapped, because it cannot be sent.
+	if _, mErr := json.Marshal(output); mErr != nil {
+		return nil, mErr
+	}
+	// A schema inferred from TResults describes the type, not what encoding/json
+	// emits for it.
+	if f.cfg.OutputSchema != nil {
+		if err1 := typeutil.ValidateWithJSONSchema(output, f.outputSchema); err1 != nil {
 			return resp, err // if it fails propagate original err.
 		}
 	}
@@ -264,14 +277,22 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 //  [1] MCP SDK https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk@v0.0.0-20250625213837-ff0d746521c4/mcp#ToolHandler
 //  [2] ADK Python https://github.com/google/adk-python/blob/04de3e197d7a57935488eb7bfa647c7ab62cd9d9/src/google/adk/tools/function_tool.py#L110-L112
 
+// resolvedSchema also records the encoding of the schema it resolves, which
+// must not change once resolved, so the Gemini model does not encode it on
+// every call.
 func resolvedSchema[T any](override *jsonschema.Schema) (*jsonschema.Resolved, error) {
 	// TODO: check if override schema is compatible with T.
-	if override != nil {
-		return override.Resolve(nil)
+	schema := override
+	if schema == nil {
+		var err error
+		if schema, err = jsonschema.For[T](nil); err != nil {
+			return nil, err
+		}
 	}
-	schema, err := jsonschema.For[T](nil)
+	resolved, err := schema.Resolve(nil)
 	if err != nil {
 		return nil, err
 	}
-	return schema.Resolve(nil)
+	schemacache.Remember(resolved.Schema())
+	return resolved, nil
 }

@@ -15,22 +15,33 @@
 package llminternal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
+	"log"
+	"maps"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 type mockFunctionTool struct {
@@ -106,9 +117,24 @@ type testCase struct {
 	afterToolCallbacks   []AfterToolCallback
 	onToolErrorCallbacks []OnToolErrorCallback
 	want                 map[string]any
+	// check runs after the result has been compared, for a row that asserts on
+	// more than the result.
+	check func(t *testing.T)
 }
 
 func TestCallTool(t *testing.T) {
+	panicTool, err := functiontool.New(functiontool.Config{Name: "panicTool"}, func(agent.Context, struct{}) (struct{}, error) {
+		panic("boom")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Callbacks run before the flow replaces the panic error with the generic
+	// message, so each one records the error it was handed for its own row's
+	// check to assert on. Each panic row gets its own map, so that a row only
+	// ever reads what its own callbacks recorded.
+	panicCallbackErrs := map[string]error{}
+	wrappedPanicCallbackErrs := map[string]error{}
 	testCases := []testCase{
 		{
 			name: "tool runs successfully",
@@ -131,6 +157,41 @@ func TestCallTool(t *testing.T) {
 			},
 			args: map[string]any{"key": "value"},
 			want: map[string]any{"error": "tool error"},
+		},
+		{
+			name: "tool panic is hidden from the model but not from callbacks",
+			tool: panicTool.(toolinternal.FunctionTool),
+			args: map[string]any{},
+			onToolErrorCallbacks: []OnToolErrorCallback{
+				func(ctx agent.Context, tool tool.Tool, args map[string]any, err error) (map[string]any, error) {
+					panicCallbackErrs["OnToolError"] = err
+					return nil, nil
+				},
+			},
+			afterToolCallbacks: []AfterToolCallback{
+				func(ctx agent.Context, tool tool.Tool, args, result map[string]any, err error) (map[string]any, error) {
+					panicCallbackErrs["AfterTool"] = err
+					return nil, nil
+				},
+			},
+			want:  map[string]any{"error": "Invoking `panicTool()` failed with an internal error."},
+			check: checkPanicCallbackErrs(panicCallbackErrs, "OnToolError", "AfterTool"),
+		},
+		{
+			// An error on its way out of a tool is wrapped more than once:
+			// agenttool wraps what the sub-agent run returned, and a callback
+			// that handles the error and returns its own is free to wrap it.
+			name: "wrapped tool panic is hidden from the model",
+			tool: panicTool.(toolinternal.FunctionTool),
+			args: map[string]any{},
+			onToolErrorCallbacks: []OnToolErrorCallback{
+				func(ctx agent.Context, tool tool.Tool, args map[string]any, err error) (map[string]any, error) {
+					wrappedPanicCallbackErrs["OnToolError"] = err
+					return nil, fmt.Errorf("lookup failed: %w", err)
+				},
+			},
+			want:  map[string]any{"error": "Invoking `panicTool()` failed with an internal error."},
+			check: checkPanicCallbackErrs(wrappedPanicCallbackErrs, "OnToolError"),
 		},
 		{
 			name: "before callback returns result",
@@ -429,6 +490,571 @@ func TestCallTool(t *testing.T) {
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("callTool() mismatch (-want +got):\n%s", diff)
 			}
+			if tc.check != nil {
+				tc.check(t)
+			}
+		})
+	}
+}
+
+func TestHandleFunctionCalls_CallbackArgEditsDoNotReachTheCallEvent(t *testing.T) {
+	echoTool := &mockFunctionTool{
+		name: "echo",
+		runFunc: func(_ agent.Context, args map[string]any) (map[string]any, error) {
+			return map[string]any{"args": args}, nil
+		},
+	}
+	echoArgs := func(_ agent.Context, _ tool.Tool, args map[string]any, _ error) (map[string]any, error) {
+		args["input_str"] = "modified_input"
+		return map[string]any{"args": args}, nil
+	}
+	for _, tc := range []struct {
+		name         string
+		toolName     string
+		callArgs     map[string]any
+		before       BeforeToolCallback
+		onToolError  OnToolErrorCallback
+		wantResponse map[string]any
+		wantCallArgs map[string]any
+	}{
+		{
+			name:     "before-tool callback adds an argument",
+			toolName: "echo",
+			callArgs: map[string]any{},
+			before: func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				args["input_str"] = "modified_input"
+				return nil, nil
+			},
+			wantResponse: map[string]any{"args": map[string]any{"input_str": "modified_input"}},
+			wantCallArgs: map[string]any{},
+		},
+		{
+			name:     "before-tool callback adds an argument to a call without arguments",
+			toolName: "echo",
+			callArgs: nil,
+			before: func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				args["input_str"] = "modified_input"
+				return nil, nil
+			},
+			wantResponse: map[string]any{"args": map[string]any{"input_str": "modified_input"}},
+			wantCallArgs: nil,
+		},
+		{
+			name:     "before-tool callback edits a nested object",
+			toolName: "echo",
+			callArgs: map[string]any{"filter": map[string]any{"limit": 1}},
+			before: func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				args["filter"].(map[string]any)["limit"] = 2
+				return nil, nil
+			},
+			wantResponse: map[string]any{"args": map[string]any{"filter": map[string]any{"limit": 2}}},
+			wantCallArgs: map[string]any{"filter": map[string]any{"limit": 1}},
+		},
+		{
+			name:     "before-tool callback edits a nested list",
+			toolName: "echo",
+			callArgs: map[string]any{"tags": []any{"a", map[string]any{"k": "v"}}},
+			before: func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				tags := args["tags"].([]any)
+				tags[0] = "b"
+				tags[1].(map[string]any)["k"] = "w"
+				return nil, nil
+			},
+			wantResponse: map[string]any{"args": map[string]any{"tags": []any{"b", map[string]any{"k": "w"}}}},
+			wantCallArgs: map[string]any{"tags": []any{"a", map[string]any{"k": "v"}}},
+		},
+		{
+			name:         "nil nested values stay nil",
+			toolName:     "echo",
+			callArgs:     map[string]any{"filter": map[string]any(nil), "tags": []any(nil)},
+			wantResponse: map[string]any{"args": map[string]any{"filter": map[string]any(nil), "tags": []any(nil)}},
+			wantCallArgs: map[string]any{"filter": map[string]any(nil), "tags": []any(nil)},
+		},
+		{
+			name:         "on-tool-error callback edits the arguments of an unknown tool",
+			toolName:     "missing",
+			callArgs:     map[string]any{"input_str": "original"},
+			onToolError:  echoArgs,
+			wantResponse: map[string]any{"args": map[string]any{"input_str": "modified_input"}},
+			wantCallArgs: map[string]any{"input_str": "original"},
+		},
+		{
+			name:         "on-tool-error callback edits the arguments of a tool that cannot run",
+			toolName:     "plain",
+			callArgs:     map[string]any{"input_str": "original"},
+			onToolError:  echoArgs,
+			wantResponse: map[string]any{"args": map[string]any{"input_str": "modified_input"}},
+			wantCallArgs: map[string]any{"input_str": "original"},
+		},
+		{
+			name:         "streaming tool edits its arguments",
+			toolName:     "edit_stream",
+			callArgs:     map[string]any{"input_str": "original"},
+			wantResponse: map[string]any{"result": "modified_input"},
+			wantCallArgs: map[string]any{"input_str": "original"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &Flow{}
+			if tc.before != nil {
+				f.BeforeToolCallbacks = []BeforeToolCallback{tc.before}
+			}
+			if tc.onToolError != nil {
+				f.OnToolErrorCallbacks = []OnToolErrorCallback{tc.onToolError}
+			}
+			call := &genai.FunctionCall{ID: "call_1", Name: tc.toolName, Args: tc.callArgs}
+			resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
+			toolsDict := map[string]tool.Tool{"echo": echoTool, "plain": &fakeTool{name: "plain"}, "edit_stream": argEditingStreamTool{}}
+			invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				InvocationID: "inv_1",
+				Agent:        &mockAgent{name: "agent_1"},
+			})
+
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			if err != nil {
+				t.Fatalf("handleFunctionCalls() error = %v", err)
+			}
+
+			if diff := cmp.Diff(tc.wantResponse, ev.LLMResponse.Content.Parts[0].FunctionResponse.Response); diff != "" {
+				t.Errorf("function response mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantCallArgs, call.Args); diff != "" {
+				t.Errorf("function call args mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// checkPanicCallbackErrs asserts that a callback of each of the given kinds
+// recorded itself in errs, and was handed the panic value and the stack, which
+// callbacks need to diagnose a panic the model only sees as a generic message.
+func checkPanicCallbackErrs(errs map[string]error, kinds ...string) func(t *testing.T) {
+	return func(t *testing.T) {
+		t.Helper()
+		for _, kind := range kinds {
+			err, ok := errs[kind]
+			if !ok {
+				t.Errorf("%s callback was not called for the panic", kind)
+				continue
+			}
+			if err == nil {
+				t.Errorf("%s callback got a nil error for the panic", kind)
+				continue
+			}
+			for _, want := range []string{"boom", "stack:", "runtime/debug.Stack"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s callback error is missing %q", kind, want)
+				}
+			}
+		}
+	}
+}
+
+// panickingPluginManager is a plugin manager whose tool callback of the kind
+// named by panicIn panics. Its other tool callbacks record the error they were
+// handed and do nothing else.
+type panickingPluginManager struct {
+	pluginManager
+	panicIn string
+	// seen holds, for each callback kind that ran and returned, the error that
+	// kind was handed. A plugin is how a deployment logs or reports a failed
+	// call, so it is handed the error itself, panic value and stack included;
+	// only the function response the model reads gets the generic message.
+	seen map[string]error
+}
+
+func (m panickingPluginManager) RunBeforeToolCallback(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+	if m.panicIn == "BeforeTool" {
+		panic("boom")
+	}
+	return nil, nil
+}
+
+func (m panickingPluginManager) RunOnToolErrorCallback(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+	if m.panicIn == "OnToolError" {
+		panic("boom")
+	}
+	if m.seen != nil {
+		m.seen["OnToolError"] = err
+	}
+	return nil, nil
+}
+
+func (m panickingPluginManager) RunAfterToolCallback(_ agent.Context, _ tool.Tool, _, _ map[string]any, err error) (map[string]any, error) {
+	if m.panicIn == "AfterTool" {
+		panic("boom")
+	}
+	if m.seen != nil {
+		m.seen["AfterTool"] = err
+	}
+	return nil, nil
+}
+
+// A panic in any step of a tool call fails that call. The model gets the
+// generic message, the callbacks that still run are handed the panic error, and
+// the tool's span records it.
+func TestCallToolPanics(t *testing.T) {
+	spans := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
+	// How the panic error of each step starts. The agent's callbacks and the
+	// tool panic with a runtime error, the plugin's callbacks with a string.
+	const (
+		agentBeforePanic   = `panic in BeforeTool callback of tool "testTool": interface conversion: interface {} is float64, not string`
+		pluginBeforePanic  = `panic in BeforeTool callback of tool "testTool": boom`
+		runPanic           = `panic in tool "testTool": interface conversion: interface {} is float64, not string`
+		agentOnErrorPanic  = `panic in OnToolError callback of tool "testTool": interface conversion: interface {} is float64, not string`
+		pluginOnErrorPanic = `panic in OnToolError callback of tool "testTool": boom`
+		agentAfterPanic    = `panic in AfterTool callback of tool "testTool": interface conversion: interface {} is float64, not string`
+		pluginAfterPanic   = `panic in AfterTool callback of tool "testTool": boom`
+		// noError marks a plugin callback that ran and was handed no error.
+		noError = ""
+	)
+
+	for _, tc := range []struct {
+		name string
+		// step is the step that panics: the kind of callback, or "Run" for the
+		// tool. plugin is whether that callback belongs to a plugin rather
+		// than to the agent.
+		step   string
+		plugin bool
+		// noCapture runs the call without content capture on spans, so the
+		// tool's span must not record the panic error.
+		noCapture bool
+		// wantErr is how the panic error starts.
+		wantErr string
+		// wantSeen lists the agent callbacks that are handed the panic error.
+		wantSeen []string
+		// wantPluginErrs is how the error handed to each plugin callback that
+		// ran and returned starts, or noError when it was handed none. A kind
+		// absent from the map never ran, or panicked itself and so was handed
+		// nothing it could record.
+		wantPluginErrs map[string]string
+	}{
+		{
+			name:           "before tool callback",
+			step:           "BeforeTool",
+			wantErr:        agentBeforePanic,
+			wantSeen:       []string{"OnToolError", "AfterTool"},
+			wantPluginErrs: map[string]string{"OnToolError": agentBeforePanic, "AfterTool": agentBeforePanic},
+		},
+		{
+			name:           "plugin before tool callback",
+			step:           "BeforeTool",
+			plugin:         true,
+			wantErr:        pluginBeforePanic,
+			wantSeen:       []string{"OnToolError", "AfterTool"},
+			wantPluginErrs: map[string]string{"OnToolError": pluginBeforePanic, "AfterTool": pluginBeforePanic},
+		},
+		{
+			name:           "tool not built with functiontool",
+			step:           "Run",
+			wantErr:        runPanic,
+			wantSeen:       []string{"OnToolError", "AfterTool"},
+			wantPluginErrs: map[string]string{"OnToolError": runPanic, "AfterTool": runPanic},
+		},
+		{
+			name:           "tool not built with functiontool, without content capture",
+			step:           "Run",
+			noCapture:      true,
+			wantErr:        runPanic,
+			wantSeen:       []string{"OnToolError", "AfterTool"},
+			wantPluginErrs: map[string]string{"OnToolError": runPanic, "AfterTool": runPanic},
+		},
+		{
+			name:     "on tool error callback",
+			step:     "OnToolError",
+			wantErr:  agentOnErrorPanic,
+			wantSeen: []string{"AfterTool"},
+			// The plugin's OnToolError runs before the agent's, so it is
+			// handed the error the tool returned, not the later panic.
+			wantPluginErrs: map[string]string{"OnToolError": "tool error", "AfterTool": agentOnErrorPanic},
+		},
+		{
+			name:           "plugin on tool error callback",
+			step:           "OnToolError",
+			plugin:         true,
+			wantErr:        pluginOnErrorPanic,
+			wantSeen:       []string{"AfterTool"},
+			wantPluginErrs: map[string]string{"AfterTool": pluginOnErrorPanic},
+		},
+		{
+			name:    "after tool callback",
+			step:    "AfterTool",
+			wantErr: agentAfterPanic,
+			// The plugin's AfterTool runs before the agent's, which is where
+			// this case panics, so the call has not failed yet.
+			wantPluginErrs: map[string]string{"AfterTool": noError},
+		},
+		{
+			name:    "plugin after tool callback",
+			step:    "AfterTool",
+			plugin:  true,
+			wantErr: pluginAfterPanic,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans.Reset()
+			capture := "SPAN_ONLY"
+			if tc.noCapture {
+				capture = ""
+			}
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
+			telemetry.ApplyEnv()
+			// The agent's callbacks and the tool panic with a runtime error, the
+			// plugin's callbacks with a string.
+			args := map[string]any{"order_id": 12345.0}
+			panicIn := func(step string) {
+				if !tc.plugin && tc.step == step {
+					_ = args["order_id"].(string)
+				}
+			}
+			testTool := &mockFunctionTool{
+				name: "testTool",
+				runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
+					panicIn("Run")
+					if tc.step == "OnToolError" {
+						return nil, errors.New("tool error")
+					}
+					return map[string]any{"result": "success"}, nil
+				},
+			}
+			seen := map[string]error{}
+			f := &Flow{
+				BeforeToolCallbacks: []BeforeToolCallback{
+					func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+						panicIn("BeforeTool")
+						return nil, nil
+					},
+				},
+				OnToolErrorCallbacks: []OnToolErrorCallback{
+					func(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+						panicIn("OnToolError")
+						seen["OnToolError"] = err
+						return nil, nil
+					},
+				},
+				AfterToolCallbacks: []AfterToolCallback{
+					func(_ agent.Context, _ tool.Tool, _, _ map[string]any, err error) (map[string]any, error) {
+						panicIn("AfterTool")
+						seen["AfterTool"] = err
+						return nil, nil
+					},
+				},
+			}
+			spanCtx, span := telemetry.StartTrace(t.Context(), "execute_tool testTool")
+			plugins := panickingPluginManager{seen: map[string]error{}}
+			if tc.plugin {
+				plugins.panicIn = tc.step
+			}
+			ctx := icontext.NewInvocationContext(context.WithValue(spanCtx, plugincontext.PluginManagerCtxKey, plugins), icontext.InvocationContextParams{})
+
+			got := f.callTool(agent.NewToolContext(ctx, "", nil, nil), testTool, args)
+			span.End()
+
+			want := map[string]any{"error": "Invoking `testTool()` failed with an internal error."}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("callTool() mismatch (-want +got):\n%s", diff)
+			}
+			// hasPanicShape is whether text is a panic error's: the prefix the
+			// step that panicked produces, then the goroutine stack. The
+			// prefix is a parameter because the callbacks of one call are not
+			// all handed the same error.
+			hasPanicShape := func(text, prefix string) bool {
+				return strings.HasPrefix(text, prefix) && strings.Contains(text, "\nstack: ") && strings.Contains(text, "runtime/debug.Stack")
+			}
+			var gotSeen []string
+			for _, kind := range []string{"OnToolError", "AfterTool"} {
+				err, ok := seen[kind]
+				if !ok {
+					continue
+				}
+				gotSeen = append(gotSeen, kind)
+				if _, ok := err.(*toolinternal.PanicError); !ok || !hasPanicShape(err.Error(), tc.wantErr) {
+					t.Errorf("%s callback was not handed the panic error", kind)
+				}
+			}
+			if diff := cmp.Diff(tc.wantSeen, gotSeen); diff != "" {
+				t.Errorf("callbacks run after the panic mismatch (-want +got):\n%s", diff)
+			}
+			// A plugin is how a deployment logs or reports a failed call, so
+			// its callbacks are handed the error itself, panic value and stack
+			// included. Only the function response the model reads gets the
+			// generic message.
+			var gotPluginSeen, wantPluginSeen []string
+			for _, kind := range []string{"OnToolError", "AfterTool"} {
+				if _, ok := plugins.seen[kind]; ok {
+					gotPluginSeen = append(gotPluginSeen, kind)
+				}
+				if _, ok := tc.wantPluginErrs[kind]; ok {
+					wantPluginSeen = append(wantPluginSeen, kind)
+				}
+			}
+			if diff := cmp.Diff(wantPluginSeen, gotPluginSeen); diff != "" {
+				t.Errorf("plugin callbacks that ran mismatch (-want +got):\n%s", diff)
+			}
+			for kind, want := range tc.wantPluginErrs {
+				err, ok := plugins.seen[kind]
+				if !ok {
+					continue
+				}
+				if want == noError {
+					if err != nil {
+						t.Errorf("the plugin's %s callback was handed %v, want no error", kind, err)
+					}
+					continue
+				}
+				if err == nil || !strings.HasPrefix(err.Error(), want) {
+					t.Errorf("the plugin's %s callback was handed %v, want an error starting %q", kind, err, want)
+					continue
+				}
+				if strings.HasPrefix(want, "panic in ") {
+					if _, isPanic := err.(*toolinternal.PanicError); !isPanic || !hasPanicShape(err.Error(), want) {
+						t.Errorf("the plugin's %s callback was not handed the panic error with its stack: %v", kind, err)
+					}
+				}
+			}
+			var recorded bool
+			for _, s := range spans.GetSpans() {
+				for _, ev := range s.Events {
+					for _, attr := range ev.Attributes {
+						if attr.Key == "exception.message" && hasPanicShape(attr.Value.AsString(), tc.wantErr) {
+							recorded = true
+						}
+					}
+				}
+			}
+			if want := !tc.noCapture; recorded != want {
+				t.Errorf("the tool's span records the panic error = %t, want %t", recorded, want)
+			}
+		})
+	}
+}
+
+// A panic while one function call is handled fails that call alone. The other
+// calls of the same model turn keep their responses.
+func TestHandleFunctionCallsPanicFailsOnlyItsCall(t *testing.T) {
+	good := &mockFunctionTool{
+		name: "good",
+		runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
+			return map[string]any{"result": "success"}, nil
+		},
+	}
+	bad := &mockFunctionTool{
+		name: "bad",
+		runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
+			panic("boom")
+		},
+	}
+	f := &Flow{
+		// A call that names no tool the flow can run goes to this callback
+		// without passing through callTool.
+		OnToolErrorCallbacks: []OnToolErrorCallback{
+			func(_ agent.Context, failed tool.Tool, _ map[string]any, _ error) (map[string]any, error) {
+				switch failed.Name() {
+				case "bad":
+					return nil, nil
+				case "rejected":
+					return nil, errors.New("rejected")
+				}
+				panic("boom")
+			},
+		},
+	}
+	toolsDict := map[string]tool.Tool{"good": good, "bad": bad, "not_callable": &fakeTool{name: "not_callable"}, "rejected": &fakeTool{name: "rejected"}}
+	var calls []*genai.Part
+	for _, name := range []string{"good", "bad", "not_callable", "rejected", "missing"} {
+		calls = append(calls, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "call_" + name, Name: name, Args: map[string]any{}}})
+	}
+	resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: calls}}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		InvocationID: "inv_1",
+		Agent:        &mockAgent{name: "agent_1"},
+	})
+
+	mergedEvent, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]map[string]any{}
+	for _, part := range mergedEvent.LLMResponse.Content.Parts {
+		got[part.FunctionResponse.Name] = part.FunctionResponse.Response
+	}
+	want := map[string]map[string]any{
+		"good":         {"result": "success"},
+		"bad":          {"error": "Invoking `bad()` failed with an internal error."},
+		"not_callable": {"error": "Invoking `not_callable()` failed with an internal error."},
+		"rejected":     {"error": "rejected"},
+		"missing":      {"error": "Invoking `missing()` failed with an internal error."},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("function responses mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDisplayableToolResultText(t *testing.T) {
+	tests := []struct {
+		name     string
+		result   map[string]any
+		wantText string
+		wantOK   bool
+	}{
+		{
+			name:   "empty result is not displayable",
+			result: map[string]any{},
+			wantOK: false,
+		},
+		{
+			name:   "error result is not displayable",
+			result: map[string]any{"error": "boom"},
+			wantOK: false,
+		},
+		{
+			name:   "empty string result is not displayable",
+			result: map[string]any{"result": ""},
+			wantOK: false,
+		},
+		{
+			name:   "nil result is not displayable",
+			result: map[string]any{"result": nil},
+			wantOK: false,
+		},
+		{
+			name:     "single plain-text result key is shown as-is",
+			result:   map[string]any{"result": "sub-agent output"},
+			wantText: "sub-agent output",
+			wantOK:   true,
+		},
+		{
+			name:     "non-string result key is rendered as JSON",
+			result:   map[string]any{"result": 42},
+			wantText: `{"result":42}`,
+			wantOK:   true,
+		},
+		{
+			name:     "structured result is rendered as JSON",
+			result:   map[string]any{"status": "ok", "count": 3},
+			wantText: `{"count":3,"status":"ok"}`,
+			wantOK:   true,
+		},
+		{
+			name:     "JSON output is not HTML-escaped",
+			result:   map[string]any{"url": "https://example.com/a&b<c>"},
+			wantText: `{"url":"https://example.com/a&b<c>"}`,
+			wantOK:   true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotText, gotOK := displayableToolResultText(tc.result)
+			if gotOK != tc.wantOK {
+				t.Fatalf("displayableToolResultText(%v) ok = %v, want %v", tc.result, gotOK, tc.wantOK)
+			}
+			if gotOK && gotText != tc.wantText {
+				t.Errorf("displayableToolResultText(%v) = %q, want %q", tc.result, gotText, tc.wantText)
+			}
 		})
 	}
 }
@@ -669,6 +1295,34 @@ func TestMergeEventActions(t *testing.T) {
 				Escalate:          true,
 			},
 		},
+		{
+			// Each parallel call records its own request under its own call ID,
+			// and the user has to answer all of them.
+			name: "requested auth configs from both calls kept",
+			base: &session.EventActions{
+				RequestedAuthConfigs: map[string]toolauth.Config{"call-a": {CredentialKey: "key-a"}},
+			},
+			other: &session.EventActions{
+				RequestedAuthConfigs: map[string]toolauth.Config{"call-b": {CredentialKey: "key-b"}},
+			},
+			want: &session.EventActions{
+				RequestedAuthConfigs: map[string]toolauth.Config{
+					"call-a": {CredentialKey: "key-a"},
+					"call-b": {CredentialKey: "key-b"},
+				},
+			},
+		},
+		{
+			name: "requested auth configs kept when only the later call asks",
+			base: &session.EventActions{StateDelta: map[string]any{"key1": "value1"}},
+			other: &session.EventActions{
+				RequestedAuthConfigs: map[string]toolauth.Config{"call-b": {CredentialKey: "key-b"}},
+			},
+			want: &session.EventActions{
+				StateDelta:           map[string]any{"key1": "value1"},
+				RequestedAuthConfigs: map[string]toolauth.Config{"call-b": {CredentialKey: "key-b"}},
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -760,6 +1414,30 @@ func TestPreprocess_Toolset(t *testing.T) {
 				t.Errorf("preprocess() model = %s, wantModel %s", req.Model, tc.wantModel)
 			}
 		})
+	}
+}
+
+// TestPreprocessStopsWhenTheConsumerDoes covers a request processor that
+// yields two events, as the auth preprocessor does when a tool it runs again
+// asks for another credential. A consumer that stops after the first event,
+// such as a runner whose session store fails to append it, must not be called
+// again: Go panics when a range-over-func loop body runs after it returned.
+func TestPreprocessStopsWhenTheConsumerDoes(t *testing.T) {
+	twoEvents := func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			if yield(session.NewEvent(t.Context(), "inv"), nil) {
+				yield(session.NewEvent(t.Context(), "inv"), nil)
+			}
+		}
+	}
+	f := &Flow{RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{twoEvents}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockLLMAgent{s: &State{}}})
+
+	for _, err := range f.preprocess(ctx, &model.LLMRequest{}) {
+		if err != nil {
+			t.Fatalf("preprocess() error = %v", err)
+		}
+		break
 	}
 }
 
@@ -858,6 +1536,8 @@ type alwaysThinkingModel struct{ calls int }
 
 func (m *alwaysThinkingModel) Name() string { return "always-thinking" }
 
+func (*alwaysThinkingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *alwaysThinkingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		m.calls++
@@ -869,6 +1549,77 @@ func (m *alwaysThinkingModel) GenerateContent(ctx context.Context, req *model.LL
 				Parts: []*genai.Part{{Text: fmt.Sprintf("thinking %d", m.calls), Thought: true}},
 			},
 		}, nil)
+	}
+}
+
+// TestCallLLMStreamingModeFromRunConfig pins how callLLM derives the streaming
+// flag, including the nil case (issue #586).
+//
+// None of these store a runconfig in the Go context, as when agent.Run() is
+// invoked directly and the runner is bypassed, so runconfig.FromContext would
+// return nil; the streaming mode is read from the invocation context instead.
+// An invocation context built outside the runner need not carry a RunConfig at
+// all, and that has to resolve to false rather than panic.
+func TestCallLLMStreamingModeFromRunConfig(t *testing.T) {
+	tests := []struct {
+		name      string
+		runConfig *agent.RunConfig
+		want      bool
+	}{
+		{
+			name:      "SSE streams",
+			runConfig: &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			want:      true,
+		},
+		{
+			name:      "none does not stream",
+			runConfig: &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			want:      false,
+		},
+		{
+			name:      "unset streaming mode does not stream",
+			runConfig: &agent.RunConfig{},
+			want:      false,
+		},
+		{
+			name:      "nil run config does not stream",
+			runConfig: nil,
+			want:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			var gotStream bool
+			m := &mockModelForTest{
+				name: "test-model",
+				generateContent: func(_ context.Context, _ *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+					calls++
+					gotStream = stream
+					return func(func(*model.LLMResponse, error) bool) {}
+				},
+			}
+			f := &Flow{Model: m}
+
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				RunConfig: tc.runConfig,
+			})
+
+			req := &model.LLMRequest{}
+			for _, err := range f.callLLM(ctx, req, map[string]any{}, map[string]int64{}) {
+				if err != nil {
+					t.Fatalf("callLLM() error = %v, want nil", err)
+				}
+			}
+
+			if calls != 1 {
+				t.Fatalf("GenerateContent called %d times, want 1", calls)
+			}
+			if gotStream != tc.want {
+				t.Errorf("GenerateContent received stream=%v, want %v", gotStream, tc.want)
+			}
+		})
 	}
 }
 
@@ -929,6 +1680,8 @@ type scriptedThinkingModel struct {
 }
 
 func (m *scriptedThinkingModel) Name() string { return "scripted-thinking" }
+
+func (*scriptedThinkingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *scriptedThinkingModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -999,4 +1752,714 @@ func TestRun_ThoughtOnlyTurnCountResets(t *testing.T) {
 	if m.calls != want {
 		t.Errorf("model called %d times, want %d; the consecutive-turn count did not reset on the non-final turn", m.calls, want)
 	}
+}
+
+// A response without content is dropped unless it carries something the
+// caller needs, such as grounding metadata from a search tool.
+func TestRunKeepsGroundingOnlyResponse(t *testing.T) {
+	grounding := &genai.GroundingMetadata{WebSearchQueries: []string{"test query"}}
+	tests := []struct {
+		name string
+		resp *model.LLMResponse
+		want []*genai.GroundingMetadata
+	}{
+		{
+			name: "grounding metadata only",
+			resp: &model.LLMResponse{GroundingMetadata: grounding},
+			want: []*genai.GroundingMetadata{grounding},
+		},
+		{
+			name: "empty response",
+			resp: &model.LLMResponse{},
+			want: nil,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockModelForTest{
+				name: "test-model",
+				generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+					return func(yield func(*model.LLMResponse, error) bool) {
+						yield(tc.resp, nil)
+					}
+				},
+			}
+			f := &Flow{Model: m}
+			ctx := icontext.NewInvocationContext(
+				runconfig.ToContext(t.Context(), &runconfig.RunConfig{}),
+				icontext.InvocationContextParams{
+					InvocationID: "inv_1",
+					Agent:        &mockAgent{name: "agent_1"},
+				},
+			)
+
+			var got []*genai.GroundingMetadata
+			for ev, err := range f.Run(ctx) {
+				if err != nil {
+					t.Fatalf("Run() yielded error: %v", err)
+				}
+				got = append(got, ev.GroundingMetadata)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Run() event grounding metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestFlowRunPartialLastEvent verifies that Flow.Run does not return an error
+// when the last event from runOneStep has Partial=true.
+// This is a regression test for https://github.com/google/adk-go/issues/600.
+func TestFlowRunPartialLastEvent(t *testing.T) {
+	tests := []struct {
+		name              string
+		modelResponses    []*model.LLMResponse
+		requestProcessors []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]
+		wantTexts         []string
+		wantLogAuthor     string
+	}{
+		{
+			name: "single partial response completes without error",
+			modelResponses: []*model.LLMResponse{
+				{
+					Content: genai.NewContentFromText("Hello", genai.RoleModel),
+					Partial: true,
+				},
+			},
+			wantTexts:     []string{"Hello"},
+			wantLogAuthor: "test-agent",
+		},
+		{
+			name: "multiple partial responses complete without error",
+			modelResponses: []*model.LLMResponse{
+				{
+					Content: genai.NewContentFromText("Hello", genai.RoleModel),
+					Partial: true,
+				},
+				{
+					Content: genai.NewContentFromText(" World", genai.RoleModel),
+					Partial: true,
+				},
+			},
+			wantTexts:     []string{"Hello", " World"},
+			wantLogAuthor: "test-agent",
+		},
+		{
+			name: "trailing partial from sub-agent completes without error",
+			requestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+				func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						ev := session.NewEvent(ctx, ctx.InvocationID())
+						ev.Author = "sub-agent"
+						ev.LLMResponse = model.LLMResponse{
+							Content: genai.NewContentFromText("I am a sub-agent", genai.RoleModel),
+							Partial: true,
+						}
+						yield(ev, nil)
+					}
+				},
+			},
+			wantTexts:     []string{"I am a sub-agent"},
+			wantLogAuthor: "sub-agent",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mockAgent, err := agent.New(agent.Config{Name: "test-agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			ctx := runconfig.ToContext(t.Context(), &runconfig.RunConfig{
+				StreamingMode: runconfig.StreamingModeSSE,
+			})
+
+			invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+				Agent: mockAgent,
+			})
+
+			m := &mockModelForTest{
+				name: "test-model",
+				generateContent: func(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+					return func(yield func(*model.LLMResponse, error) bool) {
+						for _, r := range tc.modelResponses {
+							if !yield(r, nil) {
+								return
+							}
+						}
+					}
+				},
+			}
+
+			f := &Flow{
+				Model:             m,
+				RequestProcessors: tc.requestProcessors,
+			}
+
+			var gotTexts []string
+			var gotErr error
+			// Bound the consumer so a regression fails the test instead of hanging it.
+			const safetyLimit = 50
+			eventsCount := 0
+
+			logOutput := captureLog(t, func() {
+				for ev, err := range f.Run(invCtx) {
+					if err != nil {
+						gotErr = err
+						break
+					}
+					eventsCount++
+					if eventsCount > safetyLimit {
+						t.Fatalf("Flow.Run() did not terminate: yielded >%d events", safetyLimit)
+					}
+					if ev != nil && ev.Content != nil {
+						for _, p := range ev.Content.Parts {
+							if p.Text != "" {
+								gotTexts = append(gotTexts, p.Text)
+							}
+						}
+					}
+				}
+			})
+
+			if gotErr != nil {
+				t.Errorf("Flow.Run() returned unexpected error: %v", gotErr)
+			}
+
+			if diff := cmp.Diff(tc.wantTexts, gotTexts); diff != "" {
+				t.Errorf("Flow.Run() text mismatch (-want +got):\n%s", diff)
+			}
+
+			wantLog := fmt.Sprintf("adk: agent %q (invocation %q): step ended on a partial event from %q; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history\n",
+				invCtx.Agent().Name(), invCtx.InvocationID(), tc.wantLogAuthor)
+			if logOutput != wantLog {
+				t.Errorf("Flow.Run() log mismatch:\nwant: %q\ngot:  %q", wantLog, logOutput)
+			}
+		})
+	}
+}
+
+// captureLog redirects the output of the default [log.Logger] for the
+// duration of fn and returns everything that was written to it.
+func captureLog(t *testing.T, fn func()) string {
+	t.Helper()
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	origFlags := log.Flags()
+	origPrefix := log.Prefix()
+	log.SetOutput(&buf)
+	// Reset flags/prefix so the captured output is deterministic and easy to
+	// assert against.
+	log.SetFlags(0)
+	log.SetPrefix("")
+	t.Cleanup(func() {
+		log.SetOutput(origOut)
+		log.SetFlags(origFlags)
+		log.SetPrefix(origPrefix)
+	})
+	fn()
+	return buf.String()
+}
+
+// dynamicToolset returns different tools on each call to simulate a toolset
+// whose output depends on session state written by an earlier tool in the run.
+type dynamicToolset struct {
+	callCount   int
+	toolsByCall map[int][]tool.Tool
+}
+
+func (d *dynamicToolset) Name() string { return "dynamic" }
+func (d *dynamicToolset) Tools(_ agent.ReadonlyContext) ([]tool.Tool, error) {
+	tools := d.toolsByCall[d.callCount]
+	d.callCount++
+	return tools, nil
+}
+
+// TestToolProcessorReEvaluatesToolsetsEachStep verifies that toolProcessor
+// calls Toolset.Tools() on every step, not just the first. This ensures that
+// tools activated by session-state changes in an earlier step are visible to
+// subsequent model calls within the same Runner.Run().
+func TestToolProcessorReEvaluatesToolsetsEachStep(t *testing.T) {
+	extraTool := &mockFunctionTool{name: "extra_tool"}
+
+	// Call 0: no tools yet. Call 1+: return extraTool.
+	ts := &dynamicToolset{
+		toolsByCall: map[int][]tool.Tool{
+			0: nil,
+			1: {extraTool},
+		},
+	}
+
+	baseTool := &mockFunctionTool{name: "base_tool"}
+	agentState := &State{Tools: []tool.Tool{baseTool}, Toolsets: []tool.Toolset{ts}}
+	mockAgent := &mockLLMAgent{s: agentState}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: mockAgent})
+
+	f := &Flow{}
+
+	// First call: toolset returns nil, so f.Tools holds only the static tool.
+	// A non-nil f.Tools is what would trip a per-run cache guard.
+	req1 := &model.LLMRequest{}
+	for _, err := range toolProcessor(ctx, req1, f) {
+		if err != nil {
+			t.Fatalf("toolProcessor call 1 error: %v", err)
+		}
+	}
+	if len(f.Tools) != 1 {
+		t.Errorf("after call 1: got %d tools, want 1", len(f.Tools))
+	}
+
+	// Second call: toolset now returns extraTool — f.Tools must be updated.
+	req2 := &model.LLMRequest{}
+	for _, err := range toolProcessor(ctx, req2, f) {
+		if err != nil {
+			t.Fatalf("toolProcessor call 2 error: %v", err)
+		}
+	}
+	if len(f.Tools) != 2 || f.Tools[1].Name() != extraTool.Name() {
+		t.Errorf("after call 2: got tools %v, want [%s %s]", f.Tools, baseTool.Name(), extraTool.Name())
+	}
+
+	if ts.callCount != 2 {
+		t.Errorf("toolset.Tools() called %d times, want 2", ts.callCount)
+	}
+}
+
+func TestCallLLMSkipsNilResponseAndContinues(t *testing.T) {
+	tests := []struct {
+		name          string
+		responses     []*model.LLMResponse
+		wantResponses int
+	}{
+		{
+			name:          "nil only",
+			responses:     []*model.LLMResponse{nil},
+			wantResponses: 0,
+		},
+		{
+			name: "nil then final",
+			responses: []*model.LLMResponse{
+				nil,
+				{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "done"}}}},
+			},
+			wantResponses: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockModelForTest{
+				name: "test-model",
+				generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+					return func(yield func(*model.LLMResponse, error) bool) {
+						for _, resp := range tc.responses {
+							if !yield(resp, nil) {
+								return
+							}
+						}
+					}
+				},
+			}
+			f := &Flow{Model: m}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+
+			gotResponses := 0
+			for _, err := range f.callLLM(ctx, &model.LLMRequest{}, map[string]any{}, map[string]int64{}) {
+				if err != nil {
+					t.Fatalf("callLLM() returned unexpected error: %v", err)
+				}
+				gotResponses++
+			}
+			if gotResponses != tc.wantResponses {
+				t.Fatalf("callLLM() yielded %d responses, want %d", gotResponses, tc.wantResponses)
+			}
+		})
+	}
+}
+
+// A model response event's id comes from the UUID provider on the context.
+// generateContent draws an id when a response arrives, never ahead of one, and
+// draws one id for each distinct event id across the responses it yields.
+func TestGenerateContentDrawsOneIDPerEvent(t *testing.T) {
+	text := func(s string) *genai.Content { return genai.NewContentFromText(s, genai.RoleModel) }
+	type yielded struct {
+		resp *model.LLMResponse
+		err  error
+	}
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name      string
+		responses []yielded
+		wantIDs   []string
+		wantErrs  []error
+		wantDraws int
+	}{
+		{
+			name:      "no responses draw no ids",
+			responses: nil,
+			wantIDs:   nil,
+			wantErrs:  nil,
+			wantDraws: 0,
+		},
+		{
+			name:      "an empty response draws no ids",
+			responses: []yielded{{}},
+			wantIDs:   nil,
+			wantErrs:  nil,
+			wantDraws: 0,
+		},
+		{
+			name:      "one complete response",
+			responses: []yielded{{resp: &model.LLMResponse{Content: text("done")}}},
+			wantIDs:   []string{"id-1"},
+			wantErrs:  []error{nil},
+			wantDraws: 1,
+		},
+		{
+			name: "partials share the id of the response that completes them",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("a"), Partial: true}},
+				{resp: &model.LLMResponse{Content: text("b"), Partial: true}},
+				{resp: &model.LLMResponse{Content: text("ab")}},
+			},
+			wantIDs:   []string{"id-1", "id-1", "id-1"},
+			wantErrs:  []error{nil, nil, nil},
+			wantDraws: 1,
+		},
+		{
+			name: "each complete response gets its own id",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("first")}},
+				{resp: &model.LLMResponse{Content: text("second")}},
+			},
+			wantIDs:   []string{"id-1", "id-2"},
+			wantErrs:  []error{nil, nil},
+			wantDraws: 2,
+		},
+		{
+			name: "an error ends the id",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("a"), Partial: true}},
+				{resp: &model.LLMResponse{Content: text("b"), Partial: true}, err: boom},
+				{resp: &model.LLMResponse{Content: text("after")}},
+			},
+			wantIDs:   []string{"id-1", "id-1", "id-2"},
+			wantErrs:  []error{nil, boom, nil},
+			wantDraws: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draws := 0
+			ctx := platform.WithUUIDProvider(t.Context(), func() string {
+				draws++
+				return fmt.Sprintf("id-%d", draws)
+			})
+			invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{InvocationID: "inv-1"})
+			m := &mockModelForTest{
+				name: "test-model",
+				generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+					return func(yield func(*model.LLMResponse, error) bool) {
+						for _, r := range tc.responses {
+							if !yield(r.resp, r.err) {
+								return
+							}
+						}
+					}
+				},
+			}
+
+			var gotIDs []string
+			var gotErrs []error
+			for resp, err := range generateContent(invCtx, m, &model.LLMRequest{}, true) {
+				gotIDs = append(gotIDs, resp.eventID)
+				gotErrs = append(gotErrs, err)
+			}
+
+			if diff := cmp.Diff(tc.wantIDs, gotIDs); diff != "" {
+				t.Errorf("event ids mismatch (-want +got):\n%s", diff)
+			}
+			sameErr := cmp.Comparer(func(a, b error) bool { return a == b })
+			if diff := cmp.Diff(tc.wantErrs, gotErrs, sameErr); diff != "" {
+				t.Errorf("errors mismatch (-want +got):\n%s", diff)
+			}
+			if draws != tc.wantDraws {
+				t.Errorf("drew %d ids from the provider, want %d", draws, tc.wantDraws)
+			}
+		})
+	}
+}
+
+// fakePluginManager answers before-tool callbacks with beforeTool and leaves
+// every other callback to the agent.
+type fakePluginManager struct {
+	beforeTool BeforeToolCallback
+}
+
+func (*fakePluginManager) RunBeforeModelCallback(agent.Context, *model.LLMRequest) (*model.LLMResponse, error) {
+	return nil, nil
+}
+
+func (*fakePluginManager) RunAfterModelCallback(agent.Context, *model.LLMResponse, error) (*model.LLMResponse, error) {
+	return nil, nil
+}
+
+func (*fakePluginManager) RunOnModelErrorCallback(agent.Context, *model.LLMRequest, error) (*model.LLMResponse, error) {
+	return nil, nil
+}
+
+func (p *fakePluginManager) RunBeforeToolCallback(ctx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {
+	return p.beforeTool(ctx, t, args)
+}
+
+func (*fakePluginManager) RunAfterToolCallback(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+	return nil, nil
+}
+
+func (*fakePluginManager) RunOnToolErrorCallback(agent.Context, tool.Tool, map[string]any, error) (map[string]any, error) {
+	return nil, nil
+}
+
+func TestHandleFunctionCallsUnknownTool(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		tools              []string
+		pluginBeforeResult map[string]any
+		beforeResult       map[string]any
+		beforeErr          error
+		beforePanics       bool
+		afterResult        map[string]any
+		onErrorResult      map[string]any
+		onErrorErr         error
+		want               map[string]any
+		wantCalls          []string
+	}{
+		{
+			name:      "not-found text lists the available tools in sorted order",
+			tools:     []string{"echo", "add", "search", "lookup", "date"},
+			want:      map[string]any{"error": "Invoking `ghost()` failed as no tool with that name is available. The tools you can call are: add, date, echo, lookup, search. You could retry, but it is IMPORTANT that you only call a tool from that list."},
+			wantCalls: []string{"plugin before_tool ghost", "before_tool ghost", "on_tool_error ghost: tool 'ghost' not found."},
+		},
+		{
+			name:      "not-found text says none when the agent has no tools",
+			want:      map[string]any{"error": "Invoking `ghost()` failed as no tool with that name is available. The tools you can call are: none. You could retry, but it is IMPORTANT that you only call a tool from that list."},
+			wantCalls: []string{"plugin before_tool ghost", "before_tool ghost", "on_tool_error ghost: tool 'ghost' not found."},
+		},
+		{
+			name:               "plugin before-tool callback answers the call",
+			tools:              []string{"add"},
+			pluginBeforeResult: map[string]any{"answered_by": "plugin"},
+			want:               map[string]any{"answered_by": "plugin"},
+			wantCalls:          []string{"plugin before_tool ghost", "after_tool ghost"},
+		},
+		{
+			name:         "agent before-tool callback answers the call",
+			tools:        []string{"add"},
+			beforeResult: map[string]any{"answered_by": "agent"},
+			want:         map[string]any{"answered_by": "agent"},
+			wantCalls:    []string{"plugin before_tool ghost", "before_tool ghost", "after_tool ghost"},
+		},
+		{
+			name:         "after-tool callback replaces a before-tool answer",
+			tools:        []string{"add"},
+			beforeResult: map[string]any{"answered_by": "agent"},
+			afterResult:  map[string]any{"replaced_by": "after_tool"},
+			want:         map[string]any{"replaced_by": "after_tool"},
+			wantCalls:    []string{"plugin before_tool ghost", "before_tool ghost", "after_tool ghost"},
+		},
+		{
+			name:      "before-tool callback error goes to the on-tool-error and after-tool callbacks",
+			tools:     []string{"add"},
+			beforeErr: errors.New("blocked"),
+			want:      map[string]any{"error": "blocked"},
+			wantCalls: []string{"plugin before_tool ghost", "before_tool ghost", "on_tool_error ghost: blocked", "after_tool ghost"},
+		},
+		{
+			name:         "before-tool callback panic goes to the on-tool-error and after-tool callbacks",
+			tools:        []string{"add"},
+			beforePanics: true,
+			want:         map[string]any{"error": "Invoking `ghost()` failed with an internal error."},
+			wantCalls:    []string{"plugin before_tool ghost", "before_tool ghost", `on_tool_error ghost: panic in BeforeTool callback of tool "ghost": boom`, "after_tool ghost"},
+		},
+		{
+			name:          "on-tool-error callback answers when before-tool callbacks do not",
+			tools:         []string{"add"},
+			onErrorResult: map[string]any{"answered_by": "on_tool_error"},
+			want:          map[string]any{"answered_by": "on_tool_error"},
+			wantCalls:     []string{"plugin before_tool ghost", "before_tool ghost", "on_tool_error ghost: tool 'ghost' not found."},
+		},
+		{
+			name:       "on-tool-error callback error is returned to the model",
+			tools:      []string{"add"},
+			onErrorErr: errors.New("handled"),
+			want:       map[string]any{"error": "handled"},
+			wantCalls:  []string{"plugin before_tool ghost", "before_tool ghost", "on_tool_error ghost: tool 'ghost' not found."},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			plugins := &fakePluginManager{
+				beforeTool: func(_ agent.Context, t tool.Tool, _ map[string]any) (map[string]any, error) {
+					calls = append(calls, "plugin before_tool "+t.Name())
+					return tc.pluginBeforeResult, nil
+				},
+			}
+			f := &Flow{
+				BeforeToolCallbacks: []BeforeToolCallback{
+					func(_ agent.Context, t tool.Tool, _ map[string]any) (map[string]any, error) {
+						calls = append(calls, "before_tool "+t.Name())
+						if tc.beforePanics {
+							panic("boom")
+						}
+						return tc.beforeResult, tc.beforeErr
+					},
+				},
+				AfterToolCallbacks: []AfterToolCallback{
+					func(_ agent.Context, t tool.Tool, _, _ map[string]any, _ error) (map[string]any, error) {
+						calls = append(calls, "after_tool "+t.Name())
+						return tc.afterResult, nil
+					},
+				},
+				OnToolErrorCallbacks: []OnToolErrorCallback{
+					func(_ agent.Context, t tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+						firstLine, _, _ := strings.Cut(err.Error(), "\n")
+						calls = append(calls, "on_tool_error "+t.Name()+": "+firstLine)
+						return tc.onErrorResult, tc.onErrorErr
+					},
+				},
+			}
+			toolsDict := make(map[string]tool.Tool)
+			for _, name := range tc.tools {
+				toolsDict[name] = &mockFunctionTool{name: name}
+			}
+			ctx := context.WithValue(t.Context(), plugincontext.PluginManagerCtxKey, plugins)
+			invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+				InvocationID: "inv_1",
+				Agent:        &mockAgent{name: "agent_1"},
+			})
+			resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "ghost", Args: map[string]any{}},
+			}}}}
+
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			if err != nil {
+				t.Fatalf("handleFunctionCalls() error = %v", err)
+			}
+
+			if diff := cmp.Diff(tc.want, ev.LLMResponse.Content.Parts[0].FunctionResponse.Response); diff != "" {
+				t.Errorf("FunctionResponse.Response mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantCalls, calls); diff != "" {
+				t.Errorf("callbacks run (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCallLLM_AgentNameLabelStampingAndPreservation(t *testing.T) {
+	type result struct {
+		modelCalls  int
+		modelLabels map[string]string
+	}
+	call := func(t *testing.T, a agent.Agent, req *model.LLMRequest, callbacks ...BeforeModelCallback) result {
+		t.Helper()
+		var res result
+		m := &mockModelForTest{
+			name: "test-model",
+			generateContent: func(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+				res.modelCalls++
+				if req.Config != nil {
+					res.modelLabels = maps.Clone(req.Config.Labels)
+				}
+				return func(yield func(*model.LLMResponse, error) bool) {
+					yield(&model.LLMResponse{Content: genai.NewContentFromText("ok", genai.RoleModel)}, nil)
+				}
+			},
+		}
+		f := &Flow{Model: m, BeforeModelCallbacks: callbacks}
+		params := icontext.InvocationContextParams{}
+		if a != nil {
+			params.Agent = a
+		}
+		ctx := icontext.NewInvocationContext(t.Context(), params)
+		for _, err := range f.callLLM(ctx, req, map[string]any{}, map[string]int64{}) {
+			if err != nil {
+				t.Fatalf("callLLM() error = %v", err)
+			}
+		}
+		return res
+	}
+
+	t.Run("stamps_after_before_model_callback", func(t *testing.T) {
+		callbackSawNilConfig := false
+		recordConfig := func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			callbackSawNilConfig = req.Config == nil
+			return nil, nil
+		}
+		res := call(t, &mockAgent{name: "test_agent"}, &model.LLMRequest{}, recordConfig)
+		if !callbackSawNilConfig {
+			t.Error("before-model callback saw a non-nil config, want the request without the label")
+		}
+		if diff := cmp.Diff(map[string]string{"adk_agent_name": "test_agent"}, res.modelLabels); diff != "" {
+			t.Errorf("model labels mismatch (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("preserves_existing_adk_agent_name_label", func(t *testing.T) {
+		req := &model.LLMRequest{Config: &genai.GenerateContentConfig{Labels: map[string]string{"adk_agent_name": "custom_owner", "env": "prod"}}}
+		res := call(t, &mockAgent{name: "billing_agent"}, req)
+		if diff := cmp.Diff(map[string]string{"adk_agent_name": "custom_owner", "env": "prod"}, res.modelLabels); diff != "" {
+			t.Errorf("model labels mismatch (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("callback_map_not_modified", func(t *testing.T) {
+		shared := map[string]string{"team": "core"}
+		attach := func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			req.Config = &genai.GenerateContentConfig{Labels: shared}
+			return nil, nil
+		}
+		res := call(t, &mockAgent{name: "test_agent"}, &model.LLMRequest{}, attach)
+		if diff := cmp.Diff(map[string]string{"team": "core"}, shared); diff != "" {
+			t.Errorf("callback's labels map changed (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(map[string]string{"adk_agent_name": "test_agent", "team": "core"}, res.modelLabels); diff != "" {
+			t.Errorf("model labels mismatch (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("callback_config_not_modified", func(t *testing.T) {
+		shared := &genai.GenerateContentConfig{Temperature: genai.Ptr[float32](0.2)}
+		attach := func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			req.Config = shared
+			return nil, nil
+		}
+		res := call(t, &mockAgent{name: "test_agent"}, &model.LLMRequest{}, attach)
+		if shared.Labels != nil {
+			t.Errorf("callback's config Labels = %v, want nil", shared.Labels)
+		}
+		if diff := cmp.Diff(map[string]string{"adk_agent_name": "test_agent"}, res.modelLabels); diff != "" {
+			t.Errorf("model labels mismatch (-want +got):\n%s", diff)
+		}
+	})
+	t.Run("short_circuit_does_not_stamp", func(t *testing.T) {
+		cached := func(agent.Context, *model.LLMRequest) (*model.LLMResponse, error) {
+			return &model.LLMResponse{Content: genai.NewContentFromText("cached", genai.RoleModel)}, nil
+		}
+		req := &model.LLMRequest{}
+		res := call(t, &mockAgent{name: "test_agent"}, req, cached)
+		if req.Config != nil {
+			t.Errorf("request config = %+v after a short-circuit, want nil", req.Config)
+		}
+		if res.modelCalls != 0 {
+			t.Errorf("model called %d times, want 0", res.modelCalls)
+		}
+	})
+	t.Run("nil_agent_does_not_panic_or_stamp", func(t *testing.T) {
+		req := &model.LLMRequest{}
+		res := call(t, nil, req)
+		if req.Config != nil {
+			t.Errorf("request config = %+v without an agent, want nil", req.Config)
+		}
+		if res.modelCalls != 1 {
+			t.Errorf("model called %d times, want 1", res.modelCalls)
+		}
+	})
 }

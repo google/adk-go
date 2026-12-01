@@ -37,22 +37,34 @@ import (
 )
 
 // RunLLMAgentAsNode runs an LlmAgent as a workflow node.
-// Per-mode behaviour:
 //
-//   - single_turn: the wrapper forces IncludeContents=none, seeds the
-//     agent with a single user-content event derived from nodeInput,
-//     drives one Agent.Run, post-processes the model reply into the
-//     terminal Output, then returns.
+// The mode is the one this invocation bound for the agent, else the agent's
+// own declaration, else chat. An out-of-module caller cannot bind — only the runner, the
+// workflow engine, and this function once it has resolved — so an agent that
+// declares nothing runs chat here, where it ran single_turn before the
+// placement was made per-invocation.
+//
+// Per-mode behavior:
+//
+//   - single_turn: the wrapper binds the mode to the agent for this
+//     invocation, so the contents processor scopes history to the
+//     current turn — unless the agent explicitly set IncludeContents to
+//     IncludeContentsDefault, which keeps the history. It seeds the agent
+//     with a single user-content event derived from nodeInput, drives one
+//     Agent.Run, post-processes the model reply into the terminal Output,
+//     then returns.
 //   - task: the wrapper drives Agent.Run and watches for the
 //     finish_task FunctionCall; once the matching FinishTaskTool
 //     FunctionResponse signals success, the wrapper promotes the FC
 //     args (or the wrapped value) as the terminal Output and returns.
 //     Non-success FRs let the LLM see the validation error and retry.
-//   - chat: the wrapper runs an outer dispatch loop. Before re-entering
+//   - chat: nodeInput is ignored — runChat is driven from the session, so a
+//     caller whose nodeInput is not also in the session sees it dropped. The
+//     wrapper runs an outer dispatch loop. Before re-entering
 //     Agent.Run on each iteration it scans the session for unresolved
 //     task delegations (task FCs from this coordinator without a
 //     matching FR), dispatches each via workflow.RunNode under a
-//     stable WithRunID(fc.ID), and synthesises a user-role FR event so
+//     stable WithRunID(fc.ID), and synthesizes a user-role FR event so
 //     the LLM sees the task result on the next round. The loop ends
 //     when the LLM finishes without delegating. transfer_to_agent is
 //     handled in-process by llmagent.Run (forwarded through the same
@@ -68,22 +80,38 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 			yield(nil, fmt.Errorf("RunLLMAgentAsNode: %q is not an LlmAgent", a.Name()))
 			return
 		}
+		// Resolving the mode reads ctx, so a nil one has to be rejected before
+		// that rather than dereferenced. Exported, and the merge base reached
+		// its mode check without touching ctx at all.
+		if ctx == nil {
+			yield(nil, fmt.Errorf("RunLLMAgentAsNode: nil context for LlmAgent %q", a.Name()))
+			return
+		}
 		state := llminternal.Reveal(llmA)
 
-		if state.Mode == llminternal.ModeUnset {
-			state.Mode = llminternal.ModeSingleTurn
-		}
-		switch state.Mode {
+		// A placement binds the mode it resolved for this agent. Without one
+		// the agent is a plain conversational callee (a transfer target, say),
+		// which is what an undeclared mode means everywhere else.
+		mode := llminternal.ResolveMode(
+			llminternal.ModeFor(ctx, a.Name(), state),
+			llminternal.ModeChat,
+		)
+		switch mode {
 		case llminternal.ModeTask, llminternal.ModeSingleTurn, llminternal.ModeChat:
 		default:
 			yield(nil, fmt.Errorf("RunLLMAgentAsNode: LlmAgent %q only supports task, single_turn, and chat mode, got %q",
-				a.Name(), state.Mode))
+				a.Name(), mode))
 			return
 		}
+		// Re-bind under this agent's own key — its name and its identity — so
+		// the request processors downstream agree with the branch taken here,
+		// and so a mode resolved for this agent never governs a peer, a child,
+		// or a same-named agent nested beneath it.
+		//
+		// As in AgentNode.Run, the binding travels in the context passed DOWN,
+		// which is what reaches the request processors.
+		bound := llminternal.WithBoundMode(ctx, a.Name(), state, mode)
 
-		if state.Mode == llminternal.ModeSingleTurn {
-			state.IncludeContents = "none"
-		}
 		// Task/single_turn modes build a per-agent InvocationContext that:
 		//   - rebinds Agent to a (matching adk-python's ic.agent=agent),
 		//   - threads isolation_scope so the content processor
@@ -95,9 +123,34 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 		//     carry one,
 		//   - relies on the embedded InvocationContext for everything
 		//     else (memory, run config, etc.).
-		switch state.Mode {
+		switch mode {
 		case llminternal.ModeChat:
-			runChat(a, ctx, yield)
+			// runChat needs the agent.Context itself, for the sub-scheduler its
+			// task delegations dispatch through, so this is the one branch that
+			// re-binds rather than passing `bound` down.
+			//
+			// WithAgentContext returns nil for a tool or callback context
+			// instead of erroring, and a chat run cannot survive one anyway:
+			// agent.Run calls ctx.WithContext, which those wrappers also return
+			// nil from, and the flow dereferences it. So report it here rather
+			// than crash several frames down.
+			//
+			// An undeclared agent notices the chat fallback here, where the
+			// merge base stamped it single_turn and the branch below built its
+			// own context. Enumerated in the PR description, along with the
+			// other place it shows: a composite's undeclared child re-entered
+			// by a transfer-back.
+			//
+			// Kept in a local rather than assigned back to ctx, this closure's
+			// captured parameter: re-deriving the binding on a second range is
+			// harmless, but two goroutines ranging one returned iterator would
+			// be a write/write race on that parameter.
+			chatCtx := ctx.WithAgentContext(bound)
+			if chatCtx == nil {
+				yield(nil, fmt.Errorf("RunLLMAgentAsNode: LlmAgent %q runs as chat here, which needs an agent context this one cannot produce (a tool or callback context, typically)", a.Name()))
+				return
+			}
+			runChat(a, chatCtx, yield)
 		case llminternal.ModeSingleTurn, llminternal.ModeTask:
 			userContent := ctx.UserContent()
 			if nodeInput != nil {
@@ -105,9 +158,22 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 			}
 			sess := ctx.Session()
 			if seed := PrepareLLMAgentInput(a, ctx, nodeInput); seed != nil {
+				// A tool or callback context reports no session, and wrapping a
+				// nil one panics further down in telemetry. That panic predates
+				// this change; the set of callers that reach it does not. An
+				// undeclared sub-agent adopted by a chat coordinator used to be
+				// stamped chat, and chat ignores nodeInput and never seeds — it
+				// now resolves single_turn at a node and arrives here. Measured:
+				// the same call completes on the merge base. Same treatment as
+				// the chat branch, then: say what is missing rather than crash
+				// several frames later.
+				if sess == nil {
+					yield(nil, fmt.Errorf("RunLLMAgentAsNode: LlmAgent %q needs a session to seed its input, which a tool or callback context does not provide", a.Name()))
+					return
+				}
 				sess = newWrappedSession(sess, seed)
 			}
-			ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+			ic := icontext.NewInvocationContext(bound, icontext.InvocationContextParams{
 				Artifacts:      ctx.Artifacts(),
 				Memory:         ctx.Memory(),
 				Session:        sess,
@@ -118,7 +184,7 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 				RunConfig:      ctx.RunConfig(),
 				InvocationID:   ctx.InvocationID(),
 			})
-			if state.Mode == llminternal.ModeSingleTurn {
+			if mode == llminternal.ModeSingleTurn {
 				runSingleTurn(a, ic, yield)
 			} else {
 				runTask(a, ic, yield)
@@ -128,7 +194,14 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 }
 
 // PrepareLLMAgentInput returns the seeded user-role event for the
-// single_turn agent's first turn.
+// single_turn agent's first turn, and nil for any other agent.
+//
+// Which agents count as single_turn is decided per invocation: the mode ctx
+// bound for a, else a's own declaration. Binding is internal — the
+// runner, the workflow engine, and RunLLMAgentAsNode once it has resolved — so
+// an out-of-module caller gets a seed whenever a declares single_turn, and
+// whenever it is called with a ctx from inside a placement that bound it,
+// which a callback or tool running under a graph node holds.
 func PrepareLLMAgentInput(a agent.Agent, ctx agent.InvocationContext, nodeInput any) *session.Event {
 	if nodeInput == nil {
 		return nil
@@ -137,7 +210,14 @@ func PrepareLLMAgentInput(a agent.Agent, ctx agent.InvocationContext, nodeInput 
 	if !ok || llmA == nil {
 		return nil
 	}
-	if llminternal.Reveal(llmA).Mode != llminternal.ModeSingleTurn {
+	// Exported, and everything below reads ctx, so return the same nil this
+	// function already returns for an agent it cannot seed rather than
+	// panicking. Untyped nil only: a typed-nil InvocationContext still panics,
+	// as it would anywhere else in the package.
+	if ctx == nil {
+		return nil
+	}
+	if llminternal.ModeFor(ctx, a.Name(), llminternal.Reveal(llmA)) != llminternal.ModeSingleTurn {
 		return nil
 	}
 	content := nodeInputToContent(nodeInput)
@@ -166,7 +246,15 @@ func PrepareLLMAgentInput(a agent.Agent, ctx agent.InvocationContext, nodeInput 
 //     per-event delta into session state on AppendEvent, so the two
 //     paths converge);
 //   - stash the parsed value on event.Output for the node's terminal
-//     output.
+//     output;
+//   - mark the message as the node's output (NodeInfo.MessageAsOutput),
+//     except when the OutputSchema produced a non-null parsed value, which
+//     is the output in its own right.
+//
+// When the agent's OutputArtifact was saved on this event, which its
+// ArtifactDelta records, the text is the artifact reference: it is not
+// parsed against OutputSchema, OutputKey is left as the save already wrote
+// it, and event.Output is the reference text.
 //
 // Returns an error iff OutputSchema validation fails on a non-empty
 // model reply; the caller (runSingleTurn) propagates it.
@@ -201,11 +289,16 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 	text := b.String()
 
 	var output any
-	if state.OutputSchema != nil {
+	artifactSaved := state.SavedOutputArtifact(ev)
+	// parsed stays nil for a reply of literal null, which validates as a nil
+	// map when the schema has no required fields.
+	var parsed map[string]any
+	if state.OutputSchema != nil && !artifactSaved {
 		if strings.TrimSpace(text) == "" {
 			output = nil
 		} else {
-			parsed, err := utils.ValidateOutputSchema(text, state.OutputSchema)
+			var err error
+			parsed, err = utils.ValidateOutputSchema(text, state.OutputSchema)
 			if err != nil {
 				return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
 			}
@@ -215,7 +308,7 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 		output = text
 	}
 
-	if state.OutputKey != "" && output != nil {
+	if state.OutputKey != "" && output != nil && !artifactSaved {
 		if ev.Actions.StateDelta == nil {
 			ev.Actions.StateDelta = map[string]any{}
 		}
@@ -224,6 +317,15 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 
 	ev.Output = output
 
+	// The runner drops Output from events flagged MessageAsOutput, which
+	// would discard a non-null parsed value, so that case skips the flag. For a
+	// null reply Output holds a nil map. The database and Vertex AI session
+	// services write it as JSON null and read back no output, so the flag
+	// keeps the reply text as the node output once the event is stored. The
+	// in-memory service keeps the nil map as it is.
+	if parsed != nil {
+		return nil
+	}
 	if ev.NodeInfo == nil {
 		ev.NodeInfo = &session.NodeInfo{}
 	}
@@ -405,7 +507,7 @@ func dispatchTaskFC(parentAgent agent.Agent, fc *genai.FunctionCall, ctx agent.C
 	return out, nil
 }
 
-// synthesizeTaskFREvent builds the synthesised FR event for a completed
+// synthesizeTaskFREvent builds the synthesized FR event for a completed
 // task delegation.
 func synthesizeTaskFREvent(ctx context.Context, invocationID string, fc *genai.FunctionCall, output any) *session.Event {
 	var response map[string]any
@@ -478,7 +580,7 @@ func runSingleTurn(a agent.Agent, ic agent.InvocationContext, yield func(*sessio
 //  1. Pre-LLM scan: replay any unresolved task FCs from prior turns.
 //     Their dispatched sub-agents may complete or pause (HITL).
 //  2. Run Agent.Run; on every fresh task FC, dispatch via RunNode and
-//     synthesise an FR event so the LLM sees the result on the next
+//     synthesize an FR event so the LLM sees the result on the next
 //     round.
 //  3. Re-enter Agent.Run after each dispatch round; the loop ends when
 //     the LLM finishes without delegating.
@@ -492,7 +594,7 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 				// Task sub-agent paused on a long-running tool
 				// (e.g. its tool called ctx.RequestConfirmation
 				// and is awaiting the user's reply). Do NOT
-				// synthesise a delegation-closing FR: leaving
+				// synthesize a delegation-closing FR: leaving
 				// the delegation unresolved makes
 				// findUnresolvedTaskDelegations re-dispatch it on
 				// the next user turn, where the
@@ -522,7 +624,7 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			// observes a successful finish_task FR, so out==nil
 			// means the task did not actually finish.
 			//
-			// Treating this as a completion would (a) synthesise
+			// Treating this as a completion would (a) synthesize
 			// a misleading delegation-closing FR, and (b) route
 			// the user's next message to the coordinator instead
 			// of back into the paused task, causing the
@@ -560,11 +662,11 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			if !yield(ev, nil) {
 				return
 			}
-			// Only act on non-partial (finalised) events. Streaming
+			// Only act on non-partial (finalized) events. Streaming
 			// flows emit partial events with the same content as the
 			// eventual final aggregated event; partials are not
 			// persisted to the session, so dispatching off a partial
-			// would synthesise an FR whose matching FC is absent from
+			// would synthesize an FR whose matching FC is absent from
 			// history, breaking the next LLM turn's content rearrange.
 			if ev == nil || ev.LLMResponse.Partial {
 				continue
@@ -577,7 +679,7 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			}
 			if len(taskFCs) > 0 {
 				// Close this inner iteration; outer loop re-enters
-				// Agent.Run so the LLM sees the synthesised FR(s).
+				// Agent.Run so the LLM sees the synthesized FR(s).
 				hadTaskFC = true
 				break
 			}
@@ -630,6 +732,12 @@ func runTask(a agent.Agent, ic agent.InvocationContext, yield func(*session.Even
 			} else {
 				ev.Output = pendingFCArgs
 			}
+			if key := outputKeyOf(a); key != "" && ev.Output != nil {
+				if ev.Actions.StateDelta == nil {
+					ev.Actions.StateDelta = map[string]any{}
+				}
+				ev.Actions.StateDelta[key] = ev.Output
+			}
 			yield(ev, nil)
 			return
 		}
@@ -637,6 +745,15 @@ func runTask(a agent.Agent, ic agent.InvocationContext, yield func(*session.Even
 			return
 		}
 	}
+}
+
+// outputKeyOf returns the OutputKey of an LlmAgent, or "" for any other agent.
+func outputKeyOf(a agent.Agent) string {
+	llmA, ok := a.(llminternal.Agent)
+	if !ok || llmA == nil {
+		return ""
+	}
+	return llminternal.Reveal(llmA).OutputKey
 }
 
 // TODO: The current approach of using wrappedSession to inject the user input
@@ -670,7 +787,7 @@ type wrappedSession struct {
 	// FC/FR rounds). Putting the seed at the tail instead would let the
 	// backward-scan in buildContentsCurrentTurnContextOnly pivot on the
 	// seed and drop the agent's own tool history between rounds; see
-	// adk-python's behaviour (which appends to session.events before
+	// adk-python's behavior (which appends to session.events before
 	// run_async, achieving the same ordering for free).
 	insertAt int
 }

@@ -15,6 +15,7 @@
 package workflow
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
@@ -33,6 +34,10 @@ import (
 type AgentNode struct {
 	BaseNode
 	agent agent.Agent
+	// modelOutputSchema is the output schema in the form the model is asked
+	// to answer with, or nil. Run binds it per invocation; see
+	// llminternal.WithBoundOutputSchema for why it is not set on the agent.
+	modelOutputSchema *genai.Schema
 }
 
 // newAgentNodeWithSchemasTyped creates a new node wrapping an agent with explicitly provided schemas.
@@ -50,13 +55,6 @@ func newAgentNodeWithSchemasTyped[Input, Output any](a agent.Agent, inputSchema,
 		return nil, fmt.Errorf("resolving output schema for agent %q: %w", a.Name(), err)
 	}
 
-	if llmA, ok := a.(llminternal.Agent); ok {
-		state := llminternal.Reveal(llmA)
-		if state.Mode == llminternal.ModeUnset {
-			state.Mode = llminternal.ModeSingleTurn
-		}
-	}
-
 	// The wrapped agent's Run already emits an invoke_agent span, so
 	// the scheduler must not add a redundant invoke_node wrapper —
 	// whether this node is activated by a static edge or delegated to
@@ -64,19 +62,45 @@ func newAgentNodeWithSchemasTyped[Input, Output any](a agent.Agent, inputSchema,
 	cfg.EmitsOwnSpan = true
 
 	return &AgentNode{
-		BaseNode: NewBaseNodeWithSchemas(a.Name(), a.Description(), cfg, ischema, oschema),
-		agent:    a,
+		BaseNode:          NewBaseNodeWithSchemas(a.Name(), a.Description(), cfg, ischema, oschema),
+		agent:             a,
+		modelOutputSchema: modelOutputSchema(oschema),
 	}, nil
 }
 
 // NewAgentNodeWithSchemas is a convenience wrapper for NewAgentNodeWithSchemasTyped[any, any].
 // It uses explicitly provided schemas for both input and output.
+//
+// The output schema is passed to the model as described for [NewAgentNodeTyped].
 func NewAgentNodeWithSchemas(a agent.Agent, inputSchema, outputSchema *jsonschema.Schema, cfg NodeConfig) (*AgentNode, error) {
 	return newAgentNodeWithSchemasTyped[any, any](a, inputSchema, outputSchema, cfg)
 }
 
 // NewAgentNodeTyped creates a new node wrapping an agent using generics to
 // automatically infer input and output schemas from the provided types.
+//
+// The output schema is passed to the model when it is a closed object with
+// properties (a struct, not a pointer to one; a hand-written schema must set
+// additionalProperties to false on every object) and the wrapped agent is an
+// LLM agent that sets no response format of its own (OutputSchema, or
+// ResponseSchema, ResponseJsonSchema or ResponseMIMEType in
+// GenerateContentConfig), runs single_turn (the default at a node; chat and
+// task agents talk to the user between replies), and cannot transfer to other
+// agents.
+//
+// It goes out as the request's response schema or, on models that cannot
+// combine tools with one, as a set_model_response tool the model is told to
+// call. That tool is a function declaration, so, as with a declared
+// OutputSchema, an agent with a Gemini built-in tool such as Google Search
+// fails on models that cannot mix built-in tools with function declarations
+// (on Gemini 1.x, before the model is called); declare an untyped node for it.
+//
+// Value constraints such as bounds and patterns are not sent, a pointer or
+// slice field is sent as not nullable, and nothing is sent for a schema the
+// model API cannot express, such as one with an any or map field or a
+// non-string enum. Either way the node validates the reply against the full
+// output schema, and the agent's OutputKey, if set, still receives the reply
+// text rather than a parsed value.
 func NewAgentNodeTyped[Input, Output any](a agent.Agent, cfg NodeConfig) (*AgentNode, error) {
 	return newAgentNodeWithSchemasTyped[Input, Output](a, nil, nil, cfg)
 }
@@ -94,6 +118,47 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 		if err != nil {
 			yield(nil, err)
 			return
+		}
+		// Resolving the mode reads ctx, so a nil one is rejected before that
+		// rather than dereferenced further down. Exported, and RunLLMAgentAsNode
+		// — the other exported entry point that resolves a mode — rejects it the
+		// same way. Placed after nodeInputToContent, which never touches ctx, so
+		// an unmarshalable input still reports the marshaling error the merge
+		// base reported for it. Untyped nil only: a typed-nil agent.Context
+		// still panics, as it does everywhere else in these packages.
+		if ctx == nil {
+			yield(nil, fmt.Errorf("AgentNode.Run: nil context for agent %q", n.agent.Name()))
+			return
+		}
+
+		// A graph node is a one-shot placement: an agent that declares no
+		// mode runs single_turn here. Bound under this agent's own key — its
+		// name and its identity — so it cannot govern a peer this agent later
+		// transfers to, nor a same-named agent nested beneath it.
+		//
+		// The binding goes into the context this function passes DOWN, not back
+		// into ctx. Routing it through ctx.WithAgentContext would be the obvious
+		// shape and is a crash: that method returns nil for a tool context and
+		// for a callback context, both of which log and carry on, and the nil is
+		// dereferenced a few lines below. Neither wrapper reaches this function:
+		// SingleTurnTool does drive a node from inside a tool, but workflow.RunNode
+		// uses the caller's context only to fetch its SubScheduler, and the child
+		// context comes from the scheduler's own parent. Every symbol on that path
+		// is exported, so an out-of-tree caller can still arrive here with either.
+		// Guarding the nil and keeping the old ctx is not the fix either — the
+		// binding only reaches the request processors through the context handed
+		// downstream, so dropping it would run an undeclared agent as chat at a
+		// single_turn node.
+		bound := context.Context(ctx)
+		if llmA, ok := n.agent.(llminternal.Agent); ok && llmA != nil {
+			state := llminternal.Reveal(llmA)
+			mode := llminternal.ResolveMode(state.Mode, llminternal.ModeSingleTurn)
+			bound = llminternal.WithBoundMode(ctx, n.agent.Name(), state, mode)
+			// Offer the node's output shape to the model. Each request decides
+			// whether to use it, against the mode bound for it and the agent's
+			// own setup. A nil schema is still bound, so this placement clears
+			// one an outer placement bound.
+			bound = llminternal.WithBoundOutputSchema(bound, n.agent.Name(), state, n.modelOutputSchema)
 		}
 
 		// Use existing agent context instead of implementing a new one.
@@ -113,7 +178,7 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 			EndInvocation:  ctx.Ended(),
 			InvocationID:   ctx.InvocationID(),
 		}
-		agentCtx := internalcontext.NewInvocationContext(ctx, params)
+		agentCtx := internalcontext.NewInvocationContext(bound, params)
 		exCtx := agent.NewContext(agentCtx)
 
 		type NodeRunner interface {
@@ -181,7 +246,7 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 // completion. Treating them as MessageAsOutput would cache an
 // empty "" as the agent's "output" and, on resume, short-circuit
 // the re-run via collectNodeOutputs / WithRunID-replay — making
-// the chat wrapper synthesise a bogus completion FR for what is
+// the chat wrapper synthesize a bogus completion FR for what is
 // still an open delegation.
 func synthesizeAgentOutput(event *session.Event) {
 	if event == nil || event.Output != nil {

@@ -18,25 +18,42 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/gorilla/mux"
+	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/utils"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
+	"google.golang.org/adk/v2/server/authz"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/workflow"
 )
 
 // TODO: Confirm error handling and target semantic for REST API.
 
 // SessionsAPIController is the controller for the Sessions API.
 type SessionsAPIController struct {
-	service session.Service
+	service    session.Service
+	authorizer authz.Authorizer
 }
 
 // NewSessionsAPIController creates a new SessionsAPIController.
 func NewSessionsAPIController(service session.Service) *SessionsAPIController {
-	return &SessionsAPIController{service: service}
+	return &SessionsAPIController{service: service, authorizer: authz.NewNoop()}
+}
+
+// WithAuthorizer sets the authorizer for the Controller. Provided in order not to change NewSessionsAPIController.
+func (c *SessionsAPIController) WithAuthorizer(authorizer authz.Authorizer) {
+	c.authorizer = authorizer
 }
 
 // CreateSessionHandler is an HTTP handler for the create session API.
@@ -47,6 +64,14 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	if c.authorizer != nil {
+		if err := c.authorizer.CanActAsUser(req.Context(), sessionID.UserID); err != nil {
+			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
+	}
+
 	createSessionRequest := models.CreateSessionRequest{}
 	if req.Body != nil {
 		err := json.NewDecoder(req.Body).Decode(&createSessionRequest)
@@ -55,7 +80,33 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			return
 		}
 	}
-	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest)
+	// Null parts are dropped rather than rejected; see decodeRequestBody.
+	for _, event := range createSessionRequest.Events {
+		if event.Content != nil {
+			event.Content.Parts = slices.DeleteFunc(event.Content.Parts, func(p *genai.Part) bool {
+				return p == nil
+			})
+		}
+	}
+	// Validate before anything is created, so a rejected request leaves no
+	// session behind.
+	if err := validateSessionInitializationEvents(createSessionRequest.Events); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	// Convert every event before creating anything, so an event the request
+	// cannot carry is a 400 with no session left behind, rather than a 500
+	// after the session is already stored.
+	events := make([]*session.Event, 0, len(createSessionRequest.Events))
+	for i, event := range createSessionRequest.Events {
+		sessionEvent, err := models.ToSessionEvent(event)
+		if err != nil {
+			http.Error(rw, fmt.Sprintf("events[%d]: %v", i, err), http.StatusBadRequest)
+			return
+		}
+		events = append(events, sessionEvent)
+	}
+	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest.State, events)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
 		return
@@ -63,23 +114,107 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 	EncodeJSONResponse(respSession, http.StatusOK, rw)
 }
 
-func (c *SessionsAPIController) createSession(ctx context.Context, sessionID models.SessionID, createSessionRequest models.CreateSessionRequest) (models.Session, error) {
+func (c *SessionsAPIController) createSession(ctx context.Context, sessionID models.SessionID, state map[string]any, events []*session.Event) (models.Session, error) {
 	session, err := c.service.Create(ctx, &session.CreateRequest{
 		AppName:   sessionID.AppName,
 		UserID:    sessionID.UserID,
 		SessionID: sessionID.ID,
-		State:     createSessionRequest.State,
+		State:     state,
 	})
 	if err != nil {
 		return models.Session{}, err
 	}
-	for _, event := range createSessionRequest.Events {
-		err = c.service.AppendEvent(ctx, session.Session, models.ToSessionEvent(event))
+	for _, event := range events {
+		err = c.service.AppendEvent(ctx, session.Session, event)
 		if err != nil {
 			return models.Session{}, err
 		}
 	}
 	return models.FromSession(session.Session)
+}
+
+// adkProtocolFunctionNames are the function calls ADK generates itself to drive
+// human-in-the-loop flows, as opposed to calls to a tool.
+var adkProtocolFunctionNames = []string{
+	toolconfirmation.FunctionCallName,
+	toolauth.RequestCredentialFunctionCallName,
+	workflow.WorkflowInputFunctionCallName,
+}
+
+// validateSessionInitializationEvents rejects events submitted with a new
+// session that claim to be ADK-generated: ones carrying event actions,
+// long-running tool IDs, workflow routes, an input request, or a call to or
+// response from one of [adkProtocolFunctionNames].
+//
+// Those fields are runtime output. Accepting them from a client would let it
+// write app- and user-scoped state through Actions.StateDelta, which other
+// sessions and users read, or plant the calls ADK reserves for its own
+// confirmation, credential and input requests. Ordinary messages, tool calls
+// and tool responses are allowed, so a conversation that used tools can still
+// be restored.
+//
+// This mirrors adk-python's _validate_session_initialization_events. Routes
+// and RequestedInput have no counterpart there because Python carries them
+// elsewhere — the route in EventActions, the input request in the
+// adk_request_input call — where its check already rejects them. Go keeps
+// them on the event, so they are checked explicitly.
+func validateSessionInitializationEvents(events []models.Event) error {
+	for i, event := range events {
+		var disallowed string
+		switch {
+		case len(event.LongRunningToolIDs) > 0:
+			disallowed = "long-running tool IDs"
+		case hasEventActions(event.Actions):
+			disallowed = "event actions"
+		case len(event.Routes) > 0:
+			disallowed = "workflow routes"
+		case event.RequestedInput != nil:
+			disallowed = "an input request"
+		case callsADKProtocolFunction(event.Content):
+			disallowed = "ADK protocol function calls"
+		default:
+			continue
+		}
+		return fmt.Errorf("session initialization event %d cannot include %s", i, disallowed)
+	}
+	return nil
+}
+
+// hasEventActions reports whether any field of actions is set. It checks every
+// field by reflection rather than by name, so a field added to
+// [models.EventActions] is covered without changing this function. An empty
+// map counts as unset: every event the runtime writes reads back with
+// "stateDelta": {} and "artifactDelta": {}.
+func hasEventActions(actions models.EventActions) bool {
+	for _, field := range reflect.ValueOf(actions).Fields() {
+		switch field.Kind() {
+		case reflect.Map, reflect.Slice:
+			if field.Len() > 0 {
+				return true
+			}
+		default:
+			if !field.IsZero() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// callsADKProtocolFunction reports whether content holds a function call or
+// function response named in [adkProtocolFunctionNames].
+func callsADKProtocolFunction(content *genai.Content) bool {
+	for _, call := range utils.FunctionCalls(content) {
+		if slices.Contains(adkProtocolFunctionNames, call.Name) {
+			return true
+		}
+	}
+	for _, response := range utils.FunctionResponses(content) {
+		if slices.Contains(adkProtocolFunctionNames, response.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteSessionHandler handles deleting a specific session.
@@ -93,6 +228,12 @@ func (c *SessionsAPIController) DeleteSessionHandler(rw http.ResponseWriter, req
 	if sessionID.ID == "" {
 		http.Error(rw, "session_id parameter is required", http.StatusBadRequest)
 		return
+	}
+	if c.authorizer != nil {
+		if err := c.authorizer.CanActAsUser(req.Context(), sessionID.UserID); err != nil {
+			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
 	}
 
 	err = c.service.Delete(req.Context(), &session.DeleteRequest{
@@ -119,13 +260,21 @@ func (c *SessionsAPIController) GetSessionHandler(rw http.ResponseWriter, req *h
 		http.Error(rw, "session_id parameter is required", http.StatusBadRequest)
 		return
 	}
+
+	if c.authorizer != nil {
+		if err := c.authorizer.CanActAsUser(req.Context(), sessionID.UserID); err != nil {
+			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
+	}
+
 	storedSession, err := c.service.Get(req.Context(), &session.GetRequest{
 		AppName:   sessionID.AppName,
 		UserID:    sessionID.UserID,
 		SessionID: sessionID.ID,
 	})
 	if err != nil {
-		http.Error(rw, err.Error(), http.StatusInternalServerError)
+		writeSessionServiceError(rw, err)
 		return
 	}
 	session, err := models.FromSession(storedSession.Session)
@@ -136,6 +285,109 @@ func (c *SessionsAPIController) GetSessionHandler(rw http.ResponseWriter, req *h
 	EncodeJSONResponse(session, http.StatusOK, rw)
 }
 
+// UpdateSessionHandler applies a state delta to an existing session and returns
+// the updated session.
+//
+// The ADK web UI PATCHes this route to rename a session — the new name is
+// written to state as __session_metadata__.displayName — and to edit session
+// state by hand. The delta is applied through [session.Service] by appending an
+// event carrying it in Actions.StateDelta, the same path an agent turn takes,
+// so every backend persists and scopes the change identically.
+func (c *SessionsAPIController) UpdateSessionHandler(rw http.ResponseWriter, req *http.Request) {
+	params := mux.Vars(req)
+	sessionID, err := models.SessionIDFromHTTPParameters(params)
+	if err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if sessionID.ID == "" {
+		http.Error(rw, "session_id parameter is required", http.StatusBadRequest)
+		return
+	}
+	if c.authorizer != nil {
+		if err := c.authorizer.CanActAsUser(req.Context(), sessionID.UserID); err != nil {
+			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
+	}
+
+	updateRequest := models.UpdateSessionRequest{}
+	if req.Body != nil {
+		err := json.NewDecoder(req.Body).Decode(&updateRequest)
+		if err != nil && !errors.Is(err, io.EOF) {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	getRequest := &session.GetRequest{
+		AppName:   sessionID.AppName,
+		UserID:    sessionID.UserID,
+		SessionID: sessionID.ID,
+	}
+	storedSession, err := c.service.Get(req.Context(), getRequest)
+	if err != nil {
+		writeSessionServiceError(rw, err)
+		return
+	}
+
+	// Reject scoped keys before they reach the service. A state delta is
+	// split by prefix on the way to storage: "app:" lands in app-wide state
+	// shared by every user, and "user:" in state shared by every session that
+	// user owns. Passing a client's delta through unfiltered would make this
+	// the one REST route that writes outside the session it names — a caller
+	// could PATCH their own session and change what every other user of the
+	// app sees.
+	//
+	// What the client echoes back is not a write, so drop that first. See
+	// dropEchoedKeys.
+	stateDelta := dropEchoedKeys(updateRequest.StateDelta, storedSession.Session.State())
+	if scoped := scopedStateKeys(stateDelta); len(scoped) > 0 {
+		http.Error(rw, fmt.Sprintf(
+			"stateDelta may only contain session-scoped keys; remove %v (the %q, %q and %q prefixes write outside this session)",
+			scoped, session.KeyPrefixApp, session.KeyPrefixUser, session.KeyPrefixTemp),
+			http.StatusBadRequest)
+		return
+	}
+
+	// An empty or absent delta is a no-op: return the session as it stands
+	// rather than record an event that changes nothing.
+	if len(stateDelta) > 0 {
+		event := session.NewEvent(req.Context(), platform.NewUUID(req.Context()))
+		event.Author = "user"
+		event.Actions.StateDelta = stateDelta
+		if err := c.service.AppendEvent(req.Context(), storedSession.Session, event); err != nil {
+			writeSessionServiceError(rw, err)
+			return
+		}
+		// Re-read: app- and user-scoped keys are merged back in only on read,
+		// so this is what a follow-up GET would show.
+		storedSession, err = c.service.Get(req.Context(), getRequest)
+		if err != nil {
+			writeSessionServiceError(rw, err)
+			return
+		}
+	}
+
+	respSession, err := models.FromSession(storedSession.Session)
+	if err != nil {
+		http.Error(rw, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	EncodeJSONResponse(respSession, http.StatusOK, rw)
+}
+
+// writeSessionServiceError answers a [session.Service] failure. A session the
+// service cannot find means the client asked for something that is not there,
+// which is a 404; anything else is the server's fault.
+func writeSessionServiceError(rw http.ResponseWriter, err error) {
+	if errors.Is(err, session.ErrNotFound) {
+		http.Error(rw, err.Error(), http.StatusNotFound)
+		return
+	}
+	http.Error(rw, err.Error(), http.StatusInternalServerError)
+}
+
 // ListSessionsHandler handles listing all sessions for a given app and user.
 func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req *http.Request) {
 	params := mux.Vars(req)
@@ -144,7 +396,17 @@ func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req 
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
-	var sessions []models.Session
+
+	if c.authorizer != nil {
+		if err := c.authorizer.CanActAsUser(req.Context(), sessionID.UserID); err != nil {
+			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
+	}
+
+	// Not `var sessions []models.Session`: a nil slice encodes as JSON null,
+	// and clients expect an empty list for a user with no sessions.
+	sessions := []models.Session{}
 	resp, err := c.service.List(req.Context(), &session.ListRequest{
 		AppName: sessionID.AppName,
 		UserID:  sessionID.UserID,
@@ -162,4 +424,79 @@ func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req 
 		sessions = append(sessions, respSession)
 	}
 	EncodeJSONResponse(sessions, http.StatusOK, rw)
+}
+
+// scopedStateKeys returns the keys of delta that are not session-scoped, in a
+// stable order. See [SessionsAPIController.UpdateSessionHandler].
+func scopedStateKeys(delta map[string]any) []string {
+	var scoped []string
+	for key := range delta {
+		if isScopedStateKey(key) {
+			scoped = append(scoped, key)
+		}
+	}
+	slices.Sort(scoped)
+	return scoped
+}
+
+// isScopedStateKey reports whether key writes outside the session that names
+// it: "app:" into state shared by every user of the app, "user:" into state
+// shared by every session that user owns, "temp:" into per-invocation state.
+func isScopedStateKey(key string) bool {
+	return strings.HasPrefix(key, session.KeyPrefixApp) ||
+		strings.HasPrefix(key, session.KeyPrefixUser) ||
+		strings.HasPrefix(key, session.KeyPrefixTemp)
+}
+
+// dropEchoedKeys returns delta without the keys a client sent back as a read
+// returned them: scoped keys, and keys whose value a read returns with
+// credential secrets stripped.
+//
+// The web UI's session list renames a session by posting back the whole state
+// map it read, with one metadata key changed. A read merges app- and
+// user-scoped state in and strips credential secrets, so that payload carries
+// scoped keys the user never touched and credentials without their secrets.
+// Refusing the scoped keys breaks rename for every agent that uses scoped
+// state, and writing the redacted credentials back overwrites the stored
+// secrets.
+//
+// Dropping such a key leaves the session as it stands. A scoped key carrying a
+// different value is still a write outside this session, and is still
+// refused. Every other key is written as submitted, changed or not.
+func dropEchoedKeys(delta map[string]any, stored session.ReadonlyState) map[string]any {
+	read := models.RedactedState(stored)
+	kept := make(map[string]any, len(delta))
+	for key, value := range delta {
+		readValue, ok := read[key]
+		if ok && sameJSON(readValue, value) && (isScopedStateKey(key) || strippedOnRead(stored, key, readValue)) {
+			continue
+		}
+		kept[key] = value
+	}
+	return kept
+}
+
+// strippedOnRead reports whether readValue, the value a read returns for key,
+// lacks credential secrets that the stored value holds.
+func strippedOnRead(stored session.ReadonlyState, key string, readValue json.RawMessage) bool {
+	value, err := stored.Get(key)
+	return err == nil && !sameJSON(readValue, value)
+}
+
+// sameJSON reports whether encoded and value are the same JSON value once both
+// are decoded the way a request body is. A number then compares as the float64
+// a client sends back: an echo matches a stored 1.0, 1e3 or 9007199254740993,
+// which a read writes as it was stored, and an agent's int64(5) matches the
+// float64(5) the client returns. A value that will not encode or decode counts
+// as different, so the caller treats it as a write.
+func sameJSON(encoded json.RawMessage, value any) bool {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return false
+	}
+	var want, got any
+	if json.Unmarshal(encoded, &want) != nil || json.Unmarshal(b, &got) != nil {
+		return false
+	}
+	return reflect.DeepEqual(want, got)
 }

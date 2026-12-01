@@ -14,18 +14,62 @@
 
 // Package database provides a session.Service backed by a relational
 // database (for example PostgreSQL, Spanner, or SQLite) using GORM.
+//
+// The service never creates or alters its tables. Call [AutoMigrate] after
+// constructing it, on every startup: a release of this package may add
+// columns, and writes to that table fail until they exist. Applications that
+// manage the schema themselves instead of calling AutoMigrate must add those
+// columns before deploying the release that introduces them.
+//
+// A release may also add indexes. AutoMigrate creates a missing index without
+// CONCURRENTLY, so on PostgreSQL writes to the table block until the index is
+// built. Operators of a large existing events table should build the index
+// before rolling out the new release and while no replica is running
+// AutoMigrate (on PostgreSQL, AutoMigrate alters the timestamp column type
+// under an ACCESS EXCLUSIVE lock, which deadlocks with a concurrent build):
+//
+//	CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_app_user_session_ts_id
+//	    ON events (app_name, user_id, session_id, timestamp DESC, id DESC);
+//
+// AutoMigrate then finds an index of that name and skips it. If a concurrent
+// build is interrupted, PostgreSQL leaves an invalid index that AutoMigrate
+// still skips and IF NOT EXISTS ignores. Check that it is valid:
+//
+//	SELECT indisvalid FROM pg_index
+//	    WHERE indexrelid = 'idx_events_app_user_session_ts_id'::regclass;
+//
+// If indisvalid is false, run DROP INDEX CONCURRENTLY
+// idx_events_app_user_session_ts_id and build it again.
+//
+// On MySQL (InnoDB), idx_events_app_user_session_ts_id adds timestamp(6)
+// (8 bytes) to the four string columns of the primary key. The GORM MySQL
+// driver's default DefaultStringSize of 191 on utf8mb4 fits within InnoDB's
+// 3072-byte key limit (3064 bytes), but configurations where the primary key
+// leaves fewer than 8 bytes to spare fail AutoMigrate with Error 1071
+// ("Specified key was too long"): DefaultStringSize 192 on utf8mb4, 256 on
+// utf8mb3, or 767 on latin1. For those configurations, either lower
+// DefaultStringSize on a fresh database so four key columns plus 8 bytes fit
+// within 3072 bytes (at most 191 on utf8mb4, 255 on utf8mb3, or 766 on
+// latin1), or pre-create the index without id so AutoMigrate skips it by name:
+//
+//	CREATE INDEX idx_events_app_user_session_ts_id
+//	    ON events (app_name, user_id, session_id, timestamp DESC);
 package database
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
+	"google.golang.org/adk/v2/internal/sessionutils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -42,7 +86,7 @@ type databaseService struct {
 // accepts optional [gorm.Option] values for further GORM configuration.
 //
 // It returns the new [session.Service] or an error if the database connection
-// [gorm.Open] fails.
+// [gorm.Open] fails. The service does not create its tables. See [AutoMigrate].
 func NewSessionService(dialector gorm.Dialector, opts ...gorm.Option) (session.Service, error) {
 	db, err := gorm.Open(dialector, opts...)
 	if err != nil {
@@ -51,8 +95,26 @@ func NewSessionService(dialector gorm.Dialector, opts ...gorm.Option) (session.S
 	return &databaseService{db: db}, nil
 }
 
+// NewSessionServiceFromDB creates a new [session.Service] implementation using
+// an existing [*gorm.DB] connection. This is useful when the application
+// already manages a database connection and wants to share it across multiple
+// services.
+//
+// It returns an error if db is nil. The service does not create its tables.
+// See [AutoMigrate].
+func NewSessionServiceFromDB(db *gorm.DB) (session.Service, error) {
+	if db == nil {
+		return nil, fmt.Errorf("db must not be nil")
+	}
+	return &databaseService{db: db}, nil
+}
+
 // AutoMigrate runs the GORM auto-migration tool to ensure the database schema
 // matches the internal storage models (e.g., storageSession, storageEvent).
+// It creates missing tables, columns and indexes, alters existing columns whose
+// type, size or nullability differs from the models, and never drops a column.
+// It can be called repeatedly and is meant to run on every startup. See the
+// package documentation for PostgreSQL and MySQL index caveats.
 //
 // NOTE: This function relies on a type assertion to the concrete *databaseService
 // implementation. It will return an error if the provided session.Service is
@@ -97,16 +159,31 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 	}
 
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		storageApp, err := fetchStorageAppState(tx, req.AppName)
-		if err != nil {
-			return fmt.Errorf("error on create session: %w", err)
-		}
-		storageUser, err := fetchStorageUserState(tx, req.AppName, req.UserID)
-		if err != nil {
-			return fmt.Errorf("error on create session: %w", err)
-		}
-
 		appDelta, userDelta, sessionState := extractStateDeltas(req.State)
+
+		var err error
+		// Lock the shared rows this session's state changes, app before user,
+		// for the same reasons and in the same order as applyEvent.
+		appTx := tx
+		if len(appDelta) > 0 {
+			if appTx, err = lockStateRow(tx, &storageAppState{AppName: req.AppName, State: map[string]any{}, UpdateTime: createdSession.UpdateTime}); err != nil {
+				return fmt.Errorf("failed to lock app state: %w", err)
+			}
+		}
+		storageApp, err := fetchStorageAppState(appTx, req.AppName)
+		if err != nil {
+			return fmt.Errorf("error on create session: %w", err)
+		}
+		userTx := tx
+		if len(userDelta) > 0 {
+			if userTx, err = lockStateRow(tx, &storageUserState{AppName: req.AppName, UserID: req.UserID, State: map[string]any{}, UpdateTime: createdSession.UpdateTime}); err != nil {
+				return fmt.Errorf("failed to lock user state: %w", err)
+			}
+		}
+		storageUser, err := fetchStorageUserState(userTx, req.AppName, req.UserID)
+		if err != nil {
+			return fmt.Errorf("error on create session: %w", err)
+		}
 
 		// apply state delta
 		if len(appDelta) > 0 {
@@ -161,7 +238,9 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 		}).
 		First(&foundSession).Error
 	if err != nil {
-		// For any error including ErrRecordNotFound, return it as a system error.
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("%w: %q: %w", session.ErrNotFound, sessionID, err)
+		}
 		return nil, fmt.Errorf("database error while fetching session: %w", err)
 	}
 
@@ -199,9 +278,13 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 	}
 
 	var storageEvents []storageEvent
-	if err := eventQuery.Find(&storageEvents).Error; err != nil {
-		// This is a system failure, not a "not found"
-		return nil, fmt.Errorf("database error while fetching events: %w", err)
+	// Building eventQuery above sends nothing, so skipping Find skips the whole
+	// events read.
+	if !req.ExcludeEvents {
+		if err := eventQuery.Find(&storageEvents).Error; err != nil {
+			// This is a system failure, not a "not found"
+			return nil, fmt.Errorf("database error while fetching events: %w", err)
+		}
 	}
 
 	// fetch app and user states
@@ -289,14 +372,24 @@ func (s *databaseService) List(ctx context.Context, req *session.ListRequest) (*
 		}
 	}
 
+	// Sort here rather than with ORDER BY. SQLite stores update_time as RFC 3339
+	// text with the value's own offset, so it would compare text, not instants,
+	// for rows written in different zones.
+	slices.SortStableFunc(foundSessions, func(a, b storageSession) int {
+		return cmp.Or(
+			a.UpdateTime.Compare(b.UpdateTime),
+			strings.Compare(a.UserID, b.UserID),
+			strings.Compare(a.ID, b.ID),
+		)
+	})
+
 	// Create response sessions, transform the storageSessions into
 	responseSessions := make([]session.Session, 0, len(foundSessions))
 	for _, storage := range foundSessions {
-		s := storage
-		sess, err := createSessionFromStorageSession(&s)
+		sess, err := createSessionFromStorageSession(&storage)
 		if err != nil {
 			// If we encounter a single mapping error, we fail the whole request.
-			return nil, fmt.Errorf("failed to map storage object for session %s: %w", s.ID, err)
+			return nil, fmt.Errorf("failed to map storage object for session %s: %w", storage.ID, err)
 		}
 
 		userState, ok := userStates[sess.UserID()]
@@ -320,6 +413,18 @@ func (s *databaseService) Delete(ctx context.Context, req *session.DeleteRequest
 	}
 
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Delete the events explicitly instead of relying on the ON DELETE
+		// CASCADE foreign key: SQLite enforces foreign keys only when the
+		// connection enables them, and without it the session row goes and its
+		// events stay behind.
+		if err := tx.Where(&storageEvent{
+			AppName:   req.AppName,
+			UserID:    req.UserID,
+			SessionID: req.SessionID,
+		}).Delete(&storageEvent{}).Error; err != nil {
+			return fmt.Errorf("database error during session events deletion: %w", err)
+		}
+
 		target := &storageSession{}
 
 		result := tx.Where(&storageSession{
@@ -347,6 +452,11 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	if event.Partial {
 		return nil
 	}
+	// A stored request that does not decode would fail every later read of
+	// the session. Checked before the local session takes the event.
+	if err := sessionutils.CheckRequestedAuthConfigs(event.Actions.RequestedAuthConfigs); err != nil {
+		return fmt.Errorf("cannot append event: %w", err)
+	}
 	// Give the event an identity if it arrived without one, matching the
 	// in-memory service. An event built as a struct literal by an agent or a
 	// tool never passes through session.NewEvent, and anything that identifies
@@ -362,36 +472,47 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	if !ok {
 		return fmt.Errorf("unexpected session type %T", sess)
 	}
-	// append it to session
-	if err := sess.appendEvent(event); err != nil {
-		return err
+	// Like adk-python, keep temporary state local even if persistence fails.
+	sess.mu.Lock()
+	if sess.appendGate == nil {
+		sess.appendGate = make(chan struct{}, 1)
+	}
+	appendGate := sess.appendGate
+	for key, value := range event.Actions.StateDelta {
+		if strings.HasPrefix(key, session.KeyPrefixTemp) {
+			sess.state[key] = value
+		}
+	}
+	sess.mu.Unlock()
+
+	select {
+	case appendGate <- struct{}{}:
+		defer func() { <-appendGate }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 
-	// Trim temp state before persisting
 	event = trimTempDeltaState(event)
-	// applyChanges and persist them
-	err := s.applyEvent(ctx, sess, event)
-	if err != nil {
+	// Publish persistent state, history and update time only after Commit succeeds.
+	if err := s.applyEvent(ctx, sess, event); err != nil {
 		return err
 	}
 
-	// update local session last update time
-	sess.updatedAt = event.Timestamp
-	return nil
+	return sess.appendEvent(event)
 }
 
 // applyEvent fetches the session, validates it, applies state changes from an
 // event, and saves the event atomically.
-func (s *databaseService) applyEvent(ctx context.Context, session *localSession, event *session.Event) error {
+func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, event *session.Event) error {
 	// Wrap database operations in a single transaction.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// Fetch the session object from storage.
 		var storageSess storageSession
-		err := tx.Where(&storageSession{AppName: session.AppName(), UserID: session.UserID(), ID: session.ID()}).
+		err := tx.Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
 			First(&storageSess).Error
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("session not found, cannot apply event")
+				return fmt.Errorf("%w: %q, cannot apply event: %w", session.ErrNotFound, sess.ID(), err)
 			}
 			return fmt.Errorf("failed to get session: %w", err)
 		}
@@ -399,7 +520,7 @@ func (s *databaseService) applyEvent(ctx context.Context, session *localSession,
 		// Ensure the session object is not stale.
 		// We use UnixMicro() for microsecond-level precision, matching the Python code.
 		storageUpdateTime := storageSess.UpdateTime.UnixMicro()
-		sessionUpdateTime := session.updatedAt.UnixMicro()
+		sessionUpdateTime := sess.LastUpdateTime().UnixMicro()
 		if storageUpdateTime > sessionUpdateTime {
 			return fmt.Errorf(
 				"stale session error: last update time from request (%s) is older than in database (%s)",
@@ -408,17 +529,39 @@ func (s *databaseService) applyEvent(ctx context.Context, session *localSession,
 			)
 		}
 
-		// Fetch App and User states.
-		storageApp, err := fetchStorageAppState(tx, session.AppName())
-		if err != nil {
-			return err
+		appDelta, userDelta, sessionDelta := extractStateDeltas(event.Actions.StateDelta)
+
+		// App and user state are shared with other sessions and written back
+		// whole, so lock their rows before reading them when this event changes
+		// them. Otherwise a concurrent append from another session reads the
+		// same row and the later write drops the earlier one's keys. This
+		// matches adk-python, which locks these rows FOR UPDATE.
+		//
+		// Lock and read the app row before touching the user row. Create
+		// writes app then user, and inserting the user row first would hold
+		// it while waiting for an app row lock that Create holds, so the two
+		// could deadlock.
+		appTx := tx
+		if len(appDelta) > 0 {
+			if appTx, err = lockStateRow(tx, &storageAppState{AppName: sess.AppName(), State: map[string]any{}, UpdateTime: event.Timestamp}); err != nil {
+				return fmt.Errorf("failed to lock app state: %w", err)
+			}
 		}
-		storageUser, err := fetchStorageUserState(tx, session.AppName(), session.UserID())
+		storageApp, err := fetchStorageAppState(appTx, sess.AppName())
 		if err != nil {
 			return err
 		}
 
-		appDelta, userDelta, sessionDelta := extractStateDeltas(event.Actions.StateDelta)
+		userTx := tx
+		if len(userDelta) > 0 {
+			if userTx, err = lockStateRow(tx, &storageUserState{AppName: sess.AppName(), UserID: sess.UserID(), State: map[string]any{}, UpdateTime: event.Timestamp}); err != nil {
+				return fmt.Errorf("failed to lock user state: %w", err)
+			}
+		}
+		storageUser, err := fetchStorageUserState(userTx, sess.AppName(), sess.UserID())
+		if err != nil {
+			return err
+		}
 
 		// Merge state deltas and update the storage objects.
 		// GORM's .Save() method will correctly perform an INSERT or UPDATE.
@@ -444,7 +587,7 @@ func (s *databaseService) applyEvent(ctx context.Context, session *localSession,
 		}
 
 		// Create the new event record in the database.
-		storageEv, err := createStorageEvent(session, event)
+		storageEv, err := createStorageEvent(sess, event)
 		if err != nil {
 			return fmt.Errorf("failed to map event to storage model: %w", err)
 		}
@@ -458,12 +601,21 @@ func (s *databaseService) applyEvent(ctx context.Context, session *localSession,
 			return fmt.Errorf("failed to save session state: %w", err)
 		}
 
-		session.updatedAt = storageSess.UpdateTime
-
 		return nil // Returning nil commits the transaction.
 	})
 
 	return err
+}
+
+// lockStateRow makes sure the state row exists and returns tx set to read it
+// FOR UPDATE. A missing row is inserted empty first, since FOR UPDATE cannot
+// lock a row that does not exist yet, and a concurrent insert of the same row
+// is ignored. SQLite ignores the locking clause; it serializes writers anyway.
+func lockStateRow(tx *gorm.DB, emptyRow any) (*gorm.DB, error) {
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(emptyRow).Error; err != nil {
+		return nil, err
+	}
+	return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}), nil
 }
 
 func fetchStorageAppState(tx *gorm.DB, appName string) (*storageAppState, error) {
