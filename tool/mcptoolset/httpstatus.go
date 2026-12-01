@@ -16,9 +16,11 @@ package mcptoolset
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -37,12 +39,15 @@ type statusTransport struct {
 
 func (t *statusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(req)
-	if err != nil || req.Method != http.MethodPost ||
+	if err != nil || resp == nil || req.Method != http.MethodPost ||
 		(resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
 		return resp, err
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	_ = resp.Body.Close()
+	var body []byte
+	if resp.Body != nil {
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}
 	if msg, err := jsonrpc.DecodeMessage(body); err == nil {
 		if r, ok := msg.(*jsonrpc.Response); ok && r.Error != nil {
 			resp.Body = io.NopCloser(bytes.NewReader(body))
@@ -52,7 +57,9 @@ func (t *statusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if len(body) > 1000 {
 		body = body[:1000]
 	}
-	return nil, &statusError{code: resp.StatusCode, body: strings.TrimSpace(string(body))}
+	// The error ends up in trace spans, which must be valid UTF-8.
+	text := strings.ToValidUTF8(strings.TrimSpace(string(body)), "\uFFFD")
+	return nil, &statusError{code: resp.StatusCode, body: text}
 }
 
 type statusError struct {
@@ -66,4 +73,17 @@ func (e *statusError) Error() string {
 		msg += ": " + e.body
 	}
 	return msg
+}
+
+// stripStatusURL removes the *url.Error that http.Client wraps around a
+// statusError. Its URL can carry secrets in the query string.
+func stripStatusURL(err error) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	if statusErr, ok := urlErr.Err.(*statusError); ok {
+		return replaceLeaf(err, urlErr, statusErr)
+	}
+	return err
 }

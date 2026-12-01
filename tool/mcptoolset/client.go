@@ -60,6 +60,7 @@ type connectionRefresher struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	dropping  sync.WaitGroup // sessions closing after drop
 }
 
 // refreshableErrors is a list of errors that should trigger a connection refresh.
@@ -102,6 +103,7 @@ func (c *connectionRefresher) Close() error {
 		if session != nil {
 			c.closeErr = redactRedirectTarget(session.Close())
 		}
+		c.dropping.Wait()
 	})
 	return c.closeErr
 }
@@ -176,8 +178,9 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 // the connection and retry once. Returns the result, whether a reconnection occurred, and any error.
 func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (_ T, _ bool, err error) {
 	// Every error of a call leaves through here, so a refused redirect's
-	// Location is stripped once, whichever step failed.
-	defer func() { err = redactRedirectTarget(err) }()
+	// Location and a refused request's URL are stripped once, whichever step
+	// failed.
+	defer func() { err = stripStatusURL(redactRedirectTarget(err)) }()
 	var zero T
 
 	session, err := c.getSession(ctx)
@@ -188,9 +191,9 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 	result, err := fn(session)
 	if err != nil {
 		if _, ok := errors.AsType[*statusError](err); ok {
-			// The SDK keeps the session after a transport error. Close it so
+			// The SDK keeps the session after a transport error. Drop it so
 			// the next call reconnects, as it would after an HTTP error status.
-			_ = session.Close()
+			c.drop(ctx, session)
 			return zero, false, err
 		}
 		if !shouldRefreshConnection(err) {
@@ -239,6 +242,20 @@ func (c *connectionRefresher) getSession(ctx context.Context) (*mcp.ClientSessio
 
 	c.session = session
 	return c.session, nil
+}
+
+// drop forgets session if it is still the current one, and closes it in the
+// background: Close waits for other calls on the session and sends a request
+// to the server.
+func (c *connectionRefresher) drop(ctx context.Context, session *mcp.ClientSession) {
+	if c.lock(ctx) != nil {
+		return
+	}
+	defer c.unlock()
+	if c.session == session {
+		c.session = nil
+		c.dropping.Go(func() { _ = session.Close() })
+	}
 }
 
 func (c *connectionRefresher) refreshConnection(ctx context.Context) (*mcp.ClientSession, error) {

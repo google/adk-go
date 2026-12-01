@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
@@ -134,6 +135,14 @@ func TestForbiddenToolCall(t *testing.T) {
 			newSession:  true,
 		},
 		{
+			name:        "invalid UTF-8",
+			status:      http.StatusForbidden,
+			contentType: "text/plain",
+			body:        strings.Repeat("x", 999) + "é",
+			wantErr:     "HTTP 403 Forbidden: " + strings.Repeat("x", 999) + "\uFFFD",
+			newSession:  true,
+		},
+		{
 			name:        "JSON-RPC error body",
 			status:      http.StatusForbidden,
 			contentType: "application/json",
@@ -144,12 +153,15 @@ func TestForbiddenToolCall(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s, url := newForbiddingServer(t, tc.status, tc.contentType, tc.body)
-			weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url})
+			weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url + "?key=SECRET"})
 
 			s.setForbid(isPOST)
 			_, err := weather.Run(ctx, map[string]any{"city": "Paris"})
 			if err == nil || !strings.HasSuffix(err.Error(), tc.wantErr) {
 				t.Errorf("Run() error = %v, want it to end with %q", err, tc.wantErr)
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET") {
+				t.Errorf("Run() error = %v, want no endpoint query", err)
 			}
 
 			s.setForbid(nil)
@@ -167,7 +179,7 @@ func TestForbiddenToolCall(t *testing.T) {
 func TestForbiddenConnect(t *testing.T) {
 	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
 	s.setForbid(isPOST)
-	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: url})
+	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: url + "?key=SECRET"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,6 +188,69 @@ func TestForbiddenConnect(t *testing.T) {
 	_, err = ts.Tools(ctx)
 	if want := "HTTP 403 Forbidden: denied by policy"; err == nil || !strings.HasSuffix(err.Error(), want) {
 		t.Errorf("Tools() error = %v, want it to end with %q", err, want)
+	}
+	if err != nil && strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("Tools() error = %v, want no endpoint query", err)
+	}
+}
+
+func TestForbiddenClosesSessionInBackground(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	tools, err := ts.Tools(icontext.NewReadonlyContext(invCtx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unblock := make(chan struct{})
+	var deleted atomic.Bool
+	s.setForbid(func(r *http.Request) bool {
+		if r.Method == http.MethodDelete {
+			<-unblock
+			deleted.Store(true)
+		}
+		return true
+	})
+	start := time.Now()
+	if _, err := tools[0].(toolinternal.FunctionTool).Run(agent.NewToolContext(invCtx, "", nil, nil), map[string]any{"city": "Paris"}); err == nil {
+		t.Fatal("Run() error = nil, want the refusal")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("Run() took %v, want it not to wait for the session to close", d)
+	}
+
+	close(unblock)
+	_ = ts.(io.Closer).Close()
+	if !deleted.Load() {
+		t.Error("Close() returned before the refused session was closed")
+	}
+}
+
+func TestForbiddenThenListTools(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: url})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ts.(io.Closer).Close() }()
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	tools, err := ts.Tools(icontext.NewReadonlyContext(invCtx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect := s.sessions.Load()
+	s.setForbid(isPOST)
+	_, _ = tools[0].(toolinternal.FunctionTool).Run(agent.NewToolContext(invCtx, "", nil, nil), map[string]any{"city": "Paris"})
+
+	s.setForbid(nil)
+	if _, err := ts.Tools(icontext.NewReadonlyContext(invCtx)); err != nil {
+		t.Fatalf("Tools() error = %v", err)
+	}
+	if got := s.sessions.Load(); got != 2*connect {
+		t.Errorf("connect requests = %d, want %d (one reconnect)", got, 2*connect)
 	}
 }
 
@@ -224,3 +299,31 @@ func (h *failingOAuthHandler) TokenSource(context.Context) (oauth2.TokenSource, 
 func (h *failingOAuthHandler) Authorize(context.Context, *http.Request, *http.Response) error {
 	return h.err
 }
+
+func TestForbiddenNilResponse(t *testing.T) {
+	for name, rt := range map[string]roundTripFunc{
+		"nil response": func(*http.Request) (*http.Response, error) { return nil, nil },
+		"nil body": func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{}}, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts, err := mcptoolset.New(mcptoolset.Config{Transport: &mcp.StreamableClientTransport{
+				Endpoint:   "http://mcp.example/mcp",
+				HTTPClient: &http.Client{Transport: rt},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ts.(io.Closer).Close() }()
+			ctx := icontext.NewReadonlyContext(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{}))
+			if _, err := ts.Tools(ctx); err == nil {
+				t.Error("Tools() error = nil, want an error")
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
