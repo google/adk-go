@@ -15,6 +15,7 @@
 package workflow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -56,9 +57,13 @@ type dynamicSubScheduler struct {
 	failedPaths    map[string]struct{}
 
 	// returned is set once the body that owns this scheduler has
-	// returned; from then on a running or newly started child is
-	// detached.
+	// returned or panicked, and failed when it did not return
+	// successfully. Children of a successful body still running then,
+	// or started later, are detached. A failed body's children are not:
+	// its node fails or is retried, and its context, which they run
+	// under, is canceled.
 	returned bool
+	failed   bool
 }
 
 // runResult is one child run's outcome, shared by every caller that
@@ -539,62 +544,76 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 	return out, nil
 }
 
-// bodyReturned records that the body owning s has returned. Children
-// still running, and any started later, are detached from then on: the
-// workflow waits for them and hears their outcome. Idempotent.
-func (s *dynamicSubScheduler) bodyReturned() {
+// bodyReturned records that the body owning s has returned, or
+// panicked, and whether it failed. After a successful body, children
+// still running, and any started later, are detached: the workflow
+// waits for them and hears their outcome.
+func (s *dynamicSubScheduler) bodyReturned(failed bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.returned = true
+	s.failed = failed
 }
 
 // startChild registers a child run that is starting with the
 // workflow's detachedRuns, so the workflow cannot finish while it runs,
 // and reports whether it did. Outside a workflow nothing is registered,
 // and a run started after the body returned reports ok false and must
-// not run, as nothing could take its events.
+// not run, as nothing could take its events: the workflow has finished,
+// or the body failed.
 func (s *dynamicSubScheduler) startChild() (registered, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.failed {
+		return false, false
+	}
 	registered = detachedRunsFrom(s.parentCtx).register()
 	return registered, registered || !s.returned
 }
 
 // forward passes an event of a child run up to the parent. Once the
 // parent body has returned, the parent's iterator is ending and its
-// emit refuses the event; the event then goes to the workflow's
-// detachedRuns instead, which yields it while the workflow runs.
+// emit refuses the event; the event of a detached child then goes to
+// the workflow's detachedRuns instead, which yields it while the
+// workflow runs. A failed body's children never get here: the node
+// cancels their context as it returns, so emit refuses their events
+// with that, and startChild refuses to start one after.
 func (s *dynamicSubScheduler) forward(ev *session.Event) error {
 	err := s.emitUp(ev)
 	if !errors.Is(err, errEmitAfterReturn) {
 		return err
 	}
-	return detachedRunsFrom(s.parentCtx).send(ev, s.parentCtx.Branch())
+	return detachedRunsFrom(s.parentCtx).send(s.parentCtx, ev, s.parentCtx.Branch())
 }
 
-// endChild records that a child run finished with err. A run that was
-// detached by then reports its outcome to the workflow; one that was
-// not is only unregistered, as its outcome went to the body. A detached
-// run that emitted a long-running call is reported as interrupted even
-// if it returned cleanly: adk-python counts every long-running tool ID
-// a child emits as an interrupt (NodeRunner._track_event_in_context),
-// and nobody can resume a detached child.
+// endChild reports to the workflow that a registered child run
+// finished with err. Every registered run reports, so the workflow,
+// which may be waiting on its queue for this run, always wakes. Only a
+// run detached by then reports its outcome; one that was not reports
+// none, as its outcome went to the body, or the body failed and its
+// node's failure is what counts. Nor does a run whose parent
+// activation was canceled, whatever it returned: like a canceled
+// asyncio task, which adk-python skips, it did not finish, and whoever
+// canceled it reports the reason, if there is one. A detached run that
+// emitted a long-running call is reported as interrupted even if it
+// returned cleanly or without output: adk-python counts every
+// long-running tool ID a child emits as an interrupt
+// (NodeRunner._track_event_in_context), and nobody can resume a
+// detached child.
 func (s *dynamicSubScheduler) endChild(registered bool, childPath string, err error, longRunning bool) {
 	if !registered {
 		return
 	}
-	d := detachedRunsFrom(s.parentCtx)
 	s.mu.Lock()
-	detached := s.returned
+	detached := s.returned && !s.failed
 	s.mu.Unlock()
-	if !detached {
-		d.unregister()
-		return
-	}
-	if err == nil && longRunning {
+	switch {
+	case !detached, errors.Is(s.parentCtx.Err(), context.Canceled):
+		err = nil
+	case longRunning && (err == nil || errors.Is(err, ErrNodeWaitingForOutput)):
 		err = ErrNodeInterrupted
 	}
-	d.finish(childPath, err)
+	detachedRunsFrom(s.parentCtx).finish(childPath, err)
 }
 
 // pause reports that a child did not finish this turn so the parent must

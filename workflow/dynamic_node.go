@@ -104,16 +104,28 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			return
 		}
 
-		emit, finish := makeEmit(yield, ctx)
-		sub := newDynamicSubScheduler(ctx, n.composePath(ctx), emit)
+		// The body and its RunNode children run under a context of this
+		// activation. When the body fails, panics, or outlives that
+		// context, the node cancels it as it returns, so the children it
+		// left running end with its attempt and are not detached, however
+		// this node is nested or retried. Otherwise the context stays live
+		// for the detached children until the workflow cancels the node's
+		// context. A pause is not a failure: as in adk-python, the
+		// children of a paused body are detached.
+		activationCtx, cancel := ctx.WithAgentCancel()
+		emit, finish := makeEmit(yield, activationCtx)
+		sub := newDynamicSubScheduler(activationCtx, n.composePath(ctx), emit)
 		ds := sub.(*dynamicSubScheduler)
 		// Detach the body's running children and close emit before the
-		// node yields anything itself; also when the body panics.
-		bodyReturned := func() (consumerGone bool) {
-			ds.bodyReturned()
-			return finish()
-		}
-		defer bodyReturned()
+		// node yields anything itself. A panicking body counts as failed.
+		failed := true
+		defer func() {
+			ds.bodyReturned(failed)
+			if failed {
+				cancel()
+			}
+			finish()
+		}()
 
 		outputForAncestors := sub.OutputForAncestors()
 		delta := &agent.CommonContextDelta{
@@ -121,10 +133,18 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			SubScheduler:       &sub,
 			OutputForAncestors: &outputForAncestors,
 		}
-		orchestratorCtx := ctx.WithDelta(delta)
+		orchestratorCtx := activationCtx.WithDelta(delta)
 
 		out, err := n.fn(orchestratorCtx, typedInput, emit)
-		if bodyReturned() {
+		failed = (err != nil && !errors.Is(err, ErrNodeInterrupted) && !errors.Is(err, ErrNodeWaitingForOutput)) ||
+			activationCtx.Err() != nil
+		ds.bodyReturned(failed)
+		if failed {
+			// Before finish: once emit is closed, a child's event it refuses
+			// for any other reason than this cancellation is detached.
+			cancel()
+		}
+		if finish() {
 			return
 		}
 		if err != nil {

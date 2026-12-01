@@ -29,8 +29,8 @@ var (
 	errEmitAfterReturn = errors.New("workflow: emit called after the node body returned")
 
 	// errDetachedUndeliverable fails a detached RunNode child that no
-	// workflow can take any more: its workflow has finished, or its node
-	// ran outside one.
+	// workflow can take any more: its workflow has finished, its node
+	// ran outside one, or its node's body failed.
 	errDetachedUndeliverable = errors.New("workflow: no running workflow to take a detached node")
 
 	// errDetachedInterrupted is the workflow's error when a detached
@@ -68,11 +68,11 @@ type detachedRuns struct {
 	queue chan<- queueItem
 
 	mu sync.Mutex
-	// pending counts registered children whose outcome the consumer has
-	// not handled. The consumer reads the queue until it closes the
-	// tracker, which it does only when pending is zero. Only a
-	// registered child sends, and it sends its events before its
-	// outcome, so a send to the queue never blocks forever.
+	// pending counts registered children whose detachedDoneItem the
+	// consumer has not handled. The consumer reads the queue until it
+	// closes the tracker, which it does only when pending is zero. Only
+	// a registered child sends, and it sends its events before its
+	// detachedDoneItem, so a send to the queue never blocks forever.
 	pending int
 	closed  bool
 }
@@ -87,8 +87,9 @@ type detachedEventItem struct {
 
 func (detachedEventItem) isQueueItem() {}
 
-// detachedDoneItem reports a detached child's outcome. Exactly one is
-// sent for each successful register.
+// detachedDoneItem reports that a registered child finished, and its
+// outcome if it was detached; err is nil for one that was not. Exactly
+// one is sent for each successful register.
 type detachedDoneItem struct {
 	childPath string
 	err       error
@@ -114,9 +115,8 @@ func detachedRunsFrom(ctx context.Context) *detachedRuns {
 	return d
 }
 
-// register counts a child run, which must later call finish or
-// unregister once.
-// It reports false, and counts nothing, once the workflow has finished.
+// register counts a child run, which must later call finish once. It
+// reports false, and counts nothing, once the workflow has finished.
 func (d *detachedRuns) register() bool {
 	if d == nil {
 		return false
@@ -130,21 +130,18 @@ func (d *detachedRuns) register() bool {
 	return true
 }
 
-// unregister uncounts a registered child that finished before it was
-// detached, whose outcome the workflow does not hear.
-func (d *detachedRuns) unregister() {
-	d.handled()
-}
-
 // finish reports the outcome of a registered child.
 func (d *detachedRuns) finish(childPath string, err error) {
 	d.queue <- detachedDoneItem{childPath: childPath, err: err}
 }
 
 // send delivers ev, an event of a detached child, to the consumer, and
-// waits until the consumer has handled it. branch is the branch of the
-// node activation that started the child.
-func (d *detachedRuns) send(ev *session.Event, branch string) error {
+// waits until the consumer has handled it, or until ctx, the context of
+// the node activation that started the child, is done: a consumer whose
+// loop body panicked never handles it. The send itself cannot block for
+// good, as the workflow reads the queue until every registered child
+// has finished. branch is the activation's branch.
+func (d *detachedRuns) send(ctx context.Context, ev *session.Event, branch string) error {
 	if d == nil {
 		return errDetachedUndeliverable
 	}
@@ -161,13 +158,17 @@ func (d *detachedRuns) send(ev *session.Event, branch string) error {
 	}
 	d.queue <- detachedEventItem{ev: ev, branch: branch, processed: processed}
 	if processed != nil {
-		<-processed
+		select {
+		case <-processed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }
 
-// handled records, on the consumer, that it has handled a child's
-// outcome.
+// handled records, on the consumer, that it has handled a
+// detachedDoneItem.
 func (d *detachedRuns) handled() {
 	d.mu.Lock()
 	defer d.mu.Unlock()

@@ -573,6 +573,19 @@ func (s *scheduler) cancelAll() {
 	s.pendingQueue = nil
 }
 
+// cleanup ends a run, however run returned, the consumer's yield
+// panicking included. It cancels every node context, completed nodes'
+// too, so none stays attached to a long-lived invocation context;
+// drains whatever is still running, which only a run that did not
+// finish leaves; and waits for the node goroutines.
+func (s *scheduler) cleanup() {
+	s.cancelAll()
+	if len(s.runsByName) > 0 || !s.detached.closeIfIdle() {
+		s.run(nil, true)
+	}
+	s.wg.Wait()
+}
+
 // run is the single-consumer loop. It drains the eventQueue, applies
 // state-side effects, yields events to the caller, and schedules
 // successor nodes when a node completes. Returns when all running
