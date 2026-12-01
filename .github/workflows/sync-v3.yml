@@ -1,5 +1,5 @@
-# Opens (or updates) one rolling pull request each night syncing new `main`
-# commits into `v3`, ready for a maintainer to approve and merge in the morning.
+# Opens (or updates) one rolling pull request each week syncing new `main`
+# commits into `v3`, ready for a maintainer to approve and merge.
 #
 # `v3` is protected with required status checks and required pull request
 # reviews, so the workflow pushes to `sync/main-to-v3` and maintains a single
@@ -18,7 +18,7 @@ name: Sync main to v3
 
 on:
   schedule:
-    - cron: '0 4 * * *'  # 4 AM UTC daily
+    - cron: '0 4 * * 1'  # 4 AM UTC every Monday
 
   workflow_dispatch:
 
