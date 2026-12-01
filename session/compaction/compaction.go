@@ -67,26 +67,29 @@
 //
 // # Choosing TokenThreshold
 //
-// TokenThreshold has to be a multiple of the summary size, not comparable to
-// it. Tail retention leaves a prompt of one summary plus the retained tail, so
-// if a summary on its own already exceeds the threshold, the prompt is over it
-// again the moment compaction finishes, and the next turn compacts again. That
-// costs a model call every turn and never gets under the line.
+// TokenThreshold has to clear everything a prompt carries after compaction,
+// with room to spare. The count it is compared against is the one the model
+// reports, so it includes the system instruction and tool declarations as well
+// as the summary and the retained tail. If those alone already exceed the
+// threshold, the prompt is over it again the moment compaction finishes, and
+// the next turn compacts again. That costs a model call every turn and never
+// gets under the line. An agent with 5,000 tokens of instruction and tools and
+// a 1,000-token summary re-triggers at a 6,000 threshold, six times the
+// summary size.
 //
 // The summaries behind the measurements above ran 1,000 to 4,000 characters,
 // so roughly 250 to 1,000 tokens, and the fact-retention instruction puts them
-// at the upper end. A threshold in the low thousands of tokens is therefore
-// close enough to the summary size to re-trigger constantly; at 700 the
-// measurement compacted on roughly nine turns in ten. Something in the tens of
-// thousands leaves room for the tail to be what crosses the line, which is the
-// case the strategy is for.
+// at the upper end. With a small agent, a threshold in the low thousands of
+// tokens therefore re-triggers constantly; at 700 the measurement compacted on
+// roughly nine turns in ten. Something in the tens of thousands, above the
+// agent's fixed overhead, leaves room for the tail to be what crosses the line,
+// which is the case the strategy is for.
 //
-// Larger summaries also press against MaxToolContentChars. A rolling summary is
-// re-ingested as an ordinary turn, so before it was exempted it was trimmed by
-// that cap and the trimmed part was unrecoverable. Summaries around twice the
-// 2,000-character default were measured, so a custom LLMSummarizer that
-// reintroduces a per-item cap over its own prior summary reintroduces the loss
-// with it.
+// Larger summaries are not cut at [LLMSummarizerConfig.MaxToolContentChars]
+// when they are summarized again: anything cut there would be lost for good.
+// Summaries around twice its 2,000-character default were measured. A custom
+// [Summarizer] that caps the previous summary it is handed reintroduces that
+// loss.
 //
 // # Enabling both together
 //

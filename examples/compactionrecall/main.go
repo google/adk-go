@@ -260,10 +260,13 @@ func run() error {
 			return fmt.Errorf("unknown arm %q, want default or prior", n)
 		}
 	}
+	if *style != "incidental" && *style != "flagged" {
+		return fmt.Errorf("unknown style %q, want incidental or flagged", *style)
+	}
 
 	ctx := context.Background()
-	fmt.Printf("model=%s threshold=%d retention=%d interval=%d facts=%d fillerTurns=%d runs=%d\n\n",
-		*modelName, *threshold, *retention, *interval, len(facts), len(filler)**fillerx, *runs)
+	fmt.Printf("model=%s threshold=%d retention=%d interval=%d style=%s facts=%d fillerTurns=%d runs=%d\n\n",
+		*modelName, *threshold, *retention, *interval, *style, len(facts), fillerTurns(*style, *fillerx), *runs)
 
 	for _, name := range []string{"default", "prior"} {
 		if !want[name] {
@@ -322,6 +325,17 @@ func run() error {
 	fmt.Println("the shape of the conversation and dropped the values. Compare the count of")
 	fmt.Println("those, not the averages.")
 	return nil
+}
+
+// fillerTurns is how many filler turns runArm sends for style and fillerx. The
+// incidental style sends one extra pass of filler with the facts woven into it.
+func fillerTurns(style string, fillerx int) int {
+	n := len(filler) * fillerx
+	if style == "incidental" {
+		every := max(1, len(filler)/len(facts))
+		n += len(filler) - min(len(facts), (len(filler)+every-1)/every)
+	}
+	return n
 }
 
 func runArm(ctx context.Context, name string, cfg *compaction.Config, modelName string, fillerx, runIdx int, verbose bool, style string) (*armResult, error) {

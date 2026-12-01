@@ -118,6 +118,12 @@ type LLMSummarizerConfig struct {
 	// pasted documents and tool results re-emitted as text, so capping only tool
 	// content made the cost of the same payload depend on which kind of part it
 	// arrived in.
+	//
+	// The previous summary, which tail retention passes back in, is the one
+	// exception. It is rendered whole while the transcript fits within
+	// MaxTranscriptChars, and otherwise keeps as much as the remaining budget
+	// allows, never less than any other part is given. With a negative
+	// MaxTranscriptChars it is always rendered whole.
 	MaxToolContentChars int
 
 	// MaxTranscriptChars caps the whole rendered transcript. Defaults to
@@ -310,6 +316,9 @@ func hasText(c *genai.Content) bool {
 // inside the transcript, and the summarizer has no way to tell a forged turn
 // from a real one. Escaping keeps every rendered line attributable to the
 // author the framework recorded.
+//
+// Each part is truncated to cap characters, except the text of a prior summary,
+// which is truncated to summaryCap. A negative value disables truncation.
 func (s *LLMSummarizer) formatEvents(events []*session.Event, cap, summaryCap int) string {
 	var lines []string
 	for _, ev := range events {
@@ -328,24 +337,11 @@ func (s *LLMSummarizer) formatEvents(events []*session.Event, cap, summaryCap in
 					lines = append(lines, fmt.Sprintf("%s (thought): %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, cap))))
 				}
 			case p.Text != "":
-				// A prior summary is exempt from the cap. Tail retention
-				// re-ingests it as an ordinary model turn, so without this it
-				// is trimmed by a limit meant for one tool call's output, and
-				// everything past the cut is gone for good: the next pass sees
-				// only what was rendered here. That is the exact ratchet the
-				// fact-retention instruction exists to prevent, applied to the
-				// summary that carries the facts.
-				//
-				// Reachable rather than theoretical. Summaries of about 4,000
-				// characters were measured against the 2,000 default, and
-				// recall survived only because the durable-facts section tends
-				// to sit near the top, so the trim took narrative. That is luck
-				// rather than design.
-				//
-				// The transcript as a whole is still bounded by
-				// MaxTranscriptChars, which is the right backstop for text the
-				// framework generated. The per-item cap is for content it did
-				// not author.
+				// A prior summary takes summaryCap rather than cap. Tail
+				// retention re-ingests it as an ordinary model turn, and
+				// anything cut from it here is gone for good, because the next
+				// pass sees only what was rendered. Summaries of about 4,000
+				// characters were measured against the 2,000 default.
 				limit := cap
 				if isCompaction {
 					limit = summaryCap
@@ -568,6 +564,12 @@ const truncationSuffixBudget = 32
 // renderTranscript renders events, keeping the result within the configured
 // transcript budget.
 //
+// A prior summary is rendered whole when the transcript fits that way. When it
+// does not, every part, the summary included, is first rendered against the
+// per-item cap, and the summary then gets whatever room is left in the budget.
+// So an ordinary part never renders longer than MaxToolContentChars, and the
+// summary never renders shorter than an ordinary part is allowed to.
+//
 // A single oversized part is shrunk first, since one pasted document should not
 // cost the whole budget. If the transcript still does not fit, that is a window
 // too large rather than a part too large, and it is reported instead of
@@ -575,14 +577,44 @@ const truncationSuffixBudget = 32
 // covered, so dropping the oldest from the transcript while still deleting them
 // from history would lose them with nothing standing in their place.
 func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error) {
-	// summaryCap is negative here, so a prior summary is not subject to the
-	// per-item cap. It is still subject to the rescue pass below.
 	transcript := s.formatEvents(events, s.maxToolContentChars, -1)
 	size := utf8.RuneCountInString(transcript)
 	if s.maxTranscriptChars < 0 || size <= s.maxTranscriptChars {
 		return transcript, nil
 	}
 
+	partCap := s.maxToolContentChars
+	transcript = s.formatEvents(events, partCap, partCap)
+	size = utf8.RuneCountInString(transcript)
+	if size > s.maxTranscriptChars {
+		transcript, size, partCap = s.shrinkParts(events, transcript, size)
+	}
+	if size > s.maxTranscriptChars {
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
+			size, s.maxTranscriptChars, len(events))
+	}
+
+	// Hand the room left in the budget to the prior summary. The first guess
+	// can overshoot, because escaping a line break doubles its width, so each
+	// retry gives back the overshoot. Every retry lowers summaryCap, so the
+	// loop ends, at worst back at partCap with the transcript already chosen.
+	for summaryCap := partCap + s.maxTranscriptChars - size; summaryCap > partCap; {
+		wider := s.formatEvents(events, partCap, summaryCap)
+		over := utf8.RuneCountInString(wider) - s.maxTranscriptChars
+		if over <= 0 {
+			return wider, nil
+		}
+		summaryCap -= over
+	}
+	return transcript, nil
+}
+
+// shrinkParts re-renders events with a per-part cap derived from the
+// transcript budget, applied to every part alike. It returns the smaller of
+// that and transcript, which has size runes, along with the cap the returned
+// transcript was rendered at.
+func (s *LLMSummarizer) shrinkParts(events []*session.Event, transcript string, size int) (string, int, int) {
+	partCap := s.maxToolContentChars
 	// Second pass with a per-part cap derived from the budget, so a few large
 	// parts are shrunk rather than the whole window being refused.
 	//
@@ -607,32 +639,13 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 		// exactly the configuration that most needs it: the window was refused
 		// instead of shrunk, and since selection is size-capped the same window
 		// was refused on every later turn and compaction stopped for good.
-		// Attempted whenever the derived cap is positive, rather than only when
-		// it is tighter than the per-item cap. "Already tighter" implied "cannot
-		// help" only while every part was capped in the first pass, and a prior
-		// summary no longer is. A 6,000-character summary under a 5,000
-		// transcript budget derives a cap of about 2,500, which is not below the
-		// 2,000 default, so the guarded version skipped the pass and refused a
-		// window it could have shrunk -- permanently, since selection is
-		// size-capped and the same window comes back every turn.
-		//
-		// The cost of dropping the guard is one wasted render on a path that is
-		// already failing, because the result is adopted only if it is smaller.
-		if cap := s.maxTranscriptChars/parts - s.perPartOverhead(events); cap > 0 {
-			// The same cap for both, including a prior summary. The exemption
-			// above is from the tool-content limit, not from the budget: this
-			// pass is what stands between an oversized window and a permanent
-			// refusal, so nothing may be immune to it.
+		if cap := s.maxTranscriptChars/parts - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
 			if shrunk := s.formatEvents(events, cap, cap); utf8.RuneCountInString(shrunk) < size {
-				transcript, size = shrunk, utf8.RuneCountInString(shrunk)
+				transcript, size, partCap = shrunk, utf8.RuneCountInString(shrunk), cap
 			}
 		}
 	}
-	if size <= s.maxTranscriptChars {
-		return transcript, nil
-	}
-	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
-		size, s.maxTranscriptChars, len(events))
+	return transcript, size, partCap
 }
 
 // countRenderedParts counts the parts formatEvents would render a line for.

@@ -105,8 +105,10 @@ GOOGLE_API_KEY=... go run ./examples/compactionrecall
 GOOGLE_API_KEY=... go run ./examples/compactionrecall -arms=default -runs=1 -v
 ```
 
-This calls a real model. One run of one arm is roughly 70 model calls, so the
-default of two arms over three runs is a few hundred. A failed run is reported
+This calls a real model. At the defaults one run of one arm is 72 agent turns,
+and at `-threshold=700` nearly every turn also runs a compaction, so a run is
+closer to 140 model calls and the default of two arms over three runs is over
+800. A failed run is reported
 and skipped rather than discarding the batch, because a busy model returns 503
 often enough to matter at that call count.
 
