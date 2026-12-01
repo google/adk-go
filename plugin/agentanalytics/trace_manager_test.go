@@ -17098,6 +17098,140 @@ func TestRunner_RoutedNodeRunTwice_EndedFirstRunEmitsNoAgentError(t *testing.T) 
 	}
 }
 
+// TestRunner_RetriedNodeCallInFlight_EndsOnItsOwnSpan has a workflow node's
+// agent start a declared LLM helper on a goroutine it does not wait for, and
+// then fail, so that RetryConfig runs the node again. The helper's model call,
+// or its tool call, stays open until the retry has started. When the retry
+// starts, only the node completion event shows that the first attempt ended,
+// and the helper may still be making its call, so the open call does not count
+// as a failure and nothing is purged then: the helper's call ends on the span
+// that started it. The workflow agent's end purges the failed attempt (see
+// endRestartedNodeRuns), which writes the only AGENT_ERROR row.
+func TestRunner_RetriedNodeCallInFlight_EndsOnItsOwnSpan(t *testing.T) {
+	runInParallel(t)
+	requireADKNodeCompletionEvents(t)
+	for _, tc := range []struct {
+		name     string
+		toolCall bool
+	}{
+		{name: "model call"},
+		{name: "tool call", toolCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, requests, _ := setupTestPlugin(t)
+			callOpen := make(chan struct{})
+			retryStarted := make(chan struct{})
+			helperDone := make(chan struct{})
+			var runs atomic.Int32
+			helperConfig := llmagent.Config{
+				Name:  "helper",
+				Model: &blockingLLM{entered: callOpen, release: retryStarted},
+			}
+			if tc.toolCall {
+				wait, err := functiontool.New(functiontool.Config{Name: "wait", Description: "Waits for the retry of child"},
+					func(agent.Context, struct{}) (map[string]any, error) {
+						close(callOpen)
+						<-retryStarted
+						return map[string]any{"waited": true}, nil
+					})
+				if err != nil {
+					t.Fatalf("functiontool.New(wait): %v", err)
+				}
+				helperConfig.Tools = []tool.Tool{wait}
+				helperConfig.Model = &scriptedLLM{responses: []*model.LLMResponse{
+					{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+						{FunctionCall: &genai.FunctionCall{ID: "call-wait", Name: "wait", Args: map[string]any{}}},
+					}}},
+					{Content: textContent("model", "answer"), TurnComplete: true},
+				}}
+			}
+			helper, err := llmagent.New(helperConfig)
+			if err != nil {
+				t.Fatalf("llmagent.New(helper): %v", err)
+			}
+			child, err := agent.New(agent.Config{
+				Name:      "child",
+				SubAgents: []agent.Agent{helper},
+				BeforeAgentCallbacks: []agent.BeforeAgentCallback{
+					func(agent.Context) (*genai.Content, error) {
+						if runs.Add(1) == 2 {
+							close(retryStarted)
+						}
+						return nil, nil
+					},
+				},
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						if runs.Load() != 1 {
+							<-helperDone
+							ev := session.NewEvent(ctx, ctx.InvocationID())
+							ev.Author = "child"
+							ev.Branch = ctx.Branch()
+							ev.Content = textContent("model", "answer")
+							yield(ev, nil)
+							return
+						}
+						go func() {
+							defer close(helperDone)
+							for _, err := range helper.Run(ctx) {
+								if err != nil {
+									t.Errorf("helper.Run error: %v", err)
+								}
+							}
+						}()
+						<-callOpen
+						yield(nil, errors.New("transient failure of the first attempt"))
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New(child): %v", err)
+			}
+			x, err := workflow.NewAgentNode(child, workflow.NodeConfig{RetryConfig: &workflow.RetryConfig{
+				MaxAttempts:   2,
+				InitialDelay:  time.Millisecond,
+				MaxDelay:      time.Millisecond,
+				BackoffFactor: 1,
+			}})
+			if err != nil {
+				t.Fatalf("workflow.NewAgentNode: %v", err)
+			}
+			root, err := workflowagent.New(workflowagent.Config{
+				Name:  "root",
+				Edges: []workflow.Edge{{From: workflow.Start, To: x}},
+			})
+			if err != nil {
+				t.Fatalf("workflowagent.New: %v", err)
+			}
+			for _, err := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
+				if err != nil {
+					t.Errorf("runner.Run error: %v", err)
+				}
+			}
+			if got := runs.Load(); got != 2 {
+				t.Fatalf("child started %d times, want 2", got)
+			}
+			rows := collectRows(t, requests, untilInvocationEnd)
+			// The failed first attempt of child gets the only AGENT_ERROR row.
+			requireInvocationCompletedOKWithAgentErrors(t, rows, map[string]int{"child": 1})
+			pairs := [][2]string{{EventAgentStarting, EventAgentCompleted}, {EventLLMRequest, EventLLMResponse}}
+			if tc.toolCall {
+				pairs = append(pairs, [2]string{EventToolStarting, EventToolCompleted})
+			}
+			for _, pair := range pairs {
+				starts, ends := agentRowsOfType(rows, pair[0], "helper"), agentRowsOfType(rows, pair[1], "helper")
+				if len(starts) == 0 || len(starts) != len(ends) {
+					t.Errorf("helper rows: %d %s and %d %s, want as many of each, at least one; event types: %v", len(starts), pair[0], len(ends), pair[1], eventTypes(rows))
+					continue
+				}
+				if got, want := placeOf(ends[0]), placeOf(starts[0]); got != want {
+					t.Errorf("helper %s is at %+v, want the place of its %s %+v", pair[1], got, pair[0], want)
+				}
+			}
+		})
+	}
+}
+
 // TestParseGoroutineTrace covers the header and "created by" lines that
 // currentGoroutine reads from runtime.Stack.
 func TestParseGoroutineTrace(t *testing.T) {

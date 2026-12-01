@@ -414,3 +414,72 @@ func TestScheduler_InterruptedNodeTakesDeferredActivation(t *testing.T) {
 		}
 	})
 }
+
+// TestDynamicNode_ConcurrentRunsOfOneChildDoNotOverlapState starts one
+// child from a dynamic node twice at once and holds each run until both
+// callers are waiting. The sub-scheduler keys a run by its child path
+// (name@runID), so with auto run ids the two runs keep separate state
+// and each returns its own output. With a shared WithRunID the second
+// caller waits on the first run and shares its outcome.
+func TestDynamicNode_ConcurrentRunsOfOneChildDoNotOverlapState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		opts     []RunNodeOption
+		wantRuns int
+		want     []string
+	}{
+		{name: "auto run ids", wantRuns: 2, want: []string{"x:child", "y:child"}},
+		{name: "shared run id", opts: []RunNodeOption{WithRunID("same")}, wantRuns: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				child := newTrackedNode("child", NodeConfig{}, func(in any) (any, []string, error) {
+					return fmt.Sprintf("%v:child", in), nil, nil
+				})
+				child.gateFor = func(int) <-chan struct{} { return release }
+				parent := NewDynamicNode("parent", func(ctx agent.Context, _ any, _ func(*session.Event) error) ([]string, error) {
+					outs := make([]string, 2)
+					var wg sync.WaitGroup
+					for i, in := range []string{"x", "y"} {
+						wg.Go(func() {
+							out, err := RunNode[string](ctx, child, in, tc.opts...)
+							if err != nil {
+								t.Errorf("RunNode(%q): %v", in, err)
+							}
+							outs[i] = out
+						})
+					}
+					synctest.Wait() // both callers are blocked: in the child, or on its run
+					close(release)
+					wg.Wait()
+					return outs, nil
+				}, NodeConfig{})
+				w := mustNew(t, []Edge{{From: Start, To: parent}})
+
+				var got []string
+				for ev, err := range w.Run(newSeededMockCtx(t)) {
+					if err != nil {
+						t.Fatalf("workflow error: %v", err)
+					}
+					if outs, ok := ev.Output.([]string); ok {
+						got = outs
+					}
+				}
+
+				inputs, peak := child.snapshot()
+				if len(inputs) != tc.wantRuns || peak != tc.wantRuns {
+					t.Errorf("child ran %d times, %d at once; want %d", len(inputs), peak, tc.wantRuns)
+				}
+				if tc.want != nil {
+					slices.Sort(got)
+					if diff := cmp.Diff(tc.want, got); diff != "" {
+						t.Errorf("RunNode outputs mismatch (-want +got):\n%s", diff)
+					}
+				} else if len(got) != 2 || got[0] != got[1] {
+					t.Errorf("callers sharing one run id got %v, want the same output twice", got)
+				}
+			})
+		})
+	}
+}
