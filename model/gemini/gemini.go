@@ -61,6 +61,7 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -68,6 +69,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth/credentials"
@@ -85,6 +87,11 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+const (
+	defaultGeminiLiveAPIVersion = "v1alpha"
+	defaultVertexLiveAPIVersion = "v1beta1"
+)
+
 // TODO: test coverage
 type geminiModel struct {
 	client *genai.Client
@@ -93,6 +100,12 @@ type geminiModel struct {
 	// a request goes to a Google API endpoint, and so may name the hosting
 	// runtime in its tracking headers, is decided by it.
 	baseURL *url.URL
+
+	// newLiveClient derives the live-connection client from client on first
+	// use. When nil, live callers fall back to client.
+	newLiveClient func(base *genai.Client) (*genai.Client, error)
+	liveClientMu  sync.Mutex
+	liveClient    *genai.Client
 }
 
 // NewModel returns [model.LLM], backed by the Gemini API.
@@ -125,6 +138,9 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 			cfgCopy.HTTPClient = new(*cfg.HTTPClient)
 		}
 	}
+	if cfgCopy.Backend == genai.BackendUnspecified && strings.HasPrefix(modelName, "projects/") {
+		cfgCopy.Backend = genai.BackendVertexAI
+	}
 	// The genai SDK builds the live WebSocket handshake from the client's
 	// headers alone, so the tracking headers GenerateContent sets per request
 	// never reach it.
@@ -149,10 +165,15 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		}
 	}
 
+	clientCtx := detachContext(ctx)
+	callerAPIVersionSet := cfg != nil && cfg.HTTPOptions.APIVersion != ""
 	return &geminiModel{
 		name:    modelName,
 		client:  client,
 		baseURL: baseURL,
+		newLiveClient: func(base *genai.Client) (*genai.Client, error) {
+			return buildLiveGenAIClient(clientCtx, base, callerAPIVersionSet)
+		},
 	}, nil
 }
 
@@ -608,8 +629,152 @@ func (m *geminiModel) GetGoogleLLMVariant() genai.Backend {
 	return m.client.ClientConfig().Backend
 }
 
+func detachContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.TODO()
+	}
+	return context.WithoutCancel(ctx)
+}
+
+func buildLiveGenAIClient(ctx context.Context, base *genai.Client, callerAPIVersionSet bool) (*genai.Client, error) {
+	if callerAPIVersionSet {
+		return base, nil
+	}
+	baseCfg := base.ClientConfig()
+	liveBaseURL, liveAPIVersion := googlellm.NormalizeGoogleBaseURLAndAPIVersion(baseCfg.HTTPOptions.BaseURL)
+	if liveAPIVersion == "" {
+		if baseCfg.Backend == genai.BackendVertexAI {
+			liveAPIVersion = defaultVertexLiveAPIVersion
+		} else {
+			liveAPIVersion = defaultGeminiLiveAPIVersion
+		}
+	}
+	if liveAPIVersion == baseCfg.HTTPOptions.APIVersion && liveBaseURL == baseCfg.HTTPOptions.BaseURL {
+		return base, nil
+	}
+	liveCfg := baseCfg
+	liveCfg.HTTPOptions.BaseURL = liveBaseURL
+	liveCfg.HTTPOptions.APIVersion = liveAPIVersion
+	// genai.NewClient populates Project/Location from GOOGLE_CLOUD_* env vars
+	// even on non-Vertex backends, then rejects them when passed back in.
+	if liveCfg.Backend != genai.BackendVertexAI {
+		liveCfg.Project = ""
+		liveCfg.Location = ""
+	}
+	if liveCfg.HTTPOptions.Headers != nil {
+		liveCfg.HTTPOptions.Headers = liveCfg.HTTPOptions.Headers.Clone()
+	}
+	if liveCfg.HTTPClient != nil {
+		liveCfg.HTTPClient = new(*liveCfg.HTTPClient)
+	}
+	return genai.NewClient(ctx, &liveCfg)
+}
+
+func (m *geminiModel) genaiClient() (*genai.Client, error) {
+	if m == nil || m.client == nil {
+		return nil, errors.New("gemini client is not configured")
+	}
+	return m.client, nil
+}
+
+func (m *geminiModel) liveGenAIClient() (*genai.Client, error) {
+	if m == nil || m.client == nil {
+		return nil, nil
+	}
+	m.liveClientMu.Lock()
+	defer m.liveClientMu.Unlock()
+	if m.liveClient != nil {
+		return m.liveClient, nil
+	}
+	live := m.client
+	if m.newLiveClient != nil {
+		var err error
+		live, err = m.newLiveClient(m.client)
+		if err != nil {
+			return nil, err
+		}
+	}
+	m.liveClient = live
+	return live, nil
+}
+
+// Client returns the model's live-connection genai client, or nil when it
+// cannot be created now. A later call tries again.
 func (m *geminiModel) Client() *genai.Client {
-	return m.client
+	client, _ := m.liveGenAIClient()
+	return client
+}
+
+// HasLiveClient reports whether the model's live-connection genai client can be
+// obtained.
+func (m *geminiModel) HasLiveClient() bool {
+	return m != nil && m.Client() != nil
+}
+
+// Connect opens a bidirectional Gemini Live API session configured by req.
+// It clones req.LiveConnectConfig without mutating caller input, merges
+// SystemInstruction, Tools, and SafetySettings from req.Config when unset,
+// overrides ThinkingConfig whenever req.Config.ThinkingConfig is set, and
+// rejects transparent session resumption on the Gemini Developer API before
+// dialing.
+func (m *geminiModel) Connect(ctx context.Context, req *model.LLMRequest) (model.LiveConnection, error) {
+	if m == nil {
+		return nil, errors.New("gemini model is nil")
+	}
+	if ctx == nil {
+		return nil, errors.New("context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req == nil {
+		return nil, errors.New("request must not be nil")
+	}
+	modelName := req.Model
+	if modelName == "" {
+		modelName = m.name
+	}
+	if modelName == "" {
+		return nil, errors.New("model name must not be empty")
+	}
+	client, err := m.liveGenAIClient()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the Gemini client: %w", err)
+	}
+	if client == nil {
+		return nil, errors.New("gemini live client is not configured")
+	}
+
+	var liveCfg genai.LiveConnectConfig
+	if req.LiveConnectConfig != nil {
+		liveCfg = *req.LiveConnectConfig
+	}
+	if req.Config != nil {
+		if liveCfg.SystemInstruction == nil && req.Config.SystemInstruction != nil {
+			liveCfg.SystemInstruction = req.Config.SystemInstruction
+		}
+		if liveCfg.Tools == nil && req.Config.Tools != nil {
+			liveCfg.Tools = slices.Clone(req.Config.Tools)
+		}
+		if req.Config.ThinkingConfig != nil {
+			liveCfg.ThinkingConfig = req.Config.ThinkingConfig
+		}
+		if liveCfg.SafetySettings == nil && req.Config.SafetySettings != nil {
+			liveCfg.SafetySettings = slices.Clone(req.Config.SafetySettings)
+		}
+	}
+
+	if liveCfg.SessionResumption != nil &&
+		liveCfg.SessionResumption.Transparent &&
+		client.ClientConfig().Backend == genai.BackendGeminiAPI {
+		return nil, errors.New("transparent session resumption is only supported for Vertex AI backend")
+	}
+
+	liveSession, err := client.Live.Connect(ctx, modelName, &liveCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect live session: %w", err)
+	}
+	return googlellm.NewLiveConnection(liveSession, modelName), nil
 }
 
 func (m *geminiModel) Capabilities() model.Capabilities {
@@ -623,6 +788,8 @@ func (m *geminiModel) Capabilities() model.Capabilities {
 }
 
 var (
-	_ googlellm.GoogleLLM = &geminiModel{}
-	_ model.LLM           = &geminiModel{}
+	_ googlellm.GoogleLLM         = &geminiModel{}
+	_ googlellm.LiveClientChecker = &geminiModel{}
+	_ model.LLM                   = &geminiModel{}
+	_ model.LiveConnector         = &geminiModel{}
 )

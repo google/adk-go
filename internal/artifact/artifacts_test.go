@@ -15,6 +15,7 @@
 package artifact_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -138,5 +139,57 @@ func TestArtifacts_Errors(t *testing.T) {
 		if _, err := a.LoadVersion(t.Context(), "existsArtifact", new(invalidVer)); err == nil {
 			t.Errorf("LoadVersion(\"existsArtifact\", %d) succeeded, want error", invalidVer)
 		}
+	}
+}
+
+type recordingArtifactService struct {
+	artifact.Service
+	lastSaveReq *artifact.SaveRequest
+}
+
+func (s *recordingArtifactService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	s.lastSaveReq = req
+	return s.Service.Save(ctx, req)
+}
+
+func TestArtifacts_SaveWithMetadata(t *testing.T) {
+	rec := &recordingArtifactService{Service: artifact.InMemoryService()}
+	a := artifactinternal.Artifacts{
+		Service:   rec,
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+	}
+
+	part := genai.NewPartFromBytes([]byte("zip-bytes"), "application/zip")
+	meta := map[string]any{
+		"formatVersion": 1,
+		"type":          "video_frame_sequence",
+	}
+
+	resp, err := a.SaveWithMetadata(t.Context(), "frames.zip", part, meta)
+	if err != nil {
+		t.Fatalf("SaveWithMetadata failed: %v", err)
+	}
+	if resp.Version != 0 {
+		t.Errorf("SaveWithMetadata version = %d, want 0", resp.Version)
+	}
+	if rec.lastSaveReq == nil {
+		t.Fatal("backing service Save was not called")
+	}
+	if rec.lastSaveReq.AppName != "testApp" || rec.lastSaveReq.UserID != "testUser" || rec.lastSaveReq.SessionID != "testSession" || rec.lastSaveReq.FileName != "frames.zip" {
+		t.Errorf("SaveRequest scope/name = (%q, %q, %q, %q), want (testApp, testUser, testSession, frames.zip)",
+			rec.lastSaveReq.AppName, rec.lastSaveReq.UserID, rec.lastSaveReq.SessionID, rec.lastSaveReq.FileName)
+	}
+	if diff := cmp.Diff(meta, rec.lastSaveReq.CustomMetadata); diff != "" {
+		t.Errorf("SaveRequest.CustomMetadata mismatch (-want +got):\n%s", diff)
+	}
+
+	verResp, err := a.GetArtifactVersion(t.Context(), "frames.zip", 0)
+	if err != nil {
+		t.Fatalf("GetArtifactVersion failed: %v", err)
+	}
+	if verResp.ArtifactVersion.Version != 0 || verResp.ArtifactVersion.CustomMetadata["type"] != "video_frame_sequence" {
+		t.Errorf("GetArtifactVersion = %+v, want version 0 with type video_frame_sequence", verResp.ArtifactVersion)
 	}
 }

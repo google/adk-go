@@ -23,6 +23,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/genai"
@@ -117,6 +118,7 @@ type RunOption func(*runOptions)
 type runOptions struct {
 	stateDelta       map[string]any
 	yieldUserMessage bool
+	liveRequestQueue *agent.LiveRequestQueue
 }
 
 // WithStateDelta sets a state delta for the run invocation.
@@ -132,6 +134,30 @@ func WithStateDelta(delta map[string]any) RunOption {
 func WithYieldUserMessage() RunOption {
 	return func(o *runOptions) {
 		o.yieldUserMessage = true
+	}
+}
+
+// WithLiveRequestQueue attaches a caller-owned [agent.LiveRequestQueue] to a
+// [Runner.RunLive] invocation.
+//
+// Requests queued on q before or during the run are sent in FIFO order, and
+// closing q (via [agent.LiveRequestQueue.Close] or a request with Close set)
+// stops sending once preceding queued requests are sent, disabling
+// session-resumption reconnects. Calls to [agent.LiveSession.Send] on the
+// returned session also enqueue onto q until the session ends or
+// [agent.LiveSession.Close] is called.
+//
+// Sharing one queue across concurrent RunLive calls distributes each enqueued
+// LiveRequest (including a single Close sentinel) to whichever run's Get
+// dequeues it, leaving any other run open in Get (though q.Closed() disables
+// reconnects for all of them). Pass a dedicated queue when an independent
+// stream per run is needed.
+//
+// Passing a nil queue uses RunLive's internal request buffer, matching
+// omitting this option. [Runner.Run] ignores this option.
+func WithLiveRequestQueue(q *agent.LiveRequestQueue) RunOption {
+	return func(o *runOptions) {
+		o.liveRequestQueue = q
 	}
 }
 
@@ -999,59 +1025,128 @@ func (r *Runner) runBeforeRunCallback(ctx agent.InvocationContext) (*session.Eve
 // produced into the history.
 var errUserFunctionCall = errors.New("user message cannot contain function calls")
 
-type liveAgent interface {
-	RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
-}
-
 // RunLive runs a live session for the agent, supporting bidirectional streaming.
 type runnerLiveSession struct {
 	sess          agent.LiveSession
 	r             *Runner
 	iCtx          agent.InvocationContext
 	storedSession session.Session
+	recordOnRead  bool
+
+	transferMu      sync.Mutex
+	transferCommits map[string]*transferCommit
+	transferClosed  bool
+}
+
+type transferCommit struct {
+	done chan struct{}
+	ok   bool
+}
+
+func (s *runnerLiveSession) transferCommitLocked(eventID string) *transferCommit {
+	if s.transferCommits == nil {
+		s.transferCommits = make(map[string]*transferCommit)
+	}
+	c, ok := s.transferCommits[eventID]
+	if !ok {
+		c = &transferCommit{done: make(chan struct{})}
+		s.transferCommits[eventID] = c
+		if s.transferClosed {
+			close(c.done)
+		}
+	}
+	return c
+}
+
+func (s *runnerLiveSession) markTransferEventCommitted(eventID string, ok bool) {
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
+	c := s.transferCommitLocked(eventID)
+	select {
+	case <-c.done:
+	default:
+		c.ok = ok
+		close(c.done)
+	}
+}
+
+func (s *runnerLiveSession) waitTransferEventCommitted(ctx context.Context, eventID string) bool {
+	s.transferMu.Lock()
+	c := s.transferCommitLocked(eventID)
+	s.transferMu.Unlock()
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		return false
+	}
+	s.transferMu.Lock()
+	delete(s.transferCommits, eventID)
+	s.transferMu.Unlock()
+	return c.ok
+}
+
+func (s *runnerLiveSession) releaseTransferWaiters() {
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
+	s.transferClosed = true
+	for _, c := range s.transferCommits {
+		select {
+		case <-c.done:
+		default:
+			close(c.done)
+		}
+	}
 }
 
 func (s *runnerLiveSession) Send(req agent.LiveRequest) error {
-	if req.Content != nil && slices.Contains(req.Content.Parts, nil) {
-		// A nil part carries no content, so it is dropped; adk-python rejects
-		// the request instead.
-		content := *req.Content
-		content.Parts = slices.DeleteFunc(slices.Clone(content.Parts), func(p *genai.Part) bool {
-			return p == nil
-		})
-		req.Content = &content
+	if err := s.prepareLiveRequest(&req); err != nil {
+		return err
 	}
-	if len(utils.FunctionCalls(req.Content)) > 0 {
-		return errUserFunctionCall
+	var (
+		recorded bool
+		err      error
+	)
+	if sr, ok := s.sess.(interface {
+		SendAndRecord(agent.LiveRequest) (bool, error)
+	}); ok {
+		recorded, err = sr.SendAndRecord(req)
+	} else {
+		err = s.sess.Send(req)
 	}
-	err := s.sess.Send(req)
 	if err != nil {
 		return err
 	}
-
-	// Save user text content to session history
-	if req.Content != nil && len(req.Content.Parts) > 0 {
-		// Skip function responses - they are handled separately
-		isFunctionResponse := false
-		for _, part := range req.Content.Parts {
-			if part.FunctionResponse != nil {
-				isFunctionResponse = true
-				break
-			}
-		}
-
-		if !isFunctionResponse {
-			event := session.NewEvent(s.iCtx, s.iCtx.InvocationID())
-			event.Author = "user"
-			event.LLMResponse = model.LLMResponse{
-				Content: req.Content,
-			}
-			if err := s.r.sessionService.AppendEvent(s.iCtx, s.storedSession, event); err != nil {
-				return fmt.Errorf("failed to add user event to session: %w", err)
-			}
-		}
+	if s.recordOnRead || recorded {
+		return nil
 	}
+	return s.recordUserContent(req)
+}
 
+func (s *runnerLiveSession) prepareLiveRequest(req *agent.LiveRequest) error {
+	if err := utils.PrepareLiveRequest(req); err != nil {
+		if errors.Is(err, utils.ErrUserFunctionCall) {
+			return errUserFunctionCall
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *runnerLiveSession) prepareAndRecordLiveRequest(req *agent.LiveRequest) error {
+	if err := s.prepareLiveRequest(req); err != nil {
+		return err
+	}
+	return s.recordUserContent(*req)
+}
+
+func (s *runnerLiveSession) recordUserContent(req agent.LiveRequest) error {
+	event := utils.NewLiveUserEvent(s.iCtx, s.iCtx.InvocationID(), req)
+	if event == nil {
+		return nil
+	}
+	if err := s.r.sessionService.AppendEvent(s.iCtx, s.storedSession, event); err != nil {
+		return fmt.Errorf("failed to add user event to session: %w", err)
+	}
 	return nil
 }
 
@@ -1073,10 +1168,23 @@ func (s *closedLiveSession) Close() error {
 // and a stream of events from the agents.
 // Consume the event stream to finish the invocation and its plugin callbacks,
 // including after closing the live session.
-// Closing the session alone does not end or export the invocation span.
+// Closing the session alone leaves the invocation span open until the event
+// stream ends.
+//
+// The run ends when the agent ends it, when Close is called on the returned
+// session, or when ctx is canceled; each of them closes the model connection,
+// cancellation included, even when nobody reads the stream any more. When the
+// stream ends by itself, the run has stopped, except for background streaming
+// tools, which are canceled and waited for at most one second. After Close,
+// the stream ends promptly and Close returns once the run has stopped; Close
+// cancels the run's tools, callbacks and processors first and must never be
+// called from inside one of them. [agent.LiveSession] states what holds when
+// each returns.
+//
+// The after-run callbacks run when the reader stops: at the end of the stream,
+// or when the caller stops reading early. A caller that stops reading the
+// stream early must call Close or cancel ctx to stop the run.
 func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agent.LiveRunConfig, opts ...RunOption) (_ agent.LiveSession, _ iter.Seq2[*session.Event, error], err error) {
-	// Unlike Python's live generator, Go starts callbacks before returning
-	// the session and iterator, so the span must start here too.
 	ctx, span := telemetry.StartInvocationSpan(ctx, r.rootAgent, sessionID)
 	ownedByIterator := false
 	defer func() {
@@ -1103,21 +1211,39 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		return nil, nil, err
 	}
 
-	lAgent, ok := agentToRun.(liveAgent)
-	if !ok {
+	if _, ok := agentToRun.(agent.LiveAgent); !ok {
 		return nil, nil, fmt.Errorf("agent %s does not support Live Run", agentToRun.Name())
 	}
 
 	ctx = parentmap.ToContext(ctx, r.parents)
+	rootQueue := options.liveRequestQueue
+	if rootQueue == nil {
+		rootQueue = agent.LiveRequestQueueFromContext(ctx)
+	}
+	liveSess := &runnerLiveSession{
+		r:             r,
+		storedSession: storedSession,
+		recordOnRead:  rootQueue != nil,
+	}
+	onLiveRequestRead := liveSess.prepareAndRecordLiveRequest
+	var onLiveRequestSend func(agent.LiveRequest) error
+	if !liveSess.recordOnRead {
+		onLiveRequestSend = liveSess.recordUserContent
+	}
+	if cfg.ResponseModalities == nil {
+		cfg.ResponseModalities = []genai.Modality{genai.ModalityAudio}
+	}
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
-		StreamingMode: runconfig.StreamingModeBidi, // Live is always bidirectional streaming
-		Live:          &cfg,
+		StreamingMode:           runconfig.StreamingModeBidi,
+		Live:                    llminternal.CloneLiveRunConfig(&cfg),
+		LiveRequestQueue:        options.liveRequestQueue,
+		RunnerQueueLocked:       options.liveRequestQueue != nil,
+		RunnerManagedLive:       true,
+		OnLiveRequestRead:       onLiveRequestRead,
+		OnLiveRequestSend:       onLiveRequestSend,
+		WaitLiveTransferPersist: liveSess.waitTransferEventCommitted,
 	})
 	ctx = r.withPluginManager(ctx)
-	// Deliberately no compactionctx here: context compaction does not apply to
-	// live runs. A live session streams over a persistent connection instead of
-	// re-sending assembled history each turn, so replacing older events with a
-	// summary would not shrink anything.
 
 	var artifacts agent.Artifacts
 	if r.artifactService != nil {
@@ -1146,11 +1272,9 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		Agent:       agentToRun,
 		UserContent: nil,
 	})
+	liveSess.iCtx = iCtx
 
 	if r.pluginManager != nil {
-		// The reply goes through OnEvent and the run through AfterRun, as on
-		// Run. adk-python runs a live agent through the same
-		// Runner._exec_with_plugin as run_async (runners.py).
 		earlyExitEvent, err := r.runBeforeRunCallback(iCtx)
 		if err != nil {
 			return nil, nil, err
@@ -1166,14 +1290,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		}
 	}
 
-	agentSess, innerIter, err := lAgent.RunLive(iCtx)
+	agentSess, innerIter, err := agent.RunLive(iCtx, agentToRun)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
-		// Close can precede iteration; keep the span open through the
-		// remaining events and AfterRunCallback.
 		var firstErr error
 		defer func() {
 			telemetry.RecordError(span, firstErr)
@@ -1190,9 +1312,19 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		if r.pluginManager != nil {
 			defer r.pluginManager.RunAfterRunCallback(iCtx)
 		}
+		defer liveSess.releaseTransferWaiters()
 
 		var bufferedEvents []*session.Event
 		isTranscribing := false
+		persist := func(c context.Context, ev *session.Event, allowInline bool) (*session.Event, error) {
+			if ev.LLMResponse.Partial || (!allowInline && hasInlineData(ev)) {
+				return ev, nil
+			}
+			if err := r.sessionService.AppendEvent(c, storedSession, ev); err != nil {
+				return nil, fmt.Errorf("failed to add event to session: %w", err)
+			}
+			return utils.WithoutTempState(ev), nil
+		}
 
 		for event, err := range innerIter {
 			if err != nil {
@@ -1216,6 +1348,8 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				return
 			}
 			stampTimestamp(iCtx, event)
+			isTransferEv := event.Actions.TransferToAgent != ""
+			transferEvID := event.ID
 
 			if !event.LLMResponse.Partial {
 				if event.NodeInfo != nil && event.NodeInfo.MessageAsOutput && event.LLMResponse.Content != nil {
@@ -1226,9 +1360,6 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			}
 
 			if r.pluginManager != nil {
-				// Captured before the plugin runs: one that mutates the event in
-				// place has already overwritten this field by the time the callback
-				// returns.
 				record := event.Actions.Compaction
 				modifiedEvent, pluginErr := r.pluginManager.RunOnEventCallback(iCtx, event)
 				if pluginErr != nil {
@@ -1238,11 +1369,39 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 					continue
 				}
 				event = fromPlugin(event, modifiedEvent, record)
-				stampTimestamp(iCtx, event) // a plugin may have rewritten the event in place
+				stampTimestamp(iCtx, event)
 			}
 
-			// Chronological event buffering logic for Live streaming.
-			// Holds back tool calls/responses if they arrive before the transcription finishes.
+			authorChanged := len(bufferedEvents) > 0 && event.Author != "" && bufferedEvents[0].Author != "" && event.Author != bufferedEvents[0].Author
+			if isTransferEv || event.Actions.TransferToAgent != "" || authorChanged {
+				isTranscribing = false
+				type persisted struct {
+					ev  *session.Event
+					err error
+				}
+				out := make([]persisted, 0, len(bufferedEvents)+1)
+				flushOK := true
+				for _, bufferedEvent := range bufferedEvents {
+					ev, err := persist(iCtx, bufferedEvent, true)
+					if err != nil {
+						flushOK = false
+					}
+					out = append(out, persisted{ev, err})
+				}
+				bufferedEvents = nil
+				ev, err := persist(iCtx, event, false)
+				if isTransferEv {
+					liveSess.markTransferEventCommitted(transferEvID, flushOK && err == nil)
+				}
+				out = append(out, persisted{ev, err})
+				for _, p := range out {
+					if !yield(p.ev, p.err) {
+						return
+					}
+				}
+				continue
+			}
+
 			if event.LLMResponse.Partial && (event.LLMResponse.InputTranscription != nil || event.LLMResponse.OutputTranscription != nil) {
 				isTranscribing = true
 			}
@@ -1266,24 +1425,26 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				if event.LLMResponse.InputTranscription != nil || event.LLMResponse.OutputTranscription != nil {
 					isTranscribing = false
 
-					if err := r.sessionService.AppendEvent(iCtx, storedSession, event); err != nil {
-						if !yield(nil, fmt.Errorf("failed to add event to session: %w", err)) {
+					ev, err := persist(iCtx, event, false)
+					if err != nil {
+						if !yield(nil, err) {
 							return
 						}
 						continue
 					}
-					if !yield(event, nil) {
+					if !yield(ev, nil) {
 						return
 					}
 
 					for _, bufferedEvent := range bufferedEvents {
-						if err := r.sessionService.AppendEvent(iCtx, storedSession, bufferedEvent); err != nil {
-							if !yield(nil, fmt.Errorf("failed to add event to session: %w", err)) {
+						bev, berr := persist(iCtx, bufferedEvent, true)
+						if berr != nil {
+							if !yield(nil, berr) {
 								return
 							}
 							continue
 						}
-						if !yield(bufferedEvent, nil) {
+						if !yield(bev, nil) {
 							return
 						}
 					}
@@ -1292,47 +1453,37 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 			}
 
-			if !event.LLMResponse.Partial && !hasInlineData(event) {
-				if err := r.sessionService.AppendEvent(iCtx, storedSession, event); err != nil {
-					if !yield(nil, fmt.Errorf("failed to add event to session: %w", err)) {
-						return
-					}
-					continue
-				}
-			}
-
-			if !yield(event, nil) {
-				return
-			}
-		}
-
-		// innerIter has returned; every downstream stop above returns from wrappedIter.
-		// Live agents reach here when their session closes, including on cancellation.
-		// Python persists live events as they arrive; Go buffers them during transcription.
-		// Detach cancellation so session teardown can still persist that buffer.
-		// Match the mid-stream flush's persistence policy for buffered tool events,
-		// including those carrying inline data.
-		flushCtx := context.WithoutCancel(iCtx)
-		for _, bufferedEvent := range bufferedEvents {
-			if err := r.sessionService.AppendEvent(flushCtx, storedSession, bufferedEvent); err != nil {
-				if !yield(nil, fmt.Errorf("failed to add event to session: %w", err)) {
+			ev, err := persist(iCtx, event, false)
+			if err != nil {
+				if !yield(nil, err) {
 					return
 				}
 				continue
 			}
-			if !yield(bufferedEvent, nil) {
+
+			if !yield(ev, nil) {
+				return
+			}
+		}
+
+		flushCtx := context.WithoutCancel(iCtx)
+		for _, bufferedEvent := range bufferedEvents {
+			bev, berr := persist(flushCtx, bufferedEvent, true)
+			if berr != nil {
+				if !yield(nil, berr) {
+					return
+				}
+				continue
+			}
+			if !yield(bev, nil) {
 				return
 			}
 		}
 	}
 
 	ownedByIterator = true
-	return &runnerLiveSession{
-		sess:          agentSess,
-		r:             r,
-		iCtx:          iCtx,
-		storedSession: storedSession,
-	}, wrappedIter, nil
+	liveSess.sess = agentSess
+	return liveSess, wrappedIter, nil
 }
 
 func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session.Session, msg *genai.Content, saveInputBlobsAsArtifacts bool, pluginManager *plugininternal.PluginManager, stateDelta map[string]any) (agent.Context, *session.Event, error) {

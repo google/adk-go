@@ -16,6 +16,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -216,4 +217,107 @@ func TestTrackedArtifacts_SaveDelta(t *testing.T) {
 			}
 		})
 	}
+}
+
+type metadataSavingArtifacts struct {
+	saveOnlyArtifacts
+	saveWithMetadata func(context.Context, string, *genai.Part, map[string]any) (*artifact.SaveResponse, error)
+}
+
+func (a metadataSavingArtifacts) SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	return a.saveWithMetadata(ctx, name, data, customMetadata)
+}
+
+func TestTrackedArtifacts_SaveWithMetadata(t *testing.T) {
+	wantMeta := map[string]any{
+		"formatVersion": 1,
+		"type":          "video_frame_sequence",
+	}
+
+	t.Run("forwards custom metadata and records delta", func(t *testing.T) {
+		var gotMeta map[string]any
+		saveCalled := false
+		backend := metadataSavingArtifacts{
+			saveOnlyArtifacts: saveOnlyArtifacts{
+				save: func(context.Context, string, *genai.Part) (*artifact.SaveResponse, error) {
+					saveCalled = true
+					return &artifact.SaveResponse{Version: 99}, nil
+				},
+			},
+			saveWithMetadata: func(_ context.Context, _ string, _ *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+				gotMeta = customMetadata
+				return &artifact.SaveResponse{Version: 3}, nil
+			},
+		}
+		actions := &session.EventActions{}
+		tracked := newTrackedArtifacts(backend, actions)
+		saver, ok := tracked.(artifactMetadataSaver)
+		if !ok {
+			t.Fatalf("trackedArtifacts %T does not implement SaveWithMetadata", tracked)
+		}
+
+		resp, err := saver.SaveWithMetadata(t.Context(), "frames.zip", genai.NewPartFromBytes([]byte("zip"), "application/zip"), wantMeta)
+		if err != nil {
+			t.Fatalf("SaveWithMetadata failed: %v", err)
+		}
+		if saveCalled {
+			t.Error("fallback Save was called instead of SaveWithMetadata")
+		}
+		if resp.Version != 3 {
+			t.Errorf("SaveWithMetadata version = %d, want 3", resp.Version)
+		}
+		if diff := cmp.Diff(wantMeta, gotMeta); diff != "" {
+			t.Errorf("forwarded customMetadata mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(map[string]int64{"frames.zip": 3}, actions.ArtifactDelta); diff != "" {
+			t.Errorf("ArtifactDelta mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("falls back to Save and records delta when inner lacks SaveWithMetadata", func(t *testing.T) {
+		saveCalled := false
+		backend := saveOnlyArtifacts{
+			save: func(context.Context, string, *genai.Part) (*artifact.SaveResponse, error) {
+				saveCalled = true
+				return &artifact.SaveResponse{Version: 2}, nil
+			},
+		}
+		actions := &session.EventActions{}
+		tracked := newTrackedArtifacts(backend, actions)
+		saver := tracked.(artifactMetadataSaver)
+
+		resp, err := saver.SaveWithMetadata(t.Context(), "frames.zip", genai.NewPartFromBytes([]byte("zip"), "application/zip"), wantMeta)
+		if err != nil {
+			t.Fatalf("SaveWithMetadata failed: %v", err)
+		}
+		if !saveCalled {
+			t.Error("expected fallback Save to be called")
+		}
+		if resp.Version != 2 {
+			t.Errorf("SaveWithMetadata version = %d, want 2", resp.Version)
+		}
+		if diff := cmp.Diff(map[string]int64{"frames.zip": 2}, actions.ArtifactDelta); diff != "" {
+			t.Errorf("ArtifactDelta mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("does not record delta on error", func(t *testing.T) {
+		wantErr := errors.New("save failed")
+		backend := metadataSavingArtifacts{
+			saveWithMetadata: func(context.Context, string, *genai.Part, map[string]any) (*artifact.SaveResponse, error) {
+				return nil, wantErr
+			},
+		}
+		actions := &session.EventActions{}
+		tracked := newTrackedArtifacts(backend, actions)
+		saver := tracked.(artifactMetadataSaver)
+
+		_, err := saver.SaveWithMetadata(t.Context(), "frames.zip", genai.NewPartFromBytes([]byte("zip"), "application/zip"), wantMeta)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("SaveWithMetadata err = %v, want %v", err, wantErr)
+		}
+		if len(actions.ArtifactDelta) != 0 {
+			t.Errorf("ArtifactDelta = %v, want empty on save error", actions.ArtifactDelta)
+		}
+	})
 }

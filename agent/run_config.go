@@ -39,6 +39,14 @@ const (
 type RunConfig struct {
 	// StreamingMode defines the streaming mode for an agent.
 	StreamingMode StreamingMode
+	// Live holds live-session configuration when an agent runs live directly
+	// from an [InvocationContext] via [RunLive] (outside runner.Runner.RunLive).
+	// When RunConfig is non-nil and Live is nil, a direct live run uses the
+	// default [LiveRunConfig] (&LiveRunConfig{}). Nil RunConfig on a direct
+	// live run causes an LLM agent's live flow to return an error.
+	//
+	// Safe for concurrent read use; ADK clones Live sub-configs before use.
+	Live *LiveRunConfig
 	// If true, ADK runner will save each part of the user input that is a blob
 	// (e.g., images, files) as an artifact.
 	SaveInputBlobsAsArtifacts bool

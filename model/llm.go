@@ -93,6 +93,19 @@ type LLMRequest struct {
 	Contents []*genai.Content
 	Config   *genai.GenerateContentConfig
 
+	// LiveConnectConfig holds the live session settings of a request of a
+	// live run (RunLive): the response modalities, speech, transcription and
+	// other live settings of the run, and the sampling values of Config
+	// (temperature, top-p, top-k, maximum output tokens, seed, media
+	// resolution). The flow sets it while it prepares the request, so request
+	// processors that run after that and the tools' ProcessRequest see it and
+	// may edit it. The live connection opens with this config after the flow
+	// adds Config's system instruction and tools, Config's safety settings
+	// when none are set, and each sampling value that is still unset. It is nil
+	// on requests of non-live runs, and on requests no LLM agent's flow
+	// prepared.
+	LiveConnectConfig *genai.LiveConnectConfig
+
 	Tools map[string]any `json:"-"`
 
 	// CacheConfig turns on context caching for this request when non-nil. The
@@ -136,12 +149,50 @@ type LLMResponse struct {
 	TurnComplete bool `json:"turnComplete,omitempty"`
 	// Flag indicating that LLM was interrupted when generating the content.
 	// Usually it is due to user interruption during a bidi streaming.
-	Interrupted             bool               `json:"interrupted,omitempty"`
-	SessionResumptionHandle string             `json:"sessionResumptionHandle,omitempty"`
-	ErrorCode               string             `json:"errorCode,omitempty"`
-	ErrorMessage            string             `json:"errorMessage,omitempty"`
-	FinishReason            genai.FinishReason `json:"finishReason,omitempty"`
-	AvgLogprobs             float64            `json:"avgLogprobs,omitempty"`
+	Interrupted             bool   `json:"interrupted,omitempty"`
+	SessionResumptionHandle string `json:"sessionResumptionHandle,omitempty"`
+	// LiveSessionID is the identifier the Live API gave the connection that
+	// produced this response. It is opaque: compare it for equality, never
+	// parse it. The empty string means the response came from no live
+	// connection, or from a connection the server gave no identifier.
+	//
+	// In a live run, every response a live connection returns carries the
+	// connection's identifier, and so does the model event built from it,
+	// except an event for an input or output transcription, a session
+	// resumption update, or a voice activity signal that has no content and
+	// neither a turn-complete nor an interrupted signal, which carries none.
+	// After a reconnection, responses carry the identifier of the new
+	// connection.
+	//
+	// The function response event built for the function calls of a live
+	// model event carries that model event's identifier, whether it answers
+	// one call or merges the responses of several, and carries "" when the
+	// model event has none. A run without a live connection builds its
+	// function response events without one, whatever the model returned.
+	//
+	// The in-memory and database session services and the REST event keep
+	// the field. The Vertex AI session service keeps it in the event's
+	// raw_event, since its SessionEvent has no column for it.
+	LiveSessionID string `json:"liveSessionId,omitempty"`
+	// GoAway is the server signal warning that the current live connection will
+	// soon be terminated. Live flows intercept it to reconnect proactively and
+	// do not yield it as a session event.
+	//
+	// A nil value means the response carried no GoAway signal. It is safe for
+	// concurrent readers once the response is constructed; callers and plugins
+	// must treat the pointed-to struct as immutable.
+	GoAway *genai.LiveServerGoAway `json:"goAway,omitempty"`
+	// VoiceActivity is the server-detected user voice activity signal (such as
+	// speech start or end) emitted on a live connection.
+	//
+	// A nil value means the response carried no voice activity signal. Callers,
+	// plugins, and response processors must treat the pointed-to struct as
+	// immutable once constructed. Safe for concurrent readers once constructed.
+	VoiceActivity *genai.VoiceActivity `json:"voiceActivity,omitempty"`
+	ErrorCode     string               `json:"errorCode,omitempty"`
+	ErrorMessage  string               `json:"errorMessage,omitempty"`
+	FinishReason  genai.FinishReason   `json:"finishReason,omitempty"`
+	AvgLogprobs   float64              `json:"avgLogprobs,omitempty"`
 	// CacheMetadata is the context cache state of the request that produced
 	// this response, set when the request had a CacheConfig. Only complete
 	// responses carry it, not partial streaming chunks.
