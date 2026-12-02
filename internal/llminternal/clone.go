@@ -80,11 +80,11 @@ func (policy opaqueCopyPolicy) deepCopy(src, dst reflect.Value, depth int) error
 			dst.Set(src)
 			return nil
 		}
+		if err := checkStructCopy(t); err != nil {
+			return err
+		}
 		dst.Set(src)
 		for i := range src.NumField() {
-			if !t.Field(i).IsExported() {
-				return fmt.Errorf("%w %q in type %v", errCloneUnexported, t.Field(i).Name, t)
-			}
 			field := dst.Field(i)
 			if !assignedKind(field.Kind()) || depth == maxCloneDepth {
 				if err := policy.deepCopy(src.Field(i), field, depth+1); err != nil {
@@ -178,6 +178,25 @@ func (policy opaqueCopyPolicy) deepCopy(src, dst reflect.Value, depth int) error
 		dst.Set(newPtr)
 	default:
 		dst.Set(src)
+	}
+	return nil
+}
+
+// checkStructCopy checks fields stored inline before Set can read private state.
+func checkStructCopy(t reflect.Type) error {
+	for t.Kind() == reflect.Array && t.Len() > 0 {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct || t == reflect.TypeFor[time.Time]() {
+		return nil
+	}
+	for field := range t.Fields() {
+		if !field.IsExported() {
+			return fmt.Errorf("%w %q in type %v", errCloneUnexported, field.Name, t)
+		}
+		if err := checkStructCopy(field.Type); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -244,6 +245,53 @@ func TestCloneRecursionLimit(t *testing.T) {
 			}
 			if got != nil {
 				t.Fatal("clone() returned partial result")
+			}
+		})
+	}
+}
+
+func TestContentsCloneDoesNotReadOpaqueToolResult(t *testing.T) {
+	type job struct {
+		mu     sync.Mutex
+		status int
+	}
+	direct := &job{}
+	inStruct := &struct{ Job job }{}
+	inArray := &struct{ Jobs [1]job }{}
+	for _, tt := range []struct {
+		name    string
+		payload any
+		job     *job
+	}{
+		{name: "direct", payload: direct, job: direct},
+		{name: "struct field", payload: inStruct, job: &inStruct.Job},
+		{name: "array field", payload: inArray, job: &inArray.Jobs[0]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			call := genai.NewContentFromFunctionCall("lookup", nil, "model")
+			response := genai.NewContentFromFunctionResponse("lookup", map[string]any{"result": tt.payload}, "user")
+			call.Parts[0].FunctionCall.ID = "call-1"
+			response.Parts[0].FunctionResponse.ID = "call-1"
+			events := []*session.Event{
+				{Author: "agent", LLMResponse: model.LLMResponse{Content: call}},
+				{Author: "agent", LLMResponse: model.LLMResponse{Content: response}},
+			}
+			start, done := make(chan struct{}), make(chan struct{})
+			go func() {
+				<-start
+				tt.job.mu.Lock()
+				tt.job.status = 1
+				tt.job.mu.Unlock()
+				close(done)
+			}()
+			close(start)
+			contents, err := buildContentsDefault("agent", "", "", events, false, nil)
+			<-done
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(contents) != len(events) || contents[1].Parts[0].FunctionResponse.Response["result"] != tt.payload {
+				t.Fatal("history did not retain the original opaque tool result")
 			}
 		})
 	}
