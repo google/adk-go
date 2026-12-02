@@ -15,6 +15,7 @@
 package mcptoolset_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -36,11 +37,14 @@ import (
 )
 
 // forbiddingServer serves the weather tool, except that it answers with
-// status, contentType and body while forbid returns true for a request.
+// status, contentType and body while forbid returns true for a request, and
+// with 404 for the session expired names.
 type forbiddingServer struct {
 	mcp         http.Handler
 	mu          sync.Mutex
 	forbid      func(*http.Request) bool
+	expired     string
+	lastSession string
 	status      int
 	contentType string
 	body        string
@@ -63,9 +67,17 @@ func newForbiddingServer(t *testing.T, status int, contentType, body string) (*f
 }
 
 func (s *forbiddingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sid := r.Header.Get("Mcp-Session-Id")
 	s.mu.Lock()
-	forbid := s.forbid
+	forbid, expired := s.forbid, s.expired
+	if sid != "" {
+		s.lastSession = sid
+	}
 	s.mu.Unlock()
+	if sid != "" && sid == expired {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
 	if forbid != nil && forbid(r) {
 		w.Header().Set("Content-Type", s.contentType)
 		w.WriteHeader(s.status)
@@ -84,7 +96,22 @@ func (s *forbiddingServer) setForbid(f func(*http.Request) bool) {
 	s.forbid = f
 }
 
+// expire makes the server answer the last session it saw with 404, and
+// returns that session's ID.
+func (s *forbiddingServer) expire() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expired = s.lastSession
+	return s.expired
+}
+
 func isPOST(r *http.Request) bool { return r.Method == http.MethodPost }
+
+func isToolCall(r *http.Request) bool {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return bytes.Contains(body, []byte(`"tools/call"`))
+}
 
 func weatherTool(t *testing.T, cfg mcptoolset.Config) (toolinternal.FunctionTool, agent.Context) {
 	t.Helper()
@@ -327,3 +354,39 @@ func TestForbiddenNilResponse(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestForbiddenReconnect(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url + "?key=SECRET"})
+	s.expire()
+	s.setForbid(isPOST)
+	_, err := weather.Run(ctx, map[string]any{"city": "Paris"})
+	if want := "HTTP 403 Forbidden: denied by policy)"; err == nil || !strings.HasSuffix(err.Error(), want) {
+		t.Errorf("Run() error = %v, want it to end with %q", err, want)
+	}
+	if err != nil && strings.Contains(err.Error(), "SECRET") {
+		t.Errorf("Run() error = %v, want no endpoint query", err)
+	}
+}
+
+func TestForbiddenAfterReconnect(t *testing.T) {
+	s, url := newForbiddingServer(t, http.StatusForbidden, "text/plain", "denied by policy")
+	weather, ctx := weatherTool(t, mcptoolset.Config{Endpoint: url})
+	// The server refuses the session the client reconnects with, from its
+	// first tools/call on.
+	old := s.expire()
+	var refused atomic.Value
+	s.setForbid(func(r *http.Request) bool {
+		sid := r.Header.Get("Mcp-Session-Id")
+		if sid != "" && sid != old && isToolCall(r) {
+			refused.CompareAndSwap(nil, sid)
+		}
+		return sid != "" && sid == refused.Load()
+	})
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err == nil {
+		t.Fatal("Run() error = nil, want the refusal")
+	}
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err != nil {
+		t.Errorf("Run() after refusal error = %v, want a new session", err)
+	}
+}

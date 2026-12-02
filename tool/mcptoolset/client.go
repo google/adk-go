@@ -203,9 +203,12 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 		if refreshErr != nil {
 			// refreshErr is formatted, not wrapped, so the exit above cannot
 			// reach into it.
-			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, redactRedirectTarget(refreshErr))
+			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, stripStatusURL(redactRedirectTarget(refreshErr)))
 		}
 		result, err = fn(session)
+		if _, ok := errors.AsType[*statusError](err); ok {
+			c.drop(ctx, session)
+		}
 		return result, true, err
 	}
 	return result, false, err
