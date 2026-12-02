@@ -1153,8 +1153,10 @@ func cloneEvent(e *session.Event) *session.Event {
 	return newEvent
 }
 
-// copyContent isolates content using the same depth limit as clone. Common
-// text and media parts are copied without reflection.
+// copyContent isolates content using the same depth limit as clone. If a value
+// held in an interface cannot be copied because of unexported fields, it keeps
+// its original Go type and may still share references with the source.
+// Common text and media parts are copied without reflection.
 func copyContent(c *genai.Content) (*genai.Content, error) {
 	if c == nil {
 		return nil, nil
@@ -1182,7 +1184,7 @@ func copyPart(p *genai.Part, depth int) (*genai.Part, error) {
 		p.CodeExecutionResult != nil || p.ExecutableCode != nil || p.VideoMetadata != nil ||
 		p.ToolCall != nil || p.ToolResponse != nil || p.PartMetadata != nil ||
 		p.AudioTranscription != nil || p.SpeechMetadata != nil {
-		return cloneAtDepth(p, depth)
+		return cloneAtDepth(p, depth, preserveOpaqueValues)
 	}
 	// TestCopyPartCoversEveryField catches reference fields added to genai.Part
 	// that need a copy here or the recursive path above.

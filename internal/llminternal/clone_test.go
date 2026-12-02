@@ -422,7 +422,7 @@ func TestDeepCopyDepthBoundary(t *testing.T) {
 			for _, depth := range []int{1023, 1024} {
 				src := reflect.ValueOf(tc.value)
 				dst := reflect.New(src.Type()).Elem()
-				err := deepCopy(src, dst, depth)
+				err := snapshotOpaqueValues.deepCopy(src, dst, depth)
 				if tc.children && depth == 1024 {
 					if !errors.Is(err, errCloneDepth) {
 						t.Fatalf("copy at depth %d did not reject children beyond the limit", depth)

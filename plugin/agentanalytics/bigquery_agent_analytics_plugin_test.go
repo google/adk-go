@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -5176,6 +5177,67 @@ func (m *callbackTestLLM) Name() string { return m.name }
 
 func (m *callbackTestLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return m.gen(ctx, req, stream)
+}
+
+func TestPlugin_LLMRequestRedactsOpaqueToolResult(t *testing.T) {
+	runInParallel(t)
+	p, requests, _ := setupTestPluginWithConfig(t, nil)
+	lookupTool, err := functiontool.New(functiontool.Config{
+		Name: "lookup", Description: "Looks up a value",
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		return nil, errors.New("expected BeforeTool to supply the result")
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+	llm := &scriptedLLM{responses: []*model.LLMResponse{
+		{Content: genai.NewContentFromParts([]*genai.Part{
+			genai.NewPartFromFunctionCall("lookup", nil),
+		}, genai.RoleModel)},
+		{Content: textContent("model", "done"), TurnComplete: true},
+	}}
+	bot, err := llmagent.New(llmagent.Config{
+		Name:  "bot",
+		Model: llm,
+		Tools: []tool.Tool{lookupTool},
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{
+			func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+				// A username alone exercises type-based redaction without credentials.
+				return map[string]any{"result": url.User("fixture")}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	r := newTestRunner(t, bot, p)
+	for _, err := range r.Run(t.Context(), "u1", "s1", textContent("user", "look up a value"), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run: %v", err)
+		}
+	}
+	rows := rowsOfType(collectRows(t, requests, untilInvocationEnd), EventLLMRequest)
+	if len(rows) != 2 {
+		t.Fatalf("got %d LLM_REQUEST rows, want 2", len(rows))
+	}
+	parts, _ := rows[1][columnContentParts].([]map[string]any)
+	for _, part := range parts {
+		raw, _ := part["part_attributes"].(string)
+		if raw == "" {
+			continue
+		}
+		var attrs map[string]any
+		if err := json.Unmarshal([]byte(raw), &attrs); err != nil {
+			t.Fatal("invalid JSON in part_attributes")
+		}
+		if got, ok := lookup(attrs, "function_response", "response", "result"); ok {
+			if got != redactedValue {
+				t.Error("LLM_REQUEST did not redact the tool result")
+			}
+			return
+		}
+	}
+	t.Error("LLM_REQUEST is missing the tool result")
 }
 
 func TestPlugin_ToolResultIsError(t *testing.T) {

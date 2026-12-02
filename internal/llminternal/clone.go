@@ -29,14 +29,21 @@ import (
 // are retained as-is. Values that cannot be copied or exceed the reflection
 // recursion limit return an error.
 func clone[M any](src M) (M, error) {
-	return cloneAtDepth(src, 0)
+	return cloneAtDepth(src, 0, snapshotOpaqueValues)
 }
 
-func cloneAtDepth[M any](src M, depth int) (M, error) {
+type opaqueCopyPolicy uint8
+
+const (
+	snapshotOpaqueValues opaqueCopyPolicy = iota
+	preserveOpaqueValues
+)
+
+func cloneAtDepth[M any](src M, depth int, policy opaqueCopyPolicy) (M, error) {
 	var dst M
 	// Agent requests copy more deeply than adk-python to isolate callback edits
 	// to nested configuration and history payloads.
-	if err := deepCopy(reflect.ValueOf(&src).Elem(), reflect.ValueOf(&dst).Elem(), depth); err != nil {
+	if err := policy.deepCopy(reflect.ValueOf(&src).Elem(), reflect.ValueOf(&dst).Elem(), depth); err != nil {
 		var zero M
 		return zero, err
 	}
@@ -61,7 +68,7 @@ func (e *cloneJSONError) Error() string {
 
 func (e *cloneJSONError) Unwrap() error { return e.err }
 
-func deepCopy(src, dst reflect.Value, depth int) error {
+func (policy opaqueCopyPolicy) deepCopy(src, dst reflect.Value, depth int) error {
 	if depth > maxCloneDepth {
 		return fmt.Errorf("%w: limit %d (cyclic or excessively nested value)", errCloneDepth, maxCloneDepth)
 	}
@@ -80,7 +87,7 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			}
 			field := dst.Field(i)
 			if !assignedKind(field.Kind()) || depth == maxCloneDepth {
-				if err := deepCopy(src.Field(i), field, depth+1); err != nil {
+				if err := policy.deepCopy(src.Field(i), field, depth+1); err != nil {
 					return err
 				}
 			}
@@ -90,8 +97,16 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			return nil
 		}
 		valueCopy := reflect.New(src.Elem().Type()).Elem()
-		if err := deepCopy(src.Elem(), valueCopy, depth+1); err != nil {
-			if !errors.Is(err, errCloneUnexported) || src.Type().NumMethod() != 0 {
+		if err := policy.deepCopy(src.Elem(), valueCopy, depth+1); err != nil {
+			if !errors.Is(err, errCloneUnexported) {
+				return err
+			}
+			if policy == preserveOpaqueValues {
+				// Analytics relies on the original Go type to redact history values.
+				dst.Set(src)
+				return nil
+			}
+			if src.Type().NumMethod() != 0 {
 				return err
 			}
 			// JSON preserves opaque payloads (including custom marshalers) without
@@ -115,7 +130,7 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			return nil
 		}
 		for i := range src.Len() {
-			if err := deepCopy(src.Index(i), dst.Index(i), depth+1); err != nil {
+			if err := policy.deepCopy(src.Index(i), dst.Index(i), depth+1); err != nil {
 				return err
 			}
 		}
@@ -132,7 +147,7 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 		for it := src.MapRange(); it.Next(); {
 			if deepKey {
 				key.SetZero()
-				if err := deepCopy(it.Key(), key, depth+1); err != nil {
+				if err := policy.deepCopy(it.Key(), key, depth+1); err != nil {
 					return err
 				}
 			} else {
@@ -143,7 +158,7 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			}
 			if deepVal {
 				val.SetZero()
-				if err := deepCopy(it.Value(), val, depth+1); err != nil {
+				if err := policy.deepCopy(it.Value(), val, depth+1); err != nil {
 					return err
 				}
 			} else {
@@ -157,7 +172,7 @@ func deepCopy(src, dst reflect.Value, depth int) error {
 			return nil
 		}
 		newPtr := reflect.New(src.Elem().Type())
-		if err := deepCopy(src.Elem(), newPtr.Elem(), depth+1); err != nil {
+		if err := policy.deepCopy(src.Elem(), newPtr.Elem(), depth+1); err != nil {
 			return err
 		}
 		dst.Set(newPtr)
