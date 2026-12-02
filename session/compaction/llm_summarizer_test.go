@@ -1155,6 +1155,66 @@ func TestLLMSummarizerTranscriptBudgetIncludesEscaping(t *testing.T) {
 	})
 }
 
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerDisappears(t *testing.T) {
+	t.Parallel()
+
+	const short = "abcdefgh"
+	const toolName = "fetch_large_search_results_for_compaction"
+	const budget = 108
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, short),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName, Args: map[string]any{"q": strings.Repeat("x", 90)}},
+		}),
+	}
+
+	// The estimated cap is 15. Its midpoint, 7, is too large, but cap 8
+	// drops the short text's marker and is the only cap that fits.
+	want := "user: " + short + "\nuser called tool: " + toolName + "({q: xxxx... [truncated 87 chars])"
+	s := &LLMSummarizer{}
+	if got := utf8.RuneCountInString(s.formatEvents(events, len(short)-1)); got <= budget {
+		t.Fatalf("fixture at cap %d renders %d characters, want more than %d", len(short)-1, got, budget)
+	}
+	if got := utf8.RuneCountInString(want); got != budget {
+		t.Fatalf("expected transcript has %d characters, want %d", got, budget)
+	}
+
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:              &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:     ConversationHistoryPlaceholder,
+		MaxTranscriptChars: budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerLosesDigit(t *testing.T) {
+	t.Parallel()
+
+	const toolName = "describe_current_results_without_arguments"
+	const budget = 94
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, "\r\n"+strings.Repeat("x", 9)),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName},
+		}),
+	}
+
+	// At caps 1 and 2, both CR and CRLF escape to the same text. Cap 2
+	// fits because its marker says "9", which is one character shorter.
+	want := `user: \n... [truncated 9 chars]` + "\nuser called tool: " + toolName + "()"
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:      ConversationHistoryPlaceholder,
+		MaxToolContentChars: 8,
+		MaxTranscriptChars:  budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestLLMSummarizerPreservesTranscriptAlreadyWithinBudget(t *testing.T) {
 	t.Parallel()
 
