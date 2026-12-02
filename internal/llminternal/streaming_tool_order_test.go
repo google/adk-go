@@ -387,8 +387,23 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 
 	// Fire user text for the whole window in which the tool runs and its
 	// response is named, handed to the sender and written.
+	//
+	// The writers are stopped by a defer, so they end with this function
+	// however it ends. On the path that matters, the model's reply arriving,
+	// the function returns from inside the select below; a cleanup that ran
+	// only after it left all four writers running, and they sent as fast as
+	// they could for the rest of the binary's life. Eight runs leaked
+	// thirty-two goroutines, and TestStreamingResponseAggregatorDoesNotRecopyText
+	// reads TotalAlloc for the whole process, so it measured their bytes as
+	// its own and failed. Every send builds its own Content, because the
+	// sender names the pending response by pointer and a shared payload would
+	// let a user write pass for the response and open the gate under test.
 	var writes sync.WaitGroup
 	stop := make(chan struct{})
+	defer func() {
+		close(stop)
+		writes.Wait()
+	}()
 	for range 4 {
 		writes.Go(func() {
 			for {
@@ -424,10 +439,6 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 			}
 		}
 	case <-time.After(3 * time.Second):
-		close(stop)
-		writes.Wait()
 		t.Fatal("RunLive never delivered the model's reply: the pending report was lost to a concurrent user write")
 	}
-	close(stop)
-	writes.Wait()
 }
