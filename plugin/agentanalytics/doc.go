@@ -136,13 +136,15 @@
 // Some columns record what ADK Go reports to the plugin, so upgrading
 // google.golang.org/adk/v2 can change them without a release of this module:
 // trace_id, and the parent_span_id of invocation rows, follow the
-// OpenTelemetry spans that the ADK Go runner opens, which change after v2.8.0
-// (#1898, released in v2.9.0; see the invocation parent_span_id difference
-// below). When upgrading google.golang.org/adk/v2 past v2.8.0 with tracing
-// configured, SQL queries that filter on parent_span_id IS NULL must account
-// for runner-opened invocation spans: invoke_workflow on top-level
-// workflowagent.New and RunLive runs in the default schema, and invocation on
-// legacy-schema runs.
+// OpenTelemetry spans that the ADK Go runner opens (see the invocation
+// parent_span_id difference below). This module requires
+// google.golang.org/adk/v2 v2.9.0+ (#1898), where an OpenTelemetry-configured
+// runner opens a span before plugin callbacks in both Runner.Run and
+// Runner.RunLive: invoke_workflow on top-level runs in the default schema, and
+// invocation on every run in the legacy telemetry schema. With tracing
+// configured (including when upgrading from pre-v2.9.0 ADK Go), SQL queries
+// that filter on parent_span_id IS NULL must account for those runner-opened
+// spans (and any enclosing caller span).
 //
 // One exception to the event bullet above: [EventAgentError] and
 // [EventInvocationError] rows are inferred until this plugin uses plugin-level
