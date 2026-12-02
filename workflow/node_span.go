@@ -53,18 +53,22 @@ func startNodeSpan(ctx agent.Context, n Node) (nodeSpan, agent.Context) {
 	return nodeSpan{span: span}, ctx.WithAgentContext(spanCtx)
 }
 
-// recordPanic records err — a recovered panic's value and stack — on the
-// node's own span, or on a short dedicated node_panic span when the
-// node's own span is a no-op. The run error for a panic is generic, so
-// this record is the only place an operator can read the panic detail;
-// it must land on a span that is exported under every supported
-// telemetry configuration, without flipping the status of a span the
-// attempt does not own.
-func (s nodeSpan) recordPanic(err error) {
+// recordPanic records a recovered panic on the node's own span, or on a
+// short dedicated node_panic span when the node's own span is a no-op.
+// err is the generic error the panic is reported as, and panicErr the
+// error carrying the panic value and the stack. The span is marked
+// failed with err under every telemetry configuration; panicErr goes
+// through telemetry.RecordPanic, so it is recorded only when content
+// capture on spans is enabled, because the panic value may be user data.
+// The record must land on a span that is exported under every supported
+// configuration, without flipping the status of a span the attempt does
+// not own.
+func (s nodeSpan) recordPanic(err, panicErr error) {
 	if s.panicCtx != nil {
-		telemetry.RecordPanicSpan(s.panicCtx, err)
+		telemetry.RecordPanicSpan(s.panicCtx, err, panicErr)
 		return
 	}
+	telemetry.RecordPanic(s.span, panicErr)
 	telemetry.RecordError(s.span, err)
 }
 

@@ -465,11 +465,11 @@ func runNode(
 	defer func() {
 		if r := recover(); r != nil {
 			// The panic value can carry anything the node held, and the run
-			// error can reach REST clients and models: keep the value and the
-			// stack on a span (the node's own, or the enclosing one when the
-			// node's span is a no-op), send a generic error out.
-			span.recordPanic(fmt.Errorf("node %q panicked: %v\nstack: %s", name, r, debug.Stack()))
+			// error can reach REST clients and models: send a generic error
+			// out, and leave the value and the stack to recordPanic, which
+			// records them on a span only when content capture allows it.
 			completion.err = fmt.Errorf("node %q panicked", name)
+			span.recordPanic(completion.err, fmt.Errorf("node %q panicked: %v\nstack: %s", name, r, debug.Stack()))
 			completion.inventory = failureInventory{}
 			out <- completion
 			return

@@ -174,16 +174,20 @@ func startInvokeNodeSpan(ctx context.Context, ictx InvocationContext, n Workflow
 	))
 }
 
-// RecordPanicSpan opens a short dedicated node_panic span carrying a
-// recovered panic's value and stack, and ends it immediately. The span
-// already on ctx is not a safe place for the record: it can be a no-op
-// (a direct Run with a plain context, or a root the legacy schema opens
-// no invoke_workflow span for), and when it is real it outlives the
+// RecordPanicSpan opens a short dedicated node_panic span for a recovered
+// panic, and ends it immediately. err is the generic error the panic is
+// reported as, and panicErr the error carrying the panic value and the
+// stack: the span is marked failed with err, and panicErr is recorded
+// through RecordPanic, so only when content capture on spans is enabled.
+// The span already on ctx is not a safe place for the record: it can be a
+// no-op (a direct Run with a plain context, or a root the legacy schema
+// opens no invoke_workflow span for), and when it is real it outlives the
 // failed attempt, so an Error status there would mark a later-successful
 // run failed. A fresh child span — a root span when ctx carries none —
 // is exported under every supported configuration and owns its status.
-func RecordPanicSpan(ctx context.Context, err error) {
+func RecordPanicSpan(ctx context.Context, err, panicErr error) {
 	_, span := tracer().Start(ctx, "node_panic")
+	RecordPanic(span, panicErr)
 	RecordError(span, err)
 	span.End()
 }

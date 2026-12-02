@@ -19,9 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime/debug"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -119,15 +119,20 @@ func (n *ToolNode) runTool(toolCtx agent.Context, input any) (any, error) {
 		return nil, fmt.Errorf("converting input for tool %q: %w", n.tool.Name(), err)
 	}
 
-	output, err := runnable.Run(toolCtx, toolInput)
+	output, err := n.runRecovered(runnable, toolCtx, toolInput)
 	if err != nil {
 		if panicErr, ok := errors.AsType[*toolinternal.PanicError](err); ok {
 			// A recovered panic's text carries the panic value and the
 			// goroutine stack, and a workflow run error can reach REST
-			// clients and models. Keep the detail on the active span and
-			// surface a generic failure, as a function response would.
-			telemetry.RecordError(trace.SpanFromContext(toolCtx), err)
-			return nil, &toolPanicError{toolName: n.tool.Name(), panicErr: panicErr}
+			// clients and models. Surface a generic failure, as a function
+			// response would, and record the panic on a node_panic span of
+			// its own: the span on toolCtx is the node's invoke_node span,
+			// which the runner already marks failed with the returned error,
+			// or, for an EmitsOwnSpan node, an enclosing span the attempt
+			// does not own or a no-op.
+			runErr := &toolPanicError{toolName: n.tool.Name(), panicErr: panicErr.Redacted()}
+			telemetry.RecordPanicSpan(toolCtx, runErr, err)
+			return nil, runErr
 		}
 		return nil, fmt.Errorf("tool %q execution failed: %w", n.tool.Name(), err)
 	}
@@ -135,11 +140,26 @@ func (n *ToolNode) runTool(toolCtx agent.Context, input any) (any, error) {
 	return output, nil
 }
 
+// runRecovered runs the tool and turns a panic in it into the
+// *toolinternal.PanicError a panicking function tool returns, as
+// Flow.callTool does, so that the panic fails the node instead of escaping
+// to a runner that drops the PanicError from the error (the scheduler) or
+// does not recover it at all (the dynamic scheduler, the parallel worker).
+func (n *ToolNode) runRecovered(runnable runnableTool, toolCtx agent.Context, toolInput any) (output map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			output, err = nil, toolinternal.NewPanicError(n.tool.Name(), r, debug.Stack())
+		}
+	}()
+	return runnable.Run(toolCtx, toolInput)
+}
+
 // toolPanicError reports a recovered tool panic with a generic message. It
-// still unwraps to the *toolinternal.PanicError, so a caller that turns the
+// unwraps to a redacted *toolinternal.PanicError, so a caller that turns the
 // error into a function response (toolinternal.ModelErrorText) recognizes the
-// panic however deeply the workflow error is wrapped, while the text that
-// reaches run errors and models carries neither the panic value nor the stack.
+// panic however deeply the workflow error is wrapped, while no error in the
+// chain that reaches run errors, loggers and models carries the panic value or
+// the stack.
 type toolPanicError struct {
 	toolName string
 	panicErr *toolinternal.PanicError
