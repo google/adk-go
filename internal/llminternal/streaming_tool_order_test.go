@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -311,4 +312,122 @@ func followUpAfterServerDrop(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("lookup's error follow-up never reached the reconnected session")
 	}
+}
+
+// A user write that lands between RunLive naming pendingSend as the one to
+// report and the sender dequeuing it must not consume the report. The sender
+// used to take reportTarget after every successful write and drop a value
+// that was not its own, so the pending response was written but never
+// reported, the gate never opened and RunLive hung in its select. Ordinary
+// traffic must never cost the gate its report. The interleaving is a matter
+// of scheduling, so the scenario is repeated.
+func TestLiveConcurrentUserWriteDoesNotLosePendingReport(t *testing.T) {
+	for i := range 8 {
+		t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
+			concurrentUserWriteKeepsPendingReport(t)
+		})
+	}
+}
+
+// concurrentUserWriteKeepsPendingReport runs one tool-call-plus-user-text
+// scenario and fails unless the server's reply arrives, which it cannot while
+// RunLive is stuck holding a gate that was never reported.
+func concurrentUserWriteKeepsPendingReport(t *testing.T) {
+	t.Helper()
+	const toolCall = `{"toolCall":{"functionCalls":[{"id":"call_1","name":"slow","args":{}}]}}`
+	pongs := make(chan struct{}, 4)
+
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+			return
+		}
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			// Once the tool response is in, the model has what it needs and
+			// answers. The answer is the proof that the gate opened.
+			// The client sends function responses; the model's reply travels
+			// the other way and is read by the client's reader. Signal when the
+			// reply is sent, and let the session's events prove it arrived.
+			if strings.Contains(string(msg), `"functionResponses"`) {
+				pongs <- struct{}{}
+				_ = conn.WriteMessage(websocket.TextMessage,
+					[]byte(`{"serverContent":{"modelTurn":{"parts":[{"text":"pong"}]}}}`))
+			}
+		}
+	})
+
+	slow := &mockFunctionTool{name: "slow", runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
+		// Give the user writes time to be queued and written while the tool
+		// runs, so they are in flight as the response is named and dequeued.
+		time.Sleep(30 * time.Millisecond)
+		return map[string]any{"ok": true}, nil
+	}}
+	f := newReconnectFlow(client, testLiveReconnectPolicy(4, 10))
+	f.Tools = []tool.Tool{slow}
+
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+	events := make(chan *session.Event, 16)
+	go func() {
+		for ev, err := range seq {
+			if err != nil {
+				return
+			}
+			events <- ev
+		}
+	}()
+
+	// Fire user text for the whole window in which the tool runs and its
+	// response is named, handed to the sender and written.
+	var writes sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		writes.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = sess.Send(agent.LiveRequest{Content: genai.NewContentFromText("ping", "user")})
+			}
+		})
+	}
+
+	select {
+	case <-pongs:
+		// The server wrote the reply. That alone is not proof: the session
+		// must deliver it, which it cannot while RunLive is stuck holding a
+		// gate that was never reported.
+		// The function-call event arrives first; look past it for the reply.
+		deadline := time.After(3 * time.Second)
+		for {
+			select {
+			case ev := <-events:
+				if ev != nil && ev.LLMResponse.Content != nil {
+					for _, part := range ev.LLMResponse.Content.Parts {
+						if part.Text == "pong" {
+							return
+						}
+					}
+				}
+			case <-deadline:
+				t.Fatal("server replied but the session never delivered it: RunLive is stuck")
+			}
+		}
+	case <-time.After(3 * time.Second):
+		close(stop)
+		writes.Wait()
+		t.Fatal("RunLive never delivered the model's reply: the pending report was lost to a concurrent user write")
+	}
+	close(stop)
+	writes.Wait()
 }
