@@ -34,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -52,6 +53,7 @@ var (
 	gcpVertexAgentToolResponseName  = attribute.Key("gcp.vertex.agent.tool_response")
 	gcpVertexAgentInvocationID      = attribute.Key("gcp.vertex.agent.invocation_id")
 	genAIUsageCacheReadInputTokens  = attribute.Key("gen_ai.usage.cache_read.input_tokens")
+	genAIUsageCacheWriteInputTokens = attribute.Key("gen_ai.usage.cache_write.input_tokens")
 	genAIUsageReasoningOutputTokens = attribute.Key("gen_ai.usage.reasoning.output_tokens")
 	genAIToolCallArguments          = attribute.Key("gen_ai.tool.call.arguments")
 	genAIToolCallResult             = attribute.Key("gen_ai.tool.call.result")
@@ -183,16 +185,19 @@ func (r generateContentResult) responseModel() string {
 	return r.RequestModel
 }
 
-// usage is the token usage of the latest response that reports any, as a
-// stream may repeat it on every chunk or put it on one.
-func (r generateContentResult) usage() *genai.GenerateContentResponseUsageMetadata {
+// usageResponse is the latest response that reports token usage, as a stream
+// may repeat it on every chunk or put it on one.
+func (r generateContentResult) usageResponse() *model.LLMResponse {
 	if useLegacySchema() {
-		return r.Response.UsageMetadata
+		if r.Response.UsageMetadata == nil {
+			return nil
+		}
+		return r.Response
 	}
 	responses := r.responses()
 	for _, response := range slices.Backward(responses) {
-		if u := response.UsageMetadata; u != nil {
-			return u
+		if response.UsageMetadata != nil {
+			return response
 		}
 	}
 	return nil
@@ -233,7 +238,8 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	if model := params.responseModel(); model != "" {
 		attrs = append(attrs, semconv.GenAIResponseModel(model))
 	}
-	if u := params.usage(); u != nil {
+	if resp := params.usageResponse(); resp != nil {
+		u := resp.UsageMetadata
 		attrs = append(attrs,
 			// Tool-use prompt tokens are reported separately from PromptTokenCount and
 			// are billed as input, so they belong in gen_ai.usage.input_tokens. This
@@ -247,6 +253,9 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 			genAIUsageCacheReadInputTokens.Int(int(u.CachedContentTokenCount)),
 			genAIUsageReasoningOutputTokens.Int(int(u.ThoughtsTokenCount)),
 		)
+		if n, _ := resp.CustomMetadata[modelmetadata.AnthropicCacheCreationInputTokens].(int64); n > 0 {
+			attrs = append(attrs, genAIUsageCacheWriteInputTokens.Int64(n))
+		}
 	}
 	return attrs
 }
