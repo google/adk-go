@@ -722,6 +722,22 @@ func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 	}
 }
 
+// sendLiveHistory replays history on conn. Canceling ctx closes conn, which
+// ends a replay whose transport write ignores ctx; sendLiveHistory returns only
+// after that close has returned.
+func sendLiveHistory(ctx context.Context, conn model.LiveConnection, history []*genai.Content) error {
+	closed := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(closed)
+	})
+	err := conn.SendHistory(ctx, history)
+	if !stopClose() {
+		<-closed
+	}
+	return err
+}
+
 func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -1238,7 +1254,11 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			var goAwayAt time.Time
 
 			if len(nreq.Contents) > 0 && handle == "" {
-				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
+				if err := sendLiveHistory(connCtx, liveConn, nreq.Contents); err != nil {
+					if tornDown(ctx, sess) {
+						cleanup()
+						return
+					}
 					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
 					sess.setFinalError(err)
 					cleanup()

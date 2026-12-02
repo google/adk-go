@@ -63,12 +63,12 @@ type LiveSession interface {
 	// end of the stream, until it returns. Background streaming tools are
 	// canceled, and Close waits at most one second for them. A model dial in
 	// progress may finish in the background; the connection it returns is then
-	// closed. Close also waits for a replay of the session history to the
-	// model to finish, which has no bound when the model stops reading.
+	// closed.
 	//
 	// Close may be called more than once and from any goroutine, except from
 	// a tool, callback or processor of the same run: Close waits for those to
-	// return, so such a call never returns. It returns nil.
+	// return, so such a call never returns. A tool ends its own run by calling
+	// Send with LiveRequest{Close: true} instead. Close returns nil.
 	Close() error
 }
 

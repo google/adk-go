@@ -408,6 +408,178 @@ func TestRunLiveCloseDuringRedialDoesNotWaitForTheDial(t *testing.T) {
 	}
 }
 
+// historyReplayConn holds SendHistory open until the replay is interrupted.
+// With honorCtx set, only canceling SendHistory's context interrupts it.
+// Otherwise only Close does, like a transport write that ignores its context
+// but fails once the socket is closed.
+type historyReplayConn struct {
+	*customLiveConn
+	honorCtx bool
+	started  chan struct{}
+}
+
+func (c *historyReplayConn) SendHistory(ctx context.Context, _ []*genai.Content) error {
+	close(c.started)
+	if c.honorCtx {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	<-c.closedCh
+	return model.ErrLiveConnectionClosed
+}
+
+func TestRunLiveCloseInterruptsHistoryReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		honorCtx bool
+	}{
+		{name: "the replay's context is canceled", honorCtx: true},
+		{name: "the connection is closed under a replay that ignores its context", honorCtx: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &historyReplayConn{customLiveConn: newCustomLiveConn(nil), honorCtx: tc.honorCtx, started: make(chan struct{})}
+			f := &Flow{
+				Model: &customLiveConnectorModel{
+					name: "custom-live",
+					connectFn: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+						return conn, nil
+					},
+				},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+					liveConfigProcessor,
+					func(_ agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+						return func(func(*session.Event, error) bool) {
+							req.Contents = []*genai.Content{genai.NewContentFromText("earlier turn", genai.RoleUser)}
+						}
+					},
+				},
+			}
+			ctx, cancel := newLiveInvocationContext(t)
+			defer cancel()
+			sess, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			drained := startDrain(seq)
+			select {
+			case <-conn.started:
+			case <-time.After(hangTimeout):
+				t.Fatal("the flow never replayed the history")
+			}
+
+			var logs lockedBuffer
+			origOut := log.Writer()
+			log.SetOutput(&logs)
+			defer log.SetOutput(origOut)
+
+			closeOrFail(t, sess, "Close waited for the history replay")
+
+			log.SetOutput(origOut)
+			if got := logs.String(); got != "" {
+				t.Errorf("the flow logged after Close was called:\n%s", got)
+			}
+			if _, err := awaitDrain(t, drained); err != nil {
+				t.Errorf("stream ended with error %v, want none after Close", err)
+			}
+			if !conn.closed.Load() {
+				t.Error("the model connection was not closed")
+			}
+		})
+	}
+}
+
+// slowCloseReplayConn ends a replay as soon as its first Close starts, then
+// holds that Close until release is closed. Later Close calls return at once,
+// without waiting for the first one.
+type slowCloseReplayConn struct {
+	*customLiveConn
+	started      chan struct{}
+	closeStarted chan struct{}
+	release      chan struct{}
+	closing      atomic.Bool
+}
+
+func (c *slowCloseReplayConn) SendHistory(context.Context, []*genai.Content) error {
+	close(c.started)
+	<-c.closedCh
+	return model.ErrLiveConnectionClosed
+}
+
+func (c *slowCloseReplayConn) Close() error {
+	if !c.closing.CompareAndSwap(false, true) {
+		return nil
+	}
+	_ = c.customLiveConn.Close()
+	close(c.closeStarted)
+	<-c.release
+	return nil
+}
+
+func TestRunLiveCloseWaitsForTheCloseThatEndsAReplay(t *testing.T) {
+	conn := &slowCloseReplayConn{
+		customLiveConn: newCustomLiveConn(nil),
+		started:        make(chan struct{}),
+		closeStarted:   make(chan struct{}),
+		release:        make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseClose := func() { releaseOnce.Do(func() { close(conn.release) }) }
+	t.Cleanup(releaseClose)
+	f := &Flow{
+		Model: &customLiveConnectorModel{
+			name: "custom-live",
+			connectFn: func(context.Context, *model.LLMRequest) (model.LiveConnection, error) {
+				return conn, nil
+			},
+		},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+			liveConfigProcessor,
+			func(_ agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+				return func(func(*session.Event, error) bool) {
+					req.Contents = []*genai.Content{genai.NewContentFromText("earlier turn", genai.RoleUser)}
+				}
+			},
+		},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	drained := startDrain(seq)
+	select {
+	case <-conn.started:
+	case <-time.After(hangTimeout):
+		t.Fatal("the flow never replayed the history")
+	}
+
+	closeReturned := make(chan struct{})
+	go func() {
+		_ = sess.Close()
+		close(closeReturned)
+	}()
+	select {
+	case <-conn.closeStarted:
+	case <-time.After(hangTimeout):
+		t.Fatal("Close did not close the connection under the replay")
+	}
+	// The run must be parked in sendLiveHistory itself, waiting for the
+	// connection's Close, rather than in the replay that Close just ended.
+	if !waitForGoroutine(t, closeReturned, "[chan receive]:\ngoogle.golang.org/adk/v2/internal/llminternal.sendLiveHistory(") {
+		t.Fatal("Close returned while the connection that ended the replay was still closing")
+	}
+	releaseClose()
+	select {
+	case <-closeReturned:
+	case <-time.After(hangTimeout):
+		t.Fatal("Close did not return after the connection closed")
+	}
+	if _, err := awaitDrain(t, drained); err != nil {
+		t.Errorf("stream ended with error %v, want none after Close", err)
+	}
+}
+
 func TestRunLiveCancelWithoutCloseEndsTheRun(t *testing.T) {
 	t.Run("break then cancel closes the connection", func(t *testing.T) {
 		baseline, _ := runLiveStacks()
