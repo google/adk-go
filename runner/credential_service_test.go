@@ -338,7 +338,23 @@ func TestRunner_NoCredentialServiceByDefault(t *testing.T) {
 
 func TestRunner_ReRangeIteratorIsRaceFree(t *testing.T) {
 	p := &csProbe{}
-	r := csRunner(t, Config{Agent: csRecordingAgent(t, p), CredentialService: csServiceWithCredential(t)})
+	sessSvc := session.InMemoryService()
+	if _, err := sessSvc.Create(t.Context(), &session.CreateRequest{
+		AppName:   csApp,
+		UserID:    csUser,
+		SessionID: "s",
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	r, err := New(Config{
+		AppName:           csApp,
+		Agent:             csRecordingAgent(t, p),
+		SessionService:    sessSvc,
+		CredentialService: csServiceWithCredential(t),
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
 	seq := r.Run(t.Context(), csUser, "s", csUserText(), agent.RunConfig{})
 
 	var wg sync.WaitGroup

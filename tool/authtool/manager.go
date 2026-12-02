@@ -70,7 +70,7 @@ func NewCredentialManager(cfg *toolauth.Config, clock func() time.Time) (*Creden
 	if clock == nil {
 		clock = time.Now
 	}
-	oauth2Exchanger := OAuth2CredentialExchanger{}
+	oauth2Exchanger := OAuth2CredentialExchanger{clock: clock}
 	return &CredentialManager{
 		cfg:   cfg,
 		clock: clock,
@@ -268,7 +268,7 @@ func (m *CredentialManager) GetAuthCredential(ctx agent.Context) (*toolauth.Cred
 // discards the code and returns (nil, nil) so the caller asks the user to
 // authorize again.
 func (m *CredentialManager) loadAuthResponse(ctx agent.Context, cfg *toolauth.Config, key string) (*toolauth.Credential, error) {
-	answered, err := authflow.GetAuthResponse(ctx, cfg)
+	answered, err := authhandler.GetAuthResponse(authhandler.WithClock(ctx, m.clock), ctx.State(), cfg)
 	if err == nil {
 		return answered, nil
 	}

@@ -18,7 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
+	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
@@ -44,7 +44,9 @@ type CredentialExchanger interface {
 //
 // Its zero value is ready to use. [NewCredentialManager] registers it for
 // OAuth2 and OpenID Connect credentials.
-type OAuth2CredentialExchanger struct{}
+type OAuth2CredentialExchanger struct {
+	clock func() time.Time
+}
 
 // Exchange trades the credential at the scheme's endpoint.
 //
@@ -64,7 +66,7 @@ type OAuth2CredentialExchanger struct{}
 // method) or when the token endpoint refuses the request; the error never
 // quotes the endpoint's response or a secret. It returns (nil, false, err)
 // when cfg or cred is nil or cfg's scheme has no type.
-func (OAuth2CredentialExchanger) Exchange(ctx agent.Context, cfg *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
+func (e OAuth2CredentialExchanger) Exchange(ctx agent.Context, cfg *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
 	if cfg == nil || cfg.AuthScheme.Type == "" {
 		return nil, false, errors.New("authtool: OAuth2 exchange needs an auth scheme")
 	}
@@ -98,10 +100,7 @@ func (OAuth2CredentialExchanger) Exchange(ctx agent.Context, cfg *toolauth.Confi
 	defer cancel()
 	var tok *oauth2.Token
 	if grant == toolauth.OAuthGrantTypeClientCredentials {
-		if tok, err = clientCredentials(conf).Token(ctx2); err == nil {
-			// clientcredentials drops expires_in; the credential keeps it.
-			tok.ExpiresIn = expiresIn(tok)
-		}
+		tok, err = clientCredentials(conf).Token(ctx2)
 	} else {
 		var code string
 		if code, err = authhandler.AuthCode(o); err != nil {
@@ -112,7 +111,11 @@ func (OAuth2CredentialExchanger) Exchange(ctx agent.Context, cfg *toolauth.Confi
 	if err != nil {
 		return cred, false, fmt.Errorf("authtool: OAuth2 %s grant: %w", grant, authhandler.TokenError(err))
 	}
-	return authhandler.WithTokens(cred, tok), true, nil
+	now := time.Now()
+	if e.clock != nil {
+		now = e.clock()
+	}
+	return authhandler.WithTokens(cred, tok, now), true, nil
 }
 
 // grantType returns the grant s is redeemed with, or "" when s is neither
@@ -136,17 +139,4 @@ func clientCredentials(conf *oauth2.Config) *clientcredentials.Config {
 		TokenURL:     conf.Endpoint.TokenURL,
 		AuthStyle:    conf.Endpoint.AuthStyle,
 	}
-}
-
-// expiresIn reads expires_in from the token response, a JSON number or a
-// form value, or returns 0 when it has none.
-func expiresIn(tok *oauth2.Token) int64 {
-	switch v := tok.Extra("expires_in").(type) {
-	case float64:
-		return int64(v)
-	case string:
-		n, _ := strconv.ParseInt(v, 10, 64)
-		return n
-	}
-	return 0
 }

@@ -19,14 +19,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"time"
 
 	"golang.org/x/oauth2"
 
 	"google.golang.org/adk/v2/tool/toolauth"
 )
+
+type clockKey struct{}
+
+// WithClock returns ctx carrying clock for [WithTokens] to stamp token expiry.
+// When clock is nil or ctx carries none, [WithTokens] uses [time.Now].
+func WithClock(ctx context.Context, clock func() time.Time) context.Context {
+	if clock == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, clockKey{}, clock)
+}
+
+func nowFrom(ctx context.Context) time.Time {
+	if ctx != nil {
+		if clock, ok := ctx.Value(clockKey{}).(func() time.Time); ok && clock != nil {
+			return clock()
+		}
+	}
+	return time.Now()
+}
 
 // TokenRequestTimeout bounds each request to a token endpoint.
 const TokenRequestTimeout = 10 * time.Second
@@ -165,7 +187,7 @@ func exchangeCode(ctx context.Context, scheme *toolauth.Scheme, cred *toolauth.C
 	if err != nil {
 		return nil, TokenError(err)
 	}
-	return WithTokens(cred, tok), nil
+	return WithTokens(cred, tok, nowFrom(ctx)), nil
 }
 
 // usesCodeGrant reports whether scheme is redeemed with the authorization code
@@ -190,19 +212,73 @@ func TokenError(err error) error {
 }
 
 // WithTokens returns a copy of cred holding tok: its access, refresh and ID
-// tokens, its ExpiresIn, and ExpiresAt from its expiry (0 when it has none).
-// cred must have an OAuth2 section; cred itself is not changed.
-func WithTokens(cred *toolauth.Credential, tok *oauth2.Token) *toolauth.Credential {
+// tokens, its bounded positive ExpiresIn, and ExpiresAt computed relative to
+// now (0 when tok has no positive expiry). cred must have an OAuth2 section;
+// cred itself is not changed.
+func WithTokens(cred *toolauth.Credential, tok *oauth2.Token, now time.Time) *toolauth.Credential {
 	o := *cred.OAuth2
 	o.AccessToken = tok.AccessToken
 	o.RefreshToken = tok.RefreshToken
 	o.IDToken, _ = tok.Extra("id_token").(string)
-	o.ExpiresIn = tok.ExpiresIn
+	expiresIn := tokenExpiresIn(tok)
+	o.ExpiresIn = expiresIn
 	o.ExpiresAt = 0
-	if !tok.Expiry.IsZero() {
+	if expiresIn > 0 {
+		o.ExpiresAt = now.Add(time.Duration(expiresIn) * time.Second).Unix()
+	} else if tok.ExpiresIn == 0 && tok.Extra("expires_in") == nil && !tok.Expiry.IsZero() {
 		o.ExpiresAt = tok.Expiry.Unix()
 	}
 	out := *cred
 	out.OAuth2 = &o
 	return &out
+}
+
+// tokenExpiresIn returns tok's positive lifetime in seconds, clamped to
+// math.MaxInt32. Non-positive, NaN, infinite, or unparseable values return 0.
+func tokenExpiresIn(tok *oauth2.Token) int64 {
+	if tok.ExpiresIn != 0 {
+		return clampExpiresIn(tok.ExpiresIn)
+	}
+	switch v := tok.Extra("expires_in").(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0
+		}
+		if v >= math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int64(v)
+	case int64:
+		return clampExpiresIn(v)
+	case int:
+		return clampExpiresIn(int64(v))
+	case string:
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err == nil {
+			return clampExpiresIn(parsed)
+		}
+		if errors.Is(err, strconv.ErrRange) && len(v) > 0 && v[0] != '-' {
+			return math.MaxInt32
+		}
+		f, fErr := strconv.ParseFloat(v, 64)
+		if fErr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+			return 0
+		}
+		if f >= math.MaxInt32 {
+			return math.MaxInt32
+		}
+		return int64(f)
+	default:
+		return 0
+	}
+}
+
+func clampExpiresIn(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	if n > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return n
 }

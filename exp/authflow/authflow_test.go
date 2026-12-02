@@ -1306,3 +1306,44 @@ func TestSignInRequestThatCannotBeEncodedFailsTheStepBeforeAnyEvent(t *testing.T
 		t.Errorf("session events mismatch, want no response and no request (-want +got):\n%s", diff)
 	}
 }
+
+func TestSignInRequestThatCannotDecodeFailsBeforePersistingRequestEvent(t *testing.T) {
+	cfg := &toolauth.Config{
+		AuthScheme: toolauth.Scheme{
+			Type:  toolauth.SchemeTypeOAuth2,
+			Flows: &toolauth.OAuthFlows{ClientCredentials: &toolauth.OAuthFlow{TokenURL: "https://idp.example/token"}},
+		},
+		RawAuthCredential: &toolauth.Credential{
+			AuthType: toolauth.CredentialTypeOAuth2,
+			OAuth2:   &toolauth.OAuth2Auth{ClientID: "cid", ExpiresAt: math.MaxInt64},
+		},
+	}
+	calendar, err := functiontool.New(functiontool.Config{Name: "calendar", Description: "Reads the calendar."},
+		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			if err := authflow.RequestCredential(ctx, cfg); err != nil {
+				return nil, err
+			}
+			return map[string]any{"status": "waiting for sign-in"}, nil
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New() failed: %v", err)
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		calendarCall(),
+		genai.NewContentFromText("You have standup.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar)
+
+	events, err := testutil.CollectEvents(r.Run(t, "s1", "what's on my calendar?"))
+
+	if err == nil || !strings.Contains(err.Error(), "requested auth configs do not decode") {
+		t.Errorf("run error = %v, want one containing %q", err, "requested auth configs do not decode")
+	}
+	if diff := cmp.Diff([]string{"call:calendar"}, eventKinds(events)); diff != "" {
+		t.Errorf("events before the error mismatch (-want +got):\n%s", diff)
+	}
+	stored := slices.Collect(sessionFor(t, r, "s1").Events().All())
+	if diff := cmp.Diff([]string{"text:what's on my calendar?", "call:calendar"}, eventKinds(stored)); diff != "" {
+		t.Errorf("session events mismatch, want no response and no request (-want +got):\n%s", diff)
+	}
+}

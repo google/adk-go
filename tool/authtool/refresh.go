@@ -85,5 +85,5 @@ func refresh(ctx context.Context, scheme *toolauth.Scheme, cred *toolauth.Creden
 		}
 		return cred, true, fmt.Errorf("authtool: refresh: %w", authhandler.TokenError(err))
 	}
-	return authhandler.WithTokens(cred, tok), true, nil
+	return authhandler.WithTokens(cred, tok, now), true, nil
 }

@@ -1217,3 +1217,232 @@ func TestGetAuthCredential_StoredCredentialWithoutExchangerIsReturned(t *testing
 		t.Errorf("GetAuthCredential() = %+v, %v, want the stored API key credential", cred, err)
 	}
 }
+
+// CredentialManager uses its injected clock when stamping ExpiresAt on refresh,
+// exchange, and auth-response code redemption, rather than wall-clock time.Now.
+func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
+	t.Run("refresh", func(t *testing.T) {
+		ts := newTokenServer(t)
+		ts.set(func(s *tokenServer) { s.body = refreshTokenBody })
+		cfg := codeConfig(ts.URL)
+		svc := newFakeService()
+		svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
+			ClientID: "client-1", ClientSecret: "secret-1",
+			AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: fixedNow.Unix() - 10,
+		}))
+		cur := fixedNow
+		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
+		if err != nil {
+			t.Fatalf("NewCredentialManager() error = %v", err)
+		}
+
+		cred, err := m.GetAuthCredential(newToolContext(t, svc))
+		if err != nil {
+			t.Fatalf("first GetAuthCredential() error = %v", err)
+		}
+		if got, want := cred.OAuth2.ExpiresAt, fixedNow.Unix()+3600; got != want {
+			t.Errorf("ExpiresAt after refresh = %d, want %d", got, want)
+		}
+		if n := len(ts.seen()); n != 1 {
+			t.Fatalf("token requests after first call = %d, want 1", n)
+		}
+
+		cur = cur.Add(time.Second)
+		cred2, err := m.GetAuthCredential(newToolContext(t, svc))
+		if err != nil {
+			t.Fatalf("second GetAuthCredential() error = %v", err)
+		}
+		if n := len(ts.seen()); n != 1 {
+			t.Errorf("token requests after advancing clock by 1s = %d, want 1 (no redundant refresh)", n)
+		}
+		if accessToken(cred2) != "cc-access" {
+			t.Errorf("second GetAuthCredential() token = %q, want cc-access", accessToken(cred2))
+		}
+	})
+
+	t.Run("past clock advances past expiry", func(t *testing.T) {
+		pastStart := time.Unix(1_700_000_000, 0)
+		ts := newTokenServer(t)
+		ts.set(func(s *tokenServer) { s.body = refreshTokenBody })
+		cfg := ccConfig(ts.URL)
+		svc := newFakeService()
+		cur := pastStart
+		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
+		if err != nil {
+			t.Fatalf("NewCredentialManager() error = %v", err)
+		}
+
+		cred, err := m.GetAuthCredential(newToolContext(t, svc))
+		if err != nil {
+			t.Fatalf("first GetAuthCredential() error = %v", err)
+		}
+		if got, want := cred.OAuth2.ExpiresAt, pastStart.Unix()+3600; got != want {
+			t.Errorf("ExpiresAt after exchange = %d, want %d", got, want)
+		}
+
+		cur = cur.Add(2 * time.Hour)
+		if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+			t.Fatalf("second GetAuthCredential() error = %v", err)
+		}
+		if n := len(ts.seen()); n != 2 {
+			t.Errorf("token requests after advancing past clock by 2h = %d, want 2", n)
+		}
+	})
+
+	t.Run("auth response code exchange", func(t *testing.T) {
+		ts := newTokenServer(t)
+		cfg := codeConfig(ts.URL)
+		svc := newFakeService()
+		cur := fixedNow
+		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
+		if err != nil {
+			t.Fatalf("NewCredentialManager() error = %v", err)
+		}
+		ctx := newToolContext(t, svc)
+		if err := ctx.State().Set("temp:key-1", oauthCred(toolauth.OAuth2Auth{
+			AuthCode:    "code-1",
+			RedirectURI: "https://app.example/cb",
+		})); err != nil {
+			t.Fatalf("State().Set() error = %v", err)
+		}
+
+		cred, err := m.GetAuthCredential(ctx)
+		if err != nil {
+			t.Fatalf("GetAuthCredential() error = %v", err)
+		}
+		if got, want := cred.OAuth2.ExpiresAt, fixedNow.Unix()+3600; got != want {
+			t.Errorf("ExpiresAt after auth response exchange = %d, want %d", got, want)
+		}
+
+		cur = cur.Add(time.Second)
+		if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+			t.Fatalf("second GetAuthCredential() error = %v", err)
+		}
+		if n := len(ts.seen()); n != 1 {
+			t.Errorf("token requests after advancing clock by 1s = %d, want 1", n)
+		}
+	})
+}
+
+func TestCredentialManager_ExpiresInBounds(t *testing.T) {
+	const maxSeconds = 2147483647
+	tests := []struct {
+		name               string
+		contentType        string
+		body               string
+		wantExpiresIn      int64
+		wantExpiresAt      int64
+		wantSecondRequests int
+	}{
+		{
+			name:               "json number exceeding int32 is clamped",
+			contentType:        "application/json",
+			body:               `{"access_token":"cc-access","token_type":"Bearer","expires_in":9999999999}`,
+			wantExpiresIn:      maxSeconds,
+			wantExpiresAt:      1_800_000_000 + maxSeconds,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "json string exceeding int32 is clamped",
+			contentType:        "application/json",
+			body:               `{"access_token":"cc-access","token_type":"Bearer","expires_in":"9999999999"}`,
+			wantExpiresIn:      maxSeconds,
+			wantExpiresAt:      1_800_000_000 + maxSeconds,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "form response float exceeding int64 is clamped",
+			contentType:        "application/x-www-form-urlencoded",
+			body:               "access_token=cc-access&token_type=Bearer&expires_in=1.0e30",
+			wantExpiresIn:      maxSeconds,
+			wantExpiresAt:      1_800_000_000 + maxSeconds,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "form response negative float expires_in counts as no expiry",
+			contentType:        "application/x-www-form-urlencoded",
+			body:               "access_token=cc-access&token_type=Bearer&expires_in=-1.5",
+			wantExpiresIn:      0,
+			wantExpiresAt:      0,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "negative json number counts as no expiry",
+			contentType:        "application/json",
+			body:               `{"access_token":"cc-access","token_type":"Bearer","expires_in":-100}`,
+			wantExpiresIn:      0,
+			wantExpiresAt:      0,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "negative json string counts as no expiry",
+			contentType:        "application/json",
+			body:               `{"access_token":"cc-access","token_type":"Bearer","expires_in":"-100"}`,
+			wantExpiresIn:      0,
+			wantExpiresAt:      0,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "form response negative expires_in counts as no expiry",
+			contentType:        "application/x-www-form-urlencoded",
+			body:               "access_token=cc-access&token_type=Bearer&expires_in=-100",
+			wantExpiresIn:      0,
+			wantExpiresAt:      0,
+			wantSecondRequests: 1,
+		},
+		{
+			name:               "form response NaN expires_in counts as no expiry",
+			contentType:        "application/x-www-form-urlencoded",
+			body:               "access_token=cc-access&token_type=Bearer&expires_in=NaN",
+			wantExpiresIn:      0,
+			wantExpiresAt:      0,
+			wantSecondRequests: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				w.Header().Set("Content-Type", tt.contentType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			t.Cleanup(srv.Close)
+
+			cfg := ccConfig(srv.URL)
+			svc := newFakeService()
+			cur := fixedNow
+			m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
+			if err != nil {
+				t.Fatalf("NewCredentialManager() error = %v", err)
+			}
+
+			cred, err := m.GetAuthCredential(newToolContext(t, svc))
+			if err != nil {
+				t.Fatalf("first GetAuthCredential() error = %v", err)
+			}
+			if cred.OAuth2.ExpiresIn != tt.wantExpiresIn {
+				t.Errorf("ExpiresIn = %d, want %d", cred.OAuth2.ExpiresIn, tt.wantExpiresIn)
+			}
+			if cred.OAuth2.ExpiresAt != tt.wantExpiresAt {
+				t.Errorf("ExpiresAt = %d, want %d", cred.OAuth2.ExpiresAt, tt.wantExpiresAt)
+			}
+
+			cur = cur.Add(time.Second)
+			if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+				t.Fatalf("second GetAuthCredential() error = %v", err)
+			}
+			mu.Lock()
+			gotCalls := calls
+			mu.Unlock()
+			if gotCalls != tt.wantSecondRequests {
+				t.Errorf("token requests after advancing clock by 1s = %d, want %d", gotCalls, tt.wantSecondRequests)
+			}
+		})
+	}
+}
