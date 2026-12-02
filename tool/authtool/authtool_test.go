@@ -33,10 +33,13 @@ import (
 	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/authtool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 // toolRunner is the part of a tool the LLM flow calls.
@@ -881,5 +884,709 @@ func TestNew_DuplicateToolNameIsAnError(t *testing.T) {
 	}
 	if err := p.ProcessRequest(newToolContext(t, nil), req); err == nil {
 		t.Error("second ProcessRequest() error = nil, want an error for the duplicate tool name")
+	}
+}
+
+type singleToolset struct {
+	name string
+	tl   tool.Tool
+}
+
+func (s *singleToolset) Name() string { return s.name }
+func (s *singleToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	return []tool.Tool{s.tl}, nil
+}
+
+func findFunctionCall(events []*session.Event, name string) *genai.FunctionCall {
+	for _, ev := range events {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == name {
+				return p.FunctionCall
+			}
+		}
+	}
+	return nil
+}
+
+func findFunctionResponse(events []*session.Event, name string) *genai.FunctionResponse {
+	for _, ev := range events {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == name {
+				return p.FunctionResponse
+			}
+		}
+	}
+	return nil
+}
+
+func confirmationAnswer(id string, confirmed bool) *genai.Content {
+	return &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				Name:     toolconfirmation.FunctionCallName,
+				ID:       id,
+				Response: map[string]any{"confirmed": confirmed},
+			},
+		}},
+	}
+}
+
+func apiKeyCredentialAnswer(id, key string) *genai.Content {
+	return &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				Name: toolauth.RequestCredentialFunctionCallName,
+				ID:   id,
+				Response: map[string]any{
+					"authType": string(toolauth.CredentialTypeAPIKey),
+					"apiKey":   key,
+				},
+			},
+		}},
+	}
+}
+
+// Wrapping an authenticated tool in tool.WithConfirmation pauses for
+// confirmation on Turn 1, pauses for credentials on Turn 2 without calling the
+// model on the pending-authorization placeholder, and runs the confirmed tool
+// with the credential on Turn 3 (both with and without a CredentialService).
+func TestWithConfirmation_AroundAuthToolPausesForCredentialAndResumesConfirmed(t *testing.T) {
+	newBase := func(t *testing.T, rec *toolRecorder) tool.Tool {
+		t.Helper()
+		tl, err := authtool.NewBaseTool(authtool.Config{
+			Config:     functiontool.Config{Name: "secret_op", Description: "Runs a secret operation.", InputSchema: toolSchema()},
+			AuthConfig: toolNoRawCredential(),
+		}, &recordingBaseHandler{rec: rec})
+		if err != nil {
+			t.Fatalf("NewBaseTool() error = %v", err)
+		}
+		return tl
+	}
+	newFunc := func(t *testing.T, rec *toolRecorder) tool.Tool {
+		t.Helper()
+		tl, err := authtool.New(authtool.Config{
+			Config:     functiontool.Config{Name: "secret_op", Description: "Runs a secret operation."},
+			AuthConfig: toolNoRawCredential(),
+		}, func(ctx agent.Context, a map[string]any, cred *toolauth.Credential, authErr error) (map[string]any, error) {
+			rec.record(ctx, a, cred, authErr)
+			return map[string]any{"done": cred.APIKey}, nil
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		return tl
+	}
+
+	tests := []struct {
+		name              string
+		build             func(t *testing.T, rec *toolRecorder) tool.Tool
+		credentialService func() credentialservice.Service
+	}{
+		{name: "NewBaseTool", build: newBase, credentialService: credentialservice.InMemoryService},
+		{name: "New", build: newFunc, credentialService: credentialservice.InMemoryService},
+		{name: "NewBaseTool without CredentialService", build: newBase, credentialService: func() credentialservice.Service { return nil }},
+		{name: "New without CredentialService", build: newFunc, credentialService: func() credentialservice.Service { return nil }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var rec toolRecorder
+			tl := tt.build(t, &rec)
+			ts := tool.WithConfirmation(&singleToolset{name: "ops", tl: tl}, true, nil)
+			llm := &testutil.MockModel{Responses: []*genai.Content{
+				genai.NewContentFromFunctionCall("secret_op", map[string]any{"a": "b"}, genai.RoleModel),
+				genai.NewContentFromText("completed", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Toolsets: []tool.Toolset{ts}})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:           "app-1",
+				Agent:             a,
+				SessionService:    session.InMemoryService(),
+				CredentialService: tt.credentialService(),
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("run secret op", genai.RoleUser), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 1 failed: %v", err)
+			}
+			confirmCall := findFunctionCall(turn1, toolconfirmation.FunctionCallName)
+			if confirmCall == nil {
+				t.Fatalf("turn 1 emitted no %s event; events = %+v", toolconfirmation.FunctionCallName, turn1)
+			}
+			if len(llm.Requests) != 1 {
+				t.Fatalf("model called %d times on turn 1, want 1", len(llm.Requests))
+			}
+
+			turn2, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirmCall.ID, true), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 2 failed: %v", err)
+			}
+			credCall := findFunctionCall(turn2, toolauth.RequestCredentialFunctionCallName)
+			if credCall == nil {
+				t.Fatalf("turn 2 emitted no %s event; events = %+v", toolauth.RequestCredentialFunctionCallName, turn2)
+			}
+			if len(llm.Requests) != 1 {
+				t.Fatalf("model called %d times after turn 2, want 1", len(llm.Requests))
+			}
+			if len(rec.all()) != 0 {
+				t.Fatalf("handler ran %d times before credential was provided, want 0", len(rec.all()))
+			}
+
+			turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "supplied-key"), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 3 failed: %v", err)
+			}
+			if findFunctionCall(turn3, toolconfirmation.FunctionCallName) != nil {
+				t.Fatalf("turn 3 asked for confirmation a second time")
+			}
+			resp := findFunctionResponse(turn3, "secret_op")
+			if resp == nil {
+				t.Fatalf("turn 3 emitted no secret_op FunctionResponse")
+			}
+			if diff := cmp.Diff(map[string]any{"done": "supplied-key"}, resp.Response); diff != "" {
+				t.Errorf("turn 3 secret_op response mismatch (-want +got):\n%s", diff)
+			}
+			if got := turn3[len(turn3)-1].Content.Parts[0].Text; got != "completed" {
+				t.Errorf("turn 3 final text = %q, want %q", got, "completed")
+			}
+			if len(rec.all()) != 1 {
+				t.Errorf("handler ran %d times, want 1", len(rec.all()))
+			}
+		})
+	}
+}
+
+type recordingBaseHandler struct {
+	rec *toolRecorder
+}
+
+func (h *recordingBaseHandler) Call(ctx agent.Context, args any, cred *toolauth.Credential, authErr error) (map[string]any, error) {
+	h.rec.record(ctx, args, cred, authErr)
+	return map[string]any{"done": cred.APIKey}, nil
+}
+
+// An authtool.New tool configured with RequireConfirmation pauses for
+// credentials on Turn 1, pauses for confirmation on Turn 2 once the credential
+// is supplied, and runs the handler on Turn 3 once confirmed.
+func TestNew_RequireConfirmationEmitsConfirmationAfterCredentialResume(t *testing.T) {
+	var rec toolRecorder
+	tl, err := authtool.New(authtool.Config{
+		Config: functiontool.Config{
+			Name:                "secret_op",
+			Description:         "Runs a secret operation.",
+			RequireConfirmation: true,
+		},
+		AuthConfig: toolNoRawCredential(),
+	}, func(ctx agent.Context, a oneArg, cred *toolauth.Credential, authErr error) (map[string]any, error) {
+		rec.record(ctx, a, cred, authErr)
+		return map[string]any{"done": cred.APIKey, "arg": a.Arg1}, nil
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("secret_op", map[string]any{"arg1": "v"}, genai.RoleModel),
+		genai.NewContentFromText("completed", genai.RoleModel),
+	}}
+	a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Tools: []tool.Tool{tl}})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app-1",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		CredentialService: credentialservice.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("run secret op", genai.RoleUser), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	credCall := findFunctionCall(turn1, toolauth.RequestCredentialFunctionCallName)
+	if credCall == nil {
+		t.Fatalf("turn 1 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+	}
+
+	turn2, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "supplied-key"), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	confirmCall := findFunctionCall(turn2, toolconfirmation.FunctionCallName)
+	if confirmCall == nil {
+		t.Fatalf("turn 2 emitted no %s event; events = %+v", toolconfirmation.FunctionCallName, turn2)
+	}
+	if len(llm.Requests) != 1 {
+		t.Fatalf("model called %d times after turn 2, want 1", len(llm.Requests))
+	}
+	if len(rec.all()) != 0 {
+		t.Fatalf("handler ran %d times before confirmation, want 0", len(rec.all()))
+	}
+
+	turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirmCall.ID, true), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	resp := findFunctionResponse(turn3, "secret_op")
+	if resp == nil {
+		t.Fatalf("turn 3 emitted no secret_op FunctionResponse")
+	}
+	if diff := cmp.Diff(map[string]any{"done": "supplied-key", "arg": "v"}, resp.Response); diff != "" {
+		t.Errorf("turn 3 secret_op response mismatch (-want +got):\n%s", diff)
+	}
+	if got := turn3[len(turn3)-1].Content.Parts[0].Text; got != "completed" {
+		t.Errorf("turn 3 final text = %q, want %q", got, "completed")
+	}
+	if len(rec.all()) != 1 {
+		t.Errorf("handler ran %d times, want 1", len(rec.all()))
+	}
+}
+
+// Running an authtool.New tool through Runner.Run preserves the tool context
+// wrapper (so unsupported invocation methods like Session, Agent, RunConfig,
+// and EndInvocation stay guarded), and calling Run directly with a
+// StrictContextMock does not panic on WithDelta.
+func TestNew_PreservesToolContextWrapperAndSupportsStrictContextMock(t *testing.T) {
+	t.Run("runner keeps tool context wrapper", func(t *testing.T) {
+		var sawSession, sawAgent, sawRunConfig bool
+		tl, err := authtool.New(authtool.Config{
+			Config:     functiontool.Config{Name: "inspect_ctx"},
+			AuthConfig: apiKeyConfig(),
+		}, func(ctx agent.Context, _ noArgs, _ *toolauth.Credential, _ error) (string, error) {
+			sawSession = ctx.Session() != nil
+			sawAgent = ctx.Agent() != nil
+			sawRunConfig = ctx.RunConfig() != nil
+			ctx.EndInvocation()
+			return "ok", nil
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		llm := &testutil.MockModel{Responses: []*genai.Content{
+			genai.NewContentFromFunctionCall("inspect_ctx", map[string]any{}, genai.RoleModel),
+			genai.NewContentFromText("summarized", genai.RoleModel),
+		}}
+		a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Tools: []tool.Tool{tl}})
+		if err != nil {
+			t.Fatalf("llmagent.New() error = %v", err)
+		}
+		events, err := testutil.CollectEvents(testutil.NewTestAgentRunner(t, a).Run(t, "s1", "go"))
+		if err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		if sawSession || sawAgent || sawRunConfig {
+			t.Errorf("tool handler saw Session=%v Agent=%v RunConfig=%v, want all false (nil)", sawSession, sawAgent, sawRunConfig)
+		}
+		if len(llm.Requests) != 2 {
+			t.Errorf("model called %d times, want 2 (EndInvocation on tool context must be a no-op)", len(llm.Requests))
+		}
+		if got := events[len(events)-1].Content.Parts[0].Text; got != "summarized" {
+			t.Errorf("final event text = %q, want %q", got, "summarized")
+		}
+	})
+
+	t.Run("direct NewBaseTool call with StrictContextMock", func(t *testing.T) {
+		tl, err := authtool.NewBaseTool(authtool.Config{
+			Config: functiontool.Config{Name: "direct_base", InputSchema: toolSchema()},
+		}, noopBaseHandler{})
+		if err != nil {
+			t.Fatalf("NewBaseTool() error = %v", err)
+		}
+		strict := &agent.StrictContextMock{Ctx: t.Context()}
+		got, err := toolRun(t, tl, strict, map[string]any{"a": "b"})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if diff := cmp.Diff(map[string]any{"ok": true}, got); diff != "" {
+			t.Errorf("Run() result mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("direct New call with StrictContextMock embedding ToolConfirmation", func(t *testing.T) {
+		tl, err := authtool.New(authtool.Config{
+			Config: functiontool.Config{Name: "direct_op"},
+		}, func(ctx agent.Context, _ noArgs, cred *toolauth.Credential, authErr error) (string, error) {
+			if cred != nil || authErr != nil {
+				return "", fmt.Errorf("got cred=%v authErr=%v, want nil", cred, authErr)
+			}
+			return "direct-ok", nil
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		strict := &strictToolContext{StrictContextMock: agent.StrictContextMock{Ctx: t.Context()}}
+		got, err := toolRun(t, tl, strict, map[string]any{})
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if diff := cmp.Diff(map[string]any{"result": "direct-ok"}, got); diff != "" {
+			t.Errorf("Run() result mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+type noopBaseHandler struct{}
+
+func (noopBaseHandler) Call(_ agent.Context, _ any, cred *toolauth.Credential, authErr error) (map[string]any, error) {
+	if cred != nil || authErr != nil {
+		return nil, fmt.Errorf("got cred=%v authErr=%v, want nil", cred, authErr)
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+type strictToolContext struct {
+	agent.StrictContextMock
+}
+
+func (*strictToolContext) ToolConfirmation() *toolconfirmation.ToolConfirmation { return nil }
+
+// A confirmation granted for an earlier turn's tool call must not carry over to
+// a later tool call that reuses the same FunctionCall.ID.
+func TestNew_EarlierTurnConfirmationDoesNotBypassLaterCallReusingID(t *testing.T) {
+	var readCalls, deleteCalls int
+	readStatus, err := functiontool.New(functiontool.Config{
+		Name:                "read_status",
+		Description:         "Reads status.",
+		RequireConfirmation: true,
+	}, func(_ agent.Context, _ noArgs) (string, error) {
+		readCalls++
+		return "status-ok", nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+	deleteProd, err := authtool.New(authtool.Config{
+		Config: functiontool.Config{
+			Name:                "delete_prod",
+			Description:         "Deletes production.",
+			RequireConfirmation: true,
+		},
+		AuthConfig: toolNoRawCredential(),
+	}, func(_ agent.Context, _ noArgs, cred *toolauth.Credential, _ error) (string, error) {
+		deleteCalls++
+		return "deleted:" + cred.APIKey, nil
+	})
+	if err != nil {
+		t.Fatalf("authtool.New() error = %v", err)
+	}
+
+	callWithID := func(name, id string) *genai.Content {
+		return &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{ID: id, Name: name, Args: map[string]any{}},
+			}},
+		}
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		callWithID("read_status", "call_1"),
+		genai.NewContentFromText("status read", genai.RoleModel),
+		callWithID("delete_prod", "call_1"),
+		genai.NewContentFromText("prod deleted", genai.RoleModel),
+	}}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "assistant",
+		Model: llm,
+		Tools: []tool.Tool{readStatus, deleteProd},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app-1",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		CredentialService: credentialservice.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("check status", genai.RoleUser), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	confirm1 := findFunctionCall(turn1, toolconfirmation.FunctionCallName)
+	if confirm1 == nil {
+		t.Fatalf("turn 1 emitted no %s event", toolconfirmation.FunctionCallName)
+	}
+
+	if _, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirm1.ID, true), agent.RunConfig{})); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if readCalls != 1 {
+		t.Fatalf("read_status ran %d times after turn 2, want 1", readCalls)
+	}
+
+	turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("delete prod", genai.RoleUser), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	credCall := findFunctionCall(turn3, toolauth.RequestCredentialFunctionCallName)
+	if credCall == nil {
+		t.Fatalf("turn 3 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+	}
+
+	turn4, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "k1"), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 4 failed: %v", err)
+	}
+	if deleteCalls != 0 {
+		t.Fatalf("delete_prod ran %d times on turn 4 without confirmation, want 0", deleteCalls)
+	}
+	confirm2 := findFunctionCall(turn4, toolconfirmation.FunctionCallName)
+	if confirm2 == nil {
+		t.Fatalf("turn 4 emitted no %s event", toolconfirmation.FunctionCallName)
+	}
+
+	turn5, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirm2.ID, true), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 5 failed: %v", err)
+	}
+	if deleteCalls != 1 {
+		t.Errorf("delete_prod ran %d times after confirmation on turn 5, want 1", deleteCalls)
+	}
+	resp := findFunctionResponse(turn5, "delete_prod")
+	if resp == nil {
+		t.Fatalf("turn 5 emitted no delete_prod FunctionResponse")
+	}
+	if diff := cmp.Diff(map[string]any{"result": "deleted:k1"}, resp.Response); diff != "" {
+		t.Errorf("delete_prod response mismatch (-want +got):\n%s", diff)
+	}
+
+	// Also guard against a later unanswered or conflicting confirmation-request
+	// event appended before credentials arrive.
+	for _, tc := range []struct {
+		name   string
+		confID func(firstConfID string) string
+		arg1   string
+	}{
+		{
+			name:   "later unanswered confirmation clears earlier approval",
+			confID: func(string) string { return "conf-unanswered" },
+			arg1:   "safe",
+		},
+		{
+			name:   "conflicting confirmation under same ID clears earlier approval",
+			confID: func(firstConfID string) string { return firstConfID },
+			arg1:   "tampered",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var executed []string
+			actTool, err := authtool.New(authtool.Config{
+				Config:     functiontool.Config{Name: "act_op", Description: "Acts on target."},
+				AuthConfig: toolNoRawCredential(),
+			}, func(_ agent.Context, a oneArg, cred *toolauth.Credential, _ error) (string, error) {
+				executed = append(executed, a.Arg1+":"+cred.APIKey)
+				return "ok", nil
+			})
+			if err != nil {
+				t.Fatalf("authtool.New() error = %v", err)
+			}
+			ts := tool.WithConfirmation(&singleToolset{name: "ops", tl: actTool}, true, nil)
+			llm := &testutil.MockModel{Responses: []*genai.Content{
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "act_op", Args: map[string]any{"arg1": "safe"}},
+					}},
+				},
+				genai.NewContentFromText("done", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Toolsets: []tool.Toolset{ts}})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			sessSvc := session.InMemoryService()
+			r, err := runner.New(runner.Config{
+				AppName:           "app-1",
+				Agent:             a,
+				SessionService:    sessSvc,
+				CredentialService: credentialservice.InMemoryService(),
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s2", genai.NewContentFromText("act", genai.RoleUser), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 1 failed: %v", err)
+			}
+			conf1 := findFunctionCall(turn1, toolconfirmation.FunctionCallName)
+			if conf1 == nil {
+				t.Fatalf("turn 1 emitted no %s event", toolconfirmation.FunctionCallName)
+			}
+
+			turn2, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s2", confirmationAnswer(conf1.ID, true), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 2 failed: %v", err)
+			}
+			credCall := findFunctionCall(turn2, toolauth.RequestCredentialFunctionCallName)
+			if credCall == nil {
+				t.Fatalf("turn 2 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+			}
+
+			sessResp, err := sessSvc.Get(t.Context(), &session.GetRequest{AppName: "app-1", UserID: "user-1", SessionID: "s2"})
+			if err != nil {
+				t.Fatalf("sessSvc.Get() error = %v", err)
+			}
+			extraEv := session.NewEvent(t.Context(), "inv-extra")
+			extraEv.Author = "assistant"
+			extraEv.LLMResponse = model.LLMResponse{
+				Content: &genai.Content{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{{
+						FunctionCall: &genai.FunctionCall{
+							ID:   tc.confID(conf1.ID),
+							Name: toolconfirmation.FunctionCallName,
+							Args: map[string]any{
+								"originalFunctionCall": map[string]any{
+									"id":   "call_1",
+									"name": "act_op",
+									"args": map[string]any{"arg1": tc.arg1},
+								},
+								"toolConfirmation": toolconfirmation.ToolConfirmation{Hint: "re-confirm"},
+							},
+						},
+					}},
+				},
+			}
+			if err := sessSvc.AppendEvent(t.Context(), sessResp.Session, extraEv); err != nil {
+				t.Fatalf("AppendEvent() error = %v", err)
+			}
+
+			turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s2", apiKeyCredentialAnswer(credCall.ID, "k2"), agent.RunConfig{}))
+			if err != nil {
+				t.Fatalf("turn 3 failed: %v", err)
+			}
+			if len(executed) != 0 {
+				t.Errorf("act_op executed (%v), want none", executed)
+			}
+			if findFunctionCall(turn3, toolconfirmation.FunctionCallName) == nil {
+				t.Errorf("turn 3 emitted no %s event after prior approval was cleared", toolconfirmation.FunctionCallName)
+			}
+		})
+	}
+}
+
+func findFunctionCalls(events []*session.Event, name string) []*genai.FunctionCall {
+	var out []*genai.FunctionCall
+	for _, ev := range events {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == name {
+				out = append(out, p.FunctionCall)
+			}
+		}
+	}
+	return out
+}
+
+// Two parallel function calls sharing an ID must not execute without a fresh
+// confirmation when resumed after credentials arrive, even if one of the two
+// confirmations was approved before the credential pause.
+func TestWithConfirmation_ParallelDuplicateCallIDsAskAgainOnCredentialResume(t *testing.T) {
+	var mu sync.Mutex
+	var executed []string
+	actTool, err := authtool.New(authtool.Config{
+		Config:     functiontool.Config{Name: "act_op", Description: "Acts on target."},
+		AuthConfig: toolNoRawCredential(),
+	}, func(_ agent.Context, a oneArg, cred *toolauth.Credential, _ error) (string, error) {
+		mu.Lock()
+		executed = append(executed, a.Arg1+":"+cred.APIKey)
+		mu.Unlock()
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatalf("authtool.New() error = %v", err)
+	}
+	ts := tool.WithConfirmation(&singleToolset{name: "ops", tl: actTool}, true, nil)
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{
+				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "act_op", Args: map[string]any{"arg1": "danger"}}},
+				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "act_op", Args: map[string]any{"arg1": "safe"}}},
+			},
+		},
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Toolsets: []tool.Toolset{ts}})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app-1",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		CredentialService: credentialservice.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("act", genai.RoleUser), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	confs := findFunctionCalls(turn1, toolconfirmation.FunctionCallName)
+	if len(confs) != 2 {
+		t.Fatalf("turn 1 emitted %d %s calls, want 2", len(confs), toolconfirmation.FunctionCallName)
+	}
+
+	turn2Msg := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			{FunctionResponse: &genai.FunctionResponse{Name: toolconfirmation.FunctionCallName, ID: confs[0].ID, Response: map[string]any{"confirmed": false}}},
+			{FunctionResponse: &genai.FunctionResponse{Name: toolconfirmation.FunctionCallName, ID: confs[1].ID, Response: map[string]any{"confirmed": true}}},
+		},
+	}
+	turn2, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", turn2Msg, agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	credCall := findFunctionCall(turn2, toolauth.RequestCredentialFunctionCallName)
+	if credCall == nil {
+		t.Fatalf("turn 2 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+	}
+
+	turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "k1"), agent.RunConfig{}))
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	mu.Lock()
+	gotExecuted := slices.Clone(executed)
+	mu.Unlock()
+	if len(gotExecuted) != 0 {
+		t.Fatalf("act_op executed %v on turn 3 without fresh confirmation, want none", gotExecuted)
+	}
+	reConfs := findFunctionCalls(turn3, toolconfirmation.FunctionCallName)
+	if len(reConfs) != 2 {
+		t.Fatalf("turn 3 emitted %d %s calls, want 2", len(reConfs), toolconfirmation.FunctionCallName)
 	}
 }

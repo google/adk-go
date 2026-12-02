@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -181,25 +182,15 @@ type callAuth struct {
 	err  error
 }
 
-// withCallAuth returns ctx carrying auth under callAuthKey. For a tool
-// context ADK built, it derives one with WithDelta, which keeps the call's
-// function call ID and event actions as in a plain function tool. A context
-// whose WithDelta does not keep the value, such as one of the caller's own,
-// gets callContext instead.
+// withCallAuth returns ctx carrying auth under callAuthKey without unwrapping
+// ctx's tool-context surface or invoking context-producing methods during
+// authorization.
 func withCallAuth(ctx agent.Context, auth *callAuth) agent.Context {
-	v := context.WithValue(ctx, callAuthKey{}, auth)
-	derived := ctx.WithDelta(&agent.CommonContextDelta{
-		InvocationContextDelta: &agent.InvocationContextDelta{Context: &v},
-	})
-	if derived != nil && derived.Value(callAuthKey{}) == auth {
-		return derived
-	}
 	return &callContext{Context: ctx, auth: auth}
 }
 
-// callContext is the context the inner tool runs with when ctx's WithDelta
-// does not carry the call's callAuth: ctx, carrying it under callAuthKey,
-// with the identity marker so Value reaches the underlying tool context.
+// callContext wraps ctx to carry the call's callAuth under callAuthKey while
+// preserving ctx's method surface and identity forwarding.
 type callContext struct {
 	agent.Context
 	adkcontext.Marker
@@ -215,7 +206,63 @@ func (c *callContext) Value(key any) any {
 	if key == (callAuthKey{}) {
 		return c.auth
 	}
+	if key == adkcontext.IdentityKey {
+		if _, ours := c.Context.(adkcontext.Source); ours {
+			return c.Context.Value(key)
+		}
+		id, ok := adkcontext.Recovered(func() agent.Identity {
+			s := c.Context.Session()
+			return agent.Identity{UserID: s.UserID(), AppName: s.AppName(), SessionID: s.ID()}
+		})
+		if !ok {
+			return nil
+		}
+		return id
+	}
 	return c.Context.Value(key)
+}
+
+func (c *callContext) wrapInvocation(ic agent.InvocationContext) agent.InvocationContext {
+	if ic == nil {
+		return nil
+	}
+	if next, ok := ic.(agent.Context); ok {
+		return &callContext{Context: next, auth: c.auth}
+	}
+	return &callContext{Context: agent.Promote(ic), auth: c.auth}
+}
+
+func (c *callContext) wrapContext(next agent.Context) agent.Context {
+	if next == nil {
+		return nil
+	}
+	return &callContext{Context: next, auth: c.auth}
+}
+
+func (c *callContext) WithContext(ctx context.Context) agent.InvocationContext {
+	return c.wrapInvocation(c.Context.WithContext(ctx))
+}
+
+func (c *callContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
+	return c.wrapInvocation(c.Context.WithICDelta(d))
+}
+
+func (c *callContext) WithAgentContext(ctx context.Context) agent.Context {
+	return c.wrapContext(c.Context.WithAgentContext(ctx))
+}
+
+func (c *callContext) WithAgentCancel() (agent.Context, context.CancelFunc) {
+	next, cancel := c.Context.WithAgentCancel()
+	return c.wrapContext(next), cancel
+}
+
+func (c *callContext) WithAgentTimeout(timeout time.Duration) (agent.Context, context.CancelFunc) {
+	next, cancel := c.Context.WithAgentTimeout(timeout)
+	return c.wrapContext(next), cancel
+}
+
+func (c *callContext) WithDelta(d *agent.CommonContextDelta) agent.Context {
+	return c.wrapContext(c.Context.WithDelta(d))
 }
 
 var _ adkcontext.Source = (*callContext)(nil)

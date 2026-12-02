@@ -64,8 +64,9 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 			yield(nil, err)
 			return
 		}
-		calls := callsToRerun(events, agentName, toolCallsToResume(events, agentName, requests, authorized))
-		if len(calls) == 0 {
+		resume := toolCallsToResume(events, agentName, requests, authorized)
+		callIdx, parts := partsToRerun(events, agentName, resume)
+		if len(parts) == 0 {
 			return
 		}
 		if err := f.listToolsForRerun(ctx); err != nil {
@@ -76,23 +77,32 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		for _, t := range f.Tools {
 			tools[t.Name()] = t
 		}
-		parts := make([]*genai.Part, len(calls))
-		for i, call := range calls {
-			parts[i] = &genai.Part{FunctionCall: call}
-		}
+		callContent := &genai.Content{Parts: parts, Role: genai.RoleModel}
 		ev, err := f.handleFunctionCalls(ctx, tools, &model.LLMResponse{
-			Content: &genai.Content{Parts: parts, Role: genai.RoleModel},
-		}, nil, nil)
+			Content: callContent,
+		}, priorToolConfirmations(events, callIdx, agentName, parts), nil)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		if ev != nil && yield(ev, nil) {
-			// A tool that runs again can ask for another credential. Its
-			// response comes first, so a client that stops at the request
-			// still keeps the response and the state the tool wrote, such as
-			// a credential it was just given.
-			yieldAuthRequest(ctx, ev, yield)
+		if ev != nil {
+			callEvent := &session.Event{LLMResponse: model.LLMResponse{Content: callContent}}
+			toolConfirmationEvent := generateRequestConfirmationEvent(ctx, callEvent, ev)
+			if !yield(ev, nil) {
+				return
+			}
+			// A tool that runs again can ask for another credential or for user
+			// confirmation. Its response comes first, so a client that stops at
+			// the request still keeps the response and the state the tool wrote,
+			// such as a credential it was just given.
+			if !yieldAuthRequest(ctx, ev, yield) {
+				return
+			}
+			if toolConfirmationEvent != nil {
+				if !yield(toolConfirmationEvent, nil) {
+					return
+				}
+			}
 		}
 	}
 }
@@ -233,19 +243,32 @@ func toolCallsToResume(events []*session.Event, agentName string, requests map[s
 	return resume
 }
 
-// callsToRerun returns the calls in resume from the latest event with any of
-// them, when agentName made that event.
-func callsToRerun(events []*session.Event, agentName string, resume map[string]bool) []*genai.FunctionCall {
+// partsToRerun returns the event index and function-call parts in resume from
+// the latest event with any of them, when agentName made that event. Keeping
+// the original part preserves any ThoughtSignature on it when a resumed call
+// raises a confirmation request.
+func partsToRerun(events []*session.Event, agentName string, resume map[string]bool) (int, []*genai.Part) {
 	// The last event is the user's answer.
-	for _, ev := range slices.Backward(events[:len(events)-1]) {
-		calls := utils.FunctionCalls(ev.Content)
-		if !slices.ContainsFunc(calls, func(c *genai.FunctionCall) bool { return resume[c.ID] }) {
+	for i := len(events) - 2; i >= 0; i-- {
+		ev := events[i]
+		if ev.Content == nil {
+			continue
+		}
+		if !slices.ContainsFunc(ev.Content.Parts, func(p *genai.Part) bool {
+			return p != nil && p.FunctionCall != nil && resume[p.FunctionCall.ID]
+		}) {
 			continue
 		}
 		if ev.Author != agentName {
 			continue
 		}
-		return slices.DeleteFunc(calls, func(c *genai.FunctionCall) bool { return !resume[c.ID] })
+		var out []*genai.Part
+		for _, p := range ev.Content.Parts {
+			if p != nil && p.FunctionCall != nil && resume[p.FunctionCall.ID] {
+				out = append(out, p)
+			}
+		}
+		return i, out
 	}
-	return nil
+	return -1, nil
 }

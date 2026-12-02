@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/converters"
+	"google.golang.org/adk/v2/internal/sessionutils"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -114,7 +115,14 @@ func generateAuthEvent(ctx agent.InvocationContext, functionResponseEvent *sessi
 			ordered = append(ordered, authRequest{functionCallID: fr.ID, cfg: cfg})
 		}
 	}
-	return authRequestEvent(ctx, ordered, genai.RoleUser)
+	ev, err := authRequestEvent(ctx, ordered, genai.RoleUser)
+	if err != nil {
+		return nil, err
+	}
+	if err := sessionutils.CheckRequestedAuthConfigs(requests); err != nil {
+		return nil, err
+	}
+	return ev, nil
 }
 
 // authRequest is one credential request: the call it is for and the config
