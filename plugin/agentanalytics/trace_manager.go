@@ -7030,6 +7030,27 @@ func (t runEndTarget) rootSpanID() string {
 	return ""
 }
 
+// runTerminalAlreadyEmitted reports whether the run's terminal row
+// (INVOCATION_COMPLETED or INVOCATION_ERROR) has already been emitted, so a
+// second end-of-run finalization is skipped. endInvocation moves a finalized
+// invocation out of the active and evicted maps and into completed (see
+// rememberCompletedAtLocked), so an invocation that is in completed yet no
+// longer active or evicted has already ended. A fresh run with the same ID
+// re-enters the active map before it finalizes, so this reports only the second
+// finalization within one run — afterRun followed by on_run_error (a compaction
+// failure after a successful after_run, or the live path), or the reverse.
+func (tm *traceManager) runTerminalAlreadyEmitted(invocationID string) bool {
+	if tm == nil || invocationID == "" {
+		return false
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	_, evicted := tm.evicted[invocationID]
+	return tm.invocations[invocationID] == nil &&
+		!evicted &&
+		tm.completed[invocationID] != nil
+}
+
 func (tm *traceManager) captureRunEndTarget(invocationID string) runEndTarget {
 	if tm == nil || invocationID == "" {
 		return runEndTarget{}

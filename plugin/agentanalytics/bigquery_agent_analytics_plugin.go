@@ -619,6 +619,17 @@ func newBigQueryAgentAnalyticsPluginWithTraces(
 		BeforeAgentCallback: p.beforeAgent,
 		AfterAgentCallback:  p.afterAgent,
 
+		// A run that fails skips AfterRunCallback (matching adk-python, which
+		// runs after_run only when run_error is None), so the runner notifies
+		// on_run_error at end-of-run instead. The plugin runs the same
+		// end-of-run finalizer there, so a failed run still gets its terminal
+		// AGENT_ERROR/INVOCATION_ERROR rows from the drained span state. There
+		// is no OnAgentErrorCallback: the finalizer already attributes each
+		// failing agent an AGENT_ERROR row from the end-of-run span state, which
+		// a per-agent notification (fired at the error instant, before a parent
+		// may handle it) cannot distinguish from a handled failure.
+		OnRunErrorCallback: p.onRunError,
+
 		BeforeModelCallback:  p.beforeModel,
 		AfterModelCallback:   p.afterModel,
 		OnModelErrorCallback: p.onModelError,
@@ -1039,6 +1050,14 @@ func (p *analyticsPlugin) beforeRun(ctx agent.InvocationContext) (*genai.Content
 func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) {
 	defer p.recoverCallback(EventInvocationCompleted)
 	id := identityOf(ctx)
+	// afterRun and onRunError are mutually exclusive on a plain run (success
+	// runs after_run, failure notifies on_run_error), but a compaction failure
+	// after a successful after_run, and the live path, can reach both. Emit the
+	// terminal row at most once per run; the first call ends the invocation, and
+	// this skips any second.
+	if p.traces.runTerminalAlreadyEmitted(id.invocationID) {
+		return
+	}
 	target := p.traces.captureRunEndTarget(id.invocationID)
 	var terminalEnded, flushed bool
 	// Register the run-end flush before endInvocationSafe so LIFO defer order
@@ -1092,6 +1111,21 @@ func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) {
 		flushed = true
 		p.flushRunEndSafe() // flush queue synchronously under ShutdownTimeout
 	}
+}
+
+// onRunError ends the invocation when an unhandled error ended the run. ADK
+// skips AfterRunCallback on a failed run (matching adk-python, which runs
+// after_run only when run_error is None) and notifies on_run_error at
+// end-of-run instead, on the runner goroutine once the root agent's Run has
+// returned. That is exactly the point and goroutine afterRun relied on, so it
+// runs the same end-of-run finalizer: the drained span state tells a real
+// failure (an open or unresponded agent span) from one a parent handled, and
+// yields the invocation's INVOCATION_ERROR and per-agent AGENT_ERROR rows. The
+// err argument is redundant with the state the callbacks already recorded (an
+// unrecovered model or tool error, cancellation, a collateral cause) and is not
+// used, so the classification is identical to a run whose afterRun ran.
+func (p *analyticsPlugin) onRunError(ctx agent.InvocationContext, _ error) {
+	p.afterRun(ctx)
 }
 
 func (p *analyticsPlugin) endInvocationSafe(ctx context.Context, id identity, target runEndTarget) {

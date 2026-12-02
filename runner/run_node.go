@@ -85,6 +85,11 @@ func (r *Runner) runNode(
 
 	invocationFailed := false
 	runErrorNotified := false
+	// runErr holds the first error that ended the run; on_run_error is notified
+	// with it once at end-of-run (the after_run defer below), not here at the
+	// first streamed error, so a plugin's OnRunErrorCallback observes the fully
+	// drained invocation. See the matching comment in run.
+	var runErr error
 	// Assigned once the invocation context exists, below; the on_run_error and
 	// compaction hooks read whatever it holds by the time they run.
 	var invocationCtx agent.InvocationContext
@@ -92,7 +97,9 @@ func (r *Runner) runNode(
 	yield = func(ev *session.Event, err error) bool {
 		if err != nil {
 			invocationFailed = true
-			r.notifyRunError(invocationCtx, err, &runErrorNotified)
+			if runErr == nil {
+				runErr = err
+			}
 		}
 		return emit(ev, err)
 	}
@@ -145,6 +152,16 @@ func (r *Runner) runNode(
 	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
 	invocationCtx = ictx
 
+	// Notify on_run_error once, at end-of-run on the runner goroutine, whatever
+	// ends the run now that the invocation context exists — including the
+	// user-message append below, which runs the on_user_message callback and
+	// returns before the after_run defer is registered. Registered first, it
+	// runs after that defer (LIFO), so a failing after_run is folded into runErr
+	// before this reads it. See run for the fuller rationale.
+	defer func() {
+		r.notifyRunError(invocationCtx, runErr, &runErrorNotified)
+	}()
+
 	// Append the user message to history (also runs the on_user_message
 	// plugin callback), same as the agent path.
 	ictx, userEvent, err := r.appendMessageToSession(ictx, storedSession, msg, cfg.SaveInputBlobsAsArtifacts, r.pluginManager, opts.stateDelta)
@@ -177,7 +194,11 @@ func (r *Runner) runNode(
 	if pluginManager != nil {
 		defer func() {
 			if aerr := runAfterRunOnce(); aerr != nil {
-				r.notifyRunError(invocationCtx, aerr, &runErrorNotified)
+				// Fold a failing after_run into the run error so the end-of-run
+				// defer notifies on_run_error with it.
+				if runErr == nil {
+					runErr = aerr
+				}
 				log.Printf("adk: after run callback failed after the run ended early: %v", aerr) //nolint:forbidigo // pre-slog call site
 			}
 		}()
