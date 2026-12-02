@@ -17,6 +17,7 @@ package anthropicmodel
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -155,4 +156,17 @@ func TestBuildToolInputSchemaContent(t *testing.T) {
 			t.Errorf("MarshalJSON() = %s, want an error", data)
 		}
 	})
+
+	for name, schema := range map[string]any{
+		"null_schema":   json.RawMessage(`null`),
+		"not_an_object": []any{1, 2},
+		"unmarshalable": map[string]any{"f": func() {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: name, ParametersJsonSchema: schema}}}}}
+			if _, _, err := buildToolsAndChoice(cfg, nil); !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("buildToolsAndChoice() error = %v, want %v", err, ErrInvalidConfig)
+			}
+		})
+	}
 }
