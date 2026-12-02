@@ -1210,6 +1210,9 @@ func copyPart(p *genai.Part) *genai.Part {
 	out.PartMetadata = maps.Clone(p.PartMetadata)
 	out.AudioTranscription = clone(p.AudioTranscription)
 	out.SpeechMetadata = clone(p.SpeechMetadata)
+	out.DocumentMetadata = clone(p.DocumentMetadata)
+	out.SpreadsheetMetadata = clone(p.SpreadsheetMetadata)
+	out.AudioMetadata = clone(p.AudioMetadata)
 	return &out
 }
 
@@ -1244,5 +1247,8 @@ func isZeroPart(p *genai.Part) bool {
 		p.AudioTranscription == nil &&
 		p.SpeechMetadata == nil &&
 		p.MediaProcessing == "" &&
-		p.PartMetadata == nil
+		p.PartMetadata == nil &&
+		p.DocumentMetadata == nil &&
+		p.SpreadsheetMetadata == nil &&
+		p.AudioMetadata == nil
 }

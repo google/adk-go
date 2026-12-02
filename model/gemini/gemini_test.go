@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -639,6 +640,70 @@ func TestModel_TrackingHeaders(t *testing.T) {
 	}
 }
 
+func TestNewModel_APIVersion(t *testing.T) {
+	gemini := func() *genai.ClientConfig {
+		return &genai.ClientConfig{APIKey: "fakekey", HTTPClient: &http.Client{}}
+	}
+	vertex := func(b genai.Backend) *genai.ClientConfig {
+		return &genai.ClientConfig{Backend: b, Project: "p", Location: "us-central1", HTTPClient: &http.Client{}}
+	}
+	withBackend := func(c *genai.ClientConfig, b genai.Backend) *genai.ClientConfig {
+		c.Backend = b
+		return c
+	}
+	withVersion := func(c *genai.ClientConfig, v string) *genai.ClientConfig {
+		c.HTTPOptions.APIVersion = v
+		return c
+	}
+	tests := []struct {
+		name string
+		cfg  *genai.ClientConfig
+		env  map[string]string
+		want string
+	}{
+		{name: "gemini_api", cfg: withBackend(gemini(), genai.BackendGeminiAPI), want: "v1beta"},
+		{name: "nil_config", env: map[string]string{"GOOGLE_API_KEY": "fakekey"}, want: "v1beta"},
+		{name: "unspecified_backend", cfg: gemini(), want: "v1beta"},
+		{name: "vertexai_env_false", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "false"}, want: "v1beta"},
+		{name: "enterprise_env_wins_over_vertexai_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_USE_ENTERPRISE": "false", "GOOGLE_GENAI_USE_VERTEXAI": "true"}, want: "v1beta"},
+		{name: "configured_version", cfg: withVersion(gemini(), "v1"), want: "v1"},
+		{name: "version_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_API_VERSION": "v1"}, want: "v1"},
+		{name: "beta_version_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_API_VERSION": "beta"}, want: "v1beta"},
+		{name: "vertexai", cfg: vertex(genai.BackendVertexAI), want: "v1beta1"},
+		{name: "enterprise", cfg: vertex(genai.BackendEnterprise), want: "v1beta1"},
+		{name: "vertexai_env", cfg: vertex(genai.BackendUnspecified), env: map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "TRUE"}, want: "v1beta1"},
+		{name: "enterprise_env", cfg: vertex(genai.BackendUnspecified), env: map[string]string{"GOOGLE_GENAI_USE_ENTERPRISE": "1", "GOOGLE_GENAI_USE_VERTEXAI": "false"}, want: "v1beta1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// genai tells a variable set to "" from an unset one, so the
+			// variables a case does not name are unset, not emptied.
+			for _, name := range []string{"GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_API_VERSION", "GOOGLE_API_KEY"} {
+				t.Setenv(name, tt.env[name])
+				if _, ok := tt.env[name]; !ok {
+					if err := os.Unsetenv(name); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var wantCallerVersion string
+			if tt.cfg != nil {
+				wantCallerVersion = tt.cfg.HTTPOptions.APIVersion
+			}
+			llm, err := NewModel(t.Context(), "gemini-2.5-flash", tt.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := llm.(*geminiModel).Client().ClientConfig().HTTPOptions.APIVersion; got != tt.want {
+				t.Errorf("APIVersion = %q, want %q", got, tt.want)
+			}
+			if tt.cfg != nil && tt.cfg.HTTPOptions.APIVersion != wantCallerVersion {
+				t.Errorf("NewModel changed the caller's APIVersion to %q", tt.cfg.HTTPOptions.APIVersion)
+			}
+		})
+	}
+}
+
 // TestModel_NoSideEffects verifies that NewModel does not modify the passed http.Client.
 func TestModel_NoSideEffects(t *testing.T) {
 	// Create a custom transport to identify the client
@@ -768,8 +833,10 @@ func checkLiveHandshake(t *testing.T, handshakes <-chan http.Header, wantUA, wan
 	if got := handshake.Values("User-Agent"); len(got) != 1 || got[0] != wantUA {
 		t.Errorf("handshake User-Agent = %q, want [%q]", got, wantUA)
 	}
-	if got := handshake.Values("X-Goog-Api-Client"); len(got) != 1 || got[0] != wantAPIClient {
-		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q]", got, wantAPIClient)
+	// genai adds its own label as a second value since 1.79.
+	got := handshake.Values("X-Goog-Api-Client")
+	if len(got) != 2 || got[0] != wantAPIClient || !strings.HasPrefix(got[1], "google-genai-sdk/") {
+		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q] followed by the genai SDK label", got, wantAPIClient)
 	}
 }
 
