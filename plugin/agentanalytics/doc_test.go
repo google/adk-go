@@ -29,13 +29,19 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
 
 func TestDocGo_ParityBulletsReferenceExistingTests(t *testing.T) {
+	runInParallel(t)
 	fset := token.NewFileSet()
 	docAST, err := parser.ParseFile(fset, "doc.go", nil, parser.ParseComments)
 	if err != nil {
@@ -101,7 +107,7 @@ func TestDocGo_ParityBulletsReferenceExistingTests(t *testing.T) {
 	}
 	flush()
 
-	const wantBulletCount = 24
+	const wantBulletCount = 26
 	if len(bullets) != wantBulletCount {
 		t.Fatalf("parsed %d behavioral-differences bullets in doc.go, want %d", len(bullets), wantBulletCount)
 	}
@@ -169,6 +175,7 @@ func TestDocGo_ParityBulletsReferenceExistingTests(t *testing.T) {
 }
 
 func TestDocParity_ErrorTracebackAndUnclosedSpanSyntheticError(t *testing.T) {
+	runInParallel(t)
 	t.Run("recorded error populates content.error_traceback with Error() text on AGENT_ERROR and INVOCATION_ERROR", func(t *testing.T) {
 		p, requests, mCtx := setupTestPlugin(t)
 		var errs callbackErrors
@@ -227,6 +234,7 @@ func TestDocParity_ErrorTracebackAndUnclosedSpanSyntheticError(t *testing.T) {
 }
 
 func TestDocParity_PausedLongRunningToolWritesTwoToolCompletedRows(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	toolCtx := withFunctionCall(mCtx, "call-lr-1")
 	deployTool := &fakeTool{name: "deploy_job", longRunning: true}
@@ -297,6 +305,7 @@ func TestDocParity_PausedLongRunningToolWritesTwoToolCompletedRows(t *testing.T)
 }
 
 func TestDocParity_AgentResponseExcludesLongRunningToolsAndCompaction(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	var errs callbackErrors
 
@@ -357,6 +366,7 @@ func TestDocParity_AgentResponseExcludesLongRunningToolsAndCompaction(t *testing
 }
 
 func TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 		c.MaxInlineTextSize = 20
@@ -391,7 +401,145 @@ func TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString(t *te
 	}
 }
 
+// TestDocParity_RunnerOTelInvocationSpanLinkage runs runner.Run with an
+// OpenTelemetry SDK TracerProvider installed. For a top-level llmagent root in
+// the default telemetry schema, ADK Go's runner opens invoke_workflow <root>
+// before plugin callbacks in v2.8.0 and later releases. Every row must carry
+// that span's trace_id, invocation rows must name it as parent_span_id (not
+// the caller's span), and agent and model call rows must nest under the
+// plugin's own invocation span rather than an OpenTelemetry span.
+//
+// The test installs the process-wide TracerProvider, so it must not run in
+// parallel with other tests.
+func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
+	// The legacy telemetry schema opens no runner span in ADK Go v2.8.0
+	// (changed by #1898, released in v2.9.0), so pin the default schema rather
+	// than inherit it from the environment.
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "")
+	exported := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSyncer(exported),
+	)
+	installTestTracerProvider(t, tp)
+
+	for _, tc := range []struct {
+		name       string
+		callerSpan bool
+	}{
+		{name: "run starts in no span"},
+		{name: "run starts in a caller span", callerSpan: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const rootName = "otel-root"
+			p, requests, _ := setupTestPlugin(t)
+			root, err := llmagent.New(llmagent.Config{
+				Name: rootName,
+				Model: &scriptedLLM{responses: []*model.LLMResponse{
+					{Content: textContent("model", "hello"), TurnComplete: true},
+				}},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New: %v", err)
+			}
+			r := newTestRunner(t, root, p)
+			// Drop the spans of plugin setup and of earlier subtests.
+			exported.Reset()
+
+			ctx := t.Context()
+			var caller trace.SpanContext
+			if tc.callerSpan {
+				var span trace.Span
+				ctx, span = tp.Tracer("agentanalytics_doc_test").Start(ctx, "caller request")
+				defer span.End()
+				caller = span.SpanContext()
+			}
+			for _, err := range r.Run(ctx, "user-otel", "session-otel", textContent("user", "hi"), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("runner.Run: %v", err)
+				}
+			}
+			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+
+			// The runner ends its invocation span once the run's events are
+			// consumed, and the syncer exports it as it ends.
+			const runnerSpanName = "invoke_workflow " + rootName
+			var runnerSpans []tracetest.SpanStub
+			otelSpanIDs := map[string]bool{}
+			for _, s := range exported.GetSpans() {
+				otelSpanIDs[s.SpanContext.SpanID().String()] = true
+				if s.Name == runnerSpanName {
+					runnerSpans = append(runnerSpans, s)
+				}
+			}
+			if len(runnerSpans) != 1 {
+				t.Fatalf("got %d %q spans, want 1: the span that the runner opens for the invocation", len(runnerSpans), runnerSpanName)
+			}
+			runnerSpan := runnerSpans[0]
+			if tc.callerSpan {
+				otelSpanIDs[caller.SpanID().String()] = true
+				if runnerSpan.Parent.SpanID() != caller.SpanID() || runnerSpan.SpanContext.TraceID() != caller.TraceID() {
+					t.Fatalf(
+						"runner span %v (trace %v) has parent %v, want a child of caller span %v (trace %v)",
+						runnerSpan.SpanContext.SpanID(),
+						runnerSpan.SpanContext.TraceID(),
+						runnerSpan.Parent.SpanID(),
+						caller.SpanID(),
+						caller.TraceID(),
+					)
+				}
+			} else if runnerSpan.Parent.IsValid() {
+				t.Fatalf("runner span %v has parent %v, want a root span", runnerSpan.SpanContext.SpanID(), runnerSpan.Parent.SpanID())
+			}
+			traceHex := runnerSpan.SpanContext.TraceID().String()
+			runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
+
+			invocationSpan := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
+			agentSpan := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
+			llmSpan := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
+			pluginSpans := map[string]bool{}
+			for _, s := range []string{invocationSpan.span, agentSpan.span, llmSpan.span} {
+				if !spanIDPattern.MatchString(s) || otelSpanIDs[s] {
+					t.Errorf("span_id %q: want 16 hex digits of a span of the plugin's own tree, not an OpenTelemetry span", s)
+				}
+				pluginSpans[s] = true
+			}
+			if len(pluginSpans) != 3 {
+				t.Errorf("the invocation, agent and model call have %d distinct spans, want 3", len(pluginSpans))
+			}
+
+			inInvocation := tracePlace{trace: traceHex, span: invocationSpan.span, parent: runnerSpanHex}
+			inAgent := tracePlace{trace: traceHex, span: agentSpan.span, parent: invocationSpan.span}
+			inModelCall := tracePlace{trace: traceHex, span: llmSpan.span, parent: agentSpan.span}
+			places := []struct {
+				eventType string
+				place     tracePlace
+			}{
+				{EventUserMessageReceived, inInvocation},
+				{EventInvocationStarting, inInvocation},
+				{EventInvocationCompleted, inInvocation},
+				{EventAgentStarting, inAgent},
+				{EventAgentResponse, inAgent},
+				{EventAgentCompleted, inAgent},
+				{EventLLMRequest, inModelCall},
+				{EventLLMResponse, inModelCall},
+			}
+			for _, want := range places {
+				if got := placeOf(onlyRowOfType(t, rows, want.eventType)); got != want.place {
+					t.Errorf("%s row is at %+v, want %+v", want.eventType, got, want.place)
+				}
+			}
+			for _, row := range rows {
+				if got := placeOf(row).trace; got != traceHex {
+					t.Errorf("%v row trace_id = %q, want the runner span's trace_id %q", row["event_type"], got, traceHex)
+				}
+			}
+		})
+	}
+}
+
 func TestDocParity_StateDeltaTrimsLeadingWhitespaceBeforeTempPrefix(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	var errs callbackErrors
 
@@ -424,6 +572,7 @@ func TestDocParity_StateDeltaTrimsLeadingWhitespaceBeforeTempPrefix(t *testing.T
 }
 
 func TestDocParity_HITLInputRequestFromRequestedInput(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	if _, err := p.OnEventCallback()(mCtx, &session.Event{
 		ID:     "ev-req-input-only",
@@ -444,6 +593,7 @@ func TestDocParity_HITLInputRequestFromRequestedInput(t *testing.T) {
 }
 
 func TestDocParity_ADKNodeAttributesAndOmissions(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	var errs callbackErrors
 
@@ -507,6 +657,7 @@ func TestDocParity_ADKNodeAttributesAndOmissions(t *testing.T) {
 }
 
 func TestDocParity_UsageMetadataAndContentUsageShape(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPlugin(t)
 	var errs callbackErrors
 
@@ -555,6 +706,7 @@ func TestDocParity_UsageMetadataAndContentUsageShape(t *testing.T) {
 }
 
 func TestDocParity_LLMRequestToolSchemaCamelCaseAndDeterministicOrder(t *testing.T) {
+	runInParallel(t)
 	req := &model.LLMRequest{
 		Tools: map[string]any{
 			"zebra": &declaredTool{
@@ -632,6 +784,7 @@ func TestDocParity_LLMRequestToolSchemaCamelCaseAndDeterministicOrder(t *testing
 }
 
 func TestDocParity_ContentPartsFunctionCallArgsTruncated(t *testing.T) {
+	runInParallel(t)
 	p, requests, mCtx := setupTestPluginWithConfig(t, func(c *Config) {
 		c.MaxContentLen = 30
 	})
@@ -687,6 +840,7 @@ func TestDocParity_ContentPartsFunctionCallArgsTruncated(t *testing.T) {
 }
 
 func TestDocParity_ContentFormatterReceivesTypedModelPayloadsAndSkipsNilContent(t *testing.T) {
+	runInParallel(t)
 	var calls []string
 	var sawReqType, sawRespType bool
 	p, requests, mCtx := setupTestPluginWithConfig(t, func(c *Config) {
@@ -740,6 +894,7 @@ func TestDocParity_ContentFormatterReceivesTypedModelPayloadsAndSkipsNilContent(
 }
 
 func TestDocParity_DefaultConfigBatchSizeAndRetryDelay(t *testing.T) {
+	runInParallel(t)
 	cfg := DefaultConfig()
 	if cfg.BatchSize != 100 {
 		t.Errorf("DefaultConfig().BatchSize = %d, want 100", cfg.BatchSize)
@@ -758,6 +913,7 @@ func TestDocParity_DefaultConfigBatchSizeAndRetryDelay(t *testing.T) {
 }
 
 func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
+	runInParallel(t)
 	atCallCap := strings.Repeat("c", 256)
 	atRespCap := strings.Repeat("r", 256)
 	overCapCall := strings.Repeat("c", 257)
