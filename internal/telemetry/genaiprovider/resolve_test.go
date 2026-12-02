@@ -80,6 +80,7 @@ func TestResolve(t *testing.T) {
 		{"", genai.BackendUnspecified, "unknown"},
 		{"apigee/gemini-2.5-flash", genai.BackendUnspecified, "unknown"},
 		{"apigee/v1/gemini-2.5-flash", genai.BackendUnspecified, "unknown"},
+		{"apigee/openai", genai.BackendUnspecified, "unknown"},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.model, tc.backend), func(t *testing.T) {
 			if got := genaiprovider.Resolve(fakeModel{tc.model}, tc.backend); got != tc.want {

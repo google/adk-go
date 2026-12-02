@@ -91,8 +91,8 @@ var (
 )
 
 // bareModelName strips the Vertex AI and Apigee path prefixes from a model
-// name. A malformed "projects/" path is left as is: [Resolve] names the same
-// provider either way.
+// name. ADK Python's malformed "projects/" path rule is left out: [Resolve]
+// names the same provider either way.
 func bareModelName(model string) string {
 	for _, p := range modelPaths {
 		if m := p.FindStringSubmatch(model); m != nil {
