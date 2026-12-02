@@ -588,7 +588,7 @@ func mapsFromSlice(value any) []map[string]any {
 func partHasData(part map[string]any) bool {
 	for field := range part {
 		switch field {
-		case "audioTranscription", "mediaProcessing", "mediaResolution", "partMetadata", "speechMetadata", "thought", "thoughtSignature", "videoMetadata":
+		case "audioMetadata", "audioTranscription", "documentMetadata", "mediaProcessing", "mediaResolution", "partMetadata", "speechMetadata", "spreadsheetMetadata", "thought", "thoughtSignature", "videoMetadata":
 			continue
 		default:
 			return true

@@ -282,6 +282,9 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 		map[string]any{"thought": true, "thoughtSignature": "thought-only"},
 		map[string]any{"thought": true},
 		map[string]any{"speechMetadata": map[string]any{"speaker": "speaker-1"}, "thoughtSignature": "speech"},
+		map[string]any{"audioMetadata": map[string]any{"endOffset": "1s"}, "thoughtSignature": "audio"},
+		map[string]any{"documentMetadata": map[string]any{"startPage": 1}, "thoughtSignature": "document"},
+		map[string]any{"spreadsheetMetadata": map[string]any{"visibleCells": "A1:B2"}, "thoughtSignature": "spreadsheet"},
 	}
 	body := map[string]any{
 		"contents": []any{map[string]any{"role": "model", "parts": parts}},
@@ -320,6 +323,11 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 	}
 	if got, ok := parts[6].(map[string]any)["text"]; !ok || got != "" {
 		t.Errorf("speech-metadata signature part text = %#v, present = %t; want present empty text", got, ok)
+	}
+	for _, part := range parts[7:] {
+		if got, ok := part.(map[string]any)["text"]; !ok || got != "" {
+			t.Errorf("metadata signature part %v text = %#v, present = %t; want present empty text", part, got, ok)
+		}
 	}
 
 	if original.HTTPOptions == configured.HTTPOptions {
@@ -662,12 +670,15 @@ func TestNewModel_APIVersion(t *testing.T) {
 		want string
 	}{
 		{name: "gemini_api", cfg: withBackend(gemini(), genai.BackendGeminiAPI), want: "v1beta"},
+		{name: "gemini_api_ignores_vertexai_env", cfg: withBackend(gemini(), genai.BackendGeminiAPI), env: map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "true"}, want: "v1beta"},
 		{name: "nil_config", env: map[string]string{"GOOGLE_API_KEY": "fakekey"}, want: "v1beta"},
 		{name: "unspecified_backend", cfg: gemini(), want: "v1beta"},
 		{name: "vertexai_env_false", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "false"}, want: "v1beta"},
 		{name: "enterprise_env_wins_over_vertexai_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_USE_ENTERPRISE": "false", "GOOGLE_GENAI_USE_VERTEXAI": "true"}, want: "v1beta"},
+		{name: "empty_enterprise_env_wins_over_vertexai_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_USE_ENTERPRISE": "", "GOOGLE_GENAI_USE_VERTEXAI": "true"}, want: "v1beta"},
 		{name: "configured_version", cfg: withVersion(gemini(), "v1"), want: "v1"},
 		{name: "version_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_API_VERSION": "v1"}, want: "v1"},
+		{name: "empty_version_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_API_VERSION": ""}, want: "v1beta"},
 		{name: "beta_version_env", cfg: gemini(), env: map[string]string{"GOOGLE_GENAI_API_VERSION": "beta"}, want: "v1beta"},
 		{name: "vertexai", cfg: vertex(genai.BackendVertexAI), want: "v1beta1"},
 		{name: "enterprise", cfg: vertex(genai.BackendEnterprise), want: "v1beta1"},
