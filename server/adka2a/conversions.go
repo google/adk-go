@@ -74,6 +74,7 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 }
 
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
+// File URIs go through the default [FileURIPolicy], as in [ToGenAIPart].
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	v1Event, err := a2av0.ToV1Event(event)
 	if err != nil {
@@ -119,11 +120,19 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]a2a.Part, e
 }
 
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
+//
+// File URIs go through the default [FileURIPolicy]: unless the
+// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
+// with a URI becomes a placeholder text part. A denial records no span event,
+// because there is no context to record it in. Use [FileURIPolicy.ToGenAIPart]
+// with a2av0.ToV1Part(part) to convert under another policy, or to record
+// denials.
 func ToGenAIPart(part a2a.Part) (*genai.Part, error) {
 	return v2.ToGenAIPart(a2av0.ToV1Part(part))
 }
 
-// ToGenAIParts converts the provided A2A parts to genai equivalents.
+// ToGenAIParts converts the provided A2A parts to genai equivalents. File URIs
+// go through the default [FileURIPolicy], as in [ToGenAIPart].
 func ToGenAIParts(parts []a2a.Part) ([]*genai.Part, error) {
 	v1ps := make([]*v2a2a.Part, len(parts))
 	for i, p := range parts {

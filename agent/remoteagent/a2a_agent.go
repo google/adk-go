@@ -98,9 +98,21 @@ type A2AConfig struct {
 	AfterAgentCallbacks []agent.AfterAgentCallback
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-	// Implementations should generally remember to leverage adka2a.ToGenAiPart for default conversions
+	// For the parts it does not convert itself, an implementation should call
+	// [adka2a.FileURIPolicy.ToGenAIPart] with a2av0.ToV1Part(part) on
+	// FileURIPolicy (nil is the default policy): the package-level
+	// [adka2a.ToGenAIPart] denies every file URI unless the
+	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
+
+	// FileURIPolicy decides which file URIs in the remote agent's responses
+	// reach the local agents, as the v2 package's A2AConfig.FileURIPolicy does.
+	// Nil is the default policy, which denies them all unless the
+	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set. When
+	// A2APartConverter or Converter is set, a nil policy leaves file URIs to
+	// that converter, and a policy set here also checks every part it returns.
+	FileURIPolicy *adka2a.FileURIPolicy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage adka2a.ToA2APart for default conversions
@@ -138,6 +150,10 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 		// from under them here would be a silent, breaking behavior change,
 		// not a new default for new code.
 		AllowTransferToAgent: true,
+		// Unlike AllowTransferToAgent, file URIs get v2's deny default here
+		// too: a peer-chosen URI read with the agent's credentials is a data
+		// exposure, which outweighs keeping this package's old behavior.
+		FileURIPolicy: cfg.FileURIPolicy,
 		ClientProvider: func(ctx context.Context, card *a2av2.AgentCard) (v2.A2AClient, error) {
 			if cfg.ClientFactory == nil {
 				factory := a2aclientv2.NewFactory(

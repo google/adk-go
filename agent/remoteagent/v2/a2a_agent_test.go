@@ -225,6 +225,7 @@ func newFinalStatusUpdate(task *a2a.Task, state a2a.TaskState, msgParts ...*a2a.
 }
 
 func TestRemoteAgent_ADK2ADK(t *testing.T) {
+	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
 	testCases := []struct {
 		name                 string
 		remoteEvents         []*session.Event
@@ -288,9 +289,10 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)}},
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)}},
 			},
+			// The client's default file URI policy denies the server's URI.
 			wantResponses: []model.LLMResponse{
 				{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)},
-				{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)},
+				{Content: genai.NewContentFromText(`[A2A file reference not loaded: name="", mime="text"]`, genai.RoleModel)},
 				{TurnComplete: true},
 			},
 		},

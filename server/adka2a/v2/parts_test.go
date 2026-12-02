@@ -26,9 +26,12 @@ import (
 
 func TestPartsTwoWayConversion(t *testing.T) {
 	testCases := []struct {
-		name                   string
-		a2aPart                *a2a.Part
-		genaiPart              *genai.Part
+		name      string
+		a2aPart   *a2a.Part
+		genaiPart *genai.Part
+		// genaiFromA2A is what ToGenAIParts returns for a2aPart, when it
+		// differs from genaiPart.
+		genaiFromA2A           *genai.Part
 		longRunningFunctionIDs []string
 	}{
 		{
@@ -55,6 +58,8 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			genaiPart: &genai.Part{
 				FileData: &genai.FileData{FileURI: "ftp://cat.com", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
 			},
+			// The default file URI policy denies the URI.
+			genaiFromA2A: genai.NewPartFromText(`[A2A file reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
 		},
 		{
 			name: "file bytes",
@@ -187,7 +192,11 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			if err != nil {
 				t.Errorf("toGenAIParts() error = %v, want nil", err)
 			}
-			if diff := cmp.Diff([]*genai.Part{tc.genaiPart}, toGenAI); diff != "" {
+			wantGenAI := tc.genaiPart
+			if tc.genaiFromA2A != nil {
+				wantGenAI = tc.genaiFromA2A
+			}
+			if diff := cmp.Diff([]*genai.Part{wantGenAI}, toGenAI); diff != "" {
 				t.Errorf("toGenAIParts() wrong result (+got,-want)\ngot = %v\nwant = %v\ndiff = %s", toA2A, tc.a2aPart, diff)
 			}
 		})

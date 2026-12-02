@@ -33,6 +33,7 @@ import (
 )
 
 func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
+	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
 	type updateFlags struct {
 		append    bool
 		lastChunk bool
@@ -323,6 +324,29 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 			},
 		},
 		{
+			name: "text streamed in several chunks around inline bytes",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", &a2a.Part{Content: a2a.Raw("png"), MediaType: "image/png"}),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hel"),
+				{LLMResponse: model.LLMResponse{
+					Partial: true,
+					Content: genai.NewContentFromParts([]*genai.Part{{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}}}, genai.RoleModel),
+				}},
+				newPartialEvent("lo"),
+				newEvent(
+					&genai.Part{Text: "Hel"},
+					&genai.Part{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}},
+					&genai.Part{Text: "lo"},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
 			name: "text streamed in several chunks around a file part",
 			events: []a2a.Event{
 				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
@@ -335,16 +359,13 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 			wantEvents: []*session.Event{
 				newPartialEvent("Hel"),
 				newPartialEvent("lo"),
-				{LLMResponse: model.LLMResponse{
-					Partial: true,
-					Content: genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: "gs://bucket/chart.png", MIMEType: "image/png"}}}, genai.RoleModel),
-				}},
+				// The default file URI policy turns the file part into text,
+				// which aggregates with the text around it.
+				newPartialEvent(`[A2A file reference not loaded: name="", mime="image/png"]`),
 				newPartialEvent("wor"),
 				newPartialEvent("ld"),
 				newEvent(
-					&genai.Part{Text: "Hello"},
-					&genai.Part{FileData: &genai.FileData{FileURI: "gs://bucket/chart.png", MIMEType: "image/png"}},
-					&genai.Part{Text: "world"},
+					&genai.Part{Text: `Hello[A2A file reference not loaded: name="", mime="image/png"]world`},
 				),
 				newCompletedEvent(),
 			},

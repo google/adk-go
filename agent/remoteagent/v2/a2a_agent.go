@@ -327,9 +327,21 @@ type A2AConfig struct {
 	AllowTransferToAgent bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-	// Implementations should generally remember to leverage adka2a.ToGenAiPart for default conversions
+	// For the parts it does not convert itself, an implementation should call
+	// [adka2a.FileURIPolicy.ToGenAIPart] on FileURIPolicy (nil is the default
+	// policy): the package-level [adka2a.ToGenAIPart] denies every file URI
+	// unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
+
+	// FileURIPolicy decides which file URIs in the remote agent's responses
+	// reach the local agents' models and the content of the events this agent
+	// emits. Nil is the default policy, which denies them all unless the
+	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set: see
+	// [adka2a.FileURIPolicy]. When A2APartConverter or Converter is set, a nil
+	// policy leaves file URIs to that converter, and a policy set here also
+	// checks every part it returns.
+	FileURIPolicy *adka2a.FileURIPolicy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage adka2a.ToA2APart for default conversions
@@ -457,6 +469,9 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	}
 	if cfg.Auth != nil && cfg.ClientProvider != nil {
 		return nil, fmt.Errorf("A2AConfig.Auth cannot be combined with a custom ClientProvider; wire the credential into your ClientProvider instead. When this agent runs, the context the provider receives is the ADK invocation context: compute remoteagent.CredentialScope(ctx.Session(), name) there and have the client it returns attach it with a2aclient.AttachSessionID on every call, the cleanup CancelTask included. An adka2a server cancelling an abandoned child task calls the provider with its own request context instead, which is not an agent.InvocationContext, so check the assertion. See A2AConfig.ClientProvider")
+	}
+	if cfg.FileURIPolicy != nil {
+		cfg.A2APartConverter = fileURIPartConverter(cfg.A2APartConverter, cfg.FileURIPolicy)
 	}
 	var authClient, cardClient *http.Client
 	if cfg.ClientProvider == nil {
@@ -603,6 +618,9 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 			var event *session.Event
 			if cfg.Converter != nil {
 				event, err = cfg.Converter(ctx, req, a2aEvent, a2aErr)
+				if cfg.FileURIPolicy != nil {
+					checkFileURIs(ctx, cfg.FileURIPolicy, event)
+				}
 			} else {
 				event, err = processor.convertToSessionEvent(ctx, a2aEvent, a2aErr)
 			}
