@@ -797,7 +797,23 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}()
 
 			// Sending to model loop
+			// reportTarget names the one content whose gate the loop is holding.
+			// After a successful write the sender takes it, and reports the
+			// content on written only when that is what it wrote, so the gate
+			// opens once the model has the pending response and never for a
+			// response still queued. The sender selects connCtx.Done and inputCh
+			// at random once both are ready, so a gate opened on dequeue let a
+			// still-parked sender take the follow-up and write it to the dropped
+			// socket, where Send reports nil and the follow-up is lost. Nothing
+			// but that one content is ever reported, so ordinary traffic never
+			// waits on the loop draining written. senderDone is closed when the
+			// sender has exited; the reconnect path waits on it before opening a
+			// gate itself.
+			reportTarget := make(chan *genai.Content, 1)
+			written := make(chan *genai.Content, 1)
+			senderDone := make(chan struct{})
 			go func() {
+				defer close(senderDone)
 				for {
 					select {
 					case <-connCtx.Done():
@@ -813,6 +829,19 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								case <-connCtx.Done():
 								}
 								return
+							}
+							// Reported, not acted on here: the loop owns the gate.
+							// A non-blocking take: an ordinary write has no target.
+							select {
+							case target := <-reportTarget:
+								if target == req.Content {
+									select {
+									case written <- req.Content:
+									case <-connCtx.Done():
+										return
+									}
+								}
+							default:
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
@@ -835,25 +864,33 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// model, queued on sess.inputCh so the sender goroutine is the
 			// connection's only writer; a direct write from this loop races
 			// it and panics (#1819). It is declared inside the per-connection
-			// loop, so a response pending when the connection drops is
-			// discarded with the socket: carrying one across needs the value
-			// to survive until the write is confirmed, which stays open on
-			// #1819.
+			// loop: the response itself is discarded with a dropped socket, and
+			// what crosses to the next connection is only its gate, opened after
+			// this connection's sender has exited. handedOff records that the
+			// sender has taken pendingSend off inputCh but not yet reported
+			// writing it.
 			var pendingSend *genai.Content
+			handedOff := false
 
 			reconnect := false
 			for !reconnect {
 				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is delivered, so a second tool
+				// hold further events until it is written, so a second tool
 				// response cannot overwrite the first (nil channel cases never
-				// fire in a select).
+				// fire in a select). The gate opens on the sender's report, not
+				// on the dequeue: a dequeued response can still fail to write.
 				eventCase := eventsChan
 				var inputCase chan agent.LiveRequest
 				var inputReq agent.LiveRequest
+				// written is always drained so the sender never blocks on its
+				// report; only a report that matches pendingSend opens the gate.
+				writtenCase := written
 				if pendingSend != nil {
-					inputCase = sess.inputCh
-					inputReq = agent.LiveRequest{Content: pendingSend}
 					eventCase = nil
+					if !handedOff {
+						inputCase = sess.inputCh
+						inputReq = agent.LiveRequest{Content: pendingSend}
+					}
 				}
 				select {
 				case ev := <-eventCase:
@@ -931,13 +968,23 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								return
 							}
 							// Queue the function response for the sender
-							// goroutine, the connection's only writer.
+							// goroutine, the connection's only writer, and name it
+							// as the one to report once written, before the sender
+							// can take it.
 							pendingSend = respEv.LLMResponse.Content
+							handedOff = false
+							reportTarget <- pendingSend
 						}
 					}
 				case inputCase <- inputReq:
-					sess.markPendingSent(pendingSend)
-					pendingSend = nil
+					// Dequeued, not yet written: the gate stays closed until the
+					// sender reports the write.
+					handedOff = true
+				case c := <-writtenCase:
+					if c == pendingSend {
+						sess.markPendingSent(pendingSend)
+						pendingSend = nil
+					}
 				case ce := <-errChan:
 					if isResumable(ce.err) {
 						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
@@ -977,16 +1024,21 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					return
 				}
 				if reconnect {
-					// A pending response queued when the socket drops is
-					// discarded with the connection; release its gate so the
-					// streaming tool can still deliver follow-ups after reconnect.
-					sess.markPendingSent(pendingSend)
 					break // Break the for loop
 				}
 			}
 
 			// Cleanup before reconnecting
 			cleanup()
+			// A pending response that this connection never wrote is
+			// discarded with it. Open its gate only once this connection's
+			// sender has exited, so the streaming tool's follow-ups go to the
+			// next connection rather than being dequeued by a sender still
+			// parked on inputCh and written to the closed socket, where Send
+			// reports nil and the follow-up is lost. A pending response the
+			// sender did write already opened its gate.
+			<-senderDone
+			sess.markPendingSent(pendingSend)
 
 			if !reconnect {
 				break

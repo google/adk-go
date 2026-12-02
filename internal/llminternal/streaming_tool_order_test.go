@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"iter"
 	"sync"
@@ -207,5 +208,107 @@ func TestLiveReconnectDropsQueuedPendingResponseReleasesTool(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("streaming tool chunk never reached reconnected session (pending gate stuck)")
+	}
+}
+
+// The server drops connection 1 while a streaming tool sits in waitPendingSent,
+// so liveConn.Recv is what triggers the reconnect and connection 1's sender is
+// still parked on inputCh. A pending gate opened before the pending response is
+// on the wire, or before that sender has exited, lets the sender dequeue the
+// tool's error follow-up and write it to the closed socket: Send reports nil,
+// the tool goroutine exits, and connection 2 never sees the follow-up. The gate
+// must open only once the pending response is written, and after the sender of
+// a connection that dropped has exited. The interleaving is a matter of
+// scheduling, so the scenario is repeated.
+func TestLiveReconnectWaitsForOldSenderBeforeReleasingPending(t *testing.T) {
+	for i := range 8 {
+		t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
+			followUpAfterServerDrop(t)
+		})
+	}
+}
+
+// followUpAfterServerDrop runs one connection-1-drops scenario and fails
+// unless lookup's sanitized error follow-up reaches connection 2.
+func followUpAfterServerDrop(t *testing.T) {
+	t.Helper()
+	const toolCall = `{"toolCall":{"functionCalls":[` +
+		`{"id":"call_1","name":"lookup","args":{"value":"x"}},` +
+		`{"id":"call_2","name":"slow","args":{}}]}}`
+	sessReady := make(chan struct{})
+	followUps := make(chan *genai.FunctionResponse, 4)
+
+	client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+		if connNum == 1 {
+			<-sessReady
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(toolCall))
+			// Drop the socket at once, without reading the pending response:
+			// the tool is still in waitPendingSent when Recv errors, so the
+			// gate is held and the reconnect has to carry it.
+			_ = conn.Close()
+			return
+		}
+		for {
+			_, msg, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m struct {
+				ToolResponse struct {
+					FunctionResponses []struct {
+						ID       string `json:"id"`
+						Name     string `json:"name"`
+						Response struct {
+							Error any `json:"error"`
+						} `json:"response"`
+					} `json:"functionResponses"`
+				} `json:"toolResponse"`
+			}
+			_ = json.Unmarshal(msg, &m)
+			for _, fr := range m.ToolResponse.FunctionResponses {
+				if fr.Response.Error != nil {
+					followUps <- &genai.FunctionResponse{ID: fr.ID, Name: fr.Name, Response: map[string]any{"error": fr.Response.Error}}
+				}
+			}
+		}
+	})
+
+	type args struct {
+		Value string `json:"value"`
+	}
+	lookup, _ := functiontool.NewStreaming(functiontool.Config{Name: "lookup"},
+		func(_ agent.Context, a args) iter.Seq2[string, error] {
+			return func(func(string, error) bool) { panic("lookup failed for " + a.Value) }
+		})
+	slow := &mockFunctionTool{name: "slow", runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
+		time.Sleep(30 * time.Millisecond)
+		return map[string]any{"ok": true}, nil
+	}}
+
+	f := newReconnectFlow(client, testLiveReconnectPolicy(4, 10))
+	f.Tools = []tool.Tool{lookup, slow}
+
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(sessReady)
+	defer func() { _ = sess.Close() }()
+	done := startDrain(seq)
+
+	select {
+	case result := <-done:
+		t.Fatalf("live stream ended early: %v", result.err)
+	case fr := <-followUps:
+		if fr.ID != "call_1" || fr.Name != "lookup" {
+			t.Fatalf("conn 2 follow-up = %s/%s, want call_1/lookup", fr.ID, fr.Name)
+		}
+		if fr.Response["error"] != streamingToolInternalError("lookup") {
+			t.Fatalf("conn 2 error = %v, want the sanitized internal error", fr.Response["error"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lookup's error follow-up never reached the reconnected session")
 	}
 }
