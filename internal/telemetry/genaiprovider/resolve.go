@@ -38,7 +38,11 @@ func Resolve(m model.LLM, backend genai.Backend) string {
 			return "anthropic"
 		}
 		if provider, _, ok := strings.Cut(name, "/"); ok && provider != "" && !resourceCollections[strings.ToLower(provider)] {
-			return strings.ToLower(provider)
+			provider = strings.ToLower(provider)
+			if p, ok := googlePrefixes[provider]; ok {
+				return p
+			}
+			return provider
 		}
 	}
 	if rest, ok := strings.CutPrefix(modelName, "apigee/"); ok {
@@ -77,6 +81,12 @@ var (
 		"vertex_ai": "gcp.vertex_ai",
 		"gemini":    "gcp.gemini",
 		"openai":    "openai",
+	}
+
+	// LiteLLM-style prefixes that name a Google platform.
+	googlePrefixes = map[string]string{
+		"vertex_ai": "gcp.vertex_ai",
+		"gemini":    "gcp.gemini",
 	}
 
 	// Leading path segments that are not providers.
