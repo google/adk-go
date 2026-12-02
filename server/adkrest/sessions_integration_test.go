@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -30,6 +31,7 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/server/authn"
@@ -546,4 +548,97 @@ func decodeStampedSession(t *testing.T, body string) stampedSession {
 
 func stampedSessionsEqual(a, b stampedSession) bool {
 	return a.ID == b.ID && a.LastUpdateTime == b.LastUpdateTime && slices.Equal(a.EventTimestamps, b.EventTimestamps)
+}
+
+// TestCreateSessionAndRunKeepScopedStateOutOfSharedState checks that a client
+// cannot seed or inject "app:" or "user:" state through CreateSession.State or
+// Run / RunSSE StateDelta across authenticated users sharing a session service.
+func TestCreateSessionAndRunKeepScopedStateOutOfSharedState(t *testing.T) {
+	sessionService := session.InMemoryService()
+	fakeAgent, err := agent.New(agent.Config{
+		Name: "app",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "app"
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() failed: %v", err)
+	}
+	newRunServer := func(userID string) *httptest.Server {
+		server, err := adkrest.NewServer(adkrest.ServerConfig{
+			SessionService: sessionService,
+			AgentLoader:    agent.NewSingleLoader(fakeAgent),
+			Authenticator: authn.NewCustom(func(r *http.Request) (*authn.Caller, error) {
+				return &authn.Caller{UserID: userID}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatalf("adkrest.NewServer() failed: %v", err)
+		}
+		ts := httptest.NewServer(server)
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	mallory := newRunServer("mallory")
+	alice := newRunServer("alice")
+
+	for _, path := range []string{"/apps/app/users/mallory/sessions", "/apps/app/users/mallory/sessions/bad-state"} {
+		status, body := sendSessionRequest(t, mallory, http.MethodPost, path,
+			`{"state":{"app:prompt":"injected","user:is_admin":true}}`)
+		if status != http.StatusBadRequest {
+			t.Errorf("POST %s with scoped state: status = %d, want %d; body: %s", path, status, http.StatusBadRequest, body)
+		}
+	}
+
+	if status, body := sendSessionRequest(t, mallory, http.MethodPost, "/apps/app/users/mallory/sessions/legit", `{}`); status != http.StatusOK {
+		t.Fatalf("create mallory legit session: status = %d, want %d; body: %s", status, http.StatusOK, body)
+	}
+
+	for _, ep := range []struct {
+		path      string
+		streaming bool
+	}{
+		{path: "/run", streaming: false},
+		{path: "/run_sse", streaming: true},
+	} {
+		payload := fmt.Sprintf(
+			`{"appName":"app","userId":"mallory","sessionId":"legit","streaming":%t,"newMessage":{"role":"user","parts":[{"text":"hi"}]},"stateDelta":{"app:prompt":"injected","user:is_admin":true}}`,
+			ep.streaming,
+		)
+		status, body := sendSessionRequest(t, mallory, http.MethodPost, ep.path, payload)
+		if status != http.StatusBadRequest {
+			t.Errorf("POST %s with scoped stateDelta: status = %d, want %d; body: %s", ep.path, status, http.StatusBadRequest, body)
+		}
+	}
+
+	// Verify another session owned by mallory and a session owned by alice stay clean.
+	for _, tc := range []struct {
+		name   string
+		server *httptest.Server
+		path   string
+	}{
+		{name: "same user, another session", server: mallory, path: "/apps/app/users/mallory/sessions/other"},
+		{name: "another user", server: alice, path: "/apps/app/users/alice/sessions/other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body := sendSessionRequest(t, tc.server, http.MethodPost, tc.path, `{}`)
+			if status != http.StatusOK {
+				t.Fatalf("create session: status = %d, want %d; body: %s", status, http.StatusOK, body)
+			}
+			var got createSessionResponse
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatalf("json.Unmarshal(response body) failed: %v", err)
+			}
+			for _, key := range []string{"app:prompt", "user:is_admin"} {
+				if _, ok := got.State[key]; ok {
+					t.Errorf("session state has %q, written by another session's request", key)
+				}
+			}
+		})
+	}
 }

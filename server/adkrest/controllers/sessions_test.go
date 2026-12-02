@@ -1639,3 +1639,51 @@ func TestUpdateSessionEchoedRedactedCredentials(t *testing.T) {
 		}
 	})
 }
+
+func TestCreateSessionRejectsScopedStateKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state map[string]any
+		want  int
+	}{
+		{"app-scoped key", map[string]any{"app:shared": "x"}, http.StatusBadRequest},
+		{"user-scoped key", map[string]any{"user:shared": "x"}, http.StatusBadRequest},
+		{"temp-scoped key", map[string]any{"temp:scratch": "x"}, http.StatusBadRequest},
+		{"scoped mixed with a session key", map[string]any{"mine": "ok", "app:shared": "x"}, http.StatusBadRequest},
+		{"session-scoped key", map[string]any{"mine": "ok"}, http.StatusOK},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := session.InMemoryService()
+			controller := controllers.NewSessionsAPIController(service)
+
+			body, err := json.Marshal(map[string]any{"state": tt.state})
+			if err != nil {
+				t.Fatalf("Marshal() failed: %v", err)
+			}
+			ctx := authn.WithCaller(t.Context(), &authn.Caller{UserID: "user"})
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			request = mux.SetURLVars(request, map[string]string{
+				"app_name": "app", "user_id": "user", "session_id": "new-session",
+			})
+			recorder := httptest.NewRecorder()
+			controller.CreateSessionHandler(recorder, request)
+
+			if recorder.Code != tt.want {
+				t.Errorf("status = %d, want %d; body: %s", recorder.Code, tt.want, recorder.Body.String())
+			}
+
+			_, getErr := service.Get(t.Context(), &session.GetRequest{
+				AppName: "app", UserID: "user", SessionID: "new-session",
+			})
+			if tt.want == http.StatusBadRequest {
+				if !errors.Is(getErr, session.ErrNotFound) {
+					t.Errorf("Get() after rejected create = %v, want ErrNotFound", getErr)
+				}
+				return
+			}
+			if getErr != nil {
+				t.Fatalf("Get() after accepted create failed: %v", getErr)
+			}
+		})
+	}
+}
