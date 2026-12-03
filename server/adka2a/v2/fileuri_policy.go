@@ -297,13 +297,16 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	}
 	// Cloud Storage object names are literal, and ADK's GCS artifact service
 	// keeps spaces and non-ASCII characters in the gs:// URIs it builds, so the
-	// path of a gs:// URI may carry them as they are. url.Parse escapes them in
-	// EscapedPath, and the checks below read that.
+	// path of a gs:// URI may carry them as they are, as long as the path is
+	// valid UTF-8 as sent.
 	gsPath := -1
 	if len(s) > 5 && strings.EqualFold(s[:5], "gs://") {
 		if j := strings.IndexByte(s[5:], '/'); j >= 0 {
 			gsPath = 5 + j
 		}
+	}
+	if gsPath >= 0 && !utf8.ValidString(s[gsPath:]) {
+		return nil, "", 0, false
 	}
 	for i := range len(s) {
 		c := s[i]
@@ -321,6 +324,10 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	if err != nil || u.Scheme == "" || deniedFileURISchemes[u.Scheme] || u.Opaque != "" || u.User != nil {
 		return nil, "", 0, false
 	}
+	// url.Parse does not check the escapes in a query.
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return nil, "", 0, false
+	}
 	// url.Parse decodes escapes in the host, so a host that is not plain
 	// ASCII here was percent-encoded, and could spell a denied host.
 	if strings.ContainsFunc(u.Host, func(r rune) bool { return r == '%' || r >= utf8.RuneSelf }) || strings.HasPrefix(u.Host, "[") {
@@ -329,7 +336,9 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	host := strings.ToLower(u.Hostname())
 	labels := strings.Split(host, ".")
 	last := labels[len(labels)-1]
-	if host == "" || last == "" || deniedFileURIHosts[host] || strings.HasSuffix(host, ".localhost") {
+	// Outside http and https, url.Parse accepts a host with several colons, and
+	// Hostname strips only the last ":port", as in "localhost:80:80".
+	if host == "" || last == "" || strings.Contains(host, ":") || deniedFileURIHosts[host] || strings.HasSuffix(host, ".localhost") {
 		return nil, "", 0, false
 	}
 	web := u.Scheme == "http" || u.Scheme == "https"
@@ -375,10 +384,11 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	if !utf8.ValidString(decoded) || (u.Scheme != "gs" && strings.ContainsAny(decoded, pathLookalikes)) {
 		return nil, "", 0, false
 	}
-	// The gs:// exemption for literal non-ASCII characters does not extend to
-	// control characters or invisible formatting characters such as bidi
-	// overrides and zero-width spaces.
-	if u.Scheme == "gs" && strings.ContainsFunc(decoded, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+	// No path may hold a control character, encoded or not, C1 controls
+	// included. The gs:// exemption for literal non-ASCII characters does not
+	// extend to invisible formatting characters such as bidi overrides and
+	// zero-width spaces either.
+	if strings.ContainsFunc(decoded, func(r rune) bool { return unicode.IsControl(r) || (u.Scheme == "gs" && unicode.Is(unicode.Cf, r)) }) {
 		return nil, "", 0, false
 	}
 	// A server that decodes %2F or %3B before it resolves dot segments reads
