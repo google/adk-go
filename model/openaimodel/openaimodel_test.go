@@ -23,6 +23,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -34,10 +35,55 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/openaimodel/internal/responses"
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
 )
+
+// TestNewModel_GenAIProvider checks that only OpenAI's own endpoint reports
+// openai, and that any other endpoint keeps the provider its name gives.
+func TestNewModel_GenAIProvider(t *testing.T) {
+	unset := func(t *testing.T) {
+		t.Setenv("OPENAI_BASE_URL", "")
+		if err := os.Unsetenv("OPENAI_BASE_URL"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name      string
+		modelName string
+		cfg       ClientConfig
+		env       func(t *testing.T)
+		want      string
+	}{
+		{name: "plain config", modelName: "gpt-4o", cfg: ClientConfig{APIKey: "k"}, want: "openai"},
+		{name: "BaseURL", modelName: "gpt-4o", cfg: ClientConfig{APIKey: "k", BaseURL: "http://localhost:1"}, want: "unknown"},
+		{name: "BaseURL with a provider prefix", modelName: "vertex_ai/x", cfg: ClientConfig{APIKey: "k", BaseURL: "http://localhost:1"}, want: "gcp.vertex_ai"},
+		{name: "OPENAI_BASE_URL", modelName: "gpt-4o", cfg: ClientConfig{APIKey: "k"}, env: func(t *testing.T) { t.Setenv("OPENAI_BASE_URL", "http://localhost:1") }, want: "unknown"},
+		{name: "empty OPENAI_BASE_URL", modelName: "gpt-4o", cfg: ClientConfig{APIKey: "k"}, env: func(t *testing.T) { t.Setenv("OPENAI_BASE_URL", "") }, want: "unknown"},
+		{name: "Options", modelName: "gpt-4o", cfg: ClientConfig{APIKey: "k", Options: []option.RequestOption{option.WithMaxRetries(0)}}, want: "unknown"},
+	}
+	for _, api := range []API{APIResponses, APIChatCompletions} {
+		for _, tt := range tests {
+			t.Run(string(api)+"/"+tt.name, func(t *testing.T) {
+				unset(t)
+				if tt.env != nil {
+					tt.env(t)
+				}
+				cfg := tt.cfg
+				cfg.API = api
+				m, err := NewModel(t.Context(), tt.modelName, &cfg)
+				if err != nil {
+					t.Fatalf("NewModel() error = %v", err)
+				}
+				if got := genaiprovider.Resolve(m, genai.BackendUnspecified); got != tt.want {
+					t.Errorf("genaiprovider.Resolve() = %q, want %q", got, tt.want)
+				}
+			})
+		}
+	}
+}
 
 // TestNewModel_SelectsAPI is the facade's whole job: turn the config field into
 // the right endpoint. It asserts on the path the request reached, because that
