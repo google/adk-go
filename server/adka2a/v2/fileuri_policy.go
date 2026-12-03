@@ -77,9 +77,10 @@ var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 // Every policy denies a URI that cannot be checked safely, even under
 // [AllowAllFileURIs] or [FileURIPredicate]: one with a scheme such as file or
 // data, no host, user info, a port on a gs:// URI, a query or fragment on a
-// gs:// URI, localhost or a Google Cloud metadata host name, an IP address as
-// host (gs:// bucket names excepted), a host that is not plain ASCII, also
-// when percent-encoded, a space or a non-ASCII character (except in the path
+// gs:// URI, a localhost or cloud metadata host name (the same list as ADK
+// Java), an IP address as host (gs:// bucket names excepted), a host with more
+// than one colon, a host that is not plain ASCII, also when percent-encoded, a
+// space or a non-ASCII character (except in the path
 // of a gs:// URI, where Cloud Storage object names keep them literally, as
 // long as they are not control or invisible formatting characters), a
 // control character, a backslash, one of the characters "<>^`{|}, a literal
