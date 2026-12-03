@@ -16,7 +16,6 @@ package workflowinternal
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -76,16 +75,12 @@ func NewFinishTaskTool(taskAgent agent.Agent) (tool.Tool, error) {
 	} else {
 		// The unwrapped value becomes the task's output, and a nil output reads
 		// as "the task did not finish", so the delegation would never close.
-		// Declare and validate the result as non-nullable. Copy the schema so
-		// the agent's own OutputSchema keeps the Nullable and AnyOf the user set.
-		result := *newTool.userSchema
-		result.Nullable = nil
-		result.AnyOf = slices.DeleteFunc(slices.Clone(result.AnyOf), isNullSchema)
+		// Declare and validate the result as non-nullable.
 		newTool.wrapperKey = defaultWrapperKey
 		newTool.wrappedSchema = &genai.Schema{
 			Type: genai.TypeObject,
 			Properties: map[string]*genai.Schema{
-				newTool.wrapperKey: &result,
+				newTool.wrapperKey: nonNullable(newTool.userSchema),
 			},
 			Required: []string{newTool.wrapperKey},
 		}
@@ -123,6 +118,28 @@ func isObjectSchema(s *genai.Schema) bool {
 
 func isNullSchema(s *genai.Schema) bool {
 	return s != nil && genai.Type(strings.ToUpper(string(s.Type))) == genai.TypeNULL
+}
+
+// nonNullable returns a copy of s that does not accept null at the top level:
+// Nullable is cleared and NULL branches are dropped from AnyOf, through nested
+// unions too. Properties and Items are left as they are, so null stays allowed
+// inside an object or array. s itself is not modified.
+func nonNullable(s *genai.Schema) *genai.Schema {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	c.Nullable = nil
+	if len(s.AnyOf) > 0 {
+		c.AnyOf = make([]*genai.Schema, 0, len(s.AnyOf))
+		for _, branch := range s.AnyOf {
+			if isNullSchema(branch) {
+				continue
+			}
+			c.AnyOf = append(c.AnyOf, nonNullable(branch))
+		}
+	}
+	return &c
 }
 
 func (t *FinishTaskTool) Name() string {
