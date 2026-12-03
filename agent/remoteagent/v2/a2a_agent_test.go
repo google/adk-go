@@ -91,10 +91,14 @@ func startA2AServer(agentExecutor a2asrv.AgentExecutor) *testA2AServer {
 	}
 }
 
+// newTestAgentCard returns a streaming JSON-RPC card for server.
+func newTestAgentCard(server *testA2AServer) *a2a.AgentCard {
+	return &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+}
+
 func newA2ARemoteAgent(t *testing.T, name string, server *testA2AServer) agent.Agent {
 	t.Helper()
-	card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	return utils.Must(NewA2A(A2AConfig{AgentCard: card, Name: name}))
+	return utils.Must(NewA2A(A2AConfig{AgentCard: newTestAgentCard(server), Name: name}))
 }
 
 func newInvocationContext(t *testing.T, events []*session.Event) agent.InvocationContext {

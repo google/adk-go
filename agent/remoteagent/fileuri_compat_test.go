@@ -24,6 +24,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/runner"
@@ -33,18 +34,64 @@ import (
 
 const compatDenied = `[A2A file reference not loaded: name="", mime="image/png"]`
 
+// converterDenied is the placeholder for a file part the legacy converters
+// below returned, told apart from compatDenied by its MIME type.
+const converterDenied = `[A2A file reference not loaded: name="", mime="image/jpeg"]`
+
 var denyAll = adka2a.FileURIPredicate(func(context.Context, adka2a.FileURIRequest) bool { return false })
+
+// converterURI is the file URI the legacy converters below return, with MIME
+// type image/jpeg, so a test can tell their output from the default
+// conversion's.
+const converterURI = "gs://converter-out/a.jpg"
+
+var admitConverterURI = adka2a.FileURIPredicate(func(_ context.Context, req adka2a.FileURIRequest) bool {
+	return req.URI == converterURI
+})
+
+// legacyEventConverter turns every legacy message into an event with a file
+// part at converterURI.
+func legacyEventConverter(ctx agent.InvocationContext, _ *legacyA2A.MessageSendParams, event legacyA2A.Event, err error) (*session.Event, error) {
+	if err != nil || event == nil {
+		return nil, err
+	}
+	if _, ok := event.(*legacyA2A.Message); !ok {
+		return nil, nil
+	}
+	ev := adka2a.NewRemoteAgentEvent(ctx)
+	ev.Content = genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: converterURI, MIMEType: "image/jpeg"}}}, genai.RoleModel)
+	return ev, nil
+}
+
+// legacyPartConverter turns every legacy file part with a URI into file data
+// at converterURI.
+func legacyPartConverter(_ context.Context, _ legacyA2A.Event, part legacyA2A.Part) (*genai.Part, error) {
+	if fp, ok := part.(legacyA2A.FilePart); ok {
+		if _, ok := fp.File.(legacyA2A.FileURI); ok {
+			return &genai.Part{FileData: &genai.FileData{FileURI: converterURI, MIMEType: "image/jpeg"}}, nil
+		}
+	}
+	return adka2a.ToGenAIPart(part)
+}
 
 func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 	tests := []struct {
-		name   string
-		env    string
-		policy *adka2a.FileURIPolicy
-		want   string // the text or URI the agent's event carries
+		name          string
+		env           string
+		policy        *adka2a.FileURIPolicy
+		converter     A2AEventConverter
+		partConverter adka2a.A2APartConverter
+		want          string // the text or URI the agent's event carries
 	}{
 		{name: "default denies", want: compatDenied},
 		{name: "env var allows all", env: "true", want: "gs://peer-charts/a.png"},
 		{name: "a policy in code wins over the env var", env: "true", policy: denyAll, want: compatDenied},
+		{name: "a converter without a policy keeps its file parts", converter: legacyEventConverter, want: converterURI},
+		{name: "a policy admits a converter's file parts", policy: admitConverterURI, converter: legacyEventConverter, want: converterURI},
+		{name: "a policy checks a converter's file parts", env: "true", policy: denyAll, converter: legacyEventConverter, want: converterDenied},
+		{name: "a part converter without a policy keeps its file parts", partConverter: legacyPartConverter, want: converterURI},
+		{name: "a policy admits a part converter's file parts", policy: admitConverterURI, partConverter: legacyPartConverter, want: converterURI},
+		{name: "a policy checks a part converter's file parts", env: "true", policy: denyAll, partConverter: legacyPartConverter, want: converterDenied},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,7 +99,7 @@ func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 			server := startA2AServer(t, &mockV2Executor{events: []v2a2a.Event{
 				v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewFileURLPart("gs://peer-charts/a.png", "image/png")),
 			}})
-			agnt, err := NewA2A(A2AConfig{Name: "remote-agent", AgentCard: newLegacyCard(server.URL), FileURIPolicy: tc.policy})
+			agnt, err := NewA2A(A2AConfig{Name: "remote-agent", AgentCard: newLegacyCard(server.URL), FileURIPolicy: tc.policy, Converter: tc.converter, A2APartConverter: tc.partConverter})
 			if err != nil {
 				t.Fatalf("NewA2A() error = %v", err)
 			}
@@ -83,14 +130,18 @@ func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 
 func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 	tests := []struct {
-		name   string
-		env    string
-		policy *adka2a.FileURIPolicy
-		want   string // the text or URI the model receives for the file
+		name      string
+		env       string
+		policy    *adka2a.FileURIPolicy
+		converter adka2a.A2APartConverter
+		want      string // the text or URI the model receives for the file
 	}{
 		{name: "default denies", want: compatDenied},
 		{name: "a policy in code wins over the env var", env: "true", policy: denyAll, want: compatDenied},
 		{name: "a policy admits", policy: adka2a.AllowAllFileURIs(), want: "gs://caller-files/a.png"},
+		{name: "a converter without a policy keeps its file parts", converter: legacyPartConverter, want: converterURI},
+		{name: "a policy admits a converter's file parts", policy: admitConverterURI, converter: legacyPartConverter, want: converterURI},
+		{name: "a policy checks a converter's file parts", env: "true", policy: denyAll, converter: legacyPartConverter, want: converterDenied},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -101,8 +152,9 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 				t.Fatal(err)
 			}
 			executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
-				RunnerConfig:  runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()},
-				FileURIPolicy: tc.policy,
+				RunnerConfig:     runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()},
+				FileURIPolicy:    tc.policy,
+				A2APartConverter: tc.converter,
 			})
 			reqCtx := &legacyASrv.RequestContext{
 				ContextID: "ctx",

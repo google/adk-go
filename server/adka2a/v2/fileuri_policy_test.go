@@ -193,7 +193,7 @@ func TestFileURIPolicy_DefaultDenies(t *testing.T) {
 }
 
 func TestFileURIPolicy_EnvVar(t *testing.T) {
-	for _, value := range []string{"1", "true", "TRUE"} {
+	for _, value := range []string{"1", "true", "TRUE", "True"} {
 		t.Run(value, func(t *testing.T) {
 			t.Setenv(fileURIAllowAllEnv, value)
 			var policy *FileURIPolicy
@@ -209,7 +209,9 @@ func TestFileURIPolicy_EnvVar(t *testing.T) {
 			}
 		})
 	}
-	for _, value := range []string{"", "0", "false", "yes"} {
+	// Values are not trimmed: an operator who quotes one with a space gets the
+	// deny default.
+	for _, value := range []string{"", "0", "false", "yes", " true", "true ", " 1", "01"} {
 		t.Run("off/"+value, func(t *testing.T) {
 			t.Setenv(fileURIAllowAllEnv, value)
 			var policy *FileURIPolicy
@@ -230,7 +232,25 @@ func TestFileURIPolicy_EnvVar(t *testing.T) {
 		if admitted(t, FileURIPredicate(nil), "gs://uploads/a.pdf") {
 			t.Error("the env var widened a nil predicate")
 		}
+		if admitted(t, &FileURIPolicy{}, "gs://uploads/a.pdf") {
+			t.Error("the env var widened the zero-value policy")
+		}
 	})
+}
+
+func TestFileURIPolicy_LengthLimit(t *testing.T) {
+	policy := AllowAllFileURIs()
+	for _, base := range []string{"https://example.com/", "gs://bucket/"} {
+		for _, tc := range []struct {
+			n    int
+			want bool
+		}{{2047, true}, {2048, true}, {2049, false}} {
+			uri := base + strings.Repeat("a", tc.n-len(base))
+			if got := admitted(t, policy, uri); got != tc.want {
+				t.Errorf("AllowAllFileURIs admitted a %d-byte %s URI = %v, want %v", tc.n, base, got, tc.want)
+			}
+		}
+	}
 }
 
 func TestAllowAllFileURIs(t *testing.T) {
@@ -275,6 +295,8 @@ func TestAllowFileURIPrefixes(t *testing.T) {
 		"https://files.example.com/public/a.pdf",
 		"https://FILES.example.com/public/a.pdf?sig=1",
 		"HTTPS://files.example.com/public/a.pdf",
+		"GS://my-bucket/uploads/a.pdf",
+		"Gs://my-bucket/uploads/a.pdf",
 		"s3://bucket/x/a.pdf",
 	} {
 		if !admitted(t, policy, uri) {
@@ -287,6 +309,8 @@ func TestAllowFileURIPrefixes(t *testing.T) {
 		"gs://my-bucket-2/uploads/a.pdf",
 		"gs://my-bucket/other/a.pdf",
 		"gs://my-bucket/Uploads/a.pdf",
+		"GS://my-bucket/other/a.pdf",
+		"GS://my-bucket-2/uploads/a.pdf",
 		"gs://my-bucket/uploads/../secrets/a.pdf",
 		"gs://my-bucket/uploads/%2e%2e/secrets/a.pdf",
 		"s3://bucket/x/%EF%BC%8E%EF%BC%8E/a.pdf",
