@@ -28,6 +28,7 @@ import (
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/workflow"
 )
 
@@ -134,13 +135,19 @@ func (a *workflowAgent) detectResume(ctx agent.InvocationContext) (map[string]an
 	}
 
 	responses := map[string]any{}
+	// Answers to adk_request_credential calls resume a node only when
+	// rehydration matched them to one, as a ToolNode waits on the
+	// credential it asked for.
+	credentials := map[string]any{}
 	for _, fr := range frs {
-		if fr.Name != workflow.WorkflowInputFunctionCallName {
-			continue
+		switch fr.Name {
+		case workflow.WorkflowInputFunctionCallName:
+			responses[fr.ID] = decodeWorkflowInputResponse(fr)
+		case toolauth.RequestCredentialFunctionCallName:
+			credentials[fr.ID] = decodeWorkflowInputResponse(fr)
 		}
-		responses[fr.ID] = decodeWorkflowInputResponse(fr)
 	}
-	if len(responses) == 0 {
+	if len(responses) == 0 && len(credentials) == 0 {
 		return nil, nil, false, nil
 	}
 
@@ -154,6 +161,16 @@ func (a *workflowAgent) detectResume(ctx agent.InvocationContext) (map[string]an
 		return nil, nil, false, err
 	}
 	if state == nil {
+		return nil, nil, false, nil
+	}
+	for _, ns := range state.Nodes {
+		for id := range ns.ResumedInputs {
+			if r, ok := credentials[id]; ok {
+				responses[id] = r
+			}
+		}
+	}
+	if len(responses) == 0 {
 		return nil, nil, false, nil
 	}
 	// The runner has already persisted this turn's answers. Rehydration

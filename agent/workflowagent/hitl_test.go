@@ -24,12 +24,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/workflow"
 )
 
@@ -658,5 +660,39 @@ func approvalSchema() *jsonschema.Schema {
 			"approved": {Type: "boolean"},
 		},
 		Required: []string{"approved"},
+	}
+}
+
+// An answer to a node's adk_request_credential call resumes the node waiting
+// on it, as a ToolNode does on the credential it asked for.
+func TestWorkflowAgent_CredentialAnswerResumesWaitingNode(t *testing.T) {
+	const callID = "wf_auth:test_workflow@1/auth@1"
+	var resumed atomic.Value
+	auth := newHitlNode("auth", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+		if answer, ok := ctx.ResumedInput(callID); ok {
+			resumed.Store(answer)
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Output = "authorized"
+			yield(ev, nil)
+			return
+		}
+		ev := session.NewEvent(ctx, ctx.InvocationID())
+		ev.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+			FunctionCall: &genai.FunctionCall{ID: callID, Name: toolauth.RequestCredentialFunctionCallName},
+		}}}
+		ev.LongRunningToolIDs = []string{callID}
+		yield(ev, nil)
+	})
+	auth.BaseNode = workflow.NewBaseNode("auth", "", workflow.NodeConfig{RerunOnResume: new(true)})
+	a := makeAgent(t, workflow.Chain(workflow.Start, auth))
+	sess := newFakeSession()
+	runFreshTurn(t, sess, a, "go")
+
+	answer := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: callID, Name: toolauth.RequestCredentialFunctionCallName, Response: map[string]any{"apiKey": "k"},
+	}}}}
+	drainAgent(t, sess, a.Run(newMockCtx(sess, a, answer)), nil)
+	if diff := cmp.Diff(map[string]any{"apiKey": "k"}, resumed.Load()); diff != "" {
+		t.Errorf("resumed input mismatch (-want +got):\n%s", diff)
 	}
 }

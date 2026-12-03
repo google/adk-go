@@ -209,7 +209,7 @@ func (n *ToolNode) toolArgs(ctx agent.Context, input any) (map[string]any, error
 		case len(requiredParams) == 1:
 			args = map[string]any{requiredParams[0]: v}
 		default:
-			return nil, fmt.Errorf("%w for node %q: the input to a tool node must be a map of tool arguments or nil, got %T", ErrInputValidation, n.Name(), v)
+			return nil, fmt.Errorf("%w for node %q: The input to ToolNode must be a dictionary of tool arguments or nil, but got %T", ErrInputValidation, n.Name(), v)
 		}
 	}
 
@@ -519,16 +519,22 @@ func (n *ToolNode) applyAuthResume(ctx agent.Context) error {
 	}
 	answer := authAnswer(cfg, resp)
 	if answer == nil {
-		return fmt.Errorf("the auth response for tool node %s is malformed: got %T", ctx.Path(), resp)
+		return fmt.Errorf("%s (tool node %s, got %T)", malformedAuthResponse, ctx.Path(), resp)
 	}
 	// Like the agent flow, the credential goes into the session's state
 	// directly rather than through an event, so it is never persisted or
 	// streamed.
 	if _, err := authhandler.StoreAuthResponse(sess.State(), cfg, answer); err != nil {
-		return fmt.Errorf("the auth response for tool node %s is malformed: %w", ctx.Path(), err)
+		return fmt.Errorf("%s (tool node %s): %w", malformedAuthResponse, ctx.Path(), err)
 	}
 	return nil
 }
+
+// malformedAuthResponse is adk-python's message for an answer to a credential
+// request that carries no credential (workflow/utils/_workflow_hitl_utils.py,
+// process_auth_resume).
+const malformedAuthResponse = "The auth response is malformed or does not carry back the state generated for this auth request. " +
+	"Return the auth config from the credential request with the authorization result filled in."
 
 // requestedAuthConfig returns the auth config of the last
 // adk_request_credential call with ID interruptID in events, or nil.
