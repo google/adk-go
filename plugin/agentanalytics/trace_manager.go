@@ -3497,8 +3497,8 @@ type invocationTrace struct {
 	// callback of the invocation ran in when no OpenTelemetry span was active
 	// at invocation start (for example, when neither the caller nor the runner
 	// opened a span before plugin callbacks). Later callbacks that run in no
-	// span adopt this trace ID once an agent or model span establishes one.
-	// Eviction reads it without holding mu.
+	// span adopt this trace ID once a callback runs in a span (for example, an
+	// agent, model, tool, or caller span). Eviction reads it without holding mu.
 	adoptedTraceID atomic.Value
 
 	// traceID, rootSpanID and rootParentSpanID are initialized before inv is
@@ -12184,17 +12184,10 @@ func contextParentMap(ctx context.Context) (res map[string]agent.Agent) {
 }
 
 var (
-	pluginPtrType        = reflect.TypeFor[*baseplugin.Plugin]()
-	uuidProviderType     = reflect.TypeFor[platform.UUIDProvider]()
-	pluginManagerPkgPath = adkPkgPrefix + "internal/plugininternal"
+	uuidProviderType = reflect.TypeFor[platform.UUIDProvider]()
 
 	uuidProviderKeyOnce sync.Once
 	uuidProviderCtxKey  any
-
-	pluginManagerKeyMu        sync.Mutex
-	pluginManagerCtxKey       any
-	pluginManagerStructType   reflect.Type
-	pluginManagerPluginsField = -1
 )
 
 // directStructField returns the direct field of v named name without traversing
@@ -12207,11 +12200,6 @@ func directStructField(v reflect.Value, name string) reflect.Value {
 		}
 	}
 	return reflect.Value{}
-}
-
-func isPluginManagerType(t reflect.Type) bool {
-	return t != nil && t.Kind() == reflect.Struct &&
-		t.Name() == "PluginManager" && t.PkgPath() == pluginManagerPkgPath
 }
 
 func discoverUUIDProviderCtxKey() any {
@@ -12245,130 +12233,41 @@ func discoverUUIDProviderCtxKey() any {
 	return uuidProviderCtxKey
 }
 
-func discoverPluginManagerCtxKey(ctx context.Context) any {
-	pluginManagerKeyMu.Lock()
-	defer pluginManagerKeyMu.Unlock()
-	if pluginManagerCtxKey == nil {
-		key, structType, pluginsField := probePluginManagerCtxKey(ctx)
-		if key != nil && structType != nil && pluginsField >= 0 {
-			pluginManagerStructType = structType
-			pluginManagerPluginsField = pluginsField
-			pluginManagerCtxKey = key
-		}
-	}
-	return pluginManagerCtxKey
-}
-
-// probePluginManagerCtxKey reads ADK's unexported PluginManager context key
-// and layout from an existing callback context. Starting a runner for discovery
-// would emit an invocation span, even if its agent returned immediately.
-func probePluginManagerCtxKey(ctx context.Context) (key any, structType reflect.Type, pluginsField int) {
-	pluginsField = -1
-	defer func() {
-		if r := recover(); r != nil {
-			key, structType, pluginsField = nil, nil, -1
-		}
-	}()
-	queue := []reflect.Value{reflect.ValueOf(ctx)}
-	seen := map[visitedContextStruct]bool{}
-	for len(queue) > 0 {
-		v := queue[0]
-		queue = queue[1:]
-		var ptr uintptr
-		for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
-			if v.IsNil() {
-				v = reflect.Value{}
-				break
-			}
-			if v.Kind() == reflect.Pointer {
-				ptr = v.Pointer()
-			}
-			v = v.Elem()
-		}
-		if !v.IsValid() || v.Kind() != reflect.Struct {
-			continue
-		}
-		if ptr != 0 {
-			visitKey := visitedContextStruct{ptr: ptr, typ: v.Type()}
-			if seen[visitKey] {
-				continue
-			}
-			seen[visitKey] = true
-		}
-		if v.Type().PkgPath() == "context" && v.Type().Name() == "valueCtx" {
-			if kVal, val := directStructField(v, "key"), directStructField(v, "val"); kVal.IsValid() && val.IsValid() {
-				if val.Kind() == reflect.Interface && !val.IsNil() {
-					val = val.Elem()
-				}
-				if val.Kind() == reflect.Pointer && !val.IsNil() && isPluginManagerType(val.Type().Elem()) {
-					vt := val.Type().Elem()
-					for sf := range vt.Fields() {
-						if len(sf.Index) == 1 && sf.Name == "plugins" && sf.Type.Kind() == reflect.Slice && sf.Type.Elem() == pluginPtrType {
-							if k, ok := exportContextKey(kVal); ok && reflect.TypeOf(k).PkgPath() == pluginManagerPkgPath+"/plugincontext" {
-								return k, vt, sf.Index[0]
-							}
-						}
-					}
-				}
-			}
-		}
-		c1, c2 := adkContextChildren(v)
-		queue = append(queue, c1, c2)
-	}
-	return nil, nil, -1
-}
-
-// contextHasAfterAgentPlugin queries ctx for ADK's PluginManager using the
-// once-discovered context key and reports whether any other registered plugin
-// (before or after self) defines an AfterAgentCallback, since ADK builds the
-// single after-agent event after all AfterAgentCallbacks run. When self != nil
-// and PluginManager or self cannot be resolved (for example, when self is
-// wrapped inside a composing plugin), it conservatively reports true so
-// post-retirement after-agent events are never falsely excluded. When self is
-// nil (as in direct traceManager unit tests), it falls back to matching
-// pluginName once and reports false if ctx carries no PluginManager.
+// contextHasAfterAgentPlugin queries ctx via plugin.FromContext and reports
+// whether any other registered plugin (before or after self) defines an
+// AfterAgentCallback, since ADK builds the single after-agent event after all
+// AfterAgentCallbacks run. When self != nil and ctx carries no plugins or self
+// is not in the returned list (for example, when self is wrapped inside a
+// composing plugin or ctx was rebound without the runner's plugins), it
+// conservatively reports true so post-retirement after-agent events are never
+// falsely excluded. When self is nil (as in direct traceManager unit tests),
+// it falls back to matching pluginName once and reports false if ctx carries
+// no plugins.
 func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) (res bool) {
 	unknown := self != nil
 	if ctx == nil {
 		return unknown
 	}
-	key := discoverPluginManagerCtxKey(ctx)
-	if key == nil || pluginManagerStructType == nil || pluginManagerPluginsField < 0 {
-		return unknown
-	}
-	raw, ok := func() (val any, ok bool) {
+	plugins, ok := func() (ps []*baseplugin.Plugin, ok bool) {
 		defer func() {
 			if recover() != nil {
-				val, ok = nil, false
+				ps, ok = nil, false
 			}
 		}()
-		return ctx.Value(key), true
+		return baseplugin.FromContext(ctx), true
 	}()
-	if !ok || raw == nil {
+	if !ok || len(plugins) == 0 {
 		return unknown
 	}
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
 			res = true
 		}
 	}()
-	v := reflect.ValueOf(raw)
-	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
-		return unknown
-	}
-	elem := v.Elem()
-	if elem.Type() != pluginManagerStructType {
-		return unknown
-	}
-	plugins := elem.Field(pluginManagerPluginsField)
-	n := plugins.Len()
-	pluginElemType := pluginPtrType.Elem()
 	selfIdx := -1
 	if self != nil {
-		selfPtr := reflect.ValueOf(self).Pointer()
-		for i := range n {
-			elem := plugins.Index(i)
-			if elem.Kind() == reflect.Pointer && !elem.IsNil() && elem.Pointer() == selfPtr {
+		for i, p := range plugins {
+			if p == self {
 				selfIdx = i
 				break
 			}
@@ -12377,34 +12276,21 @@ func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) (r
 			return true
 		}
 	} else {
-		for i := range n {
-			elem := plugins.Index(i)
-			if elem.Kind() != reflect.Pointer || elem.IsNil() || elem.Elem().Type() != pluginElemType {
+		for i, p := range plugins {
+			if p == nil {
 				return true
 			}
-			nameField := directStructField(elem.Elem(), "name")
-			if !nameField.IsValid() || nameField.Kind() != reflect.String {
-				return true
-			}
-			if nameField.String() == pluginName {
+			if p.Name() == pluginName {
 				selfIdx = i
 				break
 			}
 		}
 	}
-	for k := range n {
-		if k == selfIdx {
+	for i, p := range plugins {
+		if i == selfIdx {
 			continue
 		}
-		elem := plugins.Index(k)
-		if elem.Kind() != reflect.Pointer || elem.IsNil() || elem.Elem().Type() != pluginElemType {
-			return true
-		}
-		cb := directStructField(elem.Elem(), "afterAgentCallback")
-		if !cb.IsValid() || cb.Kind() != reflect.Func {
-			return true
-		}
-		if !cb.IsNil() {
+		if p == nil || p.AfterAgentCallback() != nil {
 			return true
 		}
 	}
