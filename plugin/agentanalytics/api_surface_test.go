@@ -21,12 +21,16 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
 	"go/types"
 	"iter"
 	"net/http"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,6 +347,467 @@ func TestStructLiterals_ExternalPositionalRejected(t *testing.T) {
 			}
 		})
 	}
+}
+
+type exportedStructContract struct {
+	name       string
+	typ        reflect.Type
+	comparable bool
+}
+
+// allExportedStructs enumerates every exported struct type in package
+// agentanalytics together with its pinned comparability contract.
+// TestExportedStructs_ExhaustiveGuardAndComparability verifies via go/ast that
+// this registry matches every exported struct declared in non-test package
+// source files.
+func allExportedStructs() []exportedStructContract {
+	return []exportedStructContract{
+		{name: "BigQueryAgentAnalyticsPlugin", typ: reflect.TypeFor[agentanalytics.BigQueryAgentAnalyticsPlugin](), comparable: true},
+		{name: "Config", typ: reflect.TypeFor[agentanalytics.Config](), comparable: false},
+		{name: "DropStats", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: true},
+		{name: "GCSUploadRequest", typ: reflect.TypeFor[agentanalytics.GCSUploadRequest](), comparable: false},
+		{name: "RetryConfig", typ: reflect.TypeFor[agentanalytics.RetryConfig](), comparable: true},
+		{name: "ToolResultVerdict", typ: reflect.TypeFor[agentanalytics.ToolResultVerdict](), comparable: true},
+		{name: "ViewDefinition", typ: reflect.TypeFor[agentanalytics.ViewDefinition](), comparable: true},
+	}
+}
+
+type exportedStructAST struct {
+	name          string
+	hasUnexported bool
+}
+
+func parsePackageNonTestFiles(dir, pkgName string) ([]*ast.File, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s: %w", dir, err)
+	}
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			return nil, fmt.Errorf("parsing %s: %w", name, err)
+		}
+		if f.Name.Name != pkgName {
+			return nil, fmt.Errorf("%s declares package %q, want %q", name, f.Name.Name, pkgName)
+		}
+		files = append(files, f)
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("found no non-test .go files in %s", dir)
+	}
+	return files, nil
+}
+
+// predeclaredNonStructTypes lists Go's predeclared non-struct universe type
+// names so AST discovery can verify exported types defined over them are not
+// structs while failing closed on unresolved external selector types.
+var predeclaredNonStructTypes = map[string]bool{
+	"any":        true,
+	"bool":       true,
+	"byte":       true,
+	"comparable": true,
+	"complex64":  true,
+	"complex128": true,
+	"error":      true,
+	"float32":    true,
+	"float64":    true,
+	"int":        true,
+	"int8":       true,
+	"int16":      true,
+	"int32":      true,
+	"int64":      true,
+	"rune":       true,
+	"string":     true,
+	"uint":       true,
+	"uint8":      true,
+	"uint16":     true,
+	"uint32":     true,
+	"uint64":     true,
+	"uintptr":    true,
+}
+
+type exportedTypeResolution int
+
+const (
+	resolvedUnresolved exportedTypeResolution = iota
+	resolvedLocalStruct
+	resolvedKnownNonStruct
+)
+
+func formatASTExpr(expr ast.Expr) string {
+	var buf bytes.Buffer
+	if err := printer.Fprint(&buf, token.NewFileSet(), expr); err != nil {
+		return fmt.Sprintf("%T", expr)
+	}
+	return buf.String()
+}
+
+func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[string]string) ([]exportedStructAST, []error) {
+	typeSpecs := make(map[string]*ast.TypeSpec)
+	var exportedNames []string
+	for _, f := range files {
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok {
+					continue
+				}
+				typeSpecs[ts.Name.Name] = ts
+				if ast.IsExported(ts.Name.Name) {
+					exportedNames = append(exportedNames, ts.Name.Name)
+				}
+			}
+		}
+	}
+	slices.Sort(exportedNames)
+	exportedNames = slices.Compact(exportedNames)
+
+	var out []exportedStructAST
+	var errs []error
+	for _, name := range exportedNames {
+		ts := typeSpecs[name]
+		kind, st, detail := resolveExportedType(ts.Type, typeSpecs, map[string]bool{name: true})
+		switch kind {
+		case resolvedLocalStruct:
+			out = append(out, exportedStructAST{
+				name:          name,
+				hasUnexported: structHasUnexportedField(st),
+			})
+		case resolvedKnownNonStruct:
+			continue
+		default:
+			if wantExpr, ok := allowedExternalNonStructs[name]; ok {
+				if wantExpr == detail {
+					continue
+				}
+				errs = append(errs, fmt.Errorf("exported type %s underlying external type changed to %s, want allowlisted %s", name, detail, wantExpr))
+				continue
+			}
+			errs = append(errs, fmt.Errorf("exported type %s has unresolved underlying type %s; cannot verify via AST whether it is a struct (add %q: %q to allowedExternalNonStructTypes only if verified non-struct)", name, detail, name, detail))
+		}
+	}
+	return out, errs
+}
+
+func resolveExportedType(expr ast.Expr, typeSpecs map[string]*ast.TypeSpec, seen map[string]bool) (exportedTypeResolution, *ast.StructType, string) {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StructType:
+			return resolvedLocalStruct, e, ""
+		case *ast.InterfaceType, *ast.FuncType, *ast.ArrayType, *ast.MapType, *ast.ChanType, *ast.StarExpr:
+			return resolvedKnownNonStruct, nil, ""
+		case *ast.IndexExpr:
+			if id, ok := e.X.(*ast.Ident); ok {
+				if target, exists := typeSpecs[id.Name]; exists {
+					if seen[id.Name] {
+						return resolvedUnresolved, nil, "cycle(" + id.Name + ")"
+					}
+					seen[id.Name] = true
+					expr = target.Type
+					continue
+				}
+			}
+			return resolvedUnresolved, nil, formatASTExpr(e)
+		case *ast.IndexListExpr:
+			if id, ok := e.X.(*ast.Ident); ok {
+				if target, exists := typeSpecs[id.Name]; exists {
+					if seen[id.Name] {
+						return resolvedUnresolved, nil, "cycle(" + id.Name + ")"
+					}
+					seen[id.Name] = true
+					expr = target.Type
+					continue
+				}
+			}
+			return resolvedUnresolved, nil, formatASTExpr(e)
+		case *ast.Ident:
+			if seen[e.Name] {
+				return resolvedUnresolved, nil, "cycle(" + e.Name + ")"
+			}
+			if target, ok := typeSpecs[e.Name]; ok {
+				seen[e.Name] = true
+				expr = target.Type
+				continue
+			}
+			if predeclaredNonStructTypes[e.Name] {
+				return resolvedKnownNonStruct, nil, ""
+			}
+			return resolvedUnresolved, nil, e.Name
+		case *ast.SelectorExpr:
+			return resolvedUnresolved, nil, formatASTExpr(e)
+		default:
+			return resolvedUnresolved, nil, formatASTExpr(expr)
+		}
+	}
+}
+
+func structHasUnexportedField(st *ast.StructType) bool {
+	if st == nil || st.Fields == nil {
+		return false
+	}
+	for _, field := range st.Fields.List {
+		if len(field.Names) > 0 {
+			for _, name := range field.Names {
+				if !ast.IsExported(name.Name) {
+					return true
+				}
+			}
+			continue
+		}
+		if name, ok := embeddedFieldName(field.Type); ok && !ast.IsExported(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func embeddedFieldName(expr ast.Expr) (string, bool) {
+	for {
+		switch e := expr.(type) {
+		case *ast.ParenExpr:
+			expr = e.X
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name, true
+		case *ast.SelectorExpr:
+			return e.Sel.Name, true
+		default:
+			return "", false
+		}
+	}
+}
+
+// allowedExternalNonStructTypes maps exported type names in package
+// agentanalytics to the exact external type expression verified not to be a
+// struct (empty today). Changing an allowlisted type's underlying selector
+// fails the test until re-verified.
+var allowedExternalNonStructTypes = map[string]string{}
+
+func TestExportedStructs_ExhaustiveGuardAndComparability(t *testing.T) {
+	files, err := parsePackageNonTestFiles(".", "agentanalytics")
+	if err != nil {
+		t.Fatalf("parsePackageNonTestFiles() failed: %v", err)
+	}
+	discovered, unresolvedErrs := discoverExportedStructs(files, allowedExternalNonStructTypes)
+	for _, uerr := range unresolvedErrs {
+		t.Error(uerr)
+	}
+	if len(discovered) == 0 {
+		t.Fatal("discoverExportedStructs() found 0 exported structs")
+	}
+
+	var discoveredNames []string
+	for _, es := range discovered {
+		discoveredNames = append(discoveredNames, es.name)
+		if !es.hasUnexported {
+			t.Errorf("exported struct %s has no unexported field; add an unexported field (e.g. `_ struct{} `json:\"-\"``) to prevent external positional literals", es.name)
+		}
+	}
+
+	contracts := allExportedStructs()
+	var registeredNames []string
+	allForProbe := make([]guardedStruct, 0, len(contracts))
+	for _, c := range contracts {
+		registeredNames = append(registeredNames, c.name)
+		allForProbe = append(allForProbe, guardedStruct{name: c.name, typ: c.typ})
+	}
+	slices.Sort(registeredNames)
+	if diff := cmp.Diff(registeredNames, discoveredNames); diff != "" {
+		t.Fatalf("AST-discovered exported structs mismatch allExportedStructs() (-registered +discovered):\n%s", diff)
+	}
+
+	// Ensure every struct in guardedStructs() is also covered by allExportedStructs().
+	registeredSet := make(map[string]bool, len(contracts))
+	for _, c := range contracts {
+		registeredSet[c.name] = true
+	}
+	for _, gs := range guardedStructs() {
+		if !registeredSet[gs.name] {
+			t.Errorf("guardedStructs() entry %s missing from allExportedStructs()", gs.name)
+		}
+	}
+
+	probePkg, err := probePackage(allForProbe)
+	if err != nil {
+		t.Fatalf("probePackage(allExportedStructs) failed: %v", err)
+	}
+
+	for _, c := range contracts {
+		t.Run(c.name, func(t *testing.T) {
+			if c.typ.PkgPath() != agentAnalyticsPkgPath || c.typ.Name() != c.name || c.typ.Kind() != reflect.Struct {
+				t.Fatalf("entry %q has reflect type %q.%q (%v), want struct %q.%q",
+					c.name, c.typ.PkgPath(), c.typ.Name(), c.typ.Kind(), agentAnalyticsPkgPath, c.name)
+			}
+			hasUnexported := false
+			var positional []string
+			for sf := range c.typ.Fields() {
+				if sf.IsExported() {
+					positional = append(positional, "z."+sf.Name)
+				} else {
+					hasUnexported = true
+				}
+			}
+			if !hasUnexported {
+				t.Errorf("%s has no unexported field via reflection", c.name)
+			}
+			if got := c.typ.Comparable(); got != c.comparable {
+				t.Errorf("%s reflect.Type.Comparable() = %v, want %v", c.name, got, c.comparable)
+			}
+			if errs := typecheckLiteral(probePkg, c.name, nil); len(errs) != 0 {
+				t.Errorf("empty literal %s{} failed external type-check: %v", c.name, errs)
+			}
+			if len(positional) > 0 {
+				if errs := typecheckLiteral(probePkg, c.name, positional); len(errs) == 0 {
+					t.Errorf("positional literal of %s compiled without error, want rejection", c.name)
+				}
+			}
+		})
+	}
+
+	t.Run("ASTDiscoveryCases", func(t *testing.T) {
+		const fixtureSrc = `package agentanalytics
+
+type hidden struct{}
+
+type unexportedUnguarded struct {
+	X int
+}
+
+type ExportedUnguarded struct {
+	X int
+	Y string
+}
+
+type ExportedEmpty struct{}
+
+type ExportedBlankGuard struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	X int
+}
+
+type ExportedNamedUnexported struct {
+	X     int
+	state int
+}
+
+type ExportedEmbeddedUnexported struct {
+	*hidden
+	X int
+}
+
+type ExportedEmbedsOnlyExported struct {
+	ExportedBlankGuard
+	Extra int
+}
+
+type ExportedAliasUnguarded = unexportedUnguarded
+
+type ExportedDefinedUnguarded unexportedUnguarded
+
+type ExportedInterface interface {
+	Do()
+}
+
+type ExportedFunc func() error
+
+type ExportedInt int
+
+type ExportedSlice []string
+
+type ExportedMap map[string]int
+
+type ExportedPtr *hidden
+`
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "fixture.go", fixtureSrc, 0)
+		if err != nil {
+			t.Fatalf("parser.ParseFile(fixture.go): %v", err)
+		}
+		got, unresolvedErrs := discoverExportedStructs([]*ast.File{f}, nil)
+		if len(unresolvedErrs) != 0 {
+			t.Fatalf("discoverExportedStructs(fixture) returned unexpected unresolved errors: %v", unresolvedErrs)
+		}
+		want := []exportedStructAST{
+			{name: "ExportedAliasUnguarded", hasUnexported: false},
+			{name: "ExportedBlankGuard", hasUnexported: true},
+			{name: "ExportedDefinedUnguarded", hasUnexported: false},
+			{name: "ExportedEmbeddedUnexported", hasUnexported: true},
+			{name: "ExportedEmbedsOnlyExported", hasUnexported: false},
+			{name: "ExportedEmpty", hasUnexported: false},
+			{name: "ExportedNamedUnexported", hasUnexported: true},
+			{name: "ExportedUnguarded", hasUnexported: false},
+		}
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+			t.Fatalf("discoverExportedStructs(fixture) mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("ASTDiscoveryFailsClosedOnUnresolvedExternalTypes", func(t *testing.T) {
+		const extFixtureSrc = `package agentanalytics
+
+type ExportedFieldSchema bq.FieldSchema
+
+type ExportedFieldSchemaAlias = bq.FieldSchema
+
+type localExt = bq.FieldSchema
+
+type ExportedViaLocalExt localExt
+
+type ExportedGenericExt = pkg.Generic[int]
+
+type AllowedExternalDuration = time.Duration
+
+type ChangedExternalType = bq.FieldSchema
+`
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "ext_fixture.go", extFixtureSrc, 0)
+		if err != nil {
+			t.Fatalf("parser.ParseFile(ext_fixture.go): %v", err)
+		}
+		gotStructs, gotErrs := discoverExportedStructs([]*ast.File{f}, map[string]string{
+			"AllowedExternalDuration": "time.Duration",
+			"ChangedExternalType":     "time.Duration",
+		})
+		if len(gotStructs) != 0 {
+			t.Errorf("discoverExportedStructs(ext_fixture) structs = %v, want empty", gotStructs)
+		}
+		var errMsgs []string
+		for _, e := range gotErrs {
+			errMsgs = append(errMsgs, e.Error())
+		}
+		joined := strings.Join(errMsgs, "\n")
+		for _, wantSub := range []string{
+			"exported type ExportedFieldSchema has unresolved underlying type bq.FieldSchema",
+			"exported type ExportedFieldSchemaAlias has unresolved underlying type bq.FieldSchema",
+			"exported type ExportedViaLocalExt has unresolved underlying type bq.FieldSchema",
+			"exported type ExportedGenericExt has unresolved underlying type pkg.Generic[int]",
+			"exported type ChangedExternalType underlying external type changed to bq.FieldSchema, want allowlisted time.Duration",
+		} {
+			if !strings.Contains(joined, wantSub) {
+				t.Errorf("unresolved errors = %q, want substring %q", joined, wantSub)
+			}
+		}
+		if len(gotErrs) != 5 {
+			t.Errorf("got %d unresolved errors, want 5 (AllowedExternalDuration should match allowlist): %v", len(gotErrs), gotErrs)
+		}
+	})
 }
 
 func TestRetryConfig_ValidationErrorIncludesAllExportedFields(t *testing.T) {
