@@ -237,8 +237,8 @@ func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConv
 //
 // File URIs go through the default [FileURIPolicy]: unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
-// with a URI becomes a placeholder text part. A denial records no span event,
-// because there is no context to record it in. Use [FileURIPolicy.ToGenAIPart]
+// with a URI becomes a placeholder text part. A denial is neither logged nor
+// recorded as a span event, because there is no context to do it in. Use [FileURIPolicy.ToGenAIPart]
 // to convert under another policy, or to record denials.
 func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	parts, err := ToGenAIParts([]*a2a.Part{part})
@@ -257,7 +257,9 @@ func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
 	}
 	var policy *FileURIPolicy
 	for i, part := range result {
-		result[i] = policy.checkPart(part, nil)
+		// The default policy never calls a predicate, so no caller context is
+		// needed.
+		result[i] = policy.checkPart(context.Background(), part, nil)
 	}
 	return result, nil
 }

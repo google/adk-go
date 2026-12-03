@@ -15,6 +15,8 @@
 package adka2a
 
 import (
+	"context"
+
 	v2 "google.golang.org/adk/v2/server/adka2a/v2"
 )
 
@@ -39,6 +41,6 @@ func AllowAllFileURIs() *FileURIPolicy {
 
 // FileURIPredicate returns a policy that admits a URI when allow returns true.
 // See [v2.FileURIPredicate].
-func FileURIPredicate(allow func(FileURIRequest) bool) *FileURIPolicy {
+func FileURIPredicate(allow func(context.Context, FileURIRequest) bool) *FileURIPolicy {
 	return v2.FileURIPredicate(allow)
 }

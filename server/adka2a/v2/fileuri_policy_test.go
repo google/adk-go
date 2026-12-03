@@ -15,15 +15,22 @@
 package adka2a
 
 import (
+	"bytes"
+	"context"
+	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"golang.org/x/text/unicode/norm"
 	"google.golang.org/genai"
 )
 
@@ -52,6 +59,19 @@ func admitted(t *testing.T, policy *FileURIPolicy, uri string) bool {
 // neverSafe are URIs every policy denies, AllowAllFileURIs included.
 var neverSafe = []string{
 	"",
+	"gs://bu cket/a.pdf",
+	"gs://bücket/a.pdf",
+	"gs://bucket/a\tb.pdf",
+	"gs://bucket/a\x7fb.pdf",
+	"gs://bucket/a\xffb.pdf",
+	"gs://bucket/50%.pdf",
+	"gs://bucket/my report/../secret.pdf",
+	"http://localhost.localdomain/a.pdf",
+	"http://ip6-localhost/a.pdf",
+	"http://ip6-loopback/a.pdf",
+	"http://metadata.google/computeMetadata/v1/",
+	"http://instance-data/latest/",
+	"http://instance-data.ec2.internal/latest/",
 	"file:///etc/passwd",
 	"data:text/plain;base64,aGk=",
 	"javascript:alert(1)",
@@ -210,6 +230,9 @@ func TestAllowAllFileURIs(t *testing.T) {
 		"https://example.com/a%2Fb.pdf",
 		"https://example.com/a%2F.b/v1..2.pdf",
 		"gs://123456789/a.pdf",
+		"gs://bucket/app/u/s/my report.pdf/0",
+		"gs://bucket/app/u/s/résumé.txt/0",
+		"gs://bucket/app/u/s/資料．pdf/0",
 		"gs://0x-shared/a.pdf",
 		"https://example.com/%E5%A0%B1%E5%91%8A.pdf",
 		"gs://bucket/%E8%B3%87%E6%96%99%EF%BC%8Epdf",
@@ -322,16 +345,79 @@ func TestAllowFileURIPrefixes_NumericBucket(t *testing.T) {
 	}
 }
 
+func TestAllowFileURIPrefixes_GCSArtifactNames(t *testing.T) {
+	// ADK's GCS artifact service builds gs://bucket/app/user/session/name/version
+	// with the name kept literal.
+	policy, err := AllowFileURIPrefixes("gs://bucket/app/u/", "gs://bucket/my docs/")
+	if err != nil {
+		t.Fatalf("AllowFileURIPrefixes() error = %v", err)
+	}
+	for uri, want := range map[string]bool{
+		"gs://bucket/app/u/s/my report.pdf/0": true,
+		"gs://bucket/app/u/s/résumé.txt/0":    true,
+		"gs://bucket/my docs/a.pdf":           true,
+		"gs://bucket/my docs2/a.pdf":          false,
+		"gs://bucket/app/other/s/a.pdf/0":     false,
+	} {
+		if got := admitted(t, policy, uri); got != want {
+			t.Errorf("prefix policy admitted %q = %v, want %v", uri, got, want)
+		}
+	}
+}
+
+func TestFileURIPolicy_LogsDenials(t *testing.T) {
+	t.Setenv(fileURIAllowAllEnv, "")
+	var buf bytes.Buffer
+	ctx := log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil)))
+	var policy *FileURIPolicy
+	policy.CheckPart(ctx, fileDataPart("gs://secret-bucket/a.pdf"))
+	policy.CheckPart(ctx, &genai.Part{Text: "no file"})
+	got := buf.String()
+	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "level=WARN") || !strings.Contains(got, "uri_scheme=gs") {
+		t.Errorf("log = %q, want one WARN line with uri_scheme=gs", got)
+	}
+	if strings.Contains(got, "secret") {
+		t.Errorf("log %q reveals the URI", got)
+	}
+}
+
+func TestPathLookalikes_MatchesNFKC(t *testing.T) {
+	var want []rune
+	for r := rune(utf8.RuneSelf); r <= utf8.MaxRune; r++ {
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		n := norm.NFKC.String(string(r))
+		if n != string(r) && n != "" && strings.Trim(n, `./\;%?#`) == "" {
+			want = append(want, r)
+		}
+	}
+	got := []rune(pathLookalikes)
+	slices.Sort(got)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("pathLookalikes differs from the runes whose NFKC form is only path delimiters (-want +got):\n%s", diff)
+	}
+}
+
 func TestFileURIPredicate(t *testing.T) {
 	var allow atomic.Bool
 	var asked []FileURIRequest
 	var mu sync.Mutex
-	policy := FileURIPredicate(func(req FileURIRequest) bool {
+	type ctxKey struct{}
+	policy := FileURIPredicate(func(ctx context.Context, req FileURIRequest) bool {
+		if ctx.Value(ctxKey{}) != "caller" {
+			t.Errorf("predicate got a context without the caller's value")
+		}
 		mu.Lock()
 		asked = append(asked, req)
 		mu.Unlock()
 		return allow.Load()
 	})
+	admitted := func(t *testing.T, policy *FileURIPolicy, uri string) bool {
+		t.Helper()
+		in := fileDataPart(uri)
+		return policy.CheckPart(context.WithValue(t.Context(), ctxKey{}, "caller"), in) == in
+	}
 	if admitted(t, policy, "gs://bucket/a.pdf") {
 		t.Error("predicate policy admitted a URI while the predicate returns false")
 	}

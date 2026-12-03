@@ -15,6 +15,7 @@
 package remoteagent
 
 import (
+	"context"
 	"testing"
 
 	legacyA2A "github.com/a2aproject/a2a-go/a2a"
@@ -32,7 +33,7 @@ import (
 
 const compatDenied = `[A2A file reference not loaded: name="", mime="image/png"]`
 
-var denyAll = adka2a.FileURIPredicate(func(adka2a.FileURIRequest) bool { return false })
+var denyAll = adka2a.FileURIPredicate(func(context.Context, adka2a.FileURIRequest) bool { return false })
 
 func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 	tests := []struct {

@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
@@ -61,9 +62,11 @@ var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 //	[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]
 //
 // A denied file inside a function response is dropped from it. Denying never
-// fails the request. Each denial adds an event named "a2a.file_uri_denied" to
-// the span in the context, with the URI's scheme (gs, http, https, files_api or
-// other) and never the URI itself.
+// fails the request. Each denial logs a warning through the a2a-go log package
+// (the logger attached to the context, or slog's default) and adds an event
+// named "a2a.file_uri_denied" to the span in the context, if there is one.
+// Both carry the URI's scheme (gs, http, https, files_api or other) and never
+// the URI itself.
 //
 // A nil *FileURIPolicy is the default. It denies every URI, unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" when a part
@@ -76,8 +79,10 @@ var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 // data, no host, user info, a port on a gs:// URI, a query or fragment on a
 // gs:// URI, localhost or a Google Cloud metadata host name, an IP address as
 // host (gs:// bucket names excepted), a host that is not plain ASCII, also
-// when percent-encoded, a space, a non-ASCII or control character, a
-// backslash, one of the characters "<>^`{|}, or a dot segment, also when an
+// when percent-encoded, a space or a non-ASCII character (except in the path
+// of a gs:// URI, where Cloud Storage object names keep them literally), a
+// control character, a backslash, one of the characters "<>^`{|}, a literal
+// "%" that does not start an escape, or a dot segment, also when an
 // encoded "/" or ";" delimits it. In its path, it denies an encoded dot,
 // backslash, percent sign or control character, an encoded "/" on a scheme
 // other than http and https, escapes that do not decode to UTF-8, and, except
@@ -90,7 +95,7 @@ var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 type FileURIPolicy struct {
 	allowAll bool
 	prefixes []fileURIPrefix
-	allow    func(FileURIRequest) bool
+	allow    func(context.Context, FileURIRequest) bool
 }
 
 // FileURIRequest describes a file URI a [FileURIPolicy] is asked about. Its
@@ -151,10 +156,12 @@ func AllowAllFileURIs() *FileURIPolicy {
 
 // FileURIPredicate returns a policy that admits a URI when allow returns true.
 // allow is called for each file URI that can be checked safely, possibly from
-// many goroutines at once, so it must be safe for concurrent use. It can read
-// state the application updates, which lets the allowed set change while the
-// agent runs. A nil allow denies every URI.
-func FileURIPredicate(allow func(FileURIRequest) bool) *FileURIPolicy {
+// many goroutines at once, so it must be safe for concurrent use. It receives
+// the context of the conversion: on the A2A server path, the request's
+// context, which carries the a2asrv call context and so the caller. It can
+// read state the application updates, which lets the allowed set change while
+// the agent runs. A nil allow denies every URI.
+func FileURIPredicate(allow func(context.Context, FileURIRequest) bool) *FileURIPolicy {
 	return &FileURIPolicy{allow: allow}
 }
 
@@ -175,19 +182,21 @@ func (p *FileURIPolicy) ToGenAIPart(ctx context.Context, part *a2a.Part) (*genai
 // on parts that code other than [FileURIPolicy.ToGenAIPart] produced from A2A
 // input.
 func (p *FileURIPolicy) CheckPart(ctx context.Context, part *genai.Part) *genai.Part {
-	return p.checkPart(part, func(uri string) {
+	return p.checkPart(ctx, part, func(uri string) {
+		scheme := fileURISchemeClass(uri)
+		log.Warn(ctx, "A2A file URI denied by policy", "uri_scheme", scheme)
 		trace.SpanFromContext(ctx).AddEvent(fileURIDeniedEvent,
-			trace.WithAttributes(attribute.String("uri_scheme", fileURISchemeClass(uri))))
+			trace.WithAttributes(attribute.String("uri_scheme", scheme)))
 	})
 }
 
 // checkPart is CheckPart with denials reported to denied, which may be nil.
-func (p *FileURIPolicy) checkPart(part *genai.Part, denied func(uri string)) *genai.Part {
-	if part == nil {
-		return nil
+func (p *FileURIPolicy) checkPart(ctx context.Context, part *genai.Part, denied func(uri string)) *genai.Part {
+	if part == nil || (part.FileData == nil && (part.FunctionResponse == nil || len(part.FunctionResponse.Parts) == 0)) {
+		return part
 	}
 	eff := p.effective()
-	if fd := part.FileData; fd != nil && !eff.admits(FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
+	if fd := part.FileData; fd != nil && !eff.admits(ctx, FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
 		if denied != nil {
 			denied(fd.FileURI)
 		}
@@ -200,7 +209,7 @@ func (p *FileURIPolicy) checkPart(part *genai.Part, denied func(uri string)) *ge
 	var kept []*genai.FunctionResponsePart
 	for i, frp := range fr.Parts {
 		if frp == nil || frp.FileData == nil ||
-			eff.admits(FileURIRequest{URI: frp.FileData.FileURI, MIMEType: frp.FileData.MIMEType, Name: frp.FileData.DisplayName}) {
+			eff.admits(ctx, FileURIRequest{URI: frp.FileData.FileURI, MIMEType: frp.FileData.MIMEType, Name: frp.FileData.DisplayName}) {
 			if kept != nil {
 				kept = append(kept, frp)
 			}
@@ -236,14 +245,14 @@ func (p *FileURIPolicy) effective() *FileURIPolicy {
 }
 
 // admits reports whether p, which is not nil, admits the request's URI.
-func (p *FileURIPolicy) admits(req FileURIRequest) bool {
+func (p *FileURIPolicy) admits(ctx context.Context, req FileURIRequest) bool {
 	u, kind, ok := parseFileURI(req.URI)
 	if !ok {
 		return false
 	}
 	switch {
 	case p.allow != nil:
-		return p.allow(req)
+		return p.allow(ctx, req)
 	case p.allowAll:
 		return kind == fileURIKindFilesAPI || u.Scheme == "gs" || u.Scheme == "http" || u.Scheme == "https"
 	case kind != fileURIKindURL:
@@ -273,7 +282,9 @@ var deniedFileURISchemes = map[string]bool{
 // deniedFileURIHosts lists hosts that serve the machine's own credentials or
 // services.
 var deniedFileURIHosts = map[string]bool{
-	"localhost": true, "metadata": true, "metadata.google.internal": true, "metadata.goog": true,
+	"localhost": true, "localhost.localdomain": true, "ip6-localhost": true, "ip6-loopback": true,
+	"metadata": true, "metadata.goog": true, "metadata.google": true, "metadata.google.internal": true,
+	"instance-data": true, "instance-data.ec2.internal": true,
 }
 
 // parseFileURI parses s and reports whether it is a URI a policy may admit.
@@ -282,8 +293,22 @@ func parseFileURI(s string) (*url.URL, fileURIKind, bool) {
 	if s == "" || len(s) > 2048 {
 		return nil, 0, false
 	}
+	// Cloud Storage object names are literal, and ADK's GCS artifact service
+	// keeps spaces and non-ASCII characters in the gs:// URIs it builds, so the
+	// path of a gs:// URI may carry them as they are. url.Parse escapes them in
+	// EscapedPath, and the checks below read that.
+	gsPath := -1
+	if len(s) > 5 && strings.EqualFold(s[:5], "gs://") {
+		if j := strings.IndexByte(s[5:], '/'); j >= 0 {
+			gsPath = 5 + j
+		}
+	}
 	for i := range len(s) {
-		if c := s[i]; c <= ' ' || c >= 0x7f || strings.IndexByte(`"<>\^`+"`"+`{|}`, c) >= 0 {
+		c := s[i]
+		if gsPath >= 0 && i > gsPath && (c == ' ' || c >= utf8.RuneSelf) {
+			continue
+		}
+		if c <= ' ' || c >= 0x7f || strings.IndexByte(`"<>\^`+"`"+`{|}`, c) >= 0 {
 			return nil, 0, false
 		}
 	}
