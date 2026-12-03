@@ -283,6 +283,7 @@ func TestNewModelBlankConfigTreatedAsUnset(t *testing.T) {
 
 func TestNewModelBlankProxyURLOptionFallsBackToEnv(t *testing.T) {
 	t.Setenv("GOOGLE_API_KEY", "test-key")
+	t.Setenv(googleGenaiUseVertexAIEnvVar, "")
 	t.Setenv(apigeeProxyURLEnvVar, "https://env.proxy.url")
 	if _, err := NewModel(t.Context(), "apigee/gemini-1.5-flash", WithProxyURL("   ")); err != nil {
 		t.Fatalf("NewModel() error = %v", err)
