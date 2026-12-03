@@ -1311,6 +1311,8 @@ func TestDatabaseService_GetOrdersEventsByInstant(t *testing.T) {
 	jst := time.FixedZone("JST", 9*3600)
 	lint := time.FixedZone("LINT", 14*3600)
 	aoe := time.FixedZone("AoE", -12*3600)
+	plus24 := time.FixedZone("+24", 24*3600)
+	minus24 := time.FixedZone("-24", -24*3600)
 	for _, tc := range []struct {
 		name string
 		// Timestamps in append order, which is also time order.
@@ -1352,6 +1354,31 @@ func TestDatabaseService_GetOrdersEventsByInstant(t *testing.T) {
 				time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).In(aoe),
 			},
 			after:     time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(lint),
+			wantAfter: []string{"event-c1", "event-b2"},
+		},
+		{
+			// No real zone uses these, but time.FixedZone accepts them and
+			// ±24:00 is the widest offset the SQLite driver reads back, 48
+			// hours apart.
+			name: "offsets at the ±24:00 driver limit",
+			timestamps: []time.Time{
+				time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC).In(plus24),
+				time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(minus24),
+				time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).In(minus24),
+			},
+			after:     time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(plus24),
+			wantAfter: []string{"event-c1", "event-b2"},
+		},
+		{
+			// After is only compared, never stored, so its offset is not
+			// limited by the driver. It must not shift the prefilter bound.
+			name: "After in an offset past ±24:00",
+			timestamps: []time.Time{
+				time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC),
+				time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(minus24),
+				time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).In(minus24),
+			},
+			after:     time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(time.FixedZone("+30", 30*3600)),
 			wantAfter: []string{"event-c1", "event-b2"},
 		},
 	} {

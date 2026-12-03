@@ -264,11 +264,14 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 	if !req.After.IsZero() {
 		after := req.After
 		if byInstant {
-			// Keep the index seek as a prefilter only. UTC offsets in use
-			// run from -12:00 to +14:00, at most 26 hours apart, so text at
-			// or after this bound covers every event at or after After,
-			// whatever offset either carries.
-			after = after.Add(-48 * time.Hour)
+			// Keep the index seek as a prefilter only. The bound is written
+			// in UTC, so After's own offset, which is never stored and can be
+			// anything, does not move it. A stored event's text runs at most
+			// its offset behind its instant, and the driver only reads back
+			// offsets up to ±24:00 (a session holding a larger one already
+			// fails to load), so text at or after this bound covers every
+			// event at or after After.
+			after = after.UTC().Add(-48 * time.Hour)
 		}
 		eventQuery = eventQuery.Where("timestamp >= ?", after)
 	}
