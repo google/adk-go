@@ -1617,6 +1617,9 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 
 			var result map[string]any
 			var curTool tool.Tool
+			// callErr keeps the identity of a confirmation error, which the
+			// function response below loses when it turns the error into text.
+			var callErr error
 			if fnCall.Name == "stop_streaming" {
 				funcToStop, _ := fnCall.Args["function_name"].(string)
 				var status string
@@ -1637,7 +1640,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					var err error
 					result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
 					if result != nil || err != nil {
-						result = f.finishToolCall(toolCtx, missing, args, result, err)
+						result, _ = f.finishToolCall(toolCtx, missing, args, result, err)
 					} else {
 						// Nothing answered and no tool runs, so the after-tool
 						// callbacks are skipped.
@@ -1697,6 +1700,9 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						var sb strings.Builder
 						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
 							if err != nil {
+								if isConfirmationError(err) {
+									callErr = err
+								}
 								errText, _ := toolinternal.ModelErrorText(streamTool.Name(), err)
 								result = map[string]any{"error": errText}
 								break
@@ -1715,7 +1721,11 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, funcTool, args)
+					var err error
+					result, err = f.callTool(toolCtx, funcTool, args)
+					if isConfirmationError(err) {
+						callErr = err
+					}
 				}
 			}
 
@@ -1779,18 +1789,24 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 				traceTool = &fakeTool{name: fnCall.Name}
 			}
 			var toolErr error
-			resultErr := result["error"]
-			if resultErr != nil {
-				if err, ok := resultErr.(error); ok {
-					toolErr = err
-				} else if errStr, ok := resultErr.(string); ok {
-					toolErr = errors.New(errStr)
+			if callErr != nil {
+				toolErr = callErr
+			} else {
+				resultErr := result["error"]
+				if resultErr != nil {
+					if err, ok := resultErr.(error); ok {
+						toolErr = err
+					} else if errStr, ok := resultErr.(string); ok {
+						toolErr = errors.New(errStr)
+					}
 				}
 			}
+			errorType, spanErr := toolSpanError(toolErr)
 			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
 				Description:   traceTool.Description(),
 				ResponseEvent: ev,
-				Error:         toolErr,
+				Error:         spanErr,
+				ErrorType:     errorType,
 			})
 
 			fnResponseEvents[i] = ev
@@ -1883,7 +1899,7 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
@@ -1895,8 +1911,8 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
-// function response for the model.
-func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+// function response for the model together with the error that remains.
+func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	pluginManager := pluginManagerFromContext(toolCtx)
 	var errorResponse map[string]any
 	var cbErr error
@@ -1927,9 +1943,30 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 
 	if err != nil {
 		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
+		return map[string]any{"error": errText}, err
 	}
-	return response
+	return response, nil
+}
+
+// isConfirmationError reports whether err is a tool confirmation sentinel,
+// which telemetry must not record as an ordinary failure.
+func isConfirmationError(err error) bool {
+	return errors.Is(err, tool.ErrConfirmationRequired) || errors.Is(err, tool.ErrConfirmationRejected)
+}
+
+// toolSpanError returns the stable error.type for a tool span and the error it
+// records. Waiting for confirmation is normal control flow, so it leaves the
+// span unset. A rejected call remains a failure but gets a named type, because
+// the Go type of the sentinel is not a meaningful identifier.
+func toolSpanError(err error) (string, error) {
+	switch {
+	case errors.Is(err, tool.ErrConfirmationRequired):
+		return "", nil
+	case errors.Is(err, tool.ErrConfirmationRejected):
+		return "tool_confirmation_rejected", err
+	default:
+		return "", err
+	}
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks
