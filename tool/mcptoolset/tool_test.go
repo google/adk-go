@@ -16,13 +16,21 @@ package mcptoolset
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/model/anthropicmodel"
 )
 
 type fixedResultMCPClient struct {
@@ -724,20 +732,45 @@ func TestHasMIMECharsetParameter(t *testing.T) {
 
 func TestMCPToolRunStructuredContentKeepsContentBlocks(t *testing.T) {
 	size := int64(2048)
-	blocks := map[string]mcp.Content{
-		"embedded resource": &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
-			URI: "repo://owner/project/main/file.go", MIMEType: "text/plain", Text: "package example\n",
-		}},
-		"resource link": &mcp.ResourceLink{URI: "https://example.com/patch.diff", Name: "patch.diff", Size: &size},
-		"image":         &mcp.ImageContent{MIMEType: "image/png", Data: []byte("abc")},
-		"audio":         &mcp.AudioContent{MIMEType: "audio/wav", Data: []byte("abc")},
+	tests := []struct {
+		name      string
+		block     mcp.Content
+		wantAfter string
+	}{
+		{
+			name: "embedded resource",
+			block: &mcp.EmbeddedResource{Resource: &mcp.ResourceContents{
+				URI: "repo://owner/project/main/file.go", MIMEType: "text/plain", Text: "package example\n",
+			}},
+			wantAfter: "[MCP embedded resource: uri=\"repo://owner/project/main/file.go\", mimeType=\"text/plain\"]\npackage example\n",
+		},
+		{
+			name:      "resource link",
+			block:     &mcp.ResourceLink{URI: "https://example.com/patch.diff", Name: "patch.diff", Size: &size},
+			wantAfter: "[MCP resource link: uri=\"https://example.com/patch.diff\", name=\"patch.diff\", size=2048 bytes]",
+		},
+		{
+			name:      "image",
+			block:     &mcp.ImageContent{MIMEType: "image/png", Data: []byte("abc")},
+			wantAfter: "[MCP image: mimeType=\"image/png\", size=3 bytes]",
+		},
+		{
+			name:      "audio",
+			block:     &mcp.AudioContent{MIMEType: "audio/wav", Data: []byte("abc")},
+			wantAfter: "[MCP audio: mimeType=\"audio/wav\", size=3 bytes]",
+		},
 	}
-	for name, block := range blocks {
-		for _, first := range []bool{true, false} {
+	for _, test := range tests {
+		for _, blockFirst := range []bool{true, false} {
 			text := &mcp.TextContent{Text: "status"}
-			contents := []mcp.Content{text, block}
-			if first {
-				contents = []mcp.Content{block, text}
+			contents := []mcp.Content{text, test.block}
+			want := "status\n" + test.wantAfter
+			if blockFirst {
+				contents = []mcp.Content{test.block, text}
+				want = test.wantAfter + "\nstatus"
+				if strings.HasSuffix(test.wantAfter, "\n") {
+					want = test.wantAfter + "status"
+				}
 			}
 			tool := &mcpTool{
 				name: "test_tool",
@@ -748,17 +781,98 @@ func TestMCPToolRunStructuredContentKeepsContentBlocks(t *testing.T) {
 			}
 			got, err := tool.Run(&agent.ContextMock{}, map[string]any{})
 			if err != nil {
-				t.Fatalf("%s: Run() error = %v", name, err)
+				t.Fatalf("%s (blockFirst=%v): Run() error = %v", test.name, blockFirst, err)
 			}
-			if _, ok := got["content"]; ok || len(got) != 2 {
-				t.Errorf("%s: Run() keys = %d, want only output and contentBlocks", name, len(got))
+			wantResult := map[string]any{
+				"output":        map[string]any{"status": "ok"},
+				"contentBlocks": want,
 			}
-			if diff := cmp.Diff(map[string]any{"status": "ok"}, got["output"]); diff != "" {
-				t.Errorf("%s: output mismatch (-want +got):\n%s", name, diff)
-			}
-			if c, _ := got["contentBlocks"].(string); !strings.Contains(c, "status") || len(c) <= len("status") {
-				t.Errorf("%s: content missing blocks (len %d)", name, len(c))
+			if diff := cmp.Diff(wantResult, got); diff != "" {
+				t.Errorf("%s (blockFirst=%v): Run() mismatch (-want +got):\n%s", test.name, blockFirst, diff)
 			}
 		}
+	}
+}
+
+func TestMCPToolResultReachesAnthropicRequest(t *testing.T) {
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	tool := &mcpTool{
+		name: "test_tool",
+		mcpClient: &fixedResultMCPClient{result: &mcp.CallToolResult{
+			StructuredContent: map[string]any{"status": "ok"},
+			Content: []mcp.Content{
+				&mcp.TextContent{Text: "status"},
+				&mcp.ImageContent{MIMEType: "image/png", Data: []byte("abc")},
+			},
+		}},
+	}
+	resp, err := tool.Run(&agent.ContextMock{}, map[string]any{})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	req := &model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("go", genai.RoleUser),
+		{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "test_tool", Args: map[string]any{}}}}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1", Name: "test_tool", Response: resp}}}},
+	}}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+
+	var sent struct {
+		Messages []struct {
+			Content []struct {
+				Type    string `json:"type"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &sent); err != nil {
+		t.Fatalf("unmarshal request: %v", err)
+	}
+	var results []string
+	for _, msg := range sent.Messages {
+		for _, block := range msg.Content {
+			if block.Type != "tool_result" {
+				continue
+			}
+			for _, c := range block.Content {
+				results = append(results, c.Text)
+			}
+		}
+	}
+	if len(results) != 1 {
+		t.Fatalf("got %d tool_result text blocks, want 1", len(results))
+	}
+	var gotResult map[string]any
+	if err := json.Unmarshal([]byte(results[0]), &gotResult); err != nil {
+		t.Fatalf("tool_result text is not JSON: %v", err)
+	}
+	want := map[string]any{
+		"output":        map[string]any{"status": "ok"},
+		"contentBlocks": "status\n[MCP image: mimeType=\"image/png\", size=3 bytes]",
+	}
+	if diff := cmp.Diff(want, gotResult); diff != "" {
+		t.Errorf("tool_result mismatch (-want +got):\n%s", diff)
 	}
 }
