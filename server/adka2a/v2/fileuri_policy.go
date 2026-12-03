@@ -290,7 +290,9 @@ var deniedFileURIHosts = map[string]bool{
 }
 
 // parseFileURI parses s and reports whether it is a URI a policy may admit.
-// It returns nil for a Files API name.
+// It also returns the path it checked, which prefixes are matched against: the
+// path as sent for gs://, and the escaped path for other schemes. It returns a
+// nil URL and an empty path for a Files API name.
 func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	if s == "" || len(s) > 2048 {
 		return nil, "", 0, false
