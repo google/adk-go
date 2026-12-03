@@ -110,7 +110,6 @@ type LLMRequest struct {
 }
 
 // BEGIN_GENERATED_CODE: LLMResponse
-// Do not edit, code generation overwrites it.
 
 // LLMResponse is the raw LLM response.
 // It provides the first candidate response from the model if available.

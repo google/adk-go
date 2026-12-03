@@ -97,7 +97,6 @@ type Events interface {
 }
 
 // BEGIN_GENERATED_CODE: Event
-// Do not edit, code generation overwrites it.
 
 // Event represents an interaction in a conversation between agents and users.
 // It is used to store the content of the conversation, as well as
@@ -159,7 +158,6 @@ type Event struct {
 // END_GENERATED_CODE: Event
 
 // BEGIN_GENERATED_CODE: NodeInfo
-// Do not edit, code generation overwrites it.
 
 // NodeInfo carries the per-event metadata identifying which node in
 // a workflow activation emitted it.
@@ -251,7 +249,6 @@ func splitRunID(segment string) (name, runID string, hasRunID bool) {
 }
 
 // BEGIN_GENERATED_CODE: RequestInput
-// Do not edit, code generation overwrites it.
 
 // RequestInput describes a single human-in-the-loop prompt emitted
 // by a workflow node. It travels on Event.RequestedInput from the
@@ -352,7 +349,6 @@ func NewEvent(ctx context.Context, invocationID string) *Event {
 }
 
 // BEGIN_GENERATED_CODE: EventActions
-// Do not edit, code generation overwrites it.
 
 // EventActions represent the actions attached to an event.
 type EventActions struct {
@@ -445,7 +441,6 @@ func nilOrRef[M ~map[K]V, K comparable, V any](m M) *M {
 }
 
 // BEGIN_GENERATED_CODE: EventCompaction
-// Do not edit, code generation overwrites it.
 
 // EventCompaction records that a contiguous range of session [Event]s has been
 // replaced by a single piece of CompactedContent, typically a model-generated
@@ -528,7 +523,6 @@ func (c *EventCompaction) clone() *EventCompaction {
 }
 
 // BEGIN_GENERATED_CODE: EventRef
-// Do not edit, code generation overwrites it.
 
 // EventRef identifies a stored event by fields that survive a storage round
 // trip, for a record that has to refer to an event it does not contain.

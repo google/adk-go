@@ -46,7 +46,6 @@ import (
 const FunctionCallName = "adk_request_confirmation"
 
 // BEGIN_GENERATED_CODE: ToolConfirmation
-// Do not edit, code generation overwrites it.
 
 // ToolConfirmation represents the state and details of a user confirmation request
 // for a tool execution.
