@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/printer"
 	"go/token"
@@ -374,21 +375,28 @@ func allExportedStructs() []exportedStructContract {
 
 type exportedStructAST struct {
 	name          string
+	targetName    string
+	isAnonAlias   bool
 	hasUnexported bool
 }
 
 func parsePackageNonTestFiles(dir, pkgName string) ([]*ast.File, error) {
-	entries, err := os.ReadDir(dir)
+	ctx := build.Default
+	pkg, err := ctx.ImportDir(dir, 0)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", dir, err)
+		return nil, fmt.Errorf("importing %s with go/build: %w", dir, err)
 	}
+	if pkg.Name != pkgName {
+		return nil, fmt.Errorf("package in %s is %q, want %q", dir, pkg.Name, pkgName)
+	}
+	goFiles := slices.Concat(pkg.GoFiles, pkg.CgoFiles)
+	if len(goFiles) == 0 {
+		return nil, fmt.Errorf("found no active non-test .go files in %s", dir)
+	}
+	slices.Sort(goFiles)
 	fset := token.NewFileSet()
-	var files []*ast.File
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-			continue
-		}
+	files := make([]*ast.File, 0, len(goFiles))
+	for _, name := range goFiles {
 		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
 		if err != nil {
 			return nil, fmt.Errorf("parsing %s: %w", name, err)
@@ -397,9 +405,6 @@ func parsePackageNonTestFiles(dir, pkgName string) ([]*ast.File, error) {
 			return nil, fmt.Errorf("%s declares package %q, want %q", name, f.Name.Name, pkgName)
 		}
 		files = append(files, f)
-	}
-	if len(files) == 0 {
-		return nil, fmt.Errorf("found no non-test .go files in %s", dir)
 	}
 	return files, nil
 }
@@ -448,9 +453,57 @@ func formatASTExpr(expr ast.Expr) string {
 	return buf.String()
 }
 
+func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (targetName string, isAnonAlias bool) {
+	cur := ts
+	seen := map[string]bool{ts.Name.Name: true}
+	for cur.Assign.IsValid() {
+		expr := cur.Type
+		for {
+			p, ok := expr.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			expr = p.X
+		}
+		if _, ok := expr.(*ast.StructType); ok {
+			return "", true
+		}
+		id, ok := expr.(*ast.Ident)
+		if !ok || seen[id.Name] {
+			break
+		}
+		next, exists := typeSpecs[id.Name]
+		if !exists {
+			break
+		}
+		seen[id.Name] = true
+		cur = next
+	}
+	return cur.Name.Name, false
+}
+
+func validateExportedStructEntry(c exportedStructContract, astInfo exportedStructAST) error {
+	if c.typ == nil || c.typ.Kind() != reflect.Struct {
+		return fmt.Errorf("entry %q has reflect type %v, want struct", c.name, c.typ)
+	}
+	if astInfo.isAnonAlias {
+		if c.typ.PkgPath() != "" || c.typ.Name() != "" {
+			return fmt.Errorf("entry %q has reflect type %q.%q, want anonymous struct alias",
+				c.name, c.typ.PkgPath(), c.typ.Name())
+		}
+		return nil
+	}
+	if c.typ.PkgPath() != agentAnalyticsPkgPath || c.typ.Name() != astInfo.targetName {
+		return fmt.Errorf("entry %q has reflect type %q.%q, want struct %q.%q",
+			c.name, c.typ.PkgPath(), c.typ.Name(), agentAnalyticsPkgPath, astInfo.targetName)
+	}
+	return nil
+}
+
 func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[string]string) ([]exportedStructAST, []error) {
 	typeSpecs := make(map[string]*ast.TypeSpec)
 	var exportedNames []string
+	var errs []error
 	for _, f := range files {
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -460,6 +513,10 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 			for _, spec := range gd.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
 				if !ok {
+					continue
+				}
+				if _, dup := typeSpecs[ts.Name.Name]; dup {
+					errs = append(errs, fmt.Errorf("duplicate type declaration %s across active package files", ts.Name.Name))
 					continue
 				}
 				typeSpecs[ts.Name.Name] = ts
@@ -473,14 +530,16 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 	exportedNames = slices.Compact(exportedNames)
 
 	var out []exportedStructAST
-	var errs []error
 	for _, name := range exportedNames {
 		ts := typeSpecs[name]
 		kind, st, detail := resolveExportedType(ts.Type, typeSpecs, map[string]bool{name: true})
 		switch kind {
 		case resolvedLocalStruct:
+			targetName, isAnonAlias := resolveAliasTarget(ts, typeSpecs)
 			out = append(out, exportedStructAST{
 				name:          name,
+				targetName:    targetName,
+				isAnonAlias:   isAnonAlias,
 				hasUnexported: structHasUnexportedField(st),
 			})
 		case resolvedKnownNonStruct:
@@ -614,8 +673,10 @@ func TestExportedStructs_ExhaustiveGuardAndComparability(t *testing.T) {
 	}
 
 	var discoveredNames []string
+	discoveredByName := make(map[string]exportedStructAST, len(discovered))
 	for _, es := range discovered {
 		discoveredNames = append(discoveredNames, es.name)
+		discoveredByName[es.name] = es
 		if !es.hasUnexported {
 			t.Errorf("exported struct %s has no unexported field; add an unexported field (e.g. `_ struct{} `json:\"-\"``) to prevent external positional literals", es.name)
 		}
@@ -651,9 +712,8 @@ func TestExportedStructs_ExhaustiveGuardAndComparability(t *testing.T) {
 
 	for _, c := range contracts {
 		t.Run(c.name, func(t *testing.T) {
-			if c.typ.PkgPath() != agentAnalyticsPkgPath || c.typ.Name() != c.name || c.typ.Kind() != reflect.Struct {
-				t.Fatalf("entry %q has reflect type %q.%q (%v), want struct %q.%q",
-					c.name, c.typ.PkgPath(), c.typ.Name(), c.typ.Kind(), agentAnalyticsPkgPath, c.name)
+			if err := validateExportedStructEntry(c, discoveredByName[c.name]); err != nil {
+				t.Fatal(err)
 			}
 			hasUnexported := false
 			var positional []string
@@ -745,18 +805,221 @@ type ExportedPtr *hidden
 			t.Fatalf("discoverExportedStructs(fixture) returned unexpected unresolved errors: %v", unresolvedErrs)
 		}
 		want := []exportedStructAST{
-			{name: "ExportedAliasUnguarded", hasUnexported: false},
-			{name: "ExportedBlankGuard", hasUnexported: true},
-			{name: "ExportedDefinedUnguarded", hasUnexported: false},
-			{name: "ExportedEmbeddedUnexported", hasUnexported: true},
-			{name: "ExportedEmbedsOnlyExported", hasUnexported: false},
-			{name: "ExportedEmpty", hasUnexported: false},
-			{name: "ExportedNamedUnexported", hasUnexported: true},
-			{name: "ExportedUnguarded", hasUnexported: false},
+			{name: "ExportedAliasUnguarded", targetName: "unexportedUnguarded", hasUnexported: false},
+			{name: "ExportedBlankGuard", targetName: "ExportedBlankGuard", hasUnexported: true},
+			{name: "ExportedDefinedUnguarded", targetName: "ExportedDefinedUnguarded", hasUnexported: false},
+			{name: "ExportedEmbeddedUnexported", targetName: "ExportedEmbeddedUnexported", hasUnexported: true},
+			{name: "ExportedEmbedsOnlyExported", targetName: "ExportedEmbedsOnlyExported", hasUnexported: false},
+			{name: "ExportedEmpty", targetName: "ExportedEmpty", hasUnexported: false},
+			{name: "ExportedNamedUnexported", targetName: "ExportedNamedUnexported", hasUnexported: true},
+			{name: "ExportedUnguarded", targetName: "ExportedUnguarded", hasUnexported: false},
 		}
 		if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
 			t.Fatalf("discoverExportedStructs(fixture) mismatch (-want +got):\n%s", diff)
 		}
+	})
+
+	t.Run("TypeAliasSupport", func(t *testing.T) {
+		const aliasSrc = `package agentanalytics
+
+type hidden struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	X int
+}
+
+type DropStats struct {
+	_     struct{} ` + "`json:\"-\"`" + `
+	Total int
+}
+
+type DeliveryStats = DropStats
+
+type ChainedStats = DeliveryStats
+
+type DefinedFromStruct DropStats
+
+type ExportedHiddenAlias = hidden
+
+type AnonAlias = struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	X int
+}
+`
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "alias_cases.go", aliasSrc, 0)
+		if err != nil {
+			t.Fatalf("parser.ParseFile(alias_cases.go): %v", err)
+		}
+		got, unresolvedErrs := discoverExportedStructs([]*ast.File{f}, nil)
+		if len(unresolvedErrs) != 0 {
+			t.Fatalf("discoverExportedStructs(alias_cases) returned unexpected errors: %v", unresolvedErrs)
+		}
+		want := []exportedStructAST{
+			{name: "AnonAlias", targetName: "", isAnonAlias: true, hasUnexported: true},
+			{name: "ChainedStats", targetName: "DropStats", hasUnexported: true},
+			{name: "DefinedFromStruct", targetName: "DefinedFromStruct", hasUnexported: true},
+			{name: "DeliveryStats", targetName: "DropStats", hasUnexported: true},
+			{name: "DropStats", targetName: "DropStats", hasUnexported: true},
+			{name: "ExportedHiddenAlias", targetName: "hidden", hasUnexported: true},
+		}
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+			t.Fatalf("discoverExportedStructs(alias_cases) mismatch (-want +got):\n%s", diff)
+		}
+
+		byName := make(map[string]exportedStructAST, len(got))
+		for _, es := range got {
+			byName[es.name] = es
+		}
+
+		// Alias entry validates against its resolved target name.
+		if err := validateExportedStructEntry(
+			exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: true},
+			byName["DeliveryStats"],
+		); err != nil {
+			t.Errorf("validateExportedStructEntry(DeliveryStats -> DropStats) = %v, want nil", err)
+		}
+		// Non-alias entry with mismatched reflect type still fails.
+		if err := validateExportedStructEntry(
+			exportedStructContract{name: "Config", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: false},
+			exportedStructAST{name: "Config", targetName: "Config", hasUnexported: true},
+		); err == nil {
+			t.Error("validateExportedStructEntry(Config with DropStats) = nil, want mismatch error")
+		}
+		// Anonymous struct alias entry validates empty PkgPath and Name.
+		type syntheticAnon = struct {
+			_ struct{} `json:"-"`
+			X int
+		}
+		if err := validateExportedStructEntry(
+			exportedStructContract{name: "AnonAlias", typ: reflect.TypeFor[syntheticAnon](), comparable: true},
+			byName["AnonAlias"],
+		); err != nil {
+			t.Errorf("validateExportedStructEntry(AnonAlias) = %v, want nil", err)
+		}
+		if err := validateExportedStructEntry(
+			exportedStructContract{name: "AnonAlias", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: true},
+			byName["AnonAlias"],
+		); err == nil {
+			t.Error("validateExportedStructEntry(AnonAlias with named DropStats) = nil, want error")
+		}
+
+		// probePackage supports an alias registered alongside (and alphabetically
+		// before) its target without overwriting the target's probe.
+		aliasEntry := guardedStruct{name: "DeliveryStats", typ: reflect.TypeFor[agentanalytics.DropStats]()}
+		targetEntry := guardedStruct{name: "DropStats", typ: reflect.TypeFor[agentanalytics.DropStats]()}
+		anonEntry := guardedStruct{name: "AnonAlias", typ: reflect.TypeFor[syntheticAnon]()}
+		pkg, err := probePackage([]guardedStruct{aliasEntry, targetEntry, anonEntry})
+		if err != nil {
+			t.Fatalf("probePackage(alias + target + anon) failed: %v", err)
+		}
+		for _, gs := range []guardedStruct{aliasEntry, targetEntry, anonEntry} {
+			if errs := typecheckLiteral(pkg, gs.name, nil); len(errs) != 0 {
+				t.Errorf("empty literal %s{} failed external type-check: %v", gs.name, errs)
+			}
+			if problems := checkExternalPositional(pkg, gs); len(problems) != 0 {
+				t.Errorf("checkExternalPositional(%s) reported problems: %v", gs.name, problems)
+			}
+		}
+	})
+
+	t.Run("BuildConstraintAwareDiscovery", func(t *testing.T) {
+		t.Run("IgnoresBuildTagIgnoreMainGenerator", func(t *testing.T) {
+			dir := t.TempDir()
+			active := `package agentanalytics
+
+type ActiveGuarded struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	X int
+}
+`
+			generator := `//go:build ignore
+
+package main
+
+func main() {}
+`
+			if err := os.WriteFile(filepath.Join(dir, "active.go"), []byte(active), 0o600); err != nil {
+				t.Fatalf("writing active.go: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "gen.go"), []byte(generator), 0o600); err != nil {
+				t.Fatalf("writing gen.go: %v", err)
+			}
+			parsed, err := parsePackageNonTestFiles(dir, "agentanalytics")
+			if err != nil {
+				t.Fatalf("parsePackageNonTestFiles() failed: %v", err)
+			}
+			got, errs := discoverExportedStructs(parsed, nil)
+			if len(errs) != 0 {
+				t.Fatalf("discoverExportedStructs() returned errors: %v", errs)
+			}
+			want := []exportedStructAST{
+				{name: "ActiveGuarded", targetName: "ActiveGuarded", hasUnexported: true},
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+				t.Fatalf("discoverExportedStructs() mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("InactivePlatformFileCannotHideActiveUnguardedStruct", func(t *testing.T) {
+			dir := t.TempDir()
+			active := `package agentanalytics
+
+type PlatformType struct {
+	X int
+}
+`
+			inactive := `//go:build never_matches_this_constraint
+
+package agentanalytics
+
+type PlatformType int
+`
+			underscoreIgnored := `package agentanalytics
+
+type UnderscoreIgnored struct {
+	X int
+}
+`
+			if err := os.WriteFile(filepath.Join(dir, "a_active.go"), []byte(active), 0o600); err != nil {
+				t.Fatalf("writing a_active.go: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "z_inactive.go"), []byte(inactive), 0o600); err != nil {
+				t.Fatalf("writing z_inactive.go: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "_ignored.go"), []byte(underscoreIgnored), 0o600); err != nil {
+				t.Fatalf("writing _ignored.go: %v", err)
+			}
+			parsed, err := parsePackageNonTestFiles(dir, "agentanalytics")
+			if err != nil {
+				t.Fatalf("parsePackageNonTestFiles() failed: %v", err)
+			}
+			got, errs := discoverExportedStructs(parsed, nil)
+			if len(errs) != 0 {
+				t.Fatalf("discoverExportedStructs() returned errors: %v", errs)
+			}
+			want := []exportedStructAST{
+				{name: "PlatformType", targetName: "PlatformType", hasUnexported: false},
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+				t.Fatalf("discoverExportedStructs() mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("DuplicateActiveTypeSpecFailsClosed", func(t *testing.T) {
+			fset := token.NewFileSet()
+			f1, err := parser.ParseFile(fset, "f1.go", "package agentanalytics\ntype Dup struct { _ struct{}\n X int }\n", 0)
+			if err != nil {
+				t.Fatalf("parsing f1.go: %v", err)
+			}
+			f2, err := parser.ParseFile(fset, "f2.go", "package agentanalytics\ntype Dup int\n", 0)
+			if err != nil {
+				t.Fatalf("parsing f2.go: %v", err)
+			}
+			_, errs := discoverExportedStructs([]*ast.File{f1, f2}, nil)
+			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "duplicate type declaration Dup") {
+				t.Fatalf("discoverExportedStructs(duplicate) errs = %v, want duplicate type declaration error", errs)
+			}
+		})
 	})
 
 	t.Run("ASTDiscoveryFailsClosedOnUnresolvedExternalTypes", func(t *testing.T) {
@@ -1021,7 +1284,11 @@ type probeTypes struct {
 }
 
 // probePackage returns a go/types package with the import path of
-// agentanalytics that declares each struct under its name.
+// agentanalytics that declares each struct under its name. When multiple
+// entries share the same reflect.Type (such as a registered exported type
+// alias alongside its target), the canonical name becomes *types.Named and
+// secondary entries become go/types aliases to it without overwriting the
+// target's declaration.
 func probePackage(structs []guardedStruct) (*types.Package, error) {
 	c := probeTypes{
 		pkg:   types.NewPackage(agentAnalyticsPkgPath, "agentanalytics"),
@@ -1029,20 +1296,86 @@ func probePackage(structs []guardedStruct) (*types.Package, error) {
 		pkgs:  make(map[string]*types.Package),
 		named: make(map[reflect.Type]*types.Named),
 	}
-	// Declare every struct before converting any, so that a struct used as a
-	// field of another, as RetryConfig is in Config, is one type in both.
-	for _, gs := range structs {
-		c.local[gs.typ.PkgPath()] = true
-		tn := types.NewTypeName(token.NoPos, c.pkg, gs.name, nil)
-		c.named[gs.typ] = types.NewNamed(tn, nil, nil)
-		c.pkg.Scope().Insert(tn)
+	type pendingType struct {
+		name  string
+		typ   reflect.Type
+		named *types.Named
 	}
-	for _, gs := range structs {
-		under, err := c.underlying(gs.typ)
-		if err != nil {
-			return nil, fmt.Errorf("converting %s: %w", gs.name, err)
+	recordLocal := func(rt reflect.Type) {
+		if rt.PkgPath() != "" {
+			c.local[rt.PkgPath()] = true
+			return
 		}
-		c.named[gs.typ].SetUnderlying(under)
+		if rt.Kind() == reflect.Struct {
+			for sf := range rt.Fields() {
+				if !sf.IsExported() && sf.PkgPath != "" {
+					c.local[sf.PkgPath] = true
+				}
+			}
+		}
+	}
+
+	seenNames := make(map[string]bool, len(structs))
+	for _, gs := range structs {
+		if seenNames[gs.name] {
+			return nil, fmt.Errorf("duplicate struct name %q", gs.name)
+		}
+		seenNames[gs.name] = true
+		recordLocal(gs.typ)
+	}
+
+	var toPopulate []pendingType
+	var aliases []guardedStruct
+	declared := make(map[string]bool, len(structs))
+
+	// Declare canonical named structs first (where gs.name matches rt.Name())
+	// so registered aliases cannot claim the canonical *types.Named slot.
+	for _, gs := range structs {
+		if gs.name != gs.typ.Name() {
+			continue
+		}
+		if _, exists := c.named[gs.typ]; exists {
+			continue
+		}
+		tn := types.NewTypeName(token.NoPos, c.pkg, gs.name, nil)
+		named := types.NewNamed(tn, nil, nil)
+		c.named[gs.typ] = named
+		c.pkg.Scope().Insert(tn)
+		toPopulate = append(toPopulate, pendingType{name: gs.name, typ: gs.typ, named: named})
+		declared[gs.name] = true
+	}
+
+	// Declare remaining entries: secondary names for an already-declared
+	// reflect.Type become go/types aliases; standalone entries (such as an
+	// exported alias over an unexported or anonymous struct) become *types.Named.
+	for _, gs := range structs {
+		if declared[gs.name] {
+			continue
+		}
+		if _, exists := c.named[gs.typ]; exists {
+			aliases = append(aliases, gs)
+			declared[gs.name] = true
+			continue
+		}
+		tn := types.NewTypeName(token.NoPos, c.pkg, gs.name, nil)
+		named := types.NewNamed(tn, nil, nil)
+		c.named[gs.typ] = named
+		c.pkg.Scope().Insert(tn)
+		toPopulate = append(toPopulate, pendingType{name: gs.name, typ: gs.typ, named: named})
+		declared[gs.name] = true
+	}
+
+	for _, pt := range toPopulate {
+		under, err := c.underlying(pt.typ)
+		if err != nil {
+			return nil, fmt.Errorf("converting %s: %w", pt.name, err)
+		}
+		pt.named.SetUnderlying(under)
+	}
+	for _, gs := range aliases {
+		tn := types.NewTypeName(token.NoPos, c.pkg, gs.name, nil)
+		_ = types.NewAlias(tn, c.named[gs.typ])
+		c.pkg.Scope().Insert(tn)
 	}
 	c.pkg.MarkComplete()
 	return c.pkg, nil
