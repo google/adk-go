@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "Pins the release-please CLI that .github/workflows/release.yml runs.",
+  "dependencies": {
+    "release-please": "17.12.0"
+  }
+}

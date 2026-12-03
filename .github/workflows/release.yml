@@ -60,15 +60,50 @@ jobs:
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
 
       # An unset secret does not fall back to github.token; it is passed as an
-      # empty input and the action rejects it. Skip rather than fail the run.
+      # empty token and release-please rejects it. Skip rather than fail the run.
       - name: Check for the release token
         if: env.HAS_RELEASE_PAT != 'true'
         run: echo "::warning title=Release skipped::RELEASE_PAT is not configured, so no release PR was created or updated."
 
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7  # v5.0.0
+      # The newest release-please-action (v5.0.0) bundles release-please 17.6,
+      # which predates make-latest (17.12.0). Until an action release catches
+      # up, run the CLI pinned by .github/release-please/package-lock.json.
+      # release-please reads the config, the manifest and the commits through
+      # the GitHub API; the checkout only supplies the lockfile.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         if: env.HAS_RELEASE_PAT == 'true'
         with:
-          token: ${{ secrets.RELEASE_PAT }}
-          config-file: ${{ steps.line.outputs.config }}
-          manifest-file: ${{ steps.line.outputs.manifest }}
-          target-branch: ${{ github.ref_name }}
+          persist-credentials: false
+          sparse-checkout: .github/release-please
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
+        if: env.HAS_RELEASE_PAT == 'true'
+        with:
+          node-version: 24
+
+      - name: Install release-please
+        if: env.HAS_RELEASE_PAT == 'true'
+        working-directory: .github/release-please
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # Same order as the action: tag and publish a merged release PR first,
+      # then open or update the next one.
+      - name: Run release-please
+        if: env.HAS_RELEASE_PAT == 'true'
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          CONFIG: ${{ steps.line.outputs.config }}
+          MANIFEST: ${{ steps.line.outputs.manifest }}
+        run: |
+          set -euo pipefail
+          rp=.github/release-please/node_modules/.bin/release-please
+          for command in github-release release-pr; do
+            "$rp" "$command" \
+              --token="$RELEASE_PAT" \
+              --repo-url="$REPO" \
+              --target-branch="$BRANCH" \
+              --config-file="$CONFIG" \
+              --manifest-file="$MANIFEST"
+          done
