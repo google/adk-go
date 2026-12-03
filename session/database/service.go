@@ -253,13 +253,28 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 		Where("user_id = ?", userID).
 		Where("session_id = ?", sessionID)
 
+	// SQLite stores each timestamp as text with the value's own offset, so
+	// ORDER BY, LIMIT and the After filter would compare text, not instants,
+	// for events written in different zones, including rows already stored.
+	// On SQLite, order, filter and limit the session's events in Go instead,
+	// as List does.
+	byInstant := s.db.Dialector.Name() == "sqlite"
+
 	// Apply conditional filters from the request
 	if !req.After.IsZero() {
-		eventQuery = eventQuery.Where("timestamp >= ?", req.After)
+		after := req.After
+		if byInstant {
+			// Keep the index seek as a prefilter only. UTC offsets in use
+			// run from -12:00 to +14:00, at most 26 hours apart, so text at
+			// or after this bound covers every event at or after After,
+			// whatever offset either carries.
+			after = after.Add(-48 * time.Hour)
+		}
+		eventQuery = eventQuery.Where("timestamp >= ?", after)
 	}
 
-	// Order by timestamp DESC to get the most recent events when limiting, with
-	// id as a tiebreak so the order is total.
+	// Order by timestamp DESC to get the most recent events when limiting
+	// (off SQLite; see byInstant), with id as a tiebreak so the order is total.
 	//
 	// Without the tiebreak, events sharing a timestamp come back in whatever
 	// order the engine happens to yield and the reversal below then flips them:
@@ -275,7 +290,7 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 	// this also removes a divergence rather than creating one.
 	eventQuery = eventQuery.Order("timestamp DESC, id DESC")
 
-	if req.NumRecentEvents > 0 {
+	if req.NumRecentEvents > 0 && !byInstant {
 		eventQuery = eventQuery.Limit(req.NumRecentEvents)
 	}
 
@@ -286,6 +301,9 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 		if err := eventQuery.Find(&storageEvents).Error; err != nil {
 			// This is a system failure, not a "not found"
 			return nil, fmt.Errorf("database error while fetching events: %w", err)
+		}
+		if byInstant {
+			storageEvents = recentEventsByInstant(storageEvents, req.After, req.NumRecentEvents)
 		}
 	}
 
@@ -321,6 +339,22 @@ func (s *databaseService) Get(ctx context.Context, req *session.GetRequest) (*se
 	return &session.GetResponse{
 		Session: responseSession,
 	}, nil
+}
+
+// recentEventsByInstant returns events newest first by instant, then by id,
+// the order Get's query uses. A non-zero after drops events before it, and a
+// positive n keeps only the n newest. It reorders events in place.
+func recentEventsByInstant(events []storageEvent, after time.Time, n int) []storageEvent {
+	if !after.IsZero() {
+		events = slices.DeleteFunc(events, func(e storageEvent) bool { return e.Timestamp.Before(after) })
+	}
+	slices.SortFunc(events, func(a, b storageEvent) int {
+		return cmp.Or(b.Timestamp.Compare(a.Timestamp), strings.Compare(b.ID, a.ID))
+	})
+	if n > 0 && len(events) > n {
+		events = events[:n]
+	}
+	return events
 }
 
 // List retrieves sessions from the database using its appName and optional UserID

@@ -1300,6 +1300,148 @@ func TestDatabaseService_ListOrdersMixedOffsetsByInstant(t *testing.T) {
 	}
 }
 
+// TestDatabaseService_GetOrdersEventsByInstant appends events whose timestamps
+// carry different UTC offsets. SQLite keeps each as text with its own offset,
+// so ordering, NumRecentEvents and After must compare instants, not that text.
+// The event IDs sort opposite to time order, so the id tiebreak cannot produce
+// the wanted order on its own.
+func TestDatabaseService_GetOrdersEventsByInstant(t *testing.T) {
+	est := time.FixedZone("EST", -5*3600)
+	edt := time.FixedZone("EDT", -4*3600)
+	jst := time.FixedZone("JST", 9*3600)
+	lint := time.FixedZone("LINT", 14*3600)
+	aoe := time.FixedZone("AoE", -12*3600)
+	for _, tc := range []struct {
+		name string
+		// Timestamps in append order, which is also time order.
+		timestamps []time.Time
+		after      time.Time
+		wantAfter  []string
+	}{
+		{
+			// A REST-seeded event stored in UTC, then runner events stamped in
+			// local time west of UTC: 09:01-05:00 sorts before 14:00+00:00 as text.
+			name: "UTC then local west of UTC",
+			timestamps: []time.Time{
+				time.Date(2026, 1, 1, 14, 0, 0, 0, time.UTC),
+				time.Date(2026, 1, 1, 14, 1, 0, 0, time.UTC).In(est),
+				time.Date(2026, 1, 1, 14, 2, 0, 0, time.UTC).In(est),
+			},
+			after:     time.Date(2026, 1, 1, 14, 1, 0, 0, time.UTC),
+			wantAfter: []string{"event-c1", "event-b2"},
+		},
+		{
+			// A daylight saving fall-back: 01:50-04:00 (05:50Z) sorts after
+			// 01:10-05:00 (06:10Z) as text. After is given in a third zone.
+			name: "daylight saving fall-back",
+			timestamps: []time.Time{
+				time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC).In(edt),
+				time.Date(2026, 11, 1, 5, 50, 0, 0, time.UTC).In(edt),
+				time.Date(2026, 11, 1, 6, 10, 0, 0, time.UTC).In(est),
+			},
+			after:     time.Date(2026, 11, 1, 5, 50, 0, 0, time.UTC).In(jst),
+			wantAfter: []string{"event-c1", "event-b2"},
+		},
+		{
+			// The widest spread of offsets in use, -12:00 and +14:00, which
+			// put 26 hours between the stored text and an After in UTC+14.
+			name: "offsets more than a day apart",
+			timestamps: []time.Time{
+				time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC).In(lint),
+				time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(aoe),
+				time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC).In(aoe),
+			},
+			after:     time.Date(2026, 1, 1, 11, 0, 0, 0, time.UTC).In(lint),
+			wantAfter: []string{"event-c1", "event-b2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := emptyService(t)
+			ctx := t.Context()
+			const appName, userID = "app", "user"
+			created, err := svc.Create(ctx, &session.CreateRequest{AppName: appName, UserID: userID})
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+			sess := created.Session
+			ids := []string{"event-d0", "event-c1", "event-b2"}
+			for i, ts := range tc.timestamps {
+				ev := session.NewEvent(ctx, "inv")
+				ev.ID = ids[i]
+				ev.Author = "author"
+				ev.Timestamp = ts
+				if err := svc.AppendEvent(ctx, sess, ev); err != nil {
+					t.Fatalf("AppendEvent() error = %v", err)
+				}
+			}
+
+			get := func(req session.GetRequest) []string {
+				t.Helper()
+				req.AppName, req.UserID, req.SessionID = appName, userID, sess.ID()
+				got, err := svc.Get(ctx, &req)
+				if err != nil {
+					t.Fatalf("Get() error = %v", err)
+				}
+				var gotIDs []string
+				for ev := range got.Session.Events().All() {
+					gotIDs = append(gotIDs, ev.ID)
+				}
+				return gotIDs
+			}
+
+			if diff := cmp.Diff(ids, get(session.GetRequest{})); diff != "" {
+				t.Errorf("Get() order mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(ids[2:], get(session.GetRequest{NumRecentEvents: 1})); diff != "" {
+				t.Errorf("Get(NumRecentEvents: 1) mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tc.wantAfter, get(session.GetRequest{After: tc.after})); diff != "" {
+				t.Errorf("Get(After: %v) mismatch (-want +got):\n%s", tc.after, diff)
+			}
+		})
+	}
+}
+
+// TestDatabaseService_GetTieBreaksSameInstantByIDAcrossOffsets appends two
+// events on one instant, stored with different offsets so that their text
+// sorts opposite to their ids. Get must still break the tie on id.
+func TestDatabaseService_GetTieBreaksSameInstantByIDAcrossOffsets(t *testing.T) {
+	svc := emptyService(t)
+	ctx := t.Context()
+	const appName, userID = "app", "user"
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: appName, UserID: userID})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	instant := time.Date(2026, 1, 1, 14, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		id string
+		ts time.Time
+	}{
+		{"event-a", instant},
+		{"event-b", instant.In(time.FixedZone("EST", -5*3600))},
+	} {
+		ev := session.NewEvent(ctx, "inv")
+		ev.ID = c.id
+		ev.Author = "author"
+		ev.Timestamp = c.ts
+		if err := svc.AppendEvent(ctx, created.Session, ev); err != nil {
+			t.Fatalf("AppendEvent() error = %v", err)
+		}
+	}
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: appName, UserID: userID, SessionID: created.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	var ids []string
+	for ev := range got.Session.Events().All() {
+		ids = append(ids, ev.ID)
+	}
+	if diff := cmp.Diff([]string{"event-a", "event-b"}, ids); diff != "" {
+		t.Errorf("Get() order mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestDatabaseService_ListTieBreaksByUserThenID(t *testing.T) {
 	svc := emptyService(t)
 	// Without this SQLite serves the app_name filter from the composite primary
