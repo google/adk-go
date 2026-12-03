@@ -396,27 +396,86 @@ func TestResponseContentAttributes_LegacySkipsStreamingChunks(t *testing.T) {
 	}
 }
 
-// TestResponseContentAttributes_OneMessagePerResponse checks that a streamed
-// turn is every chunk, each finish_reason as the model reported it.
-func TestResponseContentAttributes_OneMessagePerResponse(t *testing.T) {
+// TestResponseContentAttributes_OneMessagePerTurn checks that a streamed turn
+// is one message: the text of its chunks joined, with the finish reason the
+// model reported for the turn.
+func TestResponseContentAttributes_OneMessagePerTurn(t *testing.T) {
 	captureContent(t)
 
-	partial := &model.LLMResponse{
-		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "It is "}}},
+	first := &model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "RE"}}},
+		Partial: true,
+	}
+	second := &model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "JECT"}}},
 		Partial: true,
 	}
 	last := &model.LLMResponse{
-		Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "rainy."}}},
+		Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ED"}}},
 		FinishReason: genai.FinishReasonStop,
 		Partial:      true,
 	}
-	result := generateContentResult{Response: last, Responses: []*model.LLMResponse{partial, last}}
+	result := generateContentResult{Response: last, Responses: []*model.LLMResponse{first, second, last}}
 	got, ok := attrJSON(spanContentAttributes(responseContent(result)), genAIOutputMessages)
 	if !ok {
 		t.Fatal("gen_ai.output.messages was not set")
 	}
-	want := `[{"role":"assistant","parts":[{"type":"text","content":"It is "}],"finish_reason":""},` +
-		`{"role":"assistant","parts":[{"type":"text","content":"rainy."}],"finish_reason":"stop"}]`
+	validateMessages(t, got, true)
+	want := `[{"role":"assistant","parts":[{"type":"text","content":"REJECTED"}],"finish_reason":"stop"}]`
+	if diff := jsonDiff(t, want, got); diff != "" {
+		t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestResponseContentAttributes_StreamKeepsPartTypesDistinct checks that
+// joining a stream's text does not merge the model's reasoning into its answer.
+func TestResponseContentAttributes_StreamKeepsPartTypesDistinct(t *testing.T) {
+	captureContent(t)
+
+	first := &model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "thin", Thought: true}}},
+		Partial: true,
+	}
+	second := &model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "king", Thought: true}}},
+		Partial: true,
+	}
+	last := &model.LLMResponse{
+		Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}},
+		FinishReason: genai.FinishReasonStop,
+		Partial:      true,
+	}
+	result := generateContentResult{Response: last, Responses: []*model.LLMResponse{first, second, last}}
+	got, ok := attrJSON(spanContentAttributes(responseContent(result)), genAIOutputMessages)
+	if !ok {
+		t.Fatal("gen_ai.output.messages was not set")
+	}
+	want := `[{"role":"assistant","parts":[{"type":"reasoning","content":"thinking"},` +
+		`{"type":"text","content":"done"}],"finish_reason":"stop"}]`
+	if diff := jsonDiff(t, want, got); diff != "" {
+		t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestResponseContentAttributes_PartsWithinResponsePreserved checks that a
+// non-streamed response with several text parts keeps them as the model sent
+// them rather than joining them like chunks.
+func TestResponseContentAttributes_PartsWithinResponsePreserved(t *testing.T) {
+	captureContent(t)
+
+	resp := &model.LLMResponse{
+		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+			{Text: "one"},
+			{Text: "two"},
+		}},
+		FinishReason: genai.FinishReasonStop,
+	}
+	got, ok := attrJSON(spanContentAttributes(responseContent(generateContentResult{Response: resp})), genAIOutputMessages)
+	if !ok {
+		t.Fatal("gen_ai.output.messages was not set")
+	}
+	want := `[{"role":"assistant","parts":[{"type":"text","content":"one"},` +
+		`{"type":"text","content":"two"}],"finish_reason":"stop"}]`
 	if diff := jsonDiff(t, want, got); diff != "" {
 		t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
 	}
