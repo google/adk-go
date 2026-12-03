@@ -55,6 +55,8 @@ func TestResolve(t *testing.T) {
 		{"anthropic/claude-sonnet-4-5", genai.BackendUnspecified, "anthropic"},
 		{"projects/p/locations/l/publishers/anthropic/models/claude-sonnet-4-5", genai.BackendVertexAI, "anthropic"},
 		{"openai/gpt-4o", genai.BackendUnspecified, "openai"},
+		{"vertex_ai/llama-3", genai.BackendUnspecified, "gcp.vertex_ai"},
+		{"gemini/gemma-3-27b-it", genai.BackendUnspecified, "gcp.gemini"},
 		{"OpenAI/gpt-4o", genai.BackendUnspecified, "openai"},
 		{"projects/p/locations/l/publishers/meta/models/llama-3", genai.BackendVertexAI, "gcp.vertex_ai"},
 		{"projects/p/locations/l/endpoints/123456", genai.BackendVertexAI, "gcp.vertex_ai"},
@@ -80,6 +82,7 @@ func TestResolve(t *testing.T) {
 		{"", genai.BackendUnspecified, "unknown"},
 		{"apigee/gemini-2.5-flash", genai.BackendUnspecified, "unknown"},
 		{"apigee/v1/gemini-2.5-flash", genai.BackendUnspecified, "unknown"},
+		{"apigee/openai", genai.BackendUnspecified, "unknown"},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.model, tc.backend), func(t *testing.T) {
 			if got := genaiprovider.Resolve(fakeModel{tc.model}, tc.backend); got != tc.want {

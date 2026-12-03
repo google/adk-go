@@ -38,7 +38,11 @@ func Resolve(m model.LLM, backend genai.Backend) string {
 			return "anthropic"
 		}
 		if provider, _, ok := strings.Cut(name, "/"); ok && provider != "" && !resourceCollections[strings.ToLower(provider)] {
-			return strings.ToLower(provider)
+			provider = strings.ToLower(provider)
+			if p, ok := googlePrefixes[provider]; ok {
+				return p
+			}
+			return provider
 		}
 	}
 	if rest, ok := strings.CutPrefix(modelName, "apigee/"); ok {
@@ -79,6 +83,12 @@ var (
 		"openai":    "openai",
 	}
 
+	// LiteLLM-style prefixes that name a Google platform.
+	googlePrefixes = map[string]string{
+		"vertex_ai": "gcp.vertex_ai",
+		"gemini":    "gcp.gemini",
+	}
+
 	// Leading path segments that are not providers.
 	resourceCollections = map[string]bool{
 		"endpoints":   true,
@@ -91,8 +101,8 @@ var (
 )
 
 // bareModelName strips the Vertex AI and Apigee path prefixes from a model
-// name. A malformed "projects/" path is left as is: [Resolve] names the same
-// provider either way.
+// name. ADK Python's malformed "projects/" path rule is left out: [Resolve]
+// names the same provider either way.
 func bareModelName(model string) string {
 	for _, p := range modelPaths {
 		if m := p.FindStringSubmatch(model); m != nil {
