@@ -150,9 +150,11 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 	// keeps its Args.
 	streamOpen := s.currentFunctionName != ""
 	if fc.PartialArgs != nil || (fc.WillContinue != nil && *fc.WillContinue) || (streamOpen && len(fc.Args) == 0) {
-		// A new call while another is open, named for another tool or carrying
-		// another ID, closes the open one first.
-		if streamOpen && ((fc.Name != "" && fc.Name != s.currentFunctionName) ||
+		// A new named call while another is open closes the open one first,
+		// whether it names another tool or the same tool with another ID. Only
+		// a named chunk starts a call, so a nameless chunk always continues the
+		// open call, whatever ID it carries.
+		if streamOpen && fc.Name != "" && (fc.Name != s.currentFunctionName ||
 			(fc.ID != "" && s.currentFunctionID != "" && fc.ID != s.currentFunctionID)) {
 			s.flushTextBufferToSequence()
 			s.flushFunctionCallToSequence()

@@ -2146,3 +2146,39 @@ func TestSameToolCallWithOtherIDClosesOpenCall(t *testing.T) {
 		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
 	}
 }
+
+// Only a named chunk starts a new call. A nameless chunk that carries another
+// ID, whether it streams more arguments or ends the call, continues the open
+// call instead of splitting it.
+func TestNamelessChunkWithOtherIDContinuesOpenCall(t *testing.T) {
+	for _, end := range []struct {
+		name  string
+		chunk *genai.FunctionCall
+	}{
+		{"then end chunk", &genai.FunctionCall{WillContinue: new(false)}},
+		{"end chunk with other ID", &genai.FunctionCall{ID: "fc_other", WillContinue: new(false)}},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			calls := functionCallsOf(aggregateParts(t, []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+				fcPart(partialArg("$.city", "Paris")),
+				fcPart(&genai.FunctionCall{
+					ID:           "fc_other",
+					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.unit", StringValue: "C"}},
+					WillContinue: new(true),
+				}),
+				fcPart(end.chunk),
+			}))
+			if n := len(calls); n != 1 {
+				t.Fatalf("got %d function calls, want 1: %+v", n, calls)
+			}
+			want := map[string]any{"city": "Paris", "unit": "C"}
+			if calls[0].Name != "get_weather" {
+				t.Errorf("function call name = %q, want %q", calls[0].Name, "get_weather")
+			}
+			if diff := cmp.Diff(want, calls[0].Args); diff != "" {
+				t.Errorf("function call args mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
