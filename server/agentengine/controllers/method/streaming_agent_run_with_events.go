@@ -73,6 +73,12 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}
+	// The Python Agent Engine template substitutes "default-user-id" when
+	// request_json names no user. This handler never did and rejects it
+	// instead, so that no request runs without naming its user.
+	if err := requireUserID(runReq.UserID); err != nil {
+		return err
+	}
 	if err := s.ensureBackendSession(ctx, runReq, requestedSessionID); err != nil {
 		err = fmt.Errorf("s.ensureBackendSession() failed: %w", err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
