@@ -80,7 +80,8 @@ var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 // gs:// URI, localhost or a Google Cloud metadata host name, an IP address as
 // host (gs:// bucket names excepted), a host that is not plain ASCII, also
 // when percent-encoded, a space or a non-ASCII character (except in the path
-// of a gs:// URI, where Cloud Storage object names keep them literally), a
+// of a gs:// URI, where Cloud Storage object names keep them literally, as
+// long as they are not control or invisible formatting characters), a
 // control character, a backslash, one of the characters "<>^`{|}, a literal
 // "%" that does not start an escape, or a dot segment, also when an
 // encoded "/" or ";" delimits it. In its path, it denies an encoded dot,
@@ -118,7 +119,8 @@ type fileURIPrefix struct {
 // and a path that ends in "/", and no query or fragment, such as
 // "gs://my-bucket/uploads/" or "https://files.example.com/public/". A URI is
 // under a prefix when its scheme and host are the same, ignoring case, and its
-// path, still percent-encoded, starts with the prefix's path. So
+// path starts with the prefix's path: as written for gs://, whose object names
+// are literal, and percent-encoded for other schemes. So
 // "gs://my-bucket/uploads/" admits neither "gs://my-bucket/uploads-old/x" nor
 // "gs://my-bucket-2/uploads/x".
 //
@@ -131,16 +133,16 @@ func AllowFileURIPrefixes(prefixes ...string) (*FileURIPolicy, error) {
 	}
 	p := &FileURIPolicy{prefixes: make([]fileURIPrefix, 0, len(prefixes))}
 	for i, prefix := range prefixes {
-		u, kind, ok := parseFileURI(prefix)
+		u, path, kind, ok := parseFileURI(prefix)
 		switch {
 		case !ok || kind != fileURIKindURL:
 			return nil, fmt.Errorf("AllowFileURIPrefixes: prefix at index %d is not a URL that can be checked safely", i)
 		case strings.ContainsAny(prefix, "?#"):
 			return nil, fmt.Errorf("AllowFileURIPrefixes: prefix at index %d has a query or fragment", i)
-		case !strings.HasSuffix(u.EscapedPath(), "/"):
+		case !strings.HasSuffix(path, "/"):
 			return nil, fmt.Errorf("AllowFileURIPrefixes: prefix at index %d has a path that does not end in /", i)
 		}
-		p.prefixes = append(p.prefixes, fileURIPrefix{scheme: u.Scheme, host: u.Host, path: u.EscapedPath()})
+		p.prefixes = append(p.prefixes, fileURIPrefix{scheme: u.Scheme, host: u.Host, path: path})
 	}
 	return p, nil
 }
@@ -246,7 +248,7 @@ func (p *FileURIPolicy) effective() *FileURIPolicy {
 
 // admits reports whether p, which is not nil, admits the request's URI.
 func (p *FileURIPolicy) admits(ctx context.Context, req FileURIRequest) bool {
-	u, kind, ok := parseFileURI(req.URI)
+	u, path, kind, ok := parseFileURI(req.URI)
 	if !ok {
 		return false
 	}
@@ -259,7 +261,7 @@ func (p *FileURIPolicy) admits(ctx context.Context, req FileURIRequest) bool {
 		return false
 	}
 	for _, prefix := range p.prefixes {
-		if u.Scheme == prefix.scheme && strings.EqualFold(u.Host, prefix.host) && strings.HasPrefix(u.EscapedPath(), prefix.path) {
+		if u.Scheme == prefix.scheme && strings.EqualFold(u.Host, prefix.host) && strings.HasPrefix(path, prefix.path) {
 			return true
 		}
 	}
@@ -289,9 +291,9 @@ var deniedFileURIHosts = map[string]bool{
 
 // parseFileURI parses s and reports whether it is a URI a policy may admit.
 // It returns nil for a Files API name.
-func parseFileURI(s string) (*url.URL, fileURIKind, bool) {
+func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	if s == "" || len(s) > 2048 {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	// Cloud Storage object names are literal, and ADK's GCS artifact service
 	// keeps spaces and non-ASCII characters in the gs:// URIs it builds, so the
@@ -309,26 +311,26 @@ func parseFileURI(s string) (*url.URL, fileURIKind, bool) {
 			continue
 		}
 		if c <= ' ' || c >= 0x7f || strings.IndexByte(`"<>\^`+"`"+`{|}`, c) >= 0 {
-			return nil, 0, false
+			return nil, "", 0, false
 		}
 	}
 	if filesAPIName.MatchString(s) {
-		return nil, fileURIKindFilesAPI, true
+		return nil, "", fileURIKindFilesAPI, true
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Scheme == "" || deniedFileURISchemes[u.Scheme] || u.Opaque != "" || u.User != nil {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	// url.Parse decodes escapes in the host, so a host that is not plain
 	// ASCII here was percent-encoded, and could spell a denied host.
 	if strings.ContainsFunc(u.Host, func(r rune) bool { return r == '%' || r >= utf8.RuneSelf }) || strings.HasPrefix(u.Host, "[") {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	host := strings.ToLower(u.Hostname())
 	labels := strings.Split(host, ".")
 	last := labels[len(labels)-1]
 	if host == "" || last == "" || deniedFileURIHosts[host] || strings.HasSuffix(host, ".localhost") {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	web := u.Scheme == "http" || u.Scheme == "https"
 	// IPv6 literals were refused above for their bracket. A numeric or hex
@@ -336,22 +338,32 @@ func parseFileURI(s string) (*url.URL, fileURIKind, bool) {
 	// "2130706433", "0x7f000001"), and no public domain ends in one. A gs://
 	// host is a bucket name, which is never resolved, so it is exempt.
 	if u.Scheme != "gs" && (strings.HasPrefix(last, "0x") || isDigits(last)) {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	if u.Scheme == "gs" && (!gcsBucket.MatchString(u.Host) || strings.ContainsAny(s, "?#")) {
-		return nil, 0, false
+		return nil, "", 0, false
 	}
 	path := u.EscapedPath()
+	if u.Scheme == "gs" {
+		// EscapedPath encodes a path with a literal space or non-ASCII
+		// character again from its decoded form, which would hide an
+		// encoded "/" or "." and let a prefix match a different object.
+		// Cloud Storage reads the name as sent, so check that.
+		path = ""
+		if gsPath >= 0 {
+			path = s[gsPath:]
+		}
+	}
 	for i := range len(path) {
 		if path[i] != '%' {
 			continue
 		}
 		if i+2 >= len(path) {
-			return nil, 0, false
+			return nil, "", 0, false
 		}
 		v, err := strconv.ParseUint(path[i+1:i+3], 16, 8)
 		if err != nil || v < 0x20 || v == 0x7f || v == '.' || v == '\\' || v == '%' || (v == '/' && !web) {
-			return nil, 0, false
+			return nil, "", 0, false
 		}
 	}
 	// Escapes that decode to invalid UTF-8 (an overlong "." such as %C0%AE),
@@ -361,16 +373,22 @@ func parseFileURI(s string) (*url.URL, fileURIKind, bool) {
 	// escape, so PathUnescape cannot fail.
 	decoded, _ := url.PathUnescape(path)
 	if !utf8.ValidString(decoded) || (u.Scheme != "gs" && strings.ContainsAny(decoded, pathLookalikes)) {
-		return nil, 0, false
+		return nil, "", 0, false
+	}
+	// The gs:// exemption for literal non-ASCII characters does not extend to
+	// control characters or invisible formatting characters such as bidi
+	// overrides and zero-width spaces.
+	if u.Scheme == "gs" && strings.ContainsFunc(decoded, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+		return nil, "", 0, false
 	}
 	// A server that decodes %2F or %3B before it resolves dot segments reads
 	// "a/..%2Fb" as "a/../b", so the check splits on their encoded forms too.
 	for seg := range strings.SplitSeq(encodedDelimiters.Replace(path), "/") {
 		if seg == "." || seg == ".." || strings.HasPrefix(seg, "..;") || strings.HasPrefix(seg, ".;") {
-			return nil, 0, false
+			return nil, "", 0, false
 		}
 	}
-	return u, fileURIKindURL, true
+	return u, path, fileURIKindURL, true
 }
 
 // pathLookalikes are the characters whose NFKC form is made only of

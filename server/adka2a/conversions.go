@@ -124,9 +124,9 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]a2a.Part, e
 // File URIs go through the default [FileURIPolicy]: unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
 // with a URI becomes a placeholder text part. A denial is neither logged nor
-// recorded as a span event, because there is no context to do it in. Use [FileURIPolicy.ToGenAIPart]
-// with a2av0.ToV1Part(part) to convert under another policy, or to record
-// denials.
+// recorded as a span event, because there is no context to do it in. Use
+// [FileURIPolicy.ToGenAIPart] with a2av0.ToV1Part(part) to convert under
+// another policy, or to record denials.
 func ToGenAIPart(part a2a.Part) (*genai.Part, error) {
 	return v2.ToGenAIPart(a2av0.ToV1Part(part))
 }
