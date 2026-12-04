@@ -471,7 +471,7 @@ func (c *contextCache) createCache(ctx context.Context, req *model.LLMRequest, s
 		ToolConfig:        req.Config.ToolConfig,
 	}
 	if count > 0 {
-		createCfg.Contents = req.Contents[:count]
+		createCfg.Contents = contentsForBackend(req.Contents[:count], c.client.ClientConfig().Backend)
 	}
 	ctx, span := telemetry.StartCreateCacheSpan(ctx, telemetry.StartCreateCacheSpanParams{Model: c.model, ContentsCount: count, TTL: ttl})
 	defer span.End()
