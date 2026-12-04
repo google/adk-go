@@ -105,25 +105,34 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 		}
 
 		// The body and its RunNode children run under a context of this
-		// activation. When the body fails, panics, or outlives that
-		// context, the node cancels it as it returns, so the children it
-		// left running end with its attempt and are not detached, however
-		// this node is nested or retried. Otherwise the context stays live
-		// for the detached children until the workflow cancels the node's
-		// context. A pause is not a failure: as in adk-python, the
-		// children of a paused body are detached.
+		// activation. When the body fails, panics, outlives that context,
+		// or returns an output its schema rejects, the node cancels it as
+		// it returns, so the children it left running end with its
+		// attempt and are not detached, however this node is nested or
+		// retried. Otherwise the context stays live for the detached
+		// children until the workflow cancels the node's context. A pause
+		// is not a failure: as in adk-python, the children of a paused
+		// body are detached.
 		activationCtx, cancel := ctx.WithAgentCancel()
-		emit, finish := makeEmit(yield, activationCtx)
+		// A consumer that stops reading the body's events has abandoned
+		// the activation, for example by rejecting an output: end it.
+		emit, finish := makeEmit(func(ev *session.Event, err error) bool {
+			if !yield(ev, err) {
+				cancel()
+				return false
+			}
+			return true
+		}, activationCtx)
 		sub := newDynamicSubScheduler(activationCtx, n.composePath(ctx), emit)
 		ds := sub.(*dynamicSubScheduler)
 		// Detach the body's running children and close emit before the
 		// node yields anything itself. A panicking body counts as failed.
 		failed := true
 		defer func() {
-			ds.bodyReturned(failed)
 			if failed {
 				cancel()
 			}
+			ds.bodyReturned(failed)
 			finish()
 		}()
 
@@ -138,12 +147,25 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 		out, err := n.fn(orchestratorCtx, typedInput, emit)
 		failed = (err != nil && !errors.Is(err, ErrNodeInterrupted) && !errors.Is(err, ErrNodeWaitingForOutput)) ||
 			activationCtx.Err() != nil
-		ds.bodyReturned(failed)
+		if !failed && err == nil {
+			// The node's output is the delegated one when a child took
+			// over, else what the body returned. The consumer validates
+			// it too, and reports why.
+			var output any = out
+			if value, delegated := sub.DelegatedOutput(); delegated {
+				output = value
+			}
+			_, verr := n.ValidateOutput(output)
+			failed = verr != nil
+		}
 		if failed {
-			// Before finish: once emit is closed, a child's event it refuses
-			// for any other reason than this cancellation is detached.
+			// Before bodyReturned, so no child can start between the two,
+			// and before finish: once emit is closed, a child's event it
+			// refuses for any other reason than this cancellation is
+			// detached.
 			cancel()
 		}
+		ds.bodyReturned(failed)
 		if finish() {
 			return
 		}

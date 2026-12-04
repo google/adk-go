@@ -29,8 +29,8 @@ var (
 	errEmitAfterReturn = errors.New("workflow: emit called after the node body returned")
 
 	// errDetachedUndeliverable fails a detached RunNode child that no
-	// workflow can take any more: its workflow has finished, its node
-	// ran outside one, or its node's body failed.
+	// workflow can take: its workflow has finished, or its node ran
+	// outside one.
 	errDetachedUndeliverable = errors.New("workflow: no running workflow to take a detached node")
 
 	// errDetachedInterrupted is the workflow's error when a detached

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -496,10 +498,13 @@ func TestEmittingFunctionNode_PanicClosesEmit(t *testing.T) {
 // failure: adk-python skips a canceled detached task.
 func TestDetachedDynamicNode_CanceledByParallelWorkerIsNotAnError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		// Once canceled, the child reports an error of its own, as one
+		// cleaning up might: still not a failure, as adk-python skips a
+		// canceled task whatever it raised.
 		child := newCustomNode("child", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
 			select {
 			case <-ctx.Done():
-				yield(nil, ctx.Err())
+				yield(nil, errors.New("cleanup failed"))
 			case <-time.After(50 * time.Millisecond):
 				yield(outputEvent("child done")(ctx), nil)
 			}
@@ -530,10 +535,10 @@ func TestDetachedDynamicNode_CanceledByParallelWorkerIsNotAnError(t *testing.T) 
 // used to reach the node's yield after the scheduler's range loop over
 // the node had ended, which panicked the goroutine ("range function
 // continued iteration after whole loop exit") and with it the process.
-// The call now fails instead: a node's emit always refuses an event
-// once its body has returned, here with the cancellation of the node's
-// context, which the workflow cancels when it finishes; a RunNode
-// started then is refused once no workflow can take it.
+// The call now fails instead, here with the cancellation of the node's
+// context, which the workflow cancels when it finishes: a node's emit
+// always refuses an event once its body has returned, and RunNode
+// refuses to start a child under an ended context.
 func TestDetachedEmitAfterBodyReturns(t *testing.T) {
 	child := newFnNode("child", func(agent.Context) (any, error) { return "child out", nil })
 	for _, tc := range []struct {
@@ -550,7 +555,7 @@ func TestDetachedEmitAfterBodyReturns(t *testing.T) {
 				_, err := RunNode[any](ctx, child, nil)
 				return err
 			},
-			wantErr: errDetachedUndeliverable,
+			wantErr: context.Canceled,
 		},
 		{
 			name: "RunNode, body panics",
@@ -559,7 +564,7 @@ func TestDetachedEmitAfterBodyReturns(t *testing.T) {
 				return err
 			},
 			panics:  true,
-			wantErr: errDetachedUndeliverable,
+			wantErr: context.Canceled,
 		},
 		{
 			name: "emit",
@@ -685,9 +690,9 @@ func TestDetachedRuns_UndetachedChildWakesWaitingWorkflow(t *testing.T) {
 		ctx := withDetachedRuns(agent.Promote(newMockCtx(t)), d)
 		s := newDynamicSubScheduler(ctx, "parent@1", func(*session.Event) error { return nil }).(*dynamicSubScheduler)
 
-		registered, ok := s.startChild()
-		if !registered || !ok {
-			t.Fatalf("startChild() = %t, %t, want true, true", registered, ok)
+		registered, err := s.startChild()
+		if !registered || err != nil {
+			t.Fatalf("startChild() = %t, %v, want true, nil", registered, err)
 		}
 		// The workflow, with no node left running, waits for the child.
 		woke := make(chan struct{})
@@ -940,6 +945,210 @@ func TestDetachedDynamicNode_NestedDetachedChildEndsWithOuterAttempt(t *testing.
 	}
 }
 
+// The children an inner dynamic node detached also end with an outer
+// attempt that its Timeout ends: the deadline they inherit is the outer
+// attempt's failure, which the retry gets past, not theirs.
+func TestDetachedDynamicNode_NestedDetachedChildEndsWithOuterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c2 := newCustomNode("c2", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+		})
+		inner := NewDynamicNode("inner", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			go func() { _, _ = RunNode[any](ctx, c2, nil) }()
+			synctest.Wait() // c2 is running
+			return "inner done", nil
+		}, NodeConfig{})
+		var attempts int
+		outer := NewDynamicNode("outer", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			attempts++
+			if attempts > 1 {
+				time.Sleep(20 * time.Millisecond)
+				return "attempt 2 done", nil
+			}
+			if _, err := RunNode[any](ctx, inner, nil); err != nil {
+				return "", err
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}, NodeConfig{
+			Timeout:     50 * time.Millisecond,
+			RetryConfig: &RetryConfig{MaxAttempts: 2, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond, BackoffFactor: 1},
+		})
+
+		if _, err := runDetached(t, outer); err != nil {
+			t.Errorf("workflow error: %v", err)
+		}
+	})
+}
+
+// RunNode refuses a child once its parent activation's context has
+// ended, even when its own body succeeded: an enclosing attempt failed,
+// or a ParallelWorker finished the item.
+func TestDetachedDynamicNode_LateRunNodeUnderEndedContextIsRefused(t *testing.T) {
+	retry := &RetryConfig{MaxAttempts: 2, InitialDelay: time.Millisecond, MaxDelay: time.Millisecond, BackoffFactor: 1}
+	for _, tc := range []struct {
+		name string
+		// edges builds the workflow around inner, which starts the late
+		// call 20ms after it returns.
+		edges func(t *testing.T, inner Node) []Edge
+	}{
+		{
+			name: "enclosing attempt failed",
+			edges: func(t *testing.T, inner Node) []Edge {
+				var attempts atomic.Int32
+				outer := NewDynamicNode("outer", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+					if attempts.Add(1) > 1 {
+						time.Sleep(100 * time.Millisecond)
+						return "attempt 2 done", nil
+					}
+					if _, err := RunNode[any](ctx, inner, nil); err != nil {
+						return "", err
+					}
+					return "", errors.New("attempt 1 failed")
+				}, NodeConfig{RetryConfig: retry})
+				return []Edge{{From: Start, To: outer}}
+			},
+		},
+		{
+			name: "ParallelWorker finished the item",
+			edges: func(t *testing.T, inner Node) []Edge {
+				seed := newFnNode("seed", func(agent.Context) (any, error) { return []any{1}, nil })
+				pw, err := NewParallelWorker("pw", inner, 0, NodeConfig{})
+				if err != nil {
+					t.Fatalf("NewParallelWorker: %v", err)
+				}
+				// Keeps the workflow running past the late call.
+				slow := newFnNode("slow", func(agent.Context) (any, error) {
+					time.Sleep(100 * time.Millisecond)
+					return nil, nil
+				})
+				return []Edge{{From: Start, To: seed}, {From: seed, To: pw}, {From: Start, To: slow}}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lateRan atomic.Bool
+				late := newFnNode("late", func(agent.Context) (any, error) {
+					lateRan.Store(true)
+					return nil, nil
+				})
+				lateErr := make(chan error, 1)
+				inner := NewDynamicNode("inner", func(ctx agent.Context, in any, _ func(*session.Event) error) (any, error) {
+					go func() {
+						time.Sleep(20 * time.Millisecond)
+						_, err := RunNode[any](ctx, late, nil)
+						lateErr <- err
+					}()
+					return in, nil
+				}, NodeConfig{})
+
+				for _, err := range mustNew(t, tc.edges(t, inner)).Run(newSeededMockCtx(t)) {
+					if err != nil {
+						t.Errorf("workflow error: %v", err)
+					}
+				}
+				if lateRan.Load() {
+					t.Error("a child started under an ended context ran")
+				}
+				if err := <-lateErr; !errors.Is(err, context.Canceled) {
+					t.Errorf("late RunNode error = %v, want context.Canceled", err)
+				}
+			})
+		})
+	}
+}
+
+// An inner dynamic node's detached child that fails while the outer
+// body is still running fails the workflow, as at the top level: that
+// the outer body has not returned yet does not make the failure the
+// outer attempt's.
+func TestDetachedDynamicNode_NestedDetachedFailureWhileOuterRunsSurfaces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		boom := errors.New("detached boom")
+		child, started := delayedNode("failing_child", 10*time.Millisecond, nil, boom)
+		inner := NewDynamicNode("inner", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			go func() { _, _ = RunNode[any](ctx, child, nil) }()
+			<-started
+			return "inner done", nil
+		}, NodeConfig{})
+		outer := NewDynamicNode("outer", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			if _, err := RunNode[any](ctx, inner, nil); err != nil {
+				return "", err
+			}
+			time.Sleep(100 * time.Millisecond) // the child fails meanwhile
+			return "outer done", nil
+		}, NodeConfig{})
+
+		_, err := runDetached(t, outer)
+
+		if !errors.Is(err, boom) {
+			t.Errorf("workflow error = %v, want %v", err, boom)
+		}
+	})
+}
+
+// A node's Timeout that passes after its body and every body it runs
+// within succeeded is the detached child's own failure, and fails the
+// workflow: the deadline ended no failed attempt.
+func TestDetachedDynamicNode_TimeoutAfterSuccessFailsWorkflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		child := newCustomNode("child", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+			<-ctx.Done()
+			yield(nil, ctx.Err())
+		})
+		parent := NewDynamicNode("parent", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			go func() { _, _ = RunNode[any](ctx, child, nil) }()
+			synctest.Wait() // the child is running
+			return "parent done", nil
+		}, NodeConfig{Timeout: 50 * time.Millisecond})
+
+		_, err := runDetached(t, parent)
+
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("workflow error = %v, want context.DeadlineExceeded", err)
+		}
+	})
+}
+
+// Outside a workflow nothing can take a detached child's events, so a
+// RunNode started after the body returned is refused while the node's
+// context is still live.
+func TestDetachedDynamicNode_LateRunNodeOutsideWorkflowIsRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var childRan atomic.Bool
+		child := newFnNode("child", func(agent.Context) (any, error) {
+			childRan.Store(true)
+			return nil, nil
+		})
+		release := make(chan struct{})
+		lateErr := make(chan error, 1)
+		parent := NewDynamicNode("parent", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+			go func() {
+				<-release
+				_, err := RunNode[any](ctx, child, nil)
+				lateErr <- err
+			}()
+			return "parent done", nil
+		}, NodeConfig{})
+
+		for _, err := range parent.Run(agent.Promote(newMockCtx(t)), nil) {
+			if err != nil {
+				t.Fatalf("parent error: %v", err)
+			}
+		}
+		close(release)
+
+		if err := <-lateErr; !errors.Is(err, errDetachedUndeliverable) {
+			t.Errorf("late RunNode error = %v, want errDetachedUndeliverable", err)
+		}
+		if childRan.Load() {
+			t.Error("a child started outside a workflow after its body returned ran")
+		}
+	})
+}
+
 // A body that returns no error after its node's Timeout expired has
 // still timed out: the children it left running end with it rather
 // than failing the retry with their deadline.
@@ -994,6 +1203,128 @@ func TestDetachedDynamicNode_PausedBodyDetachesChildren(t *testing.T) {
 
 		if !errors.Is(err, boom) {
 			t.Errorf("workflow error = %v, want %v", err, boom)
+		}
+	})
+}
+
+// A dynamic node whose output its schema rejects has failed, however
+// the output reached the schema: the children it left running end with
+// it, even when the node running it handles the rejection and carries
+// on.
+func TestDetachedDynamicNode_RejectedOutputDoesNotDetach(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// finish ends inner's body with an output the schema rejects.
+		finish func(ctx agent.Context, emit func(*session.Event) error) (any, error)
+		// history, if set, is in the session before the run.
+		history *session.Event
+	}{
+		{
+			name: "returned",
+			finish: func(agent.Context, func(*session.Event) error) (any, error) {
+				return "not-an-integer", nil
+			},
+		},
+		{
+			name: "emitted",
+			finish: func(ctx agent.Context, emit func(*session.Event) error) (any, error) {
+				_ = emit(outputEvent("not-an-integer")(ctx))
+				return nil, nil
+			},
+		},
+		{
+			name: "delegated",
+			finish: func(ctx agent.Context, _ func(*session.Event) error) (any, error) {
+				bad := newFnNode("bad", func(agent.Context) (any, error) { return "not-an-integer", nil })
+				_, _ = RunNode[any](ctx, bad, nil, WithUseAsOutput())
+				return nil, nil
+			},
+		},
+		{
+			// Served from the session's history, the delegated output
+			// reaches the consumer only on the node's own last event.
+			name: "delegated from cache",
+			finish: func(ctx agent.Context, _ func(*session.Event) error) (any, error) {
+				bad := newFnNode("bad", func(agent.Context) (any, error) { return 7, nil })
+				_, _ = RunNode[any](ctx, bad, nil, WithRunID("k"), WithUseAsOutput())
+				return nil, nil
+			},
+			history: &session.Event{Output: "not-an-integer", NodeInfo: &session.NodeInfo{Path: "outer@1/inner@1/bad@k"}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c2 := newCustomNode("c2", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(30 * time.Millisecond):
+					}
+					if yield(outputEvent("c2 out")(ctx), nil) {
+						yield(nil, errors.New("c2 failed"))
+					}
+				})
+				inner, err := NewDynamicNodeWithSchema("inner", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+					go func() { _, _ = RunNode[any](ctx, c2, nil) }()
+					synctest.Wait() // c2 is running
+					return tc.finish(ctx, emit)
+				}, nil, &jsonschema.Schema{Type: "integer"}, NodeConfig{})
+				if err != nil {
+					t.Fatalf("NewDynamicNodeWithSchema: %v", err)
+				}
+				var innerErr error
+				outer := NewDynamicNode("outer", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+					_, innerErr = RunNode[any](ctx, inner, nil)
+					time.Sleep(100 * time.Millisecond) // c2 would have reported
+					return "outer done", nil
+				}, NodeConfig{})
+				ictx := newSeededMockCtx(t)
+				if tc.history != nil {
+					tc.history.InvocationID = ictx.InvocationID()
+					ictx.sess = &eventsSession{events: sliceEvents{tc.history}}
+				}
+
+				for ev, err := range mustNew(t, []Edge{{From: Start, To: outer}}).Run(ictx) {
+					if err != nil {
+						t.Errorf("workflow error: %v", err)
+					}
+					if ev != nil && ev.Output == "c2 out" {
+						t.Error("workflow yielded an event of the rejected node's child")
+					}
+				}
+				if !errors.Is(innerErr, ErrNodeFailed) {
+					t.Errorf("inner error = %v, want the output validation failure", innerErr)
+				}
+			})
+		})
+	}
+}
+
+// A delegating body's own return value is discarded, so its schema
+// judges the delegated output instead: the node succeeds with it, and
+// the children it left running stay detached.
+func TestDetachedDynamicNode_DelegatingBodyReturnIsNotValidated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		child, started := delayedNode("child", 50*time.Millisecond, outputEvent("child out"), nil)
+		good := newFnNode("good", func(agent.Context) (any, error) { return 7, nil })
+		parent, err := NewDynamicNodeWithSchema("parent", func(ctx agent.Context, _ any, _ func(*session.Event) error) (any, error) {
+			go func() { _, _ = RunNode[any](ctx, child, nil) }()
+			<-started
+			if _, err := RunNode[any](ctx, good, nil, WithUseAsOutput()); err != nil {
+				return nil, err
+			}
+			return "discarded", nil
+		}, nil, &jsonschema.Schema{Type: "integer"}, NodeConfig{})
+		if err != nil {
+			t.Fatalf("NewDynamicNodeWithSchema: %v", err)
+		}
+
+		outputs, err := runDetached(t, parent)
+		if err != nil {
+			t.Errorf("workflow error: %v", err)
+		}
+		if !slices.Contains(outputs, "child out") {
+			t.Errorf("workflow outputs = %v, want the detached child's output among them", outputs)
 		}
 	})
 }
