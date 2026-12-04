@@ -310,6 +310,9 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		InvocationContextDelta: &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope},
 	}
 
+	if opts.resumeInputs != nil {
+		delta.ResumeInputs = &opts.resumeInputs
+	}
 	childCtx := s.parentCtx.WithDelta(delta)
 
 	// Emit an "invoke_node <name>" span nested under the dynamic
@@ -407,6 +410,12 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		// NodeRunner._enrich_event.
 		if childScope != "" && ev.IsolationScope == "" {
 			ev.IsolationScope = childScope
+		}
+		// Stamp the child's branch on events that left it empty, as the
+		// static scheduler does (scheduler.handleEvent) and adk-python's
+		// NodeRunner._enrich_event does for every node.
+		if ev.Branch == "" && childBranch != "" {
+			ev.Branch = childBranch
 		}
 		if ev.RequestedInput != nil {
 			interrupted = true

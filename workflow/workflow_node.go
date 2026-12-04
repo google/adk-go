@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -69,7 +70,7 @@ func (n *WorkflowNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Even
 		defer cancel()
 		ctx = ctx.WithAgentContext(subCtx)
 
-		for ev, err := range n.subWorkflow.RunNode(ctx, input) {
+		for ev, err := range n.runOrResume(ctx, input) {
 			if err != nil {
 				pendingErr = err
 				// Signal the sub-workflow to stop execution. We use 'continue' instead of 'break'
@@ -147,4 +148,38 @@ func (n *WorkflowNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Even
 			}
 		}
 	}
+}
+
+// runOrResume runs the sub-workflow, or resumes it when this activation
+// carries answers (ctx.ResumedInput) to interrupts the sub-workflow raised
+// earlier in the invocation. The paused state is rebuilt from session
+// history, as for a root workflow. Mirrors adk-python's Workflow._run_impl,
+// which rehydrates a nested workflow from its events on every run.
+func (n *WorkflowNode) runOrResume(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
+	// Only a turn that answers a function call can resume anything.
+	if len(utils.FunctionResponses(ctx.UserContent())) == 0 || ctx.Session() == nil || ctx.Session().Events() == nil {
+		return n.subWorkflow.RunNode(ctx, input)
+	}
+	state, err := n.subWorkflow.ReconstructRunState(ctx.Session(), ctx.InvocationID())
+	if err != nil {
+		return func(yield func(*session.Event, error) bool) { yield(nil, err) }
+	}
+	responses := map[string]any{}
+	if state != nil {
+		for _, ns := range state.Nodes {
+			ids := append([]string(nil), ns.Interrupts...)
+			for id := range ns.ResumedInputs {
+				ids = append(ids, id)
+			}
+			for _, id := range ids {
+				if v, ok := ctx.ResumedInput(id); ok {
+					responses[id] = v
+				}
+			}
+		}
+	}
+	if len(responses) == 0 {
+		return n.subWorkflow.RunNode(ctx, input)
+	}
+	return n.subWorkflow.Resume(ctx, state, responses)
 }

@@ -63,6 +63,16 @@ type SkipSummarizationResultDisplayer interface {
 	DisplayResultOnSkipSummarization() bool
 }
 
+// NodePauser is implemented by tools that run a workflow node
+// (workflow.NodeTool). When PausesOnNodeInterrupt reports true and the node
+// pauses for human input, the call is not answered: the agent's turn ends
+// and the call runs again once the user answers, as in adk-python. Any other
+// tool's error, including a node interruption, becomes the call's error
+// response.
+type NodePauser interface {
+	PausesOnNodeInterrupt() bool
+}
+
 // PanicError is a panic recovered from a tool's handler, or from a callback
 // that ran for a call of the tool. Its message includes the panic value and the
 // stack, so callbacks and plugins can record them, but the flow must not show

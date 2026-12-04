@@ -184,10 +184,16 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 				RunConfig:      ctx.RunConfig(),
 				InvocationID:   ctx.InvocationID(),
 			})
+			// Keep the node's scheduler, so a tool of the agent can run a
+			// node (workflow.NodeTool) as a child of this one.
+			runCtx := ic
+			if sub := ctx.SubScheduler(); sub != nil {
+				runCtx = agent.PromoteWithDelta(ic, &agent.CommonContextDelta{SubScheduler: &sub})
+			}
 			if mode == llminternal.ModeSingleTurn {
-				runSingleTurn(a, ic, yield)
+				runSingleTurn(a, runCtx, yield)
 			} else {
-				runTask(a, ic, yield)
+				runTask(a, runCtx, yield)
 			}
 		}
 	}
