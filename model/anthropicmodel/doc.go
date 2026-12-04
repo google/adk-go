@@ -185,6 +185,14 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
+// set when the response is the agent flow's report of a failed tool call,
+// `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
+// key is `true`. A successful result with an `error` field beside its data is
+// not marked. Because the Messages API accepts only non-empty text in an error
+// result, a failed response that carries media is sent without `is_error`, and
+// one whose text comes out blank is sent as the serialized response.
+//
 // # Extended Thinking and Effort
 //
 // [genai.ThinkingConfig] is mapped to the request parameters below:
@@ -211,7 +219,10 @@
 // [ClientConfig.Effort] (`output_config.effort`). Claude `thinking` blocks are
 // returned as `genai.Part{Thought: true, Text: ..., ThoughtSignature: ...}` and
 // `redacted_thinking` blocks as
-// `genai.Part{Thought: true, ThoughtSignature: ...}`. When replaying assistant
+// `genai.Part{Thought: true, ThoughtSignature: ...}`. A `thinking` block with
+// empty text records its block type in the part's `PartMetadata`, because the
+// part alone cannot be told apart from a `redacted_thinking` block; it
+// replays as `thinking`, not `redacted_thinking`. When replaying assistant
 // history, signed `thinking` and `redacted_thinking` blocks are placed at the
 // start of the assistant message as Claude requires, while unsigned thought
 // parts and content-free foreign signatures are stripped.
