@@ -199,8 +199,16 @@ func TestRunner_BeforeRunShortCircuit(t *testing.T) {
 				if tc.beforeErr != nil {
 					wantOnEventCalls = 0
 				}
-				if onEventCalls != wantOnEventCalls || afterRunCalls != 1 {
-					t.Errorf("OnEvent/AfterRun calls = %d/%d, want %d/1", onEventCalls, afterRunCalls, wantOnEventCalls)
+				// after_run runs only when the run did not fail, matching
+				// adk-python (run_error is None in _exec_with_plugin's finally).
+				// A before_run, on_event or append failure ends the run, so
+				// after_run is skipped and on_run_error is notified instead.
+				wantAfterRunCalls := 1
+				if wantErr != nil {
+					wantAfterRunCalls = 0
+				}
+				if onEventCalls != wantOnEventCalls || afterRunCalls != wantAfterRunCalls {
+					t.Errorf("OnEvent/AfterRun calls = %d/%d, want %d/%d", onEventCalls, afterRunCalls, wantOnEventCalls, wantAfterRunCalls)
 				}
 
 				wantReplyAppends := 0

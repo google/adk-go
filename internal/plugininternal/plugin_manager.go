@@ -130,13 +130,59 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	return nil, nil
 }
 
-// RunAfterRunCallback runs the AfterRunCallback for all plugins.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
+// RunAfterRunCallback runs the AfterRunCallback for all plugins in registration
+// order. A callback has no error result, so it can only fail by panicking; such
+// a panic is recovered and returned as an error, which the runner treats as a
+// run error (notifying on_run_error and ending the run), matching adk-python's
+// after_run failure handling. Iteration stops at the first failing callback.
+func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) (err error) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
-		if callback != nil {
-			callback(cctx)
+		if callback == nil {
+			continue
 		}
+		if perr := callAfterRun(callback, cctx); perr != nil {
+			return perr
+		}
+	}
+	return nil
+}
+
+// callAfterRun invokes one after-run callback, converting a panic into an error
+// so a misbehaving plugin cannot unwind the run loop.
+func callAfterRun(callback plugin.AfterRunCallback, cctx agent.InvocationContext) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if rerr, ok := r.(error); ok {
+				err = fmt.Errorf("after run callback failed: %w", rerr)
+			} else {
+				err = fmt.Errorf("after run callback failed: %v", r)
+			}
+		}
+	}()
+	callback(cctx)
+	return nil
+}
+
+// RunOnRunErrorCallback notifies every plugin that an unhandled error ended a
+// runner invocation. Like RunOnAgentErrorCallback it is best-effort
+// notification: all plugins run in registration order, none can suppress or
+// replace the error, and a panic from one callback is recovered so the
+// remaining callbacks still run.
+func (pm *PluginManager) RunOnRunErrorCallback(ictx agent.InvocationContext, err error) {
+	for _, plugin := range pm.plugins {
+		callback := plugin.OnRunErrorCallback()
+		if callback == nil {
+			continue
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					trace.SpanFromContext(ictx).RecordError(fmt.Errorf("plugin %q OnRunErrorCallback panicked: %v", plugin.Name(), r))
+				}
+			}()
+			callback(ictx, err)
+		}()
 	}
 }
 
