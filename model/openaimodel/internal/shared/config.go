@@ -92,6 +92,7 @@ var ReasoningEfforts = map[genai.ThinkingLevel]oaishared.ReasoningEffort{
 	genai.ThinkingLevelLow:         oaishared.ReasoningEffortLow,
 	genai.ThinkingLevelMedium:      oaishared.ReasoningEffortMedium,
 	genai.ThinkingLevelHigh:        oaishared.ReasoningEffortHigh,
+	genai.ThinkingLevelXhigh:       oaishared.ReasoningEffortXhigh,
 }
 
 // DynamicThinkingBudget is genai's "let the model size its own thinking".
