@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.10.0](https://github.com/google/adk-go/compare/v2.9.0...v2.10.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **adka2a:** take the ADK user ID only from an authenticated A2A caller ([#2766](https://github.com/google/adk-go/issues/2766))
+
+### Features
+
+* **telemetry:** report cache writes on the inference span and add token accounting ([#2698](https://github.com/google/adk-go/issues/2698)) ([51d57ab](https://github.com/google/adk-go/commit/51d57ab694fedbef0a86ef81ab40de91d373db46))
+* **telemetry:** resolve gen_ai.provider.name from the model ([#2761](https://github.com/google/adk-go/issues/2761)) ([b046b62](https://github.com/google/adk-go/commit/b046b629f1994cafd63fd5067c953c7f47773ed9))
+* **tool/bigquerytoolset:** add write mode and KMS key ([#2449](https://github.com/google/adk-go/issues/2449)) ([fd82b3d](https://github.com/google/adk-go/commit/fd82b3d88a2479c042d7d505ca0c4676ab098f0a))
+
+
+### Bug Fixes
+
+* **adka2a:** collect long-running calls only from complete events ([#2584](https://github.com/google/adk-go/issues/2584)) ([6efbcf2](https://github.com/google/adk-go/commit/6efbcf27df716ee7cdea4100ae7ffc6e55ba21c9)), closes [#2583](https://github.com/google/adk-go/issues/2583)
+* **adka2a:** take the ADK user ID only from an authenticated A2A caller ([#2766](https://github.com/google/adk-go/issues/2766)) ([df7f02d](https://github.com/google/adk-go/commit/df7f02ddbb91a79305d1b8b2e08b9dab04bdd476)), closes [#2765](https://github.com/google/adk-go/issues/2765)
+* **adkrest:** stamp a timestamp on create-session events sent without one ([#2387](https://github.com/google/adk-go/issues/2387)) ([736713e](https://github.com/google/adk-go/commit/736713ee1bd80d8846e04a9e848b865e53e0a920)), closes [#2386](https://github.com/google/adk-go/issues/2386)
+* **agentengine:** require user_id on session and query methods ([#2770](https://github.com/google/adk-go/issues/2770)) ([bd5c6e6](https://github.com/google/adk-go/commit/bd5c6e6f3f351c0cc51acc07f0fbe6141957e4cd))
+* **anthropicmodel:** keep only latest thinking when merging assistant turns ([#1997](https://github.com/google/adk-go/issues/1997)) ([33587c7](https://github.com/google/adk-go/commit/33587c74970ec76cbb7a3fc696e8d77f351891b9))
+* **anthropicmodel:** replay empty-text thinking blocks as thinking, not redacted_thinking ([#2488](https://github.com/google/adk-go/issues/2488)) ([179139b](https://github.com/google/adk-go/commit/179139bd9ba8fe66284aa2542dcd547a5b70c83a))
+* **apigee:** report the proxy's Google backend ([#2590](https://github.com/google/adk-go/issues/2590)) ([9113a92](https://github.com/google/adk-go/commit/9113a92d67e90caefdf0f854e07dbb0077e9d3ce))
+* **configurable:** omit raw values from MCP config errors ([#2594](https://github.com/google/adk-go/issues/2594)) ([f01c9ff](https://github.com/google/adk-go/commit/f01c9ffdaf7e4cffef158a9c185c07eb6606d610))
+* **deps:** bump Go to 1.26.11 and agentanalytics x/net to v0.62.0 ([#2717](https://github.com/google/adk-go/issues/2717)) ([b15b94b](https://github.com/google/adk-go/commit/b15b94b7a6cbab5fdb47e215fdf6f889efbac0c7)), closes [#2716](https://github.com/google/adk-go/issues/2716)
+* **llminternal:** close a streamed function call on its end chunk ([#2462](https://github.com/google/adk-go/issues/2462)) ([f28d6cf](https://github.com/google/adk-go/commit/f28d6cff60f436297043782471b14ccc07aa93eb))
+* **llminternal:** copy time.Time by value when cloning a config ([#2586](https://github.com/google/adk-go/issues/2586)) ([dee1a0d](https://github.com/google/adk-go/commit/dee1a0dc0e64b247d026f248b191cd02028b5100))
+* **llminternal:** run the tool callbacks for streaming tools ([#2485](https://github.com/google/adk-go/issues/2485)) ([95086b3](https://github.com/google/adk-go/commit/95086b3656383f5a22b03f47e2c2eef103ef5558))
+* **mcptoolset:** show the body of a 401 or 403 response to the model ([#2713](https://github.com/google/adk-go/issues/2713)) ([ba8e3db](https://github.com/google/adk-go/commit/ba8e3db31a9cf81f69c8d8969671a528423eefd9))
+* **model/anthropicmodel:** mark failed tool calls as is_error in tool_result ([#2441](https://github.com/google/adk-go/issues/2441)) ([027a3f5](https://github.com/google/adk-go/commit/027a3f53973af8e695985677902662580e952a2a))
+* **remoteagent:** use configured UUID provider for A2A message ID ([#2496](https://github.com/google/adk-go/issues/2496)) ([5e164dd](https://github.com/google/adk-go/commit/5e164dd7a7243e3beb06c0954b31bc4267fa1dfa)), closes [#2027](https://github.com/google/adk-go/issues/2027)
+* **session:** apply After before NumRecentEvents in in-memory Get ([#2514](https://github.com/google/adk-go/issues/2514)) ([a65fcd6](https://github.com/google/adk-go/commit/a65fcd67fbf8e909c0a2abb036ca72363c98583f))
+* **session:** tolerate concurrent schema creation during migration ([#2565](https://github.com/google/adk-go/issues/2565)) ([f84db98](https://github.com/google/adk-go/commit/f84db98a31d05f9828c71cdf44a530e53f586e0b))
+* **skilltoolset:** reject symlinks in skill resource paths ([#1776](https://github.com/google/adk-go/issues/1776)) ([657024a](https://github.com/google/adk-go/commit/657024af08f9d43928ebdfce22352e08ce0a620c))
+* **sqlitememory:** normalize Python content during search ([#2593](https://github.com/google/adk-go/issues/2593)) ([8aa22e4](https://github.com/google/adk-go/commit/8aa22e4e638e260b15fa49acd3bf75db10e98312))
+* **toolsearch:** keep search from ending the turn ([#1946](https://github.com/google/adk-go/issues/1946)) ([db3673f](https://github.com/google/adk-go/commit/db3673f308dd834a51b5b7b204585686c3045a63)), closes [#1945](https://github.com/google/adk-go/issues/1945)
+* **workflow:** keep tool panic text out of run errors ([#2187](https://github.com/google/adk-go/issues/2187)) ([f526ae7](https://github.com/google/adk-go/commit/f526ae7f189ad134f570a603ea1c22ca2a3c840e))
+* **workflow:** normalize dependentRequired property order in canonical schema JSON ([#2731](https://github.com/google/adk-go/issues/2731)) ([ca97c13](https://github.com/google/adk-go/commit/ca97c1394ebc11ea10d4ed7c8a2faf0bb9cd14ac))
+* **workflow:** serialize activations of the same node ([#2491](https://github.com/google/adk-go/issues/2491)) ([e787c3f](https://github.com/google/adk-go/commit/e787c3f2fbead8c0b47c18838d90b7cc5354add9))
+
 ## [2.9.0](https://github.com/google/adk-go/compare/v2.8.0...v2.9.0) (2026-11-30)
 
 
