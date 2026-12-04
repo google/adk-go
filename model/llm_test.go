@@ -15,9 +15,12 @@
 package model_test
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/converters"
@@ -344,5 +347,39 @@ func TestCreateResponse(t *testing.T) {
 				t.Errorf("ModelVersion mismatch: want %q, got %q", tc.want.ModelVersion, got.ModelVersion)
 			}
 		})
+	}
+}
+
+func TestLLMResponseVoiceActivityJSONTag(t *testing.T) {
+	in := model.LLMResponse{
+		VoiceActivity: &genai.VoiceActivity{
+			VoiceActivityType: genai.VoiceActivityTypeActivityStart,
+			AudioOffset:       2 * time.Second,
+		},
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("json.Unmarshal map failed: %v", err)
+	}
+	wantObj := map[string]any{
+		"voiceActivity": map[string]any{
+			"voiceActivityType": "ACTIVITY_START",
+			"audioOffset":       "2s",
+		},
+	}
+	if diff := cmp.Diff(wantObj, obj); diff != "" {
+		t.Errorf("JSON map mismatch (-want +got):\n%s", diff)
+	}
+
+	var roundTripped model.LLMResponse
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatalf("json.Unmarshal LLMResponse failed: %v", err)
+	}
+	if diff := cmp.Diff(in, roundTripped); diff != "" {
+		t.Errorf("round-tripped LLMResponse mismatch (-want +got):\n%s", diff)
 	}
 }

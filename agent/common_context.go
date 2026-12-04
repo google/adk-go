@@ -801,24 +801,53 @@ type trackedArtifacts struct {
 // to the public Artifacts interface.
 func (a *trackedArtifacts) Unwrap() Artifacts { return a.Artifacts }
 
+type artifactMetadataSaver interface {
+	SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error)
+}
+
 func (a *trackedArtifacts) Save(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error) {
 	resp, err := a.Artifacts.Save(ctx, name, data)
 	if err != nil {
 		return resp, err
 	}
-	if a.actions != nil {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		if a.actions.ArtifactDelta == nil {
-			a.actions.ArtifactDelta = make(map[string]int64)
-		}
-		// Keep the highest version when saves finish out of order, matching
-		// mergeArtifactDeltas and deliberately differing from Python's last-write-wins.
-		if version, ok := a.actions.ArtifactDelta[name]; !ok || resp.Version > version {
-			a.actions.ArtifactDelta[name] = resp.Version
-		}
-	}
+	a.recordDelta(name, resp.Version)
 	return resp, nil
+}
+
+// SaveWithMetadata delegates to the wrapped Artifacts' SaveWithMetadata when
+// available (falling back to Save otherwise) and records the saved version in
+// EventActions.ArtifactDelta.
+func (a *trackedArtifacts) SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	var (
+		resp *artifact.SaveResponse
+		err  error
+	)
+	if saver, ok := a.Artifacts.(artifactMetadataSaver); ok && len(customMetadata) > 0 {
+		resp, err = saver.SaveWithMetadata(ctx, name, data, customMetadata)
+	} else {
+		resp, err = a.Artifacts.Save(ctx, name, data)
+	}
+	if err != nil {
+		return resp, err
+	}
+	a.recordDelta(name, resp.Version)
+	return resp, nil
+}
+
+func (a *trackedArtifacts) recordDelta(name string, version int64) {
+	if a.actions == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.actions.ArtifactDelta == nil {
+		a.actions.ArtifactDelta = make(map[string]int64)
+	}
+	// Keep the highest version when saves finish out of order, matching
+	// mergeArtifactDeltas.
+	if existing, ok := a.actions.ArtifactDelta[name]; !ok || version > existing {
+		a.actions.ArtifactDelta[name] = version
+	}
 }
 
 // NewCleanToolContextTestOnly is intended only for tests. Do not use for other purposes, please!

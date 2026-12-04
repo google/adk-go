@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -246,10 +247,19 @@ func stampAgentNameLabel(ctx agent.InvocationContext, req *model.LLMRequest) {
 type activeTask struct {
 	callID string
 	cancel context.CancelFunc
+	// done is closed when the tool's goroutine has returned.
+	done <-chan struct{}
+}
+
+type liveSendRequest struct {
+	req agent.LiveRequest
+	ack chan error
 }
 
 type liveSessionImpl struct {
 	inputCh     chan agent.LiveRequest
+	sendCh      chan liveSendRequest
+	onSend      func(agent.LiveRequest) error
 	outputCh    chan eventOrError
 	done        chan struct{}
 	closeOnce   sync.Once
@@ -261,6 +271,64 @@ type liveSessionImpl struct {
 	// once Close has been called, because the consumer may be parked in Send.
 	finalMu  sync.Mutex
 	finalErr error
+	// cancelRun cancels the context of the run's processors and tool calls;
+	// stop calls it. Nil until RunLive starts the run.
+	cancelRun context.CancelCauseFunc
+	// finished is closed by the flow goroutine once it, and every goroutine it
+	// started for a connection, has returned. It is nil for a session whose
+	// run was never started, so that Close has nothing to wait for.
+	finished chan struct{}
+	// closeCalled is set by Close before it tears the session down. The
+	// stream then ends without waiting for finished: Close is what waits.
+	closeCalled atomic.Bool
+	// liveQueue holds the caller's LiveRequestQueue on direct-queue runs so
+	// Send enqueues onto it instead of inputCh.
+	liveQueue *agent.LiveRequestQueue
+	// consumedClose is set once a close sentinel (LiveRequest{Close: true}) has
+	// been accepted by this session's sender.
+	consumedClose atomic.Bool
+
+	// A live transfer hands the session to the target agent's session in
+	// three steps. beginHandoff closes handoffCh when the consumer receives
+	// the transfer's function response event: the connection's sender stops
+	// reading requests, and a Send made from then on waits. completeHandoff
+	// stores the target's session in childSess and closes handoffDone: the
+	// waiting Sends, and every later Send, Close and ConsumedQueueClose, go
+	// to childSess. abortHandoff closes handoffDone without a target, which
+	// refuses the waiting Sends with io.EOF.
+	handoffCh       chan struct{}
+	handoffDone     chan struct{}
+	handoffOnce     sync.Once
+	handoffDoneOnce sync.Once
+	// delegateMu guards childSess. It is never held across a call of
+	// childSess or a channel wait.
+	delegateMu sync.Mutex
+	childSess  agent.LiveSession
+}
+
+var errLiveHandedOff = errors.New("live session handed off")
+
+const (
+	liveHandoffSettle   = 100 * time.Millisecond
+	toolShutdownTimeout = time.Second
+)
+
+type liveFlushRequest struct {
+	content *genai.Content
+	ack     chan error
+}
+
+type liveHandoff struct {
+	respEvID      string
+	target        string
+	respContent   *genai.Content
+	taskCompleted bool
+}
+
+var errLiveSessionClosed = errors.New("live session closed")
+
+func liveSessionClosed(ctx context.Context) bool {
+	return errors.Is(context.Cause(ctx), errLiveSessionClosed)
 }
 
 func (s *liveSessionImpl) setFinalError(err error) {
@@ -279,7 +347,7 @@ func (s *liveSessionImpl) takeFinalError() error {
 	return err
 }
 
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
+func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc, done <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.activeTools == nil {
@@ -288,81 +356,292 @@ func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel 
 	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
 		callID: callID,
 		cancel: cancel,
+		done:   done,
 	})
 }
 
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
+func (s *liveSessionImpl) UnregisterStreamingTool(toolName string, done <-chan struct{}) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
+	tasks := s.activeTools[toolName]
+	i := slices.IndexFunc(tasks, func(task activeTask) bool { return task.done == done })
+	if i < 0 {
 		return
 	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
+	tasks = slices.Delete(tasks, i, i+1)
+	if len(tasks) == 0 {
 		delete(s.activeTools, toolName)
+		return
 	}
+	s.activeTools[toolName] = tasks
 }
 
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
+func (s *liveSessionImpl) stopStreamingTools(ctx context.Context, toolName string) (found, timedOut bool, err error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
+	tasks := slices.Clone(s.activeTools[toolName])
 	for _, task := range tasks {
 		task.cancel()
 	}
-	delete(s.activeTools, toolName)
+	s.mu.Unlock()
+	if len(tasks) == 0 {
+		return false, false, nil
+	}
+	dones := make([]<-chan struct{}, len(tasks))
+	for i, task := range tasks {
+		dones[i] = task.done
+	}
+	if !awaitStreamingTools(ctx, dones, toolShutdownTimeout) && ctx.Err() != nil {
+		return true, false, context.Cause(ctx)
+	}
+	for _, done := range dones {
+		select {
+		case <-done:
+		default:
+			timedOut = true
+		}
+	}
+	return true, timedOut, nil
+}
+
+func (s *liveSessionImpl) cancelAllStreamingTools() []<-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var dones []<-chan struct{}
+	for name, tasks := range s.activeTools {
+		for _, task := range tasks {
+			task.cancel()
+			if task.done != nil {
+				dones = append(dones, task.done)
+			}
+		}
+		delete(s.activeTools, name)
+	}
+	return dones
+}
+
+func (s *liveSessionImpl) shutdownStreamingTools(unawaited []<-chan struct{}) {
+	awaitStreamingTools(context.Background(), slices.Concat(unawaited, s.cancelAllStreamingTools()), toolShutdownTimeout)
+}
+
+func awaitStreamingTools(ctx context.Context, dones []<-chan struct{}, limit time.Duration) bool {
+	if len(dones) == 0 {
+		return true
+	}
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	for _, done := range dones {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-t.C:
+			return false
+		case <-ctx.Done():
+			return false
+		}
+	}
 	return true
 }
 
 type eventOrError struct {
-	event *session.Event
-	err   error
+	event         *session.Event
+	err           error
+	ack           chan struct{}
+	ackOnContinue bool
+	onReceive     func()
 }
 
 func newLiveSessionImpl() *liveSessionImpl {
 	return &liveSessionImpl{
-		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
-		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
+		inputCh:     make(chan agent.LiveRequest),
+		outputCh:    make(chan eventOrError),
+		done:        make(chan struct{}),
+		audioMgr:    NewAudioCacheManager(),
+		handoffCh:   make(chan struct{}),
+		handoffDone: make(chan struct{}),
 	}
 }
 
+func (s *liveSessionImpl) ConsumedQueueClose() bool {
+	if s.consumedClose.Load() {
+		return true
+	}
+	child, ok := s.getChildSession().(interface{ ConsumedQueueClose() bool })
+	return ok && child.ConsumedQueueClose()
+}
+
+func (s *liveSessionImpl) beginHandoff() {
+	s.handoffOnce.Do(func() { close(s.handoffCh) })
+}
+
+func (s *liveSessionImpl) handoffStarted() bool {
+	select {
+	case <-s.handoffCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) completeHandoff(child agent.LiveSession) {
+	s.delegateMu.Lock()
+	closed := s.closeCalled.Load()
+	if !closed {
+		s.childSess = child
+	}
+	s.delegateMu.Unlock()
+	if closed {
+		_ = child.Close()
+	}
+	s.handoffDoneOnce.Do(func() { close(s.handoffDone) })
+}
+
+func (s *liveSessionImpl) abortHandoff() {
+	s.handoffDoneOnce.Do(func() { close(s.handoffDone) })
+}
+
+func (s *liveSessionImpl) getChildSession() agent.LiveSession {
+	s.delegateMu.Lock()
+	defer s.delegateMu.Unlock()
+	return s.childSess
+}
+
+func (s *liveSessionImpl) sendAfterHandoff(req agent.LiveRequest) (bool, error) {
+	select {
+	case <-s.handoffDone:
+	case <-s.done:
+		return false, io.EOF
+	}
+	child := s.getChildSession()
+	if child == nil {
+		return false, io.EOF
+	}
+	return sendAndRecordTo(child, req)
+}
+
+func sendAndRecordTo(sess agent.LiveSession, req agent.LiveRequest) (bool, error) {
+	if r, ok := sess.(interface {
+		SendAndRecord(agent.LiveRequest) (bool, error)
+	}); ok {
+		return r.SendAndRecord(req)
+	}
+	return false, sess.Send(req)
+}
+
 func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
+	_, err := s.SendAndRecord(req)
+	return err
+}
+
+func (s *liveSessionImpl) SendAndRecord(req agent.LiveRequest) (bool, error) {
+	select {
+	case <-s.done:
+		return false, io.EOF
+	default:
+	}
+	if child := s.getChildSession(); child != nil {
+		return sendAndRecordTo(child, req)
+	}
+	orig := req
+	if err := utils.PrepareLiveRequest(&req); err != nil {
+		return false, err
+	}
+	if s.liveQueue != nil {
+		s.liveQueue.Send(req)
+		return false, nil
+	}
+	if s.handoffStarted() {
+		return s.sendAfterHandoff(orig)
+	}
+	if s.sendCh != nil {
+		ack := make(chan error, 1)
+		select {
+		case s.sendCh <- liveSendRequest{req: req, ack: ack}:
+		case <-s.handoffCh:
+			return s.sendAfterHandoff(orig)
+		case <-s.done:
+			return false, io.EOF
+		}
+		err := <-ack
+		if errors.Is(err, errLiveHandedOff) {
+			return s.sendAfterHandoff(orig)
+		}
+		return err == nil && s.onSend != nil, err
+	}
 	select {
 	case s.inputCh <- req:
+		if req.Close {
+			s.consumedClose.Store(true)
+		}
+		return false, nil
+	case <-s.handoffCh:
+		return s.sendAfterHandoff(orig)
+	case <-s.done:
+		return false, io.EOF
+	}
+}
+
+func (s *liveSessionImpl) sendInternal(ctxDone <-chan struct{}, req agent.LiveRequest) error {
+	select {
+	case <-s.done:
+		return io.EOF
+	case <-ctxDone:
+		return context.Canceled
+	default:
+	}
+	if err := utils.PrepareLiveRequest(&req); err != nil {
+		return err
+	}
+	select {
+	case s.inputCh <- req:
+		if req.Close {
+			s.consumedClose.Store(true)
+		}
 		return nil
+	case <-ctxDone:
+		return context.Canceled
 	case <-s.done:
 		return io.EOF
 	}
 }
 
+func (s *liveSessionImpl) runEnded() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) yieldWithAck(yield func(*session.Event, error) bool, res eventOrError) bool {
+	if res.ack == nil {
+		return yield(res.event, res.err)
+	}
+	endedBefore := s.runEnded()
+	ok := yield(res.event, res.err)
+	if (!res.ackOnContinue || ok) && (endedBefore || !s.runEnded()) {
+		close(res.ack)
+	}
+	return ok
+}
+
 func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		for {
-			if err := s.takeFinalError(); err != nil {
-				// Deliver the buffered terminal error; no more events follow.
-				_ = yield(nil, err)
-				return
-			}
 			select {
 			case res := <-s.outputCh:
-				if !yield(res.event, res.err) {
+				if res.onReceive != nil {
+					res.onReceive()
+				}
+				if !s.yieldWithAck(yield, res) {
 					return
 				}
 			case <-s.done:
-				// done closing and finalErr being set are not ordered with
-				// the iterator's first check, so drain the terminal error
-				// here too instead of dropping it.
+				if s.finished != nil && !s.closeCalled.Load() {
+					<-s.finished
+				}
 				if err := s.takeFinalError(); err != nil {
 					_ = yield(nil, err)
 				}
@@ -373,15 +652,51 @@ func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 }
 
 func (s *liveSessionImpl) Close() error {
-	s.closeOnce.Do(func() {
-		close(s.done)
-	})
+	s.closeCalled.Store(true)
+	s.stop(errLiveSessionClosed)
+	if child := s.getChildSession(); child != nil {
+		_ = child.Close()
+	}
+	if s.finished != nil {
+		<-s.finished
+	}
 	return nil
 }
 
+func (s *liveSessionImpl) stop(cause error) {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		if s.cancelRun != nil {
+			s.cancelRun(cause)
+		}
+	})
+}
+
 func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
+	return s.pushEventWithAck(ev, nil)
+}
+
+func (s *liveSessionImpl) pushEventWithAck(ev *session.Event, ack chan struct{}) bool {
 	select {
-	case s.outputCh <- eventOrError{event: ev}:
+	case s.outputCh <- eventOrError{event: ev, ack: ack}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) pushEventWithContinueAck(ev *session.Event, ack chan struct{}) bool {
+	select {
+	case s.outputCh <- eventOrError{event: ev, ack: ack, ackOnContinue: true}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) pushHandoffEvent(ev *session.Event) bool {
+	select {
+	case s.outputCh <- eventOrError{event: ev, onReceive: s.beginHandoff}:
 		return true
 	case <-s.done:
 		return false
@@ -397,7 +712,6 @@ func (s *liveSessionImpl) pushError(err error) bool {
 	}
 }
 
-// tornDown reports whether the session was closed or the invocation canceled.
 func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 	select {
 	case <-sess.done:
@@ -409,12 +723,22 @@ func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 	}
 }
 
-// waitBeforeReconnect paces a reconnect, reporting whether it should go ahead.
-// Teardown during the wait cuts it short, so Close stays prompt.
-//
-// The re-check after the timer matters: select picks uniformly among ready
-// cases, so a teardown landing as the timer fires would otherwise report
-// "proceed" half the time and dial a socket nobody reads.
+// sendLiveHistory replays history on conn. Canceling ctx closes conn, which
+// ends a replay whose transport write ignores ctx; sendLiveHistory returns only
+// after that close has returned.
+func sendLiveHistory(ctx context.Context, conn model.LiveConnection, history []*genai.Content) error {
+	closed := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		close(closed)
+	})
+	err := conn.SendHistory(ctx, history)
+	if !stopClose() {
+		<-closed
+	}
+	return err
+}
+
 func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Duration) bool {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -428,35 +752,33 @@ func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Dura
 	}
 }
 
-// isResumable reports whether a live-connection error means the socket is
-// gone and the flow should reconnect, rather than surface the error and stop.
-//
-// Both the reader and the sender goroutine report into the same errChan and
-// the flow acts on whichever arrives first, so the two must classify the same
-// connection loss the same way. They do not produce the same text. The reader
-// usually sees the websocket close ("close 1006 ... unexpected EOF"), and on a
-// reset it can get the raw socket error instead. The sender sees the raw
-// socket write failure, whose wording is platform-specific ("write: broken
-// pipe" on Linux, "wsasend: An established connection was aborted by the
-// software in your host machine." on Windows), and over wss:// it arrives
-// wrapped by crypto/tls. Matching the *net.OpError by type rather than by text
-// gives a dropped or reset connection the same verdict on both goroutines and
-// on every platform.
-//
-// A timed-out connection does not always get one verdict, because the kernel
-// reports the timeout to only one call. On Linux every later call sees a
-// closed connection instead: a read gets EOF, which gorilla reports as
-// close 1006, and a write gets EPIPE, and both resume. The call that does get
-// ETIMEDOUT is fatal if gorilla/websocket hides it, which it does for any
-// net.Error whose Temporary() is true (hideTempErr). That is the case for a
-// read over ws:// or wss:// and for a write over ws://. crypto/tls wraps a
-// failed write in an error whose Temporary() is always false, so a timed-out
-// write over wss:// keeps the *net.OpError and resumes. So on Linux a
-// timed-out connection resumes or ends depending on which goroutine reaches
-// errChan first, unless the timeout lands on a wss:// write. On Windows the
-// timeout is WSAETIMEDOUT (10060) and the other call gets WSAECONNRESET
-// (10054). Go treats neither as temporary, so both keep the *net.OpError and
-// the connection resumes whichever goroutine reports first.
+func dialLive(connCtx context.Context, connect func(context.Context) (model.LiveConnection, error)) (model.LiveConnection, error) {
+	type dialResult struct {
+		conn model.LiveConnection
+		err  error
+	}
+	if connCtx.Err() != nil {
+		return nil, context.Cause(connCtx)
+	}
+	dialed := make(chan dialResult)
+	go func() {
+		s, err := connect(connCtx)
+		select {
+		case dialed <- dialResult{conn: s, err: err}:
+		case <-connCtx.Done():
+			if s != nil {
+				_ = s.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-dialed:
+		return r.conn, r.err
+	case <-connCtx.Done():
+		return nil, context.Cause(connCtx)
+	}
+}
+
 func isResumable(err error) bool {
 	if err == nil {
 		return false
@@ -464,14 +786,9 @@ func isResumable(err error) bool {
 	if err == io.EOF {
 		return true
 	}
-	// A failed read or write on the underlying socket of an already-established
-	// connection. The dial lives on a different path, which handles its own
-	// errors, so reaching here means a live connection dropped.
 	if _, ok := errors.AsType[*net.OpError](err); ok {
 		return true
 	}
-	// Match the close code rather than the text: gorilla puts the socket
-	// addresses in its error text, so a port such as 41008 would match "1008".
 	var closeErr *websocket.CloseError
 	if errors.As(err, &closeErr) && closeErr.Code == websocket.ClosePolicyViolation {
 		return true
@@ -483,9 +800,65 @@ func isResumable(err error) bool {
 		strings.Contains(errStr, "GoAway")
 }
 
-// hasRealtimeInput reports whether v should be passed to SendRealtime. A nil
-// pointer of one of the types LiveRequest.RealtimeInput documents carries no
-// input, as a None field in adk-python does.
+func isNormalClose(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, model.ErrLiveConnectionClosed) {
+		return true
+	}
+	if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok && closeErr.Code == websocket.CloseNormalClosure {
+		return true
+	}
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok && apiErr.Code == websocket.CloseNormalClosure {
+		return true
+	}
+	if apiErr, ok := errors.AsType[*genai.APIError](err); ok && apiErr != nil && apiErr.Code == websocket.CloseNormalClosure {
+		return true
+	}
+	return false
+}
+
+func isBenignFlushClose(err error) bool {
+	return isNormalClose(err) || errors.Is(err, net.ErrClosed) || errors.Is(err, websocket.ErrCloseSent)
+}
+
+func isResumableWithHandle(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, model.ErrLiveConnectionClosed) {
+		return true
+	}
+	if closeErr, ok := errors.AsType[*websocket.CloseError](err); ok {
+		return closeErr.Code == websocket.CloseNormalClosure ||
+			closeErr.Code == websocket.CloseAbnormalClosure ||
+			closeErr.Code == websocket.CloseInternalServerErr
+	}
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
+		return apiErr.Code == websocket.CloseNormalClosure ||
+			apiErr.Code == websocket.CloseAbnormalClosure ||
+			apiErr.Code == websocket.CloseInternalServerErr
+	}
+	if apiErr, ok := errors.AsType[*genai.APIError](err); ok && apiErr != nil {
+		return apiErr.Code == websocket.CloseNormalClosure ||
+			apiErr.Code == websocket.CloseAbnormalClosure ||
+			apiErr.Code == websocket.CloseInternalServerErr
+	}
+	return false
+}
+
+func isActivitySignal(v any) bool {
+	switch v := v.(type) {
+	case *genai.ActivityStart:
+		return v != nil
+	case *genai.ActivityEnd:
+		return v != nil
+	default:
+		return false
+	}
+}
+
 func hasRealtimeInput(v any) bool {
 	switch v := v.(type) {
 	case nil:
@@ -500,42 +873,166 @@ func hasRealtimeInput(v any) bool {
 	return true
 }
 
-// isEmptyLiveResponse reports whether r carries nothing worth an event, as
-// the response built from the Live API's setupComplete does. adk-python's live
-// flow skips the same responses.
 func isEmptyLiveResponse(r *model.LLMResponse) bool {
 	return r.Content == nil && r.ErrorCode == "" && !r.Interrupted && !r.TurnComplete &&
 		r.InputTranscription == nil && r.OutputTranscription == nil && r.UsageMetadata == nil &&
-		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil
+		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil && r.VoiceActivity == nil && r.GoAway == nil
+}
+
+func liveEventAuthor(ctx agent.InvocationContext, resp *model.LLMResponse) string {
+	if resp != nil && (resp.InputTranscription != nil || (resp.Content != nil && resp.Content.Role == genai.RoleUser)) {
+		return genai.RoleUser
+	}
+	return ctx.Agent().Name()
+}
+
+func resolveAudioTranscription(cfg *genai.AudioTranscriptionConfig, disabled bool) *genai.AudioTranscriptionConfig {
+	if disabled {
+		return nil
+	}
+	if cfg != nil {
+		return cfg
+	}
+	return &genai.AudioTranscriptionConfig{}
+}
+
+// CloneLiveRunConfig returns a copy of live with its slices and pointed-to
+// sub-configs cloned, or nil when live is nil.
+func CloneLiveRunConfig(live *agent.LiveRunConfig) *agent.LiveRunConfig {
+	if live == nil {
+		return nil
+	}
+	return &agent.LiveRunConfig{
+		ResponseModalities:              slices.Clone(live.ResponseModalities),
+		SpeechConfig:                    clone(live.SpeechConfig),
+		InputAudioTranscription:         clone(live.InputAudioTranscription),
+		OutputAudioTranscription:        clone(live.OutputAudioTranscription),
+		DisableInputAudioTranscription:  live.DisableInputAudioTranscription,
+		DisableOutputAudioTranscription: live.DisableOutputAudioTranscription,
+		RealtimeInputConfig:             clone(live.RealtimeInputConfig),
+		ExplicitVADSignal:               clone(live.ExplicitVADSignal),
+		EnableAffectiveDialog:           live.EnableAffectiveDialog,
+		EnableAffectiveDialogSet:        live.EnableAffectiveDialogSet,
+		Proactivity:                     clone(live.Proactivity),
+		SessionResumption:               clone(live.SessionResumption),
+		HistoryConfig:                   clone(live.HistoryConfig),
+		ContextWindowCompression:        clone(live.ContextWindowCompression),
+		AvatarConfig:                    clone(live.AvatarConfig),
+		TranslationConfig:               clone(live.TranslationConfig),
+		SaveLiveBlob:                    live.SaveLiveBlob,
+		MaxLLMCalls:                     live.MaxLLMCalls,
+	}
 }
 
 func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
-	clientProvider, ok := f.Model.(interface {
+	if f.Model == nil {
+		return nil, nil, fmt.Errorf("agent %q: %w", ctx.Agent().Name(), ErrModelNotConfigured)
+	}
+	connector, hasConnector := f.Model.(model.LiveConnector)
+	clientProvider, hasClient := f.Model.(interface {
 		Client() *genai.Client
 	})
-	if !ok {
+	if !hasConnector && !hasClient {
 		return nil, nil, fmt.Errorf("model does not support live connection")
 	}
-	client := clientProvider.Client()
-
-	runCfg := runconfig.FromContext(ctx)
-	if runCfg == nil || runCfg.Live == nil {
-		return nil, nil, fmt.Errorf("live run config not found")
+	var client *genai.Client
+	if !hasConnector {
+		client = clientProvider.Client()
 	}
 
+	rc := runconfig.FromContext(ctx)
+	var live *agent.LiveRunConfig
+	if rc != nil && rc.Live != nil {
+		live = rc.Live
+	} else if callerRC := ctx.RunConfig(); callerRC != nil {
+		if callerRC.Live != nil {
+			live = callerRC.Live
+		} else {
+			live = &agent.LiveRunConfig{}
+		}
+	} else {
+		return nil, nil, fmt.Errorf("live run config not found")
+	}
+	live = CloneLiveRunConfig(live)
+	if hasConnector {
+		if checker, ok := f.Model.(googlellm.LiveClientChecker); ok && !checker.HasLiveClient() {
+			return f.runLiveWithoutClient(ctx, live)
+		}
+	} else if client == nil {
+		return f.runLiveWithoutClient(ctx, live)
+	}
+
+	if rc == nil || !rc.RunnerQueueLocked {
+		if qFromCtx := agent.LiveRequestQueueFromContext(ctx); qFromCtx != nil {
+			if rc == nil || rc.LiveRequestQueue != qFromCtx {
+				rc = rc.WithLiveRequestQueue(qFromCtx)
+			}
+		} else if rc != nil && rc.LiveRequestQueue != nil && (rc.Live == nil || rc.RunnerManagedLive) {
+			rc = rc.WithLiveRequestQueue(nil)
+		}
+	}
+	var liveQueue *agent.LiveRequestQueue
+	if rc != nil {
+		liveQueue = rc.LiveRequestQueue
+	}
+	directQueue := rc != nil && liveQueue != nil
+
 	sess := newLiveSessionImpl()
+	if directQueue {
+		sess.liveQueue = liveQueue
+	} else {
+		sess.sendCh = make(chan liveSendRequest)
+		if rc != nil {
+			sess.onSend = rc.OnLiveRequestSend
+		}
+	}
+	clientClosed := func() bool {
+		return sess.consumedClose.Load() || (liveQueue != nil && liveQueue.Closed())
+	}
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	runICtx := ctx.WithContext(runCtx)
+	sess.cancelRun = cancelRun
+	sess.finished = make(chan struct{})
 
 	go func() {
+		defer close(sess.finished)
+		var unawaitedToolDones []<-chan struct{}
+		defer func() { sess.shutdownStreamingTools(unawaitedToolDones) }()
+		defer sess.stop(errLiveSessionClosed)
+		defer context.AfterFunc(ctx, func() { sess.stop(context.Cause(ctx)) })()
 		defer func() {
-			_ = sess.Close()
+			if err := ctx.Err(); err != nil {
+				sess.setFinalError(err)
+			}
 		}()
+		endWithUserError := func(err error) {
+			if !liveSessionClosed(runCtx) {
+				sess.setFinalError(err)
+			}
+		}
+		waitAck := func(ack <-chan struct{}) bool {
+			select {
+			case <-ack:
+				return true
+			case <-sess.done:
+				return false
+			case <-runCtx.Done():
+				return false
+			}
+		}
+		pushAndWaitContinue := func(ev *session.Event) bool {
+			ack := make(chan struct{})
+			return sess.pushEventWithContinueAck(ev, ack) && waitAck(ack)
+		}
 
 		nreq := &model.LLMRequest{
 			Model: f.Model.Name(),
 		}
-		for ev, err := range f.preprocess(ctx, nreq) {
+		prepICtx := withLiveSettings(runICtx, f, live)
+		for ev, err := range f.preprocess(prepICtx, nreq) {
 			if err != nil {
-				sess.pushError(err)
+				endWithUserError(err)
 				return
 			}
 			if ev != nil {
@@ -544,169 +1041,233 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 			}
 		}
-
-		// The reconnect loop writes the resumption handle into this config, so
-		// it needs its own copy: the caller may reuse its LiveRunConfig.
-		sessionResumption := runCfg.Live.SessionResumption
-		if sessionResumption != nil {
-			sessionResumption = new(*sessionResumption)
+		if prepICtx.Ended() {
+			ctx.EndInvocation()
+			return
 		}
 
-		liveConnectConfig := &genai.LiveConnectConfig{
-			ResponseModalities:       runCfg.Live.ResponseModalities,
-			SpeechConfig:             runCfg.Live.SpeechConfig,
-			SystemInstruction:        nreq.Config.SystemInstruction,
-			Tools:                    nreq.Config.Tools,
-			SessionResumption:        sessionResumption,
-			InputAudioTranscription:  runCfg.Live.InputAudioTranscription,
-			OutputAudioTranscription: runCfg.Live.OutputAudioTranscription,
-			RealtimeInputConfig:      runCfg.Live.RealtimeInputConfig,
+		reqConfig := nreq.Config
+		if reqConfig == nil {
+			reqConfig = &genai.GenerateContentConfig{}
 		}
-		// Leave affective dialog and proactivity unset for the models
-		// IsGemini3xLive matches. Affective dialog is not supported on them,
-		// and proactive audio is either always on (Gemini 3.8 Live, where
-		// sending proactive_audio: false is an error) or not supported
-		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both.
-		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			if runCfg.Live.EnableAffectiveDialog {
-				liveConnectConfig.EnableAffectiveDialog = new(true)
+		liveConnectConfig := nreq.LiveConnectConfig
+		if liveConnectConfig == nil {
+			liveConnectConfig = newLiveConnectConfig(live, reqConfig, f.Model.Name())
+		} else {
+			liveConnectConfig = clone(liveConnectConfig)
+			if liveConnectConfig.Temperature == nil {
+				liveConnectConfig.Temperature = clone(reqConfig.Temperature)
 			}
-			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
+			if liveConnectConfig.TopP == nil {
+				liveConnectConfig.TopP = clone(reqConfig.TopP)
+			}
+			if liveConnectConfig.TopK == nil {
+				liveConnectConfig.TopK = clone(reqConfig.TopK)
+			}
+			if liveConnectConfig.MaxOutputTokens == 0 && reqConfig.MaxOutputTokens != 0 {
+				liveConnectConfig.MaxOutputTokens = reqConfig.MaxOutputTokens
+			}
+			if liveConnectConfig.Seed == nil {
+				liveConnectConfig.Seed = clone(reqConfig.Seed)
+			}
+			if liveConnectConfig.MediaResolution == "" && reqConfig.MediaResolution != "" {
+				liveConnectConfig.MediaResolution = reqConfig.MediaResolution
+			}
+		}
+		if liveConnectConfig.SystemInstruction == nil {
+			liveConnectConfig.SystemInstruction = reqConfig.SystemInstruction
+		}
+		if liveConnectConfig.Tools == nil {
+			liveConnectConfig.Tools = reqConfig.Tools
+		}
+		if reqConfig.SafetySettings != nil && liveConnectConfig.SafetySettings == nil {
+			liveConnectConfig.SafetySettings = clone(reqConfig.SafetySettings)
+		}
+		if !hasConnector &&
+			liveConnectConfig.SessionResumption != nil &&
+			liveConnectConfig.SessionResumption.Transparent &&
+			client.ClientConfig().Backend == genai.BackendGeminiAPI {
+			sess.setFinalError(errors.New("transparent session resumption is only supported for Vertex AI backend"))
+			return
 		}
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
+		var resumptionHandle string
+		if liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != "" {
+			if isIContext {
+				if iCtx.LiveSessionResumptionHandle() == "" {
+					iCtx.SetLiveSessionResumptionHandle(liveConnectConfig.SessionResumption.Handle)
+				}
+			} else {
+				resumptionHandle = liveConnectConfig.SessionResumption.Handle
+			}
+		}
+		activeHandle := func() string {
+			if isIContext {
+				return iCtx.LiveSessionResumptionHandle()
+			}
+			return resumptionHandle
+		}
 
 		policy := f.reconnect
 		if policy == nil {
 			policy = defaultLiveReconnectPolicy()
 		}
-		// reconnectAttempts counts consecutive reconnects since a connection
-		// last worked and drives the backoff; a connection works by delivering
-		// content or by outliving healthyUptime. shortLivedReconnects counts
-		// only the connections that died inside healthyUptime, and never
-		// resets.
 		reconnectAttempts := 0
 		shortLivedReconnects := 0
 		currentBackoff := policy.initialBackoff
-		// lastConnWasBrief records whether the connection that just dropped
-		// died inside healthyUptime. A connection the server cycles after
-		// minutes of service is routine, so it spends neither budget and clears
-		// the consecutive one; charging it would let a long call die of old
-		// age.
 		lastConnWasBrief := false
 		var lastErr error
-		// isReconnect is false only for the very first dial; every path back to
-		// the loop top sets it. It is what makes a first-ever connect failure
-		// fatal while a failed redial is charged to the budget.
 		isReconnect := false
+		var connectedAt time.Time
 
 		for {
 			if isReconnect {
+				if clientClosed() {
+					if lastErr != nil && !isNormalClose(lastErr) {
+						sess.setFinalError(lastErr)
+					}
+					return
+				}
 				reconnectAttempts++
 				if lastConnWasBrief {
 					shortLivedReconnects++
 				}
 				if reconnectAttempts > policy.maxAttempts {
-					// Resumable errors are swallowed while retrying, so
-					// without this the caller's stream just goes quiet.
-					sess.pushError(liveReconnectGaveUpError(
+					sess.setFinalError(liveReconnectGaveUpError(
 						fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
 					return
 				}
 				if shortLivedReconnects > policy.maxTotal {
-					sess.pushError(liveReconnectGaveUpError(
+					sess.setFinalError(liveReconnectGaveUpError(
 						fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
 					return
 				}
 				sleepDuration := policy.jittered(currentBackoff)
 				currentBackoff = policy.nextBackoff(currentBackoff)
 
-				log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-					reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
+				if !tornDown(ctx, sess) {
+					log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
+						reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
+				}
 				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
-					// Cancellation reports itself, matching the consumer
-					// loop's ctx.Done arm; Close is a clean teardown.
 					if err := ctx.Err(); err != nil {
-						sess.pushError(err)
+						sess.setFinalError(err)
+					}
+					return
+				}
+				if clientClosed() {
+					if lastErr != nil && !isNormalClose(lastErr) {
+						sess.setFinalError(lastErr)
 					}
 					return
 				}
 			}
-			if isIContext {
-				handle := iCtx.LiveSessionResumptionHandle()
-				if handle != "" {
-					if liveConnectConfig.SessionResumption == nil {
-						liveConnectConfig.SessionResumption = &genai.SessionResumptionConfig{}
-					}
-					liveConnectConfig.SessionResumption.Handle = handle
-					if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
-						liveConnectConfig.SessionResumption.Transparent = true
-					}
+			handle := activeHandle()
+			if handle != "" {
+				if liveConnectConfig.SessionResumption == nil {
+					liveConnectConfig.SessionResumption = &genai.SessionResumptionConfig{}
+				}
+				liveConnectConfig.SessionResumption.Handle = handle
+				var isVertexAI bool
+				if hasConnector {
+					isVertexAI = googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI
+				} else {
+					isVertexAI = client.ClientConfig().Backend == genai.BackendVertexAI
+				}
+				if isVertexAI {
+					liveConnectConfig.SessionResumption.Transparent = true
 				}
 			}
-			// TODO(kdroste): refactor underlying context
-			connCtx, cancelConn := context.WithCancel(ctx)
+			connCtx, cancelConn := context.WithCancel(runCtx)
 
 			if liveConnectConfig.SessionResumption != nil {
 				log.Printf("connecting with live session handle: %s\n", liveConnectConfig.SessionResumption.Handle) //nolint:forbidigo // pre-slog call site
 			}
-			liveSession, err := client.Live.Connect(connCtx, f.Model.Name(), liveConnectConfig)
+			modelName := f.Model.Name()
+			var connectReq *model.LLMRequest
+			if hasConnector {
+				connectReq = &model.LLMRequest{
+					Model:             modelName,
+					Contents:          slices.Clone(nreq.Contents),
+					Config:            nreq.Config,
+					Tools:             nreq.Tools,
+					LiveConnectConfig: clone(liveConnectConfig),
+				}
+			}
+			liveConn, err := dialLive(connCtx, func(dialCtx context.Context) (model.LiveConnection, error) {
+				if hasConnector {
+					return connector.Connect(dialCtx, connectReq)
+				}
+				liveSession, err := client.Live.Connect(dialCtx, modelName, liveConnectConfig)
+				if err != nil {
+					return nil, err
+				}
+				return googlellm.NewLiveConnection(liveSession, modelName), nil
+			})
 			if err != nil {
 				cancelConn()
+				if tornDown(ctx, sess) {
+					if err := ctx.Err(); err != nil {
+						sess.setFinalError(err)
+					}
+					return
+				}
 				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
 				if isReconnect {
-					// genai returns without closing the socket it dialed when
-					// the setup write fails, and it dials with a context-less
-					// dialer, so cancelConn cannot release it either. Each
-					// budgeted redial against such an endpoint strands one fd
-					// until the process exits; the bounds above cap how many.
 					lastErr = err
 					lastConnWasBrief = true
 					continue
 				}
-				sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
+				if hasConnector {
+					sess.setFinalError(err)
+				} else {
+					sess.setFinalError(fmt.Errorf("failed to connect live session: %w", err))
+				}
 				return
 			}
 
-			connectedAt := time.Now()
-			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
+			connectedAt = time.Now()
 
+			var (
+				connWG           sync.WaitGroup
+				cleanupOnce      sync.Once
+				pendingStartGate func()
+			)
+			releasePendingStartGate := func() {
+				if pendingStartGate != nil {
+					fn := pendingStartGate
+					pendingStartGate = nil
+					fn()
+				}
+			}
 			cleanup := func() {
-				cancelConn()
-				_ = liveConn.Close()
+				cleanupOnce.Do(func() {
+					releasePendingStartGate()
+					cancelConn()
+					_ = liveConn.Close()
+					connWG.Wait()
+				})
 			}
 
-			eventsChan := make(chan *session.Event)
-			// Producers must guard sends with connCtx: once a reconnect (or any
-			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
-			// what unblocks them (issue #1152).
+			eventsChan := make(chan *session.Event, 16)
 			errChan := make(chan liveConnError)
+			var goAwayAt time.Time
 
-			// Send preprocessed content directly to model if any exists after
-			// early preprocessing, unless this connection resumes a session: the
-			// server restores that session's history from the handle, so
-			// replaying it would put the conversation in twice and, when it ends
-			// on a user turn, have the model answer that turn again. This
-			// matches adk-python, which skips send_history while it holds a
-			// resumption handle (live/_live_llm_flow.py).
-			resuming := liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != ""
-			if len(nreq.Contents) > 0 && !resuming {
-				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
+			if len(nreq.Contents) > 0 && handle == "" {
+				if err := sendLiveHistory(connCtx, liveConn, nreq.Contents); err != nil {
+					if tornDown(ctx, sess) {
+						cleanup()
+						return
+					}
 					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
-					sess.pushError(err)
-					// cleanup, not a bare return: genai dials the live socket
-					// with a context-less websocket.DefaultDialer.Dial, and
-					// nothing in the SDK watches a context, so only an explicit
-					// Close releases it. Returning without cleanup strands the
-					// connection for the life of the process.
+					sess.setFinalError(err)
 					cleanup()
 					return
 				}
 			}
 
-			// Reading from model loop
-			go func() {
+			connWG.Go(func() {
 				for {
 					resp, err := liveConn.Recv(connCtx)
 					if err != nil {
@@ -721,215 +1282,624 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							if isIContext {
 								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
 								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
-							}
-						}
-						if runCfg.Live.SaveLiveBlob && resp.Content != nil {
-							for _, part := range resp.Content.Parts {
-								if part.InlineData != nil {
-									sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
-								}
+							} else {
+								resumptionHandle = resp.SessionResumptionHandle
 							}
 						}
 						if isEmptyLiveResponse(resp) {
 							continue
 						}
 						ev := session.NewEvent(ctx, ctx.InvocationID())
-						ev.Author = ctx.Agent().Name()
+						ev.Author = liveEventAuthor(ctx, resp)
+						ev.Branch = ctx.Branch()
 						ev.LLMResponse = *resp
+						if resp.GoAway != nil {
+							goAwayAt = time.Now()
+						}
 						select {
 						case eventsChan <- ev:
+							if resp.GoAway != nil {
+								return
+							}
 						case <-connCtx.Done():
 							return
 						}
 					}
 				}
-			}()
+			})
 
-			// Sending to model loop
-			go func() {
+			var (
+				localClose atomic.Bool
+				needReq    = make(chan struct{})
+				queueCh    = make(chan agent.LiveRequest)
+			)
+			sendConnErr := func(err error, fatal bool) {
+				if !fatal && !localClose.Load() && errors.Is(err, websocket.ErrCloseSent) {
+					return
+				}
+				select {
+				case errChan <- liveConnError{err: err, at: time.Now(), fatal: fatal}:
+				case <-connCtx.Done():
+				}
+			}
+			sendLiveRequest := func(req agent.LiveRequest, fromQueue bool) bool {
+				if fromQueue {
+					if rc != nil && rc.OnLiveRequestRead != nil {
+						if err := rc.OnLiveRequestRead(&req); err != nil {
+							sendConnErr(err, true)
+							return false
+						}
+					} else {
+						if err := utils.PrepareLiveRequest(&req); err != nil {
+							sendConnErr(err, true)
+							return false
+						}
+						if rc == nil || !rc.RunnerManagedLive {
+							if err := applyDirectLiveRequest(ctx, req, !strings.Contains(ctx.Branch(), ".")); err != nil {
+								sendConnErr(err, true)
+								return false
+							}
+						}
+					}
+				}
+				if req.Close {
+					sess.consumedClose.Store(true)
+					localClose.Store(true)
+					_ = liveConn.Close()
+					return false
+				}
+				if isActivitySignal(req.RealtimeInput) {
+					if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
+						sendConnErr(err, false)
+						return false
+					}
+				} else if req.AudioStreamEnd {
+					if err := liveConn.SendAudioStreamEnd(connCtx); err != nil {
+						sendConnErr(err, false)
+						return false
+					}
+				} else if hasRealtimeInput(req.RealtimeInput) {
+					if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob {
+						switch {
+						case strings.HasPrefix(blob.MIMEType, "audio/"):
+							sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+						case strings.HasPrefix(blob.MIMEType, "image/"):
+							sess.audioMgr.CacheVisualFrame(ctx, blob.Data, blob.MIMEType)
+						}
+					}
+					if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
+						sendConnErr(err, false)
+						return false
+					}
+				}
+				if req.Content != nil && len(req.Content.Parts) > 0 {
+					if err := liveConn.SendContent(connCtx, req.Content, req.Partial); err != nil {
+						sendConnErr(err, false)
+						return false
+					}
+				}
+				return true
+			}
+			handleExternalSend := func(msg liveSendRequest) bool {
+				if sess.onSend != nil {
+					if err := sess.onSend(msg.req); err != nil {
+						msg.ack <- err
+						return true
+					}
+				} else if rc == nil || (!rc.RunnerManagedLive && rc.OnLiveRequestRead == nil) {
+					if err := applyDirectLiveRequest(ctx, msg.req, !strings.Contains(ctx.Branch(), ".")); err != nil {
+						msg.ack <- err
+						return true
+					}
+				}
+				if msg.req.Close {
+					sess.consumedClose.Store(true)
+				}
+				msg.ack <- nil
+				return sendLiveRequest(msg.req, false)
+			}
+
+			if directQueue {
+				connWG.Go(func() {
+					for {
+						select {
+						case <-connCtx.Done():
+							return
+						case <-needReq:
+						}
+						req, ok := rc.PopUnreadLiveRequest()
+						if !ok {
+							var err error
+							req, err = liveQueue.Get(connCtx)
+							if err != nil {
+								return
+							}
+						}
+						select {
+						case queueCh <- req:
+							if req.Close {
+								return
+							}
+						case <-connCtx.Done():
+							rc.PushUnreadLiveRequest(req)
+							return
+						}
+					}
+				})
+			}
+
+			flushCh := make(chan liveFlushRequest)
+			senderDone := make(chan struct{})
+			flush := func(fReq liveFlushRequest) {
+				fReq.ack <- liveConn.SendContent(connCtx, fReq.content, false)
+			}
+			afterHandoff := func() {
+				select {
+				case <-connCtx.Done():
+				case fReq := <-flushCh:
+					flush(fReq)
+				}
+			}
+			handleSend := func(msg liveSendRequest) bool {
+				if sess.handoffStarted() {
+					msg.ack <- errLiveHandedOff
+					afterHandoff()
+					return false
+				}
+				return handleExternalSend(msg)
+			}
+
+			connWG.Go(func() {
+				defer close(senderDone)
+				var needCase chan<- struct{}
+				if directQueue {
+					needCase = needReq
+				}
 				for {
 					select {
 					case <-connCtx.Done():
+						return
+					case <-sess.handoffCh:
+						afterHandoff()
 						return
 					case req, ok := <-sess.inputCh:
 						if !ok {
 							return
 						}
-						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
+						if !sendLiveRequest(req, false) {
+							return
+						}
+						continue
+					case msg, ok := <-sess.sendCh:
+						if !ok {
+							return
+						}
+						if !handleSend(msg) {
+							return
+						}
+						continue
+					default:
+					}
+
+					select {
+					case <-connCtx.Done():
+						return
+					case <-sess.handoffCh:
+						afterHandoff()
+						return
+					case fReq := <-flushCh:
+						flush(fReq)
+						return
+					case needCase <- struct{}{}:
+						needCase = nil
+					case req, ok := <-sess.inputCh:
+						if !ok {
+							return
+						}
+						if !sendLiveRequest(req, false) {
+							return
+						}
+					case msg, ok := <-sess.sendCh:
+						if !ok {
+							return
+						}
+						if !handleSend(msg) {
+							return
+						}
+					case req := <-queueCh:
+						if sess.handoffStarted() {
+							rc.PushUnreadLiveRequest(req)
+							afterHandoff()
+							return
+						}
+						if !sendLiveRequest(req, true) {
+							return
+						}
+						needCase = needReq
+					}
+				}
+			})
+
+			handOff := func(h liveHandoff) {
+				abort := func(err error) {
+					cleanup()
+					sess.abortHandoff()
+					if err != nil {
+						endWithUserError(err)
+					}
+				}
+				if connCtx.Err() == nil {
+					settle := true
+					fReq := liveFlushRequest{content: h.respContent, ack: make(chan error, 1)}
+					var flushErr error
+					select {
+					case flushCh <- fReq:
+						select {
+						case flushErr = <-fReq.ack:
+						case <-runCtx.Done():
+							abort(nil)
+							return
+						}
+					case <-senderDone:
+						settle = false
+						if !localClose.Load() {
+							select {
+							case ce := <-errChan:
+								flushErr = ce.err
+							case <-runCtx.Done():
+								abort(nil)
 								return
 							}
 						}
-						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok {
-								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
-							}
-							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
+					case ce := <-errChan:
+						settle = false
+						flushErr = ce.err
+					case <-runCtx.Done():
+						abort(nil)
+						return
+					}
+					if flushErr != nil {
+						if !h.taskCompleted && !isBenignFlushClose(flushErr) {
+							abort(flushErr)
+							return
+						}
+						settle = false
+					}
+					if settle {
+						t := time.NewTimer(liveHandoffSettle)
+						select {
+						case <-t.C:
+						case <-runCtx.Done():
+							t.Stop()
+							abort(nil)
+							return
 						}
 					}
 				}
-			}()
+				cleanup()
+				if h.target == "" {
+					return
+				}
+				target := f.agentToRun(runICtx, h.target)
+				if target == nil {
+					sess.abortHandoff()
+					endWithUserError(fmt.Errorf("failed to find agent: %s", h.target))
+					return
+				}
+				if rc != nil && rc.WaitLiveTransferPersist != nil && !rc.WaitLiveTransferPersist(runCtx, h.respEvID) {
+					sess.abortHandoff()
+					return
+				}
+				childLive := CloneLiveRunConfig(live)
+				if childLive.SessionResumption != nil {
+					childLive.SessionResumption.Handle = ""
+				}
+				childRC := rc.ForNewLiveSession(childLive)
+				callerRC := ctx.RunConfig()
+				childCtx := runICtx.WithContext(runconfig.ToContext(runCtx, childRC))
+				if ic, ok := childCtx.(*icontext.InvocationContext); ok {
+					var childCallerRC *agent.RunConfig
+					if callerRC != nil {
+						cp := *callerRC
+						cp.Live = childLive
+						childCallerRC = &cp
+					}
+					childCtx = ic.ForLiveTransfer(childCallerRC)
+				}
+				childSess, childEvents, err := agent.RunLive(childCtx, target)
+				if err != nil {
+					sess.abortHandoff()
+					endWithUserError(err)
+					return
+				}
+				sess.completeHandoff(childSess)
+				defer func() { _ = childSess.Close() }()
+				for cev, cerr := range childEvents {
+					if cerr != nil {
+						endWithUserError(cerr)
+						return
+					}
+					if cev != nil && !sess.pushEvent(cev) {
+						return
+					}
+				}
+			}
 
-			// pendingSend holds a function response awaiting delivery to the
-			// model, queued on sess.inputCh so the sender goroutine is the
-			// connection's only writer; a direct write from this loop races
-			// it and panics (#1819). It is declared inside the per-connection
-			// loop, so a response pending when the connection drops is
-			// discarded with the socket: carrying one across needs the value
-			// to survive until the write is confirmed, which stays open on
-			// #1819.
 			var pendingSend *genai.Content
 
 			reconnect := false
+			handleModelEvent := func(ev *session.Event) bool {
+				if ev.LLMResponse.GoAway != nil {
+					lastErr = nil
+					lastConnWasBrief = goAwayAt.Sub(connectedAt) < policy.healthyUptime
+					if !lastConnWasBrief {
+						reconnectAttempts = 0
+						currentBackoff = policy.initialBackoff
+					}
+					reconnect = true
+					return true
+				}
+				for _, processor := range f.ResponseProcessors {
+					if err := processor(runICtx, nreq, &ev.LLMResponse); err != nil {
+						endWithUserError(err)
+						cleanup()
+						return false
+					}
+				}
+				if isEmptyLiveResponse(&ev.LLMResponse) {
+					return true
+				}
+				if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
+					for _, part := range ev.LLMResponse.Content.Parts {
+						if part != nil && part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "audio/") {
+							sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
+						}
+					}
+				}
+				if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
+					(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "" || ev.VoiceActivity != nil) {
+					ev.LiveSessionID = ""
+				}
+				utils.PopulateClientFunctionCallID(ctx, ev.LLMResponse.Content)
+				fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
+				var tools map[string]tool.Tool
+				if len(fnCalls) > 0 {
+					tools = make(map[string]tool.Tool, len(f.Tools)+len(nreq.Tools))
+					for _, t := range f.Tools {
+						tools[t.Name()] = t
+					}
+					for name, v := range nreq.Tools {
+						if _, ok := tools[name]; ok {
+							continue
+						}
+						t, ok := v.(tool.Tool)
+						if !ok {
+							if !sess.pushError(fmt.Errorf("unexpected tool type %T for tool %v", v, name)) {
+								cleanup()
+								return false
+							}
+							continue
+						}
+						tools[name] = t
+					}
+					ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
+				}
+				// Snapshot the response fields this loop reads after publishing ev:
+				// downstream consumers such as OnEvent callbacks may rewrite *ev in place.
+				hasContent := ev.LLMResponse.Content != nil
+				interrupted := ev.LLMResponse.Interrupted
+				turnComplete := ev.LLMResponse.TurnComplete
+				shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
+				isBargeIn := interrupted && !turnComplete
+				flushUser := turnComplete && !interrupted
+				callResp := ev.LLMResponse
+				if len(fnCalls) > 0 && callResp.Content != nil {
+					callResp.Content = copyContent(callResp.Content)
+					for _, part := range callResp.Content.Parts {
+						if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
+							part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
+						}
+					}
+				}
+				flushAndPush := func(flushUser bool) bool {
+					flushedEvents, _ := sess.audioMgr.FlushCaches(runICtx, flushUser, true)
+					if tornDown(runCtx, sess) {
+						cleanup()
+						return false
+					}
+					for _, fev := range flushedEvents {
+						if !sess.pushEvent(fev) {
+							cleanup()
+							return false
+						}
+					}
+					return true
+				}
+				if shouldFlush && !isBargeIn {
+					if !flushAndPush(flushUser) {
+						return false
+					}
+				}
+				var pushed bool
+				if shouldFlush && isBargeIn {
+					pushed = pushAndWaitContinue(ev)
+				} else {
+					pushed = sess.pushEvent(ev)
+				}
+				if !pushed {
+					cleanup()
+					return false
+				}
+				if shouldFlush && isBargeIn {
+					if !flushAndPush(false) {
+						return false
+					}
+				}
+				if hasContent {
+					reconnectAttempts = 0
+					currentBackoff = policy.initialBackoff
+				}
+				if len(fnCalls) > 0 {
+					startGate := make(chan struct{})
+					closeStartGate := sync.OnceFunc(func() { close(startGate) })
+					respEv, err := f.handleFunctionCallsWithGate(runICtx, tools, &callResp, nil, sess, startGate)
+					if err != nil {
+						closeStartGate()
+						endWithUserError(err)
+						cleanup()
+						return false
+					}
+					if respEv == nil {
+						closeStartGate()
+					} else {
+						h := liveHandoff{
+							respEvID:      respEv.ID,
+							target:        respEv.Actions.TransferToAgent,
+							respContent:   clone(respEv.LLMResponse.Content),
+							taskCompleted: respondsTaskCompleted(respEv.LLMResponse.Content),
+						}
+						endsConn := h.target != "" || h.taskCompleted
+						var toolDones []<-chan struct{}
+						if endsConn {
+							toolDones = sess.cancelAllStreamingTools()
+							unawaitedToolDones = toolDones
+						}
+						if endsConn && h.target != "" {
+							if !sess.pushHandoffEvent(respEv) {
+								cleanup()
+								return false
+							}
+						} else if !sess.pushEvent(respEv) {
+							if !endsConn {
+								closeStartGate()
+							}
+							cleanup()
+							return false
+						}
+						if endsConn {
+							if awaitStreamingTools(runCtx, toolDones, toolShutdownTimeout) || runCtx.Err() == nil {
+								unawaitedToolDones = nil
+							}
+							handOff(h)
+							return false
+						}
+						pendingSend = respEv.LLMResponse.Content
+						pendingStartGate = closeStartGate
+					}
+				}
+				return true
+			}
+
+			drainReadyEvents := func() bool {
+				for pendingSend == nil && !reconnect {
+					select {
+					case ev := <-eventsChan:
+						if !handleModelEvent(ev) {
+							return false
+						}
+					default:
+						return true
+					}
+				}
+				return true
+			}
+
+			drainBufferedEventsAfterClose := func() bool {
+				for {
+					pendingSend = nil
+					releasePendingStartGate()
+					if !drainReadyEvents() {
+						return false
+					}
+					if pendingSend == nil {
+						return true
+					}
+				}
+			}
+
 			for !reconnect {
-				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is delivered, so a second tool
-				// response cannot overwrite the first (nil channel cases never
-				// fire in a select).
+				if pendingSend == nil {
+					if !drainReadyEvents() {
+						return
+					}
+					if reconnect {
+						break
+					}
+				}
+
 				eventCase := eventsChan
 				var inputCase chan agent.LiveRequest
 				var inputReq agent.LiveRequest
+				var senderDoneCase <-chan struct{}
 				if pendingSend != nil {
 					inputCase = sess.inputCh
 					inputReq = agent.LiveRequest{Content: pendingSend}
 					eventCase = nil
+					senderDoneCase = senderDone
 				}
 				select {
 				case ev := <-eventCase:
-					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
-					var tools map[string]tool.Tool
-					if len(fnCalls) > 0 {
-						tools = make(map[string]tool.Tool, len(f.Tools))
-						for _, t := range f.Tools {
-							tools[t.Name()] = t
-						}
-						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
-					}
-					if !sess.pushEvent(ev) {
-						cleanup()
+					if !handleModelEvent(ev) {
 						return
-					}
-					// Content proves this connection is serving, so the
-					// consecutive budget starts over; shortLivedReconnects does
-					// not, which is what bounds a backend that serves one frame
-					// per connection and then hangs up.
-					if ev != nil && ev.LLMResponse.Content != nil {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
-					}
-					// Flush caches if needed
-					if runCfg.Live.SaveLiveBlob {
-						var flushUser, flushModel bool
-						if ev.LLMResponse.Interrupted {
-							flushModel = true
-						}
-						if ev.LLMResponse.TurnComplete {
-							flushUser = true
-							flushModel = true
-						}
-						if flushUser || flushModel {
-							flushedEvents, err := sess.audioMgr.FlushCaches(ctx, flushUser, flushModel)
-							if err != nil {
-								sess.pushError(err)
-								cleanup()
-								return
-							}
-							for _, fev := range flushedEvents {
-								if !sess.pushEvent(fev) {
-									cleanup()
-									return
-								}
-							}
-						}
-					}
-					if len(fnCalls) > 0 {
-						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
-						if err != nil {
-							sess.pushError(err)
-							cleanup()
-							return
-						}
-						if respEv != nil {
-							if !sess.pushEvent(respEv) {
-								cleanup()
-								return
-							}
-							// Check if task_completed was invoked.
-							var isTaskCompleted bool
-							if respEv.LLMResponse.Content != nil {
-								for _, part := range respEv.LLMResponse.Content.Parts {
-									if part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
-										isTaskCompleted = true
-										break
-									}
-								}
-							}
-							if isTaskCompleted {
-								time.Sleep(100 * time.Millisecond)
-								cleanup()
-								return
-							}
-							// Queue the function response for the sender
-							// goroutine, the connection's only writer.
-							pendingSend = respEv.LLMResponse.Content
-						}
 					}
 				case inputCase <- inputReq:
 					pendingSend = nil
+					releasePendingStartGate()
+					if !drainReadyEvents() {
+						return
+					}
+				case <-senderDoneCase:
+					pendingSend = nil
+					releasePendingStartGate()
+					if !drainReadyEvents() {
+						return
+					}
 				case ce := <-errChan:
-					if isResumable(ce.err) {
+					if !ce.fatal && localClose.Load() && errors.Is(ce.err, net.ErrClosed) {
+						cleanup()
+						return
+					}
+					cleanup()
+					if !ce.fatal {
+						if !drainBufferedEventsAfterClose() {
+							return
+						}
+						if reconnect {
+							break
+						}
+					}
+					hasHandle := activeHandle() != ""
+					if !ce.fatal && !clientClosed() && (isResumable(ce.err) || (hasHandle && isResumableWithHandle(ce.err))) {
 						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
 						lastErr = ce.err
-						// Score the connection's life from where the error was
-						// produced, not from here: this loop also runs tools
-						// and blocks on the caller, and crediting that time as
-						// uptime would let a flapping backend pass as healthy.
 						lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
 						if !lastConnWasBrief {
-							// The connection served for as long as a healthy
-							// one does, which is the only evidence a session
-							// the model has nothing to say on ever produces.
-							// Without this the consecutive budget ends such a
-							// call after maxAttempts of the cycles the Live API
-							// performs as ordinary lifecycle.
 							reconnectAttempts = 0
 							currentBackoff = policy.initialBackoff
 						}
 						reconnect = true
-						break // Break the select
+						break
 					}
-					// pushError would park here until the consumer pulls from
-					// outputCh, but the consumer may already be blocked in Send,
-					// which only Close can release. Buffer the terminal error so
-					// the iterator can deliver it; the deferred Close above ends
-					// waits in Send and recvIter when this goroutine returns.
-					sess.setFinalError(ce.err)
-					cleanup()
+					if !isNormalClose(ce.err) {
+						sess.setFinalError(ce.err)
+					}
 					return
 				case <-sess.done:
+					if err := ctx.Err(); err != nil {
+						sess.setFinalError(err)
+					}
 					cleanup()
 					return
 				case <-ctx.Done():
-					sess.pushError(ctx.Err())
+					sess.setFinalError(ctx.Err())
 					cleanup()
 					return
 				}
 				if reconnect {
-					break // Break the for loop
+					break
 				}
 			}
 
-			// Cleanup before reconnecting
 			cleanup()
 
 			if !reconnect {
@@ -940,6 +1910,95 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	}()
 
 	return sess, sess.recvIter(), nil
+}
+
+func respondsTaskCompleted(content *genai.Content) bool {
+	if content == nil {
+		return false
+	}
+	for _, part := range content.Parts {
+		if part != nil && part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *Flow) runLiveWithoutClient(ctx agent.InvocationContext, live *agent.LiveRunConfig) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+	prepICtx := withLiveSettings(ctx.WithContext(ctx), f, live)
+	var (
+		preEvents []*session.Event
+		preErr    error
+	)
+	for ev, err := range f.preprocess(prepICtx, &model.LLMRequest{Model: f.Model.Name()}) {
+		if err != nil {
+			preErr = err
+			break
+		}
+		if ev != nil {
+			preEvents = append(preEvents, ev)
+		}
+	}
+	if prepICtx.Ended() {
+		ctx.EndInvocation()
+	}
+	if preErr != nil && len(preEvents) == 0 {
+		return nil, nil, preErr
+	}
+	if preErr == nil && !ctx.Ended() {
+		return nil, nil, fmt.Errorf("agent %q: model %q has no live client; check the model's credentials and configuration", ctx.Agent().Name(), f.Model.Name())
+	}
+	sess := newLiveSessionImpl()
+	sess.stop(nil)
+	seq := func(yield func(*session.Event, error) bool) {
+		for _, ev := range preEvents {
+			if sess.closeCalled.Load() || !yield(ev, nil) {
+				return
+			}
+		}
+		if preErr != nil && !sess.closeCalled.Load() {
+			yield(nil, preErr)
+		}
+	}
+	return sess, seq, nil
+}
+
+func applyDirectLiveRequest(ctx agent.InvocationContext, req agent.LiveRequest, appendUserContent bool) error {
+	sess := ctx.Session()
+	if sess == nil {
+		return nil
+	}
+	type directCommitter interface {
+		CommitDirectEvent(event *session.Event) error
+	}
+	if appendUserContent {
+		ev := utils.NewLiveUserEvent(ctx, ctx.InvocationID(), req)
+		if ev == nil {
+			return nil
+		}
+		if dc, ok := sess.(directCommitter); ok {
+			return dc.CommitDirectEvent(ev)
+		}
+	} else if len(req.StateDelta) > 0 {
+		if dc, ok := sess.(directCommitter); ok {
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Author = genai.RoleUser
+			ev.Actions.StateDelta = maps.Clone(req.StateDelta)
+			return dc.CommitDirectEvent(ev)
+		}
+	} else {
+		return nil
+	}
+	st := sess.State()
+	if st == nil {
+		return nil
+	}
+	for k, v := range req.StateDelta {
+		if err := st.Set(k, v); err != nil {
+			return fmt.Errorf("failed to apply live request state delta: %w", err)
+		}
+	}
+	return nil
 }
 
 func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
@@ -1575,10 +2634,12 @@ func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
 //
 // TODO: accept filters to include/exclude function calls.
 // TODO: check feasibility of running tool.Run concurrently.
-func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession) (mergedEvent *session.Event, err error) {
+func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession) (*session.Event, error) {
+	return f.handleFunctionCallsWithGate(ctx, toolsDict, resp, toolConfirmations, liveSess, nil)
+}
+
+func (f *Flow) handleFunctionCallsWithGate(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession, startGate <-chan struct{}) (mergedEvent *session.Event, err error) {
 	fnCalls := utils.FunctionCalls(resp.Content)
-	// adk-python lists tools in declaration order; toolsDict is a map, so the
-	// names are sorted to keep the not-found error text deterministic.
 	toolNames := slices.Sorted(maps.Keys(toolsDict))
 
 	// Merged span for parallel tool calls - create only if there is more than one tool call.
@@ -1592,12 +2653,29 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	}
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
+	callDone := make([]chan struct{}, len(fnCalls))
+	for i := range callDone {
+		callDone[i] = make(chan struct{})
+	}
+	var stopErrMu sync.Mutex
+	var firstStopErr error
+	recordStopErr := func(e error) {
+		if e == nil {
+			return
+		}
+		stopErrMu.Lock()
+		if firstStopErr == nil {
+			firstStopErr = e
+		}
+		stopErrMu.Unlock()
+	}
 
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
 	tasks := make([]func(context.Context), len(fnCalls))
 	for i, fnCall := range fnCalls {
 		tasks[i] = func(taskCtx context.Context) {
+			defer close(callDone[i])
 			sctx, span := telemetry.StartExecuteToolSpan(taskCtx, telemetry.StartExecuteToolSpanParams{
 				ToolName: fnCall.Name,
 				Args:     fnCall.Args,
@@ -1609,45 +2687,75 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 				confirmation = toolConfirmations[fnCall.ID]
 			}
 			toolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
-			// The callbacks and the tool may edit the arguments; the function
-			// call event keeps the ones the model sent. A call without args
-			// reaches them as an empty map, so a tool that returns its args, as
-			// set_model_response does, returns an object rather than nil.
 			args := cloneArgs(fnCall.Args)
+
+			if liveSess != nil {
+				regName := streamingToolName(toolsDict[fnCall.Name])
+				if regName != "" {
+					for j := range i {
+						if stopName, ok := fnCalls[j].Args["function_name"].(string); fnCalls[j].Name == "stop_streaming" && ok && stopName == regName {
+							select {
+							case <-callDone[j]:
+							case <-toolCallCtx.Done():
+								return
+							}
+						}
+					}
+				}
+			}
 
 			var result map[string]any
 			var curTool tool.Tool
-			if fnCall.Name == "stop_streaming" {
-				funcToStop, _ := fnCall.Args["function_name"].(string)
-				var status string
-				if impl, ok := liveSess.(*liveSessionImpl); ok && impl.CancelAllStreamingTools(funcToStop) {
-					status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
-				} else {
-					status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
+			funcToStop, hasFuncToStop := fnCall.Args["function_name"]
+			if liveSess != nil && fnCall.Name == "stop_streaming" && hasFuncToStop {
+				target, _ := funcToStop.(string)
+				_, isImpl := liveSess.(*liveSessionImpl)
+				if isImpl && target != "" {
+					for j := range i {
+						if streamingToolName(toolsDict[fnCalls[j].Name]) == target {
+							select {
+							case <-callDone[j]:
+							case <-toolCallCtx.Done():
+								return
+							}
+						}
+					}
 				}
-				result = map[string]any{"status": status}
+				var stopErr error
+				result, stopErr = stopStreaming(toolCallCtx, liveSess, funcToStop)
+				if stopErr != nil {
+					if !liveSessionClosed(toolCallCtx) {
+						recordStopErr(stopErr)
+					}
+					return
+				}
 			} else {
 				var found bool
 				curTool, found = toolsDict[fnCall.Name]
 				if !found {
-					// Before-tool callbacks may answer a call to a tool that does not
-					// exist. Their answer then goes through the on-tool-error and
-					// after-tool callbacks, as for a tool that exists.
 					missing := &fakeTool{name: fnCall.Name}
-					var err error
-					result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
-					if result != nil || err != nil {
-						result = f.finishToolCall(toolCtx, missing, args, result, err)
+					var cbErr error
+					result, cbErr = f.runBeforeToolCallbacks(toolCtx, missing, args)
+					if cbErr != nil && liveSessionClosed(toolCtx) {
+						return
+					}
+					if result != nil || cbErr != nil {
+						var stopped bool
+						result, stopped = f.finishToolCall(toolCtx, missing, args, result, cbErr)
+						if stopped {
+							return
+						}
 					} else {
-						// Nothing answered and no tool runs, so the after-tool
-						// callbacks are skipped.
 						lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
-						result, err = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
+						result, cbErr = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
+						if cbErr != nil && liveSessionClosed(toolCtx) {
+							return
+						}
 						switch {
-						case err == lookupErr: // No on-tool-error callback answered.
+						case cbErr == lookupErr:
 							result = toolNotFoundResponse(fnCall.Name, toolNames)
-						case err != nil:
-							errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+						case cbErr != nil:
+							errText, _ := toolinternal.ModelErrorText(fnCall.Name, cbErr)
 							result = map[string]any{"error": errText}
 						}
 					}
@@ -1659,16 +2767,33 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 							Context:   toolCtx,
 							cancelCtx: cancelCtx,
 						}
-						if impl, ok := liveSess.(*liveSessionImpl); ok {
-							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+						toolDone := make(chan struct{})
+						impl, isImpl := liveSess.(*liveSessionImpl)
+						var implDone <-chan struct{}
+						if isImpl {
+							implDone = impl.done
+							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel, toolDone)
 						}
 						go func() {
+							defer close(toolDone)
 							defer func() {
-								if impl, ok := liveSess.(*liveSessionImpl); ok {
-									impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+								if isImpl {
+									impl.UnregisterStreamingTool(streamTool.Name(), toolDone)
 								}
 								cancel()
 							}()
+							if startGate != nil {
+								select {
+								case <-startGate:
+								case <-cancelCtx.Done():
+								case <-implDone:
+								}
+								select {
+								case <-startGate:
+								default:
+									return
+								}
+							}
 							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
 								select {
 								case <-cancelCtx.Done():
@@ -1687,8 +2812,14 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 										},
 									},
 								}
-								if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+								var sendErr error
+								if isImpl {
+									sendErr = impl.sendInternal(cancelCtx.Done(), agent.LiveRequest{Content: updatedContent})
+								} else {
+									sendErr = liveSess.Send(agent.LiveRequest{Content: updatedContent})
+								}
+								if sendErr != nil {
+									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), sendErr) //nolint:forbidigo // pre-slog call site
 									return
 								}
 							}
@@ -1708,14 +2839,21 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						}
 					}
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
-					err := newToolNotFoundError(fnCall.Name, toolNames)
-					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
-					if err != nil {
-						errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+					lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
+					result, lookupErr = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, lookupErr)
+					if lookupErr != nil && liveSessionClosed(toolCtx) {
+						return
+					}
+					if lookupErr != nil {
+						errText, _ := toolinternal.ModelErrorText(fnCall.Name, lookupErr)
 						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, funcTool, args)
+					var stopped bool
+					result, stopped = f.callToolClosing(toolCtx, funcTool, args)
+					if stopped {
+						return
+					}
 				}
 			}
 
@@ -1738,19 +2876,6 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					},
 				},
 			}
-			// SkipSummarization causes the parent agent loop to terminate on this
-			// event (see session.Event.IsFinalResponse) without the LLM ever
-			// seeing the function response. Since most UIs don't render function
-			// response parts, attach the result as a visible text part so it
-			// isn't silently dropped from the terminal event.
-			//
-			// This only applies to tools that opt in via
-			// SkipSummarizationResultDisplayer (agenttool): SkipSummarization is
-			// also set by tools whose result is an internal detail never meant
-			// for display - e.g. a pending tool confirmation (see
-			// RequestedToolConfirmations above) or a UI/widget tool's
-			// acknowledgement - and those must not have their result leaked into
-			// a visible text part.
 			if actions := toolCtx.Actions(); actions.SkipSummarization {
 				if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
 					if text, ok := displayableToolResultText(result); ok {
@@ -1766,12 +2891,12 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					Parts: parts,
 				},
 			}
+			if liveSess != nil {
+				ev.LiveSessionID = resp.LiveSessionID
+			}
 			ev.Author = ctx.Agent().Name()
 			ev.Branch = ctx.Branch()
 			ev.Actions = *toolCtx.Actions()
-			// A tool handler holds this EventActions for the whole call, and
-			// everything on it lands on the persisted event. Compaction is the
-			// framework's to write: see session.EventActions.Compaction.
 			ev.Actions.Compaction = nil
 
 			traceTool := curTool
@@ -1797,11 +2922,46 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 		}
 	}
 	platform.RunTasks(ctx, tasks)
+	if liveSessionClosed(ctx) {
+		return nil, nil
+	}
+	if firstStopErr != nil {
+		return nil, firstStopErr
+	}
 	mergedEvent, err = mergeParallelFunctionResponseEvents(fnResponseEvents)
 	if err != nil {
 		return mergedEvent, err
 	}
 	return mergedEvent, nil
+}
+
+func streamingToolName(t tool.Tool) string {
+	if st, ok := t.(toolinternal.StreamingFunctionTool); ok {
+		return st.Name()
+	}
+	return ""
+}
+
+func stopStreaming(ctx context.Context, liveSess agent.LiveSession, funcToStop any) (map[string]any, error) {
+	name, ok := funcToStop.(string)
+	if !ok {
+		return nil, errors.New("stop_streaming requires a string function_name")
+	}
+	impl, ok := liveSess.(*liveSessionImpl)
+	if !ok {
+		return map[string]any{"status": fmt.Sprintf("No active streaming function named %s found", name)}, nil
+	}
+	found, timedOut, err := impl.stopStreamingTools(ctx, name)
+	switch {
+	case err != nil:
+		return nil, err
+	case !found:
+		return map[string]any{"status": fmt.Sprintf("No active streaming function named %s found", name)}, nil
+	case timedOut:
+		return map[string]any{"status": fmt.Sprintf("The task is not cancelled yet for %s.", name)}, nil
+	default:
+		return map[string]any{"status": fmt.Sprintf("Successfully stopped all running instances of %s", name)}, nil
+	}
 }
 
 func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any, err error) (map[string]any, error) {
@@ -1884,11 +3044,22 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 }
 
 func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+	res, _ := f.callToolClosing(toolCtx, tool, fArgs)
+	return res
+}
+
+func (f *Flow) callToolClosing(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, bool) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
+	if err != nil && liveSessionClosed(toolCtx) {
+		return nil, true
+	}
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
 			return tool.Run(toolCtx, fArgs)
 		})
+		if err != nil && liveSessionClosed(toolCtx) {
+			return nil, true
+		}
 	}
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
@@ -1896,12 +3067,15 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
 // function response for the model.
-func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, bool) {
 	pluginManager := pluginManagerFromContext(toolCtx)
 	var errorResponse map[string]any
 	var cbErr error
 	if err != nil {
 		errorResponse, cbErr = f.runOnToolErrorCallbacks(toolCtx, tool, fArgs, err)
+		if cbErr != nil && liveSessionClosed(toolCtx) {
+			return nil, true
+		}
 	}
 	if errorResponse != nil || cbErr != nil {
 		response = errorResponse
@@ -1914,11 +3088,17 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 		alteredResponse, alteredErr = recoverToolPanic(toolCtx, tool.Name(), "AfterTool", func() (map[string]any, error) {
 			return pluginManager.RunAfterToolCallback(toolCtx, tool, fArgs, response, err)
 		})
+		if alteredErr != nil && liveSessionClosed(toolCtx) {
+			return nil, true
+		}
 	}
 	if alteredResponse == nil && alteredErr == nil {
 		alteredResponse, alteredErr = recoverToolPanic(toolCtx, tool.Name(), "AfterTool", func() (map[string]any, error) {
 			return f.invokeAfterToolCallbacks(toolCtx, tool, fArgs, response, err)
 		})
+		if alteredErr != nil && liveSessionClosed(toolCtx) {
+			return nil, true
+		}
 	}
 	if alteredResponse != nil || alteredErr != nil {
 		response = alteredResponse
@@ -1927,9 +3107,9 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 
 	if err != nil {
 		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
+		return map[string]any{"error": errText}, false
 	}
-	return response
+	return response, false
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks
@@ -2041,6 +3221,7 @@ func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Even
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: result.LiveSessionID,
 	}
 	result.Actions = *actions
 	return result, nil
