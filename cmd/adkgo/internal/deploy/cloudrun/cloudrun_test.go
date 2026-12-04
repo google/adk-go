@@ -907,3 +907,65 @@ func TestComputeFlags_RejectsTriggerOIDCValueStartingWithADash(t *testing.T) {
 		})
 	}
 }
+
+// gcloudDeployArgs omits --service-account unless one was asked for, so a
+// deploy that does not use the flag runs as the project's default compute
+// service account, as before.
+func TestGcloudDeployArgs_OmitsServiceAccountByDefault(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.cloudRun.serviceName = "my-agent"
+
+	for _, arg := range flags.gcloudDeployArgs() {
+		if strings.HasPrefix(arg, "--service-account") {
+			t.Errorf("gcloudDeployArgs() = %q, want no --service-account without the flag", flags.gcloudDeployArgs())
+		}
+	}
+}
+
+// The account is one --service-account=<email> argument, so gcloud cannot read
+// the value as a separate flag.
+func TestGcloudDeployArgs_PassesServiceAccountAsOneArgument(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.cloudRun.serviceName = "my-agent"
+	flags.gcloud.serviceAccount = " runner@my-project.iam.gserviceaccount.com "
+
+	var got []string
+	for _, arg := range flags.gcloudDeployArgs() {
+		if strings.HasPrefix(arg, "--service-account") {
+			got = append(got, arg)
+		}
+	}
+	want := []string{"--service-account=runner@my-project.iam.gserviceaccount.com"}
+	if !slices.Equal(got, want) {
+		t.Errorf("service account arguments = %q, want %q", got, want)
+	}
+}
+
+func TestComputeFlags_RejectsServiceAccountTakenFromTheNextFlag(t *testing.T) {
+	for _, account := range []string{"--region", "-p", " --project=evil"} {
+		resetFlags(t, "main.go", "http://127.0.0.1:8081")
+		flags.gcloud.serviceAccount = account
+		if err := flags.computeFlags(); err == nil {
+			t.Errorf("computeFlags() with serviceAccount %q = nil, want an error", account)
+		}
+	}
+}
+
+func TestComputeFlags_AcceptsServiceAccount(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.gcloud.serviceAccount = "runner@my-project.iam.gserviceaccount.com"
+	if err := flags.computeFlags(); err != nil {
+		t.Errorf("computeFlags() with a service account = %v, want nil", err)
+	}
+}
+
+func TestCloudRunCommandBindsServiceAccountFlag(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	if err := cloudrunCmd.ParseFlags([]string{"--service_account=runner@my-project.iam.gserviceaccount.com"}); err != nil {
+		t.Fatalf("ParseFlags() = %v", err)
+	}
+	if got, want := flags.gcloud.serviceAccount, "runner@my-project.iam.gserviceaccount.com"; got != want {
+		t.Errorf("serviceAccount = %q, want %q", got, want)
+	}
+	cloudrunCmd.PersistentFlags().Lookup("service_account").Changed = false
+}
