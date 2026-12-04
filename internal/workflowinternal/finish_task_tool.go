@@ -75,15 +75,12 @@ func NewFinishTaskTool(taskAgent agent.Agent) (tool.Tool, error) {
 	} else {
 		// The unwrapped value becomes the task's output, and a nil output reads
 		// as "the task did not finish", so the delegation would never close.
-		// Declare and validate the result as non-nullable. Copy the schema so
-		// the agent's own OutputSchema keeps the Nullable the user set.
-		result := *newTool.userSchema
-		result.Nullable = nil
+		// Declare and validate the result as non-nullable.
 		newTool.wrapperKey = defaultWrapperKey
 		newTool.wrappedSchema = &genai.Schema{
 			Type: genai.TypeObject,
 			Properties: map[string]*genai.Schema{
-				newTool.wrapperKey: &result,
+				newTool.wrapperKey: nonNullable(newTool.userSchema),
 			},
 			Required: []string{newTool.wrapperKey},
 		}
@@ -117,6 +114,32 @@ func isObjectSchema(s *genai.Schema) bool {
 		return false
 	}
 	return genai.Type(strings.ToUpper(string(s.Type))) == genai.TypeObject
+}
+
+func isNullSchema(s *genai.Schema) bool {
+	return s != nil && genai.Type(strings.ToUpper(string(s.Type))) == genai.TypeNULL
+}
+
+// nonNullable returns a copy of s that does not accept null at the top level:
+// Nullable is cleared and NULL branches are dropped from AnyOf, through nested
+// unions too. Properties and Items are left as they are, so null stays allowed
+// inside an object or array. s itself is not modified.
+func nonNullable(s *genai.Schema) *genai.Schema {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	c.Nullable = nil
+	if len(s.AnyOf) > 0 {
+		c.AnyOf = make([]*genai.Schema, 0, len(s.AnyOf))
+		for _, branch := range s.AnyOf {
+			if isNullSchema(branch) {
+				continue
+			}
+			c.AnyOf = append(c.AnyOf, nonNullable(branch))
+		}
+	}
+	return &c
 }
 
 func (t *FinishTaskTool) Name() string {
@@ -186,8 +209,11 @@ func (t *FinishTaskTool) validateArgs(args map[string]any) error {
 		return utils.ValidateMapOnSchema(args, t.userSchema, false)
 	}
 
-	// wrappedSchema is the declared schema, whose result is non-nullable,
-	// so a null result is rejected here as well.
+	// The declared result is non-nullable, but a NULL Type or a nullable
+	// anyOf branch would still accept null, so reject it here.
+	if v, ok := args[t.wrapperKey]; ok && v == nil {
+		return fmt.Errorf("%s must not be null", t.wrapperKey)
+	}
 	return utils.ValidateMapOnSchema(
 		args,
 		t.wrappedSchema,
