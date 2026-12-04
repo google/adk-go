@@ -1589,3 +1589,132 @@ func checkPanicDetailOnSpans(t *testing.T, spans tracetest.SpanStubs, secret str
 		t.Errorf("panic value on an exported span = %v, stack = %v; want both %v", valueOnSpan, stackOnSpan, want)
 	}
 }
+
+// TestScheduler_RetryPreservesResumedInputs verifies that retrying a resumed
+// re-entry node keeps the user responses delivered by Workflow.Resume across
+// retry attempts, rather than dropping them and re-interrupting the workflow.
+func TestScheduler_RetryPreservesResumedInputs(t *testing.T) {
+	t.Run("single interrupt retry completes without re-interrupting", func(t *testing.T) {
+		var resumeAttempts atomic.Int32
+		var downstreamInput atomic.Value
+
+		ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+			reply, err := ResumeOrRequestInput(ctx, emit, session.RequestInput{
+				InterruptID: "approval",
+				Message:     "Please approve",
+			})
+			if err != nil {
+				return nil, err
+			}
+			if resumeAttempts.Add(1) == 1 {
+				return nil, errors.New("transient failure after approval")
+			}
+			return fmt.Sprintf("done:%v", reply), nil
+		}, NodeConfig{
+			RerunOnResume: new(true),
+			RetryConfig: &RetryConfig{
+				MaxAttempts:   3,
+				InitialDelay:  1 * time.Millisecond,
+				BackoffFactor: 1.0,
+				Jitter:        0.0,
+				ShouldRetry:   func(error) bool { return true },
+			},
+		})
+		downstream := NewFunctionNode("downstream", func(_ agent.Context, input any) (any, error) {
+			downstreamInput.Store(input)
+			return input, nil
+		}, NodeConfig{})
+
+		w := mustNew(t, []Edge{
+			{From: Start, To: ask},
+			{From: ask, To: downstream},
+		})
+
+		// First run pauses for human approval.
+		initialEvents := drain(t, w.Run(newSeededMockCtx(t)))
+		if _, reqCount := findRequestedInputEvent(initialEvents); reqCount != 1 {
+			t.Fatalf("initial run RequestedInput count = %d, want 1", reqCount)
+		}
+		if downstreamInput.Load() != nil {
+			t.Fatal("downstream ran before approval")
+		}
+
+		// Resume with the approval; attempt 1 fails transiently and attempt 2
+		// must still see the approval and complete cleanly.
+		state := NewRunState()
+		state.Nodes["ask"] = &NodeState{
+			Status:     NodeWaiting,
+			Interrupts: []string{"approval"},
+		}
+		resumedEvents := drain(t, w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+			"approval": "approved",
+		}))
+
+		if _, reqCount := findRequestedInputEvent(resumedEvents); reqCount != 0 {
+			t.Fatalf("resumed run re-emitted %d RequestedInput event(s); retry dropped resumed input", reqCount)
+		}
+		if got := resumeAttempts.Load(); got != 2 {
+			t.Errorf("resume attempts = %d, want 2", got)
+		}
+		if got, want := downstreamInput.Load(), "done:approved"; got != want {
+			t.Errorf("downstream input = %v, want %q", got, want)
+		}
+		if got := state.Nodes["ask"].Status; got != NodeCompleted {
+			t.Errorf("ask status = %v, want NodeCompleted", got)
+		}
+		if len(state.Nodes["ask"].ResumedInputs) != 0 {
+			t.Errorf("ask ResumedInputs after completion = %v, want empty", state.Nodes["ask"].ResumedInputs)
+		}
+	})
+
+	t.Run("accumulated resumed inputs survive multiple retries", func(t *testing.T) {
+		var attempts atomic.Int32
+
+		node := NewFunctionNode("multi", func(ctx agent.Context, _ any) (string, error) {
+			step1, ok1 := ctx.ResumedInput("step1")
+			step2, ok2 := ctx.ResumedInput("step2")
+			if !ok1 || !ok2 {
+				return "", fmt.Errorf("missing resumed inputs on attempt %d: step1=(%v,%v), step2=(%v,%v)",
+					attempts.Load()+1, step1, ok1, step2, ok2)
+			}
+			if attempts.Add(1) < 3 {
+				return "", errors.New("transient failure")
+			}
+			return fmt.Sprintf("%v+%v", step1, step2), nil
+		}, NodeConfig{
+			RerunOnResume: new(true),
+			RetryConfig: &RetryConfig{
+				MaxAttempts:   3,
+				InitialDelay:  1 * time.Millisecond,
+				BackoffFactor: 1.0,
+				Jitter:        0.0,
+				ShouldRetry:   func(error) bool { return true },
+			},
+		})
+
+		w := mustNew(t, []Edge{{From: Start, To: node}})
+		state := NewRunState()
+		state.Nodes["multi"] = &NodeState{
+			Status:        NodeWaiting,
+			Interrupts:    []string{"step2"},
+			ResumedInputs: map[string]any{"step1": "first"},
+		}
+
+		resumedEvents := drain(t, w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+			"step2": "second",
+		}))
+
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		var gotOutput any
+		for _, ev := range resumedEvents {
+			if ev != nil && ev.Output != nil {
+				gotOutput = ev.Output
+			}
+		}
+		if want := "first+second"; gotOutput != want {
+			t.Errorf("output = %v, want %q", gotOutput, want)
+		}
+	})
+}
