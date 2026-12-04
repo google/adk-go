@@ -57,6 +57,10 @@ type RunConfig struct {
 	// agent it runs, so one budget covers the whole invocation rather than one
 	// budget per agent.
 	llmCalls atomic.Int64
+
+	// store holds the values agent calls of this invocation share; see
+	// invocation_store.go.
+	store invocationStore
 }
 
 func ToContext(ctx context.Context, cfg *RunConfig) context.Context {

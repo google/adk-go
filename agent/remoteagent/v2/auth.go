@@ -33,6 +33,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/auth"
 	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/internal/credredirect"
 	"google.golang.org/adk/v2/internal/googlemtls"
 	"google.golang.org/adk/v2/session"
@@ -135,6 +136,24 @@ func authSendContext(ctx agent.InvocationContext, cfg A2AConfig, client *http.Cl
 	values = iremoteagent.WithCardFetchClient(values, client)
 	return authContext{InvocationContext: ctx, ctx: values}
 }
+
+// sendContext is authSendContext for one call of a, with the credential cell a
+// keeps in the invocation's store instead of a fresh one, so every call a
+// makes in one invocation resolves the credential once. The cell is keyed by a,
+// so two remote agents never share a credential. On a context without a run
+// configuration there is no store, and the cell belongs to this call alone.
+func (a *a2aAgent) sendContext(ctx agent.InvocationContext, cfg A2AConfig) context.Context {
+	sendCtx := authSendContext(ctx, cfg, a.cardClient)
+	if cfg.Auth == nil {
+		return sendCtx
+	}
+	cell, _ := runconfig.FromContext(ctx).LoadOrStoreInvocationValue(credentialStoreKey{agent: a}, &credentialCell{})
+	return authContext{InvocationContext: ctx, ctx: context.WithValue(sendCtx, credentialCellKey{}, cell)}
+}
+
+// credentialStoreKey keys the credential cell of one remote agent in the
+// invocation store.
+type credentialStoreKey struct{ agent *a2aAgent }
 
 // reattachInvocation re-wraps derived so it is still an
 // [agent.InvocationContext] when orig was one. Its caller is the cleanup, whose

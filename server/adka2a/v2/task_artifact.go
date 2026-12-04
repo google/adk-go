@@ -24,7 +24,7 @@ import (
 )
 
 type artifactMaker struct {
-	reqCtx                   *a2asrv.ExecutorContext
+	reqCtx                   a2a.TaskInfoProvider
 	lastAgentPartialArtifact map[string]a2a.ArtifactID
 }
 

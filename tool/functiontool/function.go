@@ -71,6 +71,13 @@ type Config struct {
 	// where ToolArgs is the input type of your go function
 	// Returning true means confirmation is required.
 	RequireConfirmationProvider any
+
+	// CustomMetadata is free-form metadata for the tool's host, returned by
+	// the tool's CustomMetadata method (see [tool.CustomMetadataProvider]).
+	// The A2A agent card reads its "security" key as the skill security of
+	// the tool. The tool does not copy the map, so it must not be modified
+	// after the tool is first used. Nil means no metadata.
+	CustomMetadata map[string]any
 }
 
 // Func represents a Go function that can be wrapped in a tool.
@@ -155,6 +162,12 @@ func (f *functionTool[TArgs, TResults]) Name() string {
 // IsLongRunning implements tool.Tool.
 func (f *functionTool[TArgs, TResults]) IsLongRunning() bool {
 	return f.cfg.IsLongRunning
+}
+
+// CustomMetadata implements tool.CustomMetadataProvider. It returns the map
+// of Config.CustomMetadata itself, not a copy.
+func (f *functionTool[TArgs, TResults]) CustomMetadata() map[string]any {
+	return f.cfg.CustomMetadata
 }
 
 // ProcessRequest packs the function tool's declaration into the LLM request.

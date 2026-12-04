@@ -108,17 +108,7 @@ func TestToSessionEvent(t *testing.T) {
 				ContextID: contextID,
 				Parts:     a2a.ContentParts{},
 			},
-			want: &session.Event{
-				LLMResponse: model.LLMResponse{
-					CustomMetadata: map[string]any{
-						customMetaTaskIDKey:    string(taskID),
-						customMetaContextIDKey: contextID,
-					},
-					TurnComplete: true,
-				},
-				Author: agentName,
-				Branch: branch,
-			},
+			want: nil,
 		},
 		{
 			name: "task",
@@ -126,7 +116,7 @@ func TestToSessionEvent(t *testing.T) {
 				ID:        taskID,
 				ContextID: contextID,
 				Artifacts: []*a2a.Artifact{
-					{ // long running key is ignored for non-input-required states
+					{
 						ID: a2a.NewArtifactID(),
 						Parts: a2a.ContentParts{
 							func() *a2a.Part {
@@ -162,7 +152,6 @@ func TestToSessionEvent(t *testing.T) {
 						},
 						{Text: "foo"},
 						{Text: "bar"},
-						{Text: "done"},
 					}, genai.RoleModel),
 					UsageMetadata:     &genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 12, ThoughtsTokenCount: 42},
 					GroundingMetadata: &genai.GroundingMetadata{SourceFlaggingUris: []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "id1"}}},
@@ -173,9 +162,10 @@ func TestToSessionEvent(t *testing.T) {
 					},
 					TurnComplete: true,
 				},
-				Author:  agentName,
-				Branch:  branch,
-				Actions: session.EventActions{Escalate: true, SkipSummarization: true},
+				LongRunningToolIDs: []string{"get_weather"},
+				Author:             agentName,
+				Branch:             branch,
+				Actions:            session.EventActions{Escalate: true, SkipSummarization: true},
 			},
 		},
 		{
@@ -688,11 +678,11 @@ func TestToSessionEventWithParts_NilResultFiltered(t *testing.T) {
 	keepPart := a2a.NewTextPart("KEEP")
 	dropPart := a2a.NewTextPart("DROP")
 
-	filterConverter := func(ctx context.Context, ev a2a.Event, p *a2a.Part) (*genai.Part, error) {
+	filterConverter := func(ctx context.Context, ev a2a.Event, p *a2a.Part) ([]*genai.Part, error) {
 		if p.Text() == "DROP" {
 			return nil, nil
 		}
-		return ToGenAIPart(p)
+		return ToGenAIParts([]*a2a.Part{p})
 	}
 
 	testCases := []struct {
@@ -833,11 +823,10 @@ func TestToSessionEvent_EmptyTextPart(t *testing.T) {
 // SkipSummarization those function call and response parts make
 // IsFinalResponse report false: the event is still emitted, but an LLM parent
 // calls its model again after the remote reply, and a workflow agent node
-// wrapping the remote agent gets no output. adk-python sets
-// skip_summarization for the same three states with parts
-// (to_adk_event.py, convert_a2a_task_to_event). Rejected and auth-required
-// tasks are not final here, as in Python, although a2a-go counts rejected as
-// terminal.
+// wrapping the remote agent gets no output. Rejected and working tasks are not
+// final here, although a2a-go counts rejected as terminal. An auth-required
+// task is final because the artifact's text becomes the synthetic required-auth
+// function call, whose id is a long-running tool id.
 func TestToSessionEvent_finalResponseByTaskState(t *testing.T) {
 	t.Parallel()
 	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
@@ -860,7 +849,7 @@ func TestToSessionEvent_finalResponseByTaskState(t *testing.T) {
 		{state: a2a.TaskStateFailed, wantFinal: true},
 		{state: a2a.TaskStateCanceled, wantFinal: true},
 		{state: a2a.TaskStateRejected, wantFinal: false},
-		{state: a2a.TaskStateAuthRequired, wantFinal: false},
+		{state: a2a.TaskStateAuthRequired, wantFinal: true},
 		{state: a2a.TaskStateWorking, wantFinal: false},
 	}
 	for _, tc := range tests {

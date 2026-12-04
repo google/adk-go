@@ -82,3 +82,36 @@ func ExampleNew_provider() {
 	// example_tool
 	// What is the capital of France?
 }
+
+// FixedExamples reads the examples of an example tool made with a fixed list,
+// for example to show them outside the model request. An example tool with a
+// Provider has no fixed list: FixedExamples reports false for it, and
+// IsExampleTool still recognizes it.
+func ExampleFixedExamples() {
+	fixed, err := exampletool.New(exampletool.ExampleToolConfig{
+		Examples: []*exampletool.Example{
+			{Input: genai.NewContentFromText("Where is order 4417?", genai.RoleUser)},
+			{Input: genai.NewContentFromText("I want a refund.", genai.RoleUser)},
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	examples, ok := exampletool.FixedExamples(fixed)
+	fmt.Println(ok, len(examples))
+	for _, ex := range examples {
+		fmt.Println(ex.Input.Parts[0].Text)
+	}
+
+	dynamic, err := exampletool.New(exampletool.ExampleToolConfig{Provider: &keywordProvider{}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	_, ok = exampletool.FixedExamples(dynamic)
+	fmt.Println(ok, exampletool.IsExampleTool(dynamic))
+	// Output:
+	// true 2
+	// Where is order 4417?
+	// I want a refund.
+	// false true
+}

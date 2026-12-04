@@ -24,6 +24,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/log"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
@@ -32,17 +33,26 @@ type inputRequiredProcessor struct {
 	reqCtx        *a2asrv.ExecutorContext
 	event         *a2a.TaskStatusUpdateEvent
 	partConverter GenAIPartConverter
-	// handles possible duplication in partial and non-partial events
+	// addedParts holds the recorded parts; a part that a later event repeats is recorded once.
 	addedParts []*genai.Part
+	// callIDs holds the ids of the long-running function calls collected so far, so that their responses are
+	// recognized whatever the part converter makes of the calls.
+	callIDs map[string]struct{}
 }
 
 func newInputRequiredProcessor(reqCtx *a2asrv.ExecutorContext, partConverter GenAIPartConverter) *inputRequiredProcessor {
-	return &inputRequiredProcessor{reqCtx: reqCtx, partConverter: partConverter}
+	return &inputRequiredProcessor{
+		reqCtx:        reqCtx,
+		partConverter: partConverter,
+		callIDs:       map[string]struct{}{},
+	}
 }
 
 // process handles long-running function tool calls by accumulating them for the final task status update.
 // If a part was incorporated into the final task status update the original event is modified to not include it,
 // so that parts are not duplicated in the response.
+// Only a non-partial event's calls and responses are recorded. A partial event's long-running parts are removed
+// from it and not recorded: a call that no non-partial event carries does not make the task input-required.
 func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Event) (*session.Event, error) {
 	resp := event.LLMResponse
 	if resp.Content == nil {
@@ -56,12 +66,18 @@ func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Eve
 		callID := ""
 		if part.FunctionCall != nil && slices.Contains(event.LongRunningToolIDs, part.FunctionCall.ID) {
 			callID = part.FunctionCall.ID
+			if callID != "" && !event.Partial {
+				p.callIDs[callID] = struct{}{}
+			}
 		}
-		if p.isLongRunningResponse(event, part) {
+		if p.isLongRunningResponse(part) {
 			callID = part.FunctionResponse.ID
 		}
 		if callID == "" {
 			remainingParts = append(remainingParts, part)
+			continue
+		}
+		if event.Partial {
 			continue
 		}
 		added := slices.ContainsFunc(p.addedParts, func(p *genai.Part) bool {
@@ -84,12 +100,18 @@ func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Eve
 			return nil, fmt.Errorf("failed to convert input required parts to A2A parts: %w", err)
 		}
 
-		if p.event != nil {
+		markLongRunning(a2aParts)
+
+		switch {
+		case len(a2aParts) == 0:
+		case p.event != nil:
 			p.event.Status.Message.Parts = append(p.event.Status.Message.Parts, a2aParts...)
-		} else {
+		default:
+			// input-required also for a credential request: the a2a-go v2 server ends an execution only at a
+			// terminal or input-required event (a2aevent.IsFinal), so an auth-required final would leave it open.
+			// The v0.3 executor of package server/adka2a reports a credential request as auth-required.
 			msg := a2a.NewMessage(a2a.MessageRoleAgent, a2aParts...)
-			ev := a2a.NewStatusUpdateEvent(p.reqCtx, a2a.TaskStateInputRequired, msg)
-			p.event = ev
+			p.event = a2a.NewStatusUpdateEvent(p.reqCtx, a2a.TaskStateInputRequired, msg)
 		}
 	}
 
@@ -105,75 +127,109 @@ func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Eve
 	return &modifiedEvent, nil
 }
 
+// markLongRunning sets adk_is_long_running on every function-call data part of parts, whichever part converter
+// produced it.
+func markLongRunning(parts []*a2a.Part) {
+	for _, part := range parts {
+		if _, ok := functionCallData(part); ok {
+			part.SetMeta(a2aDataPartMetaLongRunningKey, true)
+		}
+	}
+}
+
+// markLongRunningByID sets adk_is_long_running on every function-call data part of parts whose data id is
+// a string in ids.
+func markLongRunningByID(parts []*a2a.Part, ids []string) {
+	for _, part := range parts {
+		data, ok := functionCallData(part)
+		if !ok {
+			continue
+		}
+		if id, ok := data["id"].(string); ok && slices.Contains(ids, id) {
+			part.SetMeta(a2aDataPartMetaLongRunningKey, true)
+		}
+	}
+}
+
+// functionCallData returns the data of part and true when part is a function-call data part with a map
+// payload.
+func functionCallData(part *a2a.Part) (map[string]any, bool) {
+	if part.Meta()[a2aDataPartMetaTypeKey] != a2aDataPartTypeFunctionCall {
+		return nil, false
+	}
+	data, ok := part.Data().(map[string]any)
+	return data, ok
+}
+
+// droppedAll reports whether long-running parts were collected and every one of them converted to no A2A part.
+func (p *inputRequiredProcessor) droppedAll() bool {
+	return len(p.addedParts) > 0 && p.event == nil
+}
+
 func (p *inputRequiredProcessor) convertParts(ctx context.Context, event *session.Event, parts []*genai.Part, longRunningCallIDs []string) ([]*a2a.Part, error) {
 	if p.partConverter == nil {
 		return ToA2AParts(parts, longRunningCallIDs)
 	}
-	converted := make([]*a2a.Part, 0, len(parts))
-	for _, part := range parts {
-		cp, err := p.partConverter(ctx, event, part)
+	result := make([]*a2a.Part, 0, len(parts))
+	for i, part := range parts {
+		converted, err := p.partConverter(ctx, event, part)
 		if err != nil {
 			return nil, err
 		}
-		if cp == nil {
-			continue
+		if result, err = converters.AppendConverted(result, converted); err != nil {
+			return nil, fmt.Errorf("part %d: %w", i, err)
 		}
-		converted = append(converted, cp)
 	}
-	return converted, nil
+	return result, nil
 }
 
-func (p *inputRequiredProcessor) isLongRunningResponse(event *session.Event, part *genai.Part) bool {
+func (p *inputRequiredProcessor) isLongRunningResponse(part *genai.Part) bool {
 	if part.FunctionResponse == nil {
 		return false
 	}
 	id := part.FunctionResponse.ID
-	if slices.Contains(event.LongRunningToolIDs, id) {
-		return true
-	}
-	if p.event == nil {
+	if id == "" {
 		return false
 	}
-	for _, part := range p.event.Status.Message.Parts {
-		if data, ok := part.Data().(map[string]any); ok {
-			if typeVal, ok := part.Meta()[a2aDataPartMetaTypeKey]; ok && typeVal == a2aDataPartTypeFunctionCall {
-				if callID, ok := data["id"].(string); ok && callID == id {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	_, ok := p.callIDs[id]
+	return ok
 }
 
 // HandleInputRequired checks if the input message contains responses to all function calls
-// that happened during the previous invocation and were recorded in the Task input-required state message.
-// If a non-nil event is returned the invoking code needs to use the event as the result of the execution
+// that happened during the previous invocation and were recorded in the status message of a Task
+// in the input-required or auth-required state.
+// If a non-nil event is returned the invoking code needs to use the event as the result of the execution.
+//
+// For such a task, when content lacks a function response for a pending call, it returns a status update in the
+// task's own state whose parts are the pending parts and one text part naming the first call without a response.
+// It returns nil when every pending call is answered or the task is in another state, and an error when the status
+// message cannot be parsed. content must not be nil.
+//
+// The pending calls are the function-call data parts of the status message marked adk_is_long_running, or every
+// function call of the message when none is marked.
 func HandleInputRequired(reqCtx *a2asrv.ExecutorContext, content *genai.Content) (*a2a.TaskStatusUpdateEvent, error) {
 	if reqCtx.StoredTask == nil {
 		return nil, nil
 	}
 	task, statusMsg := reqCtx.StoredTask, reqCtx.StoredTask.Status.Message
-	if task.Status.State != a2a.TaskStateInputRequired || statusMsg == nil {
+	state := task.Status.State
+	if (state != a2a.TaskStateInputRequired && state != a2a.TaskStateAuthRequired) || statusMsg == nil {
 		return nil, nil
 	}
 
-	taskParts, err := ToGenAIParts(statusMsg.Parts)
+	calls, err := pendingFunctionCalls(statusMsg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse task status message: %w", err)
+		return nil, err
 	}
 
-	for _, statusPart := range taskParts {
-		if statusPart.FunctionCall == nil {
-			continue
-		}
+	for _, call := range calls {
 		hasMatchingResponse := slices.ContainsFunc(content.Parts, func(p *genai.Part) bool {
-			return p.FunctionResponse != nil && p.FunctionResponse.ID == statusPart.FunctionCall.ID
+			return p.FunctionResponse != nil && p.FunctionResponse.ID == call.ID
 		})
 		if !hasMatchingResponse {
-			parts := makeInputMissingErrorMessage(statusMsg.Parts, statusPart.FunctionCall.ID)
+			parts := makeInputMissingErrorMessage(statusMsg.Parts, call.ID)
 			msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx.StoredTask, parts...)
-			event := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateInputRequired, msg)
+			event := a2a.NewStatusUpdateEvent(reqCtx, state, msg)
 			return event, nil
 		}
 	}
@@ -226,20 +282,41 @@ func getSubagentTasksToCancel(ctx context.Context, status a2a.TaskStatus, sessio
 
 func getPendingLongRunningCallIDs(status a2a.TaskStatus) ([]string, error) {
 	statusMsg := status.Message
-	if status.State != a2a.TaskStateInputRequired || statusMsg == nil {
+	if (status.State != a2a.TaskStateInputRequired && status.State != a2a.TaskStateAuthRequired) || statusMsg == nil {
 		return nil, nil
 	}
-	taskParts, err := ToGenAIParts(statusMsg.Parts)
+	calls, err := pendingFunctionCalls(statusMsg)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse task status message: %w", err)
+		return nil, err
 	}
-	var callIDs []string
-	for _, statusPart := range taskParts {
-		if statusPart.FunctionCall != nil {
-			callIDs = append(callIDs, statusPart.FunctionCall.ID)
-		}
+	callIDs := make([]string, 0, len(calls))
+	for _, call := range calls {
+		callIDs = append(callIDs, call.ID)
 	}
 	return callIDs, nil
+}
+
+// pendingFunctionCalls returns the function calls of msg that a continuation must answer: the function-call
+// data parts marked adk_is_long_running when msg marks at least one, and every function call otherwise.
+func pendingFunctionCalls(msg *a2a.Message) ([]*genai.FunctionCall, error) {
+	var all, marked []*genai.FunctionCall
+	for i, part := range msg.Parts {
+		converted, err := ToGenAIPart(part)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse task status message: part %d: %w", i, err)
+		}
+		if converted == nil || converted.FunctionCall == nil {
+			continue
+		}
+		all = append(all, converted.FunctionCall)
+		if part.Meta()[a2aDataPartMetaLongRunningKey] == true {
+			marked = append(marked, converted.FunctionCall)
+		}
+	}
+	if len(marked) > 0 {
+		return marked, nil
+	}
+	return all, nil
 }
 
 func makeInputMissingErrorMessage(inputRequiredParts []*a2a.Part, callID string) []*a2a.Part {

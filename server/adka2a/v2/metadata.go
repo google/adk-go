@@ -21,8 +21,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/converters"
-	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -52,23 +52,37 @@ func ToADKMetaKey(key string) string {
 }
 
 type invocationMeta struct {
-	userID    string
-	sessionID string
-	agentName string
-	reqCtx    *a2asrv.ExecutorContext
-	eventMeta map[string]any
+	appName         string
+	userID          string
+	sessionID       string
+	agentName       string
+	artifactService artifact.Service
+	reqCtx          *a2asrv.ExecutorContext
+	eventMeta       map[string]any
 }
 
+// toInvocationMeta returns the invocation metadata of a run under the default user and session ids.
 func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.ExecutorContext) invocationMeta {
-	userID, sessionID := "A2A_USER_"+reqCtx.ContextID, reqCtx.ContextID
+	userID, sessionID := defaultRunIDs(ctx, reqCtx)
+	return newInvocationMeta(config, reqCtx, userID, sessionID)
+}
+
+// defaultRunIDs returns the user and session ids of the default request conversion: the session id is the
+// context id, and the user id is the name of the authenticated caller, else "A2A_USER_" followed by the
+// context id.
+func defaultRunIDs(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (userID, sessionID string) {
+	userID, sessionID = "A2A_USER_"+reqCtx.ContextID, reqCtx.ContextID
 
 	// a2a sdk attaches authn info to the call context, use it when provided
 	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		if callCtx.User != nil && callCtx.User.Name != "" {
+		if callCtx.User != nil && callCtx.User.Authenticated && callCtx.User.Name != "" {
 			userID = callCtx.User.Name
 		}
 	}
+	return userID, sessionID
+}
 
+func newInvocationMeta(config RunnerConfig, reqCtx *a2asrv.ExecutorContext, userID, sessionID string) invocationMeta {
 	meta := map[string]any{
 		ToA2AMetaKey("app_name"):   config.AppName,
 		ToA2AMetaKey("user_id"):    userID,
@@ -76,12 +90,27 @@ func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.E
 	}
 
 	return invocationMeta{
-		userID:    userID,
-		sessionID: sessionID,
-		agentName: config.Agent.Name(),
-		eventMeta: meta,
-		reqCtx:    reqCtx,
+		appName:         config.AppName,
+		userID:          userID,
+		sessionID:       sessionID,
+		agentName:       config.Agent.Name(),
+		artifactService: config.ArtifactService,
+		eventMeta:       meta,
+		reqCtx:          reqCtx,
 	}
+}
+
+// mergeMeta returns a new map holding the entries of base and then those of overlay, so overlay wins on a
+// shared key. It never writes base or overlay, whose maps can be shared with other events. It returns nil
+// when both are empty.
+func mergeMeta(base, overlay map[string]any) map[string]any {
+	if len(base) == 0 && len(overlay) == 0 {
+		return nil
+	}
+	result := make(map[string]any, len(base)+len(overlay))
+	maps.Copy(result, base)
+	maps.Copy(result, overlay)
+	return result
 }
 
 func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
@@ -107,8 +136,8 @@ func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, err
 	if err := addMeta(result, metadataUsageKey, event.UsageMetadata); err != nil {
 		return nil, err
 	}
-	if event.CustomMetadata != nil {
-		result[metadataCustomMetaKey] = event.CustomMetadata
+	if custom := withoutInternalCustomMetadata(event.CustomMetadata); custom != nil {
+		result[metadataCustomMetaKey] = custom
 	}
 	if event.LLMResponse.ErrorCode != "" {
 		result[metadataErrorCodeKey] = event.LLMResponse.ErrorCode
@@ -133,41 +162,27 @@ func setActionsMeta(meta map[string]any, actions session.EventActions) map[strin
 	return meta
 }
 
+// processA2AMeta sets the event's peer actions, GenAI fields and custom
+// metadata from the metadata of a2aEvent itself, which is the lowest-priority
+// source of a converted event. The peer actions come from that map alone, so
+// that the caller can apply the actions of the artifact, message or status
+// message over them field by field. For the GenAI fields and custom metadata
+// of an artifact update, the artifact's metadata keys win over the update's.
+// The A2A task and context ids are added to the custom metadata last. It sets
+// event.Actions to the peer actions alone, discarding any other action. It
+// never writes to a map of a2aEvent, drops invalid values, and returns nil.
 func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
-	taskInfo, meta := a2aEvent.TaskInfo(), a2aEvent.Meta()
-
-	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && len(au.Artifact.Metadata) > 0 {
-		if meta == nil {
-			meta = make(map[string]any)
-		}
-		maps.Copy(meta, au.Artifact.Metadata)
+	meta := a2aEvent.Meta()
+	var actions session.EventActions
+	readPeerActions(meta).apply(&actions)
+	event.Actions = actions
+	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && au.Artifact != nil && len(au.Artifact.Metadata) > 0 {
+		merged := make(map[string]any, len(meta)+len(au.Artifact.Metadata))
+		maps.Copy(merged, meta)
+		maps.Copy(merged, au.Artifact.Metadata)
+		meta = merged
 	}
-
-	if err := processMeta(metadataCitationKey, meta, &event.CitationMetadata); err != nil {
-		return err
-	}
-	if err := processMeta(metadataGroundingKey, meta, &event.GroundingMetadata); err != nil {
-		return err
-	}
-	if err := processMeta(metadataUsageKey, meta, &event.UsageMetadata); err != nil {
-		return err
-	}
-
-	event.CustomMetadata = ToCustomMetadata(taskInfo.TaskID, taskInfo.ContextID)
-	if um, ok := meta[metadataCustomMetaKey].(map[string]any); ok {
-		if event.CustomMetadata == nil {
-			event.CustomMetadata = make(map[string]any)
-		}
-		maps.Copy(event.CustomMetadata, um)
-		// BeforeRun origin is local to the runner that created the event.
-		delete(event.CustomMetadata, plugininternal.BeforeRunReplyKey)
-	}
-
-	if ec, ok := meta[metadataErrorCodeKey].(string); ok {
-		event.LLMResponse.ErrorCode = ec
-	}
-
-	event.Actions = toEventActions(a2aEvent.Meta())
+	applyPeerFields(event, readGenAIFields(meta), a2aEvent.TaskInfo())
 	return nil
 }
 
@@ -199,16 +214,5 @@ func addMeta(result map[string]any, key string, data any) error {
 	}
 
 	result[key] = v
-	return nil
-}
-
-func processMeta[T any](key string, meta map[string]any, target **T) error {
-	if m, ok := meta[key].(map[string]any); ok {
-		converted, err := converters.FromMapStructure[T](m)
-		if err != nil {
-			return err
-		}
-		*target = converted
-	}
 	return nil
 }

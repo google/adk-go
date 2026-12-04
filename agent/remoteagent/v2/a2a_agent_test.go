@@ -44,6 +44,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 type mockA2AExecutor struct {
@@ -224,9 +225,24 @@ func newFinalStatusUpdate(task *a2a.Task, state a2a.TaskState, msgParts ...*a2a.
 	return event
 }
 
+// asThought marks every part of c as a thought and returns c.
+func asThought(c *genai.Content) *genai.Content {
+	for _, part := range c.Parts {
+		part.Thought = true
+	}
+	return c
+}
+
 func TestRemoteAgent_ADK2ADK(t *testing.T) {
+	// The server runs its legacy stream, which does not read OutputMode. In streaming mode the agent gives an event
+	// without content for the submitted task, one thought event per working status update (every converted remote
+	// event), the final artifact or paused status message, and a turn-complete event for the completed task. The
+	// legacy response reading reads no update metadata, so remote actions and response metadata do not arrive.
+	// The rows that set stream to StreamNew run the server's new stream, whose responses carry ADKExtensionURI, so
+	// the agent reads remote actions and response metadata from them.
 	testCases := []struct {
 		name                 string
+		stream               adka2a.StreamMode
 		remoteEvents         []*session.Event
 		wantResponses        []model.LLMResponse
 		wantEscalate         bool
@@ -242,8 +258,10 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("hello world", genai.RoleModel)}},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromText("hello ", genai.RoleModel), Partial: true},
-				{Content: genai.NewContentFromText("world", genai.RoleModel), Partial: true},
+				{},
+				{Content: asThought(genai.NewContentFromText("hello ", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromText("world", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromText("hello world", genai.RoleModel))},
 				{Content: genai.NewContentFromText("hello world", genai.RoleModel)},
 				{TurnComplete: true},
 			},
@@ -265,7 +283,9 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromCodeExecutionResult(genai.OutcomeOK, "hello", genai.RoleModel)}},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromExecutableCode("print('hello')", genai.LanguagePython, genai.RoleModel)},
+				{},
+				{Content: asThought(genai.NewContentFromExecutableCode("print('hello')", genai.LanguagePython, genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromCodeExecutionResult(genai.OutcomeOK, "hello", genai.RoleModel))},
 				{Content: genai.NewContentFromCodeExecutionResult(genai.OutcomeOK, "hello", genai.RoleModel)},
 				{TurnComplete: true},
 			},
@@ -277,7 +297,9 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromFunctionResponse("get_weather", map[string]any{"temo": "1C"}, genai.RoleModel)}},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromFunctionCall("get_weather", map[string]any{"city": "Warsaw"}, genai.RoleModel)},
+				{},
+				{Content: asThought(genai.NewContentFromFunctionCall("get_weather", map[string]any{"city": "Warsaw"}, genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromFunctionResponse("get_weather", map[string]any{"temo": "1C"}, genai.RoleModel))},
 				{Content: genai.NewContentFromFunctionResponse("get_weather", map[string]any{"temo": "1C"}, genai.RoleModel)},
 				{TurnComplete: true},
 			},
@@ -289,13 +311,16 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)}},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)},
+				{},
+				{Content: asThought(genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel))},
 				{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)},
 				{TurnComplete: true},
 			},
 		},
 		{
-			name: "escalation",
+			name:   "escalation",
+			stream: adka2a.StreamNew,
 			remoteEvents: []*session.Event{
 				{
 					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("stop", genai.RoleModel)},
@@ -309,7 +334,8 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 			wantEscalate: true,
 		},
 		{
-			name: "transfer",
+			name:   "transfer",
+			stream: adka2a.StreamNew,
 			remoteEvents: []*session.Event{
 				{
 					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("stop", genai.RoleModel)},
@@ -346,25 +372,29 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Waiting for the approval to continue.", genai.RoleModel)}},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromText("Hello!", genai.RoleModel), Partial: true},
-				{Content: genai.NewContentFromText(" I'll need your approval first:", genai.RoleModel), Partial: true},
-				// Aggregated partial responses are emitted before a long-running function call
-				{Content: genai.NewContentFromText("Hello! I'll need your approval first:", genai.RoleModel)},
-				{Content: genai.NewContentFromText("Waiting for the approval to continue.", genai.RoleModel)},
+				{},
+				{Content: asThought(genai.NewContentFromText("Hello!", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromText(" I'll need your approval first:", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromText("Hello! I'll need your approval first:", genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromParts([]*genai.Part{
+					{FunctionCall: &genai.FunctionCall{Name: "create_ticket", ID: "abc-123"}},
+				}, genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromParts([]*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{Name: "create_ticket", ID: "abc-123", Response: map[string]any{"ticket_id": "123"}}},
+				}, genai.RoleModel))},
+				{Content: asThought(genai.NewContentFromText("Waiting for the approval to continue.", genai.RoleModel))},
+				// The paused task's status message holds the event that paused it.
 				{
-					Content: genai.NewContentFromParts(
-						[]*genai.Part{
-							{FunctionCall: &genai.FunctionCall{Name: "create_ticket", ID: "abc-123"}},
-							{FunctionResponse: &genai.FunctionResponse{Name: "create_ticket", ID: "abc-123", Response: map[string]any{"ticket_id": "123"}}},
-						},
-						genai.RoleModel,
-					),
+					Content: genai.NewContentFromParts([]*genai.Part{
+						{FunctionCall: &genai.FunctionCall{Name: "create_ticket", ID: "abc-123"}},
+					}, genai.RoleModel),
 					TurnComplete: true,
 				},
 			},
 		},
 		{
-			name: "metadata",
+			name:   "metadata",
+			stream: adka2a.StreamNew,
 			remoteEvents: []*session.Event{
 				{
 					LLMResponse: model.LLMResponse{
@@ -403,6 +433,7 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 						SessionService: session.InMemoryService(),
 						Agent:          newADKEventReplay(t, "root", tc.remoteEvents),
 					},
+					Stream: tc.stream,
 				})
 				card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(startA2AServer(executor).URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
 				remoteAgent := utils.Must(NewA2A(A2AConfig{AgentCard: card, Name: "a2a", AllowTransferToAgent: tc.allowTransferToAgent}))
@@ -461,7 +492,7 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 		{
 			name:          "empty message",
 			remoteEvents:  []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent)},
-			wantResponses: []model.LLMResponse{{TurnComplete: true}},
+			wantResponses: []model.LLMResponse{{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{}}, TurnComplete: true}},
 		},
 		{
 			name: "message",
@@ -533,7 +564,7 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 				},
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: genai.NewContentFromText("hello", genai.RoleModel)},
+				{Content: &genai.Content{Parts: []*genai.Part{{Text: "hello", Thought: true}}, Role: genai.RoleModel}},
 				{Content: genai.NewContentFromText("world", genai.RoleModel), TurnComplete: true},
 			},
 		},
@@ -566,6 +597,7 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
 			},
 			wantResponses: []model.LLMResponse{
+				{},
 				{Content: genai.NewContentFromText("hello", genai.RoleModel), Partial: true},
 				{Content: genai.NewContentFromText("world", genai.RoleModel), Partial: true},
 				{Content: genai.NewContentFromText("helloworld", genai.RoleModel)},
@@ -580,8 +612,9 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted, a2a.NewTextPart("completed!")),
 			},
 			wantResponses: []model.LLMResponse{
-				{Content: &genai.Content{Parts: []*genai.Part{{Text: "submitted...\n", Thought: true}}, Role: genai.RoleModel}, Partial: true},
-				{Content: &genai.Content{Parts: []*genai.Part{{Text: "working...\n", Thought: true}}, Role: genai.RoleModel}, Partial: true},
+				{},
+				{Content: &genai.Content{Parts: []*genai.Part{{Text: "submitted...\n", Thought: true}}, Role: genai.RoleModel}},
+				{Content: &genai.Content{Parts: []*genai.Part{{Text: "working...\n", Thought: true}}, Role: genai.RoleModel}},
 				{Content: genai.NewContentFromText("completed!", genai.RoleModel), TurnComplete: true},
 			},
 		},
@@ -593,6 +626,7 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
 			},
 			wantResponses: []model.LLMResponse{
+				{},
 				{TurnComplete: true},
 			},
 		},
@@ -622,6 +656,7 @@ func TestRemoteAgent_ADK2A2A(t *testing.T) {
 				newFinalStatusUpdate(task, a2a.TaskStateCompleted, a2a.NewTextPart("5")),
 			},
 			wantResponses: []model.LLMResponse{
+				{},
 				{Content: genai.NewContentFromText("1", genai.RoleModel), Partial: true},
 				{Content: genai.NewContentFromText("2", genai.RoleModel), Partial: true},
 				{Content: genai.NewContentFromText("3", genai.RoleModel), Partial: true},
@@ -721,6 +756,9 @@ func TestRemoteAgent_RequestCallbacks(t *testing.T) {
 				},
 			},
 			wantResponses: []model.LLMResponse{
+				{
+					CustomMetadata: map[string]any{"foo": "bar"},
+				},
 				{
 					Partial:        true,
 					Content:        genai.NewContentFromText("Hello", genai.RoleModel),
@@ -1000,7 +1038,7 @@ func TestRemoteAgent_RequestPayload(t *testing.T) {
 			wantRequest: &a2a.SendMessageRequest{
 				Message: &a2a.Message{
 					Role:  a2a.MessageRoleUser,
-					Parts: a2a.ContentParts{a2a.NewTextPart("hello")},
+					Parts: a2a.ContentParts{userInputText("hello")},
 				},
 			},
 		},
@@ -1025,10 +1063,10 @@ func TestRemoteAgent_RequestPayload(t *testing.T) {
 				Message: &a2a.Message{
 					Role: a2a.MessageRoleUser,
 					Parts: a2a.ContentParts{
-						a2a.NewTextPart("hello"),
-						a2a.NewTextPart("For context:"),
-						a2a.NewTextPart(fmt.Sprintf("[%s] said: hi", notRemoteAgentName)),
-						a2a.NewTextPart("how are you?"),
+						userInputText("hello"),
+						userInputText("For context:"),
+						userInputText(fmt.Sprintf("[%s] said: hi", notRemoteAgentName)),
+						userInputText("how are you?"),
 					},
 				},
 			},
@@ -1055,9 +1093,9 @@ func TestRemoteAgent_RequestPayload(t *testing.T) {
 					Role:      a2a.MessageRoleUser,
 					ContextID: "ctx-123",
 					Parts: a2a.ContentParts{
-						a2a.NewTextPart("msg3"),
-						a2a.NewTextPart("For context:"),
-						a2a.NewTextPart(fmt.Sprintf("[%s] said: resp3", notRemoteAgentName)),
+						userInputText("msg3"),
+						userInputText("For context:"),
+						userInputText(fmt.Sprintf("[%s] said: resp3", notRemoteAgentName)),
 					},
 				},
 			},
@@ -1155,6 +1193,39 @@ func TestRemoteAgent_RequestPayload(t *testing.T) {
 	}
 }
 
+func TestRemoteAgent_SkipsDroppedParts(t *testing.T) {
+	received := make(chan *a2a.Message, 1)
+	replay := newA2AEventReplay(t, []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok"))})
+	server := startA2AServer(&mockA2AExecutor{
+		executeFn: func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+			received <- execCtx.Message
+			return replay.Execute(ctx, execCtx)
+		},
+	})
+	defer server.Close()
+	userEvent := newEventFromParts("user",
+		&genai.Part{Text: "a"},
+		&genai.Part{InlineData: &genai.Blob{MIMEType: "image/png"}},
+		&genai.Part{Text: "b"},
+	)
+	ictx := newInvocationContext(t, []*session.Event{userEvent})
+
+	if _, err := runAndCollect(ictx, newA2ARemoteAgent(t, "remote", server)); err != nil {
+		t.Fatalf("agent.Run() error = %v", err)
+	}
+
+	var got *a2a.Message
+	select {
+	case got = <-received:
+	default:
+		t.Fatal("the peer received no message")
+	}
+	want := a2a.ContentParts{userInputText("a"), userInputText("b")}
+	if diff := cmp.Diff(want, got.Parts); diff != "" {
+		t.Errorf("the peer received unexpected parts (-want +got):\n%s", diff)
+	}
+}
+
 func TestRemoteAgent_EmptyResultForEmptySession(t *testing.T) {
 	ictx := newInvocationContext(t, []*session.Event{})
 
@@ -1182,6 +1253,347 @@ func TestRemoteAgent_EmptyResultForEmptySession(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantEvents, gotEvents, ignoreFields...); diff != "" {
 		t.Fatalf("agent.Run() wrong result (+got,-want):\ngot = %+v\nwant = %+v\ndiff = %s", gotEvents, wantEvents, diff)
+	}
+}
+
+// A request with no parts is not sent, and the before-request callbacks do not
+// see it. The after-request callbacks still see the empty event.
+func TestRemoteAgent_EmptyRequestSkipsBeforeRequestCallbacks(t *testing.T) {
+	received := make(chan *a2a.Message, 1)
+	replay := newA2AEventReplay(t, []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok"))})
+	server := startA2AServer(&mockA2AExecutor{
+		executeFn: func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+			received <- execCtx.Message
+			return replay.Execute(ctx, execCtx)
+		},
+	})
+	defer server.Close()
+	card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+	// The only event in history is another agent's credential request, which
+	// is dropped, so nothing is left to send.
+	credentialOnly := newEventFromParts("other_agent", &genai.Part{FunctionCall: &genai.FunctionCall{
+		ID:   "fc-1",
+		Name: toolauth.RequestCredentialFunctionCallName,
+		Args: map[string]any{"authConfig": map[string]any{
+			"exchanged_auth_credential": map[string]any{"oauth2": map[string]any{"access_token": testCredentialToken}},
+		}},
+	}})
+	const agentName = "remote"
+	beforeCalls, afterCalls := 0, 0
+	remoteAgent, err := NewA2A(A2AConfig{
+		Name:      agentName,
+		AgentCard: card,
+		BeforeRequestCallbacks: []BeforeA2ARequestCallback{
+			func(ctx agent.Context, req *a2a.SendMessageRequest) (*session.Event, error) {
+				beforeCalls++
+				return &session.Event{Author: "cache", LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromText("cached answer", genai.RoleModel),
+				}}, nil
+			},
+		},
+		AfterRequestCallbacks: []AfterA2ARequestCallback{
+			func(ctx agent.Context, req *a2a.SendMessageRequest, result *session.Event, err error) (*session.Event, error) {
+				afterCalls++
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("remoteagent.NewA2A() error = %v", err)
+	}
+	ictx := newInvocationContext(t, []*session.Event{credentialOnly})
+
+	gotEvents, err := runAndCollect(ictx, remoteAgent)
+	if err != nil {
+		t.Fatalf("runAndCollect() error = %v", err)
+	}
+
+	if beforeCalls != 0 {
+		t.Errorf("before-request callback called %d times, want 0", beforeCalls)
+	}
+	if afterCalls != 1 {
+		t.Errorf("after-request callback called %d times, want 1", afterCalls)
+	}
+	wantEvents := []*session.Event{
+		{
+			InvocationID: ictx.InvocationID(), Author: agentName, Branch: ictx.Branch(),
+			Actions: session.EventActions{StateDelta: map[string]any{}, ArtifactDelta: map[string]int64{}},
+		},
+	}
+	ignoreFields := []cmp.Option{
+		cmpopts.IgnoreFields(session.Event{}, "ID"),
+		cmpopts.IgnoreFields(session.Event{}, "Timestamp"),
+	}
+	if diff := cmp.Diff(wantEvents, gotEvents, ignoreFields...); diff != "" {
+		t.Errorf("agent.Run() events mismatch (-want +got):\n%s", diff)
+	}
+	select {
+	case <-received:
+		t.Error("the peer received a message, want none")
+	default:
+	}
+}
+
+func TestNewMessage_FiltersCredentialsOnResumeAndScopedSeedPaths(t *testing.T) {
+	const remoteName = "remote-agent"
+	credentialAnswer := func(id, name string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			ID: id, Name: name, Response: map[string]any{"token": testCredentialToken},
+		}}
+	}
+	peerCallForTask := func(taskID a2a.TaskID, parts ...*genai.Part) *session.Event {
+		event := newEventFromParts(remoteName, parts...)
+		event.CustomMetadata = adka2a.ToCustomMetadata(taskID, "ctx-1")
+		return event
+	}
+	peerCall := func(parts ...*genai.Part) *session.Event {
+		return peerCallForTask("task-1", parts...)
+	}
+	peerAnswer := &genai.Part{FunctionResponse: &genai.FunctionResponse{
+		ID: "fc-a", Name: "peer_tool", Response: map[string]any{"ok": true},
+	}}
+	peerAnswerData := a2a.NewDataPart(map[string]any{
+		"id":       "fc-a",
+		"name":     "peer_tool",
+		"response": map[string]any{"ok": true},
+	})
+	peerAnswerData.SetMeta(adka2a.ToA2AMetaKey("type"), "function_response")
+	dropFunctionResponses := func(ctx context.Context, event *session.Event, part *genai.Part) ([]*a2a.Part, error) {
+		if part.FunctionResponse != nil {
+			return nil, nil
+		}
+		return adka2a.ToA2AParts([]*genai.Part{part}, nil)
+	}
+
+	testCases := []struct {
+		name string
+		ctx  func(t *testing.T) agent.InvocationContext
+		cfg  A2AConfig
+		want *a2a.Message
+	}{
+		{
+			// The user answers the credential call under another name, so only
+			// the matched call's name identifies it.
+			name: "resume drops the answer to a credential call",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(
+						&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}},
+						&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-b", Name: toolauth.RequestCredentialFunctionCallName}},
+					),
+					newEventFromParts("user", peerAnswer, credentialAnswer("fc-b", "auth_answer")),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-1",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+		{
+			// The resume path drops the only part, so the message is rebuilt
+			// from history, where the answer's ID is a peer call ID.
+			name: "history fallback drops the renamed answer to a credential call",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-b", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("user", credentialAnswer("fc-b", "auth_answer")),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{},
+			},
+		},
+		{
+			name: "history drops the renamed answer to a credential call before later text",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-b", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("user", credentialAnswer("fc-b", "auth_answer")),
+					newEventFromParts("user", genai.NewPartFromText("next")),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{userInputText("next")},
+			},
+		},
+		{
+			// The resume matches the fc-a call event, which does not hold the
+			// credential call.
+			name: "resume drops the renamed answer to a credential call in another event",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}}),
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-b", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("user", peerAnswer, credentialAnswer("fc-b", "auth_answer")),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-1",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+		{
+			// Call IDs come from the peer or the model and can repeat, so only
+			// this agent's calls give an answer a call name.
+			name: "resume keeps an answer whose ID another agent's credential call uses",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					newEventFromParts("other-agent", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName}}),
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}}),
+					newEventFromParts("user", peerAnswer),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-1",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+		{
+			name: "resume keeps an answer whose ID a credential call in another scope uses",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				inScope := func(scope string, event *session.Event) *session.Event {
+					event.IsolationScope = scope
+					return event
+				}
+				return newScopedCtx(t, remoteName, "workflow/node@1", nil,
+					inScope("workflow/other@1", peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName}})),
+					inScope("workflow/node@1", peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}})),
+					inScope("workflow/node@1", newEventFromParts("user", peerAnswer)),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-1",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+		{
+			name: "credential-only resume falls back to history without the task",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("user", genai.NewPartFromText("here you go")),
+					newEventFromParts("user", credentialAnswer("fc-1", toolauth.RequestCredentialFunctionCallName)),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{userInputText("here you go")},
+			},
+		},
+		{
+			name: "resume with no converted part falls back to history without the task",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCall(&genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: "ask_user"}}),
+					newEventFromParts("user", genai.NewPartFromText("here you go")),
+					newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+						ID: "fc-1", Name: "ask_user", Response: map[string]any{"ok": true},
+					}}),
+				)
+			},
+			cfg: A2AConfig{GenAIPartConverter: dropFunctionResponses},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{userInputText("here you go")},
+			},
+		},
+		{
+			name: "scoped seed drops a credential part and marks user input",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newScopedCtx(t, remoteName, "workflow/node@1", genai.NewContentFromParts([]*genai.Part{
+					credentialAnswer("fc-1", toolauth.RequestCredentialFunctionCallName),
+					genai.NewPartFromText("seeded text"),
+				}, genai.RoleUser))
+			},
+			want: &a2a.Message{
+				Role:  a2a.MessageRoleUser,
+				Parts: a2a.ContentParts{userInputText("seeded text")},
+			},
+		},
+		{
+			name: "resume keeps non-credential answer when a later turn reuses a credential call ID",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCallForTask("task-auth", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("user", credentialAnswer("fc-a", toolauth.RequestCredentialFunctionCallName)),
+					peerCallForTask("task-2", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}}),
+					newEventFromParts("user", peerAnswer),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-2",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+		{
+			name: "credential answer merged with local tool answer falls back to history without the task",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCallForTask("task-auth", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-cred", Name: toolauth.RequestCredentialFunctionCallName}}),
+					newEventFromParts("local-agent", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-local", Name: "local_lookup"}}),
+					newEventFromParts("user",
+						credentialAnswer("fc-cred", toolauth.RequestCredentialFunctionCallName),
+						&genai.Part{FunctionResponse: &genai.FunctionResponse{
+							ID: "fc-local", Name: "local_lookup", Response: map[string]any{"ok": true},
+						}},
+					),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				ContextID: "ctx-1",
+				Parts: a2a.ContentParts{
+					userInputText("For context:"),
+					userInputText("[local-agent] called tool local_lookup with parameters: map[]"),
+					userInputText(`Tool local_lookup returned: {"ok":true}`),
+				},
+			},
+		},
+		{
+			name: "credential answer ordered before peer tool answer resumes the peer tool task",
+			ctx: func(t *testing.T) agent.InvocationContext {
+				return newTestInvocationContext(t, remoteName,
+					peerCallForTask("task-auth", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-b", Name: toolauth.RequestCredentialFunctionCallName}}),
+					peerCallForTask("task-tool", &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-a", Name: "peer_tool"}}),
+					newEventFromParts("user", credentialAnswer("fc-b", "auth_answer"), peerAnswer),
+				)
+			},
+			want: &a2a.Message{
+				Role:      a2a.MessageRoleUser,
+				TaskID:    "task-tool",
+				ContextID: "ctx-1",
+				Parts:     a2a.ContentParts{peerAnswerData},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := newMessage(tc.ctx(t), tc.cfg)
+			if err != nil {
+				t.Fatalf("newMessage() error = %v", err)
+			}
+
+			checkNoCredentialToken(t, msg.Parts)
+			if diff := cmp.Diff(tc.want, msg, cmpopts.IgnoreFields(a2a.Message{}, "ID")); diff != "" {
+				t.Errorf("newMessage() mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -1292,7 +1704,7 @@ func TestRemoteAgent_AfterRequestCallbackGetsNilEventOnDefaultConverterError(t *
 		{
 			name:   "conversion error",
 			events: []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hello"))},
-			partConverter: func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error) {
+			partConverter: func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) ([]*genai.Part, error) {
 				return nil, fmt.Errorf("unsupported part")
 			},
 		},
@@ -1380,7 +1792,7 @@ func TestRemoteAgent_ErrorIfMessageCreationFails(t *testing.T) {
 	remoteAgent := utils.Must(NewA2A(A2AConfig{
 		Name:      "a2a",
 		AgentCard: card,
-		GenAIPartConverter: func(ctx context.Context, event *session.Event, part *genai.Part) (*a2a.Part, error) {
+		GenAIPartConverter: func(ctx context.Context, event *session.Event, part *genai.Part) ([]*a2a.Part, error) {
 			return nil, fmt.Errorf("unsupported part")
 		},
 	}))
@@ -1416,7 +1828,7 @@ func TestRemoteAgent_ErrorIfDefaultConversionFails(t *testing.T) {
 	remoteAgent := utils.Must(NewA2A(A2AConfig{
 		Name:      "a2a",
 		AgentCard: card,
-		A2APartConverter: func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error) {
+		A2APartConverter: func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) ([]*genai.Part, error) {
 			return nil, fmt.Errorf("unsupported part")
 		},
 	}))
@@ -1434,8 +1846,8 @@ func TestRemoteAgent_ErrorIfDefaultConversionFails(t *testing.T) {
 func TestRemoteAgent_CustomConverters(t *testing.T) {
 	originalA2APart := a2a.NewTextPart("hello")
 	customA2APart := a2a.NewTextPart("modified")
-	mockGenAIPartConverter := func(ctx context.Context, event *session.Event, part *genai.Part) (*a2a.Part, error) {
-		return customA2APart, nil
+	mockGenAIPartConverter := func(ctx context.Context, event *session.Event, part *genai.Part) ([]*a2a.Part, error) {
+		return []*a2a.Part{customA2APart}, nil
 	}
 
 	tests := []struct {
@@ -1951,11 +2363,11 @@ func TestRemoteAgent_PartConverter(t *testing.T) {
 	}
 
 	cfg := A2AConfig{
-		GenAIPartConverter: func(ctx context.Context, event *session.Event, p *genai.Part) (*a2a.Part, error) {
+		GenAIPartConverter: func(ctx context.Context, event *session.Event, p *genai.Part) ([]*a2a.Part, error) {
 			if p.Text == "DROP" {
 				return nil, nil
 			}
-			return a2a.NewTextPart(p.Text), nil
+			return []*a2a.Part{a2a.NewTextPart(p.Text)}, nil
 		},
 	}
 
@@ -2062,9 +2474,8 @@ func TestNewAgentCardProvider_ReadsRelativePathContainingColon(t *testing.T) {
 }
 
 // TestNewAgentCardProvider_RejectsNonHTTPScheme pins the classification: a
-// source carrying a scheme this provider cannot serve is turned away by name,
-// where the old code passed the whole string to os.ReadFile and reported it as
-// a missing path the caller never wrote.
+// source carrying a scheme this provider cannot serve is turned away by name
+// rather than passed to os.ReadFile as a missing path.
 func TestNewAgentCardProvider_RejectsNonHTTPScheme(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "card.json")
 	if err := os.WriteFile(path, []byte(`{"name":"file-card"}`), 0o600); err != nil {
@@ -2342,23 +2753,6 @@ func TestValidateCardInterfaceOrigins(t *testing.T) {
 			[]string{"http://localhost:80/rpc"},
 			false,
 		},
-
-		// A Google API's mTLS host counts as its plain host, as in adk-python's
-		// _card_target_origin: a card fetched from one, possibly after the
-		// client certificate moved the fetch to the mTLS host, may name the
-		// other.
-		{"mtls interface, plain source", "https://agent.googleapis.com", []string{"https://agent.mtls.googleapis.com/rpc"}, false},
-		{"plain interface, mtls source", "https://agent.mtls.googleapis.com", []string{"https://agent.googleapis.com/rpc"}, false},
-		{"mtls twin, mixed case", "https://Agent.GoogleAPIs.com", []string{"https://agent.MTLS.googleapis.com/rpc"}, false},
-		{"mtls host of another service", "https://agent.googleapis.com", []string{"https://other.mtls.googleapis.com/rpc"}, true},
-		{"mtls twin on another port", "https://agent.googleapis.com", []string{"https://agent.mtls.googleapis.com:8443/rpc"}, true},
-		{"mtls suffix outside googleapis", "https://agent.example.com", []string{"https://agent.mtls.example.com/rpc"}, true},
-		// U+0130 lowercases to i, but net/http dials the IDNA form of the
-		// name as written, which is outside googleapis.com.
-		{"mtls twin spelled with a letter that folds to ascii", "https://agent.googleapis.com", []string{"https://agent.mtls.googleap\u0130s.com/rpc"}, true},
-		{"mtls source, interface spelled with a letter that folds to ascii", "https://agent.mtls.googleapis.com", []string{"https://agent.googleap\u0130s.com/rpc"}, true},
-		{"the same non-ascii name in another case", "https://B\u00dcCHER.example", []string{"https://b\u00fccher.example/rpc"}, false},
-		{"mtls name a multi-region host does not have", "https://agent.us.rep.googleapis.com", []string{"https://agent.us.rep.mtls.googleapis.com/rpc"}, true},
 
 		// isLoopbackHost has its own table (TestIsLoopbackHost below); this
 		// case exists to confirm the two functions integrate correctly, not

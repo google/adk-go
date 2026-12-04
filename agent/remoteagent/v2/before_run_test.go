@@ -239,6 +239,7 @@ func TestPeerBeforeRunReplyPreservesRemoteSession(t *testing.T) {
 				t.Fatal(err)
 			}
 			var remoteContext string
+			sawCacheHit := false
 			for i, question := range []string{"first question", "second question"} {
 				for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText(question, genai.RoleUser), agent.RunConfig{StreamingMode: mode}) {
 					if err != nil {
@@ -249,11 +250,15 @@ func TestPeerBeforeRunReplyPreservesRemoteSession(t *testing.T) {
 					}
 					if ev.Content != nil && i == 0 {
 						_, remoteContext = adka2a.GetA2ATaskInfo(ev)
-						if ev.CustomMetadata["cache_hit"] != true {
-							t.Error("peer custom metadata was not preserved")
-						}
+						sawCacheHit = sawCacheHit || ev.CustomMetadata["cache_hit"] == true
 					}
 				}
+			}
+			// A reply without adka2a.ADKExtensionURI is converted without reading its metadata; the custom converter
+			// of mode sse reads it from the working status update, the only update that carries the event's custom
+			// metadata (the final artifact carries none).
+			if wantCacheHit := mode == agent.StreamingModeSSE; sawCacheHit != wantCacheHit {
+				t.Errorf("peer custom metadata cache_hit present = %v, want %v", sawCacheHit, wantCacheHit)
 			}
 			if remoteContext == "" || lastMessage.ContextID != remoteContext {
 				t.Error("peer BeforeRun reply did not preserve the remote context")

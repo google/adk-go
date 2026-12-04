@@ -83,23 +83,33 @@ type approval struct {
  */
 func TestA2AInputRequired(t *testing.T) {
 	testCases := []struct {
-		name                    string
-		tool                    tool.Tool
-		createApproval          func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part
-		wantFirstArtifactParts  a2a.ContentParts
-		wantSecondArtifactParts a2a.ContentParts
+		name           string
+		tool           tool.Tool
+		createApproval func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part
+		// The agent messages the first and the last run add to the task history, one per working status update;
+		// the paused one is among the first.
+		wantFirstRunHistory    []*a2a.Message
+		wantLastRunHistory     []*a2a.Message
+		wantFinalArtifactParts a2a.ContentParts
 	}{
 		{
 			name: "long-running",
 			tool: newLongRunningTool(t),
 			createApproval: func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part {
-				return createLongRunningToolApproval(t, pendingResponse)
+				return createLongRunningCallApproval(t, toolCall)
 			},
-			wantFirstArtifactParts: a2a.ContentParts{
-				a2a.NewTextPart(modelTextRequiresApproval),
-				a2a.NewTextPart(modelTextWaitingForApproval),
+			wantFirstRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					a2a.NewTextPart(modelTextRequiresApproval),
+					callDataPart(approvalToolName, map[string]any{}, true),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusPending)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(modelTextWaitingForApproval)),
 			},
-			wantSecondArtifactParts: a2a.ContentParts{a2a.NewTextPart(modelTextTaskComplete)},
+			wantLastRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(modelTextTaskComplete)),
+			},
+			wantFinalArtifactParts: a2a.ContentParts{a2a.NewTextPart(modelTextTaskComplete)},
 		},
 		{
 			name: "tool confirmation",
@@ -107,34 +117,19 @@ func TestA2AInputRequired(t *testing.T) {
 			createApproval: func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part {
 				return createToolConfirmationApproval(t, toolCall)
 			},
-			wantFirstArtifactParts: a2a.ContentParts{
-				a2a.NewTextPart(modelTextRequiresApproval),
-				func() *a2a.Part {
-					p := a2a.NewDataPart(map[string]any{"name": approvalToolName})
-					p.SetMeta(adka2a.ToA2AMetaKey("is_long_running"), false)
-					p.SetMeta(adka2a.ToA2AMetaKey("type"), "function_call")
-					return p
-				}(),
-				func() *a2a.Part {
-					p := a2a.NewDataPart(map[string]any{
-						"name":     approvalToolName,
-						"response": map[string]any{"status": string(approvalStatusPending)},
-					})
-					p.SetMeta(adka2a.ToA2AMetaKey("type"), "function_response")
-					return p
-				}(),
+			wantFirstRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					a2a.NewTextPart(modelTextRequiresApproval),
+					callDataPart(approvalToolName, map[string]any{}, false),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusPending)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, approvalConfirmationCallPart()),
 			},
-			wantSecondArtifactParts: a2a.ContentParts{
-				func() *a2a.Part {
-					p := a2a.NewDataPart(map[string]any{
-						"name":     approvalToolName,
-						"response": map[string]any{"status": string(approvalStatusVerified)},
-					})
-					p.SetMeta(adka2a.ToA2AMetaKey("type"), "function_response")
-					return p
-				}(),
-				a2a.NewTextPart(modelTextTaskComplete),
+			wantLastRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusVerified)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(modelTextTaskComplete)),
 			},
+			wantFinalArtifactParts: a2a.ContentParts{a2a.NewTextPart(modelTextTaskComplete)},
 		},
 	}
 
@@ -144,7 +139,7 @@ func TestA2AInputRequired(t *testing.T) {
 
 			// Server
 			inputRequestingAgent := newInputRequestingAgent(t, "agent-b", tc.tool)
-			executor := newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun, false)
+			executor := newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun)
 			server := startA2AServer(executor)
 			defer server.Close()
 
@@ -158,8 +153,9 @@ func TestA2AInputRequired(t *testing.T) {
 			if task1.Status.State != a2a.TaskStateInputRequired {
 				t.Fatalf("client.SendMessage(Initial) result state = %q, want %q", task1.Status.State, a2a.TaskStateInputRequired)
 			}
-			if len(task1.Artifacts) != 1 {
-				t.Fatalf("len(task.Artifacts) = %d, want 1", len(task1.Artifacts))
+			// A paused run publishes no artifact; its status message holds the event that paused it.
+			if len(task1.Artifacts) != 0 {
+				t.Fatalf("len(task.Artifacts) = %d, want 0", len(task1.Artifacts))
 			}
 
 			// Incomplete followup keeps the task in input-required
@@ -169,8 +165,8 @@ func TestA2AInputRequired(t *testing.T) {
 			if task2.Status.State != a2a.TaskStateInputRequired {
 				t.Fatalf("client.SendMessage(IncompleteInput) result state = %q, want %q", task2.Status.State, a2a.TaskStateInputRequired)
 			}
-			if len(task2.Artifacts) != 1 {
-				t.Fatalf("len(task.Artifacts) = %d, want 1", len(task2.Artifacts))
+			if len(task2.Artifacts) != 0 {
+				t.Fatalf("len(task.Artifacts) = %d, want 0", len(task2.Artifacts))
 			}
 
 			// Required input gets delivered
@@ -226,23 +222,23 @@ func TestA2AInputRequired(t *testing.T) {
 				cmpopts.IgnoreMapEntries(func(k string, v any) bool { return strings.HasSuffix(k, "id") }),
 				cmpopts.IgnoreFields(a2a.Message{}, "ID"),
 			}
-			if len(task3.Artifacts) != 2 {
-				t.Fatalf("len(task.Artifacts) = %d, want 2", len(task3.Artifacts))
+			if len(task3.Artifacts) != 1 {
+				t.Fatalf("len(task.Artifacts) = %d, want 1", len(task3.Artifacts))
 			}
 
 			gotHistory := task3.History
-			wantHistory := []*a2a.Message{msg1, task1.Status.Message, msg2, task2.Status.Message, msg2a, task2a.Status.Message, msg3}
+			wantHistory := slices.Concat(
+				[]*a2a.Message{msg1},
+				tc.wantFirstRunHistory,
+				[]*a2a.Message{msg2, task2.Status.Message, msg2a, task2a.Status.Message, msg3},
+				tc.wantLastRunHistory,
+			)
 			if diff := cmp.Diff(wantHistory, gotHistory, opts...); diff != "" {
 				t.Fatalf("unexpected history (+got,-want) diff:\n%s", diff)
 			}
 
-			gotFirstArtifactParts := adka2a.WithoutPartialArtifacts(task3.Artifacts)[0].Parts
-			if diff := cmp.Diff(tc.wantFirstArtifactParts, gotFirstArtifactParts, opts...); diff != "" {
-				t.Fatalf("unexpected artifact parts (+got,-want) diff:\n%s", diff)
-			}
-
-			gotSecondArtifactParts := task3.Artifacts[1].Parts
-			if diff := cmp.Diff(tc.wantSecondArtifactParts, gotSecondArtifactParts, opts...); diff != "" {
+			gotFinalArtifactParts := task3.Artifacts[0].Parts
+			if diff := cmp.Diff(tc.wantFinalArtifactParts, gotFinalArtifactParts, opts...); diff != "" {
 				t.Fatalf("unexpected artifact parts (+got,-want) diff:\n%s", diff)
 			}
 		})
@@ -255,7 +251,7 @@ func TestA2ARunnerResumesMixedFunctionResponses(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			peer := newInputRequestingAgent(t, "peer", newLongRunningTool(t))
-			server := startA2AServer(newAgentExecutor(peer, nil, adka2a.OutputArtifactPerRun, false))
+			server := startA2AServer(newAgentExecutor(peer, nil, adka2a.OutputArtifactPerRun))
 			defer server.Close()
 			client := newA2AClient(t, server)
 			defer func() {
@@ -291,7 +287,8 @@ func TestA2ARunnerResumesMixedFunctionResponses(t *testing.T) {
 				t.Fatalf("runner.New() error = %v", err)
 			}
 			config := agent.RunConfig{StreamingMode: agent.StreamingModeNone}
-			var pending *genai.FunctionResponse
+			// The paused task's status message holds the long-running call, which the resume answers.
+			var pending *genai.FunctionCall
 			for event, err := range r.Run(ctx, "user", created.Session.ID(), genai.NewContentFromText("perform task", genai.RoleUser), config) {
 				if err != nil {
 					t.Fatalf("initial Run() error = %v", err)
@@ -302,9 +299,9 @@ func TestA2ARunnerResumesMixedFunctionResponses(t *testing.T) {
 				if id, _ := adka2a.GetA2ATaskInfo(event); id != "" {
 					taskID = id
 				}
-				for _, response := range utils.FunctionResponses(event.Content) {
-					if response.Name == approvalToolName {
-						pending = response
+				for _, call := range utils.FunctionCalls(event.Content) {
+					if call.Name == approvalToolName {
+						pending = call
 					}
 				}
 			}
@@ -318,7 +315,7 @@ func TestA2ARunnerResumesMixedFunctionResponses(t *testing.T) {
 
 			local := genai.NewPartFromFunctionResponse("local_tool", map[string]any{"ok": true})
 			local.FunctionResponse.ID = "fc-local"
-			parts := []*genai.Part{createLongRunningToolApproval(t, pending), local}
+			parts := []*genai.Part{createLongRunningCallApproval(t, pending), local}
 			if name == "local-first" {
 				parts[0], parts[1] = parts[1], parts[0]
 			}
@@ -351,7 +348,8 @@ func TestA2ARunnerResumesMixedFunctionResponses(t *testing.T) {
 	}
 }
 
-// assertADKExtensionMeta fails unless meta carries the ADK A2A extension key.
+// assertADKExtensionMeta fails unless meta carries the ADK A2A extension key
+// with the value {adk_agent_executor_v2: true}.
 func assertADKExtensionMeta(t *testing.T, subject string, meta map[string]any) {
 	t.Helper()
 	got, ok := meta[adka2a.ADKExtensionURI]
@@ -359,8 +357,8 @@ func assertADKExtensionMeta(t *testing.T, subject string, meta map[string]any) {
 		t.Errorf("%s: metadata is missing key %q, got keys %v", subject, adka2a.ADKExtensionURI, slices.Sorted(maps.Keys(meta)))
 		return
 	}
-	if got != true {
-		t.Errorf("%s: metadata[%q] = %v, want true", subject, adka2a.ADKExtensionURI, got)
+	if diff := cmp.Diff(map[string]any{"adk_agent_executor_v2": true}, got); diff != "" {
+		t.Errorf("%s: metadata[%q] mismatch (-want +got):\n%s", subject, adka2a.ADKExtensionURI, diff)
 	}
 }
 
@@ -378,9 +376,10 @@ func TestA2ATaskCarriesADKExtensionMeta(t *testing.T) {
 	t.Parallel()
 
 	inputRequestingAgent := newInputRequestingAgent(t, "agent-b", newLongRunningTool(t))
-	server := startA2AServer(newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun, false))
+	server := startA2AServer(newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun))
 	defer server.Close()
-	client := newA2AClient(t, server)
+	// The server writes the key on its new stream, which the client selects by requesting the extension.
+	client := newA2AClient(t, server, a2aclient.WithCallInterceptors(adkExtensionInterceptor{}))
 
 	msg1 := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Perform important task!"))
 	task1 := mustSendMessage(t, client, msg1)
@@ -414,9 +413,10 @@ func TestA2ATaskCarriesADKExtensionMetaWhenStreaming(t *testing.T) {
 	t.Parallel()
 
 	inputRequestingAgent := newInputRequestingAgent(t, "agent-b", newLongRunningTool(t))
-	server := startA2AServer(newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun, false))
+	server := startA2AServer(newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerRun))
 	defer server.Close()
-	client := newA2AClient(t, server)
+	// The server writes the key on its new stream, which the client selects by requesting the extension.
+	client := newA2AClient(t, server, a2aclient.WithCallInterceptors(adkExtensionInterceptor{}))
 
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Perform important task!"))
 	statusUpdates := 0
@@ -444,28 +444,43 @@ func TestA2ATaskCarriesADKExtensionMetaWhenStreaming(t *testing.T) {
 func TestA2AMultiHopInputRequired(t *testing.T) {
 	remoteAgentName := "remote-agent-B"
 	testCases := []struct {
-		name                    string
-		tool                    tool.Tool
-		createApproval          func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part
-		wantFirstArtifactParts  a2a.ContentParts
-		wantSecondArtifactParts a2a.ContentParts
+		name           string
+		tool           tool.Tool
+		createApproval func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part
+		// The agent messages the first and the last run add to server A's task history, one per working status
+		// update. Server B's working updates reach server A as thought text.
+		wantFirstRunHistory    []*a2a.Message
+		wantLastRunHistory     []*a2a.Message
+		wantFinalArtifactParts a2a.ContentParts
 	}{
 		{
 			name: "long-running",
 			tool: newLongRunningTool(t),
 			createApproval: func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part {
-				return createLongRunningToolApproval(t, pendingResponse)
+				return createLongRunningCallApproval(t, toolCall)
 			},
-			wantFirstArtifactParts: toA2AParts(t, []*genai.Part{
-				genai.NewPartFromText(modelTextRootTransfer),
-				genai.NewPartFromFunctionCall(transferToolName, map[string]any{"agent_name": remoteAgentName}),
-				genai.NewPartFromFunctionResponse(transferToolName, map[string]any{"result": nil}),
-				genai.NewPartFromText(modelTextRequiresApproval),
-				genai.NewPartFromText(modelTextWaitingForApproval),
-			}, []string{}),
-			wantSecondArtifactParts: a2a.ContentParts{
-				a2a.NewTextPart(modelTextTaskComplete),
+			wantFirstRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					a2a.NewTextPart(modelTextRootTransfer),
+					callDataPart(transferToolName, map[string]any{"agent_name": remoteAgentName}, false),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", transferToolName, map[string]any{"result": nil})),
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					thoughtTextPart(modelTextRequiresApproval),
+					callDataPart(approvalToolName, map[string]any{}, true),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusPending)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, thoughtTextPart(modelTextWaitingForApproval)),
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					a2a.NewTextPart(modelTextRequiresApproval),
+					callDataPart(approvalToolName, map[string]any{}, true),
+				),
 			},
+			wantLastRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent, thoughtTextPart(modelTextTaskComplete)),
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(modelTextTaskComplete)),
+			},
+			wantFinalArtifactParts: a2a.ContentParts{a2a.NewTextPart(modelTextTaskComplete)},
 		},
 		{
 			name: "tool confirmation",
@@ -473,25 +488,26 @@ func TestA2AMultiHopInputRequired(t *testing.T) {
 			createApproval: func(t *testing.T, toolCall *genai.FunctionCall, pendingResponse *genai.FunctionResponse) *genai.Part {
 				return createToolConfirmationApproval(t, toolCall)
 			},
-			wantFirstArtifactParts: toA2AParts(t, []*genai.Part{
-				genai.NewPartFromText(modelTextRootTransfer),
-				genai.NewPartFromFunctionCall(transferToolName, map[string]any{"agent_name": remoteAgentName}),
-				genai.NewPartFromFunctionResponse(transferToolName, map[string]any{"result": nil}),
-				genai.NewPartFromText(modelTextRequiresApproval),
-				genai.NewPartFromFunctionCall(approvalToolName, nil),
-				genai.NewPartFromFunctionResponse(approvalToolName, map[string]any{"status": string(approvalStatusPending)}),
-			}, []string{}),
-			wantSecondArtifactParts: a2a.ContentParts{
-				func() *a2a.Part {
-					p := a2a.NewDataPart(map[string]any{
-						"name":     approvalToolName,
-						"response": map[string]any{"status": string(approvalStatusVerified)},
-					})
-					p.SetMeta(adka2a.ToA2AMetaKey("type"), "function_response")
-					return p
-				}(),
-				a2a.NewTextPart(modelTextTaskComplete),
+			wantFirstRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					a2a.NewTextPart(modelTextRootTransfer),
+					callDataPart(transferToolName, map[string]any{"agent_name": remoteAgentName}, false),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", transferToolName, map[string]any{"result": nil})),
+				a2a.NewMessage(a2a.MessageRoleAgent,
+					thoughtTextPart(modelTextRequiresApproval),
+					callDataPart(approvalToolName, map[string]any{}, false),
+				),
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusPending)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, approvalConfirmationCallPart()),
+				a2a.NewMessage(a2a.MessageRoleAgent, approvalConfirmationCallPart()),
 			},
+			wantLastRunHistory: []*a2a.Message{
+				a2a.NewMessage(a2a.MessageRoleAgent, respDataPart("", approvalToolName, map[string]any{"status": string(approvalStatusVerified)})),
+				a2a.NewMessage(a2a.MessageRoleAgent, thoughtTextPart(modelTextTaskComplete)),
+				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(modelTextTaskComplete)),
+			},
+			wantFinalArtifactParts: a2a.ContentParts{a2a.NewTextPart(modelTextTaskComplete)},
 		},
 	}
 
@@ -501,14 +517,14 @@ func TestA2AMultiHopInputRequired(t *testing.T) {
 
 			// Server B
 			inputRequestingAgent := newInputRequestingAgent(t, "agent-b", tc.tool)
-			executorB := newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerEvent, false)
+			executorB := newAgentExecutor(inputRequestingAgent, nil, adka2a.OutputArtifactPerEvent)
 			serverB := startA2AServer(executorB)
 			defer serverB.Close()
 
 			// Server A
 			remoteAgent := newA2ARemoteAgent(t, remoteAgentName, serverB)
 			rootAgent := newRootAgent("root", remoteAgent)
-			executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
+			executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun)
 			serverA := startA2AServer(executorA)
 			defer serverA.Close()
 
@@ -547,20 +563,23 @@ func TestA2AMultiHopInputRequired(t *testing.T) {
 				cmpopts.IgnoreMapEntries(func(k string, v any) bool {
 					return strings.HasSuffix(k, "id")
 				}),
+				cmpopts.IgnoreFields(a2a.Message{}, "ID"),
 			}
 			gotHistory := task3.History
-			wantHistory := []*a2a.Message{msg1, task1.Status.Message, msg2, task2.Status.Message, msg3}
+			wantHistory := slices.Concat(
+				[]*a2a.Message{msg1},
+				tc.wantFirstRunHistory,
+				[]*a2a.Message{msg2, task2.Status.Message, msg3},
+				tc.wantLastRunHistory,
+			)
 			if diff := cmp.Diff(wantHistory, gotHistory, opts...); diff != "" {
 				t.Fatalf("unexpected history (+got,-want) diff:\n%s", diff)
 			}
 
-			gotFirstArtifactParts := a2a.ContentParts(filterPartial(task3.Artifacts[0].Parts))
-			if diff := cmp.Diff(tc.wantFirstArtifactParts, gotFirstArtifactParts, opts...); diff != "" {
-				t.Fatalf("unexpected artifact parts (+got,-want) diff:\n%s", diff)
+			if len(task3.Artifacts) != 1 {
+				t.Fatalf("len(task.Artifacts) = %d, want 1", len(task3.Artifacts))
 			}
-
-			gotSecondArtifactParts := a2a.ContentParts(filterPartial(adka2a.WithoutPartialArtifacts(task3.Artifacts)[1].Parts))
-			if diff := cmp.Diff(tc.wantSecondArtifactParts, gotSecondArtifactParts, opts...); diff != "" {
+			if diff := cmp.Diff(tc.wantFinalArtifactParts, task3.Artifacts[0].Parts, opts...); diff != "" {
 				t.Fatalf("unexpected artifact parts (+got,-want) diff:\n%s", diff)
 			}
 		})
@@ -605,7 +624,8 @@ func TestA2ACleanupPropagation(t *testing.T) {
 	rootA := newRootAgent("agent-b", remoteAgentB)
 	executorCleanupCalledChan := make(chan struct{}, 2)
 	executorA := adka2a.NewExecutor(adka2a.ExecutorConfig{
-		OutputMode: adka2a.OutputArtifactPerRun,
+		ExposeErrorDetails: true,
+		OutputMode:         adka2a.OutputArtifactPerRun,
 		RunnerConfig: runner.Config{
 			AppName:        rootA.Name(),
 			SessionService: session.InMemoryService(),
@@ -625,7 +645,8 @@ func TestA2ACleanupPropagation(t *testing.T) {
 	var wg sync.WaitGroup
 	t.Cleanup(wg.Wait)
 
-	// remoteStreamingChan closes when the subagent's own output first reaches the client.
+	// remoteStreamingChan closes when the sub-agent's own output first reaches the client, as the message of a working
+	// status update; those updates are not sent to statusUpdateEventChan.
 	statusUpdateEventChan := make(chan a2a.Event, 10)
 	remoteStreamingChan := make(chan struct{})
 	wg.Go(func() {
@@ -637,8 +658,8 @@ func TestA2ACleanupPropagation(t *testing.T) {
 				t.Errorf("client.SendStreamingMessage() error = %v", err)
 				return
 			}
-			if tau, ok := event.(*a2a.TaskArtifactUpdateEvent); ok {
-				if !remoteStreaming && artifactContainsText(tau, remoteArtifactText) {
+			if tsu, ok := event.(*a2a.TaskStatusUpdateEvent); ok && statusMessageContainsText(tsu, remoteArtifactText) {
+				if !remoteStreaming {
 					remoteStreaming = true
 					close(remoteStreamingChan)
 				}
@@ -696,8 +717,11 @@ func TestA2ACleanupPropagation(t *testing.T) {
 	testutil.AwaitN(t, cancelResultChan, 1, "cancel task")
 }
 
-func artifactContainsText(tau *a2a.TaskArtifactUpdateEvent, substr string) bool {
-	for _, p := range tau.Artifact.Parts {
+func statusMessageContainsText(tsu *a2a.TaskStatusUpdateEvent, substr string) bool {
+	if tsu.Status.Message == nil {
+		return false
+	}
+	for _, p := range tsu.Status.Message.Parts {
 		if strings.Contains(p.Text(), substr) {
 			return true
 		}
@@ -707,14 +731,12 @@ func artifactContainsText(tau *a2a.TaskArtifactUpdateEvent, substr string) bool 
 
 func TestA2ASingleHopFinalResponse(t *testing.T) {
 	testCases := []struct {
-		name               string
-		agentFn            func(*testing.T) agent.Agent
-		sessionService     session.Service
-		wantArtifactParts  a2a.ContentParts
-		wantState          a2a.TaskState
-		wantStatusText     string
-		wantPartial        bool
-		exposeErrorDetails bool
+		name              string
+		agentFn           func(*testing.T) agent.Agent
+		sessionService    session.Service
+		wantArtifactParts a2a.ContentParts
+		wantState         a2a.TaskState
+		wantStatusContain string
 	}{
 		{
 			name: "streaming",
@@ -735,11 +757,10 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 				}))
 			},
 			wantState: a2a.TaskStateCompleted,
+			// The final artifact holds the message of the last event.
 			wantArtifactParts: a2a.ContentParts{
-				a2a.NewTextPart("Hello, I am beep!"),
 				a2a.NewTextPart("I am boop. We are here to help!"),
 			},
-			wantPartial: true,
 		},
 		{
 			name: "non-streaming",
@@ -756,7 +777,6 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 			},
 			wantState: a2a.TaskStateCompleted,
 			wantArtifactParts: a2a.ContentParts{
-				a2a.NewTextPart("Hello, I am beep!"),
 				a2a.NewTextPart("I am boop. We are here to help!"),
 			},
 		},
@@ -771,25 +791,9 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 				}))
 			},
 			sessionService:    failingCreateSessionService{Service: session.InMemoryService()},
-			wantStatusText:    "agent run failed",
+			wantStatusContain: "failed to create a session: session creation failed",
 			wantState:         a2a.TaskStateFailed,
 			wantArtifactParts: a2a.ContentParts{},
-		},
-		{
-			name: "internal error with exposed details",
-			agentFn: func(t *testing.T) agent.Agent {
-				return utils.Must(agent.New(agent.Config{
-					Name: "internal_error",
-					Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
-						return func(yield func(*session.Event, error) bool) {}
-					},
-				}))
-			},
-			sessionService:     failingCreateSessionService{Service: session.InMemoryService()},
-			wantStatusText:     "failed to create a session: session creation failed",
-			wantState:          a2a.TaskStateFailed,
-			wantArtifactParts:  a2a.ContentParts{},
-			exposeErrorDetails: true,
 		},
 		{
 			name: "llm mid-response error response",
@@ -811,10 +815,9 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 					Instruction: "You are a helpful assistant.",
 				}))
 			},
-			wantStatusText:    `llm error response (code 500): "Model Failed!"`,
+			wantStatusContain: "Model Failed!",
 			wantState:         a2a.TaskStateFailed,
 			wantArtifactParts: a2a.ContentParts{},
-			wantPartial:       true,
 		},
 		{
 			name: "llm mid-response error",
@@ -836,15 +839,14 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 					Instruction: "You are a helpful assistant.",
 				}))
 			},
-			wantStatusText:    "agent run failed",
+			wantStatusContain: "connection error!",
 			wantState:         a2a.TaskStateFailed,
 			wantArtifactParts: a2a.ContentParts{},
-			wantPartial:       true,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			executor := newAgentExecutor(tc.agentFn(t), tc.sessionService, adka2a.OutputArtifactPerRun, tc.exposeErrorDetails)
+			executor := newAgentExecutor(tc.agentFn(t), tc.sessionService, adka2a.OutputArtifactPerRun)
 			server := startA2AServer(executor)
 			defer server.Close()
 
@@ -866,44 +868,22 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 				}
 			}
 
-			if tc.wantStatusText != "" {
+			if tc.wantStatusContain != "" {
 				if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
 					t.Fatalf("got status message = %v, want message with one part", task.Status.Message)
 				}
-				if got := task.Status.Message.Parts[0].Text(); got != tc.wantStatusText {
-					t.Fatalf("got status message text = %q, want %q", got, tc.wantStatusText)
+				if !strings.Contains(task.Status.Message.Parts[0].Text(), tc.wantStatusContain) {
+					t.Fatalf("got status message = %v, want text containing %q", task.Status.Message.Parts[0], tc.wantStatusContain)
 				}
 			}
 
-			if !tc.wantPartial {
-				if wantResponse && len(task.Artifacts) != 1 {
-					t.Fatalf("len(artifacts) = %d, want 1", len(task.Artifacts))
-				}
-				return
-			}
-
-			wantArtifactCount := 1
+			// The legacy stream publishes no partial artifacts: a completed run has its final artifact, a failed one none.
+			wantArtifactCount := 0
 			if wantResponse {
-				wantArtifactCount++
+				wantArtifactCount = 1
 			}
-			if wantResponse && len(task.Artifacts) != wantArtifactCount {
+			if len(task.Artifacts) != wantArtifactCount {
 				t.Fatalf("len(artifacts) = %d, want %d", len(task.Artifacts), wantArtifactCount)
-			}
-			var partialArtifact *a2a.Artifact
-			if adka2a.IsPartial(task.Artifacts[0].Metadata) {
-				partialArtifact = task.Artifacts[0]
-			} else {
-				partialArtifact = task.Artifacts[1]
-			}
-			wantPartialParts := a2a.ContentParts{
-				func() *a2a.Part {
-					p := a2a.NewDataPart(map[string]any{})
-					p.SetMeta(adka2a.ToA2AMetaKey("partial"), true)
-					return p
-				}(),
-			}
-			if diff := cmp.Diff(wantPartialParts, partialArtifact.Parts); diff != "" {
-				t.Fatalf("task wrong artifact parts (+got,-want) diff = %s", diff)
 			}
 		})
 	}
@@ -917,14 +897,14 @@ func TestA2ARemoteAgentStreamingGeminiSuccess(t *testing.T) {
 		Model:       llmModel,
 		Instruction: "You are a helpful assistant.",
 	}))
-	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerEvent, false)
+	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerEvent)
 	serverB := startA2AServer(executorB)
 	defer serverB.Close()
 
 	// Server A with RemoteAgent
 	remoteAgent := newA2ARemoteAgent(t, "remote-agent", serverB)
 	serviceA := session.InMemoryService()
-	executorA := newAgentExecutor(remoteAgent, serviceA, adka2a.OutputArtifactPerRun, false)
+	executorA := newAgentExecutor(remoteAgent, serviceA, adka2a.OutputArtifactPerRun)
 	serverA := startA2AServer(executorA)
 	defer serverA.Close()
 
@@ -935,31 +915,24 @@ func TestA2ARemoteAgentStreamingGeminiSuccess(t *testing.T) {
 
 	// Make streaming request and aggregate results
 	var taskID a2a.TaskID
-	partialText, finalText := "", ""
+	var thoughtTexts []string
+	finalText := ""
 	for event, err := range client.SendStreamingMessage(t.Context(), &a2a.SendMessageRequest{Message: msg}) {
 		if err != nil {
 			t.Fatalf("client.SendStreamingMessage() error = %v", err)
 		}
+		// Server B's working updates, its streamed chunks and then its whole answer, reach server A as thought text,
+		// which server A publishes in working status updates; the final artifact holds the whole answer.
+		if tsu, ok := event.(*a2a.TaskStatusUpdateEvent); ok && tsu.Status.Message != nil {
+			for _, p := range tsu.Status.Message.Parts {
+				if thought, _ := p.Meta()[adka2a.ToA2AMetaKey("thought")].(bool); thought {
+					thoughtTexts = append(thoughtTexts, p.Text())
+				}
+			}
+		}
 		if tau, ok := event.(*a2a.TaskArtifactUpdateEvent); ok {
-			if adka2a.IsPartial(tau.Metadata) && tau.LastChunk {
-				if len(tau.Artifact.Parts) != 1 {
-					t.Fatalf("got %d parts in final partial artifact update, want 1", len(tau.Artifact.Parts))
-				}
-				if dp := tau.Artifact.Parts[0]; dp.Data() == nil || len(dp.Data().(map[string]any)) > 0 {
-					t.Fatalf("got %v part in final partial artifact update, want empty data part", tau.Artifact.Parts[0])
-				}
-				continue
-			}
-
-			if adka2a.IsPartial(tau.Metadata) {
-				for _, p := range tau.Artifact.Parts {
-					partialText += p.Text()
-				}
-				continue
-			}
-
 			if len(finalText) > 0 {
-				t.Fatal("got multiple non-partial updates, want 1")
+				t.Fatal("got multiple artifact updates, want 1")
 			}
 			finalText = tau.Artifact.Parts[0].Text()
 		}
@@ -970,8 +943,14 @@ func TestA2ARemoteAgentStreamingGeminiSuccess(t *testing.T) {
 	if len(finalText) == 0 {
 		t.Fatal("got empty final text")
 	}
-	if diff := cmp.Diff(partialText, finalText); diff != "" {
+	if len(thoughtTexts) < 2 {
+		t.Fatalf("got %d thought texts, want the streamed chunks and the whole answer", len(thoughtTexts))
+	}
+	if diff := cmp.Diff(strings.Join(thoughtTexts[:len(thoughtTexts)-1], ""), finalText); diff != "" {
 		t.Fatalf("got final event text different from streaming (+got, -want), diff = %s", diff)
+	}
+	if diff := cmp.Diff(thoughtTexts[len(thoughtTexts)-1], finalText); diff != "" {
+		t.Fatalf("got final event text different from the last thought (+got, -want), diff = %s", diff)
 	}
 
 	// Check A2A Task state
@@ -993,19 +972,19 @@ func TestA2ARemoteAgentStreamingGeminiSuccess(t *testing.T) {
 		t.Fatalf("serviceA.GetSession() error = %v", err)
 	}
 	events := fullSessionResp.Session.Events()
-	if events.Len() != 3 {
-		t.Fatalf("got event count = %d, want [user-msg, response, turn-complete]", events.Len())
+	if events.Len() != 16 {
+		t.Fatalf("got event count = %d, want [user-msg, submitted task, 11 streamed chunks, whole answer as thought, response, turn-complete]", events.Len())
 	}
 	if events.At(0).Author != "user" {
 		t.Fatalf("got first event author = %s, want user", events.At(0).Author)
 	}
-	if !events.At(2).TurnComplete || events.At(2).Content != nil {
-		t.Fatalf("got last event turn complete = true with no content, got turn complete = %v, content = %v", events.At(2).TurnComplete, events.At(2).Content)
+	if !events.At(15).TurnComplete || events.At(15).Content != nil {
+		t.Fatalf("got last event turn complete = true with no content, got turn complete = %v, content = %v", events.At(15).TurnComplete, events.At(15).Content)
 	}
-	if len(events.At(1).Content.Parts) != 1 {
-		t.Fatalf("got content event with %d parts, want 1", len(events.At(1).Content.Parts))
+	if len(events.At(14).Content.Parts) != 1 {
+		t.Fatalf("got content event with %d parts, want 1", len(events.At(14).Content.Parts))
 	}
-	if diff := cmp.Diff(finalText, events.At(1).Content.Parts[0].Text); diff != "" {
+	if diff := cmp.Diff(finalText, events.At(14).Content.Parts[0].Text); diff != "" {
 		t.Fatalf("got content event text different from A2A response (+got, -want), diff = %s", diff)
 	}
 }
@@ -1029,14 +1008,14 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 			},
 		},
 	}))
-	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerRun, false)
+	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerRun)
 	serverB := startA2AServer(executorB)
 	defer serverB.Close()
 
 	// Server A with RemoteAgent
 	remoteAgent := newA2ARemoteAgent(t, "remote-agent", serverB)
 	serviceA := session.InMemoryService()
-	executorA := newAgentExecutor(remoteAgent, serviceA, adka2a.OutputArtifactPerRun, false)
+	executorA := newAgentExecutor(remoteAgent, serviceA, adka2a.OutputArtifactPerRun)
 	serverA := startA2AServer(executorA)
 	defer serverA.Close()
 
@@ -1059,20 +1038,19 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client.GetTask() error = %v", err)
 	}
+	// Server B's failed status update marks the remote agent's event with A2A_TASK_FAILED and the error text, so
+	// server A's legacy executor finishes with a failed task carrying that error message and no artifacts.
 	if task.Status.State != a2a.TaskStateFailed {
 		t.Fatalf("task state = %q, want %q", task.Status.State, a2a.TaskStateFailed)
 	}
-	if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
-		t.Fatalf("task status message = %v, want 1 part", task.Status.Message)
+	if len(task.Artifacts) != 0 {
+		t.Fatalf("task artifacts = %v, want none", task.Artifacts)
 	}
-	if got := task.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("task status message = %q, want %q", got, `llm error response: "agent run failed"`)
+	if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 || !strings.Contains(task.Status.Message.Parts[0].Text(), errorMessage) {
+		t.Fatalf("task status message = %v, want one part containing %q", task.Status.Message, errorMessage)
 	}
-	if len(task.Artifacts) != 1 || len(adka2a.WithoutPartialArtifacts(task.Artifacts)) != 0 {
-		t.Fatalf("task artifacts = %v, want single partial artifact", task.Artifacts)
-	}
-	if dp := task.Artifacts[0].Parts[0]; dp.Data() == nil {
-		t.Fatalf("task artifact = %v, want reset partial artifact", task.Artifacts[0])
+	if gotCode := task.Status.Message.Metadata[adka2a.ToA2AMetaKey("error_code")]; gotCode != "A2A_TASK_FAILED" {
+		t.Fatalf("task status message error_code = %v, want %q", gotCode, "A2A_TASK_FAILED")
 	}
 
 	// Check Session Store state
@@ -1085,11 +1063,18 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 		t.Fatalf("serviceA.GetSession() error = %v", err)
 	}
 	events := fullSessionResp.Session.Events()
-	if events.Len() != 2 {
-		t.Fatalf("got event count = %d, want 2", events.Len())
+	if events.Len() != 6 {
+		t.Fatalf("got event count = %d, want [user-msg, submitted task, three streamed chunks, relayed error]", events.Len())
 	}
-	if got := events.At(1).ErrorMessage; got != "agent run failed" {
-		t.Fatalf("got event error message = %q, want %q", got, "agent run failed")
+	last := events.At(5)
+	if !last.TurnComplete || last.Content == nil || len(last.Content.Parts) != 1 || !strings.Contains(last.Content.Parts[0].Text, errorMessage) {
+		t.Fatalf("got last event turn complete = %v, content = %v, want turn complete with text containing %q", last.TurnComplete, last.Content, errorMessage)
+	}
+	if last.ErrorCode != "A2A_TASK_FAILED" {
+		t.Fatalf("last event ErrorCode = %q, want %q", last.ErrorCode, "A2A_TASK_FAILED")
+	}
+	if !strings.Contains(last.ErrorMessage, errorMessage) {
+		t.Fatalf("last event ErrorMessage = %q, want contain %q", last.ErrorMessage, errorMessage)
 	}
 }
 
@@ -1102,7 +1087,7 @@ func (d *llmStub) Name() string {
 	return d.name
 }
 
-func (*llmStub) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (d *llmStub) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (d *llmStub) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return d.generateContent(ctx, req, stream)
@@ -1216,19 +1201,19 @@ func (failingCreateSessionService) Create(context.Context, *session.CreateReques
 	return nil, errors.New("session creation failed")
 }
 
-func newAgentExecutor(agnt agent.Agent, service session.Service, mode adka2a.OutputMode, exposeErrorDetails bool) a2asrv.AgentExecutor {
+func newAgentExecutor(agnt agent.Agent, service session.Service, mode adka2a.OutputMode) a2asrv.AgentExecutor {
 	if service == nil {
 		service = session.InMemoryService()
 	}
 	return adka2a.NewExecutor(adka2a.ExecutorConfig{
-		OutputMode: mode,
+		ExposeErrorDetails: true,
+		OutputMode:         mode,
 		RunnerConfig: runner.Config{
 			AppName:        agnt.Name(),
 			SessionService: service,
 			Agent:          agnt,
 		},
-		RunConfig:          agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
-		ExposeErrorDetails: exposeErrorDetails,
+		RunConfig: agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
 	})
 }
 
@@ -1315,7 +1300,7 @@ func fromMap[T any](t *testing.T, m map[string]any) *T {
 	return result
 }
 
-func newA2AClient(t *testing.T, server *testA2AServer) *a2aclient.Client {
+func newA2AClient(t *testing.T, server *testA2AServer, opts ...a2aclient.FactoryOption) *a2aclient.Client {
 	t.Helper()
 
 	result, err := a2aclient.NewFromCard(t.Context(), &a2a.AgentCard{
@@ -1323,11 +1308,22 @@ func newA2AClient(t *testing.T, server *testA2AServer) *a2aclient.Client {
 			a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC),
 		},
 		Capabilities: a2a.AgentCapabilities{Streaming: true},
-	})
+	}, opts...)
 	if err != nil {
 		t.Fatalf("a2aclient.NewFromEndpoints() error = %v", err)
 	}
 	return result
+}
+
+// adkExtensionInterceptor lists adka2a.ADKExtensionURI in the A2A-Extensions service parameter of every request, so
+// that an adk-go server runs its new stream.
+type adkExtensionInterceptor struct {
+	a2aclient.PassthroughInterceptor
+}
+
+func (adkExtensionInterceptor) Before(ctx context.Context, req *a2aclient.Request) (context.Context, any, error) {
+	req.ServiceParams.Append(a2a.SvcParamExtensions, adka2a.ADKExtensionURI)
+	return ctx, nil, nil
 }
 
 func createLongRunningToolApproval(t *testing.T, pendingResponse *genai.FunctionResponse) *genai.Part {
@@ -1338,6 +1334,39 @@ func createLongRunningToolApproval(t *testing.T, pendingResponse *genai.Function
 		TicketID: pendingApproval.TicketID,
 	}))
 	response.FunctionResponse.ID = pendingResponse.ID
+	return response
+}
+
+// callDataPart is the A2A data part of a function call to name with args, marked long-running or not.
+func callDataPart(name string, args map[string]any, longRunning bool) *a2a.Part {
+	p := a2a.NewDataPart(map[string]any{"name": name, "args": args})
+	p.SetMeta(adka2a.ToA2AMetaKey("is_long_running"), longRunning)
+	p.SetMeta(adka2a.ToA2AMetaKey("type"), "function_call")
+	return p
+}
+
+// thoughtTextPart is the A2A text part of a model thought.
+func thoughtTextPart(text string) *a2a.Part {
+	p := a2a.NewTextPart(text)
+	p.SetMeta(adka2a.ToA2AMetaKey("thought"), true)
+	return p
+}
+
+// approvalConfirmationCallPart is the A2A data part of the long-running adk_request_confirmation call that
+// newToolConfirmation's tool makes; the ids it holds are not compared.
+func approvalConfirmationCallPart() *a2a.Part {
+	return callDataPart("adk_request_confirmation", map[string]any{
+		"originalFunctionCall": map[string]any{"name": approvalToolName},
+		"toolConfirmation":     map[string]any{"confirmed": false, "hint": "I need approval", "payload": map[string]any{}},
+	}, true)
+}
+
+// createLongRunningCallApproval answers the long-running approval call toolCall with an approved result. The ticket
+// id stays empty: the legacy stream's paused message holds the call, not the tool's pending result that carries it.
+func createLongRunningCallApproval(t *testing.T, toolCall *genai.FunctionCall) *genai.Part {
+	t.Helper()
+	response := genai.NewPartFromFunctionResponse(approvalToolName, toMap(t, approval{Status: approvalStatusApproved}))
+	response.FunctionResponse.ID = toolCall.ID
 	return response
 }
 
@@ -1433,7 +1462,7 @@ func TestA2AMultiHopInputRequiredCancellation(t *testing.T) {
 	// Server A
 	remoteAgent := newA2ARemoteAgent(t, remoteAgentName, serverB)
 	rootAgent := newRootAgent("root", remoteAgent)
-	executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
+	executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun)
 	serverA := startA2AServer(executorA)
 	defer serverA.Close()
 
@@ -1467,6 +1496,7 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 	// Server B with structured error serialization logic
 	structuredErr := a2a.NewDataPart(map[string]any{"error_type": "auth_required"})
 	serverB := startA2AServer(adka2a.NewExecutor(adka2a.ExecutorConfig{
+		ExposeErrorDetails: true,
 		RunnerConfig: runner.Config{
 			AppName: "broken",
 			Agent: utils.Must(agent.New(agent.Config{
@@ -1491,7 +1521,7 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 	// Server A, default configuration
 	remoteAgent := newA2ARemoteAgent(t, "broken-remote", serverB)
 	rootAgent := newRootAgent("root", remoteAgent)
-	executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
+	executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun)
 	serverA := startA2AServer(executorA)
 	defer serverA.Close()
 
@@ -1499,16 +1529,32 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 	clientA := newA2AClient(t, serverA)
 	msg1 := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello"))
 	task1 := mustSendMessage(t, clientA, msg1)
+	// Server B's failed status update marks the remote agent's event with A2A_TASK_FAILED and the error text while
+	// keeping the structured part in content, so server A's legacy executor finishes with a failed task whose status
+	// message holds the error text and whose last history message carries both parts.
 	if task1.Status.State != a2a.TaskStateFailed {
 		t.Fatalf("task1.Status.State = %q, want %q", task1.Status.State, a2a.TaskStateFailed)
 	}
-	if len(task1.Status.Message.Parts) != 2 {
-		t.Fatalf("len(task1.Status.Message.Parts) = %d, want len([error text, extra parts]) = 2", len(task1.Status.Message.Parts))
+	if len(task1.Artifacts) != 0 {
+		t.Fatalf("task1.Artifacts = %v, want none", task1.Artifacts)
 	}
-	if got := task1.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, `llm error response: "agent run failed"`)
+	if task1.Status.Message == nil || len(task1.Status.Message.Parts) != 1 || !strings.Contains(task1.Status.Message.Parts[0].Text(), a2a.ErrUnauthorized.Error()) {
+		t.Fatalf("task1.Status.Message = %v, want one part containing %q", task1.Status.Message, a2a.ErrUnauthorized.Error())
 	}
-	if diff := cmp.Diff(task1.Status.Message.Parts[1].Data(), structuredErr.Data()); diff != "" {
+	if gotCode := task1.Status.Message.Metadata[adka2a.ToA2AMetaKey("error_code")]; gotCode != "A2A_TASK_FAILED" {
+		t.Fatalf("task1.Status.Message error_code = %v, want %q", gotCode, "A2A_TASK_FAILED")
+	}
+	if len(task1.History) == 0 {
+		t.Fatalf("task1.History is empty, want last message carrying [error text, structured error]")
+	}
+	lastMsg := task1.History[len(task1.History)-1]
+	if len(lastMsg.Parts) != 2 {
+		t.Fatalf("last history message Parts = %v, want 2 parts [error text, structured error]", lastMsg.Parts)
+	}
+	if !strings.Contains(lastMsg.Parts[0].Text(), a2a.ErrUnauthorized.Error()) {
+		t.Fatalf("last history message Parts[0].Text() = %q, want contain %q", lastMsg.Parts[0].Text(), a2a.ErrUnauthorized.Error())
+	}
+	if diff := cmp.Diff(structuredErr.Data(), lastMsg.Parts[1].Data()); diff != "" {
 		t.Fatalf("wrong structured error part (-want,+got):\n%s", diff)
 	}
 }

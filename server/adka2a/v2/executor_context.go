@@ -17,10 +17,12 @@ package adka2a
 import (
 	"context"
 	"iter"
+	"sync"
 
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -46,14 +48,40 @@ type ExecutorContext interface {
 	RequestContext() *a2asrv.ExecutorContext
 }
 
+// InterceptorContext is the [ExecutorContext] of one execution, with the app name and artifact service. The executor
+// passes it to the [ExecuteInterceptor.AfterEvent] and [ExecuteInterceptor.AfterAgent] hooks.
+//
+// The executor builds one InterceptorContext per execution, after the session is resolved, and passes the same value
+// to every hook call of that execution: SessionID returns the resolved session ID, which differs from the request
+// converter's when the session service generated one, UserID the request converter's user ID, and RequestContext the
+// request the [ExecuteInterceptor.BeforeAgent] hooks returned. Only the executor implements InterceptorContext, so a
+// later version may add methods to it. A hook must not keep it after the hook returns. Its methods are safe for
+// concurrent use.
+type InterceptorContext interface {
+	ExecutorContext
+
+	// AppName returns the AppName of the [RunnerConfig] the runner provider returned for this execution. It is
+	// empty only when the provider returned an empty one.
+	AppName() string
+
+	// ArtifactService returns the artifact service of the [RunnerConfig] the runner provider returned for this
+	// execution, or nil when none was configured.
+	ArtifactService() artifact.Service
+
+	markArtifactsProcessed(event *session.Event) bool
+}
+
 type executorContext struct {
 	context.Context
 	meta        invocationMeta
 	plugin      *executorPlugin
 	userContent *genai.Content
+
+	artifactsMu             sync.Mutex
+	processedArtifactEvents map[*session.Event]struct{}
 }
 
-func newExecutorContext(ctx context.Context, meta invocationMeta, plugin *executorPlugin, userContent *genai.Content) ExecutorContext {
+func newExecutorContext(ctx context.Context, meta invocationMeta, plugin *executorPlugin, userContent *genai.Content) InterceptorContext {
 	return &executorContext{
 		Context:     ctx,
 		meta:        meta,
@@ -68,6 +96,27 @@ func (ec *executorContext) SessionID() string {
 
 func (ec *executorContext) UserID() string {
 	return ec.meta.userID
+}
+
+func (ec *executorContext) AppName() string {
+	return ec.meta.appName
+}
+
+func (ec *executorContext) ArtifactService() artifact.Service {
+	return ec.meta.artifactService
+}
+
+func (ec *executorContext) markArtifactsProcessed(event *session.Event) bool {
+	ec.artifactsMu.Lock()
+	defer ec.artifactsMu.Unlock()
+	if ec.processedArtifactEvents == nil {
+		ec.processedArtifactEvents = make(map[*session.Event]struct{})
+	}
+	if _, seen := ec.processedArtifactEvents[event]; seen {
+		return false
+	}
+	ec.processedArtifactEvents[event] = struct{}{}
+	return true
 }
 
 func (ec *executorContext) AgentName() string {

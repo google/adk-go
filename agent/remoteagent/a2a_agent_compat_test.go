@@ -18,6 +18,8 @@ import (
 	"context"
 	"iter"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,7 +59,9 @@ func TestCompat_OldExecutor_Direct(t *testing.T) {
 		},
 	}))
 
+	// AfterEventCallback receives the artifact update of each event on the new stream only.
 	executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
+		Stream:     adka2a.StreamNew,
 		OutputMode: adka2a.OutputArtifactPerEvent,
 		RunnerConfig: runner.Config{
 			AppName:        "TestApp",
@@ -67,8 +71,8 @@ func TestCompat_OldExecutor_Direct(t *testing.T) {
 		RunConfig: agent.RunConfig{
 			StreamingMode: agent.StreamingModeSSE,
 		},
-		GenAIPartConverter: func(ctx context.Context, adkEvent *session.Event, part *genai.Part) (legacyA2A.Part, error) {
-			return a2av0.FromV1Part(v2a2a.NewTextPart(part.Text)), nil
+		GenAIPartConverter: func(ctx context.Context, adkEvent *session.Event, part *genai.Part) ([]legacyA2A.Part, error) {
+			return []legacyA2A.Part{a2av0.FromV1Part(v2a2a.NewTextPart(part.Text))}, nil
 		},
 		AfterEventCallback: func(ctx adka2a.ExecutorContext, event *session.Event, processed *legacyA2A.TaskArtifactUpdateEvent) error {
 			if processed.Artifact != nil && len(processed.Artifact.Parts) > 0 {
@@ -213,11 +217,11 @@ func TestCompat_RemoteAgent(t *testing.T) {
 				},
 			},
 			updateConfig: func(config *A2AConfig) {
-				config.GenAIPartConverter = func(ctx context.Context, adkEvent *session.Event, part *genai.Part) (legacyA2A.Part, error) {
+				config.GenAIPartConverter = func(ctx context.Context, adkEvent *session.Event, part *genai.Part) ([]legacyA2A.Part, error) {
 					if part.Text != "" {
-						return a2av0.FromV1Part(v2a2a.NewTextPart("custom:" + part.Text)), nil
+						return []legacyA2A.Part{a2av0.FromV1Part(v2a2a.NewTextPart("custom:" + part.Text))}, nil
 					}
-					return adka2a.ToA2APart(part, nil)
+					return adka2a.ToA2AParts([]*genai.Part{part}, nil)
 				}
 			},
 			wantEventWithText: "converter-verified",
@@ -230,12 +234,12 @@ func TestCompat_RemoteAgent(t *testing.T) {
 				},
 			},
 			updateConfig: func(config *A2AConfig) {
-				config.A2APartConverter = func(ctx context.Context, a2aEvent legacyA2A.Event, part legacyA2A.Part) (*genai.Part, error) {
+				config.A2APartConverter = func(ctx context.Context, a2aEvent legacyA2A.Event, part legacyA2A.Part) ([]*genai.Part, error) {
 					tp, ok := part.(legacyA2A.TextPart)
 					if ok {
-						return genai.NewPartFromText("custom:" + tp.Text), nil
+						return []*genai.Part{genai.NewPartFromText("custom:" + tp.Text)}, nil
 					}
-					return adka2a.ToGenAIPart(part)
+					return adka2a.ToGenAIParts([]legacyA2A.Part{part})
 				}
 			},
 			wantEventWithText: "custom:raw-response",
@@ -657,7 +661,7 @@ func (d *llmStub) Name() string {
 	return d.name
 }
 
-func (*llmStub) Capabilities() model.Capabilities { return model.Capabilities{} }
+func (d *llmStub) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (d *llmStub) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return d.generateContent(ctx, req, stream)
@@ -743,7 +747,8 @@ func TestCompat_A2ACleanupPropagation(t *testing.T) {
 	var wg sync.WaitGroup
 	t.Cleanup(wg.Wait)
 
-	// remoteStreamingChan closes when the subagent's own output first reaches the client.
+	// remoteStreamingChan closes when the sub-agent's own output first reaches the client, as the message of a working
+	// status update; those updates are not sent to statusUpdateEventChan.
 	statusUpdateEventChan := make(chan legacyA2A.Event, 10)
 	remoteStreamingChan := make(chan struct{})
 	wg.Go(func() {
@@ -755,8 +760,8 @@ func TestCompat_A2ACleanupPropagation(t *testing.T) {
 				t.Errorf("client.SendStreamingMessage() error = %v", err)
 				return
 			}
-			if tau, ok := event.(*legacyA2A.TaskArtifactUpdateEvent); ok {
-				if !remoteStreaming && artifactContainsText(tau, remoteArtifactText) {
+			if tsu, ok := event.(*legacyA2A.TaskStatusUpdateEvent); ok && statusMessageContainsText(tsu, remoteArtifactText) {
+				if !remoteStreaming {
 					remoteStreaming = true
 					close(remoteStreamingChan)
 				}
@@ -815,14 +820,652 @@ func TestCompat_A2ACleanupPropagation(t *testing.T) {
 	testutil.AwaitN(t, cancelResultChan, 1, "cancel task")
 }
 
-func artifactContainsText(tau *legacyA2A.TaskArtifactUpdateEvent, substr string) bool {
-	if tau.Artifact == nil {
+func statusMessageContainsText(tsu *legacyA2A.TaskStatusUpdateEvent, substr string) bool {
+	if tsu.Status.Message == nil {
 		return false
 	}
-	for _, p := range tau.Artifact.Parts {
+	for _, p := range tsu.Status.Message.Parts {
 		if tp, ok := p.(legacyA2A.TextPart); ok && strings.Contains(tp.Text, substr) {
 			return true
 		}
 	}
 	return false
+}
+
+func TestCompat_RequestInterceptors(t *testing.T) {
+	t.Run("before_only_and_empty_after_callbacks_preserve_continuation", func(t *testing.T) {
+		var (
+			firstTaskID     v2a2a.TaskID
+			receivedTaskIDs []v2a2a.TaskID
+			receivedTexts   []string
+		)
+		callIdx := 0
+		exec := &mockV2Executor{
+			executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+				return func(yield func(v2a2a.Event, error) bool) {
+					callIdx++
+					if execCtx.Message != nil {
+						receivedTaskIDs = append(receivedTaskIDs, execCtx.Message.TaskID)
+						if len(execCtx.Message.Parts) > 0 {
+							receivedTexts = append(receivedTexts, execCtx.Message.Parts[0].Text())
+						}
+					}
+					if execCtx.StoredTask == nil {
+						firstTaskID = execCtx.TaskID
+						if !yield(v2a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+					}
+					state := v2a2a.TaskStateInputRequired
+					text := "need input"
+					if callIdx == 2 {
+						state = v2a2a.TaskStateCompleted
+						text = "done"
+					}
+					yield(v2a2a.NewStatusUpdateEvent(execCtx, state, v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewTextPart(text))), nil)
+				}
+			},
+		}
+		server := startA2AServer(t, exec)
+		beforeCalls := 0
+		agnt, err := NewA2A(A2AConfig{
+			Name:                  "remote-agent",
+			AgentCard:             newLegacyCard(server.URL),
+			AfterRequestCallbacks: []AfterA2ARequestCallback{},
+			RequestInterceptors: []RequestInterceptor{
+				{
+					BeforeRequest: func(ctx agent.Context, req *legacyA2A.MessageSendParams) (*session.Event, error) {
+						beforeCalls++
+						if len(req.Message.Parts) > 0 {
+							if tp, ok := req.Message.Parts[0].(legacyA2A.TextPart); ok {
+								req.Message.Parts[0] = legacyA2A.TextPart{Text: tp.Text + "[before]", Metadata: tp.Metadata}
+							}
+						}
+						return nil, nil
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		svc := session.InMemoryService()
+		r, err := runner.New(runner.Config{
+			AppName:        t.Name(),
+			Agent:          agnt,
+			SessionService: svc,
+		})
+		if err != nil {
+			t.Fatalf("runner.New() error = %v", err)
+		}
+		sessResp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: t.Name(), UserID: "u1"})
+		if err != nil {
+			t.Fatalf("svc.Create() error = %v", err)
+		}
+		sid := sessResp.Session.ID()
+		for _, text := range []string{"start", "follow-up"} {
+			for _, runErr := range r.Run(t.Context(), "u1", sid, genai.NewContentFromText(text, genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+				if runErr != nil {
+					t.Fatalf("r.Run(%q) error = %v", text, runErr)
+				}
+			}
+		}
+
+		if beforeCalls != 2 {
+			t.Errorf("beforeCalls = %d, want 2", beforeCalls)
+		}
+		if len(receivedTexts) != 2 || receivedTexts[0] != "start[before]" || receivedTexts[1] != "follow-up[before]" {
+			t.Errorf("receivedTexts = %v, want [\"start[before]\", \"follow-up[before]\"]", receivedTexts)
+		}
+		if len(receivedTaskIDs) != 2 {
+			t.Fatalf("len(receivedTaskIDs) = %d, want 2", len(receivedTaskIDs))
+		}
+		if receivedTaskIDs[0] != "" {
+			t.Errorf("turn 1 TaskID = %q, want empty", receivedTaskIDs[0])
+		}
+		if firstTaskID == "" || receivedTaskIDs[1] != firstTaskID {
+			t.Errorf("turn 2 TaskID = %q, want %q", receivedTaskIDs[1], firstTaskID)
+		}
+	})
+
+	t.Run("reverse_after_order_and_nil_a2a_resp_on_reassembled_artifact", func(t *testing.T) {
+		exec := &mockV2Executor{
+			executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+				return func(yield func(v2a2a.Event, error) bool) {
+					if !yield(v2a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+						return
+					}
+					c1 := v2a2a.NewArtifactEvent(execCtx, v2a2a.NewTextPart("chunk1"))
+					c1.Artifact.ID = "art-1"
+					c1.Append = false
+					c1.LastChunk = false
+					if !yield(c1, nil) {
+						return
+					}
+					c2 := v2a2a.NewArtifactEvent(execCtx, v2a2a.NewTextPart("chunk2"))
+					c2.Artifact.ID = "art-1"
+					c2.Append = true
+					c2.LastChunk = false
+					if !yield(c2, nil) {
+						return
+					}
+					yield(v2a2a.NewStatusUpdateEvent(execCtx, v2a2a.TaskStateCompleted, nil), nil)
+				}
+			},
+		}
+		server := startA2AServer(t, exec)
+		seenNilA2AResp := false
+		seenConvertedArtifactUpdate := false
+		appendSuffix := func(tag string) AfterA2ARequestInterceptor {
+			return func(ctx agent.Context, req *legacyA2A.MessageSendParams, a2aResp legacyA2A.Event, resp *session.Event) (*session.Event, error) {
+				if a2aResp == nil {
+					seenNilA2AResp = true
+				} else if _, ok := a2aResp.(*legacyA2A.TaskArtifactUpdateEvent); ok {
+					seenConvertedArtifactUpdate = true
+				}
+				if resp != nil && !resp.Partial && resp.Content != nil && len(resp.Content.Parts) > 0 {
+					cp := *resp
+					content := *resp.Content
+					parts := make([]*genai.Part, len(resp.Content.Parts))
+					for i, p := range resp.Content.Parts {
+						pCopy := *p
+						parts[i] = &pCopy
+					}
+					parts[0].Text += tag
+					content.Parts = parts
+					cp.Content = &content
+					return &cp, nil
+				}
+				return resp, nil
+			}
+		}
+
+		agnt, err := NewA2A(A2AConfig{
+			Name:      "remote-agent",
+			AgentCard: newLegacyCard(server.URL),
+			RequestInterceptors: []RequestInterceptor{
+				{AfterRequest: appendSuffix("[i1]")},
+				{AfterRequest: appendSuffix("[i2]")},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		events, err := runAndCollect(newInvocationContext(t, []*session.Event{newUserHello()}), agnt)
+		if err != nil {
+			t.Fatalf("agent.Run() error = %v", err)
+		}
+		if !seenNilA2AResp {
+			t.Error("expected seenNilA2AResp == true on synthesized reassembled artifact event")
+		}
+		if !seenConvertedArtifactUpdate {
+			t.Error("expected seenConvertedArtifactUpdate == true for streamed chunk")
+		}
+		var nonPartialText string
+		for _, ev := range events {
+			if !ev.Partial && ev.Content != nil && len(ev.Content.Parts) > 0 {
+				nonPartialText = ev.Content.Parts[0].Text
+			}
+		}
+		if nonPartialText != "chunk1chunk2[i2][i1]" {
+			t.Errorf("nonPartialText = %q, want %q", nonPartialText, "chunk1chunk2[i2][i1]")
+		}
+	})
+
+	t.Run("after_request_nil_drops_event_and_disables_continuation", func(t *testing.T) {
+		var receivedTaskIDs []v2a2a.TaskID
+		callIdx := 0
+		exec := &mockV2Executor{
+			executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+				return func(yield func(v2a2a.Event, error) bool) {
+					callIdx++
+					if execCtx.Message != nil {
+						receivedTaskIDs = append(receivedTaskIDs, execCtx.Message.TaskID)
+					}
+					if execCtx.StoredTask == nil {
+						if !yield(v2a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+							return
+						}
+					}
+					if callIdx == 1 {
+						yield(v2a2a.NewStatusUpdateEvent(execCtx, v2a2a.TaskStateInputRequired, v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewTextPart("pause"))), nil)
+						return
+					}
+					yield(v2a2a.NewStatusUpdateEvent(execCtx, v2a2a.TaskStateCompleted, v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewTextPart("drop-this"))), nil)
+				}
+			},
+		}
+		server := startA2AServer(t, exec)
+		agnt, err := NewA2A(A2AConfig{
+			Name:      "remote-agent",
+			AgentCard: newLegacyCard(server.URL),
+			RequestInterceptors: []RequestInterceptor{
+				{
+					AfterRequest: func(ctx agent.Context, req *legacyA2A.MessageSendParams, a2aResp legacyA2A.Event, resp *session.Event) (*session.Event, error) {
+						if resp != nil && resp.Content != nil && len(resp.Content.Parts) > 0 && resp.Content.Parts[0].Text == "drop-this" {
+							return nil, nil
+						}
+						return resp, nil
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		svc := session.InMemoryService()
+		r, err := runner.New(runner.Config{
+			AppName:        t.Name(),
+			Agent:          agnt,
+			SessionService: svc,
+		})
+		if err != nil {
+			t.Fatalf("runner.New() error = %v", err)
+		}
+		sessResp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: t.Name(), UserID: "u1"})
+		if err != nil {
+			t.Fatalf("svc.Create() error = %v", err)
+		}
+		sid := sessResp.Session.ID()
+
+		var turn1Events, turn2Events []*session.Event
+		for ev, runErr := range r.Run(t.Context(), "u1", sid, genai.NewContentFromText("turn1", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+			if runErr != nil {
+				t.Fatalf("turn 1 error = %v", runErr)
+			}
+			turn1Events = append(turn1Events, ev)
+		}
+		for ev, runErr := range r.Run(t.Context(), "u1", sid, genai.NewContentFromText("turn2", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+			if runErr != nil {
+				t.Fatalf("turn 2 error = %v", runErr)
+			}
+			turn2Events = append(turn2Events, ev)
+		}
+
+		if len(turn1Events) != 2 {
+			t.Errorf("len(turn1Events) = %d, want 2", len(turn1Events))
+		}
+		if len(turn2Events) != 1 {
+			t.Errorf("len(turn2Events) = %d, want 1 (content-less snapshot; completed event dropped)", len(turn2Events))
+		}
+		if len(receivedTaskIDs) != 2 {
+			t.Fatalf("len(receivedTaskIDs) = %d, want 2", len(receivedTaskIDs))
+		}
+		if receivedTaskIDs[1] != "" {
+			t.Errorf("turn 2 TaskID = %q, want empty (continuation disabled by AfterRequest)", receivedTaskIDs[1])
+		}
+	})
+}
+
+func TestLegacyRemoteAgent_ValidationContextBuilderForwardingAndConverters(t *testing.T) {
+	dummyCard := newLegacyCard("https://localhost:9999")
+
+	t.Run("validation", func(t *testing.T) {
+		invalidConfigs := []struct {
+			name string
+			cfg  A2AConfig
+		}{
+			{
+				name: "invalid_session_context_id_forwarding",
+				cfg:  A2AConfig{Name: "r", AgentCard: dummyCard, SessionContextIDForwarding: SessionContextIDForwarding("bogus")},
+			},
+			{
+				name: "converter_combined_with_task_converter",
+				cfg: A2AConfig{
+					Name:      "r",
+					AgentCard: dummyCard,
+					Converter: func(agent.InvocationContext, *legacyA2A.MessageSendParams, legacyA2A.Event, error) (*session.Event, error) {
+						return nil, nil
+					},
+					TaskConverter: func(agent.InvocationContext, *legacyA2A.Task, adka2a.A2APartConverter) (*session.Event, error) {
+						return nil, nil
+					},
+				},
+			},
+		}
+		for _, tc := range invalidConfigs {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := NewA2A(tc.cfg)
+				if err == nil || got != nil {
+					t.Errorf("NewA2A(%s) = (%v, %v), want (nil, non-nil error)", tc.name, got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("context_builder_and_session_forwarding_and_v03_wire_serialization", func(t *testing.T) {
+		var (
+			receivedTexts            []string
+			receivedContextIDs       []string
+			afterSawEmptyPartsNonNil bool
+			callIdx                  int
+		)
+		exec := &mockV2Executor{
+			executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+				return func(yield func(v2a2a.Event, error) bool) {
+					callIdx++
+					if execCtx.Message != nil {
+						receivedContextIDs = append(receivedContextIDs, execCtx.Message.ContextID)
+						for _, p := range execCtx.Message.Parts {
+							receivedTexts = append(receivedTexts, p.Text())
+						}
+					}
+					if callIdx == 1 {
+						// Return a completed Task with a non-nil 0-part Status.Message
+						emptyMsg := v2a2a.NewMessage(v2a2a.MessageRoleAgent)
+						emptyMsg.ID = "empty-msg-1"
+						yield(&v2a2a.Task{
+							ID:        execCtx.TaskID,
+							ContextID: execCtx.ContextID,
+							Status: v2a2a.TaskStatus{
+								State:   v2a2a.TaskStateCompleted,
+								Message: emptyMsg,
+							},
+						}, nil)
+						return
+					}
+					// Call 2: completed Task with Status.Message == nil
+					yield(&v2a2a.Task{
+						ID:        execCtx.TaskID,
+						ContextID: execCtx.ContextID,
+						Status: v2a2a.TaskStatus{
+							State:   v2a2a.TaskStateCompleted,
+							Message: nil,
+						},
+					}, nil)
+				}
+			},
+		}
+		server := startA2AServer(t, exec)
+
+		agnt, err := NewA2A(A2AConfig{
+			Name:                       "remote-v03",
+			AgentCard:                  newLegacyCard(server.URL),
+			SessionContextIDForwarding: SessionContextIDRaw,
+			RequestInterceptors: []RequestInterceptor{
+				{
+					AfterRequest: func(_ agent.Context, _ *legacyA2A.MessageSendParams, a2aResp legacyA2A.Event, resp *session.Event) (*session.Event, error) {
+						if task, ok := a2aResp.(*legacyA2A.Task); ok && task.Status.Message != nil && task.Status.Message.ID == "empty-msg-1" {
+							afterSawEmptyPartsNonNil = task.Status.Message.Parts != nil && len(task.Status.Message.Parts) == 0
+						}
+						return resp, nil
+					},
+				},
+			},
+			ContextBuilder: func(ctx agent.InvocationContext, agentName string, partConverter adka2a.GenAIPartConverter) (legacyA2A.ContentParts, string, error) {
+				parts, convErr := partConverter(ctx, nil, genai.NewPartFromText("built-by-"+agentName))
+				if convErr != nil {
+					return nil, "", convErr
+				}
+				return parts, "", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		ic := newInvocationContext(t, []*session.Event{newUserHello()})
+		wantSessID := ic.Session().ID()
+
+		evs1, err := runAndCollect(ic, agnt)
+		if err != nil {
+			t.Fatalf("turn 1 Run() error = %v", err)
+		}
+		if len(evs1) != 1 {
+			t.Fatalf("len(evs1) = %d, want 1", len(evs1))
+		}
+		if len(receivedTexts) != 1 || receivedTexts[0] != "built-by-remote-v03" {
+			t.Errorf("receivedTexts = %v, want [\"built-by-remote-v03\"]", receivedTexts)
+		}
+		if len(receivedContextIDs) != 1 || receivedContextIDs[0] != wantSessID {
+			t.Errorf("receivedContextIDs = %v, want [%q]", receivedContextIDs, wantSessID)
+		}
+
+		resp1, _ := evs1[0].CustomMetadata["a2a:response"].(map[string]any)
+		status1, _ := resp1["status"].(map[string]any)
+		if status1["state"] != "completed" {
+			t.Errorf("turn 1 a2a:response.status.state = %v, want \"completed\"", status1["state"])
+		}
+		msg1, _ := status1["message"].(map[string]any)
+		if msg1["role"] != "agent" {
+			t.Errorf("turn 1 a2a:response.status.message.role = %v, want \"agent\"", msg1["role"])
+		}
+		parts1, ok := msg1["parts"].([]any)
+		if !ok || parts1 == nil || len(parts1) != 0 {
+			t.Errorf("turn 1 a2a:response.status.message.parts = %#v, want non-nil empty []any{}", msg1["parts"])
+		}
+		if !afterSawEmptyPartsNonNil {
+			t.Errorf("AfterRequest saw nil Status.Message.Parts on 0-part legacy Task; want non-nil legacyA2A.ContentParts{}")
+		}
+		req1, _ := evs1[0].CustomMetadata["a2a:request"].(map[string]any)
+		reqMsg1, _ := req1["message"].(map[string]any)
+		if reqMsg1["role"] != "user" {
+			t.Errorf("turn 1 a2a:request.message.role = %v, want \"user\"", reqMsg1["role"])
+		}
+
+		evs2, err := runAndCollect(ic, agnt)
+		if err != nil {
+			t.Fatalf("turn 2 Run() error = %v", err)
+		}
+		if len(evs2) != 1 {
+			t.Fatalf("len(evs2) = %d, want 1", len(evs2))
+		}
+		resp2, _ := evs2[0].CustomMetadata["a2a:response"].(map[string]any)
+		status2, _ := resp2["status"].(map[string]any)
+		if _, hasMsg := status2["message"]; hasMsg {
+			t.Errorf("turn 2 a2a:response.status has unexpected message field when Status.Message == nil: %#v", status2["message"])
+		}
+	})
+
+	t.Run("per_slot_converters", func(t *testing.T) {
+		adkExtMeta := map[string]any{"https://google.github.io/adk-docs/a2a/a2a-extension/": true}
+		exec := &mockV2Executor{
+			executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+				return func(yield func(v2a2a.Event, error) bool) {
+					emptyTaskMsg := v2a2a.NewMessage(v2a2a.MessageRoleAgent)
+					emptyTaskMsg.ID = "m-task-empty"
+					task := v2a2a.NewSubmittedTask(execCtx, execCtx.Message)
+					task.Status.Message = emptyTaskMsg
+					task.Metadata = adkExtMeta
+					if !yield(task, nil) {
+						return
+					}
+					au := v2a2a.NewArtifactEvent(execCtx, v2a2a.NewTextPart("art-body"))
+					au.Metadata = adkExtMeta
+					au.LastChunk = true
+					if !yield(au, nil) {
+						return
+					}
+					su := v2a2a.NewStatusUpdateEvent(execCtx, v2a2a.TaskStateCompleted, v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewTextPart("status-done")))
+					su.Metadata = adkExtMeta
+					yield(su, nil)
+				}
+			},
+		}
+		server := startA2AServer(t, exec)
+
+		var taskConvCalls, artConvCalls, statusConvCalls int
+		var taskSawEmptyPartsNonNil bool
+		agnt, err := NewA2A(A2AConfig{
+			Name:      "slot-agent",
+			AgentCard: newLegacyCard(server.URL),
+			TaskConverter: func(ctx agent.InvocationContext, task *legacyA2A.Task, pc adka2a.A2APartConverter) (*session.Event, error) {
+				taskConvCalls++
+				if task.Status.Message != nil && task.Status.Message.ID == "m-task-empty" {
+					taskSawEmptyPartsNonNil = task.Status.Message.Parts != nil && len(task.Status.Message.Parts) == 0
+				}
+				return adka2a.ToSessionEventWithParts(ctx, task, pc)
+			},
+			ArtifactUpdateConverter: func(ctx agent.InvocationContext, update *legacyA2A.TaskArtifactUpdateEvent, pc adka2a.A2APartConverter) (*session.Event, error) {
+				artConvCalls++
+				return adka2a.ToSessionEventWithParts(ctx, update, pc)
+			},
+			StatusUpdateConverter: func(ctx agent.InvocationContext, update *legacyA2A.TaskStatusUpdateEvent, pc adka2a.A2APartConverter) (*session.Event, error) {
+				statusConvCalls++
+				return adka2a.ToSessionEventWithParts(ctx, update, pc)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		evs, err := runAndCollect(newInvocationContext(t, []*session.Event{newUserHello()}), agnt)
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if taskConvCalls != 1 || artConvCalls != 1 || statusConvCalls != 1 {
+			t.Errorf("converter calls = (task:%d, art:%d, status:%d), want (1, 1, 1)", taskConvCalls, artConvCalls, statusConvCalls)
+		}
+		if !taskSawEmptyPartsNonNil {
+			t.Errorf("TaskConverter saw nil Status.Message.Parts on 0-part legacy Task; want non-nil legacyA2A.ContentParts{}")
+		}
+		if len(evs) != 2 {
+			t.Fatalf("len(evs) = %d, want 2 (artifact + completed status)", len(evs))
+		}
+	})
+}
+
+func TestLegacyRemoteAgent_SlotConverterReceivesSeveralParts(t *testing.T) {
+	testCases := []struct {
+		name      string
+		converter adka2a.A2APartConverter
+		part      *v2a2a.Part
+		wantTexts []string
+	}{
+		{
+			name: "every part the converter returns",
+			converter: func(context.Context, legacyA2A.Event, legacyA2A.Part) ([]*genai.Part, error) {
+				return []*genai.Part{{Text: "a"}, {Text: "b"}}, nil
+			},
+			part:      v2a2a.NewTextPart("s"),
+			wantTexts: []string{"a", "b"},
+		},
+		{
+			name:      "default conversion drops a data part without a value",
+			part:      &v2a2a.Part{Content: v2a2a.Data{}},
+			wantTexts: []string{},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			exec := &mockV2Executor{
+				executeFn: func(ctx context.Context, execCtx *v2asrv.ExecutorContext) iter.Seq2[v2a2a.Event, error] {
+					return func(yield func(v2a2a.Event, error) bool) {
+						task := v2a2a.NewSubmittedTask(execCtx, execCtx.Message)
+						task.Status = v2a2a.TaskStatus{State: v2a2a.TaskStateCompleted}
+						task.Artifacts = []*v2a2a.Artifact{{ID: "art-1", Parts: v2a2a.ContentParts{tc.part}}}
+						// The task converter slot runs only for an event the peer marks as ADK's.
+						task.Metadata = map[string]any{"https://google.github.io/adk-docs/a2a/a2a-extension/": true}
+						yield(task, nil)
+					}
+				},
+			}
+			server := startA2AServer(t, exec)
+			var (
+				called   bool
+				gotParts []*genai.Part
+				gotErr   error
+			)
+			agnt, err := NewA2A(A2AConfig{
+				Name:             "slot-agent",
+				AgentCard:        newLegacyCard(server.URL),
+				A2APartConverter: tc.converter,
+				TaskConverter: func(ctx agent.InvocationContext, task *legacyA2A.Task, pc adka2a.A2APartConverter) (*session.Event, error) {
+					called = true
+					gotParts, gotErr = pc(ctx, task, task.Artifacts[0].Parts[0])
+					return adka2a.ToSessionEventWithParts(ctx, task, pc)
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewA2A() error = %v", err)
+			}
+
+			if _, err := runAndCollect(newInvocationContext(t, []*session.Event{newUserHello()}), agnt); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+
+			if !called {
+				t.Fatal("TaskConverter was not called")
+			}
+			if gotErr != nil {
+				t.Fatalf("pc() error = %v, want nil", gotErr)
+			}
+			gotTexts := []string{}
+			for _, p := range gotParts {
+				gotTexts = append(gotTexts, p.Text)
+			}
+			if !slices.Equal(gotTexts, tc.wantTexts) {
+				t.Errorf("pc() part texts = %q, want %q", gotTexts, tc.wantTexts)
+			}
+		})
+	}
+}
+
+func TestLegacyRemoteAgent_ContextBuilderReceivesSeveralParts(t *testing.T) {
+	t.Run("every part the converter returns", func(t *testing.T) {
+		var gotParts []legacyA2A.Part
+		agnt, err := NewA2A(A2AConfig{
+			Name:      "remote-v03",
+			AgentCard: newLegacyCard("https://localhost:9999"),
+			GenAIPartConverter: func(context.Context, *session.Event, *genai.Part) ([]legacyA2A.Part, error) {
+				return []legacyA2A.Part{legacyA2A.TextPart{Text: "a"}, legacyA2A.TextPart{Text: "b"}}, nil
+			},
+			ContextBuilder: func(ctx agent.InvocationContext, _ string, partConverter adka2a.GenAIPartConverter) (legacyA2A.ContentParts, string, error) {
+				parts, convErr := partConverter(ctx, nil, genai.NewPartFromText("s"))
+				if convErr != nil {
+					return nil, "", convErr
+				}
+				gotParts = parts
+				return nil, "", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		if _, err := runAndCollect(newInvocationContext(t, []*session.Event{newUserHello()}), agnt); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+
+		want := []legacyA2A.Part{legacyA2A.TextPart{Text: "a"}, legacyA2A.TextPart{Text: "b"}}
+		if !reflect.DeepEqual(gotParts, want) {
+			t.Errorf("partConverter() parts = %#v, want %#v", gotParts, want)
+		}
+	})
+
+	t.Run("a nil element fails the call", func(t *testing.T) {
+		var (
+			called bool
+			gotErr error
+		)
+		agnt, err := NewA2A(A2AConfig{
+			Name:      "remote-v03",
+			AgentCard: newLegacyCard("https://localhost:9999"),
+			GenAIPartConverter: func(context.Context, *session.Event, *genai.Part) ([]legacyA2A.Part, error) {
+				return []legacyA2A.Part{nil}, nil
+			},
+			ContextBuilder: func(ctx agent.InvocationContext, _ string, partConverter adka2a.GenAIPartConverter) (legacyA2A.ContentParts, string, error) {
+				called = true
+				_, gotErr = partConverter(ctx, nil, genai.NewPartFromText("s"))
+				return nil, "", nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewA2A() error = %v", err)
+		}
+
+		if _, err := runAndCollect(newInvocationContext(t, []*session.Event{newUserHello()}), agnt); err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+
+		if !called {
+			t.Fatal("ContextBuilder was not called")
+		}
+		if want := "part converter returned a nil part at index 0"; gotErr == nil || gotErr.Error() != want {
+			t.Errorf("partConverter() error = %v, want %q", gotErr, want)
+		}
+	})
 }
