@@ -1954,3 +1954,239 @@ func BenchmarkStreamingResponseAggregator(b *testing.B) {
 		})
 	}
 }
+
+// aggregateParts sends each part as its own streamed chunk, the last one with
+// FinishReasonStop, and returns the parts of the aggregated final response.
+func aggregateParts(t *testing.T, parts []*genai.Part) []*genai.Part {
+	t.Helper()
+	aggregator := llminternal.NewStreamingResponseAggregator()
+	for i, part := range parts {
+		chunk := &genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+			Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}},
+		}}}
+		if i == len(parts)-1 {
+			chunk.Candidates[0].FinishReason = genai.FinishReasonStop
+		}
+		for _, err := range aggregator.ProcessResponse(t.Context(), chunk) {
+			if err != nil {
+				t.Fatalf("chunk %d: %v", i, err)
+			}
+		}
+	}
+	return aggregator.Close().Content.Parts
+}
+
+func functionCallsOf(parts []*genai.Part) []*genai.FunctionCall {
+	var calls []*genai.FunctionCall
+	for _, p := range parts {
+		if p.FunctionCall != nil {
+			calls = append(calls, p.FunctionCall)
+		}
+	}
+	return calls
+}
+
+func fcPart(fc *genai.FunctionCall) *genai.Part { return &genai.Part{FunctionCall: fc} }
+
+func partialArg(path, value string) *genai.FunctionCall {
+	return &genai.FunctionCall{PartialArgs: []*genai.PartialArg{{JsonPath: path, StringValue: value}}, WillContinue: new(true)}
+}
+
+// endChunks are the forms of the chunk that closes a streamed call. Vertex
+// usually omits WillContinue on it, since proto3 JSON drops a false bool, and
+// genai decodes "args":{} to an empty, non-nil map.
+var endChunks = []struct {
+	name string
+	end  func(callName string) *genai.FunctionCall
+}{
+	{"WillContinue false", func(string) *genai.FunctionCall { return &genai.FunctionCall{WillContinue: new(false)} }},
+	{"WillContinue omitted", func(string) *genai.FunctionCall { return &genai.FunctionCall{} }},
+	{"empty Args", func(string) *genai.FunctionCall { return &genai.FunctionCall{Args: map[string]any{}} }},
+	{"repeated name", func(callName string) *genai.FunctionCall { return &genai.FunctionCall{Name: callName} }},
+}
+
+// A streamed call ends with a chunk that carries no partial arguments. The call
+// must be complete at that point, so a second streamed call that follows,
+// whether to another tool or the same one, does not merge into it.
+func TestStreamedFunctionCallsBackToBack(t *testing.T) {
+	for _, ec := range endChunks {
+		for _, second := range []struct{ name, path, value string }{
+			{"get_time", "$.zone", "CET"},
+			{"get_weather", "$.city", "Rome"},
+		} {
+			t.Run(ec.name+"/then "+second.name, func(t *testing.T) {
+				parts := []*genai.Part{
+					fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+					fcPart(partialArg("$.city", "Paris")),
+					fcPart(ec.end("get_weather")),
+					fcPart(&genai.FunctionCall{Name: second.name, ID: "fc_2", WillContinue: new(true)}),
+					fcPart(partialArg(second.path, second.value)),
+					fcPart(ec.end(second.name)),
+				}
+				want := []*genai.FunctionCall{
+					{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+					{Name: second.name, ID: "fc_2", Args: map[string]any{second.path[2:]: second.value}},
+				}
+				if diff := cmp.Diff(want, functionCallsOf(aggregateParts(t, parts))); diff != "" {
+					t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
+
+// Text the model writes after a streamed call has ended must follow the call,
+// as it did in the stream.
+func TestStreamedFunctionCallKeepsOrderWithLaterText(t *testing.T) {
+	for _, ec := range endChunks {
+		t.Run(ec.name, func(t *testing.T) {
+			got := aggregateParts(t, []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+				fcPart(partialArg("$.city", "Paris")),
+				fcPart(ec.end("get_weather")),
+				{Text: "Checking now."},
+			})
+			if n := len(got); n != 2 {
+				t.Fatalf("got %d parts, want 2: %+v", n, got)
+			}
+			if got[0].FunctionCall == nil || got[1].Text != "Checking now." {
+				t.Errorf("parts out of order: [0]=%+v [1]=%+v, want call then text", got[0], got[1])
+			}
+		})
+	}
+}
+
+// A streamed call to another tool that starts while a call is still open, with
+// no end chunk in between, closes the open call first.
+func TestNewStreamedFunctionCallClosesOpenCall(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "fc_2", WillContinue: new(true)}),
+		fcPart(partialArg("$.zone", "CET")),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+	}))
+	want := []*genai.FunctionCall{
+		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+		{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// A complete, non-streamed call that arrives while a streamed call is open
+// closes the open call first, so each keeps its own arguments and the order of
+// the stream.
+func TestNonStreamedFunctionCallClosesOpenCall(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}}),
+	}))
+	want := []*genai.FunctionCall{
+		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+		{Name: "get_time", ID: "fc_2", Args: map[string]any{"zone": "CET"}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// A complete call sent in one chunk with WillContinue false, for example by a
+// proxy that writes proto3 defaults, is not streamed: it keeps its Args and
+// takes the thought signature of the part before it.
+func TestCompleteFunctionCallWithWillContinueFalseKeepsArgs(t *testing.T) {
+	got := aggregateParts(t, []*genai.Part{
+		{Text: "Let me check.", Thought: true, ThoughtSignature: []byte("sig")},
+		fcPart(&genai.FunctionCall{Name: "get_time", ID: "x", Args: map[string]any{"zone": "CET"}, WillContinue: new(false)}),
+	})
+	want := []*genai.FunctionCall{{Name: "get_time", ID: "x", Args: map[string]any{"zone": "CET"}, WillContinue: new(false)}}
+	if diff := cmp.Diff(want, functionCallsOf(got)); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+	}
+	if fc := got[len(got)-1]; string(fc.ThoughtSignature) != "sig" {
+		t.Errorf("function call thought signature = %q, want %q", fc.ThoughtSignature, "sig")
+	}
+}
+
+// A nameless end chunk that arrives when no call is open must not leave its ID
+// or thought signature behind for the next streamed call.
+func TestStrayEndChunkDoesNotLeakIntoNextCall(t *testing.T) {
+	got := aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+		{FunctionCall: &genai.FunctionCall{ID: "fc_1", WillContinue: new(false)}, ThoughtSignature: []byte("old")},
+		fcPart(&genai.FunctionCall{Name: "get_time", WillContinue: new(true)}),
+		fcPart(partialArg("$.zone", "CET")),
+		fcPart(&genai.FunctionCall{WillContinue: new(false)}),
+	})
+	calls := functionCallsOf(got)
+	want := []*genai.FunctionCall{
+		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+		{Name: "get_time", Args: map[string]any{"zone": "CET"}},
+	}
+	if diff := cmp.Diff(want, calls); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+	}
+	for _, p := range got {
+		if p.FunctionCall != nil && p.FunctionCall.Name == "get_time" && p.ThoughtSignature != nil {
+			t.Errorf("get_time inherited thought signature %q from the stray end chunk", p.ThoughtSignature)
+		}
+	}
+}
+
+// A complete zero-argument call to the same tool, with another ID, that
+// arrives while a streamed call is open closes the open call first, so both
+// calls survive with their own IDs and arguments.
+func TestSameToolCallWithOtherIDClosesOpenCall(t *testing.T) {
+	got := functionCallsOf(aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+		fcPart(partialArg("$.city", "Paris")),
+		fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_2", Args: map[string]any{}}),
+	}))
+	want := []*genai.FunctionCall{
+		{Name: "get_weather", ID: "fc_1", Args: map[string]any{"city": "Paris"}},
+		{Name: "get_weather", ID: "fc_2", Args: map[string]any{}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("assembled function calls mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// Only a named chunk starts a new call. A nameless chunk that carries another
+// ID, whether it streams more arguments or ends the call, continues the open
+// call instead of splitting it.
+func TestNamelessChunkWithOtherIDContinuesOpenCall(t *testing.T) {
+	for _, end := range []struct {
+		name  string
+		chunk *genai.FunctionCall
+	}{
+		{"then end chunk", &genai.FunctionCall{WillContinue: new(false)}},
+		{"end chunk with other ID", &genai.FunctionCall{ID: "fc_other", WillContinue: new(false)}},
+	} {
+		t.Run(end.name, func(t *testing.T) {
+			calls := functionCallsOf(aggregateParts(t, []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "get_weather", ID: "fc_1", WillContinue: new(true)}),
+				fcPart(partialArg("$.city", "Paris")),
+				fcPart(&genai.FunctionCall{
+					ID:           "fc_other",
+					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.unit", StringValue: "C"}},
+					WillContinue: new(true),
+				}),
+				fcPart(end.chunk),
+			}))
+			if n := len(calls); n != 1 {
+				t.Fatalf("got %d function calls, want 1: %+v", n, calls)
+			}
+			want := map[string]any{"city": "Paris", "unit": "C"}
+			if calls[0].Name != "get_weather" {
+				t.Errorf("function call name = %q, want %q", calls[0].Name, "get_weather")
+			}
+			if diff := cmp.Diff(want, calls[0].Args); diff != "" {
+				t.Errorf("function call args mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

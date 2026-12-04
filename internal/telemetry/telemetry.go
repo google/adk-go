@@ -34,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -52,6 +53,7 @@ var (
 	gcpVertexAgentToolResponseName  = attribute.Key("gcp.vertex.agent.tool_response")
 	gcpVertexAgentInvocationID      = attribute.Key("gcp.vertex.agent.invocation_id")
 	genAIUsageCacheReadInputTokens  = attribute.Key("gen_ai.usage.cache_read.input_tokens")
+	genAIUsageCacheWriteInputTokens = attribute.Key("gen_ai.usage.cache_write.input_tokens")
 	genAIUsageReasoningOutputTokens = attribute.Key("gen_ai.usage.reasoning.output_tokens")
 	genAIToolCallArguments          = attribute.Key("gen_ai.tool.call.arguments")
 	genAIToolCallResult             = attribute.Key("gen_ai.tool.call.result")
@@ -112,6 +114,9 @@ type GenerateContentParams struct {
 	// Request is required.
 	Request *model.LLMRequest
 	Backend genai.Backend
+	// Provider is the gen_ai.provider.name of the call, from
+	// [genaiprovider.Resolve].
+	Provider string
 	// Stream reports whether the model was asked to stream. A call that is not
 	// streamed ends at its one response, whether or not it reports a finish
 	// reason. Unlike adk-python, which waits for the generator to finish, so
@@ -129,8 +134,8 @@ func startGenerateContentSpan(ctx context.Context, params GenerateContentParams)
 		semconv.GenAIOperationNameGenerateContent,
 		semconv.GenAIRequestModel(modelName),
 	}
-	if provider, ok := providerName(params.ModelName, params.Backend); ok && !useLegacySchema() {
-		attrs = append(attrs, provider)
+	if !useLegacySchema() {
+		attrs = append(attrs, genAIProviderName.String(params.Provider))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("generate_content %s", modelName), trace.WithAttributes(attrs...))
 	// After the sampling decision, not before: converting a whole conversation
@@ -183,16 +188,19 @@ func (r generateContentResult) responseModel() string {
 	return r.RequestModel
 }
 
-// usage is the token usage of the latest response that reports any, as a
-// stream may repeat it on every chunk or put it on one.
-func (r generateContentResult) usage() *genai.GenerateContentResponseUsageMetadata {
+// usageResponse is the latest response that reports token usage, as a stream
+// may repeat it on every chunk or put it on one.
+func (r generateContentResult) usageResponse() *model.LLMResponse {
 	if useLegacySchema() {
-		return r.Response.UsageMetadata
+		if r.Response.UsageMetadata == nil {
+			return nil
+		}
+		return r.Response
 	}
 	responses := r.responses()
 	for _, response := range slices.Backward(responses) {
-		if u := response.UsageMetadata; u != nil {
-			return u
+		if response.UsageMetadata != nil {
+			return response
 		}
 	}
 	return nil
@@ -200,6 +208,9 @@ func (r generateContentResult) usage() *genai.GenerateContentResponseUsageMetada
 
 // traceGenerateContentResult records the result of the generate_content operation, including token usage and finish reason.
 func traceGenerateContentResult(span trace.Span, params generateContentResult) {
+	if !span.IsRecording() {
+		return
+	}
 	RecordError(span, params.Error)
 	span.SetAttributes(generateContentResultAttributes(params)...)
 	if captureContentOnSpans() {
@@ -230,7 +241,8 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	if model := params.responseModel(); model != "" {
 		attrs = append(attrs, semconv.GenAIResponseModel(model))
 	}
-	if u := params.usage(); u != nil {
+	if resp := params.usageResponse(); resp != nil {
+		u := resp.UsageMetadata
 		attrs = append(attrs,
 			// Tool-use prompt tokens are reported separately from PromptTokenCount and
 			// are billed as input, so they belong in gen_ai.usage.input_tokens. This
@@ -244,6 +256,9 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 			genAIUsageCacheReadInputTokens.Int(int(u.CachedContentTokenCount)),
 			genAIUsageReasoningOutputTokens.Int(int(u.ThoughtsTokenCount)),
 		)
+		if n, _ := resp.CustomMetadata[modelmetadata.AnthropicCacheCreationInputTokens].(int64); n > 0 {
+			attrs = append(attrs, genAIUsageCacheWriteInputTokens.Int64(n))
+		}
 	}
 	return attrs
 }
@@ -283,6 +298,11 @@ type TraceToolResultParams struct {
 
 // TraceToolResult records the tool execution events.
 func TraceToolResult(span trace.Span, params TraceToolResultParams) {
+	// A span that does not record drops all of it, the serialized response
+	// included.
+	if !span.IsRecording() {
+		return
+	}
 	RecordError(span, params.Error)
 
 	attributes := []attribute.KeyValue{
@@ -394,6 +414,11 @@ func StartTrace(ctx context.Context, traceName string) (context.Context, trace.S
 
 // TraceMergedToolCallsResult records the result of the merged tool calls, including status and tool execution events.
 func TraceMergedToolCallsResult(span trace.Span, fnResponseEvent *session.Event, err error) {
+	// A span that does not record drops all of it, the serialized event
+	// included.
+	if !span.IsRecording() {
+		return
+	}
 	RecordError(span, err)
 	attributes := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(executeToolName),

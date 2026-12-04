@@ -17,7 +17,11 @@ package llminternal
 import (
 	"fmt"
 	"iter"
+	"maps"
+	"net/http"
 	"reflect"
+	"slices"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -43,6 +47,18 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 			req.Config = &genai.GenerateContentConfig{}
 		}
 
+		if rc := ctx.RunConfig(); rc != nil {
+			if runHTTP := runHTTPOptionsFor(state.Model, rc.HTTPOptions); runHTTP != nil {
+				mergeRunConfigHTTPOptions(req.Config, runHTTP)
+			}
+			if labels := runLabelsFor(state.Model, rc.Labels); len(labels) > 0 {
+				if req.Config.Labels == nil {
+					req.Config.Labels = make(map[string]string, len(labels))
+				}
+				maps.Copy(req.Config.Labels, labels)
+			}
+		}
+
 		// Set OutputSchema directly if no tools are present or native combo support exists.
 		// Otherwise, OutputSchemaRequestProcessor will be used to provide a tool-based workaround.
 		//
@@ -62,19 +78,96 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 	}
 }
 
+// runHTTPOptionsFor returns the part of the run's HTTP options opts to merge
+// into a request for llm: all of opts, or what llm keeps of them as a
+// model.RunHTTPOptionsFilter.
+func runHTTPOptionsFor(llm model.LLM, opts *genai.HTTPOptions) *genai.HTTPOptions {
+	if opts == nil {
+		return nil
+	}
+	if f, ok := llm.(model.RunHTTPOptionsFilter); ok {
+		return f.RunHTTPOptions(opts)
+	}
+	return opts
+}
+
+// runLabelsFor returns the run's labels to merge into a request for llm: all
+// of *labels, or what llm keeps of them as a model.RunLabelsFilter. It returns
+// nil for nil labels.
+func runLabelsFor(llm model.LLM, labels *map[string]string) map[string]string {
+	if labels == nil {
+		return nil
+	}
+	if f, ok := llm.(model.RunLabelsFilter); ok {
+		return f.RunLabels(*labels)
+	}
+	return *labels
+}
+
+// mergeRunConfigHTTPOptions merges the invocation's RunConfig.HTTPOptions into
+// cfg.HTTPOptions, following adk-python's _merge_run_config_http_options
+// (flows/llm_flows/basic.py:36-60). cfg must be a per-request copy; runHTTP is
+// never written, and nothing mutable from it is shared with cfg.
+//
+// When the agent sets no HTTPOptions, the request gets a copy of runHTTP,
+// BaseURL and APIVersion included. Otherwise only the request-time fields
+// (Headers, Timeout, RetryOptions, ExtraBody) are merged, and the agent's
+// BaseURL and APIVersion stay: adk-python drops runHTTP's BaseURL and
+// APIVersion in that case, and ADK keeps that behavior.
+func mergeRunConfigHTTPOptions(cfg *genai.GenerateContentConfig, runHTTP *genai.HTTPOptions) {
+	if cfg.HTTPOptions == nil {
+		cfg.HTTPOptions = clone(runHTTP)
+		cfg.HTTPOptions.Headers = canonicalizeHeaders(cfg.HTTPOptions.Headers)
+		return
+	}
+	cfg.HTTPOptions.Headers = canonicalizeHeaders(cfg.HTTPOptions.Headers)
+	if len(runHTTP.Headers) > 0 {
+		if cfg.HTTPOptions.Headers == nil {
+			cfg.HTTPOptions.Headers = make(http.Header, len(runHTTP.Headers))
+		}
+		for k, vals := range runHTTP.Headers {
+			cfg.HTTPOptions.Headers[http.CanonicalHeaderKey(k)] = slices.Clone(vals)
+		}
+	}
+	if runHTTP.Timeout != nil {
+		cfg.HTTPOptions.Timeout = clone(runHTTP.Timeout)
+	}
+	if runHTTP.RetryOptions != nil {
+		cfg.HTTPOptions.RetryOptions = clone(runHTTP.RetryOptions)
+	}
+	if runHTTP.ExtraBody != nil {
+		cfg.HTTPOptions.ExtraBody = clone(runHTTP.ExtraBody)
+	}
+}
+
+// canonicalizeHeaders returns a copy of h with every name in
+// http.CanonicalHeaderKey form, so names that differ only in case collapse to
+// one header. It returns nil for nil.
+func canonicalizeHeaders(h http.Header) http.Header {
+	if h == nil {
+		return nil
+	}
+	out := make(http.Header, len(h))
+	for k, vals := range h {
+		out[http.CanonicalHeaderKey(k)] = slices.Clone(vals)
+	}
+	return out
+}
+
 // CloneGenerateContentConfig returns a copy of cfg, or nil for nil, so callers
 // can set per-request fields without mutating the shared value. It makes the
 // same copy basicRequestProcessor makes for every agent request: pointers,
 // slices, maps, and struct fields are copied recursively, while values held in
 // interface-typed fields, such as HTTPOptions.ExtraBody entries or
-// ResponseJsonSchema, remain shared with cfg. Like clone, it panics on a
-// struct with unexported fields.
+// ResponseJsonSchema, remain shared with cfg. A time.Time, such as those of a
+// Google Search TimeRangeFilter, is copied by value.
 func CloneGenerateContentConfig(cfg *genai.GenerateContentConfig) *genai.GenerateContentConfig {
 	return clone(cfg)
 }
 
 // clone returns a deep copy of the src.
-// NOTE: this does not work for types with unexported fields.
+// NOTE: this panics on a struct with unexported fields that it walks into,
+// other than a time.Time. A value held in an interface is not walked.
 func clone[M any](src M) M {
 	val := reflect.ValueOf(src)
 
@@ -108,7 +201,8 @@ func clone[M any](src M) M {
 // either the zero value of src's type or a shallow copy of src. Structs,
 // pointers, slices and maps are copied recursively; values of every other
 // kind, including interfaces and arrays, are assigned, so what an interface
-// holds stays shared.
+// holds stays shared. A time.Time is assigned too: its fields are
+// unexported, and the time package intends it to be copied by value.
 //
 // It writes into dst in place and copies slices of assigned kinds, such as
 // []byte, with one reflect.Copy, so it allocates only the pointers, slices
@@ -118,6 +212,9 @@ func deepCopy(src, dst reflect.Value) {
 	case reflect.Struct:
 		// Assign every field, then replace the ones that need a deep copy.
 		dst.Set(src)
+		if src.Type() == timeType {
+			return
+		}
 		for i := range src.NumField() {
 			// dst is settable, so its field is settable exactly when the
 			// field is exported.
@@ -184,6 +281,10 @@ func deepCopy(src, dst reflect.Value) {
 		dst.Set(src)
 	}
 }
+
+// timeType is the one struct type with unexported fields that deepCopy
+// assigns rather than walks.
+var timeType = reflect.TypeFor[time.Time]()
 
 // assignedKind reports whether deepCopy copies values of kind k by plain
 // assignment.

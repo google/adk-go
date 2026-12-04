@@ -43,6 +43,7 @@ import (
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -201,6 +202,45 @@ func isThoughtOnlyTurn(ev *session.Event) bool {
 		}
 	}
 	return true
+}
+
+// agentName returns the name of the invocation's agent, or "" without one.
+func agentName(ctx agent.InvocationContext) string {
+	if ctx == nil || ctx.Agent() == nil {
+		return ""
+	}
+	return ctx.Agent().Name()
+}
+
+// stampAgentNameLabel records the name of the invocation's agent in
+// req.Config.Labels under model.AgentNameLabel, so that billing reports can
+// be split per agent, as adk-python's call_llm_async does
+// (flows/llm_flows/core/_model_call.py). The name is used as it is, without
+// sanitizing, as in adk-python. It keeps a value already set under the key.
+// Neither the config nor the labels map found in the request is ever
+// modified: the label is added to a copy of the map, set on a shallow copy of
+// the config (a new config when req.Config is nil), and that copy replaces
+// req.Config, because a before-model callback may have attached a config or
+// map it shares with other invocations. Without an agent it does nothing.
+func stampAgentNameLabel(ctx agent.InvocationContext, req *model.LLMRequest) {
+	name := agentName(ctx)
+	if name == "" {
+		return
+	}
+	var cfg genai.GenerateContentConfig
+	if req.Config != nil {
+		if _, ok := req.Config.Labels[model.AgentNameLabel]; ok {
+			return
+		}
+		cfg = *req.Config
+	}
+	labels := maps.Clone(cfg.Labels)
+	if labels == nil {
+		labels = make(map[string]string, 1)
+	}
+	labels[model.AgentNameLabel] = name
+	cfg.Labels = labels
+	req.Config = &cfg
 }
 
 type activeTask struct {
@@ -1138,8 +1178,7 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 			}
 		}
 
-		// TODO: Set _ADK_AGENT_NAME_LABEL_KEY in req.GenerateConfig.Labels
-		// to help with slicing the billing reports on a per-agent basis.
+		stampAgentNameLabel(ctx, req)
 
 		// TODO: RunLive mode when invocation_context.run_config.support_cfc is true.
 		// Streaming mode comes from the invocation context's RunConfig rather than
@@ -1270,11 +1309,13 @@ type responseWithEventID struct {
 // generateContent wraps the LLM call with tracing and logging.
 // The generate_content span should cover only calls to LLM. Plugins and callbacks should be outside of this span.
 func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, useStream bool) iter.Seq2[*responseWithEventID, error] {
+	backend := googlellm.GetGoogleLLMVariant(m)
 	params := telemetry.GenerateContentParams{
 		ModelName:    m.Name(),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
-		Backend:      googlellm.GetGoogleLLMVariant(m),
+		Backend:      backend,
+		Provider:     genaiprovider.Resolve(m, backend),
 		Stream:       useStream,
 	}
 	response := func(r *responseWithEventID) (*model.LLMResponse, string) { return r.LLMResponse, r.eventID }
@@ -1611,24 +1652,67 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						}
 					}
 				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					if liveSess != nil {
-						result = map[string]any{"status": "The function is running asynchronously and the results are pending."}
+					// A streaming tool goes through the same callback pipeline as
+					// a plain function tool, in live mode and outside it, as it
+					// does in adk-python. A callback that answers the call or
+					// fails it keeps the stream from starting.
+					response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
+					switch {
+					case response != nil || cbErr != nil:
+						// A callback answered the call, so the tool never runs.
+						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+					case liveSess != nil:
 						cancelCtx, cancel := toolCtx.WithAgentCancel()
 						cancelToolCtx := &cancelledToolContext{
 							Context:   toolCtx,
 							cancelCtx: cancelCtx,
 						}
-						if impl, ok := liveSess.(*liveSessionImpl); ok {
-							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+						liveImpl, _ := liveSess.(*liveSessionImpl)
+						// The stream outlives this call, so it gets its own copy
+						// of the arguments: the before-tool callbacks' rewrites
+						// reach it, but a callback that keeps args, or an
+						// after-tool callback that edits them, never shares a
+						// map with the background goroutine.
+						streamArgs := cloneArgs(args)
+						// Registering before the after-tool callbacks run keeps a
+						// stop_streaming call from the same batch able to find
+						// this one, as it was before the callbacks ran here.
+						if liveImpl != nil {
+							liveImpl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+						}
+						// The after-tool callbacks see the pending-result
+						// placeholder the model gets, and one that fails the call
+						// stops the stream before it starts.
+						pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+						response, cbErr := f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
+						if cbErr != nil {
+							if liveImpl != nil {
+								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+							}
+							cancel()
+							errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
+							result = map[string]any{"error": errText}
+							break
+						}
+						result = response
+						// A stop_streaming call in the same batch can run while
+						// the after-tool callbacks do. It finds this tool
+						// registered, cancels it and reports success, so the
+						// stream must not start once they return.
+						if cancelCtx.Err() != nil {
+							if liveImpl != nil {
+								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+							}
+							break
 						}
 						go func() {
 							defer func() {
-								if impl, ok := liveSess.(*liveSessionImpl); ok {
-									impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+								if liveImpl != nil {
+									liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
 								}
 								cancel()
 							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
+							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
 								select {
 								case <-cancelCtx.Done():
 									return
@@ -1652,19 +1736,21 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								}
 							}
 						}()
-					} else {
+					default:
 						var sb strings.Builder
+						var runErr error
 						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
 							if err != nil {
-								errText, _ := toolinternal.ModelErrorText(streamTool.Name(), err)
-								result = map[string]any{"error": errText}
+								runErr = err
 								break
 							}
 							sb.WriteString(chunk)
 						}
-						if result == nil {
-							result = map[string]any{"result": sb.String()}
+						var streamed map[string]any
+						if runErr == nil {
+							streamed = map[string]any{"result": sb.String()}
 						}
+						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
 					}
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 					err := newToolNotFoundError(fnCall.Name, toolNames)
@@ -1856,6 +1942,18 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 // callbacks and its outcome to the after-tool callbacks, and returns the
 // function response for the model.
 func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
+	if err != nil {
+		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
+		return map[string]any{"error": errText}
+	}
+	return response
+}
+
+// finishToolCallResult is finishToolCall without the final step of turning an
+// error into a function response, for a caller that acts on the error itself:
+// a live streaming tool does not start when a callback has failed its call.
+func (f *Flow) finishToolCallResult(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	pluginManager := pluginManagerFromContext(toolCtx)
 	var errorResponse map[string]any
 	var cbErr error
@@ -1884,11 +1982,7 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 		err = alteredErr
 	}
 
-	if err != nil {
-		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
-	}
-	return response
+	return response, err
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks
