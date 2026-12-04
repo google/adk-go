@@ -299,13 +299,30 @@ func (t *confirmationStreamingTool) ProcessRequest(ctx agent.Context, req *model
 	return toolutils.PackTool(req, t)
 }
 
+type streamingToolPreparer interface {
+	PrepareStream(ctx agent.Context, args any) (func(agent.Context) iter.Seq2[string, error], error)
+}
+
+func (t *confirmationStreamingTool) PrepareStream(ctx agent.Context, args any) (func(agent.Context) iter.Seq2[string, error], error) {
+	if err := confirmCall(ctx, t, args, t.requireConfirmation, t.provider); err != nil {
+		return nil, err
+	}
+	if preparer, ok := t.streamingRunnableTool.(streamingToolPreparer); ok {
+		return preparer.PrepareStream(ctx, args)
+	}
+	return func(runCtx agent.Context) iter.Seq2[string, error] {
+		return t.streamingRunnableTool.RunStream(runCtx, args)
+	}, nil
+}
+
 func (t *confirmationStreamingTool) RunStream(ctx agent.Context, args any) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
-		if err := confirmCall(ctx, t, args, t.requireConfirmation, t.provider); err != nil {
+		start, err := t.PrepareStream(ctx, args)
+		if err != nil {
 			yield("", err)
 			return
 		}
-		for chunk, err := range t.streamingRunnableTool.RunStream(ctx, args) {
+		for chunk, err := range start(ctx) {
 			if !yield(chunk, err) {
 				return
 			}

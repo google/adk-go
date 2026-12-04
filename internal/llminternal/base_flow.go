@@ -1653,46 +1653,69 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					}
 				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
 					if liveSess != nil {
-						result = map[string]any{"status": "The function is running asynchronously and the results are pending."}
-						cancelCtx, cancel := toolCtx.WithAgentCancel()
-						cancelToolCtx := &cancelledToolContext{
-							Context:   toolCtx,
-							cancelCtx: cancelCtx,
+						startStream := func(runCtx agent.Context) iter.Seq2[string, error] {
+							return recoverStreamPanic(streamTool, runCtx, args)
 						}
-						if impl, ok := liveSess.(*liveSessionImpl); ok {
-							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
-						}
-						go func() {
-							defer func() {
-								if impl, ok := liveSess.(*liveSessionImpl); ok {
-									impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-								}
-								cancel()
-							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
-								select {
-								case <-cancelCtx.Done():
-									return
-								default:
-								}
-								if err != nil {
-									fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-								updatedContent := &genai.Content{
-									Role: "user",
-									Parts: []*genai.Part{
-										{
-											Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
-										},
-									},
-								}
-								if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
+						if preparer, ok := curTool.(toolinternal.StreamingToolPreparer); ok {
+							start, prepErr := recoverPrepareStreamPanic(toolCtx, streamTool.Name(), func() (func(agent.Context) iter.Seq2[string, error], error) {
+								return preparer.PrepareStream(toolCtx, args)
+							})
+							if prepErr != nil {
+								errText, _ := toolinternal.ModelErrorText(streamTool.Name(), prepErr)
+								result = map[string]any{"error": errText}
+							} else {
+								startStream = func(runCtx agent.Context) iter.Seq2[string, error] {
+									return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+										start(runCtx)(yield)
+									})
 								}
 							}
-						}()
+						}
+						if result == nil {
+							result = map[string]any{"status": "The function is running asynchronously and the results are pending."}
+							// Give the background stream its own EventActions so writes
+							// inside the goroutine cannot race with ev.Actions below.
+							bgToolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
+							cancelCtx, cancel := bgToolCtx.WithAgentCancel()
+							cancelToolCtx := &cancelledToolContext{
+								Context:   bgToolCtx,
+								cancelCtx: cancelCtx,
+							}
+							if impl, ok := liveSess.(*liveSessionImpl); ok {
+								impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+							}
+							go func() {
+								defer func() {
+									if impl, ok := liveSess.(*liveSessionImpl); ok {
+										impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+									}
+									cancel()
+								}()
+								for chunk, err := range startStream(cancelToolCtx) {
+									select {
+									case <-cancelCtx.Done():
+										return
+									default:
+									}
+									if err != nil {
+										fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+										return
+									}
+									updatedContent := &genai.Content{
+										Role: "user",
+										Parts: []*genai.Part{
+											{
+												Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+											},
+										},
+									}
+									if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
+										fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+										return
+									}
+								}
+							}()
+						}
 					} else {
 						var sb strings.Builder
 						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
@@ -1848,9 +1871,29 @@ func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step fun
 	return step()
 }
 
+// recoverPrepareStreamPanic runs a streaming tool's synchronous preparation
+// step and turns a panic in it into a toolinternal.PanicError recorded on the
+// active tool span.
+func recoverPrepareStreamPanic(toolCtx agent.Context, toolName string, step func() (func(agent.Context) iter.Seq2[string, error], error)) (start func(agent.Context) iter.Seq2[string, error], err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr := toolinternal.NewPanicError(toolName, r, debug.Stack())
+			telemetry.RecordPanic(trace.SpanFromContext(toolCtx), panicErr)
+			start, err = nil, panicErr
+		}
+	}()
+	return step()
+}
+
 // recoverStreamPanic returns the stream of streamTool with a panic in it turned
 // into the error a panicking streaming function tool yields.
 func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.Context, args any) iter.Seq2[string, error] {
+	return recoverStreamIterPanic(streamTool.Name(), func(yield func(string, error) bool) {
+		streamTool.RunStream(toolCtx, args)(yield)
+	})
+}
+
+func recoverStreamIterPanic(toolName string, run func(yield func(string, error) bool)) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
 		canYield := true
@@ -1865,10 +1908,10 @@ func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx a
 				if !canYield {
 					panic(r)
 				}
-				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
+				yield("", toolinternal.NewPanicError(toolName, r, debug.Stack()))
 			}
 		}()
-		streamTool.RunStream(toolCtx, args)(yield)
+		run(yield)
 	}
 }
 
