@@ -59,6 +59,14 @@ func admitted(t *testing.T, policy *FileURIPolicy, uri string) bool {
 // neverSafe are URIs every policy denies, AllowAllFileURIs included.
 var neverSafe = []string{
 	"",
+	// Each denied scheme with a host, so only the scheme list denies it.
+	"file://fileserver/share/a.pdf",
+	"data://x.example.com/a",
+	"javascript://x.example.com/a",
+	"jar://x.example.com/a",
+	"blob://x.example.com/a",
+	"about://x.example.com/a",
+	"http://metadata.goog/computeMetadata/v1/",
 	"gs://bu cket/a.pdf",
 	"gs://bücket/a.pdf",
 	"gs://bucket/a\tb.pdf",
