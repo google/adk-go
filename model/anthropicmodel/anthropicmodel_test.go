@@ -3798,6 +3798,196 @@ func TestFunctionResponseStructSerializationAndEmptyResult(t *testing.T) {
 	}
 }
 
+func TestFunctionResponseIsError(t *testing.T) {
+	cases := []struct {
+		name     string
+		response map[string]any
+		want     bool
+	}{
+		{name: "flow_error_message", response: map[string]any{"error": "Error in tool \"get_weather\": upstream timeout"}, want: true},
+		{name: "mcp_isError", response: map[string]any{"isError": true, "content": []any{}}, want: true},
+		{name: "mcp_is_error", response: map[string]any{"is_error": true}, want: true},
+		{name: "mcp_is_error_number", response: map[string]any{"is_error": 1}, want: false},
+		{name: "mcp_is_error_zero", response: map[string]any{"is_error": 0, "transaction_id": "tx_42"}, want: false},
+		{name: "mcp_is_error_string", response: map[string]any{"is_error": "false"}, want: false},
+		{name: "mcp_is_error_empty_list", response: map[string]any{"is_error": []any{}}, want: false},
+		{name: "mcp_isError_empty_map", response: map[string]any{"isError": map[string]any{}}, want: false},
+		{name: "measurement_error_number", response: map[string]any{"estimate": 42, "error": 0.125}, want: false},
+		{name: "measurement_error_string", response: map[string]any{"estimate": 42, "error": "+/-0.1"}, want: false},
+		{name: "error_number_alone", response: map[string]any{"error": 0.125}, want: false},
+		{name: "error_object", response: map[string]any{"error": map[string]any{"code": 500}}, want: false},
+		{name: "error_true", response: map[string]any{"error": true}, want: false},
+		{name: "error_empty_string", response: map[string]any{"error": ""}, want: false},
+		{name: "result", response: map[string]any{"result": "sunny"}, want: false},
+		{name: "empty_response", response: map[string]any{}, want: false},
+		{name: "error_nil", response: map[string]any{"error": nil, "result": "sunny"}, want: false},
+		{name: "mcp_isError_false", response: map[string]any{"isError": false, "content": []any{}}, want: false},
+		{name: "mcp_is_error_empty_string", response: map[string]any{"is_error": ""}, want: false},
+	}
+
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body = nil
+		_ = json.Unmarshal(data, &body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	// One call and one response per case, so a single request carries them all.
+	calls := &genai.Content{Role: genai.RoleModel}
+	responses := &genai.Content{Role: genai.RoleUser}
+	for i, tc := range cases {
+		id := fmt.Sprintf("toolu_%d", i)
+		calls.Parts = append(calls.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "get_weather"}})
+		responses.Parts = append(responses.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "get_weather", Response: tc.response}})
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("weather?", genai.RoleUser), calls, responses}}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+
+	msgs, _ := body["messages"].([]any)
+	blocks, _ := msgs[len(msgs)-1].(map[string]any)["content"].([]any)
+	if len(blocks) != len(cases) {
+		t.Fatalf("len(tool_result blocks) = %d, want %d", len(blocks), len(cases))
+	}
+	for i, tc := range cases {
+		block, _ := blocks[i].(map[string]any)
+		if got := block["is_error"]; got != tc.want {
+			t.Errorf("%s: tool_result is_error = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The Messages API rejects a tool_result with is_error set unless its content is
+// non-empty text, and the rejected result would stay in the session history.
+func TestFunctionResponseIsErrorContent(t *testing.T) {
+	image := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "image/png", Data: []byte("png")}}}
+	unsupported := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "audio/mpeg", Data: []byte("mp3")}}}
+	emptyText := map[string]any{"type": "text", "text": ""}
+	cases := []struct {
+		name      string
+		response  map[string]any
+		parts     []*genai.FunctionResponsePart
+		wantError bool
+		wantTypes []string
+		wantText  string // text of the first content block
+	}{
+		{
+			name:      "empty_text_block",
+			response:  map[string]any{"isError": true, "content": []any{emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "nil_content_item",
+			response:  map[string]any{"is_error": true, "content": []any{nil}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[null],"is_error":true}`,
+		},
+		{
+			name:      "only_newlines",
+			response:  map[string]any{"isError": true, "content": []any{emptyText, emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"},{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "error_text_kept",
+			response:  map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "disk full"}}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  "disk full",
+		},
+		{
+			name:      "error_with_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     image,
+			wantError: false,
+			wantTypes: []string{"text", "image"},
+			wantText:  `{"error":"boom"}`,
+		},
+		{
+			name:      "error_with_skipped_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     unsupported,
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"error":"boom"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{Contents: []*genai.Content{
+				genai.NewContentFromText("go", genai.RoleUser),
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "toolu_1", Name: "run"}}}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_1", Name: "run", Response: tc.response, Parts: tc.parts}}}},
+			}}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+
+			msgs, _ := body["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("len(messages) = %d, want 3", len(msgs))
+			}
+			blocks, _ := msgs[2].(map[string]any)["content"].([]any)
+			if len(blocks) != 1 {
+				t.Fatalf("len(tool_result blocks) = %d, want 1", len(blocks))
+			}
+			result, _ := blocks[0].(map[string]any)
+			if got := result["is_error"]; got != tc.wantError {
+				t.Errorf("is_error = %v, want %v", got, tc.wantError)
+			}
+			content, _ := result["content"].([]any)
+			var types []string
+			for _, c := range content {
+				kind, _ := c.(map[string]any)["type"].(string)
+				types = append(types, kind)
+			}
+			if diff := cmp.Diff(tc.wantTypes, types); diff != "" {
+				t.Fatalf("content block types mismatch (-want +got):\n%s", diff)
+			}
+			if got, _ := content[0].(map[string]any)["text"].(string); got != tc.wantText {
+				t.Errorf("text = %q, want %q", got, tc.wantText)
+			}
+		})
+	}
+}
+
 func TestThinkingAndEffortOmitSamplingParamsAndDefaultMaxTokens(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

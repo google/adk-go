@@ -185,6 +185,14 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
+// set when the response is the agent flow's report of a failed tool call,
+// `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
+// key is `true`. A successful result with an `error` field beside its data is
+// not marked. Because the Messages API accepts only non-empty text in an error
+// result, a failed response that carries media is sent without `is_error`, and
+// one whose text comes out blank is sent as the serialized response.
+//
 // # Extended Thinking and Effort
 //
 // [genai.ThinkingConfig] is mapped to the request parameters below:
