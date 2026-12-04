@@ -1395,7 +1395,7 @@ func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session
 			event.IsolationScope = iso
 		}
 	}
-
+	stampEventBranchContext(storedSession, ctx.InvocationID(), event)
 	if err := r.sessionService.AppendEvent(ctx, storedSession, event); err != nil {
 		return ctx, nil, fmt.Errorf("failed to append event to sessionService: %w", err)
 	}

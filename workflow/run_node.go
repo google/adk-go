@@ -31,6 +31,9 @@ type runNodeOptions struct {
 	overrideIsolationScope string
 	scopeFromNodePath      bool
 	raiseOnWait            bool
+	// resumeInputs, when non-nil, are the child's resume inputs, keyed by
+	// interrupt ID, in place of those it would inherit. Set by NodeTool.
+	resumeInputs map[string]any
 }
 
 // WithRunID overrides the auto-generated counter with a stable

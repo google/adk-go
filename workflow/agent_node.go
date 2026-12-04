@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
@@ -180,6 +181,28 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 		}
 		agentCtx := internalcontext.NewInvocationContext(bound, params)
 		exCtx := agent.NewContext(agentCtx)
+		// A tool of the agent can run a node (NodeTool) as a child of this
+		// node, as any node context can in adk-python (Context.run_node).
+		// Without its own sub-scheduler the fresh context has none, and
+		// RunNode fails with ErrInvalidRunNodeContext.
+		var emitMu sync.Mutex
+		consumerGone := false
+		emit := func(ev *session.Event) error {
+			emitMu.Lock()
+			defer emitMu.Unlock()
+			if consumerGone {
+				return context.Canceled
+			}
+			if !yield(ev, nil) {
+				consumerGone = true
+				return context.Canceled
+			}
+			return nil
+		}
+		if ctx.Path() != "" {
+			var sub agent.DynamicSubScheduler = &lazySubScheduler{parent: ctx, emit: emit}
+			exCtx = exCtx.WithDelta(&agent.CommonContextDelta{SubScheduler: &sub})
+		}
 
 		type NodeRunner interface {
 			RunNode(ctx agent.Context, nodeInput any) iter.Seq2[*session.Event, error]
@@ -200,7 +223,11 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 
 		for event, err := range events {
 			if err != nil {
-				yield(nil, err)
+				emitMu.Lock()
+				if !consumerGone {
+					yield(nil, err)
+				}
+				emitMu.Unlock()
 				return
 			}
 
@@ -221,7 +248,7 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 			// The output schema (if any) is applied by the scheduler via
 			// ValidateOutput; synthesizeAgentOutput leaves the raw model
 			// text for defaultValidateOutput to project onto the schema.
-			if !yield(event, nil) {
+			if emit(event) != nil {
 				return
 			}
 		}
@@ -336,4 +363,33 @@ func nodeInputToContent(input any) (*genai.Content, error) {
 		}
 		return &genai.Content{Role: "user", Parts: []*genai.Part{{Text: string(b)}}}, nil
 	}
+}
+
+// lazySubScheduler is the sub-scheduler of an agent node's context. It
+// builds the dynamic sub-scheduler, which rehydrates its cache from session
+// history, only when a tool of the agent first runs a node.
+type lazySubScheduler struct {
+	parent agent.Context
+	emit   func(*session.Event) error
+	once   sync.Once
+	sub    agent.DynamicSubScheduler
+}
+
+func (l *lazySubScheduler) get() agent.DynamicSubScheduler {
+	l.once.Do(func() { l.sub = newDynamicSubScheduler(l.parent, l.parent.Path(), l.emit) })
+	return l.sub
+}
+
+func (l *lazySubScheduler) RunNode(child, input, opts any) (any, error) {
+	return l.get().RunNode(child, input, opts)
+}
+
+func (l *lazySubScheduler) ParentPath() string { return l.parent.Path() }
+
+func (l *lazySubScheduler) OutputForAncestors() []string { return l.get().OutputForAncestors() }
+
+func (l *lazySubScheduler) DelegatedOutput() (any, bool) { return l.get().DelegatedOutput() }
+
+func (l *lazySubScheduler) ResolveByRunID(childName, custom string) (string, error) {
+	return l.get().ResolveByRunID(childName, custom)
 }

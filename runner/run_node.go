@@ -475,3 +475,34 @@ func findEventByFunctionCallID(sess session.Session, id string) *session.Event {
 	}
 	return nil
 }
+
+// stampEventBranchContext gives a user event that answers a function call
+// the branch of the event that made the call, and its isolation scope when
+// the user event has none. An answer to a request a node raised on a tool's
+// branch (workflow.NodeTool) then stays on that branch, out of the calling
+// agent's model context. Only calls of the current invocation are matched.
+// Go analog of adk-python runners._stamp_event_branch_context.
+func stampEventBranchContext(sess session.Session, invocationID string, event *session.Event) {
+	responses := utils.FunctionResponses(event.Content)
+	if sess == nil || len(responses) == 0 || responses[0] == nil || responses[0].ID == "" {
+		return
+	}
+	id := responses[0].ID
+	events := sess.Events()
+	for i := events.Len() - 1; i >= 0; i-- {
+		ev := events.At(i)
+		if ev == nil || ev.InvocationID != invocationID {
+			continue
+		}
+		for _, fc := range utils.FunctionCalls(utils.Content(ev)) {
+			if fc == nil || fc.ID != id {
+				continue
+			}
+			event.Branch = ev.Branch
+			if event.IsolationScope == "" {
+				event.IsolationScope = ev.IsolationScope
+			}
+			return
+		}
+	}
+}

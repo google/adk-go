@@ -41,6 +41,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/nodeinterrupt"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/toolinternal"
@@ -138,7 +139,8 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 		thoughtOnlyTurns := 0
 		for {
 			var lastEvent *session.Event
-			for ev, err := range f.runOneStep(ctx) {
+			paused := false
+			for ev, err := range f.runOneStep(ctx, &paused) {
 				if err != nil {
 					yield(nil, err)
 					return
@@ -149,7 +151,7 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 				}
 				lastEvent = ev
 			}
-			if lastEvent == nil {
+			if lastEvent == nil || paused {
 				return
 			}
 			if lastEvent.IsFinalResponse() {
@@ -941,7 +943,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	return sess, sess.recvIter(), nil
 }
 
-func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+// runOneStep runs one step: one model call and the tool calls it makes.
+// It sets *paused when a tool's node paused the turn for human input.
+func (f *Flow) runOneStep(ctx agent.InvocationContext, paused *bool) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		if f.Model == nil {
 			yield(nil, fmt.Errorf("agent %q: %w", ctx.Agent().Name(), ErrModelNotConfigured))
@@ -975,6 +979,16 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 		// the tool asked to be the answer. adk-python stops on the same
 		// condition (base_llm_flow.py).
 		if ctx.Ended() || preprocessYieldedFinalResponse {
+			return
+		}
+		// A call whose node paused for human input runs again once the user
+		// answers, before the model is called.
+		if replay := f.interruptedCallsToReplay(ctx); replay != nil {
+			for ev, err := range f.replayInterruptedCalls(ctx, replay, paused) {
+				if !yield(ev, err) || err != nil {
+					return
+				}
+			}
 			return
 		}
 		// Create event to pass to callback state delta
@@ -1023,6 +1037,12 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			// Handle function calls.
 
 			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
+			if errors.Is(err, nodeinterrupt.ErrInterrupted) {
+				// A node tool paused for human input; its request event is
+				// already out. The turn ends until the user answers.
+				*paused = true
+				return
+			}
 			if err != nil {
 				yield(nil, err)
 				return
@@ -1589,6 +1609,12 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	}
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
+	// interrupted is the first pause of a call whose tool ran a node that
+	// asked for human input (workflow.NodeTool).
+	var (
+		interruptMu sync.Mutex
+		interrupted error
+	)
 
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
@@ -1712,7 +1738,16 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, funcTool, args)
+					var interruptErr error
+					result, interruptErr = f.callInterruptibleTool(toolCtx, funcTool, args)
+					if interruptErr != nil {
+						interruptMu.Lock()
+						if interrupted == nil {
+							interrupted = interruptErr
+						}
+						interruptMu.Unlock()
+						return
+					}
 				}
 			}
 
@@ -1794,6 +1829,12 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 		}
 	}
 	platform.RunTasks(ctx, tasks)
+	if interrupted != nil {
+		// The paused call has no response yet; the turn ends here and the
+		// call is replayed when the user answers (replayInterruptedCalls).
+		// adk-python lets NodeInterruptedError cancel the turn the same way.
+		return nil, interrupted
+	}
 	mergedEvent, err = mergeParallelFunctionResponseEvents(fnResponseEvents)
 	if err != nil {
 		return mergedEvent, err
@@ -1881,13 +1922,29 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 }
 
 func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+	response, _ := f.callInterruptibleTool(toolCtx, tool, fArgs)
+	return response
+}
+
+// callInterruptibleTool is callTool, except that a tool that runs a node
+// (toolinternal.NodePauser) whose node paused for human input (an error
+// wrapping nodeinterrupt.ErrInterrupted) returns that error and no response. The pause bypasses the on-tool-error and
+// after-tool callbacks: it is not a failure of the call, which has not
+// finished. adk-python's NodeInterruptedError is a BaseException for the
+// same reason.
+func (f *Flow) callInterruptibleTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
 			return tool.Run(toolCtx, fArgs)
 		})
 	}
-	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
+	if err != nil && errors.Is(err, nodeinterrupt.ErrInterrupted) {
+		if p, ok := tool.(toolinternal.NodePauser); ok && p.PausesOnNodeInterrupt() {
+			return nil, err
+		}
+	}
+	return f.finishToolCall(toolCtx, tool, fArgs, response, err), nil
 }
 
 // finishToolCall passes the error of a tool call to the on-tool-error

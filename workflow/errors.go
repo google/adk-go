@@ -17,6 +17,8 @@ package workflow
 import (
 	"errors"
 	"fmt"
+
+	"google.golang.org/adk/v2/internal/nodeinterrupt"
 )
 
 var (
@@ -24,7 +26,7 @@ var (
 	ErrNodeFailed = errors.New("workflow: dynamic child failed")
 
 	// ErrNodeInterrupted wraps a child node's HITL pause request.
-	ErrNodeInterrupted = errors.New("workflow: dynamic child interrupted")
+	ErrNodeInterrupted = nodeinterrupt.ErrInterrupted
 
 	// ErrNodeWaitingForOutput is a pause with no interrupt ID: a
 	// WaitForOutput child finished without output, so the parent parks
