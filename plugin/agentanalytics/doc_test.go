@@ -15,11 +15,13 @@
 package agentanalytics
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"iter"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -29,10 +31,17 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/workflow"
 )
 
 func TestDocGo_ParityBulletsReferenceExistingTests(t *testing.T) {
@@ -394,6 +403,510 @@ func TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString(t *te
 	if preview, _ := parts[0]["text"].(string); !strings.HasPrefix(preview, "OFFLOADED-SINGLE-") {
 		t.Errorf("preview text = %q, want prefix OFFLOADED-SINGLE-", preview)
 	}
+}
+
+type docTestLiveSession struct{}
+
+func (*docTestLiveSession) Send(agent.LiveRequest) error { return nil }
+func (*docTestLiveSession) Close() error                 { return nil }
+
+type docTestLiveAgent struct {
+	agent.Agent
+	runLive func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
+}
+
+func (a *docTestLiveAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+	return a.runLive(ctx)
+}
+
+// TestDocParity_RunnerOTelInvocationSpanLinkage runs Runner.Run and
+// Runner.RunLive with an OpenTelemetry SDK TracerProvider installed. In ADK Go
+// v2.9.0+, the runner opens an invocation span before plugin callbacks across
+// top-level llmagent roots, top-level workflowagent.New roots, Runner.RunLive,
+// and the legacy telemetry schema ("invocation"). Every row must carry that
+// span's trace_id (unless a callback context supplies a different valid ambient
+// trace_id, which overrides trace_id for that row alone while spanless
+// callbacks continue using the adopted trace_id), invocation rows must name the
+// runner span as parent_span_id (not the caller's span), and nested plugin rows
+// must nest under the plugin's own invocation span rather than an OpenTelemetry
+// span.
+//
+// The test installs the process-wide TracerProvider and mutates environment
+// variables, so it must not run in parallel with other tests.
+func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
+	exported := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSyncer(exported),
+	)
+	installTestTracerProvider(t, tp)
+
+	findRunnerSpan := func(t *testing.T, wantSpanName string, callerSpan bool, caller trace.SpanContext) (tracetest.SpanStub, map[string]bool) {
+		t.Helper()
+		var runnerSpans []tracetest.SpanStub
+		otelSpanIDs := map[string]bool{}
+		for _, s := range exported.GetSpans() {
+			otelSpanIDs[s.SpanContext.SpanID().String()] = true
+			if s.Name == wantSpanName {
+				runnerSpans = append(runnerSpans, s)
+			}
+		}
+		if len(runnerSpans) != 1 {
+			t.Fatalf("got %d %q spans, want 1: the span that the runner opens for the invocation", len(runnerSpans), wantSpanName)
+		}
+		runnerSpan := runnerSpans[0]
+		if callerSpan {
+			otelSpanIDs[caller.SpanID().String()] = true
+			if runnerSpan.Parent.SpanID() != caller.SpanID() || runnerSpan.SpanContext.TraceID() != caller.TraceID() {
+				t.Fatalf(
+					"runner span %v (trace %v) has parent %v, want a child of caller span %v (trace %v)",
+					runnerSpan.SpanContext.SpanID(),
+					runnerSpan.SpanContext.TraceID(),
+					runnerSpan.Parent.SpanID(),
+					caller.SpanID(),
+					caller.TraceID(),
+				)
+			}
+		} else if runnerSpan.Parent.IsValid() {
+			t.Fatalf(
+				"runner span %v (trace %v) has parent %v, want a root span",
+				runnerSpan.SpanContext.SpanID(),
+				runnerSpan.SpanContext.TraceID(),
+				runnerSpan.Parent.SpanID(),
+			)
+		}
+		return runnerSpan, otelSpanIDs
+	}
+
+	type expectedRowPlace struct {
+		eventType string
+		place     tracePlace
+	}
+	assertExactRowPlaces := func(t *testing.T, rows []map[string]any, traceHex string, places []expectedRowPlace) {
+		t.Helper()
+		expectedTypes := make(map[string]int, len(places))
+		for _, want := range places {
+			expectedTypes[want.eventType]++
+			if got := placeOf(onlyRowOfType(t, rows, want.eventType)); got != want.place {
+				t.Errorf(
+					"%s row is at trace_id=%q span_id=%q parent_span_id=%q, want trace_id=%q span_id=%q parent_span_id=%q",
+					want.eventType, got.trace, got.span, got.parent,
+					want.place.trace, want.place.span, want.place.parent,
+				)
+			}
+		}
+		if len(rows) != len(places) {
+			var gotTypes []string
+			for _, row := range rows {
+				et, _ := row["event_type"].(string)
+				gotTypes = append(gotTypes, et)
+			}
+			t.Errorf("got %d total rows (%v), want exactly %d expected rows (no unexpected extra row types)", len(rows), gotTypes, len(places))
+		}
+		for _, row := range rows {
+			et, _ := row["event_type"].(string)
+			if expectedTypes[et] == 0 {
+				t.Errorf("unexpected extra row type %q emitted (trace_id=%q)", et, placeOf(row).trace)
+			}
+			if got := placeOf(row).trace; got != traceHex {
+				t.Errorf("%v row trace_id = %q, want the runner span's trace_id %q", row["event_type"], got, traceHex)
+			}
+		}
+	}
+
+	// Default schema and legacy telemetry schema with a top-level llmagent root.
+	for _, schemaCase := range []struct {
+		name           string
+		envValue       string
+		runnerSpanName string
+	}{
+		{name: "default schema llmagent", envValue: "", runnerSpanName: "invoke_workflow otel-root"},
+		{name: "legacy schema llmagent", envValue: "otel_semconv_1_36", runnerSpanName: "invocation"},
+	} {
+		t.Run(schemaCase.name, func(t *testing.T) {
+			t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schemaCase.envValue)
+			for _, tc := range []struct {
+				name       string
+				callerSpan bool
+			}{
+				{name: "run starts in no span"},
+				{name: "run starts in a caller span", callerSpan: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					const rootName = "otel-root"
+					p, requests, _ := setupTestPlugin(t)
+					root, err := llmagent.New(llmagent.Config{
+						Name: rootName,
+						Model: &scriptedLLM{responses: []*model.LLMResponse{
+							{Content: textContent("model", "hello"), TurnComplete: true},
+						}},
+					})
+					if err != nil {
+						t.Fatalf("llmagent.New: %v", err)
+					}
+					r := newTestRunner(t, root, p)
+					// Drop the spans of plugin setup and of earlier subtests.
+					exported.Reset()
+
+					ctx := t.Context()
+					var caller trace.SpanContext
+					if tc.callerSpan {
+						var span trace.Span
+						ctx, span = tp.Tracer("agentanalytics_doc_test").Start(ctx, "caller request")
+						defer span.End()
+						caller = span.SpanContext()
+					}
+					for _, err := range r.Run(ctx, "user-otel", "session-otel", textContent("user", "hi"), agent.RunConfig{}) {
+						if err != nil {
+							t.Fatalf("runner.Run: %v", err)
+						}
+					}
+					rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+
+					// The runner ends its invocation span once the run's events are
+					// consumed, and the syncer exports it as it ends.
+					runnerSpan, otelSpanIDs := findRunnerSpan(t, schemaCase.runnerSpanName, tc.callerSpan, caller)
+					traceHex := runnerSpan.SpanContext.TraceID().String()
+					runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
+
+					invocationSpan := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
+					agentSpan := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
+					llmSpan := placeOf(onlyRowOfType(t, rows, EventLLMRequest))
+					pluginSpans := map[string]bool{}
+					for _, s := range []string{invocationSpan.span, agentSpan.span, llmSpan.span} {
+						if !spanIDPattern.MatchString(s) || otelSpanIDs[s] {
+							t.Errorf("span_id %q: want 16 hex digits of a span of the plugin's own tree, not an OpenTelemetry span", s)
+						}
+						pluginSpans[s] = true
+					}
+					if len(pluginSpans) != 3 {
+						t.Errorf("the invocation, agent and model call have %d distinct spans, want 3", len(pluginSpans))
+					}
+
+					inInvocation := tracePlace{trace: traceHex, span: invocationSpan.span, parent: runnerSpanHex}
+					inAgent := tracePlace{trace: traceHex, span: agentSpan.span, parent: invocationSpan.span}
+					inModelCall := tracePlace{trace: traceHex, span: llmSpan.span, parent: agentSpan.span}
+					assertExactRowPlaces(t, rows, traceHex, []expectedRowPlace{
+						{EventUserMessageReceived, inInvocation},
+						{EventInvocationStarting, inInvocation},
+						{EventInvocationCompleted, inInvocation},
+						{EventAgentStarting, inAgent},
+						{EventAgentResponse, inAgent},
+						{EventAgentCompleted, inAgent},
+						{EventLLMRequest, inModelCall},
+						{EventLLMResponse, inModelCall},
+					})
+				})
+			}
+		})
+	}
+
+	// Default schema with a top-level workflowagent.New root (invoke_workflow in v2.9.0+).
+	t.Run("default schema workflowagent root", func(t *testing.T) {
+		t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "")
+		for _, tc := range []struct {
+			name       string
+			callerSpan bool
+		}{
+			{name: "run starts in no span"},
+			{name: "run starts in a caller span", callerSpan: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const rootName = "otel-wf-root"
+				p, requests, _ := setupTestPlugin(t)
+				step := workflow.NewFunctionNode("step", func(_ agent.Context, in string) (string, error) {
+					return "wf:" + in, nil
+				}, workflow.NodeConfig{})
+				root, err := workflowagent.New(workflowagent.Config{
+					Name:  rootName,
+					Edges: workflow.Chain(workflow.Start, step),
+				})
+				if err != nil {
+					t.Fatalf("workflowagent.New: %v", err)
+				}
+				r := newTestRunner(t, root, p)
+				exported.Reset()
+
+				ctx := t.Context()
+				var caller trace.SpanContext
+				if tc.callerSpan {
+					var span trace.Span
+					ctx, span = tp.Tracer("agentanalytics_doc_test").Start(ctx, "caller request")
+					defer span.End()
+					caller = span.SpanContext()
+				}
+				for _, err := range r.Run(ctx, "user-otel-wf", "session-otel-wf", textContent("user", "hi"), agent.RunConfig{}) {
+					if err != nil {
+						t.Fatalf("runner.Run(workflowagent): %v", err)
+					}
+				}
+				rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+
+				runnerSpan, otelSpanIDs := findRunnerSpan(t, "invoke_workflow "+rootName, tc.callerSpan, caller)
+				traceHex := runnerSpan.SpanContext.TraceID().String()
+				runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
+
+				invocationSpan := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
+				agentSpan := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
+				if !spanIDPattern.MatchString(invocationSpan.span) || otelSpanIDs[invocationSpan.span] {
+					t.Errorf("invocation span_id %q: want plugin span, not OpenTelemetry span", invocationSpan.span)
+				}
+				if !spanIDPattern.MatchString(agentSpan.span) || otelSpanIDs[agentSpan.span] || agentSpan.span == invocationSpan.span {
+					t.Errorf("agent span_id %q: want distinct plugin span, not OpenTelemetry or invocation span", agentSpan.span)
+				}
+
+				inInvocation := tracePlace{trace: traceHex, span: invocationSpan.span, parent: runnerSpanHex}
+				inAgent := tracePlace{trace: traceHex, span: agentSpan.span, parent: invocationSpan.span}
+				assertExactRowPlaces(t, rows, traceHex, []expectedRowPlace{
+					{EventUserMessageReceived, inInvocation},
+					{EventInvocationStarting, inInvocation},
+					{EventInvocationCompleted, inInvocation},
+					{EventAgentStarting, inAgent},
+					{EventNodeOutput, inAgent},
+					{EventAgentCompleted, inAgent},
+				})
+			})
+		}
+	})
+
+	// Runner.RunLive under both default and legacy schemas (v2.9.0+ #1898).
+	for _, schemaCase := range []struct {
+		name           string
+		envValue       string
+		runnerSpanName string
+	}{
+		{name: "default schema RunLive", envValue: "", runnerSpanName: "invoke_workflow otel-live"},
+		{name: "legacy schema RunLive", envValue: "otel_semconv_1_36", runnerSpanName: "invocation"},
+	} {
+		t.Run(schemaCase.name, func(t *testing.T) {
+			t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schemaCase.envValue)
+			for _, tc := range []struct {
+				name       string
+				callerSpan bool
+			}{
+				{name: "run starts in no span"},
+				{name: "run starts in a caller span", callerSpan: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					const rootName = "otel-live"
+					p, requests, _ := setupTestPlugin(t)
+					base, err := agent.New(agent.Config{Name: rootName})
+					if err != nil {
+						t.Fatalf("agent.New: %v", err)
+					}
+					liveRoot := &docTestLiveAgent{
+						Agent: base,
+						runLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+							return &docTestLiveSession{}, func(yield func(*session.Event, error) bool) {
+								ev := session.NewEvent(ic, ic.InvocationID())
+								ev.Author = rootName
+								ev.Content = textContent("model", "live hello")
+								yield(ev, nil)
+							}, nil
+						},
+					}
+					r := newTestRunner(t, liveRoot, p)
+					exported.Reset()
+
+					ctx := t.Context()
+					var caller trace.SpanContext
+					if tc.callerSpan {
+						var span trace.Span
+						ctx, span = tp.Tracer("agentanalytics_doc_test").Start(ctx, "caller live request")
+						defer span.End()
+						caller = span.SpanContext()
+					}
+					liveSess, events, err := r.RunLive(ctx, "user-otel-live", "session-otel-live", agent.LiveRunConfig{})
+					if err != nil {
+						t.Fatalf("runner.RunLive: %v", err)
+					}
+					defer func() {
+						if closeErr := liveSess.Close(); closeErr != nil {
+							t.Errorf("liveSess.Close: %v", closeErr)
+						}
+					}()
+					for _, runErr := range events {
+						if runErr != nil {
+							t.Fatalf("runner.RunLive event error: %v", runErr)
+						}
+					}
+					rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+
+					runnerSpan, otelSpanIDs := findRunnerSpan(t, schemaCase.runnerSpanName, tc.callerSpan, caller)
+					traceHex := runnerSpan.SpanContext.TraceID().String()
+					runnerSpanHex := runnerSpan.SpanContext.SpanID().String()
+
+					invocationSpan := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
+					if !spanIDPattern.MatchString(invocationSpan.span) || otelSpanIDs[invocationSpan.span] {
+						t.Errorf("invocation span_id %q: want plugin span, not OpenTelemetry span", invocationSpan.span)
+					}
+					inInvocation := tracePlace{trace: traceHex, span: invocationSpan.span, parent: runnerSpanHex}
+					assertExactRowPlaces(t, rows, traceHex, []expectedRowPlace{
+						{EventInvocationStarting, inInvocation},
+						{EventAgentResponse, inInvocation},
+						{EventInvocationCompleted, inInvocation},
+					})
+				})
+			}
+		})
+	}
+
+	// Ambient-trace override on a later callback: a callback carrying a different
+	// valid ambient OpenTelemetry trace_id overrides trace_id on that row alone,
+	// while other callbacks continue using the runner's or adopted trace_id.
+	t.Run("ambient trace override during Runner.Run overrides only callbacks in that trace", func(t *testing.T) {
+		t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "")
+		const rootName = "otel-override-root"
+		const childName = "otel-override-child"
+		p, requests, _ := setupTestPlugin(t)
+		child, err := llmagent.New(llmagent.Config{
+			Name: childName,
+			Model: &scriptedLLM{responses: []*model.LLMResponse{
+				{Content: textContent("model", "child hello"), TurnComplete: true},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("llmagent.New(child): %v", err)
+		}
+		var overrideTraceHex string
+		root, err := agent.New(agent.Config{
+			Name:      rootName,
+			SubAgents: []agent.Agent{child},
+			Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					overrideCtx, overrideSpan := tp.Tracer("agentanalytics_doc_test").Start(
+						ic, "override-child-trace", trace.WithNewRoot(),
+					)
+					defer overrideSpan.End()
+					overrideTraceHex = overrideSpan.SpanContext().TraceID().String()
+					for ev, runErr := range child.Run(ic.WithContext(overrideCtx)) {
+						if !yield(ev, runErr) {
+							return
+						}
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(root): %v", err)
+		}
+		r := newTestRunner(t, root, p)
+		exported.Reset()
+
+		for _, runErr := range r.Run(t.Context(), "user-otel-override", "session-otel-override", textContent("user", "hi"), agent.RunConfig{}) {
+			if runErr != nil {
+				t.Fatalf("runner.Run(override): %v", runErr)
+			}
+		}
+		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+
+		runnerSpan, _ := findRunnerSpan(t, "invoke_workflow "+rootName, false, trace.SpanContext{})
+		runnerTraceHex := runnerSpan.SpanContext.TraceID().String()
+		if overrideTraceHex == "" || overrideTraceHex == runnerTraceHex {
+			t.Fatalf("override trace_id = %q, want non-empty trace_id distinct from runner trace_id %q", overrideTraceHex, runnerTraceHex)
+		}
+
+		// Verify child LLM rows carry overrideTraceHex while root invocation
+		// and root agent completion rows keep runnerTraceHex.
+		for _, et := range []string{EventLLMRequest, EventLLMResponse} {
+			if got := placeOf(onlyRowOfType(t, rows, et)).trace; got != overrideTraceHex {
+				t.Errorf("%s trace_id = %q, want override trace_id %q (runner trace_id %q)", et, got, overrideTraceHex, runnerTraceHex)
+			}
+		}
+		for _, et := range []string{EventUserMessageReceived, EventInvocationStarting, EventInvocationCompleted} {
+			if got := placeOf(onlyRowOfType(t, rows, et)).trace; got != runnerTraceHex {
+				t.Errorf("%s trace_id = %q, want runner trace_id %q (override trace_id %q)", et, got, runnerTraceHex, overrideTraceHex)
+			}
+		}
+		var sawRootCompleted, sawChildCompleted bool
+		for _, row := range rowsOfType(rows, EventAgentCompleted) {
+			agentName, _ := row["agent"].(string)
+			got := placeOf(row).trace
+			switch agentName {
+			case rootName:
+				sawRootCompleted = true
+				if got != runnerTraceHex {
+					t.Errorf("root AGENT_COMPLETED trace_id = %q, want runner trace_id %q", got, runnerTraceHex)
+				}
+			case childName:
+				sawChildCompleted = true
+				if got != overrideTraceHex {
+					t.Errorf("child AGENT_COMPLETED trace_id = %q, want override trace_id %q", got, overrideTraceHex)
+				}
+			}
+		}
+		if !sawRootCompleted || !sawChildCompleted {
+			t.Errorf("sawRootCompleted=%v sawChildCompleted=%v, want both true", sawRootCompleted, sawChildCompleted)
+		}
+	})
+
+	t.Run("ambient trace override on later callback keeps adopted trace on spanless callbacks (direct callbacks)", func(t *testing.T) {
+		t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "")
+		p, requests, mCtx := setupTestPlugin(t)
+		exported.Reset()
+
+		// Start with no ambient span so BeforeRunCallback uses the plugin's initial trace_id.
+		var errs callbackErrors
+		errs.add(p.BeforeRunCallback()(mCtx))
+
+		// First spanned callback establishes the adopted trace_id.
+		adoptedCtx, adoptedSpan := tp.Tracer("agentanalytics_doc_test").Start(context.Background(), "first-agent-span")
+		adoptedTraceHex := adoptedSpan.SpanContext().TraceID().String()
+		errs.add(p.BeforeAgentCallback()(&mockInvocationContext{
+			ctx:          adoptedCtx,
+			invocationID: mCtx.invocationID,
+			agentName:    mCtx.agentName,
+			sessionID:    mCtx.sessionID,
+			userID:       mCtx.userID,
+		}))
+		adoptedSpan.End()
+
+		// A later callback carries a different valid ambient trace_id, which must
+		// override trace_id on that row without replacing adoptedTraceID.
+		overrideCtx, overrideSpan := tp.Tracer("agentanalytics_doc_test").Start(context.Background(), "override-model-span", trace.WithNewRoot())
+		overrideTraceHex := overrideSpan.SpanContext().TraceID().String()
+		if overrideTraceHex == adoptedTraceHex {
+			t.Fatalf("override trace_id %q unexpectedly matched adopted trace_id %q", overrideTraceHex, adoptedTraceHex)
+		}
+		errs.add(p.BeforeModelCallback()(&mockInvocationContext{
+			ctx:          overrideCtx,
+			invocationID: mCtx.invocationID,
+			agentName:    mCtx.agentName,
+			sessionID:    mCtx.sessionID,
+			userID:       mCtx.userID,
+		}, &model.LLMRequest{Model: "gemini-test"}))
+		overrideSpan.End()
+
+		// Subsequent spanless callbacks must continue using adoptedTraceHex.
+		errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "ok")}, nil))
+		errs.add(p.AfterAgentCallback()(mCtx))
+		errs.check(t)
+		p.AfterRunCallback()(mCtx)
+
+		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+		if len(rows) != 6 {
+			t.Fatalf("got %d rows, want 6", len(rows))
+		}
+		initialTraceHex := placeOf(onlyRowOfType(t, rows, EventInvocationStarting)).trace
+		if initialTraceHex == "" || initialTraceHex == adoptedTraceHex || initialTraceHex == overrideTraceHex {
+			t.Fatalf("initial INVOCATION_STARTING trace_id = %q, want distinct non-empty trace_id (adopted=%q, override=%q)", initialTraceHex, adoptedTraceHex, overrideTraceHex)
+		}
+		for _, tc := range []struct {
+			eventType string
+			wantTrace string
+		}{
+			{EventInvocationStarting, initialTraceHex},
+			{EventAgentStarting, adoptedTraceHex},
+			{EventLLMRequest, overrideTraceHex},
+			{EventLLMResponse, adoptedTraceHex},
+			{EventAgentCompleted, adoptedTraceHex},
+			{EventInvocationCompleted, adoptedTraceHex},
+		} {
+			if got := placeOf(onlyRowOfType(t, rows, tc.eventType)).trace; got != tc.wantTrace {
+				t.Errorf("%s trace_id = %q, want %q", tc.eventType, got, tc.wantTrace)
+			}
+		}
+	})
 }
 
 func TestDocParity_StateDeltaTrimsLeadingWhitespaceBeforeTempPrefix(t *testing.T) {
