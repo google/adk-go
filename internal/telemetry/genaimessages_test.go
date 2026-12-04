@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"iter"
 	"log"
 	"reflect"
 	"strings"
@@ -26,6 +28,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
@@ -656,6 +659,62 @@ func TestGenerateContentSpan_ErrorStillCarriesThePrompt(t *testing.T) {
 	}
 	if _, ok := got[genAIOutputMessages]; ok {
 		t.Error("gen_ai.output.messages was set for a call that produced no response")
+	}
+}
+
+func TestInstrumentGenerateContent_PartialOutputOnError(t *testing.T) {
+	t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+	captureContent(t)
+	exporter := setupTestTracer(t)
+
+	call := func(context.Context) iter.Seq2[*model.LLMResponse, error] {
+		return func(yield func(*model.LLMResponse, error) bool) {
+			for _, text := range []string{"par", "tial"} {
+				if !yield(&model.LLMResponse{
+					Content: genai.NewContentFromText(text, genai.RoleModel),
+					Partial: true,
+				}, nil) {
+					return
+				}
+			}
+			yield(nil, errTest)
+		}
+	}
+	params := GenerateContentParams{ModelName: "test-model", Request: &model.LLMRequest{}, Stream: true}
+	var streamErr error
+	for _, err := range InstrumentGenerateContent(t.Context(), params, func(resp *model.LLMResponse) (*model.LLMResponse, string) {
+		return resp, ""
+	}, call) {
+		if err != nil {
+			streamErr = err
+			break
+		}
+	}
+	if !errors.Is(streamErr, errTest) {
+		t.Fatalf("InstrumentGenerateContent() error = %v, want %v", streamErr, errTest)
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	span := spans[0]
+	if span.Status.Code != codes.Error {
+		t.Errorf("span status = %v, want Error", span.Status.Code)
+	}
+	attrs := attributesToMap(span.Attributes)
+	if got, want := attrs[semconv.GenAIResponseFinishReasonsKey], `["error"]`; got != want {
+		t.Errorf("span finish reasons = %q, want %q", got, want)
+	}
+
+	// The operation failed, but neither chunk reported a model finish reason.
+	want := `[{"role":"assistant","parts":[{"type":"text","content":"partial"}],"finish_reason":""}]`
+	got, ok := attrJSON(span.Attributes, genAIOutputMessages)
+	if !ok {
+		t.Fatal("gen_ai.output.messages is missing from the failed stream span")
+	}
+	if diff := jsonDiff(t, want, got); diff != "" {
+		t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
 	}
 }
 
