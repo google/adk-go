@@ -18,11 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -236,9 +239,12 @@ func TestSignInRoundTrip(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("first run sent %d credential requests, want 1", len(requests))
 	}
-	last := first[len(first)-1]
-	if diff := cmp.Diff([]string{requests[0].ID}, last.LongRunningToolIDs); last.Content.Parts[0].FunctionCall != requests[0] || diff != "" {
-		t.Errorf("first run ended on %+v, want the credential request, long-running (-want +got):\n%s", last.Content, diff)
+	beforeLast := first[len(first)-2]
+	if diff := cmp.Diff([]string{requests[0].ID}, beforeLast.LongRunningToolIDs); beforeLast.Content.Parts[0].FunctionCall != requests[0] || diff != "" {
+		t.Errorf("first run's second-to-last event is %+v, want the credential request, long-running (-want +got):\n%s", beforeLast.Content, diff)
+	}
+	if resp := first[len(first)-1].Content.Parts[0].FunctionResponse; resp == nil || resp.Name != "calendar" {
+		t.Errorf("first run ended on %+v, want the calendar call's response", first[len(first)-1].Content)
 	}
 	args := requestArgs(t, requests[0])
 	toolCallID := first[0].Content.Parts[0].FunctionCall.ID
@@ -1071,4 +1077,273 @@ func sessionFor(t *testing.T, r *testutil.TestAgentRunner, id string) session.Se
 		t.Fatalf("Get(session) failed: %v", err)
 	}
 	return resp.Session
+}
+
+// eventKinds returns one string per part of events, in order: "call:<name>"
+// for a function call, "resp:<name>" for a function response and
+// "text:<text>" for any other part.
+func eventKinds(events []*session.Event) []string {
+	var kinds []string
+	for _, ev := range events {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			switch {
+			case p.FunctionCall != nil:
+				kinds = append(kinds, "call:"+p.FunctionCall.Name)
+			case p.FunctionResponse != nil:
+				kinds = append(kinds, "resp:"+p.FunctionResponse.Name)
+			default:
+				kinds = append(kinds, "text:"+p.Text)
+			}
+		}
+	}
+	return kinds
+}
+
+// runUntilCredentialRequest runs message in session "s1" and stops reading at
+// the first event that holds an adk_request_credential call, as a client that
+// pauses on the request does. It returns that call and the events read up to
+// and including it, and fails the test on a run error or when the run sends no
+// credential request.
+func runUntilCredentialRequest(t *testing.T, r *testutil.TestAgentRunner, message string) (*genai.FunctionCall, []*session.Event) {
+	t.Helper()
+	var seen []*session.Event
+	for ev, err := range r.Run(t, "s1", message) {
+		if err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
+		seen = append(seen, ev)
+		if requests := credentialRequests([]*session.Event{ev}); len(requests) > 0 {
+			return requests[0], seen
+		}
+	}
+	t.Fatalf("run sent no credential request; events: %q", eventKinds(seen))
+	return nil, nil
+}
+
+func TestStopAtTheSignInRequestStillRerunsTheCallOnce(t *testing.T) {
+	endpoint := newTokenEndpoint(t)
+	calendar, record := newCalendarTool(t, calendarConfig(endpoint.URL))
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		calendarCall(),
+		genai.NewContentFromText("You have standup.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar)
+
+	request, seen := runUntilCredentialRequest(t, r, "what's on my calendar?")
+	if diff := cmp.Diff([]string{"call:calendar", "call:adk_request_credential"}, eventKinds(seen)); diff != "" {
+		t.Fatalf("events up to the credential request mismatch (-want +got):\n%s", diff)
+	}
+	stored := slices.Collect(sessionFor(t, r, "s1").Events().All())
+	if diff := cmp.Diff([]string{"text:what's on my calendar?", "call:calendar", "call:adk_request_credential"}, eventKinds(stored)); diff != "" {
+		t.Fatalf("session events after the stop mismatch, want no stored response (-want +got):\n%s", diff)
+	}
+
+	second, err := testutil.CollectEvents(r.RunContent(t, "s1", answer(t, request, "c0de")))
+	if err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+
+	if runs, tokens := record.record(); runs != 2 || !cmp.Equal(tokens, []string{"at-1"}) {
+		t.Errorf("calendar ran %d times with tokens %q, want 2 runs, the second with at-1", runs, tokens)
+	}
+	if diff := cmp.Diff([]string{"resp:calendar", "text:You have standup."}, eventKinds(second)); diff != "" {
+		t.Errorf("second run events mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestStopAtTheSignInRequestWithTwoCallsOnOneKeyRerunsOnlyTheNamedCall(t *testing.T) {
+	endpoint := newTokenEndpoint(t)
+	cfg := calendarConfig(endpoint.URL)
+	calendar, calendarRecord := newSignInTool(t, "calendar", cfg)
+	agenda, agendaRecord := newSignInTool(t, "agenda", cfg)
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		{Role: genai.RoleModel, Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{Name: "calendar", Args: map[string]any{}}},
+			{FunctionCall: &genai.FunctionCall{Name: "agenda", Args: map[string]any{}}},
+		}},
+		genai.NewContentFromText("You have standup.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar, agenda)
+
+	request, _ := runUntilCredentialRequest(t, r, "plan my day")
+	if id := requestArgs(t, request).FunctionCallID; id == "" {
+		t.Fatalf("request functionCallId is empty, want the calendar call's ID")
+	}
+	if _, err := testutil.CollectEvents(r.RunContent(t, "s1", answer(t, request, "c0de"))); err != nil {
+		t.Fatalf("second run failed: %v", err)
+	}
+
+	if runs, tokens := calendarRecord.record(); runs != 2 || !cmp.Equal(tokens, []string{"at-1"}) {
+		t.Errorf("calendar ran %d times with tokens %q, want 2 runs, the second with at-1", runs, tokens)
+	}
+	if runs, tokens := agendaRecord.record(); runs != 1 || len(tokens) != 0 {
+		t.Errorf("agenda ran %d times with tokens %q, want 1 run with no token: the request named only calendar", runs, tokens)
+	}
+}
+
+func TestStopAtEachSignInRequestFinishesTwoCredentialsInTurn(t *testing.T) {
+	endpoint := newTokenEndpoint(t)
+	calendarCfg, contactsCfg := calendarConfig(endpoint.URL), contactsConfig(endpoint.URL)
+	var runs atomic.Int32
+	calendar, err := functiontool.New(functiontool.Config{Name: "calendar", Description: "Reads the calendar and contacts."},
+		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			runs.Add(1)
+			for _, cfg := range []*toolauth.Config{calendarCfg, contactsCfg} {
+				cred, err := authflow.GetAuthResponse(ctx, cfg)
+				if err != nil {
+					return nil, err
+				}
+				if cred == nil {
+					if err := authflow.RequestCredential(ctx, cfg); err != nil {
+						return nil, err
+					}
+					return map[string]any{"status": "waiting for sign-in"}, nil
+				}
+				key, err := cfg.Key()
+				if err != nil {
+					return nil, err
+				}
+				if err := ctx.State().Set(key, *cred); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"events": "standup with Ann"}, nil
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New() failed: %v", err)
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		calendarCall(),
+		genai.NewContentFromText("You have standup with Ann.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar)
+	answerUntilCredentialRequest := func(content *genai.Content) []*session.Event {
+		t.Helper()
+		var seen []*session.Event
+		for ev, err := range r.RunContent(t, "s1", content) {
+			if err != nil {
+				t.Fatalf("run failed: %v", err)
+			}
+			seen = append(seen, ev)
+			if len(credentialRequests([]*session.Event{ev})) > 0 {
+				break
+			}
+		}
+		return seen
+	}
+
+	calendarRequest, first := runUntilCredentialRequest(t, r, "who is at my standup?")
+	if diff := cmp.Diff([]string{"call:calendar", "call:adk_request_credential"}, eventKinds(first)); diff != "" {
+		t.Fatalf("first run events up to the credential request mismatch (-want +got):\n%s", diff)
+	}
+	stored := slices.Collect(sessionFor(t, r, "s1").Events().All())
+	if diff := cmp.Diff([]string{"text:who is at my standup?", "call:calendar", "call:adk_request_credential"}, eventKinds(stored)); diff != "" {
+		t.Fatalf("session events after the first run mismatch, want no stored response (-want +got):\n%s", diff)
+	}
+
+	second := answerUntilCredentialRequest(answer(t, calendarRequest, "c0de"))
+	if diff := cmp.Diff([]string{"resp:calendar", "call:adk_request_credential"}, eventKinds(second)); diff != "" {
+		t.Fatalf("second run events up to the credential request mismatch, want the rerun's response first (-want +got):\n%s", diff)
+	}
+	contactsRequest := credentialRequests(second)[0]
+	wantKey, err := contactsCfg.Key()
+	if err != nil {
+		t.Fatalf("Key() failed: %v", err)
+	}
+	if got := requestArgs(t, contactsRequest).AuthConfig.CredentialKey; got != wantKey {
+		t.Errorf("second request asks for key %q, want the contacts key %q", got, wantKey)
+	}
+
+	third := answerUntilCredentialRequest(answer(t, contactsRequest, "c0ntacts"))
+	if len(third) == 0 {
+		t.Fatal("third run yielded no events, want the model's answer")
+	}
+	if got := third[len(third)-1].Content.Parts[0].Text; got != "You have standup with Ann." {
+		t.Errorf("third run ended with %q, want the model's answer; events: %q", got, eventKinds(third))
+	}
+	if n := runs.Load(); n != 3 {
+		t.Errorf("calendar ran %d times, want 3", n)
+	}
+	if n := len(llm.Requests); n != 2 {
+		t.Errorf("model called %d times, want 2", n)
+	}
+}
+
+func TestSignInRequestThatCannotBeEncodedFailsTheStepBeforeAnyEvent(t *testing.T) {
+	cfg := &toolauth.Config{
+		AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-Key"},
+		Extra:      map[string]any{"ratio": math.NaN()},
+	}
+	calendar, err := functiontool.New(functiontool.Config{Name: "calendar", Description: "Reads the calendar."},
+		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			if err := authflow.RequestCredential(ctx, cfg); err != nil {
+				return nil, err
+			}
+			return map[string]any{"status": "waiting for sign-in"}, nil
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New() failed: %v", err)
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		calendarCall(),
+		genai.NewContentFromText("You have standup.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar)
+
+	events, err := testutil.CollectEvents(r.Run(t, "s1", "what's on my calendar?"))
+
+	if err == nil || !strings.HasPrefix(err.Error(), "encode adk_request_credential args") {
+		t.Errorf("run error = %v, want one starting %q", err, "encode adk_request_credential args")
+	}
+	if diff := cmp.Diff([]string{"call:calendar"}, eventKinds(events)); diff != "" {
+		t.Errorf("events before the error mismatch (-want +got):\n%s", diff)
+	}
+	stored := slices.Collect(sessionFor(t, r, "s1").Events().All())
+	if diff := cmp.Diff([]string{"text:what's on my calendar?", "call:calendar"}, eventKinds(stored)); diff != "" {
+		t.Errorf("session events mismatch, want no response and no request (-want +got):\n%s", diff)
+	}
+}
+
+func TestSignInRequestThatCannotDecodeFailsBeforePersistingRequestEvent(t *testing.T) {
+	cfg := &toolauth.Config{
+		AuthScheme: toolauth.Scheme{
+			Type:  toolauth.SchemeTypeOAuth2,
+			Flows: &toolauth.OAuthFlows{ClientCredentials: &toolauth.OAuthFlow{TokenURL: "https://idp.example/token"}},
+		},
+		RawAuthCredential: &toolauth.Credential{
+			AuthType: toolauth.CredentialTypeOAuth2,
+			OAuth2:   &toolauth.OAuth2Auth{ClientID: "cid", ExpiresAt: math.MaxInt64},
+		},
+	}
+	calendar, err := functiontool.New(functiontool.Config{Name: "calendar", Description: "Reads the calendar."},
+		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			if err := authflow.RequestCredential(ctx, cfg); err != nil {
+				return nil, err
+			}
+			return map[string]any{"status": "waiting for sign-in"}, nil
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New() failed: %v", err)
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		calendarCall(),
+		genai.NewContentFromText("You have standup.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, calendar)
+
+	events, err := testutil.CollectEvents(r.Run(t, "s1", "what's on my calendar?"))
+
+	if err == nil || !strings.Contains(err.Error(), "requested auth configs do not decode") {
+		t.Errorf("run error = %v, want one containing %q", err, "requested auth configs do not decode")
+	}
+	if diff := cmp.Diff([]string{"call:calendar"}, eventKinds(events)); diff != "" {
+		t.Errorf("events before the error mismatch (-want +got):\n%s", diff)
+	}
+	stored := slices.Collect(sessionFor(t, r, "s1").Events().All())
+	if diff := cmp.Diff([]string{"text:what's on my calendar?", "call:calendar"}, eventKinds(stored)); diff != "" {
+		t.Errorf("session events mismatch, want no response and no request (-want +got):\n%s", diff)
+	}
 }

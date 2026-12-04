@@ -83,6 +83,11 @@ type Flow struct {
 	AfterToolCallbacks    []AfterToolCallback
 	OnToolErrorCallbacks  []OnToolErrorCallback
 
+	// toolsetAuth is the current step's resolution of the toolsets'
+	// credentials, nil until resolveToolsetCredentials has run in the step.
+	// preprocess clears it when a step starts.
+	toolsetAuth *toolsetAuthStep
+
 	// reconnect bounds RunLive's reconnect attempts. Nil means the defaults;
 	// only tests set it, to shrink the delays.
 	reconnect *liveReconnectPolicy
@@ -91,7 +96,6 @@ type Flow struct {
 var (
 	DefaultRequestProcessors = []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
 		basicRequestProcessor,
-		toolProcessor,
 		authPreprocessor,
 		RequestConfirmationRequestProcessor,
 		instructionsRequestProcessor,
@@ -113,6 +117,11 @@ var (
 		outputSchemaRequestProcessor,
 		AgentTransferRequestProcessor,
 		removeDisplayNameIfExists,
+		// Toolset authentication resolves credentials from the answers
+		// authPreprocessor stored after all other request processors, and the
+		// toolsets then list their tools with them.
+		toolsetAuthProcessor,
+		toolProcessor,
 	}
 	DefaultResponseProcessors = []func(ctx agent.InvocationContext, req *model.LLMRequest, resp *model.LLMResponse) error{
 		nlPlanningResponseProcessor,
@@ -542,6 +551,18 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				if !sess.pushEvent(ev) {
 					return
 				}
+			}
+		}
+		if ctx.Ended() {
+			return
+		}
+		if delta := f.takeToolsetAuthStateDelta(); len(delta) > 0 {
+			ev := session.NewEvent(ctx, ctx.InvocationID())
+			ev.Author = ctx.Agent().Name()
+			ev.Branch = ctx.Branch()
+			ev.Actions.StateDelta = delta
+			if !sess.pushEvent(ev) {
+				return
 			}
 		}
 
@@ -980,6 +1001,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 		}
 		// Create event to pass to callback state delta
 		stateDelta := make(map[string]any)
+		maps.Copy(stateDelta, f.takeToolsetAuthStateDelta())
 		artifactDelta := make(map[string]int64)
 		// Calls the LLM.
 		for resp, err := range f.callLLM(ctx, req, stateDelta, artifactDelta) {
@@ -1035,10 +1057,13 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 
 			toolConfirmationEvent := generateRequestConfirmationEvent(ctx, modelResponseEvent, ev)
 
-			// Yield function responses before confirmation and credential requests
-			// so consumers that pause for the user still persist completed tool
-			// results.
-			if !yieldWithAuthRequest(ctx, ev, yield) {
+			// Yield credential requests before the tool's function response so a
+			// pause on adk_request_credential surfaces first; if the consumer
+			// continues, yield the function response and any confirmation request.
+			if !yieldAuthRequest(ctx, ev, yield) {
+				return
+			}
+			if !yield(ev, nil) {
 				return
 			}
 
@@ -1092,6 +1117,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 
 func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
+		f.toolsetAuth = nil
 		// apply request processor functions to the request in the configured order.
 		for _, processor := range f.RequestProcessors {
 			for ev, err := range processor(ctx, req, f) {
@@ -1099,9 +1125,19 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 					yield(nil, err)
 					return
 				}
-				if ev != nil && !yield(ev, nil) {
-					return
+				if ev != nil {
+					if !ev.LLMResponse.Partial {
+						f.mergeToolsetAuthStateDelta(&ev.Actions)
+					}
+					if !yield(ev, nil) {
+						return
+					}
 				}
+			}
+			// A processor that ended the invocation, such as toolset
+			// authentication asking for a credential, stops the request here.
+			if ctx.Ended() {
+				return
 			}
 		}
 

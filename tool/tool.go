@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
@@ -57,6 +58,39 @@ type Toolset interface {
 	Tools(ctx agent.ReadonlyContext) ([]Tool, error)
 }
 
+// AuthenticatedToolset is implemented by a Toolset that needs a credential
+// before it can list its tools, such as one whose server refuses to list
+// tools to an unauthenticated client.
+//
+// Before every model call of an LLM agent, ADK asks each of the agent's
+// toolsets that implements AuthenticatedToolset for its config. For a non-nil
+// config it gets the credential the config describes: from the config itself
+// (an API key or HTTP credential), the runner's credential service, the
+// user's answer to an earlier request, or an OAuth2 client-credentials grant.
+// The toolset reads that credential with [agent.ResolvedCredential] under the
+// config's key ([toolauth.Config.Key]) when it lists or runs its tools. ADK
+// never writes to the config, so its ExchangedAuthCredential stays as the
+// toolset set it.
+//
+// When no credential is ready, ADK asks the client for one, in an
+// adk_request_credential call made before the model is called, whose
+// functionCallId is "_adk_toolset_auth_" followed by the toolset's Name, and
+// ends the invocation without calling the model or listing any toolset.
+// Toolsets that share a Name share one call, which carries the config of the
+// last of them; toolsets that share a credential key share one call, the
+// first one's. When the user answers in a new message, the next model
+// call finds the credential.
+//
+// AuthConfig returns nil when the toolset needs no credential. It must be safe
+// for concurrent use, and the toolset must not change a config after
+// returning it.
+type AuthenticatedToolset interface {
+	Toolset
+	// AuthConfig returns the auth config of the credential the toolset needs
+	// before listing its tools, or nil when it needs none.
+	AuthConfig() *toolauth.Config
+}
+
 // Predicate is a function which decides whether a tool should be exposed to LLM.
 type Predicate func(ctx agent.ReadonlyContext, tool Tool) bool
 
@@ -79,7 +113,9 @@ func AllowedToolsPredicate(allowedTools []string) Predicate {
 }
 
 // FilterToolset returns a Toolset that filters the tools in the given Toolset
-// using the given predicate.
+// using the given predicate. The returned toolset is an [AuthenticatedToolset]
+// whose AuthConfig returns what toolset's does, and nil when toolset is not
+// one.
 func FilterToolset(toolset Toolset, predicate Predicate) Toolset {
 	if toolset == nil {
 		panic("toolset must not be nil")
@@ -117,6 +153,19 @@ func (f *filteredToolset) Tools(ctx agent.ReadonlyContext) ([]Tool, error) {
 	return filtered, nil
 }
 
+func (f *filteredToolset) AuthConfig() *toolauth.Config { return toolsetAuthConfig(f.toolset) }
+
+// toolsetAuthConfig returns what ts's AuthConfig returns, and nil when ts is
+// not an AuthenticatedToolset. A toolset wrapper forwards its own AuthConfig
+// here, so wrapping a toolset keeps its authentication.
+func toolsetAuthConfig(ts Toolset) *toolauth.Config {
+	a, ok := ts.(AuthenticatedToolset)
+	if !ok {
+		return nil
+	}
+	return a.AuthConfig()
+}
+
 // ConfirmationProvider defines a function that dynamically determines whether
 // a specific tool execution requires user confirmation.
 //
@@ -134,6 +183,8 @@ type ConfirmationProvider func(toolName string, toolInput any) bool
 // FunctionDeclaration and a RunStream method. Tools the flow never executes
 // itself, such as the model-side built-ins in tool/geminitool, cannot be
 // confirmed and are included in the returned Toolset without modification.
+// The returned toolset is an [AuthenticatedToolset] whose AuthConfig returns
+// what ts's does, and nil when ts is not one.
 //
 // EXPERIMENTAL: WithConfirmation is experimental and not currently in scope for the v1.0 API.
 func WithConfirmation(ts Toolset, requireConfirmation bool, requireConfirmationProvider ConfirmationProvider) Toolset {
@@ -151,6 +202,8 @@ type confirmationToolset struct {
 }
 
 func (c *confirmationToolset) Name() string { return c.toolset.Name() }
+
+func (c *confirmationToolset) AuthConfig() *toolauth.Config { return toolsetAuthConfig(c.toolset) }
 
 func (c *confirmationToolset) Tools(ctx agent.ReadonlyContext) ([]Tool, error) {
 	tools, err := c.toolset.Tools(ctx)
