@@ -394,7 +394,7 @@ func TestSyncV3BootstrapFromSquashedHistory(t *testing.T) {
 		t.Errorf("expected gh pr create targeting v3, got log:\n%s", ghLog)
 	}
 	body := f.readState("last_create_body.md")
-	if !strings.Contains(body, "feat: step 3 after squash") || !strings.Contains(body, mainSHA[:9]) {
+	if !strings.Contains(body, "Weekly sync of") || !strings.Contains(body, "feat: step 3 after squash") || !strings.Contains(body, mainSHA[:9]) {
 		t.Errorf("unexpected PR body:\n%s", body)
 	}
 }
@@ -1200,6 +1200,7 @@ func TestSyncV3Workflow(t *testing.T) {
 
 	for _, want := range []string{
 		"schedule:",
+		"cron: '0 4 * * 1'",
 		"workflow_dispatch:",
 		"group: sync-v3",
 		"if: github.repository == 'google/adk-go'",

@@ -32,6 +32,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/anthropicmodel"
 )
@@ -716,6 +717,64 @@ func TestBackendVariantComesFromThePrimary(t *testing.T) {
 
 			if got := googlellm.GetGoogleLLMVariant(m); got != tt.want {
 				t.Errorf("GetGoogleLLMVariant() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// providerLLM is a model that reports its own gen_ai.provider.name.
+type providerLLM struct {
+	*fakeLLM
+	provider genaiprovider.Name
+}
+
+func (p *providerLLM) GenAIProvider() genaiprovider.Name { return p.provider }
+
+func TestGenAIProviderComesFromThePrimary(t *testing.T) {
+	tests := []struct {
+		name   string
+		models []model.LLM
+		want   string
+	}{
+		{
+			name: "primary reports a provider",
+			models: []model.LLM{
+				&providerLLM{fakeLLM: healthy("claude-sonnet-4-5"), provider: "gcp.vertex_ai"},
+				&providerLLM{fakeLLM: healthy("backup"), provider: "openai"},
+			},
+			want: "gcp.vertex_ai",
+		},
+		{
+			name: "primary named for its provider",
+			models: []model.LLM{
+				healthy("claude-sonnet-4-5"),
+				&providerLLM{fakeLLM: healthy("backup"), provider: "openai"},
+			},
+			want: "anthropic",
+		},
+		{
+			name: "primary on a Google backend",
+			models: []model.LLM{
+				&variantLLM{fakeLLM: healthy("primary"), variant: genai.BackendGeminiAPI},
+				&providerLLM{fakeLLM: healthy("backup"), provider: "openai"},
+			},
+			want: "gcp.gemini",
+		},
+		{
+			name: "primary gives nothing",
+			models: []model.LLM{
+				healthy("primary"),
+				&providerLLM{fakeLLM: healthy("backup"), provider: "openai"},
+			},
+			want: "unknown",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newModel(t, Config{Models: tt.models})
+
+			if got := genaiprovider.Resolve(m, googlellm.GetGoogleLLMVariant(m)); got != tt.want {
+				t.Errorf("genaiprovider.Resolve() = %q, want %q", got, tt.want)
 			}
 		})
 	}
