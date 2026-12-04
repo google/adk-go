@@ -26,6 +26,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -179,6 +180,14 @@ type nullDefaultsTool struct {
 // flow calls what is registered on the request.
 func (t *nullDefaultsTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
+}
+
+var _ tooltype.Reporter = (*nullDefaultsTool)(nil)
+
+// GenAIToolType reports the tool's semantic convention type, overriding the
+// wrapped function tool because BigQuery tools call an external API.
+func (*nullDefaultsTool) GenAIToolType() tooltype.Type {
+	return tooltype.Extension
 }
 
 // Run drops null defaulted arguments and runs the wrapped tool.

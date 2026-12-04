@@ -25,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/memory"
@@ -734,5 +735,33 @@ func TestWithConfirmation_StreamingProcessRequest_Packing(t *testing.T) {
 				t.Errorf("requestConfirmationCalled = false, want true")
 			}
 		})
+	}
+}
+
+func TestConfirmationWrappersPreserveGenAIToolType(t *testing.T) {
+	type args struct{}
+	fnTool, err := functiontool.New(functiontool.Config{Name: "fn", Description: "fn"}, func(agent.Context, args) (string, error) {
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamTool, err := functiontool.NewStreaming(functiontool.Config{Name: "stream_fn", Description: "stream"}, func(agent.Context, args) iter.Seq2[string, error] {
+		return func(func(string, error) bool) {}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := &testToolset{tools: []tool.Tool{fnTool, streamTool}}
+	wrapped := tool.WithConfirmation(ts, true, nil)
+	gotTools, err := wrapped.Tools(&testContext{Context: t.Context()})
+	if err != nil {
+		t.Fatalf("Tools() error = %v", err)
+	}
+	for _, tl := range gotTools {
+		if got := tooltype.Resolve(tl); got != tooltype.Function {
+			t.Errorf("tooltype.Resolve(%q) = %q, want %q", tl.Name(), got, tooltype.Function)
+		}
 	}
 }
