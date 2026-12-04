@@ -24,11 +24,14 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 // a2aConversation drives several executor turns in one A2A context, all
@@ -279,7 +282,7 @@ func TestCheckHistoryFileURIs_CopiesSharedContent(t *testing.T) {
 	shared := genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf"}}}, genai.RoleUser)
 	req := &model.LLMRequest{Contents: []*genai.Content{shared}}
 
-	checkHistoryFileURIs(t.Context(), req, nil, map[string]bool{uri: true})
+	checkHistoryFileURIs(t.Context(), req, newHistory(nil, uri))
 
 	if got := req.Contents[0].Parts[0].Text; got != placeholderFor("application/pdf") {
 		t.Errorf("request part = %q, want the placeholder", got)
@@ -300,7 +303,7 @@ func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
 		FunctionResponse: &genai.FunctionResponse{Name: "fetch", Parts: []*genai.FunctionResponsePart{file(caller), file(own)}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, nil, map[string]bool{caller: true})
+	checkHistoryFileURIs(t.Context(), req, newHistory(nil, caller))
 
 	var got []string
 	for _, frp := range req.Contents[0].Parts[0].FunctionResponse.Parts {
@@ -321,9 +324,66 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 		}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, nil, map[string]bool{caller: true})
+	checkHistoryFileURIs(t.Context(), req, newHistory(nil, caller))
 
 	if got := req.Contents[0].Parts[0]; got.FileData != nil {
 		t.Errorf("request part kept the caller's file data %q", got.FileData.FileURI)
+	}
+}
+
+func newHistory(policy *FileURIPolicy, uris ...string) *historyFileURIs {
+	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[string]bool{}}
+	for _, u := range uris {
+		h.uris[u] = true
+	}
+	return h
+}
+
+func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
+	t.Setenv(fileURIAllowAllEnv, "")
+	const victim = "gs://victim-bucket/secret.pdf"
+	conv := newA2AConversation()
+	conv.store(t, storedEvent("user", nil, victim))
+	asked := map[string]int{}
+	policy := FileURIPredicate(func(_ context.Context, req FileURIRequest) bool {
+		asked[req.URI]++
+		return false
+	})
+	// One tool call, so the turn makes two model requests.
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("noop", nil, genai.RoleModel),
+		genai.NewContentFromText("ok", genai.RoleModel),
+	}}
+	noop, err := functiontool.New(functiontool.Config{Name: "noop", Description: "does nothing"},
+		func(agent.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm, Tools: []tool.Tool{noop}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ExecutorConfig{FileURIPolicy: policy, RunnerConfig: runner.Config{AppName: "app", Agent: ag, SessionService: conv.svc}}
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: conv.contextID}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("go on"))
+	for _, err := range NewExecutor(cfg).Execute(t.Context(), &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
+		if err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+	}
+	if len(llm.Requests) != 2 {
+		t.Fatalf("model requests = %d, want 2", len(llm.Requests))
+	}
+	for i, r := range llm.Requests {
+		for _, c := range r.Contents {
+			for _, p := range c.Parts {
+				if p.FileData != nil && p.FileData.FileURI == victim {
+					t.Errorf("model request %d carries the stored URI", i)
+				}
+			}
+		}
+	}
+	if asked[victim] != 1 {
+		t.Errorf("predicate asked about the stored URI %d times, want 1", asked[victim])
 	}
 }

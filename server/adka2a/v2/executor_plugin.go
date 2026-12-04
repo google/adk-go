@@ -17,6 +17,7 @@ package adka2a
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"google.golang.org/genai"
 
@@ -30,17 +31,62 @@ type executorPlugin struct {
 	plugin *plugin.Plugin
 
 	invocationSession session.Session
+
+	// history holds the file URIs from the caller's messages and the policy's
+	// decision for each, for one turn. The executor creates a plugin per turn.
+	history *historyFileURIs
+}
+
+// historyFileURIs is the set of file URIs in the caller's stored messages,
+// with the policy's decision for each, computed once and reused on every model
+// request of the turn. Model requests of parallel sub-agents read it
+// concurrently.
+type historyFileURIs struct {
+	policy *FileURIPolicy
+
+	mu      sync.Mutex
+	uris    map[string]bool
+	allowed map[string]bool
+}
+
+// holds reports whether uri came from one of the caller's messages.
+func (h *historyFileURIs) holds(uri string) bool {
+	return h.uris[uri]
+}
+
+// admits reports whether the policy admits the caller's file. It asks the
+// policy once per URI, so a predicate runs once per turn, not once per model
+// request.
+func (h *historyFileURIs) admits(ctx context.Context, req FileURIRequest) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ok, seen := h.allowed[req.URI]; seen {
+		return ok
+	}
+	ok := h.policy.effective().admits(ctx, req)
+	h.allowed[req.URI] = ok
+	return ok
 }
 
 // newExecutorPlugin creates the executor's plugin. When checkHistory is set,
 // it applies policy to the file URIs that earlier caller messages left in the
-// session, each time a model request is built from it.
+// session, each time a model request is built from it, asking the policy once
+// per URI per turn.
 func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugin, error) {
 	execPlugin := &executorPlugin{}
 	cfg := plugin.Config{
 		Name: "a2a-executor",
 		BeforeRunCallback: func(ic agent.InvocationContext) (*genai.Content, error) {
 			execPlugin.invocationSession = ic.Session()
+			if checkHistory {
+				// The caller's message for this turn is already stored, and no
+				// other caller message arrives until the next turn.
+				execPlugin.history = &historyFileURIs{
+					policy:  policy,
+					uris:    callerFileURIs(ic.Session()),
+					allowed: map[string]bool{},
+				}
+			}
 			return nil, nil
 		},
 	}
@@ -49,7 +95,9 @@ func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugi
 		// a URI a caller sent before the policy existed, or before it was
 		// narrowed, would reach the model again without this check.
 		cfg.BeforeModelCallback = func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			checkHistoryFileURIs(ctx, req, policy, callerFileURIs(execPlugin.invocationSession))
+			if h := execPlugin.history; h != nil {
+				checkHistoryFileURIs(ctx, req, h)
+			}
 			return nil, nil
 		}
 	}
@@ -61,55 +109,56 @@ func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugi
 	return execPlugin, nil
 }
 
-// checkHistoryFileURIs replaces each part of req that holds one of uris with
-// the part policy returns for it. Parts are matched by URI, not by the event
-// they came from, so a tool or model output that repeats a caller's URI is
-// checked too. A request processor may add contents it shares with other
+// checkHistoryFileURIs replaces each part of req that holds a file URI from
+// the caller's messages and h denies. Parts are matched by URI, not by the
+// event they came from, so a tool or model output that repeats a caller's URI
+// is checked too. A request processor may add contents it shares with other
 // owners, such as a loaded artifact, so a changed content is replaced by a
 // copy, never edited.
-func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, policy *FileURIPolicy, uris map[string]bool) {
-	if len(uris) == 0 {
+func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, h *historyFileURIs) {
+	if len(h.uris) == 0 {
 		return
 	}
 	for i, c := range req.Contents {
-		if c == nil || !slices.ContainsFunc(c.Parts, func(p *genai.Part) bool { return holdsFileURI(p, uris) }) {
+		if c == nil || !slices.ContainsFunc(c.Parts, func(p *genai.Part) bool { return holdsFileURI(p, h.uris) }) {
 			continue
 		}
 		parts := make([]*genai.Part, len(c.Parts))
 		for j, p := range c.Parts {
 			parts[j] = p
-			if holdsFileURI(p, uris) {
-				parts[j] = checkCallerFiles(ctx, policy, p, uris)
+			if holdsFileURI(p, h.uris) {
+				parts[j] = checkCallerFiles(ctx, h, p)
 			}
 		}
 		req.Contents[i] = &genai.Content{Role: c.Role, Parts: parts}
 	}
 }
 
-// checkCallerFiles returns p with policy applied to its files whose URI is in
-// uris. A function response can hold files from other sources beside a
-// caller's, so only the caller's are checked there. Denials are not logged:
-// the caller's message was checked, and logged, when it arrived, and this runs
-// again on every model request.
-func checkCallerFiles(ctx context.Context, policy *FileURIPolicy, p *genai.Part, uris map[string]bool) *genai.Part {
-	if p.FileData != nil && uris[p.FileData.FileURI] {
-		if checked := policy.checkPart(ctx, &genai.Part{FileData: p.FileData}, nil); checked.FileData == nil {
-			return checked
-		}
+// checkCallerFiles returns p with each of its files that came from the
+// caller and h denies replaced: file data becomes the placeholder, and a file
+// in a function response is dropped from a copy of it. Files from other
+// sources in the same function response are kept. Denials are not logged: the
+// caller's message was checked, and logged, when it arrived.
+func checkCallerFiles(ctx context.Context, h *historyFileURIs, p *genai.Part) *genai.Part {
+	if fd := p.FileData; fd != nil && h.holds(fd.FileURI) &&
+		!h.admits(ctx, FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
+		return fileURIPlaceholder(fd.DisplayName, fd.MIMEType)
 	}
 	if p.FunctionResponse == nil || len(p.FunctionResponse.Parts) == 0 {
 		return p
 	}
 	kept := make([]*genai.FunctionResponsePart, 0, len(p.FunctionResponse.Parts))
 	for _, frp := range p.FunctionResponse.Parts {
-		if frp != nil && frp.FileData != nil && uris[frp.FileData.FileURI] {
+		if frp != nil && frp.FileData != nil && h.holds(frp.FileData.FileURI) {
 			fd := frp.FileData
-			checked := policy.checkPart(ctx, &genai.Part{FileData: &genai.FileData{FileURI: fd.FileURI, MIMEType: fd.MIMEType, DisplayName: fd.DisplayName}}, nil)
-			if checked.FileData == nil {
+			if !h.admits(ctx, FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
 				continue
 			}
 		}
 		kept = append(kept, frp)
+	}
+	if len(kept) == len(p.FunctionResponse.Parts) {
+		return p
 	}
 	fr := *p.FunctionResponse
 	fr.Parts = kept
