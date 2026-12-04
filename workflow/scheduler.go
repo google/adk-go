@@ -85,6 +85,13 @@ type scheduler struct {
 	// Per-node cancel funcs. Owned by the consumer goroutine.
 	runCancels map[string]context.CancelFunc
 
+	// nodesCtx is the parent of every per-node context, and cancelNodes
+	// cancels it. A detached RunNode child runs under its node's context
+	// after the node completed, so cancelAll cancels this rather than
+	// only the running nodes. Set by the first startNode.
+	nodesCtx    agent.Context
+	cancelNodes context.CancelFunc
+
 	// Timers for scheduled retries. Owned by the consumer goroutine.
 	retryTimers map[string]*time.Timer
 
@@ -92,6 +99,10 @@ type scheduler struct {
 	// goroutines to the consumer.
 	eventQueue chan queueItem
 	wg         sync.WaitGroup
+
+	// detached tracks the RunNode children that dynamic nodes of this
+	// workflow did not wait for; run keeps going until they finish.
+	detached *detachedRuns
 
 	parentCtx    agent.Context
 	workflowName string
@@ -270,6 +281,7 @@ func (retryItem) isQueueItem() {}
 // tryDispatchPending as in-flight nodes complete. 0 disables the
 // cap (unlimited).
 func newScheduler(parent agent.Context, g *graph, maxConcurrency int) *scheduler {
+	eventQueue := make(chan queueItem, defaultEventQueueCapacity)
 	return &scheduler{
 		state:          NewRunState(),
 		graph:          g,
@@ -279,7 +291,8 @@ func newScheduler(parent agent.Context, g *graph, maxConcurrency int) *scheduler
 		runCancels:     map[string]context.CancelFunc{},
 		retryTimers:    map[string]*time.Timer{},
 		deferred:       map[string][]pendingActivation{},
-		eventQueue:     make(chan queueItem, defaultEventQueueCapacity),
+		eventQueue:     eventQueue,
+		detached:       &detachedRuns{queue: eventQueue},
 		parentCtx:      parent,
 		maxConcurrency: maxConcurrency,
 	}
@@ -456,7 +469,10 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	runID := "1"
 	ofa := s.terminalAncestors(name)
 	var dss agent.DynamicSubScheduler
-	perNodeCtx := s.parentCtx.WithDelta(&agent.CommonContextDelta{
+	if s.nodesCtx == nil {
+		s.nodesCtx, s.cancelNodes = s.parentCtx.WithAgentCancel()
+	}
+	perNodeCtx := s.nodesCtx.WithDelta(&agent.CommonContextDelta{
 		ResumeInputs: &resumeInputs,
 		InvocationContextDelta: &agent.InvocationContextDelta{
 			Branch: &branch,
@@ -472,6 +488,7 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	} else {
 		perNodeCtx, cancel = perNodeCtx.WithAgentCancel()
 	}
+	perNodeCtx = withDetachedRuns(perNodeCtx, s.detached)
 
 	ns := s.state.EnsureNode(name)
 	ns.Status = NodeRunning
@@ -614,11 +631,27 @@ func (s *scheduler) cancelAll() {
 	for _, cancel := range s.runCancels {
 		cancel()
 	}
+	if s.cancelNodes != nil {
+		s.cancelNodes()
+	}
 	for _, t := range s.retryTimers {
 		t.Stop()
 	}
 	s.retryTimers = nil
 	s.pendingQueue = nil
+}
+
+// cleanup ends a run, however run returned, the consumer's yield
+// panicking included. It cancels every node context, completed nodes'
+// too, so none stays attached to a long-lived invocation context;
+// drains whatever is still running, which only a run that did not
+// finish leaves; and waits for the node goroutines.
+func (s *scheduler) cleanup() {
+	s.cancelAll()
+	if len(s.runsByName) > 0 || !s.detached.closeIfIdle() {
+		s.run(nil, true)
+	}
+	s.wg.Wait()
 }
 
 // run is the single-consumer loop. It drains the eventQueue, applies
@@ -644,7 +677,7 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 
 	doneChan := s.parentCtx.Done()
 
-	for len(s.runsByName) > 0 || len(s.retryTimers) > 0 {
+	for len(s.runsByName) > 0 || len(s.retryTimers) > 0 || !s.detached.closeIfIdle() {
 		var item queueItem
 		select {
 		case item = <-s.eventQueue:
@@ -718,6 +751,34 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 				// A retry continues the activation that failed, so it
 				// goes ahead of any activation deferred behind it.
 				s.dispatch(pendingActivation{node: it.node, input: it.input, triggeredBy: it.triggeredBy, branch: it.branch})
+			}
+		case detachedEventItem:
+			// The child's node has completed, so the event updates no
+			// activation's output, routes or interrupts; the child's
+			// outcome arrives as a detachedDoneItem.
+			s.stampEvent(it.ev, it.branch)
+			if !draining && !yield(it.ev, nil) {
+				draining = true
+				consumerGone = true
+				s.cancelAll()
+			}
+			if it.processed != nil {
+				close(it.processed)
+			}
+		case detachedDoneItem:
+			s.detached.handled()
+			err := detachedOutcome(it)
+			if err != nil && s.parentCtx.Err() != nil && s.echoesCancellation(err) {
+				// The invocation's own cancellation, echoed back by the
+				// child: run reports it as cancelErr below.
+				err = nil
+			}
+			if err != nil && pendingErr == nil {
+				pendingErr = err
+				if !draining {
+					draining = true
+					s.cancelAll()
+				}
 			}
 		}
 	}
@@ -879,27 +940,9 @@ func (s *scheduler) handleEvent(it eventItem) {
 	if it.ev == nil {
 		return
 	}
-	if !s.graph.isRootWrapper {
-		metadata := maps.Clone(it.ev.CustomMetadata)
-		if metadata == nil {
-			metadata = map[string]any{}
-		}
-		metadata[workflowBasePathPrefix+s.workflowName] = s.parentCtx.Path()
-		it.ev.CustomMetadata = metadata
-	}
-	// Stamp the activation's branch onto events that left
-	// Event.Branch empty; nodes that set a non-empty Event.Branch
-	// keep it.
-	if it.ev.Branch == "" && nr.branch != "" {
-		it.ev.Branch = nr.branch
-	}
-	// Default Content.Role for nodes that left it empty
-	// (FunctionNode/BaseNode set Parts but not Role); clients like
-	// the web UI rely on it. Before the descendant short-circuit so
-	// dynamic children are covered too.
-	if it.ev.Content != nil && it.ev.Content.Role == "" {
-		it.ev.Content.Role = defaultContentRole(it.ev.Content)
-	}
+	// Before the descendant short-circuit so dynamic children are
+	// covered too.
+	s.stampEvent(it.ev, nr.branch)
 	expectedPath := nr.nodePath
 	if expectedPath == "" {
 		expectedPath = it.nodeName
@@ -966,6 +1009,28 @@ func (s *scheduler) handleEvent(it eventItem) {
 			it.ev.NodeInfo = &session.NodeInfo{}
 		}
 		it.ev.NodeInfo.OutputFor = outputFor
+	}
+}
+
+// stampEvent fills in what every event this workflow yields carries:
+// the workflow's base path, the activation's branch when the event left
+// Event.Branch empty (nodes that set one keep it), and a default
+// Content.Role for nodes that left it empty (FunctionNode/BaseNode set
+// Parts but not Role), which clients like the web UI rely on.
+func (s *scheduler) stampEvent(ev *session.Event, branch string) {
+	if !s.graph.isRootWrapper {
+		metadata := maps.Clone(ev.CustomMetadata)
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		metadata[workflowBasePathPrefix+s.workflowName] = s.parentCtx.Path()
+		ev.CustomMetadata = metadata
+	}
+	if ev.Branch == "" && branch != "" {
+		ev.Branch = branch
+	}
+	if ev.Content != nil && ev.Content.Role == "" {
+		ev.Content.Role = defaultContentRole(ev.Content)
 	}
 }
 
