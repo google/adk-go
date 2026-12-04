@@ -38,6 +38,11 @@
 // once without it, and the next request creates a new cache.
 //
 // A request that already names a cache in its own config is sent as it is.
+// When the provider reports that a model does not support explicit context
+// caching, that refusal is remembered for the model and backend for the life
+// of the process (shared across model instances and never cleared), so later
+// requests are sent without trying to create a cache again until the process
+// restarts.
 //
 // Each request with a CacheConfig gets one handle_context_caching span, a
 // child of the generate_content span when an agent makes the call. Its
@@ -61,13 +66,20 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/clientcert"
+	"google.golang.org/adk/v2/internal/googlemtls"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/schemacache"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
@@ -89,6 +101,19 @@ type geminiModel struct {
 // [genai.Client]. The modelName specifies which Gemini model to target
 // (e.g., "gemini-2.5-flash").
 //
+// On Vertex AI with credentials, from cfg or Application Default Credentials,
+// the client presents the environment's client certificate under the rule
+// [google.golang.org/adk/v2/auth/gcp.NewClient] documents. While the
+// certificate is on, requests for a *.googleapis.com host go to its
+// .mtls.googleapis.com name, which asks for the certificate, unless
+// GOOGLE_API_USE_MTLS_ENDPOINT=never. The multi-region hosts of the us and eu
+// locations have no such name and keep theirs. Any other https host that asks
+// for the certificate gets it too. Application Default Credentials also
+// exchange their tokens through this transport, so user credentials use
+// oauth2.mtls.googleapis.com unless GOOGLE_API_USE_MTLS_ENDPOINT=never. The
+// Live API is not covered: the genai SDK dials it without the client's
+// transport. With cfg.HTTPClient set, that client decides alone.
+//
 // An error is returned if the [genai.Client] fails to initialize.
 func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (model.LLM, error) {
 	// Create a copy of the config to avoid mutating the caller's config
@@ -106,7 +131,7 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 	callerHeaders := cfgCopy.HTTPOptions.Headers
 	cfgCopy.HTTPOptions.Headers = version.WithTrackingHeaders(callerHeaders, nil)
 
-	client, err := genai.NewClient(ctx, &cfgCopy)
+	client, err := newClient(ctx, &cfgCopy)
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +154,88 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		client:  client,
 		baseURL: baseURL,
 	}, nil
+}
+
+const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+
+// tokenExchangeTimeout matches cloud.google.com/go/auth's
+// internal.DefaultClient timeout so a hanging token endpoint cannot stall a
+// background token refresh. Variable for tests.
+var tokenExchangeTimeout = 30 * time.Second
+
+// newClient creates the genai client for cfg. Where the SDK would build an
+// authenticated transport of its own, it builds the same one with a base that
+// presents the client certificate.
+func newClient(ctx context.Context, cfg *genai.ClientConfig) (*genai.Client, error) {
+	if cfg.HTTPClient != nil {
+		return genai.NewClient(ctx, cfg)
+	}
+	// Given an HTTP client, the SDK resolves the backend, API key, project and
+	// location from cfg and the environment, and neither detects credentials
+	// nor builds a transport.
+	resolving := *cfg
+	resolving.HTTPClient = &http.Client{}
+	client, err := genai.NewClient(ctx, &resolving)
+	if err != nil {
+		return nil, err
+	}
+	rc := client.ClientConfig()
+	// The SDK's own test for its authenticated transport (genai v1.77.0
+	// client.go:365-384), given that the Gemini API always has a key and that
+	// without one the SDK leaves project and location both set or both empty.
+	// Elsewhere it builds a plain http.Client, as the resolving client has.
+	if rc.APIKey != "" || (rc.Credentials == nil && rc.Project == "") {
+		return client, nil
+	}
+	// A config the rule cannot use fails here, as it failed in the auth
+	// library before, rather than on every request.
+	certSource, err := clientcert.Source()
+	if err != nil {
+		return nil, fmt.Errorf("gemini: %w", err)
+	}
+	base, _ := clientcert.PlainTransport(http.DefaultTransport)
+	mtlsTransport := googlemtls.NewTransportAllHosts(base)
+	creds := rc.Credentials
+	if creds == nil {
+		detect := &credentials.DetectOptions{Scopes: []string{cloudPlatformScope}}
+		if certSource != nil {
+			// mtlsTransport presents the certificate on token exchanges and
+			// rewrites *.googleapis.com (including oauth2.googleapis.com) to
+			// .mtls.googleapis.com while respecting GOOGLE_API_USE_MTLS_ENDPOINT=never.
+			detect.Client = &http.Client{
+				Transport: mtlsTransport,
+				Timeout:   tokenExchangeTimeout,
+			}
+		}
+		creds, err = credentials.DetectDefault(detect)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find default credentials: %w", err)
+		}
+	}
+	quotaProjectID, err := creds.QuotaProjectID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get quota project ID: %w", err)
+	}
+	hc, err := httptransport.NewClient(&httptransport.Options{
+		Credentials: creds,
+		// As the SDK sets it. Given no Headers, the library (v0.24.4) drops
+		// the quota project header it would add itself.
+		Headers: http.Header{"X-Goog-User-Project": []string{quotaProjectID}},
+		// The certificate is presented below, by the rule's source. Any source
+		// here stops the library's own search, which would run a certificate
+		// helper even with the rule off. BaseRoundTripper replaces the
+		// transport it would be installed in, so it is never asked.
+		ClientCertProvider: clientcert.NoCertificate,
+		BaseRoundTripper:   mtlsTransport,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
+	}
+	authed := *cfg
+	authed.HTTPClient = hc
+	// The Live API takes its bearer token from Credentials.
+	authed.Credentials = creds
+	return genai.NewClient(ctx, &authed)
 }
 
 func (m *geminiModel) Name() string {
@@ -279,7 +386,7 @@ func (m *geminiModel) modelName(req *model.LLMRequest) string {
 // candidate. The genai SDK resumes a generation the model paused with
 // CONTINUATION and returns the responses of every request merged into one.
 func (m *geminiModel) generate(ctx context.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	config := configPreservingEmptyTextThoughtSignatures(req.Config, m.client.ClientConfig().HTTPOptions.ExtrasRequestProvider)
+	config := m.requestConfig(req)
 	resp, err := m.client.Models.GenerateContent(ctx, m.modelName(req), req.Contents, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to call model: %w", err)
@@ -297,7 +404,7 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 	aggregator := llminternal.NewStreamingResponseAggregator()
 
 	return func(yield func(*model.LLMResponse, error) bool) {
-		config := configPreservingEmptyTextThoughtSignatures(req.Config, m.client.ClientConfig().HTTPOptions.ExtrasRequestProvider)
+		config := m.requestConfig(req)
 		for resp, err := range m.client.Models.GenerateContentStream(ctx, m.modelName(req), req.Contents, config) {
 			if err != nil {
 				yield(nil, err)
@@ -313,6 +420,20 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 			yield(closeResult, nil)
 		}
 	}
+}
+
+// requestConfig returns the copy of req.Config sent to the backend. The copy
+// sent to the Gemini Developer API has no labels, because that API's v1
+// refuses the field, while req.Config keeps them for callbacks and plugins
+// that read the request.
+func (m *geminiModel) requestConfig(req *model.LLMRequest) *genai.GenerateContentConfig {
+	clientConfig := m.client.ClientConfig()
+	config := configPreservingEmptyTextThoughtSignatures(req.Config, clientConfig.HTTPOptions.ExtrasRequestProvider)
+	config.Tools = encodeToolSchemas(config.Tools)
+	if clientConfig.Backend == genai.BackendGeminiAPI {
+		config.Labels = nil
+	}
+	return config
 }
 
 // configPreservingEmptyTextThoughtSignatures works around googleapis/go-genai#931.
@@ -337,6 +458,57 @@ func configPreservingEmptyTextThoughtSignatures(config *genai.GenerateContentCon
 	httpOptions.ExtrasRequestProvider = providerPreservingEmptyTextThoughtSignatures(httpOptions.ExtrasRequestProvider, fallbackProvider)
 	configCopy.HTTPOptions = httpOptions
 	return &configCopy
+}
+
+// encodeToolSchemas returns tools with each function declaration schema that
+// schemacache remembers replaced by its encoding, which genai sends as is
+// instead of encoding the schema again: genai marshals the whole request on
+// every call, and jsonschema.Schema's MarshalJSON dominates that for small
+// tools. The request's own tools are left alone, so callbacks and history
+// keep the schemas they set. Unchanged tools and declarations are shared, not
+// copied.
+func encodeToolSchemas(tools []*genai.Tool) []*genai.Tool {
+	var out []*genai.Tool
+	for i, t := range tools {
+		if t == nil {
+			continue
+		}
+		var decls []*genai.FunctionDeclaration
+		for j, d := range t.FunctionDeclarations {
+			if d == nil {
+				continue
+			}
+			params, paramsOK := schemacache.Encoded(d.ParametersJsonSchema)
+			response, responseOK := schemacache.Encoded(d.ResponseJsonSchema)
+			if !paramsOK && !responseOK {
+				continue
+			}
+			if decls == nil {
+				decls = slices.Clone(t.FunctionDeclarations)
+			}
+			encoded := *d
+			if paramsOK {
+				encoded.ParametersJsonSchema = params
+			}
+			if responseOK {
+				encoded.ResponseJsonSchema = response
+			}
+			decls[j] = &encoded
+		}
+		if decls == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(tools)
+		}
+		withDecls := *t
+		withDecls.FunctionDeclarations = decls
+		out[i] = &withDecls
+	}
+	if out == nil {
+		return tools
+	}
+	return out
 }
 
 // providerPreservingEmptyTextThoughtSignatures returns an extras provider that
@@ -440,4 +612,17 @@ func (m *geminiModel) Client() *genai.Client {
 	return m.client
 }
 
-var _ googlellm.GoogleLLM = &geminiModel{}
+func (m *geminiModel) Capabilities() model.Capabilities {
+	if m == nil {
+		return model.Capabilities{}
+	}
+	return model.Capabilities{
+		AcceptsOutputSchemaAndTools: !googlellm.IsGeminiModel(m.name) ||
+			(m.GetGoogleLLMVariant() == genai.BackendVertexAI && googlellm.IsGemini2OrAbove(m.name)),
+	}
+}
+
+var (
+	_ googlellm.GoogleLLM = &geminiModel{}
+	_ model.LLM           = &geminiModel{}
+)

@@ -55,6 +55,7 @@
               "gen_ai.response.finish_reasons": [
                 "tool_call"
               ],
+              "gen_ai.response.model": "mock",
               "gen_ai.system_instructions": {
                 "JSON_STRING": [
                   {
@@ -62,7 +63,11 @@
                     "type": "text"
                   }
                 ]
-              }
+              },
+              "gen_ai.usage.cache_read.input_tokens": 40,
+              "gen_ai.usage.input_tokens": 100,
+              "gen_ai.usage.output_tokens": 25,
+              "gen_ai.usage.reasoning.output_tokens": 5
             },
             "status": "UNSET",
             "children": [],
@@ -72,7 +77,9 @@
                 "body": {
                   "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\"."
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.user.message",
@@ -86,7 +93,9 @@
                     "role": "user"
                   }
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.choice",
@@ -107,7 +116,9 @@
                   "finish_reason": "STOP",
                   "index": 0
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               }
             ]
           },
@@ -185,6 +196,7 @@
                           "gen_ai.response.finish_reasons": [
                             "stop"
                           ],
+                          "gen_ai.response.model": "mock",
                           "gen_ai.system_instructions": {
                             "JSON_STRING": [
                               {
@@ -192,7 +204,11 @@
                                 "type": "text"
                               }
                             ]
-                          }
+                          },
+                          "gen_ai.usage.cache_read.input_tokens": 30,
+                          "gen_ai.usage.input_tokens": 70,
+                          "gen_ai.usage.output_tokens": 13,
+                          "gen_ai.usage.reasoning.output_tokens": 3
                         },
                         "status": "UNSET",
                         "children": [],
@@ -202,7 +218,9 @@
                             "body": {
                               "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegate_agent\". The description about you is \"A delegate agent.\"."
                             },
-                            "attributes": {}
+                            "attributes": {
+                              "gen_ai.system": "gcp.gemini"
+                            }
                           },
                           {
                             "event_name": "gen_ai.user.message",
@@ -216,7 +234,9 @@
                                 "role": "user"
                               }
                             },
-                            "attributes": {}
+                            "attributes": {
+                              "gen_ai.system": "gcp.gemini"
+                            }
                           },
                           {
                             "event_name": "gen_ai.choice",
@@ -232,7 +252,9 @@
                               "finish_reason": "STOP",
                               "index": 0
                             },
-                            "attributes": {}
+                            "attributes": {
+                              "gen_ai.system": "gcp.gemini"
+                            }
                           }
                         ]
                       }
@@ -306,6 +328,7 @@
               "gen_ai.response.finish_reasons": [
                 "stop"
               ],
+              "gen_ai.response.model": "mock",
               "gen_ai.system_instructions": {
                 "JSON_STRING": [
                   {
@@ -313,7 +336,11 @@
                     "type": "text"
                   }
                 ]
-              }
+              },
+              "gen_ai.usage.cache_read.input_tokens": 60,
+              "gen_ai.usage.input_tokens": 150,
+              "gen_ai.usage.output_tokens": 50,
+              "gen_ai.usage.reasoning.output_tokens": 15
             },
             "status": "UNSET",
             "children": [],
@@ -323,7 +350,9 @@
                 "body": {
                   "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\"."
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.user.message",
@@ -337,7 +366,9 @@
                     "role": "user"
                   }
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.user.message",
@@ -356,7 +387,9 @@
                     "role": "model"
                   }
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.user.message",
@@ -375,7 +408,9 @@
                     "role": "user"
                   }
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               },
               {
                 "event_name": "gen_ai.choice",
@@ -391,7 +426,9 @@
                   "finish_reason": "STOP",
                   "index": 0
                 },
-                "attributes": {}
+                "attributes": {
+                  "gen_ai.system": "gcp.gemini"
+                }
               }
             ]
           }
@@ -400,5 +437,6 @@
       }
     ],
     "logs": []
-  }
+  },
+  "metric_points": {}
 }
