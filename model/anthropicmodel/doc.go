@@ -33,12 +33,12 @@
 // overridden per request by [genai.GenerateContentConfig.MaxOutputTokens].
 //
 //	// First-party Anthropic API (uses ANTHROPIC_API_KEY when APIKey is empty):
-//	llm, err := anthropicmodel.NewModel(ctx, "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+//	llm, err := anthropicmodel.NewModel(ctx, "claude-sonnet-5-5", anthropicmodel.ClientConfig{
 //		Backend: anthropicmodel.BackendAnthropic,
 //	})
 //
 //	// Claude on Vertex AI (uses GOOGLE_CLOUD_PROJECT, GOOGLE_CLOUD_LOCATION, and ADC):
-//	llm, err := anthropicmodel.NewModel(ctx, "claude-sonnet-4-5@20250929", anthropicmodel.ClientConfig{
+//	llm, err := anthropicmodel.NewModel(ctx, "claude-sonnet-5-5", anthropicmodel.ClientConfig{
 //		Backend: anthropicmodel.BackendVertex,
 //	})
 //
@@ -134,7 +134,7 @@
 //	| Seed                         | Rejected |
 //	| SafetySettings               | Rejected |
 //	| CachedContent                | Rejected (use ClientConfig.PromptCache) |
-//	| Labels                       | Rejected |
+//	| Labels                       | Rejected for any label other than adk_agent_name; adk_agent_name, which the agent flow adds to every request, is ignored |
 //	| MediaResolution              | Rejected |
 //	| SpeechConfig                 | Rejected |
 //	| AudioTimestamp               | Rejected |
@@ -146,6 +146,12 @@
 //	| ServiceTier                  | Rejected |
 //	| AudioTranscriptionConfig     | Rejected |
 //	| ContinuationToken            | Rejected |
+//
+// The rejections of HTTPOptions fields and Labels apply to values set on the
+// agent's GenerateContentConfig. From agent.RunConfig.HTTPOptions, which
+// applies to every agent of a run, the agent flow passes only Timeout and
+// Headers to this connector and drops the other fields; it drops
+// agent.RunConfig.Labels whole.
 //
 // Claude 4.5 and later reject requests that set both `temperature` and `top_p`;
 // setting both on [genai.GenerateContentConfig] when thinking and
@@ -179,6 +185,14 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
+// set when the response is the agent flow's report of a failed tool call,
+// `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
+// key is `true`. A successful result with an `error` field beside its data is
+// not marked. Because the Messages API accepts only non-empty text in an error
+// result, a failed response that carries media is sent without `is_error`, and
+// one whose text comes out blank is sent as the serialized response.
+//
 // # Extended Thinking and Effort
 //
 // [genai.ThinkingConfig] is mapped to the request parameters below:
@@ -205,7 +219,10 @@
 // [ClientConfig.Effort] (`output_config.effort`). Claude `thinking` blocks are
 // returned as `genai.Part{Thought: true, Text: ..., ThoughtSignature: ...}` and
 // `redacted_thinking` blocks as
-// `genai.Part{Thought: true, ThoughtSignature: ...}`. When replaying assistant
+// `genai.Part{Thought: true, ThoughtSignature: ...}`. A `thinking` block with
+// empty text records its block type in the part's `PartMetadata`, because the
+// part alone cannot be told apart from a `redacted_thinking` block; it
+// replays as `thinking`, not `redacted_thinking`. When replaying assistant
 // history, signed `thinking` and `redacted_thinking` blocks are placed at the
 // start of the assistant message as Claude requires, while unsigned thought
 // parts and content-free foreign signatures are stripped.
@@ -248,6 +265,13 @@
 // stop reason), the raw string value is preserved in
 // `LLMResponse.CustomMetadata[StopReasonMetadataKey]`. `LLMResponse.ErrorCode`
 // is never set on a content-bearing response because of its stop reason alone.
+//
+// A turn that maps to anything other than [genai.FinishReasonStop] and carries
+// no content, meaning no non-thought text and no tool call, is reported as an
+// error: `LLMResponse.ErrorCode` holds the [genai.FinishReason] (for example
+// `SAFETY` for a refusal) and `LLMResponse.ErrorMessage` names the stop reason.
+// This covers a turn that holds only thinking, and one whose only output was a
+// `tool_use` block dropped because the turn was truncated.
 //
 // # Errors and Retries
 //

@@ -15,6 +15,7 @@
 package session
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -45,5 +46,41 @@ func TestCompareByLastUpdate(t *testing.T) {
 	}
 	if want := []string{"u1/a", "u1/b", "u2/a", "u2/x", "u1/c"}; !slices.Equal(got, want) {
 		t.Errorf("sorted with compareByLastUpdate = %v, want %v", got, want)
+	}
+}
+
+// TestInMemoryGet_NumRecentEventsAllocatesOnlyReturnedEvents checks that Get
+// with NumRecentEvents allocates room for only the events it returns.
+func TestInMemoryGet_NumRecentEventsAllocatesOnlyReturnedEvents(t *testing.T) {
+	ctx := t.Context()
+	s := InMemoryService()
+	created, err := s.Create(ctx, &CreateRequest{AppName: "app", UserID: "user", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	base := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 100 {
+		event := &Event{ID: fmt.Sprintf("e%d", i), Author: "agent", Timestamp: base.Add(time.Duration(i) * time.Minute)}
+		if err := s.AppendEvent(ctx, created.Session, event); err != nil {
+			t.Fatalf("AppendEvent(%d) error = %v", i, err)
+		}
+	}
+
+	for _, after := range []time.Time{{}, base.Add(50 * time.Minute)} {
+		got, err := s.Get(ctx, &GetRequest{AppName: "app", UserID: "user", SessionID: "s", NumRecentEvents: 5, After: after})
+		if err != nil {
+			t.Fatalf("Get(After: %v) error = %v", after, err)
+		}
+		evs := got.Session.(*session).events
+		var ids []string
+		for _, e := range evs {
+			ids = append(ids, e.ID)
+		}
+		if want := []string{"e95", "e96", "e97", "e98", "e99"}; !slices.Equal(ids, want) {
+			t.Errorf("Get(After: %v) event IDs = %v, want %v", after, ids, want)
+		}
+		if cap(evs) != 5 {
+			t.Errorf("Get(After: %v) events capacity = %d, want 5", after, cap(evs))
+		}
 	}
 }

@@ -305,7 +305,7 @@ func newDisabledPlugin() (*baseplugin.Plugin, error) {
 // value of the plugin's pluginRegistry entry, which a global map holds until
 // the plugin is collected, so nothing it refers to may lead back to the
 // plugin. It therefore keeps no Config, whose Logger or ContentFormatter can
-// refer to an object that holds the plugin, and no BatchProcessor, which
+// refer to an object that holds the plugin, and no batchProcessor, which
 // keeps the Config. Its view runner refers to the BigQuery client, which can
 // refer to the caller's objects, only weakly, while the plugin itself keeps
 // the client alive. The startup view pass forgets its context when it ends.
@@ -386,8 +386,13 @@ func AsBigQueryAgentAnalyticsPlugin(p *baseplugin.Plugin) (*BigQueryAgentAnalyti
 // existing table. Any failure to read, create, or upgrade the table fails
 // construction and closes writeClient. Passing bqClient == nil skips table
 // inspection, creation, and schema upgrades for pre-provisioned append-only
-// deployments. ctx bounds this table setup; background writes use only its
-// values (see [NewBatchProcessor]). If config.ProjectID is empty or
+// deployments. ctx bounds this table setup, creating the Cloud Storage client
+// via storage.NewClient when GCSBucketName is set (with GCSOffloader nil and
+// content_parts logging enabled), and, when ExactlyOnceDelivery is enabled, the
+// creation of the write stream. Background writes, stream rotations, and Close
+// use only the values carried by ctx, so canceling ctx after construction
+// neither stops nor drains the plugin; only closing the plugin does (see
+// [Config.ShutdownTimeout]). If config.ProjectID is empty or
 // bigquery.DetectProjectID, the project of bqClient is used for the table, the
 // views and the write stream; when config.ProjectID names another project,
 // bqClient checks, creates and upgrades the events table (and views) in
@@ -553,13 +558,13 @@ func newBigQueryAgentAnalyticsPluginWithTraces(
 	}
 
 	// Determine destination stream: default stream unless ExactlyOnceDelivery
-	// is enabled, in which case NewBatchProcessor creates a COMMITTED stream.
+	// is enabled, in which case newBatchProcessor creates a COMMITTED stream.
 	streamName := ""
 	if !config.ExactlyOnceDelivery {
 		streamName = fmt.Sprintf("projects/%s/datasets/%s/tables/%s/streams/_default", config.ProjectID, config.DatasetID, config.TableName)
 	}
 
-	processor, err := NewBatchProcessor(ctx, writeClient, streamName, config)
+	processor, err := newBatchProcessor(ctx, writeClient, streamName, config)
 	if err != nil {
 		closeOwnedResources()
 		return nil, nil, fmt.Errorf("failed to initialize batch processor: %w", err)
@@ -577,6 +582,7 @@ func newBigQueryAgentAnalyticsPluginWithTraces(
 		finalResponseTools: newSet(config.FinalResponseToolNames...),
 		customMetadata:     newCustomMetadataFilter(config.CustomMetadataAllowlist),
 		traces:             traces,
+		newUUID:            uuid.New,
 	}
 
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
@@ -756,7 +762,10 @@ func validateConfig(c Config) (map[string]struct{}, error) {
 	case c.MaxContentLen == 0, c.MaxContentLen < -1:
 		return nil, errors.New("invalid config: MaxContentLen must be -1 or >= 1")
 	case c.RetryConfig.MaxRetries < 0, c.RetryConfig.InitialDelay < 0, c.RetryConfig.Multiplier < 1, c.RetryConfig.MaxDelay < c.RetryConfig.InitialDelay:
-		return nil, fmt.Errorf("invalid config: invalid RetryConfig: needs MaxRetries >= 0, InitialDelay >= 0, Multiplier >= 1 and MaxDelay >= InitialDelay, got %+v", c.RetryConfig)
+		// The fields are listed one by one because %+v would also print the
+		// blank field that prevents unkeyed RetryConfig literals.
+		rc := c.RetryConfig
+		return nil, fmt.Errorf("invalid config: invalid RetryConfig: needs MaxRetries >= 0, InitialDelay >= 0, Multiplier >= 1 and MaxDelay >= InitialDelay, got {MaxRetries:%v InitialDelay:%v MaxDelay:%v Multiplier:%v}", rc.MaxRetries, rc.InitialDelay, rc.MaxDelay, rc.Multiplier)
 	}
 	denied, err := parsePayloadColumnDenylist(c.PayloadColumnDenylist)
 	if err != nil {
@@ -799,13 +808,14 @@ func newSet(items ...string) map[string]struct{} {
 // analyticsPlugin holds the state shared by the plugin callbacks.
 type analyticsPlugin struct {
 	config             Config
-	processor          *BatchProcessor
+	processor          *batchProcessor
 	allowlist          map[string]struct{}
 	denylist           map[string]struct{}
 	deniedColumns      map[string]struct{}
 	finalResponseTools map[string]struct{}
 	customMetadata     customMetadataFilter
 	traces             *traceManager
+	newUUID            func() uuid.UUID
 }
 
 // eventData carries the event-specific parts of a row.
@@ -2490,8 +2500,10 @@ type visitedContextStruct struct {
 // contextPath returns the execution node path carried by ctx, or "".
 // ADK's callbackContextWrapper.Path logs an error and returns "", and
 // NewCallbackContext wraps the inner InvocationContext without copying its
-// path onto the outer commonContext, so contextPath inspects the wrapped
-// context chain directly before falling back to Path() on non-wrapper types.
+// path onto the outer commonContext, so contextPath inspects allowlisted
+// standard library and ADK context wrappers via an iterative LIFO stack
+// (exploring the entire invocationContext subtree before falling back to a
+// replacement Context) before falling back to Path() on non-wrapper types.
 func contextPath(ctx context.Context) (path string) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2501,11 +2513,11 @@ func contextPath(ctx context.Context) (path string) {
 	if ctx == nil {
 		return ""
 	}
-	var q contextStructQueue
-	q.push(reflect.ValueOf(ctx))
+	var stack contextStructStack
+	stack.push(reflect.ValueOf(ctx))
 	var seen map[visitedContextStruct]bool
-	for steps := range 512 {
-		item, ok := q.pop()
+	for steps := range maxContextWalkDepth {
+		item, ok := stack.pop()
 		if !ok {
 			break
 		}
@@ -2537,8 +2549,21 @@ func contextPath(ctx context.Context) (path string) {
 			}
 		}
 		c1, c2 := adkContextChildren(v)
-		q.push(c1)
-		q.push(c2)
+		if c2.IsValid() {
+			// Push the secondary/replacement child first so LIFO explores the
+			// authoritative ADK subtree (including any nested fallbacks) before
+			// returning to replacement or secondary contexts.
+			if (vt.PkgPath() == agentPkgPath && vt.Name() == "commonContext") ||
+				(vt.PkgPath() == internalContextPkgPath && vt.Name() == "ReadonlyContext") {
+				stack.push(c1)
+				stack.push(c2)
+			} else {
+				stack.push(c2)
+				stack.push(c1)
+			}
+			continue
+		}
+		stack.push(c1)
 	}
 	type pathCarrier interface {
 		Path() string
@@ -2569,7 +2594,7 @@ func runnerAgentOf(ctx agent.InvocationContext) agent.Agent {
 }
 
 func (p *analyticsPlugin) buildRow(ctx context.Context, id identity, eventType string, d *eventData) map[string]any {
-	eventID := newEventID()
+	eventID := p.newEventID()
 	rowTS := time.Now()
 	if !d.timestamp.IsZero() {
 		rowTS = d.timestamp
@@ -2649,8 +2674,12 @@ func (p *analyticsPlugin) buildRow(ctx context.Context, id identity, eventType s
 
 // newEventID returns a random UUID as 32 hex digits, the format of
 // adk-python's uuid4().hex.
-func newEventID() string {
-	id := uuid.New()
+func (p *analyticsPlugin) newEventID() string {
+	gen := uuid.New
+	if p != nil && p.newUUID != nil {
+		gen = p.newUUID
+	}
+	id := gen()
 	return hex.EncodeToString(id[:])
 }
 

@@ -18,9 +18,13 @@ package method
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"google.golang.org/protobuf/types/known/structpb"
+
+	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 )
 
 // MethodHandler is an interface which provides a structured way to serve methods on agentEngine
@@ -28,4 +32,15 @@ type MethodHandler interface {
 	Name() string                                                             // Name returns a name of the method, by which you call it
 	Handle(ctx context.Context, rw http.ResponseWriter, payload []byte) error // Handle provides a response to given payload
 	Metadata() (*structpb.Struct, error)                                      // Metadata returns a struct which is used to specify application capabilities during the deployment
+}
+
+// requireUserID rejects a request whose user_id is missing, empty or only
+// whitespace. Every method that takes user_id needs it to scope the session it
+// reads or writes. An absent key and null both decode to "". The Python Agent
+// Engine template (AdkApp in python-aiplatform) applies the same rule.
+func requireUserID(userID string) error {
+	if strings.TrimSpace(userID) == "" {
+		return fmt.Errorf("%w: user_id is required", helper.ErrInvalidRequest)
+	}
+	return nil
 }
