@@ -566,6 +566,133 @@ func TestModel_GenerateStreamPreservesEmptyTextForThoughtSignature(t *testing.T)
 	}
 }
 
+// TestModel_GenerateStripsPartMetadataOnVertexAI checks that a part carrying
+// PartMetadata reaches the Vertex AI backend without it: the genai SDK
+// rejects such parts before the request is sent, so the call itself proves
+// the strip happened. The caller's part keeps its PartMetadata.
+func TestModel_GenerateStripsPartMetadataOnVertexAI(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var requestBody []byte
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var err error
+				requestBody, err = io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if stream {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader(
+							"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+						)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`,
+					)),
+				}, nil
+			})
+			testModel, err := NewModel(t.Context(), "gemini-3-flash-preview", &genai.ClientConfig{
+				Backend:    genai.BackendVertexAI,
+				Project:    "test-project",
+				Location:   "eu",
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			part := &genai.Part{Text: "media", PartMetadata: map[string]any{"origin": "caller"}}
+			req := &model.LLMRequest{
+				Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{part}}},
+			}
+			for _, err := range testModel.GenerateContent(t.Context(), req, stream) {
+				if err != nil {
+					t.Fatalf("GenerateContent(stream=%t) error = %v", stream, err)
+				}
+			}
+
+			var payload struct {
+				Contents []struct {
+					Parts []map[string]any `json:"parts"`
+				} `json:"contents"`
+			}
+			if err := json.Unmarshal(requestBody, &payload); err != nil {
+				t.Fatalf("json.Unmarshal(request body) error = %v", err)
+			}
+			if got, want := len(payload.Contents), 1; got != want {
+				t.Fatalf("request contents count = %d, want %d", got, want)
+			}
+			got := payload.Contents[0].Parts[0]
+			if _, ok := got["partMetadata"]; ok {
+				t.Errorf("serialized part = %v, want no partMetadata on the Vertex AI backend", got)
+			}
+			if got["text"] != "media" {
+				t.Errorf("serialized part text = %v, want %q", got["text"], "media")
+			}
+			if part.PartMetadata == nil {
+				t.Error("caller's part lost its PartMetadata; the strip must copy, not mutate")
+			}
+		})
+	}
+}
+
+// TestContentsForBackend pins the strip's guards: only the Vertex AI backend
+// strips, only when a part actually carries PartMetadata, and the input is
+// never modified.
+func TestContentsForBackend(t *testing.T) {
+	withMetadata := func() []*genai.Content {
+		return []*genai.Content{
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "plain"}}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "tagged", PartMetadata: map[string]any{"k": "v"}}}},
+			nil,
+		}
+	}
+
+	t.Run("gemini api passes contents through", func(t *testing.T) {
+		contents := withMetadata()
+		if got := contentsForBackend(contents, genai.BackendGeminiAPI); len(got) != len(contents) || got[1] != contents[1] {
+			t.Errorf("contentsForBackend(GeminiAPI) = %v, want the input contents unchanged", got)
+		}
+	})
+
+	t.Run("vertex without part metadata passes contents through", func(t *testing.T) {
+		contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "plain"}}}}
+		got := contentsForBackend(contents, genai.BackendVertexAI)
+		if len(got) != 1 || got[0] != contents[0] {
+			t.Errorf("contentsForBackend(VertexAI, no metadata) = %v, want the input contents unchanged", got)
+		}
+	})
+
+	t.Run("vertex strips on copies", func(t *testing.T) {
+		contents := withMetadata()
+		got := contentsForBackend(contents, genai.BackendVertexAI)
+		if len(got) != len(contents) {
+			t.Fatalf("len(contentsForBackend()) = %d, want %d", len(got), len(contents))
+		}
+		if got[0] != contents[0] {
+			t.Error("content without PartMetadata was copied; want it shared")
+		}
+		if got[2] != nil {
+			t.Errorf("nil content became %v, want nil", got[2])
+		}
+		stripped := got[1].Parts[0]
+		if stripped.PartMetadata != nil {
+			t.Errorf("stripped part PartMetadata = %v, want nil", stripped.PartMetadata)
+		}
+		if stripped.Text != "tagged" {
+			t.Errorf("stripped part text = %q, want %q", stripped.Text, "tagged")
+		}
+		if contents[1].Parts[0].PartMetadata == nil {
+			t.Error("input part lost its PartMetadata; the strip must not mutate the input")
+		}
+	})
+}
+
 func TestModel_TrackingHeaders(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1251,4 +1378,87 @@ func TestGeminiModel_Capabilities(t *testing.T) {
 			t.Errorf("(*geminiModel)(nil).Capabilities() = %+v, want zero value", got)
 		}
 	})
+}
+
+// TestGeminiModel_LabelsStrippedOnGeminiAPIAndKeptOnVertex checks that request
+// labels, which the flow fills with the calling agent's name, reach the wire
+// only on Vertex AI. The body sent to the Gemini Developer API carries none,
+// since that API's v1 refuses the field, while the caller's config keeps them.
+func TestGeminiModel_LabelsStrippedOnGeminiAPIAndKeptOnVertex(t *testing.T) {
+	tests := []struct {
+		name       string
+		config     *genai.ClientConfig
+		wantLabels map[string]any
+	}{
+		{
+			name:   "gemini_api",
+			config: &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "test-key"},
+		},
+		{
+			name:       "vertex_ai",
+			config:     &genai.ClientConfig{Backend: genai.BackendVertexAI, Project: "test-project", Location: "eu"},
+			wantLabels: map[string]any{"adk_agent_name": "my_agent", "team": "core"},
+		},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tt.name, stream), func(t *testing.T) {
+				var requestBody []byte
+				transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					var err error
+					requestBody, err = io.ReadAll(req.Body)
+					if err != nil {
+						return nil, err
+					}
+					contentType, responseBody := "application/json", `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+					if stream {
+						contentType, responseBody = "text/event-stream", "data: "+responseBody+"\n\n"
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {contentType}},
+						Body:       io.NopCloser(strings.NewReader(responseBody)),
+					}, nil
+				})
+				clientConfig := *tt.config
+				clientConfig.HTTPClient = &http.Client{Transport: transport}
+				llm, err := NewModel(t.Context(), "gemini-2.5-flash", &clientConfig)
+				if err != nil {
+					t.Fatalf("NewModel() error = %v", err)
+				}
+				req := &model.LLMRequest{
+					Contents: genai.Text("hello"),
+					Config: &genai.GenerateContentConfig{
+						Labels: map[string]string{"adk_agent_name": "my_agent", "team": "core"},
+					},
+				}
+				for _, err := range llm.GenerateContent(t.Context(), req, stream) {
+					if err != nil {
+						t.Fatalf("GenerateContent() error = %v", err)
+					}
+				}
+				if requestBody == nil {
+					t.Fatal("no request reached the transport")
+				}
+				var payload map[string]any
+				if err := json.Unmarshal(requestBody, &payload); err != nil {
+					t.Fatalf("json.Unmarshal(request body) error = %v", err)
+				}
+				// Vertex AI takes labels at the top level of the body.
+				gotLabels, sent := payload["labels"]
+				if tt.wantLabels == nil && sent {
+					t.Errorf("request body carries labels %v, want none", gotLabels)
+				}
+				if tt.wantLabels != nil {
+					if diff := cmp.Diff(tt.wantLabels, gotLabels); diff != "" {
+						t.Errorf("request body labels mismatch (-want +got):\n%s", diff)
+					}
+				}
+				wantCallerLabels := map[string]string{"adk_agent_name": "my_agent", "team": "core"}
+				if diff := cmp.Diff(wantCallerLabels, req.Config.Labels); diff != "" {
+					t.Errorf("req.Config.Labels changed (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
 }
