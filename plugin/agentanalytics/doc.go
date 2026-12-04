@@ -88,6 +88,78 @@
 // [Config.MaxContentLen] to Cloud Storage at batch flush time and records
 // BigQuery ObjectRef entries in content_parts.
 //
+// # Compatibility and Data Contract
+//
+// From v1.0.0, this module follows semantic versioning both for its Go API and
+// for the data that it writes to BigQuery (before v1.0.0, a minor release may
+// change either). Within major version 1, every release preserves compatibility
+// (patch releases carry bug and vulnerability fixes only; minor releases may
+// also make the additive changes noted below):
+//
+//   - Keeps the Go API source-compatible. A minor release may add types,
+//     functions, methods, constants, and fields of exported structs (including
+//     [Config]), but no v1 release removes or renames an exported identifier,
+//     changes a signature, makes a comparable exported struct type
+//     non-comparable, or adds a method to an exported interface that callers
+//     implement. Every exported struct type allows empty composite literals and
+//     rejects positional unkeyed composite literals from other packages, so a
+//     new field does not break callers' composite literals.
+//     [BigQueryAgentAnalyticsPlugin] also has the methods of the
+//     google.golang.org/adk/v2 plugin.Plugin that it embeds, which follow that
+//     module.
+//   - Keeps every column of [EventsSchema] and every existing field of its
+//     RECORD columns with its name, type, and mode; a minor release may add
+//     columns, or fields of RECORD columns, as NULLABLE or REPEATED (never
+//     REQUIRED). [SchemaVersion] follows adk-python's table schema version (so
+//     a minor release that adds columns or nested RECORD fields can raise it)
+//     and is written to the adk_schema_version table label when the plugin
+//     creates a table or applies an additive schema upgrade (an existing table
+//     keeps its prior value under [Config.DisableSchemaUpgrade], with a nil
+//     BigQuery client in [NewBigQueryAgentAnalyticsPluginWithClients], or when
+//     its columns and nested fields already match). With
+//     [Config.DisableSchemaUpgrade] or a nil BigQuery client (see
+//     [Config.DisableSchemaUpgrade] for table-upgrade behavior), add any new
+//     columns and nested RECORD fields that the plugin writes (outside
+//     [Config.PayloadColumnDenylist]) before deploying a release that adds
+//     them.
+//   - Keeps the event_type value of each exported Event constant (such as
+//     [EventLLMRequest]) and what a row of that type records; a bug fix may
+//     still change rows that did not record what the documentation specifies
+//     (noted in release notes). A minor release may add event types and add
+//     keys to the JSON payloads (content, attributes, latency_ms,
+//     content_parts.part_attributes, and content_parts.object_ref.details), so
+//     queries should ignore event types and keys that they do not recognize.
+//   - Keeps the names of the views that [Config.ViewDefinitions] and
+//     [Config.EvalViewDefinitions] return, and their output columns; minor
+//     releases may add views or output columns. A fix to a view's SQL can
+//     change the values that its existing columns return (see
+//     [Config.DisableCreateViews] and [Config.CreateEvalViews] for view
+//     creation and replacement behavior).
+//
+// Some columns record what ADK Go reports to the plugin, so upgrading
+// google.golang.org/adk/v2 can change them without a release of this module:
+// trace_id, and the parent_span_id of invocation-span rows, follow the
+// OpenTelemetry spans that the ADK Go runner opens (see the invocation
+// parent_span_id difference below). This module requires
+// google.golang.org/adk/v2 v2.9.0+ (google/adk-go#1898), where an
+// OpenTelemetry-configured runner opens a span before plugin callbacks in both
+// Runner.Run and Runner.RunLive: invoke_workflow <root-agent-name> on top-level
+// runs in the default schema, and invocation on every run in the legacy
+// telemetry schema. With tracing configured (including when upgrading from
+// pre-v2.9.0 ADK Go), SQL queries that filter on parent_span_id IS NULL must
+// account for those runner-opened spans (and any enclosing caller span).
+//
+// One exception to the event bullet above: [EventAgentError] and
+// [EventInvocationError] rows are inferred until this plugin uses plugin-level
+// agent and run error callbacks, so a release that adopts them can change when
+// those rows are written, what they record, and which runs or failing agent
+// activations receive [EventInvocationCompleted] or [EventAgentCompleted]
+// instead. Release notes describe such changes.
+//
+// A minor release may raise the minimum Go version or dependency versions
+// (including google.golang.org/adk/v2) that this module requires; a patch
+// release raises them only when a bug or vulnerability fix requires it.
+//
 // # Behavioral Differences from adk-python
 //
 // Rows written by this package share the same table schema ([SchemaVersion] "2")
