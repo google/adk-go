@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -44,6 +45,7 @@ import (
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
+	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -256,6 +258,7 @@ type liveSessionImpl struct {
 	audioMgr    *AudioCacheManager
 	mu          sync.Mutex
 	activeTools map[string][]activeTask
+	pendingSent map[string]chan struct{}
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -289,6 +292,56 @@ func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel 
 		callID: callID,
 		cancel: cancel,
 	})
+}
+
+// expectPendingSent records that callID's pending response has not yet been
+// sent to the model.
+func (s *liveSessionImpl) expectPendingSent(callID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingSent == nil {
+		s.pendingSent = make(map[string]chan struct{})
+	}
+	if _, ok := s.pendingSent[callID]; !ok {
+		s.pendingSent[callID] = make(chan struct{})
+	}
+}
+
+// markPendingSent releases follow-ups for every function response in content.
+func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
+	if content == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, part := range content.Parts {
+		if part.FunctionResponse == nil {
+			continue
+		}
+		if ch, ok := s.pendingSent[part.FunctionResponse.ID]; ok {
+			close(ch)
+			delete(s.pendingSent, part.FunctionResponse.ID)
+		}
+	}
+}
+
+// waitPendingSent blocks until callID's pending response was sent. It returns
+// false if ctx ends or the session closes first.
+func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bool {
+	s.mu.Lock()
+	ch, ok := s.pendingSent[callID]
+	s.mu.Unlock()
+	if !ok {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-s.done:
+		return false
+	}
 }
 
 func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
@@ -681,7 +734,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// Producers must guard sends with connCtx: once a reconnect (or any
 			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
 			// what unblocks them (issue #1152).
-			errChan := make(chan liveConnError)
+			errChan := make(chan liveConnError, 2)
 
 			// Send preprocessed content directly to model if any exists after
 			// early preprocessing, unless this connection resumes a session: the
@@ -746,7 +799,28 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}()
 
 			// Sending to model loop
+			// reportTarget names the one content whose gate the loop is holding.
+			// It is a pointer, not a channel: a sender that took a value after
+			// every write would drop the target when some other content was what
+			// it wrote, and a user write landing between the loop naming the
+			// pending response and the sender dequeuing it would cost the gate
+			// its report, leaving the loop armed on nothing and hung. With a
+			// pointer the sender claims the target only when it is the very
+			// content it just wrote, so ordinary traffic cannot consume it.
+			// The gate opens once the model has the pending response and never
+			// for a response still queued. The sender selects connCtx.Done and
+			// inputCh at random once both are ready, so a gate opened on dequeue
+			// let a still-parked sender take the follow-up and write it to the
+			// dropped socket, where Send reports nil and the follow-up is lost.
+			// Nothing but that one content is ever reported, so ordinary traffic
+			// never waits on the loop draining written. senderDone is closed when
+			// the sender has exited; the reconnect path waits on it before
+			// opening a gate itself.
+			var reportTarget atomic.Pointer[genai.Content]
+			written := make(chan *genai.Content, 1)
+			senderDone := make(chan struct{})
 			go func() {
+				defer close(senderDone)
 				for {
 					select {
 					case <-connCtx.Done():
@@ -762,6 +836,18 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								case <-connCtx.Done():
 								}
 								return
+							}
+							// Reported, not acted on here: the loop owns the gate.
+							// Claimed only by the write that this target names, so
+							// a write of other content leaves it for its own.
+							if target := reportTarget.Load(); target == req.Content {
+								if reportTarget.CompareAndSwap(target, nil) {
+									select {
+									case written <- req.Content:
+									case <-connCtx.Done():
+										return
+									}
+								}
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
@@ -784,25 +870,89 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// model, queued on sess.inputCh so the sender goroutine is the
 			// connection's only writer; a direct write from this loop races
 			// it and panics (#1819). It is declared inside the per-connection
-			// loop, so a response pending when the connection drops is
-			// discarded with the socket: carrying one across needs the value
-			// to survive until the write is confirmed, which stays open on
-			// #1819.
+			// loop: the response itself is discarded with a dropped socket, and
+			// what crosses to the next connection is only its gate, opened after
+			// this connection's sender has exited. handedOff records that the
+			// sender has taken pendingSend off inputCh but not yet reported
+			// writing it.
 			var pendingSend *genai.Content
+			handedOff := false
 
 			reconnect := false
+			// handleConnError is the one policy for a failed connection,
+			// shared by the loop's priority check and its blocking select. It
+			// reports whether to reconnect; a terminal error is recorded and
+			// cleaned up here, so the caller only returns on false.
+			handleConnError := func(ce liveConnError) bool {
+				if !isResumable(ce.err) {
+					// pushError would park here until the consumer pulls from
+					// outputCh, but the consumer may already be blocked in Send,
+					// which only Close can release. Buffer the terminal error so
+					// the iterator can deliver it; the deferred Close above ends
+					// waits in Send and recvIter when this goroutine returns.
+					sess.setFinalError(ce.err)
+					cleanup()
+					return false
+				}
+				log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
+				lastErr = ce.err
+				// Score the connection's life from where the error was
+				// produced, not from here: this loop also runs tools
+				// and blocks on the caller, and crediting that time as
+				// uptime would let a flapping backend pass as healthy.
+				lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
+				if !lastConnWasBrief {
+					// The connection served for as long as a healthy
+					// one does, which is the only evidence a session
+					// the model has nothing to say on ever produces.
+					// Without this the consecutive budget ends such a
+					// call after maxAttempts of the cycles the Live API
+					// performs as ordinary lifecycle.
+					reconnectAttempts = 0
+					currentBackoff = policy.initialBackoff
+				}
+				reconnect = true
+				return true
+			}
+
 			for !reconnect {
+				// A connection error outranks everything else this loop can
+				// do. The reader parks an error on errChan the moment Recv
+				// fails, but a select picks among ready cases at random, so
+				// without this the loop could hand pendingSend to a sender
+				// whose socket is already gone, or act on the write it
+				// reports, before it sees the error. Either would open the
+				// gate on a dead connection and let that sender take the
+				// follow-up. Check here first, every iteration, so the error
+				// is handled before any case below is armed or read.
+				select {
+				case ce := <-errChan:
+					if !handleConnError(ce) {
+						return // terminal: handleConnError already cleaned up
+					}
+				default:
+				}
+				if reconnect {
+					break // The error ends this connection
+				}
+
 				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is delivered, so a second tool
+				// hold further events until it is written, so a second tool
 				// response cannot overwrite the first (nil channel cases never
-				// fire in a select).
+				// fire in a select). The gate opens on the sender's report, not
+				// on the dequeue: a dequeued response can still fail to write.
 				eventCase := eventsChan
 				var inputCase chan agent.LiveRequest
 				var inputReq agent.LiveRequest
+				// written is always drained so the sender never blocks on its
+				// report; only a report that matches pendingSend opens the gate.
+				writtenCase := written
 				if pendingSend != nil {
-					inputCase = sess.inputCh
-					inputReq = agent.LiveRequest{Content: pendingSend}
 					eventCase = nil
+					if !handedOff {
+						inputCase = sess.inputCh
+						inputReq = agent.LiveRequest{Content: pendingSend}
+					}
 				}
 				select {
 				case ev := <-eventCase:
@@ -880,42 +1030,27 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								return
 							}
 							// Queue the function response for the sender
-							// goroutine, the connection's only writer.
+							// goroutine, the connection's only writer, and name it
+							// as the one to report once written, before the sender
+							// can take it.
 							pendingSend = respEv.LLMResponse.Content
+							handedOff = false
+							reportTarget.Store(pendingSend)
 						}
 					}
 				case inputCase <- inputReq:
-					pendingSend = nil
-				case ce := <-errChan:
-					if isResumable(ce.err) {
-						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-						lastErr = ce.err
-						// Score the connection's life from where the error was
-						// produced, not from here: this loop also runs tools
-						// and blocks on the caller, and crediting that time as
-						// uptime would let a flapping backend pass as healthy.
-						lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
-						if !lastConnWasBrief {
-							// The connection served for as long as a healthy
-							// one does, which is the only evidence a session
-							// the model has nothing to say on ever produces.
-							// Without this the consecutive budget ends such a
-							// call after maxAttempts of the cycles the Live API
-							// performs as ordinary lifecycle.
-							reconnectAttempts = 0
-							currentBackoff = policy.initialBackoff
-						}
-						reconnect = true
-						break // Break the select
+					// Dequeued, not yet written: the gate stays closed until the
+					// sender reports the write.
+					handedOff = true
+				case c := <-writtenCase:
+					if c == pendingSend {
+						sess.markPendingSent(pendingSend)
+						pendingSend = nil
 					}
-					// pushError would park here until the consumer pulls from
-					// outputCh, but the consumer may already be blocked in Send,
-					// which only Close can release. Buffer the terminal error so
-					// the iterator can deliver it; the deferred Close above ends
-					// waits in Send and recvIter when this goroutine returns.
-					sess.setFinalError(ce.err)
-					cleanup()
-					return
+				case ce := <-errChan:
+					if !handleConnError(ce) {
+						return // terminal: handleConnError already cleaned up
+					}
 				case <-sess.done:
 					cleanup()
 					return
@@ -931,6 +1066,15 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 
 			// Cleanup before reconnecting
 			cleanup()
+			// A pending response that this connection never wrote is
+			// discarded with it. Open its gate only once this connection's
+			// sender has exited, so the streaming tool's follow-ups go to the
+			// next connection rather than being dequeued by a sender still
+			// parked on inputCh and written to the closed socket, where Send
+			// reports nil and the follow-up is lost. A pending response the
+			// sender did write already opened its gate.
+			<-senderDone
+			sess.markPendingSent(pendingSend)
 
 			if !reconnect {
 				break
@@ -1661,6 +1805,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						}
 						if impl, ok := liveSess.(*liveSessionImpl); ok {
 							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+							impl.expectPendingSent(fnCall.ID)
 						}
 						go func() {
 							defer func() {
@@ -1669,14 +1814,39 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								}
 								cancel()
 							}()
+							waited := false
 							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
 								select {
 								case <-cancelCtx.Done():
 									return
 								default:
 								}
+								// Hold every follow-up until this call's pending response has
+								// reached the model, so the model never sees "pending" last.
+								if !waited {
+									waited = true
+									if impl, ok := liveSess.(*liveSessionImpl); ok && !impl.waitPendingSent(cancelCtx, fnCall.ID) {
+										return
+									}
+								}
 								if err != nil {
-									fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+									errorContent := &genai.Content{
+										Role: "user",
+										Parts: []*genai.Part{
+											{
+												FunctionResponse: &genai.FunctionResponse{
+													ID:   fnCall.ID,
+													Name: streamTool.Name(),
+													Response: map[string]any{
+														"error": streamingToolErrorMessage(streamTool.Name(), err),
+													},
+												},
+											},
+										},
+									}
+									// The send error has nowhere to go: this goroutine has no caller,
+									// and a failed send means the session is already closing.
+									_ = liveSess.Send(agent.LiveRequest{Content: errorContent})
 									return
 								}
 								updatedContent := &genai.Content{
@@ -2010,6 +2180,23 @@ func (f *Flow) invokeOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool,
 	}
 	// If no callback returned a result/error, return the original result/error.
 	return nil, fErr
+}
+
+// streamingToolErrorMessage preserves only framework errors in live mode raised before the
+// handler runs. Custom tools need not use ADK's handler wrapper, so unknown
+// errors must also be sanitized, as in adk-python's _live_caller.
+func streamingToolErrorMessage(toolName string, err error) string {
+	if before, ok := err.(*toolerror.BeforeHandler); ok {
+		return before.Error()
+	}
+	return streamingToolInternalError(toolName)
+}
+
+// streamingToolInternalError is the generic FunctionResponse error text for a
+// failed streaming tool. Panic values, handler errors and stacks stay out of
+// the model-facing payload (parity with adk-python _live_caller).
+func streamingToolInternalError(toolName string) string {
+	return fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName)
 }
 
 func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Event, error) {
