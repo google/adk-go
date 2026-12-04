@@ -46,7 +46,7 @@ type historyFileURIs struct {
 
 	mu      sync.Mutex
 	uris    map[string]bool
-	allowed map[string]bool
+	allowed map[FileURIRequest]bool
 }
 
 // holds reports whether uri came from one of the caller's messages.
@@ -55,23 +55,23 @@ func (h *historyFileURIs) holds(uri string) bool {
 }
 
 // admits reports whether the policy admits the caller's file. It asks the
-// policy once per URI, so a predicate runs once per turn, not once per model
-// request.
+// policy once per request (URI, MIME type and name, which a predicate may
+// read), so a predicate runs once per turn, not once per model request.
 func (h *historyFileURIs) admits(ctx context.Context, req FileURIRequest) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ok, seen := h.allowed[req.URI]; seen {
+	if ok, seen := h.allowed[req]; seen {
 		return ok
 	}
 	ok := h.policy.effective().admits(ctx, req)
-	h.allowed[req.URI] = ok
+	h.allowed[req] = ok
 	return ok
 }
 
 // newExecutorPlugin creates the executor's plugin. When checkHistory is set,
 // it applies policy to the file URIs that earlier caller messages left in the
 // session, each time a model request is built from it, asking the policy once
-// per URI per turn.
+// per file per turn.
 func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugin, error) {
 	execPlugin := &executorPlugin{}
 	cfg := plugin.Config{
@@ -84,7 +84,7 @@ func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugi
 				execPlugin.history = &historyFileURIs{
 					policy:  policy,
 					uris:    callerFileURIs(ic.Session()),
-					allowed: map[string]bool{},
+					allowed: map[FileURIRequest]bool{},
 				}
 			}
 			return nil, nil

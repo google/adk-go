@@ -332,7 +332,7 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 }
 
 func newHistory(policy *FileURIPolicy, uris ...string) *historyFileURIs {
-	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[string]bool{}}
+	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[FileURIRequest]bool{}}
 	for _, u := range uris {
 		h.uris[u] = true
 	}
@@ -385,5 +385,28 @@ func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
 	}
 	if asked[victim] != 1 {
 		t.Errorf("predicate asked about the stored URI %d times, want 1", asked[victim])
+	}
+}
+
+func TestHistoryFileURIs_DecidesPerFile(t *testing.T) {
+	const uri = "gs://uploads/f"
+	var asked []FileURIRequest
+	// Admits only PNG images, so the decision depends on more than the URI.
+	h := newHistory(FileURIPredicate(func(_ context.Context, req FileURIRequest) bool {
+		asked = append(asked, req)
+		return req.MIMEType == "image/png"
+	}), uri)
+	png := FileURIRequest{URI: uri, MIMEType: "image/png", Name: "a.png"}
+	pdf := FileURIRequest{URI: uri, MIMEType: "application/pdf", Name: "a.pdf"}
+	for _, tc := range []struct {
+		req  FileURIRequest
+		want bool
+	}{{png, true}, {pdf, false}, {png, true}, {pdf, false}} {
+		if got := h.admits(t.Context(), tc.req); got != tc.want {
+			t.Errorf("admits(%+v) = %v, want %v", tc.req, got, tc.want)
+		}
+	}
+	if diff := cmp.Diff([]FileURIRequest{png, pdf}, asked); diff != "" {
+		t.Errorf("predicate calls (-want +got):\n%s", diff)
 	}
 }
