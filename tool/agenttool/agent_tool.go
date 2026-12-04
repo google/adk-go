@@ -30,6 +30,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	"google.golang.org/adk/v2/internal/llminternal"
+	memoryinternal "google.golang.org/adk/v2/internal/memory"
 	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
@@ -150,12 +151,27 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 
 	sessionService := session.InMemoryService()
 
+	// The sub-agent reads and writes the caller's memory, and gets a scratch
+	// store only when the caller has none, as in adk-python
+	// (src/google/adk/tools/agent_tool.py, AgentTool.run_async, 4e0ac64).
+	memoryService := memory.InMemoryService()
+	if parentMemory := toolCtx.Memory(); parentMemory != nil {
+		memoryService = memoryinternal.NewForwardingService(parentMemory)
+	}
+
+	// Run under the caller's app, as adk-python does, so that a session the
+	// sub-agent adds to the shared memory is stored where the caller can find it.
+	childApp := toolCtx.AppName()
+	if childApp == "" {
+		childApp = t.agent.Name()
+	}
+
 	r, err := runner.New(runner.Config{
-		AppName:         t.agent.Name(),
+		AppName:         childApp,
 		Agent:           t.agent,
 		SessionService:  sessionService,
 		ArtifactService: artifactinternal.NewForwardingService(toolCtx.Artifacts()),
-		MemoryService:   memory.InMemoryService(),
+		MemoryService:   memoryService,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create runner for agent %s: %w", t.agent.Name(), err)
@@ -171,7 +187,7 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	}
 
 	subSession, err := sessionService.Create(toolCtx, &session.CreateRequest{
-		AppName: t.agent.Name(),
+		AppName: childApp,
 		UserID:  toolCtx.UserID(),
 		State:   stateMap,
 	})
@@ -179,16 +195,22 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		return nil, fmt.Errorf("failed to create session for sub-agent %s: %w", t.agent.Name(), err)
 	}
 
-	// Forward the caller's model-call budget, as adk-python forwards its run
-	// config, so that MaxLLMCalls: -1 is not capped at the default inside the
-	// nested run and a small limit bounds the nested run too. The value is the
-	// already resolved one: tool contexts have no public run config, so it is
-	// read from the internal one. When there is none, because the calling agent
-	// was run directly rather than through a runner, zero gives the nested run
-	// the default.
+	// Forward the caller's model-call budget, HTTP options and labels, as
+	// adk-python forwards its run config, so that MaxLLMCalls: -1 is not
+	// capped at the default inside the nested run, a small limit bounds the
+	// nested run too, and the nested agent's model requests carry the run's
+	// HTTP options and labels. The budget is the already resolved one: tool
+	// contexts have no public run config, so all three are read from the
+	// internal one. When there is none, because the calling agent was run
+	// directly rather than through a runner, zero gives the nested run the
+	// default budget and no HTTP options or labels.
 	var maxLLMCalls int
+	var httpOptions *genai.HTTPOptions
+	var labels *map[string]string
 	if rc := runconfig.FromContext(toolCtx); rc != nil {
 		maxLLMCalls = rc.MaxLLMCalls
+		httpOptions = rc.HTTPOptions
+		labels = rc.Labels
 	}
 
 	// TODO(dpasiukevich): verify agent loop termination.
@@ -197,6 +219,8 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 	eventCh := r.Run(plugininternal.WithInheritedPlugins(toolCtx), subSession.Session.UserID(), subSession.Session.ID(), content, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 		MaxLLMCalls:   maxLLMCalls,
+		HTTPOptions:   httpOptions,
+		Labels:        labels,
 	})
 
 	var lastEvent *session.Event
@@ -241,7 +265,12 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 
 	var outputSchema *genai.Schema
 	if llmAgent, ok := t.agent.(llminternal.Agent); ok && llmAgent != nil {
-		outputSchema = llminternal.Reveal(llmAgent).OutputSchema
+		subState := llminternal.Reveal(llmAgent)
+		// A sub-agent that saved its reply as OutputArtifact returns the
+		// artifact reference as text, which is not the schema's JSON.
+		if !subState.SavedOutputArtifact(lastEvent) {
+			outputSchema = subState.OutputSchema
+		}
 	}
 	lastContent := lastEvent.LLMResponse.Content
 	var textParts []string

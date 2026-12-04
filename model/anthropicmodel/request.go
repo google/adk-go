@@ -264,6 +264,14 @@ func (m *anthropicModel) convertContentParts(
 				continue
 			}
 			if len(part.ThoughtSignature) > 0 {
+				if part.PartMetadata[contentBlockTypeMetadataKey] == "thinking" {
+					// The part came from a thinking block with empty text (see
+					// convertContentBlock); replay the block the model sent.
+					// Its signature is not redacted data, and some backends
+					// reject it inside a redacted_thinking block.
+					blocks = append(blocks, anthropic.NewThinkingBlock(string(part.ThoughtSignature), part.Text))
+					continue
+				}
 				blocks = append(blocks, anthropic.NewRedactedThinkingBlock(string(part.ThoughtSignature)))
 				continue
 			}
@@ -466,6 +474,15 @@ func (m *anthropicModel) convertFunctionResponsePart(
 	textContent := serializeFunctionResponseData(fr.Response)
 	mediaBlocks := m.convertFunctionResponseMedia(ctx, modelID, role, fr.Parts)
 
+	// The Messages API rejects a tool_result with is_error set unless its content
+	// is non-empty and all text, and the rejected result would stay in the
+	// history. So a failed result that carries media is sent unmarked, keeping the
+	// media, and one whose text comes out blank is sent as the whole response.
+	isError := isErrorResponse(fr.Response) && len(mediaBlocks) == 0
+	if isError && strings.TrimSpace(textContent) == "" {
+		textContent = formatArbitraryValue(fr.Response)
+	}
+
 	var resultContent []anthropic.ToolResultBlockParamContentUnion
 	if textContent != "" {
 		resultContent = append(resultContent, anthropic.ToolResultBlockParamContentUnion{
@@ -478,9 +495,31 @@ func (m *anthropicModel) convertFunctionResponsePart(
 		OfToolResult: &anthropic.ToolResultBlockParam{
 			ToolUseID: toolUseID,
 			Content:   resultContent,
-			IsError:   anthropic.Bool(false),
+			IsError:   anthropic.Bool(isError),
 		},
 	}
+}
+
+// isErrorResponse reports whether a function response describes a failed tool
+// call.
+//
+// The agent flow reports a failed call to the model as {"error": <message>}
+// and nothing else, so only that shape counts: a successful result that has an
+// "error" field beside its data, such as a measurement's error margin, is not
+// a failure. isError and is_error, which a failed MCP CallToolResult carries,
+// count only when true. adk-python (models/anthropic_llm.py) takes any truthy
+// value; requiring a boolean keeps a result such as {"is_error": "false"} from
+// being read as a failure.
+func isErrorResponse(resp map[string]any) bool {
+	if msg, ok := resp["error"].(string); ok && msg != "" && len(resp) == 1 {
+		return true
+	}
+	for _, key := range []string{"isError", "is_error"} {
+		if failed, _ := resp[key].(bool); failed {
+			return true
+		}
+	}
+	return false
 }
 
 func serializeFunctionResponseData(respData map[string]any) string {
