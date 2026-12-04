@@ -140,9 +140,11 @@ type ExecutorConfig struct {
 	// including ones stored before the policy existed or changed, each time a
 	// model request is built from the session. A converter set without a
 	// policy is trusted with those too. The check runs in the plugin the
-	// executor passes to RunnerProvider, so a custom provider must install it.
-	// Replies from remote agents are checked by the remote agent's own
-	// FileURIPolicy.
+	// executor passes to RunnerProvider, so a custom provider must install it,
+	// and on every model request, so the policy's predicates must be cheap and
+	// free of side effects. It also covers a tool or model output that repeats
+	// a caller's URI. Replies from remote agents are checked by the remote
+	// agent's own FileURIPolicy.
 	FileURIPolicy *FileURIPolicy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.

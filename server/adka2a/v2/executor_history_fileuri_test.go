@@ -245,6 +245,22 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 		}
 	})
 
+	t.Run("a policy set with a converter checks stored URIs", func(t *testing.T) {
+		t.Setenv(fileURIAllowAllEnv, "")
+		conv := newA2AConversation()
+		conv.store(t, storedEvent("user", nil, victim))
+		policy, err := AllowFileURIPrefixes("gs://shared-docs/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := ExecutorConfig{FileURIPolicy: policy, A2APartConverter: func(_ context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
+			return ToGenAIPart(part)
+		}}
+		if diff := cmp.Diff([]string{denied}, conv.turn(t, cfg)); diff != "" {
+			t.Errorf("model request (-want +got):\n%s", diff)
+		}
+	})
+
 	t.Run("the rollback switch keeps stored URIs", func(t *testing.T) {
 		t.Setenv(fileURIAllowAllEnv, "true")
 		conv := newA2AConversation()
@@ -292,5 +308,22 @@ func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{own}, got); diff != "" {
 		t.Errorf("function response files (-want +got):\n%s", diff)
+	}
+}
+
+func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T) {
+	t.Setenv(fileURIAllowAllEnv, "")
+	const caller = "gs://victim-bucket/secret.pdf"
+	req := &model.LLMRequest{Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FileData: &genai.FileData{FileURI: caller, MIMEType: "application/pdf"},
+		FunctionResponse: &genai.FunctionResponse{Name: "fetch", Parts: []*genai.FunctionResponsePart{
+			{FileData: &genai.FunctionResponseFileData{FileURI: "gs://agent-bucket/chart.png", MIMEType: "image/png"}},
+		}},
+	}}}}}
+
+	checkHistoryFileURIs(t.Context(), req, nil, map[string]bool{caller: true})
+
+	if got := req.Contents[0].Parts[0]; got.FileData != nil {
+		t.Errorf("request part kept the caller's file data %q", got.FileData.FileURI)
 	}
 }

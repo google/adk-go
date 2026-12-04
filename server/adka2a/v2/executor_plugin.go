@@ -64,9 +64,9 @@ func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugi
 // checkHistoryFileURIs replaces each part of req that holds one of uris with
 // the part policy returns for it. Parts are matched by URI, not by the event
 // they came from, so a tool or model output that repeats a caller's URI is
-// checked too. A request processor may add contents it
-// shares with other owners, such as a loaded artifact, so a changed content is
-// replaced by a copy, never edited.
+// checked too. A request processor may add contents it shares with other
+// owners, such as a loaded artifact, so a changed content is replaced by a
+// copy, never edited.
 func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, policy *FileURIPolicy, uris map[string]bool) {
 	if len(uris) == 0 {
 		return
@@ -88,16 +88,23 @@ func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, policy *Fi
 
 // checkCallerFiles returns p with policy applied to its files whose URI is in
 // uris. A function response can hold files from other sources beside a
-// caller's, so only the caller's are checked there.
+// caller's, so only the caller's are checked there. Denials are not logged:
+// the caller's message was checked, and logged, when it arrived, and this runs
+// again on every model request.
 func checkCallerFiles(ctx context.Context, policy *FileURIPolicy, p *genai.Part, uris map[string]bool) *genai.Part {
+	if p.FileData != nil && uris[p.FileData.FileURI] {
+		if checked := policy.checkPart(ctx, &genai.Part{FileData: p.FileData}, nil); checked.FileData == nil {
+			return checked
+		}
+	}
 	if p.FunctionResponse == nil || len(p.FunctionResponse.Parts) == 0 {
-		return policy.CheckPart(ctx, p)
+		return p
 	}
 	kept := make([]*genai.FunctionResponsePart, 0, len(p.FunctionResponse.Parts))
 	for _, frp := range p.FunctionResponse.Parts {
 		if frp != nil && frp.FileData != nil && uris[frp.FileData.FileURI] {
 			fd := frp.FileData
-			checked := policy.CheckPart(ctx, &genai.Part{FileData: &genai.FileData{FileURI: fd.FileURI, MIMEType: fd.MIMEType, DisplayName: fd.DisplayName}})
+			checked := policy.checkPart(ctx, &genai.Part{FileData: &genai.FileData{FileURI: fd.FileURI, MIMEType: fd.MIMEType, DisplayName: fd.DisplayName}}, nil)
 			if checked.FileData == nil {
 				continue
 			}
