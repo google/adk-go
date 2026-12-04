@@ -16,10 +16,13 @@ package llminternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
+	"reflect"
 	"slices"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
@@ -39,7 +42,7 @@ import (
 // so it can react to a single long-running invocation that inflates the prompt
 // rather than waiting for the turn to finish. It leaves the request itself
 // untouched and emits no events.
-func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		rt := compactionctx.FromContext(ctx)
 		if !rt.Enabled() {
@@ -76,11 +79,22 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 		if ctx.Err() != nil {
 			return
 		}
-		summary, finish, err := compactioninternal.TailRetention(ctx, rt.Config(), sess, compactioninternal.TurnScope{
+		cfg := rt.Config()
+		gate := rt.GateFor(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope())
+		if cfg.Summarizer == nil {
+			s, err := NewDefaultCompactionSummarizer(asLLMAgent(ctx.Agent()), processorModel(ctx, f), rt.DefaultSummarizerTimeout())
+			if err != nil {
+				gate.Failed()
+				degrade(ctx, "token-threshold", err)
+				return
+			}
+			cfg = withSummarizer(cfg, s)
+		}
+		summary, finish, err := compactioninternal.TailRetention(ctx, cfg, sess, compactioninternal.TurnScope{
 			InvocationID:   ctx.InvocationID(),
 			Branch:         ctx.Branch(),
 			IsolationScope: ctx.IsolationScope(),
-		}, promptTokenEstimator(ctx), rt.GateFor(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope()))
+		}, promptTokenEstimator(ctx), gate)
 		if err != nil {
 			degrade(ctx, "token-threshold", err)
 			return
@@ -261,4 +275,59 @@ func promptTokenEstimator(ctx agent.InvocationContext) compactioninternal.TokenC
 
 		return compactioninternal.EstimateTokensFromContents(contents)
 	}
+}
+
+func processorModel(ctx agent.InvocationContext, f *Flow) model.LLM {
+	if f != nil && f.Model != nil {
+		return f.Model
+	}
+	if llmAgent := asLLMAgent(ctx.Agent()); llmAgent != nil {
+		return llmAgent.internal().Model
+	}
+	return nil
+}
+
+func withSummarizer(cfg *compaction.Config, s compaction.Summarizer) *compaction.Config {
+	cp := *cfg
+	cp.Summarizer = s
+	return &cp
+}
+
+func isNilLLMAgent(a Agent) bool {
+	if a == nil {
+		return true
+	}
+	v := reflect.ValueOf(a)
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return true
+		}
+		v = v.Elem()
+	}
+	return false
+}
+
+// NewDefaultCompactionSummarizer builds the default [*compaction.LLMSummarizer]
+// for llmAgent using model m and timeout, forwarding llmAgent's allowlisted
+// GenerateContentConfig settings. A zero timeout applies no extra deadline
+// beyond the caller's context.
+//
+// Returns an error if llmAgent is nil (including a typed-nil value) or has nil
+// internal state, if m is nil, or if [compaction.NewLLMSummarizer] rejects the
+// configuration. Safe for concurrent calls; llmAgent and m are read-only.
+func NewDefaultCompactionSummarizer(llmAgent Agent, m model.LLM, timeout time.Duration) (*compaction.LLMSummarizer, error) {
+	if isNilLLMAgent(llmAgent) {
+		return nil, errors.New("default compaction summarizer requires a non-nil LLM agent")
+	}
+	state := Reveal(llmAgent)
+	if state == nil {
+		return nil, errors.New("default compaction summarizer requires an initialized LLM agent")
+	}
+	return compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{
+		Model: m,
+		// Keep allowlisted settings such as safety settings on the one call
+		// that sees the whole transcript; output limits are ignored.
+		GenerateContentConfig: state.GenerateContentConfig,
+		Timeout:               timeout,
+	})
 }

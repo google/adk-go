@@ -158,6 +158,7 @@ func New(cfg Config) (*Runner, error) {
 		return nil, fmt.Errorf("failed to create plugin manager: %w", err)
 	}
 
+	compactionDefaultSummarizer := cfg.Compaction != nil && cfg.Compaction.Summarizer == nil
 	compactionConfig, err := resolveCompactionConfig(cfg.Compaction, cfg.Agent)
 	if err != nil {
 		return nil, err
@@ -172,16 +173,17 @@ func New(cfg Config) (*Runner, error) {
 	contextCache := llminternal.CloneContextCacheConfig(cfg.ContextCache)
 
 	return &Runner{
-		appName:           cfg.AppName,
-		rootAgent:         cfg.Agent,
-		sessionService:    cfg.SessionService,
-		artifactService:   cfg.ArtifactService,
-		memoryService:     cfg.MemoryService,
-		parents:           parents,
-		pluginManager:     pluginManager,
-		autoCreateSession: cfg.AutoCreateSession,
-		compactionConfig:  compactionConfig,
-		contextCache:      contextCache,
+		appName:                     cfg.AppName,
+		rootAgent:                   cfg.Agent,
+		sessionService:              cfg.SessionService,
+		artifactService:             cfg.ArtifactService,
+		memoryService:               cfg.MemoryService,
+		parents:                     parents,
+		pluginManager:               pluginManager,
+		autoCreateSession:           cfg.AutoCreateSession,
+		compactionConfig:            compactionConfig,
+		compactionDefaultSummarizer: compactionDefaultSummarizer,
+		contextCache:                contextCache,
 	}, nil
 }
 
@@ -216,21 +218,13 @@ func resolveCompactionConfig(cfg *compaction.Config, rootAgent agent.Agent) (*co
 	if m == nil {
 		return nil, fmt.Errorf("the Compaction config needs a Summarizer: root agent %q has no model", rootAgent.Name())
 	}
-	summarizer, err := compaction.NewLLMSummarizer(compaction.LLMSummarizerConfig{
-		Model: m,
-		// The settings the summarizer keeps, such as safety settings, govern the
-		// summarization call too, rather than it silently falling back to
-		// provider defaults for the one call that sees the whole transcript.
-		// The summarizer ignores the rest of the config, output limits included.
-		GenerateContentConfig: llminternal.Reveal(llmAgent).GenerateContentConfig,
-		// A bound on the one call the application did not ask for. Compaction
-		// runs inside the run loop, and the post-invocation pass runs from a
-		// defer, so a provider that never answers holds the turn open with
-		// nothing to show for it. Compaction is an optimisation, so giving up
-		// on it is the cheap outcome. An application that wants a different
-		// bound supplies its own Summarizer.
-		Timeout: defaultSummarizerTimeout,
-	})
+	// A bound on the one call the application did not ask for. Compaction
+	// runs inside the run loop, and the post-invocation pass runs from a
+	// defer, so a provider that never answers holds the turn open with
+	// nothing to show for it. Compaction is an optimisation, so giving up
+	// on it is the cheap outcome. An application that wants a different
+	// bound supplies its own Summarizer.
+	summarizer, err := llminternal.NewDefaultCompactionSummarizer(llmAgent, m, defaultSummarizerTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the default compaction summarizer: %w", err)
 	}
@@ -272,6 +266,10 @@ type Runner struct {
 	// validated copy of Config.Compaction with the summarizer
 	// resolved.
 	compactionConfig *compaction.Config
+	// compactionDefaultSummarizer reports whether compactionConfig.Summarizer
+	// was synthesized as a default rather than supplied explicitly by the
+	// caller.
+	compactionDefaultSummarizer bool
 
 	// contextCache is nil when context caching is disabled. Otherwise it is
 	// a validated copy of Config.ContextCache.
@@ -301,6 +299,9 @@ func invocationIDOf(ictx agent.InvocationContext) string {
 // The summary itself is deliberately not yielded to the caller. It is
 // bookkeeping for the next prompt, not part of the conversation.
 func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession session.Session, ictx agent.InvocationContext) (err error) {
+	if compactionctx.FromContext(ctx).SkipPostInvocation() {
+		return nil
+	}
 	if !compactioninternal.HasSlidingWindow(r.compactionConfig) {
 		return nil
 	}
@@ -559,7 +560,20 @@ func stampTimestamp(ctx context.Context, event *session.Event) {
 // to run intra-invocation compaction. It is nil when compaction is disabled for
 // this runner.
 func (r *Runner) compactionRuntime() *compactionctx.Runtime {
-	return compactionctx.New(r.compactionConfig, r.sessionService)
+	return compactionctx.NewRunnerRuntime(r.compactionConfig, r.compactionDefaultSummarizer, r.sessionService, defaultSummarizerTimeout)
+}
+
+// withCompactionRuntime attaches a per-invocation compaction runtime to ctx.
+// When ctx carries a single-hop nested compaction mark from agenttool, the
+// mark is consumed and cleared so the nested run inherits only the marked
+// tail-retention config, skips post-invocation compaction, and keeps the mark
+// out of independent runners started further down.
+func (r *Runner) withCompactionRuntime(ctx context.Context) context.Context {
+	ctx, nestedCfg, ok := compactionctx.TakeNestedCompaction(ctx)
+	if ok {
+		return compactionctx.ToContext(ctx, compactionctx.NewNestedRuntime(nestedCfg, r.sessionService, defaultSummarizerTimeout))
+	}
+	return compactionctx.ToContext(ctx, r.compactionRuntime())
 }
 
 // withContextCache returns ctx carrying this runner's context cache config and
@@ -765,14 +779,15 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 
 		ctx = parentmap.ToContext(ctx, r.parents)
-		ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
-			StreamingMode: runconfig.StreamingMode(cfg.StreamingMode),
-			MaxLLMCalls:   runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
-			HTTPOptions:   cfg.HTTPOptions,
-			Labels:        cfg.Labels,
-		})
 		ctx = r.withPluginManager(ctx)
-		ctx = compactionctx.ToContext(ctx, r.compactionRuntime())
+		ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
+			StreamingMode:             runconfig.StreamingMode(cfg.StreamingMode),
+			SaveInputBlobsAsArtifacts: cfg.SaveInputBlobsAsArtifacts,
+			MaxLLMCalls:               runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
+			HTTPOptions:               cfg.HTTPOptions,
+			Labels:                    cfg.Labels,
+		})
+		ctx = r.withCompactionRuntime(ctx)
 		ctx = r.withContextCache(ctx)
 		defer r.settleContextCaches(ctx, storedSession)
 
@@ -916,13 +931,17 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				}
 			}
 
-			if pluginManager != nil {
+			// The plugin manager in ctx is this runner's own, or for a sub-runner
+			// that agenttool starts without plugins, the calling run's. Either
+			// way, its OnEventCallback sees every event this runner yields,
+			// except partial SSE chunks when the calling run is not streaming.
+			if eventPlugins := plugininternal.FromContext(ctx); eventPlugins != nil && (!event.LLMResponse.Partial || !suppressPartialOnEvent(ctx)) {
 				// Captured before the plugin runs. A plugin that mutates the
 				// event in place has already overwritten this field by the time
 				// the callback returns, so reading it afterwards reads the
 				// plugin's value rather than the framework's.
 				record := event.Actions.Compaction
-				modifiedEvent, err := pluginManager.RunOnEventCallback(ctx, event)
+				modifiedEvent, err := eventPlugins.RunOnEventCallback(ctx, event)
 				if err != nil {
 					if !yield(nil, err) {
 						return
@@ -1109,11 +1128,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	}
 
 	ctx = parentmap.ToContext(ctx, r.parents)
+	ctx = r.withPluginManager(ctx)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingModeBidi, // Live is always bidirectional streaming
 		Live:          &cfg,
 	})
-	ctx = r.withPluginManager(ctx)
+	ctx, _, _ = compactionctx.TakeNestedCompaction(ctx)
 	// Deliberately no compactionctx here: context compaction does not apply to
 	// live runs. A live session streams over a persistent connection instead of
 	// re-sending assembled history each turn, so replacing older events with a
@@ -1225,12 +1245,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 			}
 
-			if r.pluginManager != nil {
+			if eventPlugins := plugininternal.FromContext(iCtx); eventPlugins != nil && (!event.LLMResponse.Partial || !suppressPartialOnEvent(iCtx)) {
 				// Captured before the plugin runs: one that mutates the event in
 				// place has already overwritten this field by the time the callback
 				// returns.
 				record := event.Actions.Compaction
-				modifiedEvent, pluginErr := r.pluginManager.RunOnEventCallback(iCtx, event)
+				modifiedEvent, pluginErr := eventPlugins.RunOnEventCallback(iCtx, event)
 				if pluginErr != nil {
 					if !yield(nil, pluginErr) {
 						return
@@ -1524,16 +1544,31 @@ func hasInlineData(event *session.Event) bool {
 	return false
 }
 
+type suppressPartialOnEventKey struct{}
+
+func suppressPartialOnEvent(ctx context.Context) bool {
+	v, _ := ctx.Value(suppressPartialOnEventKey{}).(bool)
+	return v
+}
+
 // withPluginManager puts this runner's plugin manager in ctx, which is where
 // tools and callbacks look it up. The one exception is a runner without plugins
 // that agenttool starts for a sub-agent: it keeps the plugin manager of the run
 // that called the tool, so that run's plugins also see the sub-agent. Any other
 // runner uses only its own plugins. Run-level callbacks always stay with
 // r.pluginManager.
+//
+// Must be called before runconfig.ToContext overwrites ctx so it can inspect
+// the calling run's streaming mode and suppress partial SSE chunks for
+// inherited OnEventCallback hooks when the calling run is not streaming.
 func (r *Runner) withPluginManager(ctx context.Context) context.Context {
+	callerRC := runconfig.FromContext(ctx)
 	ctx, inherited := plugininternal.TakeInheritedPlugins(ctx)
 	if !r.pluginManager.HasPlugins() && inherited.HasPlugins() {
+		suppress := suppressPartialOnEvent(ctx) || callerRC == nil || callerRC.StreamingMode != runconfig.StreamingModeSSE
+		ctx = context.WithValue(ctx, suppressPartialOnEventKey{}, suppress)
 		return plugininternal.ToContext(ctx, inherited)
 	}
+	ctx = context.WithValue(ctx, suppressPartialOnEventKey{}, false)
 	return plugininternal.ToContext(ctx, r.pluginManager)
 }

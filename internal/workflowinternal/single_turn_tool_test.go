@@ -28,6 +28,9 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/loopagent"
+	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/model"
@@ -418,4 +421,141 @@ func (c *fakeInvocationContext) WithContext(ctx context.Context) agent.Invocatio
 
 func (c *fakeInvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
 	return c
+}
+
+func TestOutputSchema(t *testing.T) {
+	outSchema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"ans": {Type: genai.TypeString}},
+		Required:   []string{"ans"},
+	}
+	otherSchema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"other": {Type: genai.TypeInteger}},
+	}
+
+	mustLLM := func(name string, cfg llmagent.Config) agent.Agent {
+		t.Helper()
+		cfg.Name = name
+		a, err := llmagent.New(cfg)
+		if err != nil {
+			t.Fatalf("llmagent.New(%q): %v", name, err)
+		}
+		return a
+	}
+	mustSeq := func(name string, subs ...agent.Agent) agent.Agent {
+		t.Helper()
+		a, err := sequentialagent.New(sequentialagent.Config{
+			AgentConfig: agent.Config{Name: name, SubAgents: subs},
+		})
+		if err != nil {
+			t.Fatalf("sequentialagent.New(%q): %v", name, err)
+		}
+		return a
+	}
+	mustLoop := func(name string, subs ...agent.Agent) agent.Agent {
+		t.Helper()
+		a, err := loopagent.New(loopagent.Config{
+			AgentConfig: agent.Config{Name: name, SubAgents: subs},
+		})
+		if err != nil {
+			t.Fatalf("loopagent.New(%q): %v", name, err)
+		}
+		return a
+	}
+	mustPar := func(name string, subs ...agent.Agent) agent.Agent {
+		t.Helper()
+		a, err := parallelagent.New(parallelagent.Config{
+			AgentConfig: agent.Config{Name: name, SubAgents: subs},
+		})
+		if err != nil {
+			t.Fatalf("parallelagent.New(%q): %v", name, err)
+		}
+		return a
+	}
+
+	tests := []struct {
+		name  string
+		agent agent.Agent
+		want  *genai.Schema
+	}{
+		{
+			name:  "nil agent",
+			agent: nil,
+			want:  nil,
+		},
+		{
+			name:  "empty composite",
+			agent: mustSeq("empty_seq"),
+			want:  nil,
+		},
+		{
+			name: "composite with trailing nil sub-agent",
+			agent: newCompositeAgent(t, "trailing_nil", "trailing nil sub-agent",
+				mustLLM("first_with_out", llmagent.Config{OutputSchema: outSchema}),
+				nil,
+			),
+			want: nil,
+		},
+		{
+			name: "nested sequential over loop resolves deepest last schema",
+			agent: mustSeq("outer_seq",
+				mustLLM("first_other", llmagent.Config{OutputSchema: otherSchema}),
+				mustLoop("inner_loop",
+					mustLLM("mid_no_out", llmagent.Config{}),
+					mustLLM("last_out", llmagent.Config{OutputSchema: outSchema}),
+				),
+			),
+			want: outSchema,
+		},
+		{
+			name: "nested parallel over sequential resolves deepest last schema",
+			agent: mustPar("outer_par",
+				mustLLM("first_other_2", llmagent.Config{OutputSchema: otherSchema}),
+				mustSeq("inner_seq",
+					mustLLM("mid_other", llmagent.Config{OutputSchema: otherSchema}),
+					mustLLM("last_out_2", llmagent.Config{OutputSchema: outSchema}),
+				),
+			),
+			want: outSchema,
+		},
+		{
+			name: "nested sequential ignores earlier schemas when deepest last has none",
+			agent: mustSeq("outer_seq_none",
+				mustLLM("first_other_3", llmagent.Config{OutputSchema: otherSchema}),
+				mustSeq("inner_seq_2",
+					mustLLM("mid_other_2", llmagent.Config{OutputSchema: otherSchema}),
+					mustLLM("last_no_out", llmagent.Config{}),
+				),
+			),
+			want: nil,
+		},
+		{
+			name: "llm agent without schema does not recurse into sub-agents",
+			agent: mustLLM("coord_no_schema", llmagent.Config{
+				SubAgents: []agent.Agent{
+					mustLLM("sub_with_schema", llmagent.Config{OutputSchema: outSchema}),
+				},
+			}),
+			want: nil,
+		},
+		{
+			name: "llm agent keeps its own schema over sub-agent without one",
+			agent: mustLLM("coord_with_schema", llmagent.Config{
+				OutputSchema: outSchema,
+				SubAgents: []agent.Agent{
+					mustLLM("sub_without_schema", llmagent.Config{}),
+				},
+			}),
+			want: outSchema,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if diff := cmp.Diff(tc.want, workflowinternal.OutputSchema(tc.agent)); diff != "" {
+				t.Errorf("OutputSchema() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
