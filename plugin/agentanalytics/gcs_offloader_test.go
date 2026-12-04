@@ -3237,60 +3237,63 @@ func TestGCSOffloading_BuiltInOffloaderErrorPreservesScrubbedDetail(t *testing.T
 }
 
 func TestResolveUploads_BatchTimeoutCooldown(t *testing.T) {
-	var shouldBlock atomic.Bool
-	shouldBlock.Store(true)
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		if shouldBlock.Load() {
-			<-ctx.Done()
-			return ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		const uploadTimeout = 40 * time.Millisecond
+		var shouldBlock atomic.Bool
+		shouldBlock.Store(true)
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			if shouldBlock.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}}
+		logger := &recordingLogger{}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 2,
+				GCSUploadTimeout:        uploadTimeout,
+				Logger:                  logger,
+			},
 		}
-		return nil
-	}}
-	logger := &recordingLogger{}
-	bp := &batchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 2,
-			GCSUploadTimeout:        40 * time.Millisecond,
-			Logger:                  logger,
-		},
-	}
 
-	// Batch 1 times out on GCSUploadTimeout and arms the cooldown.
-	row1 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
-	bp.resolveUploads(context.Background(), false, []map[string]any{row1})
-	if got := len(off.uploads()); got != 1 {
-		t.Fatalf("after batch 1 got %d upload attempts, want 1", got)
-	}
+		// Batch 1 times out on GCSUploadTimeout and arms the cooldown.
+		row1 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
+		bp.resolveUploads(context.Background(), false, []map[string]any{row1})
+		if got := len(off.uploads()); got != 1 {
+			t.Fatalf("after batch 1 got %d upload attempts, want 1", got)
+		}
 
-	// Batch 2 runs during the active cooldown: skips calling UploadContent and returns immediately.
-	row2 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(2))
-	start := time.Now()
-	bp.resolveUploads(context.Background(), false, []map[string]any{row2})
-	if elapsed := time.Since(start); elapsed >= 20*time.Millisecond {
-		t.Errorf("cooldown batch took %v, want < 20ms without waiting on offloader", elapsed)
-	}
-	if got := len(off.uploads()); got != 1 {
-		t.Errorf("after cooldown batch got %d upload attempts, want 1 (upload skipped during cooldown)", got)
-	}
-	if got := row2[columnContentParts].([]map[string]any)[0]["text"]; got != uploadFailedText {
-		t.Errorf("cooldown batch part text = %v, want %q", got, uploadFailedText)
-	}
-	if !logger.contains("upload skipped during timeout cooldown") {
-		t.Errorf("expected cooldown log entry, got:\n%s", logger)
-	}
+		// Batch 2 runs during the active cooldown: skips calling UploadContent and returns immediately.
+		row2 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(2))
+		start := time.Now()
+		bp.resolveUploads(context.Background(), false, []map[string]any{row2})
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("cooldown batch took %v, want 0 without waiting on offloader", elapsed)
+		}
+		if got := len(off.uploads()); got != 1 {
+			t.Errorf("after cooldown batch got %d upload attempts, want 1 (upload skipped during cooldown)", got)
+		}
+		if got := row2[columnContentParts].([]map[string]any)[0]["text"]; got != uploadFailedText {
+			t.Errorf("cooldown batch part text = %v, want %q", got, uploadFailedText)
+		}
+		if !logger.contains("upload skipped during timeout cooldown") {
+			t.Errorf("expected cooldown log entry, got:\n%s", logger)
+		}
 
-	// Once cooldown expires and storage recovers, Batch 3 uploads normally.
-	time.Sleep(50 * time.Millisecond)
-	shouldBlock.Store(false)
-	row3 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(3))
-	bp.resolveUploads(context.Background(), false, []map[string]any{row3})
-	if got := len(off.uploads()); got != 2 {
-		t.Errorf("after cooldown expiry got %d upload attempts, want 2", got)
-	}
-	if got := row3[columnContentParts].([]map[string]any)[0]["storage_mode"]; got != "GCS_REFERENCE" {
-		t.Errorf("after cooldown expiry storage_mode = %v, want GCS_REFERENCE", got)
-	}
+		// Once cooldown expires and storage recovers, Batch 3 uploads normally.
+		time.Sleep(uploadTimeout)
+		shouldBlock.Store(false)
+		row3 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(3))
+		bp.resolveUploads(context.Background(), false, []map[string]any{row3})
+		if got := len(off.uploads()); got != 2 {
+			t.Errorf("after cooldown expiry got %d upload attempts, want 2", got)
+		}
+		if got := row3[columnContentParts].([]map[string]any)[0]["storage_mode"]; got != "GCS_REFERENCE" {
+			t.Errorf("after cooldown expiry storage_mode = %v, want GCS_REFERENCE", got)
+		}
+	})
 }
 
 // TestResolveUploads_DeadlinesPauseTheUploads checks which ways of ending the
@@ -4409,51 +4412,53 @@ func TestGCSOffloading_BinaryOnlyDeferralKeepsFailedTextSummary(t *testing.T) {
 }
 
 func TestResolveUploads_PartialOutageBrownoutPausesUploads(t *testing.T) {
-	var callNum atomic.Int32
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		// Every odd upload succeeds immediately; every even upload hangs until
-		// the batch's GCSUploadTimeout expires (partial Cloud Storage brownout).
-		if callNum.Add(1)%2 == 1 {
-			return nil
+	synctest.Test(t, func(t *testing.T) {
+		var callNum atomic.Int32
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			// Every odd upload succeeds immediately; every even upload hangs until
+			// the batch's GCSUploadTimeout expires (partial Cloud Storage brownout).
+			if callNum.Add(1)%2 == 1 {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		logger := &recordingLogger{}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 4,
+				GCSUploadTimeout:        60 * time.Millisecond,
+				Logger:                  logger,
+			},
 		}
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	logger := &recordingLogger{}
-	bp := &batchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 4,
-			GCSUploadTimeout:        60 * time.Millisecond,
-			Logger:                  logger,
-		},
-	}
-	opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}
+		opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}
 
-	// Batch 0 experiences a partial outage (upload 1 succeeds, upload 2 hangs
-	// until GCSUploadTimeout) and must arm the cooldown.
-	batch0 := []map[string]any{queuedRow(opts, imageContent(1), imageContent(2))}
-	bp.resolveUploads(context.Background(), false, batch0)
-	if bp.uploadCooldownUntil.Load() == 0 {
-		t.Fatalf("uploadCooldownUntil = 0 after partial-outage batch timeout, want cooldown armed")
-	}
-	if got := len(off.uploads()); got != 2 {
-		t.Fatalf("offloader calls after batch 0 = %d, want 2", got)
-	}
+		// Batch 0 experiences a partial outage (upload 1 succeeds, upload 2 hangs
+		// until GCSUploadTimeout) and must arm the cooldown.
+		batch0 := []map[string]any{queuedRow(opts, imageContent(1), imageContent(2))}
+		bp.resolveUploads(context.Background(), false, batch0)
+		if bp.uploadCooldownUntil.Load() == 0 {
+			t.Fatalf("uploadCooldownUntil = 0 after partial-outage batch timeout, want cooldown armed")
+		}
+		if got := len(off.uploads()); got != 2 {
+			t.Fatalf("offloader calls after batch 0 = %d, want 2", got)
+		}
 
-	// Batches 1..3 run while cooldown is active and must return immediately
-	// without waiting for GCSUploadTimeout on each batch.
-	start := time.Now()
-	for i := 1; i < 4; i++ {
-		batch := []map[string]any{queuedRow(opts, imageContent(byte(2*i+1)), imageContent(byte(2*i+2)))}
-		bp.resolveUploads(context.Background(), false, batch)
-	}
-	if elapsed := time.Since(start); elapsed >= 30*time.Millisecond {
-		t.Errorf("batches 1..3 during brownout cooldown took %v, want < 30ms", elapsed)
-	}
-	if got := len(off.uploads()); got != 2 {
-		t.Errorf("total offloader calls across 4 batches = %d, want 2 (batches 1..3 skipped during cooldown)", got)
-	}
+		// Batches 1..3 run while cooldown is active and must return immediately
+		// without waiting for GCSUploadTimeout on each batch.
+		start := time.Now()
+		for i := 1; i < 4; i++ {
+			batch := []map[string]any{queuedRow(opts, imageContent(byte(2*i+1)), imageContent(byte(2*i+2)))}
+			bp.resolveUploads(context.Background(), false, batch)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("batches 1..3 during brownout cooldown took %v, want 0", elapsed)
+		}
+		if got := len(off.uploads()); got != 2 {
+			t.Errorf("total offloader calls across 4 batches = %d, want 2 (batches 1..3 skipped during cooldown)", got)
+		}
+	})
 }
 
 func TestGCSOffloading_DeferredUploadsHoldPendingByteReservation(t *testing.T) {
