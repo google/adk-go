@@ -85,6 +85,10 @@ func (s *streamQueryHandler) streamJSONL(ctx context.Context, rw http.ResponseWr
 		}
 	}
 
+	if err := requireUserID(req.Input.UserID); err != nil {
+		return err
+	}
+
 	events, err := s.run(ctx, &req, &req.Input.Message, s.config)
 	if err != nil {
 		err = fmt.Errorf("s.run() failed: %w", err)
