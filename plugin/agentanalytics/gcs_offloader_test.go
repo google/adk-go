@@ -2687,38 +2687,53 @@ func TestGCSOffloading_GCSClientOptionsOverridesClientOptions(t *testing.T) {
 }
 
 func TestResolveUploads_BatchLevelUploadTimeout(t *testing.T) {
-	contents := make([]*genai.Content, 6)
-	for i := range contents {
-		contents[i] = imageContent(byte(i))
-	}
-	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, contents...)
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	bp := &batchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 2,
-			GCSUploadTimeout:        60 * time.Millisecond,
-			Logger:                  &recordingLogger{},
-		},
-	}
-
-	start := time.Now()
-	bp.resolveUploads(context.Background(), false, []map[string]any{row})
-	elapsed := time.Since(start)
-
-	// With a per-batch timeout of 60ms across 6 uploads at concurrency 2,
-	// the entire batch finishes around 60ms rather than 3 * 60ms = 180ms.
-	if elapsed >= 150*time.Millisecond {
-		t.Errorf("resolveUploads took %v, want < 150ms (single batch-level timeout)", elapsed)
-	}
-	for i, part := range row[columnContentParts].([]map[string]any) {
-		if part["text"] != uploadFailedText {
-			t.Errorf("part %d text = %v, want %q", i, part["text"], uploadFailedText)
+	runInParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		const uploadTimeout = 60 * time.Millisecond
+		contents := make([]*genai.Content, 6)
+		for i := range contents {
+			contents[i] = imageContent(byte(i))
 		}
-	}
+		row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, contents...)
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 2,
+				GCSUploadTimeout:        uploadTimeout,
+				Logger:                  &recordingLogger{},
+			},
+		}
+
+		start := time.Now()
+		bp.resolveUploads(context.Background(), false, []map[string]any{row})
+		elapsed := time.Since(start)
+
+		// With a per-batch timeout of 60ms across 6 uploads at concurrency 2,
+		// the entire batch finishes at the single 60ms deadline rather than
+		// 3 * 60ms = 180ms, and the 4 uploads queued behind the first 2 never
+		// start once the batch context has expired.
+		if elapsed != uploadTimeout {
+			t.Errorf("resolveUploads took %v, want %v (single batch-level timeout)", elapsed, uploadTimeout)
+		}
+		uploads := off.uploads()
+		if len(uploads) != bp.config.GCSMaxConcurrentUploads {
+			t.Errorf("upload attempts = %d, want %d (single batch-level timeout)", len(uploads), bp.config.GCSMaxConcurrentUploads)
+		}
+		for i, u := range uploads {
+			if !u.HasDeadline || u.Remaining != uploadTimeout {
+				t.Errorf("upload %d deadline = (has=%v, remaining=%v), want (true, %v)", i, u.HasDeadline, u.Remaining, uploadTimeout)
+			}
+		}
+		for i, part := range row[columnContentParts].([]map[string]any) {
+			if part["text"] != uploadFailedText {
+				t.Errorf("part %d text = %v, want %q", i, part["text"], uploadFailedText)
+			}
+		}
+	})
 }
 
 func TestGCSOffloading_PendingUploadBytesCap(t *testing.T) {
