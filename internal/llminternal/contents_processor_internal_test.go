@@ -27,6 +27,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 func TestDropOrphanedFunctionResponses_LogAndClone(t *testing.T) {
@@ -228,5 +229,117 @@ func TestBuildContentsSuffix_FindsStartByEventID(t *testing.T) {
 	want := []*genai.Content{response.Content}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestBuildContentsSuffix_DuplicateEventIDs(t *testing.T) {
+	const agentName = "worker"
+	turn := &session.Event{ID: "dup", Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 1", "user")}}
+	call := &session.Event{ID: "e2", Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "ping"}},
+	}}}}
+	response := &session.Event{ID: "dup", Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "ping"}},
+	}}}}
+	allEvents := []*session.Event{turn, call, response}
+
+	got, err := buildContentsDefaultWithCallSource(agentName, "", "", allEvents[2:], allEvents, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*genai.Content{response.Content}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSuffixStart_NilAndIDLessEvents(t *testing.T) {
+	withID := &session.Event{ID: "a"}
+	idLess := &session.Event{}
+	allEvents := []*session.Event{nil, withID, idLess}
+	for _, tc := range []struct {
+		name  string
+		first *session.Event
+		want  int
+	}{
+		{name: "nil first", first: nil, want: -1},
+		{name: "id-less pointer present", first: idLess, want: 2},
+		{name: "id-less copy", first: &session.Event{}, want: -1},
+		{name: "copy matched by id past a nil event", first: &session.Event{ID: "a"}, want: 1},
+	} {
+		if got := suffixStart(allEvents, tc.first); got != tc.want {
+			t.Errorf("%s: suffixStart() = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestBuildContentsCurrentTurnContextOnly_OutOfBranchResponseDoesNotLeakEarlierTurns(t *testing.T) {
+	user := func(text string) *session.Event {
+		return &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, "user")}}
+	}
+	reply := &session.Event{Author: "after", Branch: "root.after", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 1 reply", "model")}}
+	otherCall := &session.Event{Author: "b", Branch: "root.wf", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "b1", Name: "ping"}},
+	}}}}
+	response := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "b1", Name: "ping"}},
+	}}}}
+	events := []*session.Event{user("Turn 1 private input"), reply, otherCall, user("Turn 2 current input"), response}
+
+	got, err := buildContentsCurrentTurnContextOnly("after", "root.after", "", events, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*genai.Content{genai.NewContentFromText("Turn 2 current input", "user")}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult checks
+// that a call the agent does not see, reusing the ID of one it does, does not
+// end the search for the call a trailing result answers.
+func TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult(t *testing.T) {
+	user := func(text string) *session.Event {
+		return &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, "user")}}
+	}
+	callEvent := func(name string) *session.Event {
+		return &session.Event{Author: "after", Branch: "root.after", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "b1", Name: name}},
+		}}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		branch string
+		unseen func(*session.Event)
+		call   string
+	}{
+		{name: "other branch", branch: "root.after", unseen: func(ev *session.Event) { ev.Branch = "root.wf" }, call: "ping"},
+		{name: "other isolation scope", branch: "root.after", unseen: func(ev *session.Event) { ev.IsolationScope = "other" }, call: "ping"},
+		{name: "tool sub-branch of an unbranched agent", unseen: func(ev *session.Event) { ev.Branch = "helper@b1" }, call: "ping"},
+		{name: "excluded call", branch: "root.after", unseen: func(*session.Event) {}, call: toolconfirmation.FunctionCallName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			own := callEvent("ping")
+			unseen := callEvent(tc.call)
+			tc.unseen(unseen)
+			response := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+				{FunctionResponse: &genai.FunctionResponse{ID: "b1", Name: "ping"}},
+			}}}}
+			events := []*session.Event{user("Turn 1 input"), own, user("Turn 2 input"), unseen, response}
+
+			got, err := buildContentsCurrentTurnContextOnly("after", tc.branch, "", events, true, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []*genai.Content{
+				genai.NewContentFromText("Turn 1 input", "user"),
+				own.Content,
+				response.Content,
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

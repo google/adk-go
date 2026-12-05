@@ -308,15 +308,19 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 	return utils.EventBelongsToBranch(invocationBranch, event.Branch)
 }
 
-// suffixStart returns the index of first in allEvents, or -1. A session
-// service may return fresh event structs on each read, so an event with an ID
-// is matched by ID; only an event without one is matched by pointer.
+// suffixStart returns the index of first in allEvents, or -1. It matches the
+// pointer first, since a session may hold two events with one ID. A session
+// service may also return fresh event structs on each read, so an event with
+// an ID that is not found by pointer is then matched by ID.
 func suffixStart(allEvents []*session.Event, first *session.Event) int {
-	if first.ID == "" {
-		return slices.Index(allEvents, first)
+	if first == nil {
+		return -1
+	}
+	if i := slices.Index(allEvents, first); i >= 0 || first.ID == "" {
+		return i
 	}
 	return slices.IndexFunc(allEvents, func(ev *session.Event) bool {
-		return ev.ID == first.ID
+		return ev != nil && ev.ID == first.ID
 	})
 }
 
@@ -809,14 +813,34 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 //	In multi-agent scenarios, the "current turn" for an agent starts from an
 //	actual user or from another agent.
 func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
-	// The IDs of every call in the session, an empty one included. Full-history
-	// mode pairs a result and a call that both lack an ID, so none mode tracks
-	// them too; skipping them, as adk-python does, would leave such a result
-	// with no call once a user turn sits between them.
+	// The IDs of every call in the session, which isToolSubBranchEvent needs.
 	callIDs := make(map[string]struct{})
 	for _, event := range events {
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
 			callIDs[call.ID] = struct{}{}
+		}
+	}
+	// seesCalls reports whether the agent sees the calls in event: it is on the
+	// agent's branch, not on a tool sub-branch below it, in its isolation
+	// scope, and not excluded.
+	seesCalls := func(event *session.Event) bool {
+		return eventBelongsToBranch(branch, event) &&
+			!isToolSubBranchEvent(branch, event, agentName, callIDs) &&
+			event.IsolationScope == isolationScope &&
+			!shouldExcludeEvent(event)
+	}
+	// The IDs of the calls the agent sees, an empty one included. Full-history
+	// mode pairs a result and a call that both lack an ID, so none mode tracks
+	// them too; skipping them, as adk-python does, would leave such a result
+	// with no call once a user turn sits between them. A result to a call the
+	// agent does not see is dropped from the contents, so it must not hold the
+	// turn open past the user input before it.
+	visibleCallIDs := make(map[string]struct{})
+	for _, event := range events {
+		if seesCalls(event) {
+			for _, call := range utils.FunctionCalls(utils.Content(event)) {
+				visibleCallIDs[call.ID] = struct{}{}
+			}
 		}
 	}
 	// Find the latest event that starts the current turn and process from there.
@@ -827,13 +851,15 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 	// posted-back result before its _should_include_event_in_context check and,
 	// for single-turn agents, collects call IDs from branch-filtered events.
 	// Here a result counts only once it passes the branch and isolation-scope
-	// checks below, and call IDs come from every event.
+	// checks below, and only calls the agent sees count, for every agent.
 	unanswered := make(map[string]struct{})
 	// The latest hand-over skipped as a turn start below, if any.
 	handover := -1
 	for i, event := range slices.Backward(events) {
-		for _, call := range utils.FunctionCalls(utils.Content(event)) {
-			delete(unanswered, call.ID)
+		if seesCalls(event) {
+			for _, call := range utils.FunctionCalls(utils.Content(event)) {
+				delete(unanswered, call.ID)
+			}
 		}
 		// Events from a sibling branch are not part of this agent's
 		// current turn. In parallel delegations, a sibling may append its
@@ -856,7 +882,7 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		}
 		if isSubmittedToolResult(event) {
 			for _, response := range utils.FunctionResponses(utils.Content(event)) {
-				if _, ok := callIDs[response.ID]; ok {
+				if _, ok := visibleCallIDs[response.ID]; ok {
 					unanswered[response.ID] = struct{}{}
 				}
 			}
