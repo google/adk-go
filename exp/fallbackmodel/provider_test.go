@@ -27,6 +27,7 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
@@ -273,5 +274,51 @@ func TestRunsInAnAgent(t *testing.T) {
 	}
 	if paths := backupAPI.requests(); len(paths) != 1 || !strings.Contains(paths[0], "gemini-backup") {
 		t.Errorf("backup requests = %q, want one for gemini-backup", paths)
+	}
+}
+
+func TestRunConfigReachesABackupThatFiltersIt(t *testing.T) {
+	// The flow merges RunConfig.Labels and RunConfig.HTTPOptions into the
+	// request for the agent's model, filtered only by the filters that model
+	// implements. Claude refuses both, so it is reached only if the fallback
+	// model filters them as Claude does.
+	labels := map[string]string{"cost_center": "x"}
+	tests := map[string]agent.RunConfig{
+		"labels":        {Labels: &labels},
+		"retry options": {HTTPOptions: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: new(int32(1))}}},
+	}
+	for name, cfg := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, primarySrv := newFakeServer(t, http.StatusServiceUnavailable, fmt.Sprintf(geminiError, 503))
+			backupAPI, backupSrv := newFakeServer(t, http.StatusOK,
+				`{"id":"msg_1","type":"message","role":"assistant","model":"claude-test","stop_reason":"end_turn","content":[{"type":"text","text":"answer from the backup"}],"usage":{"input_tokens":5,"output_tokens":1}}`)
+
+			m := newModel(t, Config{Models: []model.LLM{
+				newGemini(t, "gemini-primary", primarySrv.URL),
+				newAnthropic(t, backupSrv.URL),
+			}})
+			a, err := llmagent.New(llmagent.Config{Name: "reliable_agent", Model: m})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r := testutil.NewTestAgentRunner(t, a)
+
+			var got []string
+			for ev, err := range r.RunContentWithConfig(t, "session", genai.NewContentFromText("hello", genai.RoleUser), cfg) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if ev.Content != nil {
+					got = append(got, texts([]*genai.Content{ev.Content})...)
+				}
+			}
+
+			if diff := cmp.Diff([]string{"answer from the backup"}, got); diff != "" {
+				t.Errorf("event texts mismatch (-want +got):\n%s", diff)
+			}
+			if paths := backupAPI.requests(); len(paths) != 1 {
+				t.Errorf("backup requests = %q, want one", paths)
+			}
+		})
 	}
 }
