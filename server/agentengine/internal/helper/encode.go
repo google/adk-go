@@ -31,8 +31,10 @@ import (
 const maxSnakeDepth = 256
 
 var (
-	errSnakeCycle = errors.New("cyclic value in snake-case conversion")
-	errSnakeDepth = errors.New("value too deeply nested for snake-case conversion")
+	errSnakeCycle      = errors.New("cyclic value in snake-case conversion")
+	errSnakeDepth      = errors.New("value too deeply nested for snake-case conversion")
+	errOpaqueMarshaler = errors.New("opaque marshaler failed")
+	errRecoveredPanic  = errors.New("recovered panic during snake-case conversion")
 )
 
 type snakeVisit struct {
@@ -41,15 +43,25 @@ type snakeVisit struct {
 	len int
 }
 
+type snakeWalk struct {
+	active         map[snakeVisit]struct{}
+	recoveredPanic bool
+}
+
 // convertSnake converts JSON field names to snake case and preserves known
 // Agent Engine wire types such as Unix timestamps.
 func convertSnake(path string, o any) (any, error) {
-	return convertSnakeValue(path, reflect.ValueOf(o), 0, make(map[snakeVisit]struct{}))
+	walk := &snakeWalk{active: make(map[snakeVisit]struct{})}
+	val, err := convertSnakeValue(path, reflect.ValueOf(o), 0, walk)
+	if err != nil && walk.recoveredPanic {
+		return nil, fmt.Errorf("%w: %w", errRecoveredPanic, err)
+	}
+	return val, err
 }
 
 // Work with reflect.Values so unexported embedded structs can expose their
 // exported fields without calling Interface on the struct itself.
-func convertSnakeValue(path string, v reflect.Value, depth int, active map[snakeVisit]struct{}) (any, error) {
+func convertSnakeValue(path string, v reflect.Value, depth int, walk *snakeWalk) (any, error) {
 	if depth > maxSnakeDepth {
 		return nil, errSnakeDepth
 	}
@@ -71,12 +83,12 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			if v.Kind() == reflect.Slice {
 				visit.len = v.Len()
 			}
-			if _, ok := active[visit]; ok {
+			if _, ok := walk.active[visit]; ok {
 				return nil, errSnakeCycle
 			}
 			// The same value can appear in sibling fields without forming a cycle.
-			active[visit] = struct{}{}
-			defer delete(active, visit)
+			walk.active[visit] = struct{}{}
+			defer delete(walk.active, visit)
 		}
 	}
 	switch v.Kind() {
@@ -95,7 +107,11 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			return float64(t.UnixMicro()) / 1e6, nil // returns a number of seconds "Unix-way"
 		}
 		if !hasWalkableFields(vt) {
-			if val, ok, err := marshalOpaque(v); ok {
+			val, ok, panicked, err := marshalOpaque(v)
+			if panicked {
+				walk.recoveredPanic = true
+			}
+			if ok {
 				return val, err
 			}
 		}
@@ -118,7 +134,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			}
 			newPath := path + "." + name
 			if fvt.Anonymous {
-				embed, err := convertSnakeValue(newPath, fv, depth+1, active)
+				embed, err := convertSnakeValue(newPath, fv, depth+1, walk)
 				if err != nil {
 					return nil, fmt.Errorf("failed to convert embedded field: %w", err)
 				}
@@ -134,7 +150,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			// Pass the field as is: it stays addressable when its parent is, so
 			// a marshaler with a pointer receiver (big.Int) is found at any
 			// depth, as encoding/json does.
-			val, err := convertSnakeValue(newPath, fv, depth+1, active)
+			val, err := convertSnakeValue(newPath, fv, depth+1, walk)
 			if err != nil {
 				return nil, fmt.Errorf("failed to convert regular struct field with path: %v err: %w", newPath, err)
 			}
@@ -153,7 +169,13 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 		return m, nil
 	case reflect.Array, reflect.Slice:
 		if v.Kind() == reflect.Array {
-			if val, ok, err := marshalOpaque(v); ok {
+			val, ok, panicked, err := marshalOpaque(v)
+			if panicked {
+				// An array cannot embed a nil pointer, so a panicking marshaler
+				// must fail rather than falling back to raw element output.
+				return nil, fmt.Errorf("%w: panic marshaling %v", errOpaqueMarshaler, v.Type())
+			}
+			if ok {
 				return val, err
 			}
 		}
@@ -169,7 +191,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 		}
 		res := []any{}
 		for i := range v.Len() {
-			elem, err := convertSnakeValue(path+".[]", v.Index(i), depth+1, active)
+			elem, err := convertSnakeValue(path+".[]", v.Index(i), depth+1, walk)
 			if err != nil {
 				return nil, fmt.Errorf("failed to convert slice element with path: %v err: %w", path+".[]", err)
 			}
@@ -186,7 +208,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 			if err != nil {
 				return nil, err
 			}
-			elem, err := convertSnakeValue(path+"->", v.MapIndex(k), depth+1, active)
+			elem, err := convertSnakeValue(path+"->", v.MapIndex(k), depth+1, walk)
 			if err != nil {
 				return nil, fmt.Errorf("failed to convert map element with path: %v err: %w", path+"->", err)
 			}
@@ -200,7 +222,7 @@ func convertSnakeValue(path string, v reflect.Value, depth int, active map[snake
 		if v.IsNil() {
 			return nil, nil
 		}
-		return convertSnakeValue(path+"*", v.Elem(), depth+1, active)
+		return convertSnakeValue(path+"*", v.Elem(), depth+1, walk)
 	case reflect.Bool:
 		return v.Bool(), nil
 	case reflect.Float32, reflect.Float64:
@@ -268,42 +290,67 @@ func isOpaque(t reflect.Type) bool {
 	return false
 }
 
+// resolveMarshaler returns the marshaler implementation on v (or &v when v is
+// addressable) without calling Interface() on non-marshaler values. It matches
+// encoding/json precedence by checking json.Marshaler before TextMarshaler.
+func resolveMarshaler(v reflect.Value) (any, bool) {
+	if !v.CanInterface() {
+		return nil, false
+	}
+	vt := v.Type()
+	jsonMarshalerType := reflect.TypeFor[json.Marshaler]()
+	if vt.Implements(jsonMarshalerType) {
+		return v.Interface(), true
+	}
+	if v.CanAddr() && reflect.PointerTo(vt).Implements(jsonMarshalerType) {
+		return v.Addr().Interface(), true
+	}
+	textMarshalerType := reflect.TypeFor[encoding.TextMarshaler]()
+	if vt.Implements(textMarshalerType) {
+		return v.Interface(), true
+	}
+	if v.CanAddr() && reflect.PointerTo(vt).Implements(textMarshalerType) {
+		return v.Addr().Interface(), true
+	}
+	return nil, false
+}
+
 // marshalOpaque encodes a value the field walk cannot represent (a fixed-size
 // array, or a struct without walkable fields) the way encoding/json does, when
 // its type defines json.Marshaler or encoding.TextMarshaler. Examples are
 // uuid.UUID, netip.Addr and *big.Int. It is not applied to other structs:
-// their own MarshalJSON would replace the snake_case keys. ok is false when
-// the value has neither method, or when the method panics, such as one
-// promoted through a nil embedded pointer: this runs on the handler
-// goroutine, so the caller falls back to the field walk instead.
-func marshalOpaque(v reflect.Value) (val any, ok bool, err error) {
+// their own MarshalJSON would replace the snake_case keys.
+//
+// Returns ok=false when the value has neither method or when calling the
+// method panics (panicked=true), such as a marshaler promoted through a nil
+// embedded pointer. Struct callers use panicked to record that fallback must
+// stay disabled while continuing the field walk; array callers fail directly
+// instead of emitting raw elements.
+func marshalOpaque(v reflect.Value) (val any, ok, panicked bool, err error) {
+	m, hasMethod := resolveMarshaler(v)
+	if !hasMethod {
+		return nil, false, false, nil
+	}
 	defer func() {
 		if recover() != nil {
-			val, ok, err = nil, false, nil
+			val, ok, panicked, err = nil, false, true, nil
 		}
 	}()
-	if !v.CanInterface() {
-		return nil, false, nil
-	}
-	m := v
-	if !hasMarshaler(m.Type()) && v.CanAddr() && hasMarshaler(reflect.PointerTo(v.Type())) {
-		m = v.Addr()
-	}
-	switch x := m.Interface().(type) {
+	switch x := m.(type) {
 	case json.Marshaler:
 		b, err := x.MarshalJSON()
 		if err != nil {
-			return nil, true, fmt.Errorf("failed to marshal %v: %w", v.Type(), err)
+			return nil, true, false, fmt.Errorf("%w: failed to marshal %v: %w", errOpaqueMarshaler, v.Type(), err)
 		}
-		return json.RawMessage(b), true, nil
+		return json.RawMessage(b), true, false, nil
 	case encoding.TextMarshaler:
 		b, err := x.MarshalText()
 		if err != nil {
-			return nil, true, fmt.Errorf("failed to marshal %v as text: %w", v.Type(), err)
+			return nil, true, false, fmt.Errorf("%w: failed to marshal %v as text: %w", errOpaqueMarshaler, v.Type(), err)
 		}
-		return string(b), true, nil
+		return string(b), true, false, nil
 	}
-	return nil, false, nil
+	return nil, false, false, nil
 }
 
 // holdsNilContainer reports whether v is an interface holding a nil map or
