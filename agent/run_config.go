@@ -84,11 +84,11 @@ type RunConfig struct {
 	// ExtrasRequestProvider) on the agent's HTTPOptions are kept.
 	//
 	// Nil (the zero value) leaves each request's HTTPOptions as configured on
-	// the agent. ADK copies HTTPOptions, its Headers and ExtraBody maps (the
-	// ExtraBody map is copied and the values inside it are shared), its
-	// RetryOptions struct, and its Timeout pointer before attaching them to a
-	// request, so neither the caller's HTTPOptions nor the agent's is mutated
-	// by request assembly or by BeforeModelCallback.
+	// the agent. ADK copies the HTTP options used by each request, including
+	// nested data in ExtraBody, to isolate edits made by BeforeModelCallback.
+	// ExtraBody values with unexported fields may become json.RawMessage
+	// snapshots. If the options cannot be copied, request processing returns
+	// an error.
 	//
 	// Run does not copy HTTPOptions. ADK reads the struct HTTPOptions points
 	// to, and its nested maps, each time it builds a model request, and it

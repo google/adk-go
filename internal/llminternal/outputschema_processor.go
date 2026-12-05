@@ -45,7 +45,11 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		}
 
 		state := llmAgent.internal()
-		schema := outputSchemaFor(ctx, state)
+		schema, err := outputSchemaFor(ctx, state)
+		if err != nil {
+			yield(nil, fmt.Errorf("clone output schema: %w", err))
+			return
+		}
 		if schema == nil || !needOutputSchemaProcessor(state) {
 			return
 		}

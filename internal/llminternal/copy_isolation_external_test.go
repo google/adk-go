@@ -59,7 +59,11 @@ func checkToolConfigUnchanged(t *testing.T, cfg *genai.GenerateContentConfig) {
 // append to req.Config.Tools.
 func TestGeminiToolLeavesAgentConfigAlone(t *testing.T) {
 	cfg := toolConfig()
-	req := &model.LLMRequest{Model: "gemini-2.5-flash", Config: llminternal.CloneGenerateContentConfig(cfg)}
+	config, err := llminternal.CloneGenerateContentConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &model.LLMRequest{Model: "gemini-2.5-flash", Config: config}
 	if err := (geminitool.GoogleSearch{}).ProcessRequest(nil, req); err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +84,11 @@ func (packedTool) Declaration() *genai.FunctionDeclaration {
 // to the FunctionDeclarations of the first function tool in req.Config.Tools.
 func TestPackToolLeavesAgentConfigAlone(t *testing.T) {
 	cfg := toolConfig()
-	req := &model.LLMRequest{Config: llminternal.CloneGenerateContentConfig(cfg)}
+	config, err := llminternal.CloneGenerateContentConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &model.LLMRequest{Config: config}
 	if err := toolutils.PackTool(req, packedTool{}); err != nil {
 		t.Fatal(err)
 	}
@@ -95,8 +103,12 @@ func TestPackToolLeavesAgentConfigAlone(t *testing.T) {
 // req.Config.Tools[i].FunctionDeclarations in place.
 func TestFunctionCallModifierLeavesAgentConfigAlone(t *testing.T) {
 	cfg := toolConfig()
+	config, err := llminternal.CloneGenerateContentConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	req := &model.LLMRequest{
-		Config: llminternal.CloneGenerateContentConfig(cfg),
+		Config: config,
 		Tools:  map[string]any{"existing": nil},
 	}
 	p := functioncallmodifier.MustNewPlugin(functioncallmodifier.FunctionCallModifierConfig{

@@ -262,7 +262,10 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 
 	var contents []*genai.Content
 	for _, ev := range filtered {
-		content := copyContent(utils.Content(ev))
+		content, err := copyContent(utils.Content(ev))
+		if err != nil {
+			return nil, fmt.Errorf("clone event content: %w", err)
+		}
 		if content == nil {
 			continue
 		}
@@ -1150,32 +1153,41 @@ func cloneEvent(e *session.Event) *session.Event {
 	return newEvent
 }
 
-// copyContent returns the same copy as clone(c): pointers, slices (with the
-// same length and capacity) and maps are fresh, while values held in
-// interface-typed fields, such as the entries of FunctionCall.Args, stay
-// shared. It copies Content and Part field by field and byte slices in one
-// block, and leaves the less common nested types to clone.
-func copyContent(c *genai.Content) *genai.Content {
+// copyContent isolates content using the same depth limit as clone. If a value
+// held in an interface cannot be copied because of unexported fields, it keeps
+// its original Go type and may still share references with the source.
+// Common text and media parts are copied without reflection.
+func copyContent(c *genai.Content) (*genai.Content, error) {
 	if c == nil {
-		return nil
+		return nil, nil
 	}
 	out := *c
 	if c.Parts != nil {
 		out.Parts = make([]*genai.Part, len(c.Parts), cap(c.Parts))
 		for i, p := range c.Parts {
-			out.Parts[i] = copyPart(p)
+			// The content pointer, struct and Parts slice precede each part.
+			part, err := copyPart(p, 3)
+			if err != nil {
+				return nil, err
+			}
+			out.Parts[i] = part
 		}
 	}
-	return &out
+	return &out, nil
 }
 
-func copyPart(p *genai.Part) *genai.Part {
+func copyPart(p *genai.Part, depth int) (*genai.Part, error) {
 	if p == nil {
-		return nil
+		return nil, nil
 	}
-	// Assign every field, then replace each one that refers to memory.
-	// TestCopyPartCoversEveryField fails when genai.Part gains such a field
-	// that is not replaced here.
+	if p.FunctionCall != nil || p.FunctionResponse != nil || p.MediaResolution != nil ||
+		p.CodeExecutionResult != nil || p.ExecutableCode != nil || p.VideoMetadata != nil ||
+		p.ToolCall != nil || p.ToolResponse != nil || p.PartMetadata != nil ||
+		p.AudioTranscription != nil || p.SpeechMetadata != nil {
+		return cloneAtDepth(p, depth, preserveOpaqueValues)
+	}
+	// TestCopyPartCoversEveryField catches reference fields added to genai.Part
+	// that need a copy here or the recursive path above.
 	out := *p
 	out.ThoughtSignature = cloneSlice(p.ThoughtSignature)
 	if p.InlineData != nil {
@@ -1187,30 +1199,7 @@ func copyPart(p *genai.Part) *genai.Part {
 		fd := *p.FileData
 		out.FileData = &fd
 	}
-	if p.FunctionCall != nil {
-		fc := *p.FunctionCall
-		fc.Args = maps.Clone(fc.Args)
-		fc.PartialArgs = clone(fc.PartialArgs)
-		fc.WillContinue = clone(fc.WillContinue)
-		out.FunctionCall = &fc
-	}
-	if p.FunctionResponse != nil {
-		fr := *p.FunctionResponse
-		fr.Response = maps.Clone(fr.Response)
-		fr.Parts = clone(fr.Parts)
-		fr.WillContinue = clone(fr.WillContinue)
-		out.FunctionResponse = &fr
-	}
-	out.MediaResolution = clone(p.MediaResolution)
-	out.CodeExecutionResult = clone(p.CodeExecutionResult)
-	out.ExecutableCode = clone(p.ExecutableCode)
-	out.VideoMetadata = clone(p.VideoMetadata)
-	out.ToolCall = clone(p.ToolCall)
-	out.ToolResponse = clone(p.ToolResponse)
-	out.PartMetadata = maps.Clone(p.PartMetadata)
-	out.AudioTranscription = clone(p.AudioTranscription)
-	out.SpeechMetadata = clone(p.SpeechMetadata)
-	return &out
+	return &out, nil
 }
 
 // cloneSlice copies s into a new slice of the same length and capacity, and

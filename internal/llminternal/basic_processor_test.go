@@ -15,7 +15,11 @@
 package llminternal
 
 import (
+	"encoding/json"
+	"errors"
+	"math/big"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 
@@ -24,9 +28,107 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 )
+
+func TestBasicRequestProcessor_ConfigIsolation(t *testing.T) {
+	newConfig := func() *genai.GenerateContentConfig {
+		return &genai.GenerateContentConfig{
+			ResponseJsonSchema: map[string]any{
+				"properties": map[string]any{"answer": map[string]any{"type": "string"}},
+			},
+			ResponseSchema: &genai.Schema{
+				Default: map[string]any{"answer": "default"},
+				Example: []string{"example"},
+			},
+			Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{
+				Name: "lookup",
+				ParametersJsonSchema: map[string]any{
+					"properties": map[string]any{"query": map[string]any{"type": "string"}},
+				},
+			}}}},
+		}
+	}
+	config := newConfig()
+	base, err := agent.New(agent.Config{Name: "testAgent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &mockLLMAgent{Agent: base, s: &State{GenerateContentConfig: config}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a})
+	requests := []*model.LLMRequest{{}, {}}
+	for _, req := range requests {
+		for _, err := range basicRequestProcessor(ctx, req, &Flow{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !reflect.DeepEqual(req.Config, config) {
+			t.Fatalf("request config = %#v, want %#v", req.Config, config)
+		}
+	}
+	// BeforeModel callbacks can mutate any of these request fields.
+	copied := requests[0].Config
+	copied.ResponseJsonSchema.(map[string]any)["additionalProperties"] = false
+	copied.ResponseJsonSchema.(map[string]any)["properties"].(map[string]any)["answer"].(map[string]any)["type"] = "number"
+	copied.ResponseSchema.Default.(map[string]any)["answer"] = "changed"
+	copied.ResponseSchema.Example.([]string)[0] = "changed"
+	copied.Tools[0].FunctionDeclarations[0].ParametersJsonSchema.(map[string]any)["properties"].(map[string]any)["query"].(map[string]any)["type"] = "number"
+	for name, got := range map[string]*genai.GenerateContentConfig{"agent": config, "other request": requests[1].Config} {
+		if diff := cmp.Diff(newConfig(), got); diff != "" {
+			t.Errorf("%s config mutated (-want +got):\n%s", name, diff)
+		}
+	}
+}
+
+func TestBasicRequestProcessor_JSONSchemaCompatibility(t *testing.T) {
+	schema := map[string]any{"type": "integer", "minimum": big.NewInt(9007199254740993)}
+	base := utils.Must(agent.New(agent.Config{Name: "testAgent"}))
+	a := &mockLLMAgent{Agent: base, s: &State{
+		GenerateContentConfig: &genai.GenerateContentConfig{ResponseJsonSchema: schema},
+	}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a})
+	req := &model.LLMRequest{}
+	for _, err := range basicRequestProcessor(ctx, req, &Flow{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(req.Config.ResponseJsonSchema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Errorf("schema JSON = %s, want %s", got, want)
+	}
+}
+
+func TestBasicRequestProcessor_ConfigCloneError(t *testing.T) {
+	schema := map[string]any{}
+	schema["self"] = schema
+	base := utils.Must(agent.New(agent.Config{Name: "testAgent"}))
+	a := &mockLLMAgent{Agent: base, s: &State{
+		GenerateContentConfig: &genai.GenerateContentConfig{ResponseJsonSchema: schema},
+	}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a})
+	req := &model.LLMRequest{}
+	errorsSeen := 0
+	for ev, err := range basicRequestProcessor(ctx, req, &Flow{}) {
+		if ev != nil || !errors.Is(err, errCloneDepth) {
+			t.Fatalf("processor returned (%v, %v), want depth error", ev, err)
+		}
+		errorsSeen++
+	}
+	if errorsSeen != 1 || req.Config != nil {
+		t.Errorf("processor returned %d errors and config %p, want one error and no config", errorsSeen, req.Config)
+	}
+}
 
 // TestBasicRequestProcessor_OutputSchemaPerMode pins how
 // basicRequestProcessor populates LLMRequest.Config.ResponseSchema /
@@ -320,7 +422,7 @@ func TestBasicProcessor_RunConfigHTTPOptions_NoLeak(t *testing.T) {
 	runCfg := &agent.RunConfig{HTTPOptions: &genai.HTTPOptions{
 		Timeout:      genai.Ptr(2000 * time.Millisecond),
 		RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3), HTTPStatusCodes: []int32{500}},
-		ExtraBody:    map[string]any{"k": "orig"},
+		ExtraBody:    map[string]any{"k": []string{"orig"}},
 	}}
 
 	first := runBasicRequestProcessor(t, state, runCfg)
@@ -328,19 +430,19 @@ func TestBasicProcessor_RunConfigHTTPOptions_NoLeak(t *testing.T) {
 		Timeout:      genai.Ptr(2000 * time.Millisecond),
 		Headers:      http.Header{"Agent-Header": {"agent"}},
 		RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3), HTTPStatusCodes: []int32{500}},
-		ExtraBody:    map[string]any{"k": "orig"},
+		ExtraBody:    map[string]any{"k": []string{"orig"}},
 	}
 	if diff := cmp.Diff(wantFirst, first.Config.HTTPOptions); diff != "" {
 		t.Fatalf("first request HTTPOptions mismatch (-want +got):\n%s", diff)
 	}
 	*first.Config.HTTPOptions.Timeout = 5 * time.Second
 	first.Config.HTTPOptions.RetryOptions.HTTPStatusCodes[0] = 429
-	first.Config.HTTPOptions.ExtraBody["k"] = "changed"
+	first.Config.HTTPOptions.ExtraBody["k"].([]string)[0] = "changed"
 
 	wantRun := &genai.HTTPOptions{
 		Timeout:      genai.Ptr(2000 * time.Millisecond),
 		RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3), HTTPStatusCodes: []int32{500}},
-		ExtraBody:    map[string]any{"k": "orig"},
+		ExtraBody:    map[string]any{"k": []string{"orig"}},
 	}
 	if diff := cmp.Diff(wantRun, runCfg.HTTPOptions); diff != "" {
 		t.Errorf("RunConfig.HTTPOptions changed by writes to the request (-want +got):\n%s", diff)
@@ -360,15 +462,15 @@ func TestBasicProcessor_RunConfigHTTPOptions_NoLeak(t *testing.T) {
 }
 
 // TestBasicProcessor_RunConfigHTTPOptions_NoLeakWhenAgentHasNone pins that
-// when the agent sets no HTTPOptions, writes into the request's Timeout and
-// Headers, as a BeforeModelCallback can make, do not reach the caller's
-// RunConfig.
+// when the agent sets no HTTPOptions, writes into the request's options
+// do not reach the caller's RunConfig.
 func TestBasicProcessor_RunConfigHTTPOptions_NoLeakWhenAgentHasNone(t *testing.T) {
 	t.Parallel()
 
 	runCfg := &agent.RunConfig{HTTPOptions: &genai.HTTPOptions{
-		Timeout: genai.Ptr(2000 * time.Millisecond),
-		Headers: http.Header{"X-Run": {"run"}},
+		Timeout:   genai.Ptr(2000 * time.Millisecond),
+		Headers:   http.Header{"X-Run": {"run"}},
+		ExtraBody: map[string]any{"k": []string{"orig"}},
 	}}
 
 	got := runBasicRequestProcessor(t, &State{}, runCfg).Config.HTTPOptions
@@ -377,13 +479,53 @@ func TestBasicProcessor_RunConfigHTTPOptions_NoLeakWhenAgentHasNone(t *testing.T
 	}
 	*got.Timeout = 5 * time.Second
 	got.Headers.Set("X-Callback", "cb")
+	got.ExtraBody["k"].([]string)[0] = "changed"
 
 	want := &genai.HTTPOptions{
-		Timeout: genai.Ptr(2000 * time.Millisecond),
-		Headers: http.Header{"X-Run": {"run"}},
+		Timeout:   genai.Ptr(2000 * time.Millisecond),
+		Headers:   http.Header{"X-Run": {"run"}},
+		ExtraBody: map[string]any{"k": []string{"orig"}},
 	}
 	if diff := cmp.Diff(want, runCfg.HTTPOptions); diff != "" {
 		t.Errorf("RunConfig.HTTPOptions changed by writes to the request (-want +got):\n%s", diff)
+	}
+}
+
+func TestBasicProcessor_RunConfigHTTPOptions_CloneError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options *genai.HTTPOptions
+	}{
+		{name: "no agent options"},
+		{name: "with agent options", options: &genai.HTTPOptions{Headers: http.Header{"X-Agent": {"agent"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := map[string]any{}
+			body["self"] = body
+			labels := map[string]string{"run": "test"}
+			base, err := agent.New(agent.Config{Name: "test_agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:     &mockLLMAgent{Agent: base, s: &State{GenerateContentConfig: &genai.GenerateContentConfig{HTTPOptions: tc.options}}},
+				RunConfig: &agent.RunConfig{HTTPOptions: &genai.HTTPOptions{ExtraBody: body}, Labels: &labels},
+			})
+			req := &model.LLMRequest{}
+			errorsSeen := 0
+			for ev, err := range basicRequestProcessor(ctx, req, &Flow{}) {
+				if ev != nil || !errors.Is(err, errCloneDepth) {
+					t.Fatalf("want only a clone depth error, got %v", err)
+				}
+				errorsSeen++
+			}
+			if errorsSeen != 1 {
+				t.Fatalf("got %d clone errors, want one", errorsSeen)
+			}
+			if req.Config.Labels != nil {
+				t.Error("processor merged run labels after the HTTP options copy failed")
+			}
+		})
 	}
 }
 
@@ -473,11 +615,14 @@ func (*timeoutOnlyLLM) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOption
 func TestBasicProcessor_RunConfigHTTPOptions_FilteredForModel(t *testing.T) {
 	t.Parallel()
 
+	// The model drops ExtraBody, so a cycle in it must not cause a copy error.
+	body := map[string]any{}
+	body["self"] = body
 	runHTTP := &genai.HTTPOptions{
 		Timeout:      genai.Ptr(2000 * time.Millisecond),
 		Headers:      http.Header{"X-Run": {"run"}},
 		RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3)},
-		ExtraBody:    map[string]any{"k": "v"},
+		ExtraBody:    body,
 	}
 	tests := []struct {
 		name     string

@@ -29,14 +29,11 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
-// timeValueType is time.Time, named here rather than taken from deepCopy's
-// timeType, so that the harness does not depend on the code it checks.
 var timeValueType = reflect.TypeFor[time.Time]()
 
 // referenceClone and referenceDeepCopy are the allocate-per-value reflective
-// copy that deepCopy and copyContent replace, kept as the oracle for the
-// equivalence tests below. Like deepCopy, it copies a time.Time by value;
-// TestCloneTime checks that rule on its own.
+// copy that deepCopy and copyContent replace. The reference descends through
+// interfaces and arrays and copies time.Time by value.
 func referenceClone[M any](src M) M {
 	val := reflect.ValueOf(src)
 	if val.Kind() == reflect.Pointer && val.IsNil() {
@@ -71,11 +68,20 @@ func referenceDeepCopy(src, dst reflect.Value) {
 			referenceDeepCopy(src.Field(i), fieldCopy)
 			dst.Field(i).Set(fieldCopy)
 		}
-	case reflect.Slice:
+	case reflect.Interface:
 		if src.IsNil() {
 			return
 		}
-		dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Cap()))
+		value := reflect.New(src.Elem().Type()).Elem()
+		referenceDeepCopy(src.Elem(), value)
+		dst.Set(value)
+	case reflect.Array, reflect.Slice:
+		if src.Kind() == reflect.Slice {
+			if src.IsNil() {
+				return
+			}
+			dst.Set(reflect.MakeSlice(src.Type(), src.Len(), src.Cap()))
+		}
 		for i := range src.Len() {
 			elemCopy := reflect.New(src.Index(i).Type()).Elem()
 			referenceDeepCopy(src.Index(i), elemCopy)
@@ -201,7 +207,7 @@ func (f *filler) fill(v reflect.Value) bool {
 	return true
 }
 
-// copyPanics reports whether the copy panics on a value of type t: whether t
+// copyPanics reports whether the reference copier panics on a value of type t: whether t
 // holds, itself or in a struct-typed field at any depth, a struct with an
 // unexported field other than time.Time.
 func copyPanics(t reflect.Type) bool {
@@ -493,19 +499,12 @@ func (c *copyChecker) check(path string, src, ref, got reflect.Value) {
 			c.check(fmt.Sprintf("%s[%v]", path, k), src.MapIndex(k), rv, gv)
 		}
 	case reflect.Interface:
-		// The reference assigns interface values, so what they hold is
-		// shared with the source.
 		s, r, g := src.Elem(), ref.Elem(), got.Elem()
 		if r.Type() != g.Type() {
 			c.errorf(path, "holds %v, want %v", g.Type(), r.Type())
 			return
 		}
-		if !c.valuesOnly && sameRef(s, r) != sameRef(s, g) {
-			c.errorf(path, "shares the held value with the source = %v, want %v", sameRef(s, g), sameRef(s, r))
-		}
-		if !reflect.DeepEqual(r.Interface(), g.Interface()) {
-			c.errorf(path, "holds %#v, want %#v", g.Interface(), r.Interface())
-		}
+		c.check(path, s, r, g)
 	case reflect.Func:
 		if ref.Pointer() != got.Pointer() {
 			c.errorf(path, "func differs")
@@ -525,8 +524,7 @@ func (c *copyChecker) check(path string, src, ref, got reflect.Value) {
 	}
 }
 
-// mutate changes every value reachable from v, other than map keys, without
-// going through interfaces, which both copies share with the source by design.
+// mutate changes every value reachable from v, other than map keys.
 func mutate(v reflect.Value) {
 	switch v.Kind() {
 	case reflect.Bool:
@@ -539,6 +537,13 @@ func mutate(v reflect.Value) {
 		v.SetFloat(v.Float() + 1)
 	case reflect.String:
 		v.SetString(v.String() + "!")
+	case reflect.Interface:
+		if !v.IsNil() {
+			e := reflect.New(v.Elem().Type()).Elem()
+			e.Set(v.Elem())
+			mutate(e)
+			v.Set(e)
+		}
 	case reflect.Pointer:
 		if !v.IsNil() {
 			mutate(v.Elem())
@@ -558,12 +563,8 @@ func mutate(v reflect.Value) {
 		for _, k := range v.MapKeys() {
 			e := reflect.New(v.Type().Elem()).Elem()
 			e.Set(v.MapIndex(k))
-			if e.Kind() == reflect.Pointer {
-				mutate(e) // the value is the copy's own pointer
-			} else if e.Kind() != reflect.Interface {
-				mutate(e)
-				v.SetMapIndex(k, e)
-			}
+			mutate(e)
+			v.SetMapIndex(k, e)
 		}
 		k := reflect.New(v.Type().Key()).Elem()
 		if k.Kind() == reflect.String {
@@ -584,10 +585,13 @@ func mutate(v reflect.Value) {
 
 // checkCopy compares copyFn(src) with referenceClone(src), then checks that
 // mutating the copy leaves src as it was and the other way round.
-func checkCopy[T any](t *testing.T, src *T, copyFn func(*T) *T) {
+func checkCopy[T any](t *testing.T, src *T, copyFn func(*T) (*T, error)) {
 	t.Helper()
 	ref := referenceClone(src)
-	got := copyFn(src)
+	got, err := copyFn(src)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if (got == nil) != (src == nil) || (got != nil && got == src) {
 		t.Fatalf("copy(%p) = %p", src, got)
 	}
@@ -649,10 +653,18 @@ func TestCopyPartCoversEveryField(t *testing.T) {
 		copy func(v reflect.Value) reflect.Value
 	}{
 		{reflect.TypeFor[genai.Part](), func(v reflect.Value) reflect.Value {
-			return reflect.ValueOf(copyPart(v.Interface().(*genai.Part)))
+			got, err := copyPart(v.Interface().(*genai.Part), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return reflect.ValueOf(got)
 		}},
 		{reflect.TypeFor[genai.Content](), func(v reflect.Value) reflect.Value {
-			return reflect.ValueOf(copyContent(v.Interface().(*genai.Content)))
+			got, err := copyContent(v.Interface().(*genai.Content))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return reflect.ValueOf(got)
 		}},
 	} {
 		for i := range tc.typ.NumField() {
@@ -673,8 +685,8 @@ func TestCopyPartCoversEveryField(t *testing.T) {
 }
 
 func TestCopyPartNil(t *testing.T) {
-	if got := copyPart(nil); got != nil {
-		t.Errorf("copyPart(nil) = %v, want nil", got)
+	if got, err := copyPart(nil, 0); got != nil || err != nil {
+		t.Errorf("copyPart(nil) = (%v, %v), want (nil, nil)", got, err)
 	}
 }
 
@@ -745,24 +757,20 @@ func newConfigRequester(t *testing.T, cfg *genai.GenerateContentConfig) func() *
 	}
 }
 
-// TestClonePanicsLikeReference pins that clone still panics, with the same
-// message as the reference, on a struct with unexported fields other than
-// time.Time. No genai config holds one, so the struct is made up.
-func TestClonePanicsLikeReference(t *testing.T) {
-	type withUnexported struct {
-		When time.Time
-		note string
+func TestCloneGenerateContentConfigPreservesTimeRange(t *testing.T) {
+	cfg := &genai.GenerateContentConfig{Tools: []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{
+		TimeRangeFilter: &genai.Interval{StartTime: time.Unix(0, 0), EndTime: time.Unix(60, 0)},
+	}}}}
+	got, err := CloneGenerateContentConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
 	}
-	src := &struct{ Inner *withUnexported }{Inner: &withUnexported{When: time.Unix(60, 0), note: "x"}}
-	recovered := func(f func()) (r any) {
-		defer func() { r = recover() }()
-		f()
-		return nil
+	if !reflect.DeepEqual(got, cfg) {
+		t.Fatal("cloning changed the time range")
 	}
-	want := recovered(func() { referenceClone(src) })
-	got := recovered(func() { clone(src) })
-	if want == nil || got != want {
-		t.Errorf("clone panicked with %v, want %v", got, want)
+	got.Tools[0].GoogleSearch.TimeRangeFilter.StartTime = time.Unix(120, 0)
+	if !cfg.Tools[0].GoogleSearch.TimeRangeFilter.StartTime.Equal(time.Unix(0, 0)) {
+		t.Fatal("changing the cloned time range changed the original")
 	}
 }
 
@@ -780,6 +788,7 @@ func TestCloneMatchesReferenceOnOtherKinds(t *testing.T) {
 		Slices  [][]byte
 		Maps    []map[string]*int
 		Keys    map[*int]string
+		Values  map[string]*int
 		Array   [2]*int
 	}
 	src := &kinds{
@@ -787,10 +796,12 @@ func TestCloneMatchesReferenceOnOtherKinds(t *testing.T) {
 		Slices:  [][]byte{[]byte("b"), nil},
 		Maps:    []map[string]*int{{"k": new(2)}, nil},
 		Keys:    map[*int]string{nil: "nil"},
+		Values:  map[string]*int{"nil": nil},
 		Array:   [2]*int{new(3), nil},
 	}
 	for i := range 10 {
 		src.Keys[new(i)] = fmt.Sprint(i)
+		src.Values[fmt.Sprint(i)] = new(i)
 	}
 	// Both copies give pointer keys fresh targets, so diffCopies cannot look
 	// them up by the source key; keyed compares them by what they point to.
@@ -809,7 +820,7 @@ func TestCloneMatchesReferenceOnOtherKinds(t *testing.T) {
 		return out
 	}
 	for range 20 {
-		ref, got := referenceClone(src), clone(src)
+		ref, got := referenceClone(src), mustClone(t, src)
 		if diff := cmp.Diff(keyed(ref.Keys), keyed(got.Keys)); diff != "" {
 			t.Fatalf("copy of Keys differs from the reference copy (-want +got):\n%s", diff)
 		}
