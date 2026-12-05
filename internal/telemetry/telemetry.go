@@ -294,6 +294,10 @@ type TraceToolResultParams struct {
 	Description   string
 	ResponseEvent *session.Event
 	Error         error
+	// ErrorType overrides the error.type recorded for Error. It is for errors
+	// whose Go type is not a stable identifier, such as a sentinel. Empty uses
+	// the type of Error.
+	ErrorType string
 }
 
 // TraceToolResult records the tool execution events.
@@ -304,6 +308,9 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 		return
 	}
 	RecordError(span, params.Error)
+	if !useLegacySchema() && params.Error != nil && params.ErrorType != "" {
+		span.SetAttributes(semconv.ErrorTypeKey.String(params.ErrorType))
+	}
 
 	attributes := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(executeToolName),
