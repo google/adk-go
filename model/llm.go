@@ -109,6 +109,8 @@ type LLMRequest struct {
 	PreviousPromptTokenCount int32
 }
 
+// BEGIN_GENERATED_CODE: LLMResponse
+
 // LLMResponse is the raw LLM response.
 // It provides the first candidate response from the model if available.
 type LLMResponse struct {
@@ -147,6 +149,8 @@ type LLMResponse struct {
 	// responses carry it, not partial streaming chunks.
 	CacheMetadata *CacheMetadata `json:"cacheMetadata,omitempty"`
 }
+
+// END_GENERATED_CODE: LLMResponse
 
 // FunctionCalls returns an iterator over the FunctionCall of each part of
 // r.Content that has one, in part order. Nil entries in r.Content.Parts are

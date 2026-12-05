@@ -185,6 +185,39 @@ func TestCloneNilInterfaces(t *testing.T) {
 	}
 }
 
+func TestCloneTime(t *testing.T) {
+	type withTimes struct {
+		T  time.Time
+		P  *time.Time
+		Sl []time.Time
+		M  map[string]time.Time
+	}
+	// time.Now carries a monotonic reading, and FixedZone a location: both
+	// live in unexported fields that a copy by value keeps.
+	now := time.Now()
+	zoned := time.Date(2026, time.November, 1, 9, 30, 0, 0, time.FixedZone("test", 2*3600))
+	original := &withTimes{
+		T:  now,
+		P:  &zoned,
+		Sl: []time.Time{now, zoned},
+		M:  map[string]time.Time{"k": zoned},
+	}
+
+	cloned := mustClone(t, original)
+
+	if !reflect.DeepEqual(original, cloned) {
+		t.Fatalf("clone() = %+v, want %+v", cloned, original)
+	}
+	if cloned.P == original.P {
+		t.Error("clone() shares the *time.Time with the original")
+	}
+	cloned.Sl[0] = zoned
+	cloned.M["k"] = now
+	if !original.Sl[0].Equal(now) || !original.M["k"].Equal(zoned) {
+		t.Error("writes to the clone's slice or map reached the original")
+	}
+}
+
 func TestCloneUnexported(t *testing.T) {
 	type testStructUnexported struct {
 		s string

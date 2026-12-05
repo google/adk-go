@@ -5168,7 +5168,7 @@ func TestNewBigQueryAgentAnalyticsPluginWithConfig_BQClientLifecycle(t *testing.
 }
 
 type callbackTestLLM struct {
-	model.LLM // embedded so standalone GOWORK=off tests compile against v2.8.0
+	model.LLM // embedded so test doubles satisfy new model.LLM methods
 	name      string
 	gen       func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error]
 }
