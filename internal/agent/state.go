@@ -28,7 +28,8 @@ type State struct {
 	// OnBeforeAgentCallbackEvent, if set, is called with the event produced by
 	// the before-agent callbacks, before it is yielded. It lets an agent type
 	// give a short-circuit response the same handling as one from its own run.
-	OnBeforeAgentCallbackEvent func(*session.Event)
+	// A returned error is surfaced in place of the event's own error.
+	OnBeforeAgentCallbackEvent func(*session.Event) error
 }
 
 type Type string

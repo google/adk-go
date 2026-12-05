@@ -193,7 +193,10 @@ func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
 
 		event, err := runBeforeAgentCallbacks(nodeCtx)
 		if event != nil && a.OnBeforeAgentCallbackEvent != nil {
-			a.OnBeforeAgentCallbackEvent(event)
+			if saveErr := a.OnBeforeAgentCallbackEvent(event); saveErr != nil {
+				event = nil
+				err = saveErr
+			}
 		}
 		if event != nil || err != nil {
 			if err != nil {
