@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	"google.golang.org/adk/v2/agent"
 )
@@ -37,7 +38,8 @@ const (
 // A positive value is used as given. A negative value means no limit and is
 // passed through. Zero, which is what a caller gets from an empty struct
 // literal, resolves to the environment override if it parses as an integer,
-// and to DefaultMaxLLMCalls otherwise. An override that does not parse is
+// and to DefaultMaxLLMCalls otherwise. Surrounding whitespace in the override
+// is ignored, as Python's int() ignores it. An override that does not parse is
 // ignored silently.
 func ResolveMaxLLMCalls(v int) int {
 	if v != 0 {
@@ -47,7 +49,7 @@ func ResolveMaxLLMCalls(v int) int {
 	if !ok {
 		return DefaultMaxLLMCalls
 	}
-	n, err := strconv.Atoi(raw)
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
 		return DefaultMaxLLMCalls
 	}
