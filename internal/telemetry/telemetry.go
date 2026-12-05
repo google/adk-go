@@ -45,6 +45,11 @@ const (
 
 	executeToolName = "execute_tool"
 	mergeToolName   = "(merged tools)"
+
+	// emptyToolContent replaces legacy tool arguments and results when content
+	// capture on spans is off. The keys stay because the web UI reads them, as
+	// in adk-python.
+	emptyToolContent = "{}"
 )
 
 var (
@@ -280,7 +285,11 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	}
 	legacy := useLegacySchema()
 	if legacy {
-		attrs = append(attrs, gcpVertexAgentToolCallArgsName.String(safeSerialize(params.Args)))
+		args := emptyToolContent
+		if captureContentOnSpans() {
+			args = safeSerialize(params.Args)
+		}
+		attrs = append(attrs, gcpVertexAgentToolCallArgsName.String(args))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("execute_tool %s", toolName), trace.WithAttributes(attrs...))
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
@@ -331,13 +340,17 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 		return
 	}
 
+	capture := captureContentOnSpans()
 	toolCallID := "<not specified>"
-	toolResponse := "<not specified>"
+	toolResponse := emptyToolContent
+	if capture {
+		toolResponse = "<not specified>"
+	}
 	if functionResponse != nil {
 		if functionResponse.ID != "" {
 			toolCallID = functionResponse.ID
 		}
-		if functionResponse.Response != nil {
+		if capture && functionResponse.Response != nil {
 			toolResponse = safeSerialize(functionResponse.Response)
 		}
 	}
@@ -426,9 +439,13 @@ func TraceMergedToolCallsResult(span trace.Span, fnResponseEvent *session.Event,
 		semconv.GenAIToolDescriptionKey.String(mergeToolName),
 	}
 	if useLegacySchema() {
+		toolResponse := emptyToolContent
+		if captureContentOnSpans() {
+			toolResponse = safeSerialize(fnResponseEvent)
+		}
 		attributes = append(attributes,
 			gcpVertexAgentToolCallArgsName.String("N/A"),
-			gcpVertexAgentToolResponseName.String(safeSerialize(fnResponseEvent)))
+			gcpVertexAgentToolResponseName.String(toolResponse))
 	}
 	if fnResponseEvent != nil {
 		attributes = append(attributes, gcpVertexAgentEventID.String(fnResponseEvent.ID))

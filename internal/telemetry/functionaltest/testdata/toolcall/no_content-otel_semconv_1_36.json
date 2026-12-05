@@ -70,14 +70,10 @@
             "attributes": {
               "gcp.vertex.agent.event_id": "PRESENT",
               "gcp.vertex.agent.tool_call_args": {
-                "JSON_STRING": {
-                  "arg1": "val1"
-                }
+                "JSON_STRING": {}
               },
               "gcp.vertex.agent.tool_response": {
-                "JSON_STRING": {
-                  "result": "processed val1"
-                }
+                "JSON_STRING": {}
               },
               "gen_ai.operation.name": "execute_tool",
               "gen_ai.tool.call.id": "PRESENT",
