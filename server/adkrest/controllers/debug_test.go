@@ -875,3 +875,94 @@ func TestEventGraphHandlerToleratesNilParts(t *testing.T) {
 		})
 	}
 }
+
+// TestEventGraphHandlerEdgeDirection pins the direction of the highlighted
+// agent-tool edge: a function call points from the calling agent to the tool,
+// and a function response points from the tool back to the agent, as in
+// adk-python's get_event_graph.
+func TestEventGraphHandlerEdgeDirection(t *testing.T) {
+	const (
+		appName   = "test-app"
+		userID    = "test-user"
+		sessionID = "test-session"
+		eventID   = "test-event"
+	)
+
+	lookupTool, err := functiontool.New(functiontool.Config{
+		Name:        "lookup",
+		Description: "a lookup tool",
+	}, func(ctx agent.Context, in struct{}) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	if err != nil {
+		t.Fatalf("create tool: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		part     *genai.Part
+		wantBack bool
+	}{
+		{"call", &genai.Part{FunctionCall: &genai.FunctionCall{Name: "lookup"}}, false},
+		{"response", &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "lookup"}}, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rootAgent, err := llmagent.New(llmagent.Config{
+				Name:        appName,
+				Description: "graph test agent",
+				Tools:       []tool.Tool{lookupTool},
+			})
+			if err != nil {
+				t.Fatalf("create agent: %v", err)
+			}
+			event := &session.Event{ID: eventID, Author: appName}
+			event.LLMResponse.Content = &genai.Content{Parts: []*genai.Part{tc.part}}
+			key := fakes.SessionKey{AppName: appName, UserID: userID, SessionID: sessionID}
+			sessionService := &fakes.FakeSessionService{
+				Sessions: map[fakes.SessionKey]fakes.TestSession{
+					key: {
+						Id:            key,
+						SessionState:  fakes.TestState{},
+						SessionEvents: fakes.TestEvents{event},
+						UpdatedAt:     time.Now(),
+					},
+				},
+			}
+
+			apiController := controllers.NewDebugAPIController(sessionService, agent.NewSingleLoader(rootAgent), nil)
+			req := httptest.NewRequest(http.MethodGet, "/events/"+eventID+"/graph", nil)
+			req = mux.SetURLVars(req, map[string]string{
+				"app_name":   appName,
+				"user_id":    userID,
+				"session_id": sessionID,
+				"event_id":   eventID,
+			})
+			rr := httptest.NewRecorder()
+
+			apiController.EventGraphHandler(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body %q)", rr.Code, http.StatusOK, rr.Body.String())
+			}
+			var resp struct {
+				DotSrc string `json:"dotSrc"`
+			}
+			if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			var edge string
+			for line := range strings.Lines(resp.DotSrc) {
+				if strings.Contains(line, "->") && strings.Contains(line, "lookup") {
+					edge = line
+				}
+			}
+			if edge == "" {
+				t.Fatalf("no edge to lookup in dot:\n%s", resp.DotSrc)
+			}
+			if gotBack := strings.Contains(edge, "dir=back"); gotBack != tc.wantBack {
+				t.Errorf("edge %q: dir=back is %v, want %v", strings.TrimSpace(edge), gotBack, tc.wantBack)
+			}
+		})
+	}
+}
