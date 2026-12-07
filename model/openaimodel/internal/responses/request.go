@@ -38,7 +38,11 @@ func buildParams(modelName string, req *model.LLMRequest) (oairesponses.Response
 	if req == nil {
 		return oairesponses.ResponseNewParams{}, shared.ErrRequestNil
 	}
-
+	if n := len(req.Contents); n > 0 {
+		if last := req.Contents[n-1]; last != nil && last.Role != genai.RoleUser {
+			req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", genai.RoleUser))
+		}
+	}
 	params := oairesponses.ResponseNewParams{
 		Model: modelName,
 	}

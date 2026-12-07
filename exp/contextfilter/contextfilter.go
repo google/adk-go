@@ -70,15 +70,15 @@ type Config struct {
 
 // New returns a plugin whose BeforeModelCallback filters the request's
 // contents as cfg describes and lets the model call proceed. It returns an
-// error if cfg.RemoveAmount is less than 1.
+// error if cfg.RemoveAmount is less than 0.
 //
 // If filtering fails, for example because CustomFilter returns an error, the
 // request's contents are left exactly as they were and the run continues.
 // adk-python logs such a failure; this plugin drops it, since ADK has no
 // logger for library code.
 func New(cfg Config) (*plugin.Plugin, error) {
-	if cfg.RemoveAmount < 1 {
-		return nil, errors.New("remove_amount must be at least 1")
+	if cfg.RemoveAmount < 0 {
+		return nil, errors.New("remove_amount must be at least 0")
 	}
 	name := cfg.Name
 	if name == "" {
@@ -104,7 +104,7 @@ func filter(cfg Config, contents []*genai.Content) ([]*genai.Content, error) {
 		}
 	}
 	if cfg.CustomFilter != nil {
-		return cfg.CustomFilter(contents)
+		return cfg.CustomFilter(slices.Clone(contents))
 	}
 	return contents, nil
 }
