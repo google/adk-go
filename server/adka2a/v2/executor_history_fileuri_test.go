@@ -38,6 +38,8 @@ import (
 type a2aConversation struct {
 	svc       session.Service
 	contextID string
+	// backend is the backend the model reports.
+	backend genai.Backend
 }
 
 func newA2AConversation() *a2aConversation {
@@ -77,7 +79,7 @@ func (c *a2aConversation) turn(t *testing.T, config ExecutorConfig, parts ...*a2
 // turnContext is turn with the request's context ctx.
 func (c *a2aConversation) turnContext(t *testing.T, ctx context.Context, config ExecutorConfig, parts ...*a2a.Part) []string {
 	t.Helper()
-	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
+	llm := &testutil.MockModel{Backend: c.backend, Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
 	if err != nil {
 		t.Fatal(err)
@@ -346,7 +348,7 @@ func newCallerFiles(policy *fileuri.Policy, uris ...string) *callerFiles {
 	return c
 }
 
-func TestCallerFiles_AdmitsURIOnlyIfEveryRequestIs(t *testing.T) {
+func TestCallerFiles_DeniesURIIfAnyRequestIs(t *testing.T) {
 	const uri = "gs://uploads/f"
 	c := &callerFiles{
 		policy: fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" }),
@@ -355,7 +357,25 @@ func TestCallerFiles_AdmitsURIOnlyIfEveryRequestIs(t *testing.T) {
 			{URI: uri, MIMEType: "image/png", Name: "b.png"},
 		}},
 	}
-	if c.admitsURI(t.Context(), uri) {
-		t.Error("admitsURI() = true for a URI the caller also sent under a denied name")
+	want := fileuriinternal.Request{URI: uri, MIMEType: "image/png", Name: "b.png"}
+	if got, ok := c.denied(t.Context(), uri); !ok || got != want {
+		t.Errorf("denied() = %+v, %v, want %+v, true: the caller also sent the URI under a denied name", got, ok, want)
+	}
+}
+
+func TestExecutor_HistoryPlaceholderNamesStoredFile(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	// The Gemini API request processor clears FileData.DisplayName in the
+	// model request.
+	for _, backend := range []genai.Backend{genai.BackendUnspecified, genai.BackendGeminiAPI} {
+		conv := newA2AConversation()
+		conv.backend = backend
+		ev := storedEvent("user", nil, "gs://victim-bucket/report.pdf")
+		ev.Content.Parts[1].FileData.DisplayName = "report.pdf"
+		conv.store(t, ev)
+		want := []string{`[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]`}
+		if diff := cmp.Diff(want, conv.turn(t, ExecutorConfig{})); diff != "" {
+			t.Errorf("backend %v: model request (-want +got):\n%s", backend, diff)
+		}
 	}
 }

@@ -54,16 +54,16 @@ func (c *callerFiles) holds(uri string) bool {
 	return ok
 }
 
-// admitsURI reports whether the policy admits every file request the caller
-// sent with uri, asking it in ctx. A URI sent twice with different names is
-// denied if either request is.
-func (c *callerFiles) admitsURI(ctx context.Context, uri string) bool {
+// denied returns the first file request the caller sent with uri that the
+// policy denies, asking it in ctx. A URI sent twice with different names is
+// denied if either request is. A URI the caller did not send is not denied.
+func (c *callerFiles) denied(ctx context.Context, uri string) (fileuriinternal.Request, bool) {
 	for _, req := range c.byURI[uri] {
 		if !fileuriinternal.Admit(ctx, c.policy, req) {
-			return false
+			return req, true
 		}
 	}
-	return true
+	return fileuriinternal.Request{}, false
 }
 
 // newExecutorPlugin creates the executor's plugin. When checkHistory is set,
@@ -133,8 +133,16 @@ func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, c *callerF
 // sources in the same function response are kept. Denials are not logged: the
 // caller's message was checked, and logged, when it arrived.
 func checkCallerFiles(ctx context.Context, c *callerFiles, p *genai.Part) *genai.Part {
+	if fd := p.FileData; fd != nil {
+		if req, ok := c.denied(ctx, fd.FileURI); ok {
+			// A request processor may have cleared the name in the model
+			// request, so name the file as the caller sent it.
+			return fileuriinternal.Placeholder(req.Name, req.MIMEType)
+		}
+	}
 	return fileuriinternal.Filter(p, func(req fileuriinternal.Request) bool {
-		return !c.holds(req.URI) || c.admitsURI(ctx, req.URI)
+		_, denied := c.denied(ctx, req.URI)
+		return !denied
 	}, nil)
 }
 
