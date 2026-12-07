@@ -62,49 +62,34 @@
 //
 // # Cross-Runtime Compatibility
 //
-// An event's "event_data" field holds the event with snake_case field names
-// and timestamps as float epoch seconds, the shape adk-python dumps. Keys
-// inside user data, such as state deltas, function and tool call arguments and
-// responses, part metadata, and requested auth configs, are kept as written.
+// An event's "event_data" field holds the event as the JSON string adk-python
+// 2.14.0 and later store (event.model_dump_json(exclude_none=True)): snake_case
+// field names and timestamps as float epoch seconds. Keys inside user data,
+// such as state deltas, function and tool call arguments and responses, part
+// metadata, and requested auth configs, are kept as written. As one string
+// field, an event is not subject to Firestore's limits on map fields, such as
+// an array directly inside another array or the number of index entries.
 // [session.Service.AppendEvent] refuses an event that would not decode from
 // what it stores, such as one whose requested auth config does not decode as a
 // [google.golang.org/adk/v2/tool/toolauth.Config], rather than store an event
-// that makes the session fail to load.
-//
-// The service stores "event_data" as a native map, the format adk-python
-// releases through 2.13.0 write and read. Firestore rejects some maps: one
-// with an empty key or a reserved one such as "__type__", one nested more
-// than 20 levels deep, one over the size limit once each number counts 8
-// bytes, or one with more than about 20,000 indexed values. Firestore
-// indexes every value of a map and every element of an array, but not the
-// fields of a map inside an array, so a large state delta can pass that
-// limit and a tool response, which sits in the content's parts array,
-// cannot. The Firestore emulator and some databases also reject an array
-// directly inside another array, such as a tool response
-// {"rows": [["a", 1]]}. The service stores an event in any of these shapes
-// as a JSON string instead, the format adk-python's main branch writes for
-// every event, with some margin below the limits. Firestore has further
-// limits the service does not predict, such as the size of one index entry,
-// so [session.Service.AppendEvent] also appends the event as a string when
-// Firestore rejects it as a map. On read, the service accepts both formats,
+// that makes the session fail to load. On read, the service also accepts
 // camelCase field names, and bytes that adk-python wrote in URL-safe base64,
 // such as thought signatures and inline data.
 //
-// In practice, for an application that moves between adk-python and ADK Go
-// on one database:
+// In practice, for an application that moves between adk-python 2.14.0 or
+// later and ADK Go on one database:
 //
-//   - ADK Go loads sessions written by any adk-python release or by its main
-//     branch. Event fields that [session.Event] does not define, such as
+//   - Each runtime loads the sessions the other writes. adk-python 2.13.0
+//     and earlier read no event stored as a string, so they fail to load a
+//     session that ADK Go or adk-python 2.14.0 or later has appended to.
+//     ADK Go reads no event those releases stored as a map, so a session
+//     holding one fails to load.
+//   - Event fields that [session.Event] does not define, such as
 //     adk-python's actions.route, agent_state, end_of_agent and
 //     rewind_before_invocation_id, are not read. A session whose state holds
 //     NaN or Infinity, which adk-python writes as JSON that [encoding/json]
-//     does not parse, fails to load.
-//   - adk-python releases through 2.13.0 read sessions written by ADK Go,
-//     except a session holding an event stored as a string: adk-python reads
-//     a session's events in one pass, so that one event makes the whole
-//     session fail to load. Those releases cannot store such an event
-//     themselves, so only sessions created or continued by ADK Go have them.
-//     A release of adk-python that reads strings loads these sessions too.
+//     does not parse, fails to load, and [session.Service.List] leaves it
+//     out.
 //   - adk-python loads events without the fields only ADK Go defines, such as
 //     [session.EventCompaction.ExcludedEvents]. Its EventActions and
 //     EventCompaction reject fields they do not define, though, so a field
@@ -119,11 +104,8 @@
 // The Firestore emulator and some databases reject an array directly inside
 // another array. In the app and user state documents, each such inner array
 // is stored as {"_adk_list": [...]} and a one-key map in an array whose key
-// is "_adk_list" or "_adk_dict" as {"_adk_dict": {...}}, as adk-python's main
-// branch does, and both are unwrapped on read. adk-python releases through 2.13.0 neither
-// write nor unwrap these, and cannot store such state themselves, so they
-// return app or user state that ADK Go wrote with a nested array in its
-// wrapped form.
+// is "_adk_list" or "_adk_dict" as {"_adk_dict": {...}}, as adk-python 2.14.0
+// and later do, and both are unwrapped on read.
 //
 // # Concurrency and Consistency
 //
@@ -155,13 +137,15 @@
 // document, and operators can query for session documents with
 // status == "DELETING" to sweep incomplete deletions.
 //
-// [session.Service.Get] orders events by "timestamp" ascending on the server
-// and tie-breaks equal timestamps in memory by the event's session revision and
-// document ID before applying [session.GetRequest.NumRecentEvents], so the tail
-// window reflects insertion order even when multiple events share a timestamp.
-// A positive NumRecentEvents therefore still reads every event matching
-// [session.GetRequest.After]. With [session.GetRequest.ExcludeEvents] set, Get
-// reads no events, only the session, app and user state documents.
+// [session.Service.Get] orders events by "timestamp" on the server and reads
+// only the last [session.GetRequest.NumRecentEvents] of them, as adk-python
+// does, so its cost does not grow with the session's history. Events that
+// share a timestamp are returned in insertion order (the event's session
+// revision, then its document ID), but which of several events sharing the
+// timestamp at the edge of the window are read is not specified.
+// [session.GetRequest.After] is compared exactly: an event is returned when
+// its timestamp is not before After. With [session.GetRequest.ExcludeEvents]
+// set, Get reads no events, only the session, app and user state documents.
 //
 // # Document Size Limit
 //

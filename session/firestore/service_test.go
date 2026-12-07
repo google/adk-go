@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,6 +51,25 @@ func newTestService(t *testing.T, cfg Config) (*firestoreService, *fakeFirestore
 		t.Fatalf("NewSessionService() failed: %v", err)
 	}
 	return svc.(*firestoreService), srv
+}
+
+// storedEventData returns the event_data of the event document at path,
+// which must be the JSON string adk-python writes, decoded into a map.
+func storedEventData(t *testing.T, srv *fakeFirestoreServer, path string) map[string]any {
+	t.Helper()
+	doc, ok := srv.getDoc(path)
+	if !ok {
+		t.Fatalf("event document %q not found", path)
+	}
+	raw, ok := doc.GetFields()["event_data"].GetValueType().(*pb.Value_StringValue)
+	if !ok {
+		t.Fatalf("event_data value type = %T, want a JSON string", doc.GetFields()["event_data"].GetValueType())
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw.StringValue), &m); err != nil {
+		t.Fatalf("event_data is not a JSON object: %v", err)
+	}
+	return m
 }
 
 func TestFirestoreService_ConformanceSuite(t *testing.T) {
@@ -600,7 +620,8 @@ func TestFirestoreService_CrossRuntimePythonSessionAndEventRead(t *testing.T) {
 
 	// Simulate a session document and an event document written by adk-python:
 	// - session state as a native Firestore map (or JSON string)
-	// - event_data with float epoch timestamp and empty nodeInfo: {}
+	// - event_data as a JSON string with a float epoch timestamp and an empty
+	//   nodeInfo: {}
 	sessMap := &pb.MapValue{
 		Fields: map[string]*pb.Value{
 			"py_key": {ValueType: &pb.Value_StringValue{StringValue: "py_val"}},
@@ -615,43 +636,9 @@ func TestFirestoreService_CrossRuntimePythonSessionAndEventRead(t *testing.T) {
 		"revision":   {ValueType: &pb.Value_IntegerValue{IntegerValue: 3}},
 	})
 
-	pyEventMap := &pb.MapValue{
-		Fields: map[string]*pb.Value{
-			"id":           {ValueType: &pb.Value_StringValue{StringValue: "py-evt-1"}},
-			"invocationId": {ValueType: &pb.Value_StringValue{StringValue: "py-inv-1"}},
-			"author":       {ValueType: &pb.Value_StringValue{StringValue: "user"}},
-			"timestamp":    {ValueType: &pb.Value_DoubleValue{DoubleValue: 1733040000.5}},
-			"nodeInfo":     {ValueType: &pb.Value_MapValue{MapValue: &pb.MapValue{}}},
-			"content": {
-				ValueType: &pb.Value_MapValue{
-					MapValue: &pb.MapValue{
-						Fields: map[string]*pb.Value{
-							"role": {ValueType: &pb.Value_StringValue{StringValue: "user"}},
-							"parts": {
-								ValueType: &pb.Value_ArrayValue{
-									ArrayValue: &pb.ArrayValue{
-										Values: []*pb.Value{
-											{
-												ValueType: &pb.Value_MapValue{
-													MapValue: &pb.MapValue{
-														Fields: map[string]*pb.Value{
-															"text": {ValueType: &pb.Value_StringValue{StringValue: "from python"}},
-														},
-													},
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	const pyEvent1JSON = `{"id": "py-evt-1", "invocationId": "py-inv-1", "author": "user", "timestamp": 1733040000.5, "nodeInfo": {}, "content": {"role": "user", "parts": [{"text": "from python"}]}}`
 	srv.putDoc("adk-session/app/users/user/sessions/py-sess/events/py-evt-1", map[string]*pb.Value{
-		"event_data": {ValueType: &pb.Value_MapValue{MapValue: pyEventMap}},
+		"event_data": {ValueType: &pb.Value_StringValue{StringValue: pyEvent1JSON}},
 		"timestamp":  {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(time.UnixMilli(1733040000500).UTC())}},
 		"appName":    {ValueType: &pb.Value_StringValue{StringValue: "app"}},
 		"userId":     {ValueType: &pb.Value_StringValue{StringValue: "user"}},
@@ -1087,9 +1074,10 @@ func TestFirestoreService_Get_NumRecentEventsReturnsMostRecentTail(t *testing.T)
 		t.Errorf("Get(After+NumRecentEvents) event IDs mismatch (-want +got):\n%s", diff)
 	}
 
-	// When events share equal timestamps and have non-monotonic document IDs,
-	// NumRecentEvents must return the most recent events by insertion order
-	// (revision), not by Firestore __name__ lexicographical ordering.
+	// Firestore picks the window by timestamp, as adk-python's limit_to_last
+	// does, so which of several events sharing the timestamp at its edge it
+	// takes is not specified. The events it returns are still in insertion
+	// order (revision).
 	equalTimeSess, err := svc.Create(ctx, &session.CreateRequest{
 		AppName:   "app",
 		UserID:    "user",
@@ -1124,9 +1112,44 @@ func TestFirestoreService_Get_NumRecentEventsReturnsMostRecentTail(t *testing.T)
 	for ev := range gotEqualTail.Session.Events().All() {
 		gotEqualTailIDs = append(gotEqualTailIDs, ev.ID)
 	}
-	wantEqualTailIDs := []string{"y-third", "b-fourth"}
-	if diff := cmp.Diff(wantEqualTailIDs, gotEqualTailIDs); diff != "" {
-		t.Errorf("Get(NumRecentEvents=2 on equal timestamps) mismatch (-want +got):\n%s", diff)
+	if len(gotEqualTailIDs) != 2 {
+		t.Fatalf("Get(NumRecentEvents=2 on equal timestamps) = %v, want 2 events", gotEqualTailIDs)
+	}
+	if slices.Index(equalIDs, gotEqualTailIDs[0]) > slices.Index(equalIDs, gotEqualTailIDs[1]) {
+		t.Errorf("Get(NumRecentEvents=2 on equal timestamps) = %v, want insertion order", gotEqualTailIDs)
+	}
+}
+
+func TestFirestoreService_Get_NumRecentEventsReadsOnlyItsWindow(t *testing.T) {
+	// An event outside the window is not read, so one that does not decode
+	// fails only a Get whose window includes it.
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	base := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	srv.putDoc("adk-session/app/users/user/sessions/s/events/old", map[string]*pb.Value{
+		"event_data": {ValueType: &pb.Value_StringValue{StringValue: "not json"}},
+		"timestamp":  {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(base)}},
+	})
+	for i := 1; i <= 2; i++ {
+		ev := &session.Event{ID: fmt.Sprintf("ev-%d", i), Author: "user", Timestamp: base.Add(time.Duration(i) * time.Minute)}
+		if err := svc.AppendEvent(ctx, created.Session, ev); err != nil {
+			t.Fatalf("AppendEvent(%d) error = %v", i, err)
+		}
+	}
+
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", NumRecentEvents: 2})
+	if err != nil {
+		t.Fatalf("Get(NumRecentEvents=2) error = %v", err)
+	}
+	if n := got.Session.Events().Len(); n != 2 {
+		t.Errorf("Get(NumRecentEvents=2) returned %d events, want 2", n)
+	}
+	if _, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", NumRecentEvents: 3}); err == nil {
+		t.Error("Get(NumRecentEvents=3) error = nil, want the undecodable event's error")
 	}
 }
 
@@ -1422,6 +1445,57 @@ func TestFirestoreService_ListAllUsersFiltersCrossRootSessions(t *testing.T) {
 	}
 }
 
+func TestFirestoreService_List_MatchesGet(t *testing.T) {
+	// List returns each session as Get loads it: under the user and ID its
+	// path names, whatever its fields say, and without a session whose
+	// state does not decode, such as adk-python state holding NaN, which
+	// fails Get too.
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+	if _, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u1", SessionID: "good"}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	sessionDoc := func(id, userID, state string) map[string]*pb.Value {
+		return map[string]*pb.Value{
+			"id":         {ValueType: &pb.Value_StringValue{StringValue: id}},
+			"appName":    {ValueType: &pb.Value_StringValue{StringValue: "app"}},
+			"userId":     {ValueType: &pb.Value_StringValue{StringValue: userID}},
+			"state":      {ValueType: &pb.Value_StringValue{StringValue: state}},
+			"updateTime": {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))}},
+		}
+	}
+	srv.putDoc("adk-session/app/users/u1/sessions/bad", sessionDoc("bad", "u1", `{"x": NaN}`))
+	srv.putDoc("adk-session/app/users/u2/sessions/moved", sessionDoc("other-id", "someone-else", `{}`))
+
+	type listed struct{ UserID, ID string }
+	for _, userID := range []string{"", "u1", "u2"} {
+		resp, err := svc.List(ctx, &session.ListRequest{AppName: "app", UserID: userID})
+		if err != nil {
+			t.Fatalf("List(UserID=%q) error = %v", userID, err)
+		}
+		var got []listed
+		for _, sess := range resp.Sessions {
+			got = append(got, listed{sess.UserID(), sess.ID()})
+			if _, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: sess.UserID(), SessionID: sess.ID()}); err != nil {
+				t.Errorf("Get(%s/%s) of a listed session error = %v", sess.UserID(), sess.ID(), err)
+			}
+		}
+		want := map[string][]listed{
+			"":   {{"u2", "moved"}, {"u1", "good"}},
+			"u1": {{"u1", "good"}},
+			"u2": {{"u2", "moved"}},
+		}[userID]
+		slices.SortFunc(got, func(a, b listed) int { return strings.Compare(a.ID, b.ID) })
+		slices.SortFunc(want, func(a, b listed) int { return strings.Compare(a.ID, b.ID) })
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("List(UserID=%q) mismatch (-want +got):\n%s", userID, diff)
+		}
+	}
+	if _, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u1", SessionID: "bad"}); err == nil {
+		t.Error("Get(bad) error = nil, want the state decoding error")
+	}
+}
+
 func sessionIDs(sessions []session.Session) []string {
 	ids := make([]string, len(sessions))
 	for i, s := range sessions {
@@ -1544,33 +1618,12 @@ func TestFirestoreService_AppendEvent_EncodesPythonCompatibleEventData(t *testin
 		t.Fatalf("AppendEvent() error = %v", err)
 	}
 
-	// Inspect the raw document in fake Firestore.
-	doc, ok := srv.getDoc("adk-session/app/users/user/sessions/compat-sess/events/compat-ev")
-	if !ok {
-		t.Fatal("event document not found in fake Firestore")
-	}
-
-	// With no nested array, event_data must be the native map released
-	// adk-python stores with event.model_dump(exclude_none=True, mode="json"):
-	// snake_case schema keys, user keys verbatim, integers as integers, float
-	// epoch seconds, and a compaction holding only the fields Python's
-	// extra='forbid' EventCompaction accepts. This payload was checked with
-	// Event.model_validate in google-adk 2.11.0 and 2.13.0.
-	if _, ok := doc.GetFields()["event_data"].GetValueType().(*pb.Value_MapValue); !ok {
-		t.Fatalf("event_data value type = %T, want a map", doc.GetFields()["event_data"].GetValueType())
-	}
-	artifactDelta := doc.GetFields()["event_data"].GetMapValue().GetFields()["actions"].GetMapValue().GetFields()["artifact_delta"]
-	if _, ok := artifactDelta.GetMapValue().GetFields()["file_name.txt"].GetValueType().(*pb.Value_IntegerValue); !ok {
-		t.Errorf("artifact_delta = %v, want an integer version", artifactDelta)
-	}
-	snap, err := svc.client.Doc("adk-session/app/users/user/sessions/compat-sess/events/compat-ev").Get(ctx)
-	if err != nil {
-		t.Fatalf("reading event document: %v", err)
-	}
-	rawEvent, err := json.Marshal(snap.Data()["event_data"])
-	if err != nil {
-		t.Fatal(err)
-	}
+	// event_data must be the JSON string adk-python 2.14.0 and later store
+	// with event.model_dump_json(exclude_none=True): snake_case schema keys,
+	// user keys verbatim, float epoch seconds, and a compaction holding only
+	// the fields Python's extra='forbid' EventCompaction accepts. This payload
+	// was checked with Event.model_validate_json in google-adk 2.16.0.
+	got := storedEventData(t, srv, "adk-session/app/users/user/sessions/compat-sess/events/compat-ev")
 	const wantEventData = `{
 	  "actions": {
 	    "artifact_delta": {"file_name.txt": 1},
@@ -1598,10 +1651,7 @@ func TestFirestoreService_AppendEvent_EncodesPythonCompatibleEventData(t *testin
 	  "output_transcription": {"text": "transcription text"},
 	  "timestamp": 1793882096.000789
 	}`
-	var got, want map[string]any
-	if err := json.Unmarshal(rawEvent, &got); err != nil {
-		t.Fatalf("event_data is not JSON: %v", err)
-	}
+	var want map[string]any
 	if err := json.Unmarshal([]byte(wantEventData), &want); err != nil {
 		t.Fatal(err)
 	}
@@ -1643,27 +1693,21 @@ func TestFirestoreService_AppendEvent_EncodesPythonCompatibleEventData(t *testin
 }
 
 func TestFirestoreService_Get_ReadsAdkPythonEventData(t *testing.T) {
-	// Both payloads were produced by google-adk 2.11.0 from one Event.
-	// adk-python's main branch stores event.model_dump_json(exclude_none=True)
-	// (firestore_session_service.py:701); releases through 2.13.0 store
-	// event.model_dump(exclude_none=True, mode="json") as a native map. In the
-	// map case the function response is swapped for one without a nested
-	// array, which Firestore rejects, and with a wrapper-like key that
-	// adk-python reads verbatim.
-	const pythonJSON = `{"content":{"parts":[{"function_call":{"id":"call-1","args":{"camelArg":1},"name":"t"},"thought_signature":"-_-_","part_metadata":{"snake_key":2}},{"function_response":{"id":"call-1","name":"t","response":{"rows":[["a",1]]}}},{"inline_data":{"data":"-_-_AQ==","mime_type":"image/png"}}],"role":"model"},"custom_metadata":{"myKey":"v"},"invocation_id":"py-inv-3","author":"agent","actions":{"state_delta":{"camelKey":"v","user:count":2},"artifact_delta":{"f.txt":1},"transfer_to_agent":"helper","requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1733040000.5,"end_timestamp":1733040001.75,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"long_running_tool_ids":["lr-1"],"branch":"b","id":"py-evt-3","timestamp":1733040002.25}`
-	const pythonMapJSON = `{"actions": {"artifact_delta": {"f.txt": 1}, "compaction": {"compacted_content": {"parts": [{"text": "summary"}], "role": "model"}, "end_timestamp": 1733040001.75, "start_timestamp": 1733040000.5}, "requested_auth_configs": {}, "requested_tool_confirmations": {}, "state_delta": {"camelKey": "v", "user:count": 2}, "transfer_to_agent": "helper"}, "author": "agent", "branch": "b", "content": {"parts": [{"function_call": {"args": {"camelArg": 1}, "id": "call-1", "name": "t"}, "part_metadata": {"snake_key": 2}, "thought_signature": "-_-_"}, {"function_response": {"id": "call-1", "name": "t", "response": {"rows": [{"_adk_list": ["a"]}]}}}, {"inline_data": {"data": "-_-_AQ==", "mime_type": "image/png"}}], "role": "model"}, "custom_metadata": {"myKey": "v"}, "id": "py-evt-3", "invocation_id": "py-inv-3", "long_running_tool_ids": ["lr-1"], "node_info": {"path": ""}, "timestamp": 1733040002.25}`
-	var pythonMap map[string]any
-	if err := json.Unmarshal([]byte(pythonMapJSON), &pythonMap); err != nil {
-		t.Fatal(err)
-	}
+	// Both payloads are event.model_dump_json(exclude_none=True) of one Event,
+	// what adk-python 2.14.0 and later store as event_data
+	// (firestore_session_service.py:700). The 2.16.0 one was produced by that
+	// release; the 2.11.0 one by its main branch, which stored this form
+	// before a release did.
+	const python211JSON = `{"content":{"parts":[{"function_call":{"id":"call-1","args":{"camelArg":1},"name":"t"},"thought_signature":"-_-_","part_metadata":{"snake_key":2}},{"function_response":{"id":"call-1","name":"t","response":{"rows":[["a",1]]}}},{"inline_data":{"data":"-_-_AQ==","mime_type":"image/png"}}],"role":"model"},"custom_metadata":{"myKey":"v"},"invocation_id":"py-inv-3","author":"agent","actions":{"state_delta":{"camelKey":"v","user:count":2},"artifact_delta":{"f.txt":1},"transfer_to_agent":"helper","requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1733040000.5,"end_timestamp":1733040001.75,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"long_running_tool_ids":["lr-1"],"branch":"b","id":"py-evt-3","timestamp":1733040002.25}`
+	const python216JSON = `{"content":{"parts":[{"function_call":{"id":"call-1","args":{"camelArg":1},"name":"t"},"thought_signature":"-_-_","part_metadata":{"snake_key":2}},{"function_response":{"id":"call-1","name":"t","response":{"rows":[["a",1]]}}},{"inline_data":{"data":"-_-_AQ==","mime_type":"image/png"}}],"role":"model"},"custom_metadata":{"myKey":"v"},"id":"py-evt-3","invocation_id":"py-inv-3","author":"agent","actions":{"state_delta":{"camelKey":"v","user:count":2},"artifact_delta":{"f.txt":1},"transfer_to_agent":"helper","requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1733040000.5,"end_timestamp":1733040001.75,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"long_running_tool_ids":["lr-1"],"branch":"b","timestamp":1733040002.25}`
 
 	tests := []struct {
 		name         string
 		eventData    any
 		wantResponse map[string]any
 	}{
-		{name: "json_string", eventData: pythonJSON, wantResponse: map[string]any{"rows": []any{[]any{"a", float64(1)}}}},
-		{name: "native_map", eventData: pythonMap, wantResponse: map[string]any{"rows": []any{map[string]any{"_adk_list": []any{"a"}}}}},
+		{name: "google-adk_2.16.0", eventData: python216JSON, wantResponse: map[string]any{"rows": []any{[]any{"a", float64(1)}}}},
+		{name: "google-adk_2.11.0_main_branch", eventData: python211JSON, wantResponse: map[string]any{"rows": []any{[]any{"a", float64(1)}}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1852,15 +1896,8 @@ func TestFirestoreService_NestedArraysAndEscapedDicts(t *testing.T) {
 	if err := svc.AppendEvent(ctx, created.Session, ev); err != nil {
 		t.Fatalf("AppendEvent() with nested arrays error = %v", err)
 	}
-	// Firestore rejects these arrays in a map, so this event is stored as the
-	// JSON string adk-python's main branch writes for every event.
-	evDoc, ok := srv.getDoc("adk-session/nest-app/users/nest-user/sessions/" + created.Session.ID() + "/events/nest-ev")
-	if !ok {
-		t.Fatal("event document not found")
-	}
-	if _, ok := evDoc.GetFields()["event_data"].GetValueType().(*pb.Value_StringValue); !ok {
-		t.Errorf("event_data with nested arrays value type = %T, want a JSON string", evDoc.GetFields()["event_data"].GetValueType())
-	}
+	// Firestore rejects these arrays in a map, which a JSON string avoids.
+	storedEventData(t, srv, "adk-session/nest-app/users/nest-user/sessions/"+created.Session.ID()+"/events/nest-ev")
 
 	// 3. Read back via Get and List to ensure exact round-trip.
 	gotResp, err := svc.Get(ctx, &session.GetRequest{
@@ -1940,15 +1977,11 @@ func TestEventData_KeepsUserKeysVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeEventData() error = %v", err)
 	}
-	rawJSON, err := json.Marshal(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const userMaps = 11
-	if got := strings.Count(string(rawJSON), `"camelKey":"c"`); got != userMaps {
+	if got := strings.Count(raw, `"camelKey":"c"`); got != userMaps {
 		t.Errorf("event_data keeps camelKey verbatim in %d places, want %d", got, userMaps)
 	}
-	if got := strings.Count(string(rawJSON), `"snake_key":"s"`); got != userMaps {
+	if got := strings.Count(raw, `"snake_key":"s"`); got != userMaps {
 		t.Errorf("event_data keeps snake_key verbatim in %d places, want %d", got, userMaps)
 	}
 
@@ -1958,6 +1991,14 @@ func TestEventData_KeepsUserKeysVerbatim(t *testing.T) {
 	}
 	if diff := cmp.Diff(ev, got); diff != "" {
 		t.Errorf("event round-trip mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDecodeEventData_RequiresJSONString(t *testing.T) {
+	for _, raw := range []any{map[string]any{"id": "e", "author": "a"}, nil, int64(1)} {
+		if _, err := decodeEventData(raw); err == nil {
+			t.Errorf("decodeEventData(%T) error = nil, want an error", raw)
+		}
 	}
 }
 
@@ -2126,7 +2167,7 @@ func TestFirestoreService_Get_OrdersTiedTimestampsByRevision(t *testing.T) {
 		srv.putDoc("adk-session/app/users/user/sessions/s/events/"+e.id, fields)
 	}
 
-	for _, n := range []int{0, 2} {
+	for _, n := range []int{0, 3} {
 		got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", NumRecentEvents: n})
 		if err != nil {
 			t.Fatalf("Get(NumRecentEvents=%d) error = %v", n, err)
@@ -2136,16 +2177,16 @@ func TestFirestoreService_Get_OrdersTiedTimestampsByRevision(t *testing.T) {
 			ids = append(ids, ev.ID)
 		}
 		want := []string{"m-norev", "z-rev1", "a-rev2"}
-		if n > 0 {
-			want = want[len(want)-n:]
-		}
 		if diff := cmp.Diff(want, ids); diff != "" {
 			t.Errorf("Get(NumRecentEvents=%d) event IDs mismatch (-want +got):\n%s", n, diff)
 		}
 	}
 }
 
-func TestFirestoreService_Get_AfterIsTruncatedToMicroseconds(t *testing.T) {
+func TestFirestoreService_Get_AfterIsExact(t *testing.T) {
+	// Events are stored at microsecond resolution, and After keeps its
+	// nanoseconds, as session/database does: an event is returned exactly
+	// when its timestamp is not before After.
 	ctx := t.Context()
 	svc, _ := newTestService(t, Config{})
 	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s"})
@@ -2156,14 +2197,26 @@ func TestFirestoreService_Get_AfterIsTruncatedToMicroseconds(t *testing.T) {
 	if err := svc.AppendEvent(ctx, created.Session, &session.Event{ID: "e1", Author: "a", Timestamp: ts}); err != nil {
 		t.Fatalf("AppendEvent() error = %v", err)
 	}
-	// The stored timestamp has microsecond resolution, so a cursor carrying
-	// the event's own sub-microsecond remainder must still include it.
-	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", After: ts.Add(789 * time.Nanosecond)})
-	if err != nil {
-		t.Fatalf("Get() error = %v", err)
-	}
-	if n := got.Session.Events().Len(); n != 1 {
-		t.Errorf("Get(After=ts+789ns) returned %d events, want 1", n)
+	for _, tc := range []struct {
+		name  string
+		after time.Time
+		want  int
+	}{
+		{name: "nanosecond_before", after: ts.Add(-time.Nanosecond), want: 1},
+		{name: "equal", after: ts, want: 1},
+		{name: "nanosecond_after", after: ts.Add(time.Nanosecond), want: 0},
+		{name: "under_a_microsecond_after", after: ts.Add(999 * time.Nanosecond), want: 0},
+		{name: "other_zone", after: ts.In(time.FixedZone("UTC-3", -3*3600)).Add(-time.Nanosecond), want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s", After: tc.after})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if n := got.Session.Events().Len(); n != tc.want {
+				t.Errorf("Get(After=%v) returned %d events, want %d", tc.after, n, tc.want)
+			}
+		})
 	}
 }
 
@@ -2197,7 +2250,7 @@ func TestEncodeEventData_KeepsRequestedAuthConfigsVerbatim(t *testing.T) {
 	// scheme models accept no other spelling of fields such as
 	// authorizationUrl, so the configs must not be rewritten to snake_case.
 	// This payload was checked with Event.model_validate_json in google-adk
-	// 2.13.0.
+	// 2.13.0 and 2.16.0.
 	ev := &session.Event{
 		ID:        "go-auth",
 		Author:    "agent",
@@ -2222,9 +2275,9 @@ func TestEncodeEventData_KeepsRequestedAuthConfigsVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeEventData() error = %v", err)
 	}
-	m, ok := raw.(map[string]any)
-	if !ok {
-		t.Fatalf("event_data type = %T, want a map", raw)
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		t.Fatalf("event_data is not a JSON object: %v", err)
 	}
 	gotJSON, err := json.Marshal(m["actions"].(map[string]any)["requested_auth_configs"])
 	if err != nil {
@@ -2248,7 +2301,7 @@ func TestEncodeEventData_KeepsRequestedAuthConfigsVerbatim(t *testing.T) {
 // makes the whole session fail to load there.
 func TestFirestoreService_AppendEvent_SkipsNilParts(t *testing.T) {
 	ctx := t.Context()
-	svc, _ := newTestService(t, Config{})
+	svc, srv := newTestService(t, Config{})
 	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s1"})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -2268,14 +2321,7 @@ func TestFirestoreService_AppendEvent_SkipsNilParts(t *testing.T) {
 		t.Fatalf("AppendEvent() error = %v", err)
 	}
 
-	snap, err := svc.client.Doc("adk-session/app/users/user/sessions/s1/events/nil-parts").Get(ctx)
-	if err != nil {
-		t.Fatalf("reading event document: %v", err)
-	}
-	stored, ok := snap.Data()["event_data"].(map[string]any)
-	if !ok {
-		t.Fatal("event_data is not stored as a map")
-	}
+	stored := storedEventData(t, srv, "adk-session/app/users/user/sessions/s1/events/nil-parts")
 	wantParts := map[string]any{
 		"content":           []any{map[string]any{"text": "hi"}},
 		"compacted_content": []any{map[string]any{"text": "summary"}},
@@ -2325,23 +2371,23 @@ func TestFirestoreService_AppendEvent_CacheMetadataRoundTrip(t *testing.T) {
 			wantStored: map[string]any{
 				"cache_name":       "cachedContents/1",
 				"expire_time":      1767270600.5,
-				"invocations_used": int64(2),
+				"invocations_used": float64(2),
 				"created_at":       float64(1767268800),
 				"fingerprint":      "abc",
-				"contents_count":   int64(4),
+				"contents_count":   float64(4),
 			},
 		},
 		{
 			name:       "fingerprint only with no contents",
 			metadata:   &model.CacheMetadata{Fingerprint: "abc"},
-			wantStored: map[string]any{"fingerprint": "abc", "contents_count": int64(0)},
+			wantStored: map[string]any{"fingerprint": "abc", "contents_count": float64(0)},
 		},
 		{name: "no cache state"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			svc, _ := newTestService(t, Config{})
+			svc, srv := newTestService(t, Config{})
 			created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s1"})
 			if err != nil {
 				t.Fatalf("Create() error = %v", err)
@@ -2352,14 +2398,7 @@ func TestFirestoreService_AppendEvent_CacheMetadataRoundTrip(t *testing.T) {
 				t.Fatalf("AppendEvent() error = %v", err)
 			}
 
-			snap, err := svc.client.Doc("adk-session/app/users/user/sessions/s1/events/model_event").Get(ctx)
-			if err != nil {
-				t.Fatalf("reading event document: %v", err)
-			}
-			stored, ok := snap.Data()["event_data"].(map[string]any)
-			if !ok {
-				t.Fatalf("event_data is not stored as a map")
-			}
+			stored := storedEventData(t, srv, "adk-session/app/users/user/sessions/s1/events/model_event")
 			gotStored, present := stored["cache_metadata"]
 			if tt.wantStored == nil {
 				if present {
@@ -2378,19 +2417,6 @@ func TestFirestoreService_AppendEvent_CacheMetadataRoundTrip(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.metadata, got.Session.Events().At(0).CacheMetadata); diff != "" {
 				t.Errorf("CacheMetadata after Get mismatch (-want +got):\n%s", diff)
-			}
-
-			// adk-python's main branch stores event_data as a JSON string.
-			asString, err := json.Marshal(stored)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fromString, err := decodeEventData(string(asString))
-			if err != nil {
-				t.Fatalf("decodeEventData(string) error = %v", err)
-			}
-			if diff := cmp.Diff(tt.metadata, fromString.CacheMetadata); diff != "" {
-				t.Errorf("CacheMetadata from a string mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -2417,108 +2443,75 @@ func nestArrays(n int, leaf any) any {
 	return v
 }
 
-func TestMeasureFirestoreValue(t *testing.T) {
+func TestFirestoreMeasure(t *testing.T) {
 	// The limits were measured on a Firestore database: a field nests at most
 	// 20 maps and arrays, and "__", "___" and "____" are valid field names.
-	// wantValues counts the value itself, every value of a map and each
-	// element of an array.
 	tests := []struct {
-		name       string
-		value      any
-		wantSize   int
-		wantValues int
-		wantOK     bool
+		name     string
+		value    any
+		wantSize int
+		wantOK   bool
 	}{
-		{name: "string", value: map[string]any{"a": "xy"}, wantSize: 2 + 3, wantValues: 2, wantOK: true},
-		{name: "numbers", value: map[string]any{"i": int64(1), "f": 1.5}, wantSize: 2 + 8 + 2 + 8, wantValues: 3, wantOK: true},
-		{name: "bool_and_null", value: map[string]any{"b": true, "z": nil}, wantSize: 2 + 1 + 2 + 1, wantValues: 3, wantOK: true},
-		{name: "array", value: map[string]any{"l": []any{int64(1), "a"}}, wantSize: 2 + 8 + 2, wantValues: 4, wantOK: true},
-		{name: "array_in_map_in_array", value: map[string]any{"l": []any{map[string]any{"m": []any{"a"}}}}, wantSize: 2 + 2 + 2, wantValues: 3, wantOK: true},
+		{name: "string", value: map[string]any{"a": "xy"}, wantSize: 2 + 3, wantOK: true},
+		{name: "numbers", value: map[string]any{"i": int64(1), "f": 1.5}, wantSize: 2 + 8 + 2 + 8, wantOK: true},
+		{name: "bool_and_null", value: map[string]any{"b": true, "z": nil}, wantSize: 2 + 1 + 2 + 1, wantOK: true},
+		{name: "array", value: map[string]any{"l": []any{int64(1), "a"}}, wantSize: 2 + 8 + 2, wantOK: true},
+		{name: "array_in_map_in_array", value: map[string]any{"l": []any{map[string]any{"m": []any{"a"}}}}, wantSize: 2 + 2 + 2, wantOK: true},
 		{name: "array_in_array", value: map[string]any{"l": []any{[]any{"a"}}}},
 		{name: "empty_key", value: map[string]any{"": 1}},
 		{name: "reserved_key", value: map[string]any{"a": map[string]any{"__type__": "x"}}},
-		{name: "key_with_reserved_prefix_only", value: map[string]any{"__type": "x"}, wantSize: 7 + 2, wantValues: 2, wantOK: true},
-		{name: "key_with_reserved_suffix_only", value: map[string]any{"type__": "x"}, wantSize: 7 + 2, wantValues: 2, wantOK: true},
-		{name: "key_of_four_underscores", value: map[string]any{"____": "x"}, wantSize: 5 + 2, wantValues: 2, wantOK: true},
+		{name: "key_with_reserved_prefix_only", value: map[string]any{"__type": "x"}, wantSize: 7 + 2, wantOK: true},
+		{name: "key_with_reserved_suffix_only", value: map[string]any{"type__": "x"}, wantSize: 7 + 2, wantOK: true},
+		{name: "key_of_four_underscores", value: map[string]any{"____": "x"}, wantSize: 5 + 2, wantOK: true},
 		{name: "key_of_five_underscores", value: map[string]any{"_____": "x"}},
-		{name: "empty_map_and_array", value: map[string]any{"m": map[string]any{}, "l": []any{}}, wantSize: 2 + 2, wantValues: 3, wantOK: true},
-		{name: "maps_in_map", value: map[string]any{"m": map[string]any{"a": "x", "b": map[string]any{"c": "x"}}}, wantSize: 2 + 2 + 2 + 2 + 2 + 2, wantValues: 5, wantOK: true},
-		// Firestore does not index the fields of a map inside an array.
-		{name: "maps_in_array", value: map[string]any{"rows": []any{map[string]any{"a": "x", "b": "y"}, map[string]any{"l": []any{"x", "y"}}}}, wantSize: 5 + 4 + 4 + 2 + 4, wantValues: 4, wantOK: true},
-		{name: "field_path_at_limit", value: map[string]any{strings.Repeat("k", 500): map[string]any{strings.Repeat("k", 522): "x"}}, wantSize: 501 + 523 + 2, wantValues: 3, wantOK: true},
+		{name: "empty_map_and_array", value: map[string]any{"m": map[string]any{}, "l": []any{}}, wantSize: 2 + 2, wantOK: true},
+		{name: "maps_in_map", value: map[string]any{"m": map[string]any{"a": "x", "b": map[string]any{"c": "x"}}}, wantSize: 2 + 2 + 2 + 2 + 2 + 2, wantOK: true},
+		{name: "maps_in_array", value: map[string]any{"rows": []any{map[string]any{"a": "x", "b": "y"}, map[string]any{"l": []any{"x", "y"}}}}, wantSize: 5 + 4 + 4 + 2 + 4, wantOK: true},
+		{name: "field_path_at_limit", value: map[string]any{strings.Repeat("k", 500): map[string]any{strings.Repeat("k", 522): "x"}}, wantSize: 501 + 523 + 2, wantOK: true},
 		{name: "field_path_over_limit", value: map[string]any{strings.Repeat("k", 500): map[string]any{strings.Repeat("k", 523): "x"}}},
 		{name: "field_path_over_limit_across_three_levels", value: map[string]any{strings.Repeat("k", 400): map[string]any{strings.Repeat("k", 400): map[string]any{strings.Repeat("k", 400): "x"}}}},
-		{name: "maps_20_deep", value: nestMaps(20, "x"), wantSize: 20*2 + 2, wantValues: 21, wantOK: true},
+		{name: "maps_20_deep", value: nestMaps(20, "x"), wantSize: 20*2 + 2, wantOK: true},
 		{name: "maps_21_deep", value: nestMaps(21, "x")},
-		{name: "arrays_and_maps_20_deep", value: map[string]any{"k": nestArrays(19, "x")}, wantSize: 2 + 9*2 + 2, wantValues: 3, wantOK: true},
+		{name: "arrays_and_maps_20_deep", value: map[string]any{"k": nestArrays(19, "x")}, wantSize: 2 + 9*2 + 2, wantOK: true},
 		{name: "arrays_and_maps_21_deep", value: map[string]any{"k": nestArrays(20, "x")}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := measureFirestoreValue(tc.value)
-			if got.ok != tc.wantOK || (got.ok && (got.size != tc.wantSize || got.values != tc.wantValues)) {
-				t.Errorf("measureFirestoreValue() = %+v, want {ok:%v size:%d values:%d}", got, tc.wantOK, tc.wantSize, tc.wantValues)
+			// tc.value is measured as the value of a document field.
+			got := firestoreMeasure{ok: true}
+			got.add(tc.value, 1, 0, false)
+			if got.ok != tc.wantOK || (got.ok && got.size != tc.wantSize) {
+				t.Errorf("firestoreMeasure = %+v, want {ok:%v size:%d}", got, tc.wantOK, tc.wantSize)
 			}
 		})
 	}
 }
 
-func TestFirestoreService_AppendEvent_StoresStringWhenFirestoreRejectsMap(t *testing.T) {
-	// Firestore rejects each of the wantString tool responses inside a map,
-	// which the fake enforces except for size, so the event must be stored as
-	// a string.
+func TestFirestoreService_AppendEvent_StoresEveryEventAsJSONString(t *testing.T) {
+	// Firestore rejects each of these as a map field, through a nested
+	// array, a reserved or empty key, nesting deeper than 20 levels, the size
+	// numbers take as Firestore values, or more than 40,000 index entries.
+	// As one string field none of those limits apply.
 	ints := make([]any, 150000) // about 300 KB of JSON, 1.2 MB as Firestore numbers.
 	for i := range ints {
 		ints[i] = float64(1)
 	}
-	// Firestore rejects a document with more than 40,000 index entries, two
-	// for each indexed value: measured, 19,000 distinct values are stored and
-	// 21,000 are not. It indexes a map and each of its values, so 10,100
-	// one-key maps pass the limit too. It does not index the fields of a map
-	// inside an array, so neither 15,000 rows of three fields nor anything in
-	// a tool response, which sits in the parts array, count.
 	manyValues := make([]any, 21000)
 	for i := range manyValues {
 		manyValues[i] = fmt.Sprintf("v%d", i)
 	}
-	someValues := manyValues[:17000]
-	oneKeyMaps := make(map[string]any, 10100)
-	for i := range 10100 {
-		oneKeyMaps[fmt.Sprintf("r%d", i)] = map[string]any{"a": "v"}
-	}
-	rows := make([]any, 15000)
-	for i := range rows {
-		rows[i] = map[string]any{"id": float64(i), "name": "x", "ok": true}
-	}
-	// Firestore rejects this one for the size of an index entry, which the
-	// service does not predict: the commit fails and the event is appended
-	// again as a string.
-	emptyMaps := make([]any, 4500)
-	for i := range emptyMaps {
-		emptyMaps[i] = map[string]any{}
-	}
 	tests := []struct {
-		name       string
-		response   map[string]any
-		delta      map[string]any
-		wantString bool
+		name     string
+		response map[string]any
+		delta    map[string]any
 	}{
 		{name: "plain", response: map[string]any{"rows": []any{"a", float64(1)}}},
-		{name: "nested_maps", response: map[string]any{"deep": nestMaps(5, "x")}},
-		{name: "nested_array", response: map[string]any{"rows": []any{[]any{"a"}}}, wantString: true},
-		{name: "reserved_key", response: map[string]any{"__type__": "x"}, wantString: true},
-		{name: "empty_key", response: map[string]any{"": "x"}, wantString: true},
-		// The response map is the sixth level under event_data, so 14 more
-		// maps reach Firestore's limit of 20 and 15 pass it.
-		{name: "deepest_map", response: map[string]any{"deep": nestMaps(14, "x")}},
-		{name: "too_deep", response: map[string]any{"deep": nestMaps(15, "x")}, wantString: true},
-		{name: "too_large_as_numbers", response: map[string]any{"ints": ints}, wantString: true},
-		{name: "too_many_indexed_values", delta: map[string]any{"cells": manyValues}, wantString: true},
-		{name: "many_indexed_values_under_limit", delta: map[string]any{"cells": someValues}},
-		{name: "too_many_indexed_maps", delta: map[string]any{"byID": oneKeyMaps}, wantString: true},
-		{name: "many_rows_in_an_array", delta: map[string]any{"rows": rows}},
-		{name: "values_in_a_tool_response_are_not_indexed", response: map[string]any{"cells": manyValues, "byID": oneKeyMaps}},
-		{name: "rejected_by_firestore_as_a_map", response: map[string]any{"rows": emptyMaps}, wantString: true},
+		{name: "nested_array", response: map[string]any{"rows": []any{[]any{"a"}}}},
+		{name: "reserved_key", response: map[string]any{"__type__": "x"}},
+		{name: "empty_key", response: map[string]any{"": "x"}},
+		{name: "deeply_nested", response: map[string]any{"deep": nestMaps(30, "x")}},
+		{name: "large_as_numbers", response: map[string]any{"ints": ints}},
+		{name: "many_values", delta: map[string]any{"cells": manyValues}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2535,13 +2528,7 @@ func TestFirestoreService_AppendEvent_StoresStringWhenFirestoreRejectsMap(t *tes
 			if err := svc.AppendEvent(ctx, created.Session, ev); err != nil {
 				t.Fatalf("AppendEvent() error = %v", err)
 			}
-			doc, ok := srv.getDoc("adk-session/app/users/user/sessions/s/events/e")
-			if !ok {
-				t.Fatal("event document not found")
-			}
-			if _, isString := doc.GetFields()["event_data"].GetValueType().(*pb.Value_StringValue); isString != tc.wantString {
-				t.Errorf("event_data stored as string = %v, want %v", isString, tc.wantString)
-			}
+			storedEventData(t, srv, "adk-session/app/users/user/sessions/s/events/e")
 			got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s"})
 			if err != nil {
 				t.Fatalf("Get() error = %v", err)
@@ -2553,125 +2540,39 @@ func TestFirestoreService_AppendEvent_StoresStringWhenFirestoreRejectsMap(t *tes
 			if diff := cmp.Diff(tc.delta, gotDelta); diff != "" && len(tc.delta)+len(gotDelta) > 0 {
 				t.Errorf("state delta round-trip mismatch (-want +got):\n%s", diff)
 			}
-			if rev := got.Session.(*localSession).currentRevision(); rev != 1 {
-				t.Errorf("revision after one append = %d, want 1", rev)
-			}
 		})
 	}
 }
 
-func TestEncodeEventData_IndexedValueLimit(t *testing.T) {
-	// The event is stored as a map up to 18,000 indexed values, which leaves
-	// 2,000 below Firestore's limit for the rest of the document, and as a
-	// string past it.
-	event := func(cells int) *session.Event {
-		values := make([]any, cells)
-		for i := range values {
-			values[i] = "v"
-		}
-		return &session.Event{ID: "e", Author: "agent", Actions: session.EventActions{StateDelta: map[string]any{"cells": values}}}
-	}
-	empty, err := encodeEventData(event(0))
-	if err != nil {
-		t.Fatalf("encodeEventData() error = %v", err)
-	}
-	atLimit := 18000 - measureFirestoreValue(empty).values
-	for _, tc := range []struct {
-		cells      int
-		wantString bool
-	}{
-		{cells: atLimit},
-		{cells: atLimit + 1, wantString: true},
-	} {
-		got, err := encodeEventData(event(tc.cells))
-		if err != nil {
-			t.Fatalf("encodeEventData(%d cells) error = %v", tc.cells, err)
-		}
-		if _, isString := got.(string); isString != tc.wantString {
-			t.Errorf("encodeEventData(%d cells) returned a string = %v, want %v", tc.cells, isString, tc.wantString)
-		}
-	}
-}
-
-func TestFirestoreService_AppendEvent_RetriesAsStringOnlyOnInvalidArgument(t *testing.T) {
-	// A map Firestore rejects is appended once more as a string. Any other
-	// failure, a rejection of an event that is already a string, and a
-	// rejection the string does not cure are returned with nothing stored.
-	manyValues := make([]*pb.Value, 21000)
-	for i := range manyValues {
-		manyValues[i] = &pb.Value{ValueType: &pb.Value_StringValue{StringValue: fmt.Sprintf("v%d", i)}}
-	}
-	invalid := status.Error(codes.InvalidArgument, "Index entry is too large.")
-	tests := []struct {
-		name        string
-		failWrite   error
-		response    map[string]any
-		text        string
-		oversizeApp bool
-		wantCode    codes.Code
-		wantCommits int
-		wantString  bool
-	}{
-		{name: "invalid_argument_once", failWrite: invalid, wantCode: codes.OK, wantCommits: 2, wantString: true},
-		{name: "other_error", failWrite: status.Error(codes.PermissionDenied, "denied"), wantCode: codes.PermissionDenied, wantCommits: 1},
-		// A nested array makes the event a string from the start.
-		{name: "event_already_a_string", failWrite: invalid, response: map[string]any{"rows": []any{[]any{"a"}}}, wantCode: codes.InvalidArgument, wantCommits: 1},
-		// Each "<" is 6 bytes of JSON, so the string is over the payload
-		// limit although the map is under it.
-		{name: "string_too_large", failWrite: invalid, text: strings.Repeat("<", 200000), wantCode: codes.InvalidArgument, wantCommits: 1},
-		// The stored app state already holds more values than the fake
-		// accepts, so it rejects the rewritten document on both attempts.
-		{name: "invalid_argument_twice", oversizeApp: true, wantCode: codes.InvalidArgument, wantCommits: 2},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
+func TestFirestoreService_AppendEvent_ReturnsWriteErrorWithoutRetry(t *testing.T) {
+	// A commit Firestore rejects applies nothing, so the error is returned,
+	// nothing is stored and the handle keeps its revision.
+	for _, code := range []codes.Code{codes.InvalidArgument, codes.PermissionDenied} {
+		t.Run(code.String(), func(t *testing.T) {
 			ctx := t.Context()
 			svc, srv := newTestService(t, Config{})
 			created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s"})
 			if err != nil {
 				t.Fatalf("Create() error = %v", err)
 			}
-			ev := &session.Event{ID: "e", Author: "agent", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model"}}}
-			if tc.response != nil {
-				ev.Content.Parts = append(ev.Content.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "t", Response: tc.response}})
-			}
-			if tc.text != "" {
-				ev.Content.Parts = append(ev.Content.Parts, &genai.Part{Text: tc.text})
-			}
-			if tc.oversizeApp {
-				srv.putDoc("app_states/app", map[string]*pb.Value{
-					"cells": {ValueType: &pb.Value_ArrayValue{ArrayValue: &pb.ArrayValue{Values: manyValues}}},
-				})
-				ev.Actions.StateDelta = map[string]any{"app:k": "v"}
-			}
 			commits := 0
 			srv.mu.Lock()
-			srv.failNextWrite = tc.failWrite
+			srv.failNextWrite = status.Error(code, "rejected")
 			srv.onBeforeCommit = func(string) { commits++ }
 			srv.mu.Unlock()
 
-			err = svc.AppendEvent(ctx, created.Session, ev)
-			if status.Code(err) != tc.wantCode {
-				t.Fatalf("AppendEvent() error code = %v, want %v", status.Code(err), tc.wantCode)
+			err = svc.AppendEvent(ctx, created.Session, &session.Event{ID: "e", Author: "agent"})
+			if status.Code(err) != code {
+				t.Fatalf("AppendEvent() error code = %v, want %v", status.Code(err), code)
 			}
-			if commits != tc.wantCommits {
-				t.Errorf("commits = %d, want %d", commits, tc.wantCommits)
+			if commits != 1 {
+				t.Errorf("commits = %d, want 1", commits)
 			}
-			doc, stored := srv.getDoc("adk-session/app/users/user/sessions/s/events/e")
-			if stored != (tc.wantCode == codes.OK) {
-				t.Fatalf("event stored = %v, want %v", stored, tc.wantCode == codes.OK)
+			if _, stored := srv.getDoc("adk-session/app/users/user/sessions/s/events/e"); stored {
+				t.Error("event stored after a rejected commit")
 			}
-			if stored {
-				if _, isString := doc.GetFields()["event_data"].GetValueType().(*pb.Value_StringValue); isString != tc.wantString {
-					t.Errorf("event_data stored as string = %v, want %v", isString, tc.wantString)
-				}
-			}
-			wantRevision := int64(0)
-			if tc.wantCode == codes.OK {
-				wantRevision = 1
-			}
-			if rev := created.Session.(*localSession).currentRevision(); rev != wantRevision {
-				t.Errorf("session handle revision = %d, want %d", rev, wantRevision)
+			if rev := created.Session.(*localSession).currentRevision(); rev != 0 {
+				t.Errorf("session handle revision = %d, want 0", rev)
 			}
 		})
 	}

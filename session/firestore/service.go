@@ -420,10 +420,20 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 	eventsRef := sessionRef.Collection(s.eventsCollection)
 	query := eventsRef.OrderBy("timestamp", fs.Asc)
 	if !req.After.IsZero() {
-		// Stored event timestamps are UTC at microsecond precision; converting
-		// req.After to UTC and truncating to microseconds matches Firestore's
-		// timestamp resolution.
-		query = query.Where("timestamp", ">=", req.After.UTC().Truncate(time.Microsecond))
+		// Stored event timestamps are whole microseconds, so an event is at
+		// or after req.After exactly when it is at or after req.After rounded
+		// up to a microsecond, which Firestore compares without loss.
+		after := req.After.UTC()
+		if t := after.Truncate(time.Microsecond); t.Before(after) {
+			after = t.Add(time.Microsecond)
+		}
+		query = query.Where("timestamp", ">=", after)
+	}
+	if req.NumRecentEvents > 0 {
+		// The window is chosen by timestamp alone, as adk-python's
+		// limit_to_last does, so which of several events sharing the
+		// timestamp at its edge is read is not specified.
+		query = query.LimitToLast(req.NumRecentEvents)
 	}
 
 	var (
@@ -487,10 +497,9 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 	}
 	// Tie-break events that share the same timestamp by their session revision
 	// (when present) and then by document ID, preserving insertion order even
-	// when event IDs are random UUIDs. Apply NumRecentEvents after sorting so
-	// timestamp ties are resolved by revision rather than Firestore's __name__
-	// ordering, without requiring a composite index on (timestamp, revision) or
-	// dropping adk-python events that omit the revision field.
+	// when event IDs are random UUIDs, without requiring a composite index on
+	// (timestamp, revision) or dropping adk-python events that omit the
+	// revision field.
 	slices.SortStableFunc(indexedEvents, func(a, b indexedEvent) int {
 		if c := a.ev.Timestamp.Compare(b.ev.Timestamp); c != 0 {
 			return c
@@ -505,9 +514,6 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 	loadedEvents := make([]*session.Event, 0, len(indexedEvents))
 	for _, item := range indexedEvents {
 		loadedEvents = append(loadedEvents, item.ev)
-	}
-	if req.NumRecentEvents > 0 && len(loadedEvents) > req.NumRecentEvents {
-		loadedEvents = loadedEvents[len(loadedEvents)-req.NumRecentEvents:]
 	}
 
 	sessionState, err := decodeSessionState(data["state"], false)
@@ -562,7 +568,13 @@ func (s *firestoreService) List(ctx context.Context, req *session.ListRequest) (
 		return nil, fmt.Errorf("firestore: listing sessions for app %q: %w", req.AppName, err)
 	}
 
-	var sessionDocs []map[string]any
+	// A session is listed under the user ID and session ID of its path, the
+	// ones Get loads it by, rather than its "userId" and "id" fields.
+	type sessionDoc struct {
+		userID, sessionID string
+		data              map[string]any
+	}
+	var sessionDocs []sessionDoc
 	for _, doc := range docs {
 		if req.UserID == "" && !belongsToRootCollection(doc.Ref, s.rootCollection, req.AppName, s.sessionsCollection) {
 			continue
@@ -574,7 +586,7 @@ func (s *firestoreService) List(ctx context.Context, req *session.ListRequest) (
 		if statusStr, _ := d["status"].(string); statusStr == sessionStatusDeleting {
 			continue
 		}
-		sessionDocs = append(sessionDocs, d)
+		sessionDocs = append(sessionDocs, sessionDoc{userID: doc.Ref.Parent.Parent.ID, sessionID: doc.Ref.ID, data: d})
 	}
 
 	appSnap, err := s.appStateDocRef(req.AppName).Get(ctx)
@@ -595,9 +607,7 @@ func (s *firestoreService) List(ctx context.Context, req *session.ListRequest) (
 	} else {
 		uniqueUsers := make(map[string]struct{})
 		for _, sd := range sessionDocs {
-			if uid, ok := sd["userId"].(string); ok && uid != "" {
-				uniqueUsers[uid] = struct{}{}
-			}
+			uniqueUsers[sd.userID] = struct{}{}
 		}
 		if len(uniqueUsers) > 0 {
 			sortedUIDs := make([]string, 0, len(uniqueUsers))
@@ -624,25 +634,23 @@ func (s *firestoreService) List(ctx context.Context, req *session.ListRequest) (
 
 	sessions := make([]session.Session, 0, len(sessionDocs))
 	for _, sd := range sessionDocs {
-		sid, _ := sd["id"].(string)
-		appName, _ := sd["appName"].(string)
-		uid, _ := sd["userId"].(string)
-
-		sState, err := decodeSessionState(sd["state"], false)
+		// A session whose state does not decode, such as adk-python state
+		// holding NaN, fails Get too, so it is left out rather than failing
+		// the whole list.
+		sState, err := decodeSessionState(sd.data["state"], false)
 		if err != nil {
-			return nil, fmt.Errorf("firestore: decoding state for session %q: %w", sid, err)
+			continue
 		}
-		uState := userStatesMap[uid]
-		merged := mergeStates(appState, uState, sState)
+		merged := mergeStates(appState, userStatesMap[sd.userID], sState)
 
 		sessions = append(sessions, &localSession{
-			appName:   appName,
-			userID:    uid,
-			sessionID: sid,
+			appName:   req.AppName,
+			userID:    sd.userID,
+			sessionID: sd.sessionID,
 			state:     merged,
 			events:    make([]*session.Event, 0),
-			updatedAt: parseUpdateTime(sd["updateTime"]),
-			revision:  parseRevision(sd["revision"]),
+			updatedAt: parseUpdateTime(sd.data["updateTime"]),
+			revision:  parseRevision(sd.data["revision"]),
 		})
 	}
 
@@ -796,120 +804,104 @@ func (s *firestoreService) AppendEvent(ctx context.Context, curSession session.S
 		expectedRev := sess.currentRevision()
 
 		var newRevision int64
-		appendTx := func(eventData any) error {
-			return s.runTransaction(ctx, func(_ context.Context, tx *fs.Transaction) error {
-				sessionSnap, txErr := tx.Get(sessionRef)
-				if txErr != nil {
-					if status.Code(txErr) == codes.NotFound {
-						return fmt.Errorf("%w: %q: %w", session.ErrNotFound, sess.ID(), txErr)
-					}
-					return fmt.Errorf("reading session %q: %w", sess.ID(), txErr)
+		err := s.runTransaction(ctx, func(_ context.Context, tx *fs.Transaction) error {
+			sessionSnap, txErr := tx.Get(sessionRef)
+			if txErr != nil {
+				if status.Code(txErr) == codes.NotFound {
+					return fmt.Errorf("%w: %q: %w", session.ErrNotFound, sess.ID(), txErr)
 				}
-				if !sessionSnap.Exists() {
-					return fmt.Errorf("%w: %q", session.ErrNotFound, sess.ID())
-				}
+				return fmt.Errorf("reading session %q: %w", sess.ID(), txErr)
+			}
+			if !sessionSnap.Exists() {
+				return fmt.Errorf("%w: %q", session.ErrNotFound, sess.ID())
+			}
 
-				sessionDoc := sessionSnap.Data()
-				if statusStr, _ := sessionDoc["status"].(string); statusStr == sessionStatusDeleting {
-					return fmt.Errorf("%w: session %q is being deleted", session.ErrNotFound, sess.ID())
-				}
+			sessionDoc := sessionSnap.Data()
+			if statusStr, _ := sessionDoc["status"].(string); statusStr == sessionStatusDeleting {
+				return fmt.Errorf("%w: session %q is being deleted", session.ErrNotFound, sess.ID())
+			}
 
-				currentRevision := parseRevision(sessionDoc["revision"])
-				if currentRevision != expectedRev {
-					return fmt.Errorf("%w: session %q expected revision %d, stored revision is %d",
-						ErrStaleSession, sess.ID(), expectedRev, currentRevision)
-				}
+			currentRevision := parseRevision(sessionDoc["revision"])
+			if currentRevision != expectedRev {
+				return fmt.Errorf("%w: session %q expected revision %d, stored revision is %d",
+					ErrStaleSession, sess.ID(), expectedRev, currentRevision)
+			}
 
-				// Merge session-scoped deltas onto the stored session state inside the
-				// transaction, matching session/database rather than
-				// adk-python's in-memory snapshot (firestore_session_service.py:675-681)
-				// so uncommitted in-memory State().Set mutations do not leak to storage.
-				// Numbers stay as written so the rewrite keeps the keys this event
-				// does not touch exact, such as an integer above 2^53 that
-				// adk-python stored.
-				currentSessionState, stateErr := decodeSessionState(sessionDoc["state"], true)
-				if stateErr != nil {
-					return fmt.Errorf("decoding stored state for session %q: %w", sess.ID(), stateErr)
-				}
-				maps.Copy(currentSessionState, sessionUpdates)
-				sessionStateJSON, stateErr := marshalSessionState(currentSessionState)
-				if stateErr != nil {
-					return fmt.Errorf("marshaling session state: %w", stateErr)
-				}
+			// Merge session-scoped deltas onto the stored session state inside the
+			// transaction, matching session/database rather than
+			// adk-python's in-memory snapshot (firestore_session_service.py:675-681)
+			// so uncommitted in-memory State().Set mutations do not leak to storage.
+			// Numbers stay as written so the rewrite keeps the keys this event
+			// does not touch exact, such as an integer above 2^53 that
+			// adk-python stored.
+			currentSessionState, stateErr := decodeSessionState(sessionDoc["state"], true)
+			if stateErr != nil {
+				return fmt.Errorf("decoding stored state for session %q: %w", sess.ID(), stateErr)
+			}
+			maps.Copy(currentSessionState, sessionUpdates)
+			sessionStateJSON, stateErr := marshalSessionState(currentSessionState)
+			if stateErr != nil {
+				return fmt.Errorf("marshaling session state: %w", stateErr)
+			}
 
-				var appSnap, userSnap *fs.DocumentSnapshot
-				if len(appUpdates) > 0 {
-					appSnap, txErr = tx.Get(appRef)
-					if txErr != nil && status.Code(txErr) != codes.NotFound {
-						return fmt.Errorf("reading app state: %w", txErr)
-					}
-				}
-				if len(userUpdates) > 0 {
-					userSnap, txErr = tx.Get(userRef)
-					if txErr != nil && status.Code(txErr) != codes.NotFound {
-						return fmt.Errorf("reading user state: %w", txErr)
-					}
-				}
-
-				if len(appUpdates) > 0 {
-					currentApp := snapshotMapOrEmpty(appSnap)
-					encodedApp, encErr := encodeFirestoreState(currentApp, appUpdates)
-					if encErr != nil {
-						return fmt.Errorf("encoding app state: %w", encErr)
-					}
-					if err := tx.Set(appRef, encodedApp); err != nil {
-						return fmt.Errorf("writing app state: %w", err)
-					}
-				}
-				if len(userUpdates) > 0 {
-					currentUser := snapshotMapOrEmpty(userSnap)
-					encodedUser, encErr := encodeFirestoreState(currentUser, userUpdates)
-					if encErr != nil {
-						return fmt.Errorf("encoding user state: %w", encErr)
-					}
-					if err := tx.Set(userRef, encodedUser); err != nil {
-						return fmt.Errorf("writing user state: %w", err)
-					}
-				}
-
-				newRevision = currentRevision + 1
-				eventTimeUTC := event.Timestamp.UTC()
-				if err := tx.Update(sessionRef, []fs.Update{
-					{Path: "state", Value: sessionStateJSON},
-					{Path: "updateTime", Value: eventTimeUTC},
-					{Path: "revision", Value: newRevision},
-				}); err != nil {
-					return fmt.Errorf("updating session %q: %w", sess.ID(), err)
-				}
-
-				if err := tx.Create(eventRef, map[string]any{
-					"event_data":   eventData,
-					"timestamp":    eventTimeUTC,
-					"invocationId": event.InvocationID,
-					"appName":      sess.AppName(),
-					"userId":       sess.UserID(),
-					"revision":     newRevision,
-				}); err != nil {
-					return fmt.Errorf("writing event %q: %w", event.ID, err)
-				}
-
-				return nil
-			})
-		}
-		err := appendTx(eventData)
-		// measureFirestoreValue does not model every Firestore limit: an
-		// index entry's size depends on the document's name, and databases
-		// differ on some shapes. A commit applies nothing when it fails, so
-		// an event Firestore rejects as a map is appended as a string. When
-		// the string is too large or would not read back, Firestore's error
-		// stands.
-		if m, isMap := eventData.(map[string]any); isMap && status.Code(err) == codes.InvalidArgument {
-			if asString, strErr := eventDataString(event.ID, m); strErr == nil {
-				if _, strErr = decodeEventData(asString); strErr == nil {
-					err = appendTx(asString)
+			var appSnap, userSnap *fs.DocumentSnapshot
+			if len(appUpdates) > 0 {
+				appSnap, txErr = tx.Get(appRef)
+				if txErr != nil && status.Code(txErr) != codes.NotFound {
+					return fmt.Errorf("reading app state: %w", txErr)
 				}
 			}
-		}
+			if len(userUpdates) > 0 {
+				userSnap, txErr = tx.Get(userRef)
+				if txErr != nil && status.Code(txErr) != codes.NotFound {
+					return fmt.Errorf("reading user state: %w", txErr)
+				}
+			}
+
+			if len(appUpdates) > 0 {
+				currentApp := snapshotMapOrEmpty(appSnap)
+				encodedApp, encErr := encodeFirestoreState(currentApp, appUpdates)
+				if encErr != nil {
+					return fmt.Errorf("encoding app state: %w", encErr)
+				}
+				if err := tx.Set(appRef, encodedApp); err != nil {
+					return fmt.Errorf("writing app state: %w", err)
+				}
+			}
+			if len(userUpdates) > 0 {
+				currentUser := snapshotMapOrEmpty(userSnap)
+				encodedUser, encErr := encodeFirestoreState(currentUser, userUpdates)
+				if encErr != nil {
+					return fmt.Errorf("encoding user state: %w", encErr)
+				}
+				if err := tx.Set(userRef, encodedUser); err != nil {
+					return fmt.Errorf("writing user state: %w", err)
+				}
+			}
+
+			newRevision = currentRevision + 1
+			eventTimeUTC := event.Timestamp.UTC()
+			if err := tx.Update(sessionRef, []fs.Update{
+				{Path: "state", Value: sessionStateJSON},
+				{Path: "updateTime", Value: eventTimeUTC},
+				{Path: "revision", Value: newRevision},
+			}); err != nil {
+				return fmt.Errorf("updating session %q: %w", sess.ID(), err)
+			}
+
+			if err := tx.Create(eventRef, map[string]any{
+				"event_data":   eventData,
+				"timestamp":    eventTimeUTC,
+				"invocationId": event.InvocationID,
+				"appName":      sess.AppName(),
+				"userId":       sess.UserID(),
+				"revision":     newRevision,
+			}); err != nil {
+				return fmt.Errorf("writing event %q: %w", event.ID, err)
+			}
+
+			return nil
+		})
 		if err != nil {
 			return fmt.Errorf("firestore: append event: %w", err)
 		}
@@ -1166,51 +1158,30 @@ func decodeSessionState(raw any, exactNumbers bool) (map[string]any, error) {
 	}
 }
 
-// encodeEventData serializes event with snake_case schema keys and float
-// epoch-second timestamps, the shape adk-python's Event dumps. It returns a
-// native map, as adk-python releases through 2.13.0 store and read
-// (event.model_dump(exclude_none=True, mode="json")), unless Firestore would
-// reject the map, or might, as for an array directly inside another array
-// (see firestoreMeasure);
-// that event is returned as the JSON string adk-python's main branch stores
-// for every event (event.model_dump_json(exclude_none=True),
-// firestore_session_service.py:701) and reads alongside maps (line 418).
-//
-// Writing a map whenever Firestore accepts one diverges from adk-python main
-// on purpose: released adk-python cannot read a string, so this keeps Go
-// sessions readable by it.
-// TODO(#2057): store every event as a string once a released adk-python
-// reads one.
-func encodeEventData(event *session.Event) (any, error) {
+// encodeEventData returns event as the JSON string adk-python 2.14.0 and later
+// store as event_data (event.model_dump_json(exclude_none=True),
+// firestore_session_service.py:700): snake_case field names, keys inside user
+// data as written, and timestamps as float epoch seconds. As one string field
+// it is not subject to Firestore's limits on map fields, such as an array
+// directly inside an array or the number of index entries.
+func encodeEventData(event *session.Event) (string, error) {
 	b, err := json.Marshal(event)
 	if err != nil {
-		return nil, fmt.Errorf("firestore: marshaling event %q: %w", event.ID, err)
+		return "", fmt.Errorf("firestore: marshaling event %q: %w", event.ID, err)
 	}
+	// Numbers stay json.Number so they are written back as they were
+	// marshaled.
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.UseNumber()
 	var out map[string]any
 	if err := dec.Decode(&out); err != nil {
-		return nil, fmt.Errorf("firestore: decoding marshaled event %q: %w", event.ID, err)
-	}
-	// Integers stay int64 so a map stores them as Firestore integers, as
-	// adk-python does.
-	for k, v := range out {
-		out[k] = jsonNumbersToGo(v)
+		return "", fmt.Errorf("firestore: decoding marshaled event %q: %w", event.ID, err)
 	}
 	out = convertEventMapKeyCase(out, camelToSnake)
 	out["timestamp"] = timeToEpochSeconds(event.Timestamp)
-	// adk-python dumps a cache's times as floats, so a whole second stays a
-	// Firestore double rather than becoming an integer.
-	if cm, ok := out["cache_metadata"].(map[string]any); ok {
-		for _, k := range []string{"expire_time", "created_at"} {
-			if i, ok := cm[k].(int64); ok {
-				cm[k] = float64(i)
-			}
-		}
-	}
 	if c := event.Actions.Compaction; c != nil {
 		if err := encodeCompactionForPython(out, c); err != nil {
-			return nil, fmt.Errorf("firestore: encoding compaction of event %q: %w", event.ID, err)
+			return "", fmt.Errorf("firestore: encoding compaction of event %q: %w", event.ID, err)
 		}
 	}
 	// A nil part is not stored, as session/vertexai does: adk-python rejects a
@@ -1221,26 +1192,17 @@ func encodeEventData(event *session.Event) (any, error) {
 			dropNilParts(comp["compacted_content"])
 		}
 	}
-	if m := measureFirestoreValue(out); m.ok && m.size <= maxFirestorePayloadBytes && m.values <= maxFirestoreIndexedValues {
-		return out, nil
-	}
-	return eventDataString(event.ID, out)
-}
-
-// eventDataString returns the event_data map of the event with the given ID
-// as the JSON string adk-python's main branch stores.
-func eventDataString(eventID string, eventData map[string]any) (any, error) {
-	b, err := json.Marshal(eventData)
+	data, err := json.Marshal(out)
 	if err != nil {
-		return nil, fmt.Errorf("firestore: marshaling event %q: %w", eventID, err)
+		return "", fmt.Errorf("firestore: marshaling event %q: %w", event.ID, err)
 	}
-	if len(b) > maxFirestorePayloadBytes {
-		return nil, fmt.Errorf(
+	if len(data) > maxFirestorePayloadBytes {
+		return "", fmt.Errorf(
 			"firestore: event %q serialized size (%d bytes) exceeds the %d-byte Firestore payload limit; store large binary payloads in artifact.Service and reference them via genai.FileData URIs",
-			eventID, len(b), maxFirestorePayloadBytes,
+			event.ID, len(data), maxFirestorePayloadBytes,
 		)
 	}
-	return string(b), nil
+	return string(data), nil
 }
 
 const (
@@ -1251,14 +1213,9 @@ const (
 	// is below Firestore's 1,500-byte limit, so a path near the limit is
 	// treated as too long rather than risked.
 	maxFirestoreFieldPathBytes = 1024
-	// maxFirestoreIndexedValues bounds the values of one field that
-	// Firestore indexes. It writes two index entries for each by default and
-	// rejects a document with more than 40,000; this leaves room for the
-	// document's other fields.
-	maxFirestoreIndexedValues = 18000
 )
 
-// firestoreMeasure is what measureFirestoreValue learns about a value.
+// firestoreMeasure is what measureFirestoreDocument learns about a document.
 type firestoreMeasure struct {
 	// ok is false when Firestore does not store the value as a field: it
 	// holds an array directly inside an array, a map key that is empty or
@@ -1270,24 +1227,6 @@ type firestoreMeasure struct {
 	// its UTF-8 length plus one, a number 8 bytes, a boolean or null 1 byte,
 	// a map or array the sum of its entries, a map key its length plus one.
 	size int
-	// values bounds what Firestore indexes: the value itself, every value
-	// of a map at any depth, and each element of an array. Firestore counts
-	// equal elements of an array once and does not index the fields of a map
-	// inside an array, so nothing under an event's content parts counts.
-	// Measured on a real database: 19,000 distinct strings in a map or an
-	// array are accepted and 21,000 rejected, as are 9,900 and 10,100
-	// one-key maps or one-element arrays in a map; an array of 19,000
-	// distinct three-key maps is accepted.
-	values int
-	// arrays is how many arrays enclose the value being measured.
-	arrays int
-}
-
-// measureFirestoreValue measures v as the value of a document field.
-func measureFirestoreValue(v any) firestoreMeasure {
-	m := firestoreMeasure{ok: true}
-	m.add(v, 1, 0, false)
-	return m
 }
 
 // measureFirestoreDocument measures fields as the fields of a document.
@@ -1300,9 +1239,6 @@ func measureFirestoreDocument(fields map[string]any) firestoreMeasure {
 // add measures v, which sits depth levels deep, under field names totalling
 // pathBytes, and directly inside an array when inList is set.
 func (m *firestoreMeasure) add(v any, depth, pathBytes int, inList bool) {
-	if m.arrays == 0 {
-		m.values++
-	}
 	switch x := v.(type) {
 	case map[string]any:
 		if depth > maxFirestoreValueDepth {
@@ -1324,14 +1260,9 @@ func (m *firestoreMeasure) add(v any, depth, pathBytes int, inList bool) {
 			m.ok = false
 			return
 		}
-		if m.arrays == 0 {
-			m.values += len(x)
-		}
-		m.arrays++
 		for _, e := range x {
 			m.add(e, depth+1, pathBytes, true)
 		}
-		m.arrays--
 	case string:
 		m.size += len(x) + 1
 	case []byte:
@@ -1375,20 +1306,16 @@ func encodeCompactionForPython(eventMap map[string]any, c *session.EventCompacti
 	return nil
 }
 
+// decodeEventData decodes event_data stored as a JSON string, in the
+// snake_case shape adk-python writes or with camelCase field names.
 func decodeEventData(raw any) (*session.Event, error) {
+	s, ok := raw.(string)
+	if !ok {
+		return nil, fmt.Errorf("unexpected event_data type %T, want a JSON string", raw)
+	}
 	var m map[string]any
-	switch v := raw.(type) {
-	case string:
-		if err := json.Unmarshal([]byte(v), &m); err != nil {
-			return nil, err
-		}
-	case map[string]any:
-		// adk-python before the JSON-string format stored a native map
-		// without nested-array wrappers, and its reader validates the map
-		// as is (firestore_session_service.py:422), so this does not unwrap.
-		m = v
-	default:
-		return nil, fmt.Errorf("unexpected event_data type %T", raw)
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return nil, err
 	}
 
 	// Normalize snake_case structural keys from adk-python's
