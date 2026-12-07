@@ -213,13 +213,7 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("message not provided"))
 			return
 		}
-		// One table of decisions for the turn, so the arrival check and the
-		// history re-check ask the policy at most once per file.
-		var decisions *fileDecisions
-		if e.config.checksFileURIs() {
-			decisions = newFileDecisions(e.config.FileURIPolicy)
-		}
-		executorPlugin, err := newExecutorPlugin(decisions)
+		executorPlugin, err := newExecutorPlugin(e.config.checksFileURIs())
 		if err != nil {
 			yield(nil, fmt.Errorf("failed to create a2a-executor plugin: %w", err))
 			return
@@ -242,6 +236,14 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			}
 		}
 
+		// One table of decisions for the turn, so the arrival check and the
+		// history re-check ask the policy at most once per file, in the
+		// context the callback returned.
+		var decisions *fileDecisions
+		if e.config.checksFileURIs() {
+			decisions = newFileDecisions(ctx, e.config.FileURIPolicy)
+			executorPlugin.decisions = decisions
+		}
 		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter, decisions)
 		if err != nil {
 			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
@@ -498,7 +500,7 @@ func (e *Executor) prepareSession(ctx context.Context, cfg RunnerConfig, meta in
 }
 
 func (e *Executor) createRunnerConfig(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (RunnerConfig, error) {
-	executorPlugin, err := newExecutorPlugin(nil)
+	executorPlugin, err := newExecutorPlugin(false)
 	if err != nil {
 		return RunnerConfig{}, fmt.Errorf("failed to create a2a-plugin: %w", err)
 	}

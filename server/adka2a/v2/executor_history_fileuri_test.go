@@ -290,7 +290,7 @@ func TestCheckHistoryFileURIs_CopiesSharedContent(t *testing.T) {
 	shared := genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf"}}}, genai.RoleUser)
 	req := &model.LLMRequest{Contents: []*genai.Content{shared}}
 
-	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, uri))
+	checkHistoryFileURIs(req, newCallerFiles(nil, uri))
 
 	if got := req.Contents[0].Parts[0].Text; got != placeholderFor("application/pdf") {
 		t.Errorf("request part = %q, want the placeholder", got)
@@ -311,7 +311,7 @@ func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
 		FunctionResponse: &genai.FunctionResponse{Name: "fetch", Parts: []*genai.FunctionResponsePart{file(caller), file(own)}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, caller))
+	checkHistoryFileURIs(req, newCallerFiles(nil, caller))
 
 	var got []string
 	for _, frp := range req.Contents[0].Parts[0].FunctionResponse.Parts {
@@ -332,7 +332,7 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 		}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, caller))
+	checkHistoryFileURIs(req, newCallerFiles(nil, caller))
 
 	if got := req.Contents[0].Parts[0]; got.FileData != nil {
 		t.Errorf("request part kept the caller's file data %q", got.FileData.FileURI)
@@ -342,7 +342,7 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 // newCallerFiles returns the caller files of a turn under policy, as if the
 // caller had sent each URI as a PDF without a name.
 func newCallerFiles(policy *fileuri.Policy, uris ...string) *callerFiles {
-	c := &callerFiles{decisions: newFileDecisions(policy), byURI: map[string][]fileuriinternal.Request{}}
+	c := &callerFiles{decisions: newFileDecisions(context.Background(), policy), byURI: map[string][]fileuriinternal.Request{}}
 	for _, u := range uris {
 		c.byURI[u] = append(c.byURI[u], fileuriinternal.Request{URI: u, MIMEType: "application/pdf"})
 	}
@@ -402,7 +402,7 @@ func TestFileDecisions_DecidesPerFile(t *testing.T) {
 	const uri = "gs://uploads/f"
 	var asked []fileuri.Request
 	// Admits only PNG images, so the decision depends on more than the URI.
-	d := newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+	d := newFileDecisions(t.Context(), fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 		asked = append(asked, req)
 		return req.MIMEType == "image/png"
 	}))
@@ -412,7 +412,7 @@ func TestFileDecisions_DecidesPerFile(t *testing.T) {
 		req  fileuriinternal.Request
 		want bool
 	}{{png, true}, {pdf, false}, {png, true}, {pdf, false}} {
-		if got := d.admits(t.Context(), tc.req); got != tc.want {
+		if got := d.admits(tc.req); got != tc.want {
 			t.Errorf("admits(%+v) = %v, want %v", tc.req, got, tc.want)
 		}
 	}
@@ -424,13 +424,37 @@ func TestFileDecisions_DecidesPerFile(t *testing.T) {
 func TestCallerFiles_AdmitsURIOnlyIfEveryRequestIs(t *testing.T) {
 	const uri = "gs://uploads/f"
 	c := &callerFiles{
-		decisions: newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" })),
+		decisions: newFileDecisions(t.Context(), fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" })),
 		byURI: map[string][]fileuriinternal.Request{uri: {
 			{URI: uri, MIMEType: "image/png", Name: "a.png"},
 			{URI: uri, MIMEType: "image/png", Name: "b.png"},
 		}},
 	}
-	if c.admitsURI(t.Context(), uri) {
+	if c.admitsURI(uri) {
 		t.Error("admitsURI() = true for a URI the caller also sent under a denied name")
+	}
+}
+
+func TestCheckHistoryFileURIs_DecidesInTurnContext(t *testing.T) {
+	type turnKey struct{}
+	const uri = "gs://shared-docs/a.pdf"
+	turnCtx := context.WithValue(t.Context(), turnKey{}, "turn")
+	c := &callerFiles{
+		decisions: newFileDecisions(turnCtx, fileuri.Predicate(func(ctx context.Context, _ fileuri.Request) bool {
+			return ctx.Value(turnKey{}) == "turn" && ctx.Err() == nil
+		})),
+		byURI: map[string][]fileuriinternal.Request{uri: {{URI: uri, MIMEType: "application/pdf"}}},
+	}
+	// The check runs in a sub-agent's BeforeModelCallback, whose context a
+	// parallel agent may cancel while the turn goes on, so it must not decide
+	// the file for the turn.
+	req := &model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf"}}}, genai.RoleUser),
+	}}
+
+	checkHistoryFileURIs(req, c)
+
+	if req.Contents[0].Parts[0].FileData == nil {
+		t.Errorf("file denied: the policy was not asked in the turn's context")
 	}
 }

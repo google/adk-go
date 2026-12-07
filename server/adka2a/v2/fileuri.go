@@ -49,6 +49,11 @@ func ToGenAIPartWithPolicy(ctx context.Context, part *a2a.Part, policy *fileuri.
 // asks first. The arrival check and the model requests of parallel sub-agents
 // read it concurrently.
 type fileDecisions struct {
+	// ctx is the turn's context, as BeforeExecuteCallback returns it. The
+	// policy is asked in it whichever check comes first, so a model request
+	// made in a sub-agent's context, which a parallel agent may cancel while
+	// the turn goes on, does not decide the file for the rest of the turn.
+	ctx    context.Context
 	policy *fileuri.Policy
 
 	mu      sync.Mutex
@@ -62,14 +67,14 @@ type fileDecision struct {
 	ok   bool
 }
 
-func newFileDecisions(policy *fileuri.Policy) *fileDecisions {
-	return &fileDecisions{policy: policy, decided: map[fileuriinternal.Request]*fileDecision{}}
+func newFileDecisions(ctx context.Context, policy *fileuri.Policy) *fileDecisions {
+	return &fileDecisions{ctx: ctx, policy: policy, decided: map[fileuriinternal.Request]*fileDecision{}}
 }
 
-// admits reports whether the policy admits req, asking it in ctx the first
-// time req is seen this turn. The key holds the URI, MIME type and name, which
-// a predicate may read.
-func (d *fileDecisions) admits(ctx context.Context, req fileuriinternal.Request) bool {
+// admits reports whether the policy admits req, asking it the first time req
+// is seen this turn. The key holds the URI, MIME type and name, which a
+// predicate may read.
+func (d *fileDecisions) admits(req fileuriinternal.Request) bool {
 	d.mu.Lock()
 	dec, ok := d.decided[req]
 	if !ok {
@@ -77,14 +82,13 @@ func (d *fileDecisions) admits(ctx context.Context, req fileuriinternal.Request)
 		d.decided[req] = dec
 	}
 	d.mu.Unlock()
-	dec.once.Do(func() { dec.ok = fileuriinternal.Admit(ctx, d.policy, req) })
+	dec.once.Do(func() { dec.ok = fileuriinternal.Admit(d.ctx, d.policy, req) })
 	return dec.ok
 }
 
 // checkPart applies the turn's decisions to a part converted from the
 // caller's message, reporting each denial in ctx.
 func (d *fileDecisions) checkPart(ctx context.Context, part *genai.Part) *genai.Part {
-	return fileuriinternal.Filter(part,
-		func(req fileuriinternal.Request) bool { return d.admits(ctx, req) },
+	return fileuriinternal.Filter(part, d.admits,
 		func(uri string) { fileuriinternal.ReportDenied(ctx, uri) })
 }

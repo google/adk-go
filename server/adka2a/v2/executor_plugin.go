@@ -15,7 +15,6 @@
 package adka2a
 
 import (
-	"context"
 	"slices"
 
 	"google.golang.org/genai"
@@ -31,6 +30,10 @@ type executorPlugin struct {
 	plugin *plugin.Plugin
 
 	invocationSession session.Session
+
+	// decisions is the turn's table of decisions, set by the executor before
+	// the run starts. Nil when the caller's files are not checked.
+	decisions *fileDecisions
 
 	// callerFiles holds the files in the caller's stored messages, for one
 	// turn. The executor creates a plugin per turn.
@@ -56,29 +59,28 @@ func (c *callerFiles) holds(uri string) bool {
 // admitsURI reports whether the turn's decisions admit every file request the
 // caller sent with uri. A URI sent twice with different names is denied if
 // either request is.
-func (c *callerFiles) admitsURI(ctx context.Context, uri string) bool {
+func (c *callerFiles) admitsURI(uri string) bool {
 	for _, req := range c.byURI[uri] {
-		if !c.decisions.admits(ctx, req) {
+		if !c.decisions.admits(req) {
 			return false
 		}
 	}
 	return true
 }
 
-// newExecutorPlugin creates the executor's plugin. Unless decisions is nil,
-// it applies them to the files that the caller's messages left in the
-// session, each time a model request is built from it.
-func newExecutorPlugin(decisions *fileDecisions) (*executorPlugin, error) {
-	checkHistory := decisions != nil
+// newExecutorPlugin creates the executor's plugin. When checkHistory is set,
+// it applies the turn's decisions to the files that the caller's messages
+// left in the session, each time a model request is built from it.
+func newExecutorPlugin(checkHistory bool) (*executorPlugin, error) {
 	execPlugin := &executorPlugin{}
 	cfg := plugin.Config{
 		Name: "a2a-executor",
 		BeforeRunCallback: func(ic agent.InvocationContext) (*genai.Content, error) {
 			execPlugin.invocationSession = ic.Session()
-			if checkHistory {
+			if checkHistory && execPlugin.decisions != nil {
 				// The caller's message for this turn is already stored, and no
 				// other caller message arrives until the next turn.
-				execPlugin.callerFiles = &callerFiles{decisions: decisions, byURI: callerFileRequests(ic.Session())}
+				execPlugin.callerFiles = &callerFiles{decisions: execPlugin.decisions, byURI: callerFileRequests(ic.Session())}
 			}
 			return nil, nil
 		},
@@ -87,9 +89,9 @@ func newExecutorPlugin(decisions *fileDecisions) (*executorPlugin, error) {
 		// The request is rebuilt from the whole session on every model call, so
 		// a URI a caller sent before the policy existed, or before it was
 		// narrowed, would reach the model again without this check.
-		cfg.BeforeModelCallback = func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+		cfg.BeforeModelCallback = func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 			if c := execPlugin.callerFiles; c != nil {
-				checkHistoryFileURIs(ctx, req, c)
+				checkHistoryFileURIs(req, c)
 			}
 			return nil, nil
 		}
@@ -108,7 +110,7 @@ func newExecutorPlugin(decisions *fileDecisions) (*executorPlugin, error) {
 // is checked too. A request processor may add contents it shares with other
 // owners, such as a loaded artifact, so a changed content is replaced by a
 // copy, never edited.
-func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, c *callerFiles) {
+func checkHistoryFileURIs(req *model.LLMRequest, c *callerFiles) {
 	if len(c.byURI) == 0 {
 		return
 	}
@@ -120,7 +122,7 @@ func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, c *callerF
 		for j, p := range content.Parts {
 			parts[j] = p
 			if c.holdsFileIn(p) {
-				parts[j] = checkCallerFiles(ctx, c, p)
+				parts[j] = checkCallerFiles(c, p)
 			}
 		}
 		req.Contents[i] = &genai.Content{Role: content.Role, Parts: parts}
@@ -132,9 +134,9 @@ func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, c *callerF
 // in a function response is dropped from a copy of it. Files from other
 // sources in the same function response are kept. Denials are not logged: the
 // caller's message was checked, and logged, when it arrived.
-func checkCallerFiles(ctx context.Context, c *callerFiles, p *genai.Part) *genai.Part {
+func checkCallerFiles(c *callerFiles, p *genai.Part) *genai.Part {
 	return fileuriinternal.Filter(p, func(req fileuriinternal.Request) bool {
-		return !c.holds(req.URI) || c.admitsURI(ctx, req.URI)
+		return !c.holds(req.URI) || c.admitsURI(req.URI)
 	}, nil)
 }
 
