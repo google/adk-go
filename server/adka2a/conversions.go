@@ -74,7 +74,8 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 }
 
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
-// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], as in [ToGenAIPart].
+// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
+// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set. Each denial is logged and recorded on the span in ctx.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	v1Event, err := a2av0.ToV1Event(event)
 	if err != nil {
