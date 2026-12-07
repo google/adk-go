@@ -47,9 +47,9 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 
 // A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 // For the parts it does not convert itself, an implementation should call
-// [ToGenAIPartWithPolicy] with the context it receives and the configured
-// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every file
-// URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
+// [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
+// default policy): [ToGenAIPart] denies every file URI unless the
+// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 // nil returns are considered intentionally dropped parts.
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error)
 
@@ -127,10 +127,9 @@ type ExecutorConfig struct {
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 	// For the parts it does not convert itself, an implementation should call
-	// [ToGenAIPartWithPolicy] with the context it receives and the configured
-	// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every
-	// file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is
-	// set.
+	// [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
+	// default policy): [ToGenAIPart] denies every file URI unless the
+	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter A2APartConverter
 
