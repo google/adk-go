@@ -35,14 +35,23 @@ func init() {
 // ToGenAIPartWithPolicy converts part like [ToGenAIPart], with policy (nil for
 // the default) deciding which file URIs reach the model, as
 // [fileuri.Policy.CheckPart] does. A custom [A2APartConverter] can call it for
-// the parts it does not convert itself.
+// the parts it does not convert itself. Called with the context the executor
+// passes to the converter and the executor's FileURIPolicy, it uses the
+// turn's decisions, so the policy is still asked at most once per file.
 func ToGenAIPartWithPolicy(ctx context.Context, part *a2a.Part, policy *fileuri.Policy) (*genai.Part, error) {
 	parts, err := toGenAIPartsUnchecked([]*a2a.Part{part})
 	if err != nil {
 		return nil, err
 	}
+	if d, ok := ctx.Value(fileDecisionsKey{}).(*fileDecisions); ok && d.policy == policy {
+		return d.checkPart(ctx, parts[0]), nil
+	}
 	return policy.CheckPart(ctx, parts[0]), nil
 }
+
+// fileDecisionsKey is the context key under which the executor passes the
+// turn's decisions to an A2APartConverter.
+type fileDecisionsKey struct{}
 
 // fileDecisions holds a policy's decision for each caller file in one turn,
 // so the policy is asked about each at most once per turn, whichever check

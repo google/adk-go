@@ -346,3 +346,27 @@ func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 		t.Errorf("ToGenAIParts() (-want +got):\n%s", diff)
 	}
 }
+
+func TestExecutor_ConverterSharesTurnDecisions(t *testing.T) {
+	const uri = "gs://shared/a.pdf"
+	var mu sync.Mutex
+	calls := 0
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return true
+	})
+	// A converter written as A2APartConverter's doc asks.
+	converter := func(ctx context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
+		return ToGenAIPartWithPolicy(ctx, part, policy)
+	}
+	llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, A2APartConverter: converter}, genai.BackendUnspecified,
+		a2a.NewFileURLPart(uri, "application/pdf"))
+	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
+		t.Errorf("model request files (-want +got):\n%s", diff)
+	}
+	if calls != 1 {
+		t.Errorf("predicate called %d times for one file in one turn, want 1", calls)
+	}
+}

@@ -212,9 +212,15 @@ func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConv
 			return nil, err
 		}
 	} else {
+		convCtx := ctx
+		if decisions != nil {
+			// A converter that calls ToGenAIPartWithPolicy decides through
+			// the same table, so the check below asks the policy nothing new.
+			convCtx = context.WithValue(ctx, fileDecisionsKey{}, decisions)
+		}
 		parts = make([]*genai.Part, 0, len(msg.Parts))
 		for _, part := range msg.Parts {
-			cp, err := converter(ctx, a2a.Event(msg), part)
+			cp, err := converter(convCtx, a2a.Event(msg), part)
 			if err != nil {
 				return nil, err
 			}
