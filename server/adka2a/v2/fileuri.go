@@ -52,11 +52,18 @@ type fileDecisions struct {
 	policy *fileuri.Policy
 
 	mu      sync.Mutex
-	decided map[fileuriinternal.Request]bool
+	decided map[fileuriinternal.Request]*fileDecision
+}
+
+// fileDecision is one request's decision, made once. A slow predicate holds up
+// only the checks of the same request, not those of other files.
+type fileDecision struct {
+	once sync.Once
+	ok   bool
 }
 
 func newFileDecisions(policy *fileuri.Policy) *fileDecisions {
-	return &fileDecisions{policy: policy, decided: map[fileuriinternal.Request]bool{}}
+	return &fileDecisions{policy: policy, decided: map[fileuriinternal.Request]*fileDecision{}}
 }
 
 // admits reports whether the policy admits req, asking it in ctx the first
@@ -64,13 +71,14 @@ func newFileDecisions(policy *fileuri.Policy) *fileDecisions {
 // a predicate may read.
 func (d *fileDecisions) admits(ctx context.Context, req fileuriinternal.Request) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if ok, seen := d.decided[req]; seen {
-		return ok
+	dec, ok := d.decided[req]
+	if !ok {
+		dec = &fileDecision{}
+		d.decided[req] = dec
 	}
-	ok := fileuriinternal.Admit(ctx, d.policy, req)
-	d.decided[req] = ok
-	return ok
+	d.mu.Unlock()
+	dec.once.Do(func() { dec.ok = fileuriinternal.Admit(ctx, d.policy, req) })
+	return dec.ok
 }
 
 // checkPart applies the turn's decisions to a part converted from the
