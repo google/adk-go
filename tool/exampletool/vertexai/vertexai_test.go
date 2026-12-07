@@ -27,6 +27,7 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/genai"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -92,6 +93,25 @@ func makeResult(searchKey string, score float32, expectedContents ...*aiplatform
 			},
 		},
 	}
+}
+
+// startFakeExampleStoreServer serves an in-memory Example Store that answers
+// every search with an empty response. It returns the store and the listener
+// that reaches it.
+func startFakeExampleStoreServer(t *testing.T) (*fakeExampleStoreServer, *bufconn.Listener) {
+	t.Helper()
+	listener := bufconn.Listen(1024 * 1024)
+	srv := grpc.NewServer()
+	fakeSrv := &fakeExampleStoreServer{resp: &aiplatformpb.SearchExamplesResponse{}}
+	aiplatformpb.RegisterExampleStoreServiceServer(srv, fakeSrv)
+	go func() {
+		_ = srv.Serve(listener)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = listener.Close()
+	})
+	return fakeSrv, listener
 }
 
 func TestProvider_ConfigValidation(t *testing.T) {
@@ -191,6 +211,137 @@ func TestProvider_ConfigValidation(t *testing.T) {
 		// A canceled per-call context fails SearchExamples.
 		if _, err := p.Examples(canceledCtx, "hi"); err == nil {
 			t.Error("Examples() with canceled context succeeded, want error")
+		}
+	})
+
+	t.Run("NewProvider applies caller options after regional endpoint", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			opts       []option.ClientOption
+			wantTarget string
+		}{
+			{
+				name:       "options without endpoint keep regional endpoint",
+				wantTarget: "us-central1-aiplatform.googleapis.com:443",
+			},
+			{
+				name:       "caller endpoint overrides regional endpoint",
+				opts:       []option.ClientOption{option.WithEndpoint("custom.example:443")},
+				wantTarget: "custom.example:443",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, listener := startFakeExampleStoreServer(t)
+
+				var gotDialTarget string
+				opts := append([]option.ClientOption{
+					option.WithoutAuthentication(),
+					option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+					option.WithGRPCDialOption(grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
+						gotDialTarget = addr
+						return listener.Dial()
+					})),
+				}, tc.opts...)
+				p, err := NewProvider(t.Context(), &ProviderConfig{ExampleStoreName: "projects/p/locations/us-central1/exampleStores/s"}, opts...)
+				if err != nil {
+					t.Fatalf("NewProvider() error = %v", err)
+				}
+				closer, ok := p.(io.Closer)
+				if !ok {
+					t.Fatal("returned Provider does not implement io.Closer")
+				}
+				t.Cleanup(func() {
+					if err := closer.Close(); err != nil {
+						t.Errorf("Close() error = %v", err)
+					}
+				})
+
+				if _, err := p.Examples(t.Context(), "hi"); err != nil {
+					t.Fatalf("Examples() error = %v", err)
+				}
+				if gotDialTarget != tc.wantTarget {
+					t.Errorf("dialed target = %q, want %q", gotDialTarget, tc.wantTarget)
+				}
+			})
+		}
+	})
+
+	t.Run("Close closes connection passed with WithGRPCConn", func(t *testing.T) {
+		fakeSrv, listener := startFakeExampleStoreServer(t)
+		conn, err := grpc.NewClient("passthrough:///bufnet",
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				return listener.Dial()
+			}),
+		)
+		if err != nil {
+			t.Fatalf("grpc.NewClient() error = %v", err)
+		}
+		// Releases the connection when the test fails before the provider closes it.
+		t.Cleanup(func() {
+			_ = conn.Close()
+		})
+
+		const storeName = "projects/p/locations/us-central1/exampleStores/s"
+		p, err := NewProvider(t.Context(), &ProviderConfig{ExampleStoreName: storeName}, option.WithGRPCConn(conn))
+		if err != nil {
+			t.Fatalf("NewProvider() error = %v", err)
+		}
+		if _, err := p.Examples(t.Context(), "hi"); err != nil {
+			t.Fatalf("Examples() error = %v", err)
+		}
+		if got := fakeSrv.gotReq.GetExampleStore(); got != storeName {
+			t.Errorf("SearchExamples ExampleStore = %q, want %q", got, storeName)
+		}
+
+		closer, ok := p.(io.Closer)
+		if !ok {
+			t.Fatal("returned Provider does not implement io.Closer")
+		}
+		if err := closer.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+		if got := conn.GetState(); got != connectivity.Shutdown {
+			t.Errorf("connection state after Close() = %v, want %v", got, connectivity.Shutdown)
+		}
+	})
+
+	t.Run("NewProvider ignores nil client options", func(t *testing.T) {
+		_, listener := startFakeExampleStoreServer(t)
+
+		var gotDialTarget string
+		p, err := NewProvider(
+			t.Context(),
+			&ProviderConfig{ExampleStoreName: "projects/p/locations/us-central1/exampleStores/s"},
+			nil,
+			option.WithoutAuthentication(),
+			option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+			nil,
+			option.WithGRPCDialOption(grpc.WithContextDialer(func(_ context.Context, addr string) (net.Conn, error) {
+				gotDialTarget = addr
+				return listener.Dial()
+			})),
+			option.WithEndpoint("custom.example:443"),
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("NewProvider() error = %v", err)
+		}
+		closer, ok := p.(io.Closer)
+		if !ok {
+			t.Fatal("returned Provider does not implement io.Closer")
+		}
+		t.Cleanup(func() {
+			if err := closer.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+		})
+
+		if _, err := p.Examples(t.Context(), "hi"); err != nil {
+			t.Fatalf("Examples() error = %v", err)
+		}
+		if gotDialTarget != "custom.example:443" {
+			t.Errorf("dialed target = %q, want %q", gotDialTarget, "custom.example:443")
 		}
 	})
 
