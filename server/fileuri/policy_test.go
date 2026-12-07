@@ -111,6 +111,8 @@ var neverSafe = []string{
 	"http://2130706433/a.pdf",
 	"http://0x7f000001/a.pdf",
 	"http://127.1/a.pdf",
+	"http://10.0.0.9/a.pdf",
+	"http://1.2.3.9/a.pdf",
 	"https://example.com./a.pdf",
 	"https://exämple.com/a.pdf",
 	"https://example.com/a b.pdf",
@@ -608,10 +610,10 @@ func TestPolicy_SpanEvent(t *testing.T) {
 			t.Errorf("unexpected event %q", ev.Name)
 		}
 		for _, attr := range ev.Attributes {
-			if strings.Contains(attr.Value.Emit(), "secret") || strings.Contains(attr.Value.Emit(), "abc123") {
-				t.Errorf("event attribute %s = %q reveals the URI", attr.Key, attr.Value.Emit())
+			if strings.Contains(attr.Value.String(), "secret") || strings.Contains(attr.Value.String(), "abc123") {
+				t.Errorf("event attribute %s = %q reveals the URI", attr.Key, attr.Value.String())
 			}
-			got = append(got, string(attr.Key)+"="+attr.Value.Emit())
+			got = append(got, string(attr.Key)+"="+attr.Value.String())
 		}
 	}
 	want := []string{

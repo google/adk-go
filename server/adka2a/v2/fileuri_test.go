@@ -26,6 +26,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -203,6 +205,32 @@ func TestExecutor_FileURIPolicyGetsBeforeExecuteContext(t *testing.T) {
 	})
 }
 
+func TestExecutor_HistoryRecheckLogsNothing(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	const victim = "gs://victim-bucket/secret.pdf"
+	conv := newA2AConversation()
+	conv.store(t, storedEvent("user", nil, victim))
+	var buf bytes.Buffer
+	recorder := tracetest.NewSpanRecorder()
+	ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test").Start(
+		log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
+	got := conv.turnContext(t, ctx, ExecutorConfig{})
+	span.End()
+	if diff := cmp.Diff([]string{placeholderFor("application/pdf")}, got); diff != "" {
+		t.Errorf("model request (-want +got):\n%s", diff)
+	}
+	if strings.Contains(buf.String(), "denied") {
+		t.Errorf("history re-check logged a denial: %q", buf.String())
+	}
+	for _, s := range recorder.Ended() {
+		for _, ev := range s.Events() {
+			if ev.Name == fileuriinternal.DeniedEvent {
+				t.Errorf("history re-check recorded a span event on %q", s.Name())
+			}
+		}
+	}
+}
+
 func TestFileDecisions_ConcurrentUse(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
@@ -255,12 +283,50 @@ func TestToGenAIPartWithPolicy_LogsDenials(t *testing.T) {
 	}
 }
 
+func TestFileURIPolicy_DeniedFunctionResponseFileIsReported(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	var buf bytes.Buffer
+	recorder := tracetest.NewSpanRecorder()
+	ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test").Start(
+		log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
+	var policy *fileuri.Policy
+	got := policy.CheckPart(ctx, &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "fetch", Parts: []*genai.FunctionResponsePart{
+		{FileData: &genai.FunctionResponseFileData{FileURI: "gs://secret-bucket/a.png", MIMEType: "image/png"}},
+	}}})
+	span.End()
+	if len(got.FunctionResponse.Parts) != 0 {
+		t.Errorf("CheckPart() kept the denied function response file: %+v", got.FunctionResponse.Parts)
+	}
+	if log := buf.String(); strings.Count(log, "\n") != 1 || !strings.Contains(log, "level=WARN") || !strings.Contains(log, "uri_scheme=gs") || strings.Contains(log, "secret") {
+		t.Errorf("log = %q, want one WARN line with uri_scheme=gs and no URI", log)
+	}
+	var events []string
+	for _, ev := range recorder.Ended()[0].Events() {
+		for _, attr := range ev.Attributes {
+			events = append(events, ev.Name+" "+string(attr.Key)+"="+attr.Value.String())
+		}
+	}
+	if diff := cmp.Diff([]string{fileuriinternal.DeniedEvent + " uri_scheme=gs"}, events); diff != "" {
+		t.Errorf("span events (-want +got):\n%s", diff)
+	}
+}
+
 func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 	t.Setenv(allowAllEnv, "")
+	frPart := a2a.NewDataPart(map[string]any{
+		"id":       "call-1",
+		"name":     "fetch",
+		"response": map[string]any{"ok": true},
+		"parts": []any{
+			map[string]any{"fileData": map[string]any{"fileUri": "gs://other-bucket/a.png", "mimeType": "image/png"}},
+		},
+	})
+	frPart.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
 	got, err := ToGenAIParts([]*a2a.Part{
 		a2a.NewTextPart("before"),
 		a2a.NewFileURLPart("gs://bucket/a.pdf", "application/pdf"),
 		{Content: a2a.Raw("bytes"), MediaType: "text/plain"},
+		frPart,
 		a2a.NewTextPart("after"),
 	})
 	if err != nil {
@@ -270,6 +336,7 @@ func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 		{Text: "before"},
 		{Text: `[A2A file reference not loaded: name="", mime="application/pdf"]`},
 		{InlineData: &genai.Blob{Data: []byte("bytes"), MIMEType: "text/plain"}},
+		{FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "fetch", Response: map[string]any{"ok": true}, Parts: []*genai.FunctionResponsePart{}}},
 		{Text: "after"},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {

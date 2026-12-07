@@ -100,6 +100,12 @@ func remoteFileParts(t *testing.T, cfg A2AConfig, events []a2a.Event) (emitted, 
 // StreamingModeNone streams from the peer.
 func remoteFilePartsMode(t *testing.T, cfg A2AConfig, events []a2a.Event, mode agent.StreamingMode) (emitted, partial, toModel []string) {
 	t.Helper()
+	return remoteFilePartsContext(t, t.Context(), cfg, events, mode)
+}
+
+// remoteFilePartsContext is remoteFilePartsMode with the run's context ctx.
+func remoteFilePartsContext(t *testing.T, ctx context.Context, cfg A2AConfig, events []a2a.Event, mode agent.StreamingMode) (emitted, partial, toModel []string) {
+	t.Helper()
 	server := startA2AServer(newA2AEventReplay(t, events))
 	t.Cleanup(server.Close)
 	cfg.Name = "peer"
@@ -127,7 +133,7 @@ func remoteFilePartsMode(t *testing.T, cfg A2AConfig, events []a2a.Event, mode a
 			}
 		}
 	}
-	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{StreamingMode: mode}) {
+	for ev, err := range r.Run(ctx, "u", "s", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{StreamingMode: mode}) {
 		if err != nil {
 			t.Fatalf("Run() error = %v", err)
 		}
@@ -521,4 +527,39 @@ func TestRemoteAgent_FileURIPolicy_Wrappers(t *testing.T) {
 			t.Errorf("the tool's function response = %q, want it without the peer's URI", response)
 		}
 	})
+}
+
+func TestRemoteAgent_FileURIPolicyGetsRunContext(t *testing.T) {
+	type ctxKey struct{}
+	const uri = "gs://peer-charts/a.png"
+	policy := fileuri.Predicate(func(ctx context.Context, _ fileuri.Request) bool {
+		return ctx.Value(ctxKey{}) == "caller"
+	})
+	toFileData := func(_ context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
+		if url := part.URL(); url != "" {
+			return &genai.Part{FileData: &genai.FileData{FileURI: string(url), MIMEType: part.MediaType}}, nil
+		}
+		return adka2a.ToGenAIPart(part)
+	}
+	toEventFileData := func(ctx agent.InvocationContext, _ *a2a.SendMessageRequest, event a2a.Event, err error) (*session.Event, error) {
+		if _, ok := event.(*a2a.Message); err != nil || !ok {
+			return nil, err
+		}
+		ev := adka2a.NewRemoteAgentEvent(ctx)
+		ev.Content = genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: uri, MIMEType: "image/png"}}}, genai.RoleModel)
+		return ev, nil
+	}
+	for name, cfg := range map[string]A2AConfig{
+		"default conversion": {FileURIPolicy: policy},
+		"part converter":     {FileURIPolicy: policy, A2APartConverter: toFileData},
+		"event converter":    {FileURIPolicy: policy, Converter: toEventFileData},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.WithValue(t.Context(), ctxKey{}, "caller")
+			emitted, _, _ := remoteFilePartsContext(t, ctx, cfg, peerEventKinds["message"](uri), "")
+			if diff := cmp.Diff([]string{uri}, emitted); diff != "" {
+				t.Errorf("remote agent events (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

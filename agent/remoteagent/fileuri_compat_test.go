@@ -140,6 +140,8 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 		{name: "default denies", want: compatDenied},
 		{name: "a policy in code wins over the env var", env: "true", policy: denyAll, want: compatDenied},
 		{name: "a policy admits", policy: fileuri.AllowAll(), want: "gs://caller-files/a.png"},
+		{name: "a prefix policy admits under its prefix", policy: mustAllowPrefixes(t, "gs://caller-files/"), want: "gs://caller-files/a.png"},
+		{name: "a prefix policy denies outside its prefix", env: "true", policy: mustAllowPrefixes(t, "gs://caller-files-2/", "gs://other/"), want: compatDenied},
 		{name: "a converter without a policy keeps its file parts", converter: legacyPartConverter, want: converterURI},
 		{name: "a policy admits a converter's file parts", policy: admitConverterURI, converter: legacyPartConverter, want: converterURI},
 		{name: "a policy checks a converter's file parts", env: "true", policy: denyAll, converter: legacyPartConverter, want: converterDenied},
@@ -185,6 +187,15 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 			}
 		})
 	}
+}
+
+func mustAllowPrefixes(t *testing.T, prefixes ...string) *fileuri.Policy {
+	t.Helper()
+	policy, err := fileuri.AllowPrefixes(prefixes...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy
 }
 
 func TestCompat_ToGenAIPart_DeniesFileURIs(t *testing.T) {
