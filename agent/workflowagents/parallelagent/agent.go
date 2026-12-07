@@ -72,6 +72,9 @@ func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("ParallelAgent doesn't allow custom Run implementations")
 	}
+	if cfg.AgentConfig.RunLive != nil {
+		return nil, fmt.Errorf("ParallelAgent doesn't allow custom RunLive implementations")
+	}
 
 	cfg.AgentConfig.Run = run
 

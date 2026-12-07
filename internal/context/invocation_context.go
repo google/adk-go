@@ -117,6 +117,17 @@ func (c *InvocationContext) SetLiveSessionResumptionHandle(handle string) {
 	c.params.LiveSessionResumptionHandle = handle
 }
 
+// ForLiveTransfer returns a copy of c for the target of a live transfer: its
+// RunConfig is rc (nil is allowed) and it holds no live session resumption
+// handle, so the target opens a new live session instead of resuming the
+// transferring agent's. c is not changed.
+func (c *InvocationContext) ForLiveTransfer(rc *agent.RunConfig) agent.InvocationContext {
+	newCtx := *c
+	newCtx.params.RunConfig = rc
+	newCtx.params.LiveSessionResumptionHandle = ""
+	return &newCtx
+}
+
 func (c *InvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
 	newCtx := *c
 	newCtx.Context = ctx
