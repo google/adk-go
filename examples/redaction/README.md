@@ -1,0 +1,114 @@
+# Keep sensitive values out of the session store
+
+An IT support agent that verifies employees by ID and Social Security number. A
+plugin replaces every SSN with a placeholder before the session service stores
+an event, and puts the real value back into model requests made by the same
+invocation. The model and the `verify_employee` tool see the SSN during the turn
+it was given in. The session store, the client and later turns see only the
+placeholder.
+
+- **Concept:** redact in `OnUserMessageCallback` and `OnEventCallback`, restore
+  in `BeforeModelCallback`.
+- **Needs LLM?** Yes. Set `GOOGLE_API_KEY`.
+
+## Goal
+
+The runner stores every non-partial event, and later turns rebuild the model's
+context from those stored events. The `temp:` state prefix keeps values out of
+stored state, but not out of messages, tool calls or tool results. This sample
+shows how to keep a value out of storage without hiding it from the model while
+the current turn still needs it.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Runner
+    participant Plugin as redaction plugin
+    participant Store as session store
+    participant Model
+
+    User->>Runner: "my SSN is 123-45-6789"
+    Runner->>Plugin: OnUserMessageCallback
+    Plugin-->>Runner: "my SSN is [redacted:inv#1]"
+    Runner->>Store: append user event (placeholder)
+    Runner->>Plugin: BeforeModelCallback
+    Plugin-->>Runner: request with 123-45-6789 restored
+    Runner->>Model: request
+    Model-->>Runner: verify_employee(ssn: 123-45-6789)
+    Runner->>Plugin: OnEventCallback
+    Plugin-->>Runner: copy with [redacted:inv#2]
+    Runner->>Store: append call event (placeholder)
+    Note over Runner: the tool runs with the real SSN
+    Runner->>Plugin: AfterRunCallback
+    Note over Plugin: forget this invocation's originals
+```
+
+1. `OnUserMessageCallback` redacts the user's message. The runner stores the
+   user message before the agent runs, and that event does not pass through
+   `OnEventCallback`.
+2. `OnEventCallback` redacts every event the agent emits: text, function call
+   arguments and function responses. It returns a copy. The flow runs the function
+   calls from the event's content, so editing it in place would hand the tool
+   the placeholder.
+3. `BeforeModelCallback` swaps this invocation's placeholders back for the
+   originals, so a follow-up model call within the same turn still sees them.
+4. `AfterRunCallback` drops the originals. Placeholders from earlier turns stay
+   in the next turn's history as they are.
+
+Placeholders carry the invocation ID, so a placeholder from an earlier turn is
+never restored with a value from a later one.
+
+## Running the sample
+
+```bash
+export GOOGLE_API_KEY=your-key
+
+go run ./examples/redaction console
+```
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `GOOGLE_API_KEY` | yes | Gemini API key |
+
+## Example session
+
+Real output from a run against `gemini-flash-lite-latest`, with the stored
+events printed after the run. The console prints only the agent's text. Your
+wording and invocation IDs will differ.
+
+```text
+User -> My employee ID is E-1001 and my SSN is 123-45-6789. Please verify me.
+Agent -> Hello Ada Lovelace! You have been successfully verified. How can I help you with IT support today?
+User -> What did I tell you my SSN was?
+Agent -> You provided your Social Security number as part of the verification process, but for security and privacy reasons, I do not store or display your SSN. Is there anything else I can assist you with today?
+
+stored user       "My employee ID is E-1001 and my SSN is [redacted:e-3d8ca357-4623-4f3a-8343-231db51f2603#1]. Please verify me."
+stored it_support {"args":{"employee_id":"E-1001","ssn":"[redacted:e-3d8ca357-4623-4f3a-8343-231db51f2603#2]"},"call":"verify_employee"}
+stored it_support {"response":"verify_employee","result":{"name":"Ada Lovelace","verified":true}}
+stored it_support "Hello Ada Lovelace! You have been successfully verified. How can I help you with IT support today?"
+stored user       "What did I tell you my SSN was?"
+stored it_support "You provided your Social Security number as part of the verification process, but for security and privacy reasons, I do not store or display your SSN. Is there anything else I can assist you with today?"
+```
+
+Verification succeeded, so the tool received the real SSN. Every stored event
+holds the placeholder instead. In the second turn the model had only the
+placeholder to go on. `main_test.go` checks the same properties with a scripted
+model, and runs offline.
+
+## Notes
+
+- **The session store is not the only place content goes.** Telemetry records
+  model inputs and outputs when message content capture is on. The
+  `agentanalytics` plugin logs events. Check each one you use.
+- **Only text is redacted.** Attachments in `InlineData` parts pass through
+  unchanged, and with `SaveInputBlobsAsArtifacts` they are written to the
+  artifact service as they arrived.
+- **Register this plugin first.** The runner stops at the first plugin whose
+  `OnEventCallback` or `OnUserMessageCallback` returns a value. A plugin placed
+  before this one that returns a value would skip the redaction.
+- **A regular expression is only an example.** Swap `redact` for a call to a
+  data loss prevention service, or for whatever rule your data needs.
+- **Values that should never reach the model** need a different approach: keep
+  them out of the conversation entirely and let a tool fetch them.
