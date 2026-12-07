@@ -82,8 +82,7 @@ type Runner interface {
 }
 
 // RunnerProvider is a [Runner] factory function. The provided plugin must be installed in the returned [Runner] for
-// callbacks taking [ExecutorContext] to work correctly, and for [ExecutorConfig.FileURIPolicy] to check the file URIs
-// in the caller's earlier messages.
+// callbacks taking [ExecutorContext] to work correctly.
 type RunnerProvider func(ctx context.Context, reqCtx *a2asrv.ExecutorContext, plugin *plugin.Plugin) (RunnerConfig, Runner, error)
 
 // RunnerConfig is part of the runner configuration executor code depends on.
@@ -138,26 +137,13 @@ type ExecutorConfig struct {
 	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set: see
 	// [fileuri.Policy]. When A2APartConverter is set, a nil policy leaves file
 	// URIs to the converter, and a policy set here also checks every part the
-	// converter returns.
+	// converter returns. A predicate runs in the context BeforeExecuteCallback
+	// returns.
 	//
-	// The policy also applies to file URIs in the caller's earlier messages,
-	// including ones stored before the policy existed or changed, each time a
-	// model request is built from the session. A converter set without a
-	// policy is trusted with those too. The check runs in the plugin the
-	// executor passes to RunnerProvider, so a custom provider must install it.
-	// It also covers a tool or model output that repeats a caller's URI.
-	// Replies from remote agents are checked by the remote agent's own
-	// FileURIPolicy.
-	//
-	// The policy reads each file's URI, MIME type and name as the caller sent
-	// them, also on the re-check, where a request processor may have cleared
-	// the name in the model request. A part in a model request is admitted only
-	// if every file the caller sent with its URI is. A predicate may be called
-	// more than once for the same file, when the message arrives and each time
-	// the re-check runs, so it should be fast and give the same answer for the
-	// same request. It runs in the context of the check that called it: on
-	// arrival, the context BeforeExecuteCallback returns, and on the re-check,
-	// the model call's context.
+	// The policy checks a message when it arrives. Sessions stored before the
+	// upgrade, or before the policy was narrowed, keep the file references
+	// they already hold, and later turns send them to the model again. Replies
+	// from remote agents are checked by the remote agent's own FileURIPolicy.
 	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
@@ -218,7 +204,7 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("message not provided"))
 			return
 		}
-		executorPlugin, err := newExecutorPlugin(e.config.FileURIPolicy, e.config.checksFileURIs())
+		executorPlugin, err := newExecutorPlugin()
 		if err != nil {
 			yield(nil, fmt.Errorf("failed to create a2a-executor plugin: %w", err))
 			return
@@ -502,7 +488,7 @@ func (e *Executor) prepareSession(ctx context.Context, cfg RunnerConfig, meta in
 }
 
 func (e *Executor) createRunnerConfig(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (RunnerConfig, error) {
-	executorPlugin, err := newExecutorPlugin(nil, false)
+	executorPlugin, err := newExecutorPlugin()
 	if err != nil {
 		return RunnerConfig{}, fmt.Errorf("failed to create a2a-plugin: %w", err)
 	}
@@ -542,11 +528,4 @@ func (r *defaultRunner) Run(ctx context.Context, userID, sessionID string, msg *
 
 func toInternalRunnerConfig(cfg runner.Config) RunnerConfig {
 	return RunnerConfig{Agent: cfg.Agent, AppName: cfg.AppName, SessionService: cfg.SessionService}
-}
-
-// checksFileURIs reports whether the file URIs in the caller's messages are
-// checked against FileURIPolicy. A converter set without a policy is trusted
-// with them.
-func (c ExecutorConfig) checksFileURIs() bool {
-	return c.A2APartConverter == nil || c.FileURIPolicy != nil
 }

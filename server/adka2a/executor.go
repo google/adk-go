@@ -80,8 +80,7 @@ type OutputMode = v2.OutputMode
 type Runner = v2.Runner
 
 // RunnerProvider is a [Runner] factory function. The provided plugin must be installed in the returned [Runner] for
-// callbacks taking [ExecutorContext] to work correctly, and for [ExecutorConfig.FileURIPolicy] to check the file URIs
-// in the caller's earlier messages.
+// callbacks taking [ExecutorContext] to work correctly.
 type RunnerProvider func(ctx context.Context, reqCtx *a2asrv.RequestContext, plugin *plugin.Plugin) (RunnerConfig, Runner, error)
 
 const (
@@ -141,7 +140,8 @@ type ExecutorConfig struct {
 	// environment variable is set: see [fileuri.Policy]. When A2APartConverter
 	// is set, a nil policy leaves file URIs to the converter, and a policy set
 	// here also checks every part the converter returns. Like the v2 policy, it
-	// also applies to file URIs in the caller's earlier messages.
+	// checks a message when it arrives: sessions stored before the upgrade keep
+	// the file references they already hold.
 	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.

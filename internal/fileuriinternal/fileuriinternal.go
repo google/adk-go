@@ -15,8 +15,8 @@
 // Package fileuriinternal holds what server/fileuri shares with the A2A
 // packages that apply its policies, without exporting it from server/fileuri.
 //
-// The init function in server/fileuri sets [Admit] and [AdmitDefault], so
-// they are nil in a program that does not import it. The init function in
+// The init function in server/fileuri sets [AdmitDefault], so it is nil in a
+// program that does not import it. The init function in
 // server/adka2a/v2 sets [Warn], because server/fileuri does not depend on
 // a2a-go and so cannot reach the logger an A2A server attaches to a context.
 package fileuriinternal
@@ -40,10 +40,6 @@ type Request struct {
 	MIMEType string
 	Name     string
 }
-
-// Admit reports whether policy, a *fileuri.Policy (nil for the default),
-// admits req. ctx is passed to the policy's predicate, if it has one.
-var Admit func(ctx context.Context, policy any, req Request) bool
 
 // AdmitDefault is the default policy's decision. That policy never calls a
 // predicate, so it needs no context.

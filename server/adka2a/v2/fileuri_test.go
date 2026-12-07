@@ -33,7 +33,6 @@ import (
 
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
-	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
@@ -75,30 +74,6 @@ func requestFileURIs(llm *testutil.MockModel) []string {
 		}
 	}
 	return got
-}
-
-func TestExecutor_FileURIPolicyReadsNameAsSent(t *testing.T) {
-	// The Gemini API request processor clears FileData.DisplayName in the
-	// model request, before the history re-check sees it.
-	for _, backend := range []genai.Backend{genai.BackendUnspecified, genai.BackendGeminiAPI, genai.BackendVertexAI} {
-		var mu sync.Mutex
-		var names []string
-		policy := fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
-			mu.Lock()
-			defer mu.Unlock()
-			names = append(names, req.Name)
-			return req.Name == "a.pdf"
-		})
-		part := a2a.NewFileURLPart("gs://shared/a.pdf", "application/pdf")
-		part.Filename = "a.pdf"
-		llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy}, backend, part)
-		if diff := cmp.Diff([]string{"gs://shared/a.pdf"}, requestFileURIs(llm)); diff != "" {
-			t.Errorf("backend %v: model request files (-want +got):\n%s", backend, diff)
-		}
-		if len(names) == 0 || slices.ContainsFunc(names, func(n string) bool { return n != "a.pdf" }) {
-			t.Errorf("backend %v: names asked = %q, want only \"a.pdf\"", backend, names)
-		}
-	}
 }
 
 type ctxKey struct{}
@@ -149,20 +124,6 @@ func TestExecutor_FileURIPolicyGetsBeforeExecuteContext(t *testing.T) {
 		}
 	})
 
-	t.Run("history", func(t *testing.T) {
-		var mu sync.Mutex
-		var saw []bool
-		conv := newA2AConversation()
-		conv.store(t, storedEvent("user", nil, uri))
-		cfg := ExecutorConfig{FileURIPolicy: contextPredicate("from callback", &saw, &mu), BeforeExecuteCallback: before}
-		if diff := cmp.Diff([]string{uri}, conv.turn(t, cfg)); diff != "" {
-			t.Errorf("model request (-want +got):\n%s", diff)
-		}
-		if len(saw) == 0 || slices.Contains(saw, false) {
-			t.Errorf("predicate saw the callback's value = %v, want true on every call", saw)
-		}
-	})
-
 	t.Run("a rejected request is not checked", func(t *testing.T) {
 		var buf bytes.Buffer
 		ctx := log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil)))
@@ -189,34 +150,6 @@ func TestExecutor_FileURIPolicyGetsBeforeExecuteContext(t *testing.T) {
 			t.Errorf("a rejected request was checked: predicate asked = %v, log = %q", asked, buf.String())
 		}
 	})
-}
-
-func TestExecutor_HistoryRecheckLogsNothing(t *testing.T) {
-	t.Setenv(allowAllEnv, "")
-	const victim = "gs://victim-bucket/secret.pdf"
-	conv := newA2AConversation()
-	conv.store(t, storedEvent("user", nil, victim))
-	var buf bytes.Buffer
-	recorder := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
-	// The model callback runs inside ADK's own spans, so they must record too.
-	telemetry.OverrideTracerForTesting(t, tp)
-	ctx, span := tp.Tracer("test").Start(log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
-	got := conv.turnContext(t, ctx, ExecutorConfig{})
-	span.End()
-	if diff := cmp.Diff([]string{placeholderFor("application/pdf")}, got); diff != "" {
-		t.Errorf("model request (-want +got):\n%s", diff)
-	}
-	if strings.Contains(buf.String(), "denied") {
-		t.Errorf("history re-check logged a denial: %q", buf.String())
-	}
-	for _, s := range recorder.Ended() {
-		for _, ev := range s.Events() {
-			if ev.Name == fileuriinternal.DeniedEvent {
-				t.Errorf("history re-check recorded a span event on %q", s.Name())
-			}
-		}
-	}
 }
 
 func TestToGenAIPartWithPolicy_LogsDenials(t *testing.T) {

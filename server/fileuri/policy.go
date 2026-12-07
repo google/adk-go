@@ -21,6 +21,10 @@
 // [Policy] to the file references it accepts from callers: the A2A server in
 // server/adka2a/v2 applies it to the caller's messages. The A2A remote agent
 // in agent/remoteagent/v2 applies one to the replies it receives.
+//
+// A policy checks file references as they arrive. A session stored before a
+// server applied one keeps the file references it already holds, and the
+// model receives them again on later turns.
 package fileuri
 
 import (
@@ -48,10 +52,6 @@ const allowAllEnv = "ADK_A2A_ALLOW_ALL_FILE_URIS"
 var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
 
 func init() {
-	fileuriinternal.Admit = func(ctx context.Context, policy any, req fileuriinternal.Request) bool {
-		p, _ := policy.(*Policy)
-		return p.effective().admits(ctx, Request(req))
-	}
 	fileuriinternal.AdmitDefault = func(req fileuriinternal.Request) bool {
 		var p *Policy
 		return p.effective().admitsWithoutPredicate(Request(req))
@@ -166,16 +166,11 @@ func AllowAll() *Policy {
 
 // Predicate returns a policy that admits a URI when allow returns true. allow
 // is called for each file URI that can be checked safely, possibly from many
-// goroutines at once, so it must be safe for concurrent use. It may be called
-// more than once for the same file: the A2A server asks it when the message
-// arrives and again each time a model request is built from the session, so
-// it should be fast and give the same answer for the same request. It
-// receives the context of the check that called it: on the A2A server, the
-// request's context after the executor's BeforeExecuteCallback when the
-// message arrives, which carries the a2asrv call context and so the caller,
-// and the model call's context on the re-check. It can read state the
-// application updates, which lets the allowed set change while the agent
-// runs. A nil allow denies every URI.
+// goroutines at once, so it must be safe for concurrent use. It receives the
+// context of the check: on the A2A server path, the request's context after
+// the executor's BeforeExecuteCallback, which carries the a2asrv call context
+// and so the caller. It can read state the application updates, which lets
+// the allowed set change while the agent runs. A nil allow denies every URI.
 func Predicate(allow func(context.Context, Request) bool) *Policy {
 	return &Policy{allow: allow}
 }
