@@ -109,9 +109,10 @@ type ExecutorConfig struct {
 
 	// BeforeExecuteCallback is the callback which will be called before an execution is started.
 	// It can be used to instrument a context or prevent the execution by returning an error.
-	// It runs after RunnerProvider and before the caller's message is converted: the executor converts
-	// execCtx.Message as the callback leaves it, edited or replaced, and FileURIPolicy sees the context
-	// the callback returns. A message it rejects is never checked.
+	// It runs after RunnerProvider and before the caller's message is converted. The executor converts
+	// execCtx.Message as the callback leaves it, so a callback that edits or replaces the message changes
+	// what the agent sees. FileURIPolicy sees the context the callback returns, and a message it
+	// rejects is never checked.
 	BeforeExecuteCallback BeforeExecuteCallback
 
 	// AfterEventCallback is the callback which will be called after an ADK event is successfully converted to an A2A event.
