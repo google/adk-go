@@ -56,7 +56,7 @@ type Config struct {
 	// the contents must reach before they are truncated: the truncation runs
 	// only when the contents hold at least NumInvocationsToKeep +
 	// RemoveAmount invocations, and then cuts them back to the last
-	// NumInvocationsToKeep. 0 defaults to 1. It must be at least 1; 1 truncates as soon as
+	// NumInvocationsToKeep. It must be at least 1; 1 truncates as soon as
 	// there are more invocations than kept.
 	RemoveAmount int
 
@@ -69,7 +69,7 @@ type Config struct {
 }
 
 // New returns a plugin whose BeforeModelCallback filters the request's
-// contents as cfg describes and lets the model call proceed. If cfg.RemoveAmount == 0 it defaults to 1.
+// contents as cfg describes and lets the model call proceed.
 //
 //	It returns an error if cfg.RemoveAmount is less than 0.
 //
@@ -79,9 +79,6 @@ type Config struct {
 // logger for library code.
 func New(cfg Config) (*plugin.Plugin, error) {
 	newCfg := cfg
-	if newCfg.RemoveAmount == 0 {
-		newCfg.RemoveAmount = 1
-	}
 	if newCfg.RemoveAmount < 1 {
 		return nil, errors.New("remove_amount must be at least 1")
 	}
