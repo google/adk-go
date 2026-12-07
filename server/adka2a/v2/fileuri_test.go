@@ -237,7 +237,7 @@ func TestExecutor_HistoryRecheckLogsNothing(t *testing.T) {
 func TestFileDecisions_ConcurrentUse(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
-	d := newFileDecisions(t.Context(), fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+	d := newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 		mu.Lock()
 		defer mu.Unlock()
 		calls[req.URI]++
@@ -251,7 +251,7 @@ func TestFileDecisions_ConcurrentUse(t *testing.T) {
 		wg.Go(func() {
 			for range 50 {
 				for _, req := range reqs {
-					if got, want := d.admits(req), strings.HasPrefix(req.URI, "gs://ok-bucket/"); got != want {
+					if got, want := d.admits(t.Context(), req), strings.HasPrefix(req.URI, "gs://ok-bucket/"); got != want {
 						t.Errorf("admits(%q) = %v, want %v", req.URI, got, want)
 						return
 					}
