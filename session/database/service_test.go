@@ -188,6 +188,49 @@ func TestDatabaseService_AppendEvent_TranscriptionsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDatabaseService_AppendEvent_LiveSessionIDRoundTrip checks that an
+// event's live session id is stored in the live_session_id column and comes
+// back from Get, and that an event without one reads back with it empty. It
+// fails if the column is not written or not read.
+func TestDatabaseService_AppendEvent_LiveSessionIDRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	s := emptyService(t)
+
+	created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	withID := &session.Event{ID: "live_event", Author: "agent"}
+	withID.LiveSessionID = "live-sess-db-1"
+	without := &session.Event{ID: "plain_event", Author: "agent"}
+	for _, ev := range []*session.Event{withID, without} {
+		if err := s.AppendEvent(ctx, created.Session, ev); err != nil {
+			t.Fatalf("AppendEvent(%s): %v", ev.ID, err)
+		}
+	}
+
+	var stored []sql.NullString
+	if err := s.db.Table("events").Where("session_id = ?", created.Session.ID()).Order("id").Pluck("live_session_id", &stored).Error; err != nil {
+		t.Fatalf("reading live_session_id: %v", err)
+	}
+	got, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: created.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	want := []sql.NullString{{String: "live-sess-db-1", Valid: true}, {}}
+	if diff := cmp.Diff(want, stored); diff != "" {
+		t.Errorf("live_session_id column, ordered by event id, mismatch (-want +got):\n%s", diff)
+	}
+	ids := map[string]string{}
+	for ev := range got.Session.Events().All() {
+		ids[ev.ID] = ev.LiveSessionID
+	}
+	if diff := cmp.Diff(map[string]string{"live_event": "live-sess-db-1", "plain_event": ""}, ids); diff != "" {
+		t.Errorf("LiveSessionID by event mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestDatabaseService_AppendEvent_CacheMetadataRoundTrip guards that context
 // cache state survives storage. Without it the next invocation cannot find the
 // cache the last one created, and creates another.
