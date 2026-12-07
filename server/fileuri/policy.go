@@ -165,10 +165,11 @@ func AllowAll() *Policy {
 // Predicate returns a policy that admits a URI when allow returns true. allow
 // is called for each file URI that can be checked safely, possibly from many
 // goroutines at once, so it must be safe for concurrent use. It receives the
-// context of the check: on the A2A server path, the request's context, which
-// carries the a2asrv call context and so the caller. It can read state the
-// application updates, which lets the allowed set change while the agent runs.
-// A nil allow denies every URI.
+// context of the check: on the A2A server path, the request's context after
+// the executor's BeforeExecuteCallback, which carries the a2asrv call context
+// and so the caller. It can read state the application updates, which lets
+// the allowed set change while the agent runs. The A2A server asks it at most
+// once per file per turn. A nil allow denies every URI.
 func Predicate(allow func(context.Context, Request) bool) *Policy {
 	return &Policy{allow: allow}
 }

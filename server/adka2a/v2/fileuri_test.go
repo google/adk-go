@@ -31,6 +31,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
@@ -110,6 +111,96 @@ func TestExecutor_FileURIPolicyReadsNameAsSent(t *testing.T) {
 			t.Errorf("backend %v: names asked (-want +got):\n%s", backend, diff)
 		}
 	}
+}
+
+type ctxKey struct{}
+
+// contextPredicate returns a policy that admits a URI only when the context
+// carries want under ctxKey, and records whether each call saw it.
+func contextPredicate(want string, saw *[]bool, mu *sync.Mutex) *fileuri.Policy {
+	return fileuri.Predicate(func(ctx context.Context, _ fileuri.Request) bool {
+		ok := ctx.Value(ctxKey{}) == want
+		mu.Lock()
+		*saw = append(*saw, ok)
+		mu.Unlock()
+		return ok
+	})
+}
+
+func TestExecutor_FileURIPolicyGetsRequestContext(t *testing.T) {
+	const uri = "gs://shared/a.pdf"
+	var mu sync.Mutex
+	var saw []bool
+	ctx := context.WithValue(t.Context(), ctxKey{}, "caller")
+	llm := executeOnce(t, ctx, ExecutorConfig{FileURIPolicy: contextPredicate("caller", &saw, &mu)}, genai.BackendUnspecified,
+		a2a.NewFileURLPart(uri, "application/pdf"))
+	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
+		t.Errorf("model request files (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]bool{true}, saw); diff != "" {
+		t.Errorf("predicate saw the request's value (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecutor_FileURIPolicyGetsBeforeExecuteContext(t *testing.T) {
+	const uri = "gs://shared/a.pdf"
+	before := func(ctx context.Context, _ *a2asrv.ExecutorContext) (context.Context, error) {
+		return context.WithValue(ctx, ctxKey{}, "from callback"), nil
+	}
+
+	t.Run("arrival", func(t *testing.T) {
+		var mu sync.Mutex
+		var saw []bool
+		cfg := ExecutorConfig{FileURIPolicy: contextPredicate("from callback", &saw, &mu), BeforeExecuteCallback: before}
+		llm := executeOnce(t, t.Context(), cfg, genai.BackendUnspecified, a2a.NewFileURLPart(uri, "application/pdf"))
+		if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
+			t.Errorf("model request files (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]bool{true}, saw); diff != "" {
+			t.Errorf("predicate saw the callback's value (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("history", func(t *testing.T) {
+		var mu sync.Mutex
+		var saw []bool
+		conv := newA2AConversation()
+		conv.store(t, storedEvent("user", nil, uri))
+		cfg := ExecutorConfig{FileURIPolicy: contextPredicate("from callback", &saw, &mu), BeforeExecuteCallback: before}
+		if diff := cmp.Diff([]string{uri}, conv.turn(t, cfg)); diff != "" {
+			t.Errorf("model request (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]bool{true}, saw); diff != "" {
+			t.Errorf("predicate saw the callback's value (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("a rejected request is not checked", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctx := log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil)))
+		asked := false
+		cfg := ExecutorConfig{
+			FileURIPolicy: fileuri.Predicate(func(context.Context, fileuri.Request) bool { asked = true; return false }),
+			BeforeExecuteCallback: func(context.Context, *a2asrv.ExecutorContext) (context.Context, error) {
+				return nil, context.Canceled
+			},
+			RunnerConfig: runner.Config{AppName: "app", Agent: utils.Must(llmagent.New(llmagent.Config{Name: "agent", Model: &testutil.MockModel{}})), SessionService: session.InMemoryService()},
+		}
+		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+		msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewFileURLPart(uri, "application/pdf"))
+		var gotErr error
+		for _, err := range NewExecutor(cfg).Execute(ctx, &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("Execute() returned no error for a request the callback rejected")
+		}
+		if asked || strings.Contains(buf.String(), "denied") {
+			t.Errorf("a rejected request was checked: predicate asked = %v, log = %q", asked, buf.String())
+		}
+	})
 }
 
 func TestFileDecisions_ConcurrentUse(t *testing.T) {

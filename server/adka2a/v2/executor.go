@@ -110,6 +110,8 @@ type ExecutorConfig struct {
 
 	// BeforeExecuteCallback is the callback which will be called before an execution is started.
 	// It can be used to instrument a context or prevent the execution by returning an error.
+	// It runs before the caller's message is converted, so FileURIPolicy sees the context it returns,
+	// and a message it rejects is never checked.
 	BeforeExecuteCallback BeforeExecuteCallback
 
 	// AfterEventCallback is the callback which will be called after an ADK event is successfully converted to an A2A event.
@@ -147,9 +149,10 @@ type ExecutorConfig struct {
 	// FileURIPolicy.
 	//
 	// The policy is asked about each file (URI, MIME type and name, as the
-	// caller sent them) at most once per turn, whether the file is in the
-	// caller's new message or an earlier one. A part in a model request is
-	// admitted only if every file the caller sent with its URI is.
+	// caller sent them) at most once per turn, in the context
+	// BeforeExecuteCallback returns, whether the file is in the caller's new
+	// message or an earlier one. A part in a model request is admitted only if
+	// every file the caller sent with its URI is.
 	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
@@ -216,12 +219,6 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 		if e.config.checksFileURIs() {
 			decisions = newFileDecisions(e.config.FileURIPolicy)
 		}
-		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter, decisions)
-		if err != nil {
-			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
-			return
-		}
-
 		executorPlugin, err := newExecutorPlugin(decisions)
 		if err != nil {
 			yield(nil, fmt.Errorf("failed to create a2a-executor plugin: %w", err))
@@ -243,6 +240,12 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 				yield(nil, fmt.Errorf("before execute: callback returned nil context"))
 				return
 			}
+		}
+
+		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter, decisions)
+		if err != nil {
+			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
+			return
 		}
 
 		if event, err := HandleInputRequired(execCtx, content); event != nil || err != nil {
