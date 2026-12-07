@@ -60,7 +60,7 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 // For the parts it does not convert itself, an implementation should call
 // [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) and the configured
 // FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every file
-// URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
+// URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 // nil returns are considered intentionally dropped parts.
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part a2a.Part) (*genai.Part, error)
 
@@ -131,14 +131,14 @@ type ExecutorConfig struct {
 	// [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) and the configured
 	// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every
 	// file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is
-	// set.
+	// "1" or "true".
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter A2APartConverter
 
 	// FileURIPolicy decides which file URIs in the caller's message reach the
 	// model, as [v2.ExecutorConfig.FileURIPolicy] does. Nil is the default
 	// policy, which denies them all unless the ADK_A2A_ALLOW_ALL_FILE_URIS
-	// environment variable is set: see [fileuri.Policy]. When A2APartConverter
+	// environment variable is "1" or "true": see [fileuri.Policy]. When A2APartConverter
 	// is set, a nil policy leaves file URIs to the converter, and a policy set
 	// here also checks every part the converter returns. Like the v2 policy, it
 	// checks a message when it arrives: sessions stored before the upgrade keep

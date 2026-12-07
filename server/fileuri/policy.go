@@ -76,10 +76,11 @@ func init() {
 // or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true", in any
-// case, when a part is checked, in which case it behaves as [AllowAll]. The variable is a
-// rollback switch for operators: it never affects a policy set in code. The
-// zero value, &Policy{}, is a policy set in code that denies every URI.
+// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" (any
+// letter case) when a part is checked. Then it behaves as [AllowAll]. The
+// variable is a rollback switch for operators: it never affects a policy set
+// in code. The zero value, &Policy{}, is a policy set in code that denies
+// every URI.
 //
 // Every policy denies a URI that cannot be checked safely, even under
 // [AllowAll] or [Predicate]: one with a scheme such as file or data, no host,
@@ -88,14 +89,15 @@ func init() {
 // address as host (gs:// bucket names excepted), a host with more than one
 // colon, a host that is not plain ASCII, also when percent-encoded, a space or
 // a non-ASCII character (except in the path of a gs:// URI, where Cloud
-// Storage object names keep them literally, as long as they are not control,
-// line separator or invisible formatting characters), a control character, a backslash, one of
-// the characters "<>^`{|}, a literal "%" that does not start an escape, or a
-// dot segment, also when an encoded "/", ";", "?" or "#" delimits it or
-// spaces pad it (plain, no-break or ideographic, literal or encoded). In its
-// path, it denies an encoded dot, backslash,
-// percent sign, control character or line or paragraph separator, an encoded "/" on a scheme other than
-// http and https, escapes that do not decode to UTF-8, and, except on gs://
+// Storage object names keep them literally, as long as they are not control
+// characters, line or paragraph separators, or invisible formatting
+// characters), a control character, a backslash, one of the characters
+// "<>^`{|}, a literal "%" that does not start an escape, or a dot segment,
+// also when an encoded "/", ";", "?" or "#" delimits it or spaces pad it
+// (plain, no-break or ideographic, literal or encoded). In its path, it denies
+// an encoded dot, backslash, percent sign, control character or line or
+// paragraph separator, an encoded "/" on a scheme other than http and https,
+// escapes that do not decode to UTF-8, and, except on gs://
 // URIs, characters whose Unicode compatibility form is made only of dots,
 // slashes, backslashes, semicolons, percent signs, question marks or number
 // signs, such as the fullwidth full stop. Host names are not resolved, so a
