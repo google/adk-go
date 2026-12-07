@@ -17,9 +17,12 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
+	"maps"
+	"slices"
 
 	"google.golang.org/genai"
 
@@ -139,7 +142,7 @@ func (r *Runner) runNode(
 	}
 
 	// UserContent is read by Workflow.Run as the workflow's seed input.
-	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
+	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg, opts.invocationID, opts.continuesPausedTask)
 	invocationCtx = ictx
 
 	// Append the user message to history (also runs the on_user_message
@@ -176,7 +179,7 @@ func (r *Runner) runNode(
 	}
 
 	var events iter.Seq2[*session.Event, error]
-	responses := buildResumeResponses(msg, state, storedSession)
+	responses := buildResumeResponses(turnMessage(ictx), state, storedSession)
 	if len(responses) > 0 {
 		events = wf.Resume(ictx, state, responses)
 	} else {
@@ -259,12 +262,21 @@ func rootWorkflowName(appName string, a agent.Agent) string {
 // newNodeInvocationContext builds the node path's InvocationContext,
 // mirroring the agent path's wiring (parent map for transfer/tool
 // resolution, resolved agent for the flow).
+//
+// The invocation ID is invocationID, the caller's (WithInvocationID), when
+// it is not empty, else the one resolveInvocationID finds for msg. When
+// either names an invocation whose original user message is stored, that
+// message is the user content; otherwise msg is (adk-python
+// workflow/_node_runner_utils.py, run_node_async). turnMessage still returns
+// msg for the context.
 func (r *Runner) newNodeInvocationContext(
 	ctx context.Context,
 	storedSession session.Session,
 	agentToRun agent.Agent,
 	msg *genai.Content,
 	cfg agent.RunConfig,
+	invocationID string,
+	continuesPausedTask bool,
 ) agent.Context {
 	ctx = parentmap.ToContext(ctx, r.parents)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
@@ -272,6 +284,8 @@ func (r *Runner) newNodeInvocationContext(
 		MaxLLMCalls:   runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
 		HTTPOptions:   cfg.HTTPOptions,
 		Labels:        cfg.Labels,
+		Resumable:     r.resumable,
+		NodePath:      true,
 	})
 	ctx = r.withPluginManager(ctx)
 
@@ -295,22 +309,41 @@ func (r *Runner) newNodeInvocationContext(
 		}
 	}
 
-	// Answers to calls from several invocations resume the first call's
-	// invocation here. adk-python raises for an LlmAgent or Workflow root
-	// in that case; adk-go accepts resume messages adk-python rejects, as it
-	// does for unmatched responses, so runs that resume today keep working.
-	invocationID, _ := resolveInvocationID(storedSession, msg)
+	if invocationID == "" {
+		// Answers to calls from several invocations resume the first call's
+		// invocation here. adk-python raises for an LlmAgent or Workflow root
+		// in that case; adk-go accepts resume messages adk-python rejects, as it
+		// does for unmatched responses, so runs that resume today keep working.
+		invocationID, _ = resolveInvocationID(storedSession, msg)
+	}
+	userContent := msg
+	// A message that joins a paused task only borrows that task's invocation
+	// ID; it is the user's next turn, not a replay of the one that opened the
+	// task (adk-python workflow/_node_runner_utils.py, continues_paused_task).
+	if invocationID != "" && !continuesPausedTask {
+		if stored := utils.FindUserMessageForInvocation(storedSession.Events(), invocationID); stored != nil {
+			userContent = stored
+			ctx = utils.WithRestoredTurn(ctx, msg, stored)
+		}
+	}
 	ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
 		Artifacts:    artifacts,
 		Memory:       memoryImpl,
 		Session:      storedSession,
+		Branch:       r.restoreBranchFromHistory(storedSession, agentToRun, invocationID),
 		Agent:        agentToRun,
-		UserContent:  msg,
+		UserContent:  userContent,
 		RunConfig:    &cfg,
 		InvocationID: invocationID,
 	})
 	resCtx := agent.NewContext(ic)
 	return resCtx
+}
+
+// turnMessage returns the message the current node-path turn brought; see
+// utils.TurnMessage.
+func turnMessage(ctx agent.InvocationContext) *genai.Content {
+	return utils.TurnMessage(ctx)
 }
 
 // buildResumeResponses maps msg's function responses to interruptID ->
@@ -362,13 +395,11 @@ func buildResumeResponses(msg *genai.Content, state *workflow.RunState, sess ses
 // the interrupts still awaiting a human answer.
 func openLongRunningCallIDs(sess session.Session) map[string]struct{} {
 	open := map[string]struct{}{}
-	if sess == nil {
+	if sess == nil || sess.Events() == nil {
 		return open
 	}
 	answered := map[string]struct{}{}
-	events := sess.Events()
-	for i := range events.Len() {
-		ev := events.At(i)
+	for _, ev := range utils.ApplyRewinds(slices.Collect(sess.Events().All())) {
 		for _, id := range ev.LongRunningToolIDs {
 			open[id] = struct{}{}
 		}
@@ -454,16 +485,94 @@ func resolveInvocationID(sess session.Session, msg *genai.Content) (id string, s
 	return id, spansInvocations
 }
 
+// ErrUnresolvedFunctionResponse is returned by [Runner.Run] when the
+// function responses of a message that resumes an invocation cannot be
+// matched to it: a response names no function call of the session, the
+// responses answer calls of more than one invocation, or, when the caller
+// names the invocation with [WithInvocationID], the first response has no ID.
+// adk-python raises a ValueError in the same cases (runners.py,
+// _resolve_invocation_id and _resolve_invocation_id_from_fr). Match it with
+// [errors.Is].
+var ErrUnresolvedFunctionResponse = errors.New("cannot resolve the function responses to an invocation")
+
+// resolveInvocationIDStrict returns the invocation whose function calls the
+// responses with an ID in msg answer, searching the live events of sess (see
+// utils.ApplyRewinds) newest first, or "" when msg has no such response. It
+// returns an error wrapping [ErrUnresolvedFunctionResponse] when a response
+// ID matches no function call or the responses answer calls of more than one
+// invocation. Port of adk-python's Runner._resolve_invocation_id_from_fr with
+// strict=True (runners.py).
+func resolveInvocationIDStrict(sess session.Session, msg *genai.Content) (string, error) {
+	pending := map[string]struct{}{}
+	for _, fr := range utils.FunctionResponses(msg) {
+		if fr != nil && fr.ID != "" {
+			pending[fr.ID] = struct{}{}
+		}
+	}
+	if len(pending) == 0 || sess == nil || sess.Events() == nil {
+		return "", nil
+	}
+	invocations := map[string]struct{}{}
+	for _, ev := range slices.Backward(utils.ApplyRewinds(slices.Collect(sess.Events().All()))) {
+		for _, fc := range utils.FunctionCalls(utils.Content(ev)) {
+			if _, ok := pending[fc.ID]; ok {
+				invocations[ev.InvocationID] = struct{}{}
+				delete(pending, fc.ID)
+			}
+		}
+		if len(pending) == 0 {
+			break
+		}
+	}
+	if len(pending) > 0 {
+		return "", fmt.Errorf("%w: Function call not found for function response ids: %v. Ensure each function response ID matches an existing function call in the session history",
+			ErrUnresolvedFunctionResponse, slices.Sorted(maps.Keys(pending)))
+	}
+	if len(invocations) > 1 {
+		return "", fmt.Errorf("%w: Function responses resolve to multiple invocations: %v. All function responses in a single message must belong to the same invocation",
+			ErrUnresolvedFunctionResponse, slices.Sorted(maps.Keys(invocations)))
+	}
+	for id := range invocations {
+		return id, nil
+	}
+	return "", nil
+}
+
+// resolveRequestedInvocationID returns the invocation a run continues when
+// the caller names invocationID (empty for none) and msg may answer function
+// calls: the invocation msg's function responses resolve to, which takes
+// precedence over invocationID, or invocationID when msg has no function
+// response. It returns an error wrapping [ErrUnresolvedFunctionResponse] when
+// requireID is set and the first function response has no ID, or when
+// resolveInvocationIDStrict fails. Port of adk-python's
+// Runner._resolve_invocation_id (requireID set) and
+// _resolve_invocation_id_from_fr with strict=True (runners.py).
+func resolveRequestedInvocationID(sess session.Session, msg *genai.Content, invocationID string, requireID bool) (string, error) {
+	responses := utils.FunctionResponses(msg)
+	if len(responses) == 0 {
+		return invocationID, nil
+	}
+	if requireID && (responses[0] == nil || responses[0].ID == "") {
+		return "", fmt.Errorf("%w: Function response id is required to resume an invocation", ErrUnresolvedFunctionResponse)
+	}
+	resolved, err := resolveInvocationIDStrict(sess, msg)
+	if err != nil {
+		return "", err
+	}
+	if resolved == "" {
+		return invocationID, nil
+	}
+	return resolved, nil
+}
+
 // findEventByFunctionCallID returns the most recent event whose content
 // carries a FunctionCall with the given id, or nil. Go analog of
 // adk-python functions.find_event_by_function_call_id (reverse scan).
 func findEventByFunctionCallID(sess session.Session, id string) *session.Event {
-	if sess == nil || id == "" {
+	if sess == nil || sess.Events() == nil || id == "" {
 		return nil
 	}
-	events := sess.Events()
-	for i := events.Len() - 1; i >= 0; i-- {
-		ev := events.At(i)
+	for _, ev := range slices.Backward(utils.ApplyRewinds(slices.Collect(sess.Events().All()))) {
 		if ev == nil {
 			continue
 		}

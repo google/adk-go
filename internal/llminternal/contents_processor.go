@@ -94,6 +94,8 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 				events = append(events, e)
 			}
 		}
+		// A rewound turn stays in the session but must not reach the model.
+		events = utils.ApplyRewinds(events)
 		contents, err := fn(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope(), events, isSingleTurn, ctx.UserContent())
 		if err != nil {
 			yield(nil, err)
@@ -121,7 +123,7 @@ func buildContentsDefault(agentName, invocationBranch, isolationScope string, ev
 func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope string, events, allEvents []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
 	// parse the events, leaving the contents and the function calls and responses from the current agent.
 	var filtered []*session.Event
-	callIDs := functionCallIDs(allEvents)
+	callIDs := FunctionCallIDs(allEvents)
 	// visible reports whether the agent sees ev at all: it has content (or a
 	// transcription or compaction summary), and it is on the agent's branch,
 	// not on a tool sub-branch below it, in its isolation scope, and not
@@ -308,17 +310,27 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 // responses were removed, so later rearrangement preserves their remaining content.
 func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
 	callIDs := make(map[string]struct{})
+	idlessCallNames := make(map[string]struct{})
 	for _, event := range allEvents {
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
 			if call.ID != "" {
 				callIDs[call.ID] = struct{}{}
+			} else if call.Name != "" {
+				idlessCallNames[call.Name] = struct{}{}
 			}
 		}
 	}
 
+	// A response without an ID pairs only with a call without an ID of the
+	// same name, as in adk-python's drop_orphaned_function_responses
+	// (flows/llm_flows/tools/_rearranger.py).
 	isOrphan := func(part *genai.Part) bool {
-		if part == nil || part.FunctionResponse == nil || part.FunctionResponse.ID == "" {
+		if part == nil || part.FunctionResponse == nil {
 			return false
+		}
+		if part.FunctionResponse.ID == "" {
+			_, found := idlessCallNames[part.FunctionResponse.Name]
+			return part.FunctionResponse.Name == "" || !found
 		}
 		_, found := callIDs[part.FunctionResponse.ID]
 		return !found
@@ -343,7 +355,11 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 		parts := cloned.LLMResponse.Content.Parts[:0]
 		for _, part := range content.Parts {
 			if isOrphan(part) {
-				orphanedIDs = append(orphanedIDs, part.FunctionResponse.ID)
+				id := part.FunctionResponse.ID
+				if id == "" {
+					id = "<missing-id>"
+				}
+				orphanedIDs = append(orphanedIDs, id)
 				cleaned := *part
 				cleaned.FunctionResponse = nil
 				if isZeroPart(&cleaned) {

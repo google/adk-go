@@ -71,12 +71,14 @@ func TestRun_FunctionResponseResumesWorkflowSubAgent(t *testing.T) {
 			wantOtherCalls: 1,
 		},
 		{
+			// The sequence stops after the caller's long-running call, as in
+			// adk-python, so other never runs.
 			name: "sequential, caller runs first",
 			newRoot: func(caller, other agent.Agent) (agent.Agent, error) {
 				return sequentialagent.New(sequentialagent.Config{AgentConfig: agent.Config{Name: "root", SubAgents: []agent.Agent{caller, other}}})
 			},
 			wantBranch:     "",
-			wantOtherCalls: 1,
+			wantOtherCalls: 0,
 		},
 	}
 	for _, tc := range tests {
@@ -743,21 +745,23 @@ func TestRun_FunctionResponsesSelectEveryCaller(t *testing.T) {
 			parts:   []*genai.Part{askB, askA},
 			wantRan: []string{"c", "d"},
 		},
+		// A sequence stops at the first workflow's pause, as in adk-python, so
+		// only that workflow's request is open on the resume turn.
 		{
 			name: "sequential starts from the lowest index",
 			newRoot: func(t *testing.T, wfA, wfB, other, _ agent.Agent) agent.Agent {
 				return mustSequential(t, "root", other, wfA, wfB)
 			},
-			parts:   []*genai.Part{askB, askA},
-			wantRan: []string{"c", "d"},
+			parts:   []*genai.Part{askA},
+			wantRan: []string{"c"},
 		},
 		{
 			name: "loop starts from the lowest index",
 			newRoot: func(t *testing.T, wfA, wfB, other, _ agent.Agent) agent.Agent {
 				return mustLoop(t, "root", 1, other, wfA, wfB)
 			},
-			parts:   []*genai.Part{askB, askA},
-			wantRan: []string{"c", "d"},
+			parts:   []*genai.Part{askA},
+			wantRan: []string{"c"},
 		},
 		{
 			name: "parallel of sequences narrows inside each",

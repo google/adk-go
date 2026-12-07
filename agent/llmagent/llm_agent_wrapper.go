@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -378,6 +379,35 @@ func isFinishTaskSuccessFR(ev *session.Event) bool {
 	return false
 }
 
+// taskAwaitsLongRunningCall reports whether the task delegated under scope
+// made a long-running call, in an event of that isolation scope, that no
+// function response in the session's live events answers.
+func taskAwaitsLongRunningCall(sess session.Session, scope string) bool {
+	if sess == nil || sess.Events() == nil || scope == "" {
+		return false
+	}
+	open := map[string]struct{}{}
+	answered := map[string]struct{}{}
+	for _, ev := range utils.ApplyRewinds(slices.Collect(sess.Events().All())) {
+		if ev.IsolationScope == scope {
+			for _, id := range ev.LongRunningToolIDs {
+				open[id] = struct{}{}
+			}
+		}
+		for _, fr := range utils.FunctionResponses(ev.Content) {
+			if fr != nil && fr.ID != "" {
+				answered[fr.ID] = struct{}{}
+			}
+		}
+	}
+	for id := range open {
+		if _, ok := answered[id]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // extractTaskDelegationFCs returns task-delegation FCs in this event.
 // A task-delegation FC is one whose tool is a TaskAgentTool.
 func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
@@ -407,7 +437,7 @@ func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool)
 // hide the coordinator's own FC from a prior turn. Author + tool-name
 // filtering is sufficient.
 func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
-	if sess == nil {
+	if sess == nil || sess.Events() == nil {
 		return nil
 	}
 	// pendingFCs preserves discovery order (the order the LLM emitted
@@ -417,7 +447,7 @@ func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict
 	fcOrder := map[string]int{}
 	resolvedIDs := map[string]struct{}{}
 
-	for ev := range sess.Events().All() {
+	for _, ev := range utils.ApplyRewinds(slices.Collect(sess.Events().All())) {
 		if ev == nil || ev.Content == nil {
 			continue
 		}
@@ -648,9 +678,16 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 		return yield(synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out), nil)
 	}
 
-	// Step 1: pre-LLM scan for unresolved task FCs from prior turns.
+	// Step 1: pre-LLM scan for unresolved task FCs from prior turns. A task
+	// still waiting on a long-running call nobody has answered stays paused
+	// and the coordinator runs nothing, as adk-python's scheduler keeps a
+	// child that is waiting on an unresolved interrupt waiting
+	// (workflow/_dynamic_node_scheduler.py).
 	unresolved := findUnresolvedTaskDelegations(ctx.Session(), a.Name(), toolsDict)
 	for _, fc := range unresolved {
+		if taskAwaitsLongRunningCall(ctx.Session(), fc.ID) {
+			return
+		}
 		if !dispatchAndYield(fc) {
 			return
 		}

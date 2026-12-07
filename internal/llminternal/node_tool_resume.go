@@ -57,7 +57,7 @@ func (f *Flow) interruptedCallsToReplay(ctx agent.InvocationContext) *model.LLMR
 		return nil
 	}
 	var answered []string
-	for _, fr := range utils.FunctionResponses(ctx.UserContent()) {
+	for _, fr := range utils.FunctionResponses(utils.TurnMessage(ctx)) {
 		if fr != nil && fr.ID != "" && hitlFunctionCallNames[fr.Name] {
 			answered = append(answered, fr.ID)
 		}

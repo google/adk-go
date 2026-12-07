@@ -43,6 +43,14 @@ type ctxKey int
 // both limits above are pinned by tests in package agent.
 const IdentityKey ctxKey = 0
 
+// RunConfigKey is the context value key under which the runner stores the
+// invocation's internal run config (a *runconfig.RunConfig). It lives here
+// rather than in internal/agent/runconfig because that package imports agent,
+// and package agent reads the value too. Package agent cannot name
+// *runconfig.RunConfig, so it reads the value through an interface the type
+// satisfies.
+const RunConfigKey ctxKey = 1
+
 // Recovered returns what read produced, and whether it returned at all.
 //
 // It exists for the ADK Value implementations, which read the invocation

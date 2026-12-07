@@ -102,6 +102,27 @@ type Config struct {
 	//
 	// optional
 	ContextCache *model.ContextCacheConfig
+
+	// Resumable makes the runner's invocations resumable: an invocation pauses
+	// on a long-running tool call, agents record their state and their end in
+	// session events, and a later Run with [WithInvocationID], or on the
+	// classic path with a function response that answers one of the
+	// invocation's calls, resumes the invocation from its last event.
+	//
+	// A sequential or loop agent stops after the sub-agent whose event
+	// pauses the invocation, once that sub-agent's events end, resumable or
+	// not; resuming the invocation runs that sub-agent again, but not the
+	// sub-agents or loop passes after it. On a resume, an LlmAgent first runs
+	// the function calls it made in the invocation that never got a response,
+	// other than long-running ones, and pauses again without calling the
+	// model while a long-running call is unanswered.
+	//
+	// Resumption is best effort: in-memory state is lost, and a tool call
+	// that ran before the pause may run again after a resume, so tools must
+	// tolerate at-least-once calls.
+	//
+	// EXPERIMENTAL: Config.Resumable is experimental; its API and behavior may change or be removed in a later version.
+	Resumable bool
 }
 
 // PluginConfig configures the plugins a [Runner] applies and how long it waits
@@ -117,6 +138,10 @@ type RunOption func(*runOptions)
 type runOptions struct {
 	stateDelta       map[string]any
 	yieldUserMessage bool
+	invocationID     string
+	// continuesPausedTask reports that invocationID was borrowed from the
+	// paused task the message joins, not given or resolved.
+	continuesPausedTask bool
 }
 
 // WithStateDelta sets a state delta for the run invocation.
@@ -132,6 +157,37 @@ func WithStateDelta(delta map[string]any) RunOption {
 func WithYieldUserMessage() RunOption {
 	return func(o *runOptions) {
 		o.yieldUserMessage = true
+	}
+}
+
+// WithInvocationID makes the run continue the invocation id instead of
+// starting a new one. An empty id means a new invocation. It applies to Run;
+// RunLive returns an error when it is given.
+//
+// On a runner whose root is an LlmAgent (the node path), the run uses id as
+// its invocation ID and runs the root with the invocation's original user
+// message; with no message it appends no user event and runs no
+// on-user-message callback. It does not skip an agent that already ended.
+//
+// On any other runner (the classic path), if [Config.Resumable] is true, the
+// run resumes the invocation: it restores the original user message when msg
+// is nil, appends msg under id when msg is given, rebuilds the agents' states
+// from the invocation's events, routes to the agent that was active, and
+// yields nothing if that agent already ended. If [Config.Resumable] is false,
+// the run's events carry id.
+//
+// With no message and a non-empty [WithStateDelta], both paths append a user
+// event with no content that carries the delta.
+//
+// On the resumable classic path, Run yields an error and adds no event when
+// the session has no events ("session <id> has no events to resume") or when
+// no user message of the invocation is stored and msg is nil ("no user
+// message available for resuming invocation: <id>").
+//
+// The option is safe to use from concurrent Run calls.
+func WithInvocationID(id string) RunOption {
+	return func(o *runOptions) {
+		o.invocationID = id
 	}
 }
 
@@ -182,6 +238,7 @@ func New(cfg Config) (*Runner, error) {
 		autoCreateSession: cfg.AutoCreateSession,
 		compactionConfig:  compactionConfig,
 		contextCache:      contextCache,
+		resumable:         cfg.Resumable,
 	}, nil
 }
 
@@ -276,6 +333,9 @@ type Runner struct {
 	// contextCache is nil when context caching is disabled. Otherwise it is
 	// a validated copy of Config.ContextCache.
 	contextCache *model.ContextCacheConfig
+
+	// resumable is Config.Resumable.
+	resumable bool
 }
 
 // invocationIDOf returns the invocation an InvocationContext names, or "".
@@ -504,9 +564,12 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 //
 // A replacement also keeps the identity of the event it replaces: its ID,
 // invocation ID and timestamp, and its author when the replacement names none,
-// as adk-python's Runner._get_output_event does. adk-python keeps every other
-// field the replacement did not set too; a Go struct cannot tell an unset field
-// from a zero one, so here the replacement's other fields win as given.
+// as adk-python's Runner._get_output_event does. It keeps the original's
+// resumability actions (EndOfAgent, AgentState and RewindBeforeInvocationID)
+// when the replacement leaves them unset, since a resumed invocation and a
+// rewind read them back from the session. adk-python keeps every other field
+// the replacement did not set too; a Go struct cannot tell an unset field from
+// a zero one, so here the replacement's other fields win as given.
 //
 // The replacement itself is not written to: the result is a copy, so a plugin
 // that returns one shared event for several originals leaves it as it built it.
@@ -534,6 +597,15 @@ func fromPlugin(original, modified *session.Event, record *session.EventCompacti
 	out.Timestamp = original.Timestamp
 	if out.Author == "" {
 		out.Author = original.Author
+	}
+	if out.Actions.EndOfAgent == nil {
+		out.Actions.EndOfAgent = original.Actions.EndOfAgent
+	}
+	if out.Actions.AgentState == nil {
+		out.Actions.AgentState = maps.Clone(original.Actions.AgentState)
+	}
+	if out.Actions.RewindBeforeInvocationID == "" {
+		out.Actions.RewindBeforeInvocationID = original.Actions.RewindBeforeInvocationID
 	}
 	return &out
 }
@@ -697,6 +769,26 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 		telemetry.SetInvocationSessionID(ctx, storedSession.ID())
 
+		// Which invocation the message continues. adk-python resolves the
+		// function responses strictly, refusing a response that answers no
+		// call or responses that answer calls of several invocations, on its
+		// node path and on a resumable app (runners.py run_async;
+		// workflow/_node_runner_utils.py). adk-go does so for a resumable
+		// runner, a graph workflow root and an LlmAgent root given
+		// WithInvocationID. Without that option a non-resumable LlmAgent root
+		// stays lenient: adk-go's remote agent forwards responses to calls its
+		// peer never made, which adk-python's remote agent drops before
+		// sending, so a strict peer would fail them.
+		pyNodePath := isLlmAgent(r.rootAgent) || isGraphWorkflowAgent(r.rootAgent)
+		if r.resumable || isGraphWorkflowAgent(r.rootAgent) || (isLlmAgent(r.rootAgent) && options.invocationID != "") {
+			requireID := options.invocationID != "" || !pyNodePath
+			options.invocationID, err = resolveRequestedInvocationID(storedSession, msg, options.invocationID, requireID)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+		}
+
 		// Node path: an LlmAgent runs through the ADK 2.0 node runtime
 		// (the Go equivalent of adk-python's _run_node_async, reached for
 		// an LlmAgent root).
@@ -760,20 +852,75 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				}
 			}
 
+			// A message that resolves to no invocation joins the paused task
+			// awaiting the user's reply, if there is one, by borrowing its
+			// invocation ID (adk-python workflow/_node_runner_utils.py).
+			if options.invocationID == "" && msg != nil {
+				if resolved, _ := resolveInvocationID(storedSession, msg); resolved == "" {
+					if scope, id := findActiveTaskIsolationScope(storedSession); scope != "" {
+						options.invocationID, options.continuesPausedTask = id, true
+					}
+				}
+			}
+
 			r.runNode(rootCtx, storedSession, agentToRun, msg, cfg, options, yield)
 			return
 		}
 
+		// A resumable runner treats an invocation ID, given by the caller or
+		// resolved from a function response, as a resume. Its refusals come
+		// before anything is stored (adk-python Runner.run_async and
+		// Runner._setup_context_for_resumed_invocation).
+		userContent := msg
+		invocationID, spansInvocations := resolveInvocationID(storedSession, msg)
+		if options.invocationID != "" {
+			invocationID = options.invocationID
+			// A non-resumable app keeps the caller's ID unless the function
+			// responses all answer calls of one invocation, which then wins
+			// (adk-python run_async, _resolve_invocation_id_from_fr with
+			// strict=False).
+			if resolved, err := resolveInvocationIDStrict(storedSession, msg); err == nil && resolved != "" {
+				invocationID = resolved
+			}
+		}
+		resuming := r.resumable && invocationID != ""
+		var agentStates map[string]map[string]any
+		var ended map[string]bool
+		if resuming {
+			userContent, err = resumedUserContent(storedSession, msg, invocationID)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			agentStates, ended = rebuildAgentStates(storedSession.Events(), invocationID)
+		}
+		// A graph workflow root reads the invocation's original user message
+		// on a function response that resumes it, as adk-python's node runner
+		// gives a workflow root (workflow/_node_runner_utils.py, run_node_async);
+		// the turn's own message stays readable through utils.TurnMessage.
+		var restoredTurn *genai.Content
+		if !resuming && invocationID != "" && isGraphWorkflowAgent(r.rootAgent) && len(utils.FunctionResponses(msg)) > 0 {
+			if stored := utils.FindUserMessageForInvocation(storedSession.Events(), invocationID); stored != nil {
+				userContent, restoredTurn = stored, msg
+			}
+		}
+
 		ctx = parentmap.ToContext(ctx, r.parents)
-		ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
+		rc := &runconfig.RunConfig{
 			StreamingMode: runconfig.StreamingMode(cfg.StreamingMode),
 			MaxLLMCalls:   runconfig.ResolveMaxLLMCalls(cfg.MaxLLMCalls),
 			HTTPOptions:   cfg.HTTPOptions,
 			Labels:        cfg.Labels,
-		})
+			Resumable:     r.resumable,
+		}
+		rc.SeedAgentRuns(agentStates, ended)
+		ctx = runconfig.ToContext(ctx, rc)
 		ctx = r.withPluginManager(ctx)
 		ctx = compactionctx.ToContext(ctx, r.compactionRuntime())
 		ctx = r.withContextCache(ctx)
+		if restoredTurn != nil {
+			ctx = utils.WithRestoredTurn(ctx, restoredTurn, userContent)
+		}
 		defer r.settleContextCaches(ctx, storedSession)
 
 		// Compaction has to happen however iteration ends. Breaking out of the
@@ -822,39 +969,22 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			}
 		}
 
-		// A function response goes back to the agent that made the call, on
-		// the branch it ran on (adk-python find_agent_to_run and
-		// restore_branch_from_history). Re-running the root would run agents
-		// that never saw the call, and they fail on the unmatched response.
-		// A call made inside a graph workflow is the exception: the root runs,
-		// and sequential, parallel and loop agents on the way narrow to the
-		// sub-agents holding the callers (utils.GraphResumeIndexes), provided
-		// the workflow's node agents are listed in its SubAgents. Sub-agents
-		// after it in a sequence still run, and an LLM agent among them sees
-		// the user's answer as context, unless the node's call is on a branch
-		// it cannot see, as when the workflow fans out inside a parallel agent
-		// (#2204). The workflow resumes the interrupted node only for an
-		// adk_request_input response; any other response restarts the graph.
-		// The first response in the message decides the route.
+		// A resume routes once the message is stored, below.
 		agentToRun, branch := r.rootAgent, ""
-		routedToCaller := false
-		if ev := utils.FunctionCallEvent(storedSession.Events(), msg); ev != nil {
-			if sub := r.rootAgent.FindAgent(ev.Author); sub != nil && !r.isInGraphWorkflow(sub) {
-				agentToRun, branch = sub, ev.Branch
-				routedToCaller = true
+		if !resuming {
+			agentToRun, branch = r.classicAgentToRun(storedSession, msg)
+			// Answers to calls from several invocations start a new invocation
+			// when they go back to the calling agent, as adk-python does for a
+			// BaseAgent root of an app that is not resumable. A graph workflow
+			// resumes a paused run from its invocation's events, so it keeps the
+			// first call's invocation; adk-python raises for a Workflow root. So
+			// does an answer whose caller is not in the agent tree, since that
+			// caller can be a workflow node agent missing from the workflow's
+			// sub-agents; adk-python starts a new invocation there. An ID the
+			// caller gives with WithInvocationID is kept.
+			if spansInvocations && options.invocationID == "" && agentToRun != r.rootAgent {
+				invocationID = ""
 			}
-		}
-		// Answers to calls from several invocations start a new invocation
-		// when they go back to the calling agent, as adk-python does for a
-		// BaseAgent root of an app that is not resumable. A graph workflow
-		// resumes a paused run from its invocation's events, so it keeps the
-		// first call's invocation; adk-python raises for a Workflow root. So
-		// does an answer whose caller is not in the agent tree, since that
-		// caller can be a workflow node agent missing from the workflow's
-		// sub-agents; adk-python starts a new invocation there.
-		invocationID, spansInvocations := resolveInvocationID(storedSession, msg)
-		if spansInvocations && routedToCaller {
-			invocationID = ""
 		}
 
 		ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
@@ -863,7 +993,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			Session:      storedSession,
 			Branch:       branch,
 			Agent:        agentToRun,
-			UserContent:  msg,
+			UserContent:  userContent,
 			RunConfig:    &cfg,
 			InvocationID: invocationID,
 		})
@@ -873,6 +1003,22 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		if err != nil {
 			yield(nil, err)
 			return
+		}
+		if resuming {
+			agentToRun, branch, err = r.resumedAgentToRun(storedSession, invocationID, ended)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			// An agent that already ended its run in the invocation is not run
+			// again (adk-python Runner.run_async).
+			if ended[agentToRun.Name()] {
+				return
+			}
+			ctx = ctx.WithDelta(&agent.CommonContextDelta{
+				InvocationContextDelta: &agent.InvocationContextDelta{Agent: &agentToRun, Branch: &branch},
+			})
+			invocationCtx = ctx
 		}
 
 		pluginManager := r.pluginManager
@@ -1070,7 +1216,8 @@ func (s *closedLiveSession) Close() error {
 }
 
 // RunLive starts a live, bidirectional agent session, returning the session
-// and a stream of events from the agents.
+// and a stream of events from the agents. It returns an error, before the
+// session is read, when opts include [WithInvocationID].
 // Consume the event stream to finish the invocation and its plugin callbacks,
 // including after closing the live session.
 // Closing the session alone does not end or export the invocation span.
@@ -1089,6 +1236,10 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	options := runOptions{}
 	for _, opt := range opts {
 		opt(&options)
+	}
+	// adk-python's run_live takes no invocation ID.
+	if options.invocationID != "" {
+		return nil, nil, errors.New("RunLive does not support WithInvocationID; resume an invocation with Run")
 	}
 
 	storedSession, err := r.getOrCreateSession(ctx, userID, sessionID)
@@ -1112,6 +1263,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingModeBidi, // Live is always bidirectional streaming
 		Live:          &cfg,
+		Resumable:     r.resumable,
 	})
 	ctx = r.withPluginManager(ctx)
 	// Deliberately no compactionctx here: context compaction does not apply to
@@ -1337,7 +1489,14 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 
 func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session.Session, msg *genai.Content, saveInputBlobsAsArtifacts bool, pluginManager *plugininternal.PluginManager, stateDelta map[string]any) (agent.Context, *session.Event, error) {
 	if msg == nil {
-		return ctx, nil, nil
+		if len(stateDelta) == 0 {
+			return ctx, nil, nil
+		}
+		// Resuming without a new message: no user message event carries the
+		// delta, so it is stored on a user event without content rather than
+		// dropped (adk-python Runner._append_state_delta_event).
+		event, err := r.appendUserEvent(ctx, storedSession, nil, stateDelta)
+		return ctx, event, err
 	}
 	if pluginManager != nil {
 		modifiedMsg, err := pluginManager.RunOnUserMessageCallback(ctx, msg)
@@ -1381,6 +1540,13 @@ func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session
 		}
 	}
 
+	event, err := r.appendUserEvent(ctx, storedSession, msg, stateDelta)
+	return ctx, event, err
+}
+
+// appendUserEvent stores a user event of ctx's invocation holding msg, which
+// may be nil, and stateDelta.
+func (r *Runner) appendUserEvent(ctx agent.Context, storedSession session.Session, msg *genai.Content, stateDelta map[string]any) (*session.Event, error) {
 	event := session.NewEvent(ctx, ctx.InvocationID())
 
 	event.Author = "user"
@@ -1391,15 +1557,15 @@ func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session
 		event.Actions.StateDelta = stateDelta
 	}
 	if event.IsolationScope == "" {
-		if iso := findActiveTaskIsolationScope(storedSession); iso != "" {
+		if iso, _ := findActiveTaskIsolationScope(storedSession); iso != "" {
 			event.IsolationScope = iso
 		}
 	}
 	stampEventBranchContext(storedSession, ctx.InvocationID(), event)
 	if err := r.sessionService.AppendEvent(ctx, storedSession, event); err != nil {
-		return ctx, nil, fmt.Errorf("failed to append event to sessionService: %w", err)
+		return nil, fmt.Errorf("failed to append event to sessionService: %w", err)
 	}
-	return ctx, event, nil
+	return event, nil
 }
 
 // asUserContent returns a copy of msg with Role set to [genai.RoleUser] and its
@@ -1417,55 +1583,159 @@ func asUserContent(msg *genai.Content) *genai.Content {
 	return &out
 }
 
-// findActiveTaskIsolationScope returns the most recent isolation_scope that has
-// not yet been closed by a successful finish_task FunctionResponse.
-func findActiveTaskIsolationScope(sess session.Session) string {
+// findActiveTaskIsolationScope returns the open task delegation of sess: the
+// isolation scope of its newest live event (see utils.ApplyRewinds) whose
+// scope no finish_task response has closed, and that event's invocation ID.
+// It returns two empty strings when sess is nil or no scope is open.
+//
+// A scope is closed when the first finish_task function response of a live
+// event in that scope has the result FinishTaskSuccessResult or
+// FinishTaskErrorResult, wherever the response sits; events after it in the
+// same scope do not reopen it. A response with an error instead of a result
+// leaves the scope open, because the task agent retries. Port of adk-python's
+// _find_active_task_scope (runners.py).
+func findActiveTaskIsolationScope(sess session.Session) (scope, invocationID string) {
 	if sess == nil {
-		return ""
+		return "", ""
 	}
-	events := sess.Events()
-	finished := map[string]struct{}{}
-	for i := events.Len() - 1; i >= 0; i-- {
-		ev := events.At(i)
-		if ev == nil || ev.IsolationScope == "" {
-			continue
-		}
-		scope := ev.IsolationScope
+	// closesTask reports whether the first finish_task function response of
+	// ev ends its task.
+	closesTask := func(ev *session.Event) bool {
 		for _, fr := range utils.FunctionResponses(ev.Content) {
 			if fr == nil || fr.Name != workflowinternal.FinishTaskToolName {
 				continue
 			}
-			if result, ok := fr.Response["result"]; ok {
-				if s, ok := result.(string); ok && s == workflowinternal.FinishTaskSuccessResult {
-					finished[scope] = struct{}{}
-				}
-			}
-			break
+			result, _ := fr.Response["result"].(string)
+			return result == workflowinternal.FinishTaskSuccessResult || result == workflowinternal.FinishTaskErrorResult
 		}
-		if _, done := finished[scope]; done {
+		return false
+	}
+	events := utils.ApplyRewinds(slices.Collect(sess.Events().All()))
+	finished := map[string]struct{}{}
+	for _, ev := range events {
+		if ev.IsolationScope != "" && closesTask(ev) {
+			finished[ev.IsolationScope] = struct{}{}
+		}
+	}
+	for _, ev := range slices.Backward(events) {
+		if ev.IsolationScope == "" {
 			continue
 		}
-		return scope
+		if _, done := finished[ev.IsolationScope]; !done {
+			return ev.IsolationScope, ev.InvocationID
+		}
+	}
+	return "", ""
+}
+
+// classicAgentToRun returns the agent the classic path runs for msg and the
+// branch it runs on.
+//
+// A function response goes back to the agent that made the call, on the
+// branch restoreBranchFromHistory gives it within the invocation the
+// responses resolve to leniently, or within the whole session when they
+// resolve to none (adk-python find_agent_to_run, and
+// _setup_context_for_new_invocation with restore_branch_from_history).
+// Re-running the root would run agents that never saw the call, and they
+// fail on the unmatched response. A call made inside a graph workflow is the
+// exception: the root runs, and sequential, parallel and loop agents on the
+// way narrow to the sub-agents holding the callers
+// (utils.GraphResumeIndexes), provided the workflow's node agents are listed
+// in its SubAgents. Sub-agents after it in a sequence still run, and an LLM
+// agent among them sees the user's answer as context, unless the node's call
+// is on a branch it cannot see, as when the workflow fans out inside a
+// parallel agent (#2204). The workflow resumes the interrupted node only for
+// an adk_request_input response; any other response restarts the graph. The
+// first response in the message decides the route.
+func (r *Runner) classicAgentToRun(storedSession session.Session, msg *genai.Content) (agent.Agent, string) {
+	responses := utils.FunctionResponses(msg)
+	if len(responses) == 0 {
+		return r.rootAgent, ""
+	}
+	// The call is looked up in the live events only (adk-python
+	// find_agent_to_run reads _apply_rewinds).
+	answers := func(fc *genai.FunctionCall) bool { return fc.ID == responses[0].ID }
+	for _, ev := range slices.Backward(utils.ApplyRewinds(slices.Collect(storedSession.Events().All()))) {
+		if !slices.ContainsFunc(utils.FunctionCalls(ev.Content), answers) {
+			continue
+		}
+		sub := r.rootAgent.FindAgent(ev.Author)
+		if sub == nil || r.isInGraphWorkflow(sub) {
+			return r.rootAgent, ""
+		}
+		// Answers to calls of several invocations search the whole session.
+		invocationID, spansInvocations := resolveInvocationID(storedSession, msg)
+		if spansInvocations {
+			invocationID = ""
+		}
+		return sub, r.restoreBranchFromHistory(storedSession, sub, invocationID)
+	}
+	return r.rootAgent, ""
+}
+
+// restoreBranchFromHistory returns the branch agentToRun last ran on, taken
+// from its most recent live event in sess (see utils.ApplyRewinds) that has a
+// branch. A non-empty invocationID limits the search to that invocation's
+// events, so an agent does not continue on a branch of an earlier invocation.
+// An event on a tool's message branch (llminternal.IsToolBranch, over the
+// function calls of the live events) is skipped: the tool published it under
+// the agent's name, but the agent does not run there. The root agent and an
+// agent with no such event run on the root branch "" (adk-python
+// agents/_agent_router.py restore_branch_from_history).
+func (r *Runner) restoreBranchFromHistory(sess session.Session, agentToRun agent.Agent, invocationID string) string {
+	if sess == nil || agentToRun == nil || agentToRun == r.rootAgent {
+		return ""
+	}
+	events := utils.ApplyRewinds(slices.Collect(sess.Events().All()))
+	callIDs := llminternal.FunctionCallIDs(events)
+	for _, ev := range slices.Backward(events) {
+		if ev.Branch == "" {
+			continue
+		}
+		if invocationID != "" && ev.InvocationID != invocationID {
+			continue
+		}
+		if llminternal.IsToolBranch(ev.Branch, agentToRun.Name(), callIDs) {
+			continue
+		}
+		if ev.Author == agentToRun.Name() {
+			return ev.Branch
+		}
 	}
 	return ""
 }
 
 // findAgentToRun returns the agent that should handle the next request based on
 // session history.
-func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (agent.Agent, error) {
-	if event := utils.FunctionCallEvent(session.Events(), msg); event != nil {
-		subAgent := r.rootAgent.FindAgent(event.Author)
-		if subAgent != nil {
-			return subAgent, nil
+//
+// It decides on the routing view: the session's live events (see
+// utils.ApplyRewinds), followed by msg as a user event when msg carries
+// function responses. When the view ends with an answer to a function call,
+// llminternal.DecideResumeAction decides whether the call's author runs,
+// which an answer authored "user" always routes to and an agent's own answer
+// does on a resumable runner. Otherwise the most recent agent that may
+// transfer across the agent tree runs, skipping user events and the events
+// that record an agent's state or end, and the root agent when there is none.
+// It ports adk-python's find_agent_to_run (agents/_agent_router.py) with
+// Runner._session_for_routing (runners.py).
+func (r *Runner) findAgentToRun(sess session.Session, msg *genai.Content) (agent.Agent, error) {
+	if isGraphWorkflowAgent(r.rootAgent) {
+		return r.rootAgent, nil
+	}
+	events := utils.ApplyRewinds(slices.Collect(sess.Events().All()))
+	if len(utils.FunctionResponses(msg)) > 0 {
+		events = append(events, &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: msg}})
+	}
+	if subAgent := r.answeredCallAgent(events); subAgent != nil {
+		if entry := r.graphWorkflowEntrypoint(subAgent); entry != nil {
+			return entry, nil
 		}
-		log.Printf("Function call from an unknown agent: %s, event id: %s", event.Author, event.ID) //nolint:forbidigo // pre-slog call site
+		return subAgent, nil
 	}
 
-	events := session.Events()
-	for i := events.Len() - 1; i >= 0; i-- {
-		event := events.At(i)
-
-		if event.Author == "user" {
+	for _, event := range slices.Backward(events) {
+		if event.Author == "user" || event.Actions.AgentState != nil ||
+			(event.Actions.EndOfAgent != nil && *event.Actions.EndOfAgent) {
 			continue
 		}
 
@@ -1485,15 +1755,148 @@ func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (ag
 	return r.rootAgent, nil
 }
 
+// answeredCallAgent returns the agent that made the function call the last
+// of events answers, when llminternal.DecideResumeAction routes the answer to
+// that call's author and the author is in the agent tree; nil otherwise.
+func (r *Runner) answeredCallAgent(events []*session.Event) agent.Agent {
+	if len(events) == 0 {
+		return nil
+	}
+	answer := events[len(events)-1]
+	responses := utils.FunctionResponses(answer.Content)
+	if len(responses) == 0 {
+		return nil
+	}
+	call := llminternal.FindCallEvent(events[:len(events)-1], responses[0].ID)
+	if call == nil || call.Author == "" {
+		return nil
+	}
+	switch llminternal.DecideResumeAction(call, answer, r.resumable) {
+	case llminternal.ResumeRouteToAuthor, llminternal.ResumeReplayCalls:
+		if subAgent := r.rootAgent.FindAgent(call.Author); subAgent != nil {
+			return subAgent
+		}
+		log.Printf("Function call from an unknown agent: %s, event id: %s", call.Author, call.ID) //nolint:forbidigo // pre-slog call site
+	}
+	return nil
+}
+
+// resumedUserContent returns the user content of a resume of invocationID on
+// the classic path: msg when it is given, else the invocation's stored user
+// message (utils.FindUserMessageForInvocation). It returns an error when sess
+// has no events, or when msg is nil and no user message of the invocation is
+// stored (adk-python Runner._setup_context_for_resumed_invocation).
+func resumedUserContent(sess session.Session, msg *genai.Content, invocationID string) (*genai.Content, error) {
+	if sess.Events().Len() == 0 {
+		return nil, fmt.Errorf("session %s has no events to resume", sess.ID())
+	}
+	if msg != nil {
+		return msg, nil
+	}
+	if stored := utils.FindUserMessageForInvocation(sess.Events(), invocationID); stored != nil {
+		return stored, nil
+	}
+	return nil, fmt.Errorf("no user message available for resuming invocation: %s", invocationID)
+}
+
+// rebuildAgentStates returns the agent states and the ended agents of the
+// invocation invocationID, keyed by author, from its events in order: an
+// end-of-agent event ends its author and drops its state; an event with an
+// agent state sets its author's state and reopens it; any other event with
+// content not authored "user" gives an author without a non-empty state an
+// empty one and reopens it. An author absent from ended has neither ended nor
+// recorded anything. It ports adk-python's
+// InvocationContext.populate_invocation_agent_states
+// (agents/invocation_context.py).
+func rebuildAgentStates(events session.Events, invocationID string) (states map[string]map[string]any, ended map[string]bool) {
+	states, ended = map[string]map[string]any{}, map[string]bool{}
+	for _, ev := range utils.ApplyRewinds(slices.Collect(events.All())) {
+		if ev.InvocationID != invocationID {
+			continue
+		}
+		switch {
+		case ev.Actions.EndOfAgent != nil && *ev.Actions.EndOfAgent:
+			ended[ev.Author] = true
+			delete(states, ev.Author)
+		case ev.Actions.AgentState != nil:
+			states[ev.Author] = ev.Actions.AgentState
+			ended[ev.Author] = false
+		case ev.Author != "user" && ev.Content != nil && len(states[ev.Author]) == 0:
+			states[ev.Author] = map[string]any{}
+			ended[ev.Author] = false
+		}
+	}
+	return states, ended
+}
+
+// resumedAgentToRun returns the agent a resume of invocationID on the
+// classic path runs, and its branch. When the root agent has recorded its
+// state or its end in the invocation (it is in ended), that is the root;
+// otherwise findAgentToRun picks the agent from sess, which already holds the
+// turn's message, and it continues on the branch it last ran on in the
+// invocation (adk-python Runner._setup_context_for_resumed_invocation).
+func (r *Runner) resumedAgentToRun(sess session.Session, invocationID string, ended map[string]bool) (agent.Agent, string, error) {
+	if _, ok := ended[r.rootAgent.Name()]; ok {
+		return r.rootAgent, "", nil
+	}
+	agentToRun, err := r.findAgentToRun(sess, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	return agentToRun, r.restoreBranchFromHistory(sess, agentToRun, invocationID), nil
+}
+
 // isInGraphWorkflow reports whether a or one of its ancestors is a graph
 // workflow agent built by workflowagent.New.
 func (r *Runner) isInGraphWorkflow(a agent.Agent) bool {
+	return r.outermostGraphWorkflow(a) != nil
+}
+
+func isGraphWorkflowAgent(a agent.Agent) bool {
+	ia, ok := a.(agentinternal.Agent)
+	return ok && agentinternal.Reveal(ia).AgentType == agentinternal.TypeWorkflowAgent
+}
+
+func isCompositeWorkflowAgent(a agent.Agent) bool {
+	ia, ok := a.(agentinternal.Agent)
+	if !ok {
+		return false
+	}
+	switch agentinternal.Reveal(ia).AgentType {
+	case agentinternal.TypeWorkflowAgent, agentinternal.TypeSequentialAgent, agentinternal.TypeLoopAgent, agentinternal.TypeParallelAgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// outermostGraphWorkflow returns the highest graph workflow agent
+// (workflowagent.New) enclosing a, or nil when none does.
+func (r *Runner) outermostGraphWorkflow(a agent.Agent) agent.Agent {
+	var outermost agent.Agent
 	for cur := a; cur != nil; cur = r.parents[cur.Name()] {
-		if ia, ok := cur.(agentinternal.Agent); ok && agentinternal.Reveal(ia).AgentType == agentinternal.TypeWorkflowAgent {
-			return true
+		if isGraphWorkflowAgent(cur) {
+			outermost = cur
 		}
 	}
-	return false
+	return outermost
+}
+
+// graphWorkflowEntrypoint returns the agent findAgentToRun dispatches to when a
+// belongs to a graph workflow: the highest contiguous composite workflow
+// ancestor above the outermost graph workflow (so SequentialAgent, LoopAgent
+// and ParallelAgent narrow via utils.GraphResumeIndexes and still run sibling
+// sub-agents), stopping before any non-workflow ancestor such as an LlmAgent.
+func (r *Runner) graphWorkflowEntrypoint(a agent.Agent) agent.Agent {
+	wf := r.outermostGraphWorkflow(a)
+	if wf == nil {
+		return nil
+	}
+	entry := wf
+	for parent := r.parents[entry.Name()]; parent != nil && isCompositeWorkflowAgent(parent); parent = r.parents[entry.Name()] {
+		entry = parent
+	}
+	return entry
 }
 
 // checks if the agent and its parent chain allow transfer up the tree.

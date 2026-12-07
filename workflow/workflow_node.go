@@ -157,7 +157,7 @@ func (n *WorkflowNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Even
 // which rehydrates a nested workflow from its events on every run.
 func (n *WorkflowNode) runOrResume(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
 	// Only a turn that answers a function call can resume anything.
-	if len(utils.FunctionResponses(ctx.UserContent())) == 0 || ctx.Session() == nil || ctx.Session().Events() == nil {
+	if len(utils.FunctionResponses(utils.TurnMessage(ctx))) == 0 || ctx.Session() == nil || ctx.Session().Events() == nil {
 		return n.subWorkflow.RunNode(ctx, input)
 	}
 	state, err := n.subWorkflow.ReconstructRunState(ctx.Session(), ctx.InvocationID())

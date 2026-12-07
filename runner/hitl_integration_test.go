@@ -15,6 +15,7 @@
 package runner_test
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -516,9 +517,10 @@ func eventFields(ev *session.Event) []string {
 }
 
 // A workflow agent paused in two runs, then one message answering both
-// interrupts: the workflow resumes the first run instead of restarting the
-// graph, which would run finished nodes again and ask a new question.
-func TestRunner_WorkflowAgent_AnswersToTwoPausedRunsResumeTheFirst(t *testing.T) {
+// interrupts: the run is refused, as adk-python refuses function responses
+// that resolve to more than one invocation (runners.py,
+// _resolve_invocation_id_from_fr), and nothing is run again.
+func TestRunner_WorkflowAgent_AnswersToTwoPausedRunsAreRefused(t *testing.T) {
 	ctx := t.Context()
 	var prepareRuns atomic.Int32
 	prepare := workflow.NewFunctionNode(
@@ -530,16 +532,7 @@ func TestRunner_WorkflowAgent_AnswersToTwoPausedRunsResumeTheFirst(t *testing.T)
 		workflow.NodeConfig{},
 	)
 	asker := newHitlAsker("asker", "", false /*rerunOnResume*/)
-	var handlerInput atomic.Value
-	handler := workflow.NewFunctionNode(
-		"handler",
-		func(ctx agent.Context, input string) (string, error) {
-			handlerInput.Store(input)
-			return "handled:" + input, nil
-		},
-		workflow.NodeConfig{},
-	)
-	r := newWorkflowRunner(t, workflow.Chain(workflow.Start, prepare, asker, handler))
+	r := newWorkflowRunner(t, workflow.Chain(workflow.Start, prepare, asker))
 	id1, name1 := findLongRunningInterrupt(drainRunner(t, r.Run(ctx, nodeTestUser, nodeTestSession, userText("draft1"), agent.RunConfig{})))
 	id2, name2 := findLongRunningInterrupt(drainRunner(t, r.Run(ctx, nodeTestUser, nodeTestSession, userText("draft2"), agent.RunConfig{})))
 	if id1 == "" || id2 == "" || id1 == id2 {
@@ -550,15 +543,18 @@ func TestRunner_WorkflowAgent_AnswersToTwoPausedRunsResumeTheFirst(t *testing.T)
 		{FunctionResponse: &genai.FunctionResponse{ID: id1, Name: name1, Response: map[string]any{"payload": "first"}}},
 		{FunctionResponse: &genai.FunctionResponse{ID: id2, Name: name2, Response: map[string]any{"payload": "second"}}},
 	}}
-	newID, _ := findLongRunningInterrupt(drainRunner(t, r.Run(ctx, nodeTestUser, nodeTestSession, msg, agent.RunConfig{})))
+	var runErr error
+	for _, err := range r.Run(ctx, nodeTestUser, nodeTestSession, msg, agent.RunConfig{}) {
+		if err != nil {
+			runErr = err
+			break
+		}
+	}
 
+	if !errors.Is(runErr, runner.ErrUnresolvedFunctionResponse) {
+		t.Errorf("Run() error = %v, want one wrapping runner.ErrUnresolvedFunctionResponse", runErr)
+	}
 	if got := prepareRuns.Load(); got != 2 {
 		t.Errorf("prepare ran %d times, want 2", got)
-	}
-	if newID != "" {
-		t.Errorf("the run raised a new interrupt %q, want the paused run resumed", newID)
-	}
-	if got := handlerInput.Load(); got != "first" {
-		t.Errorf("handler input = %v, want %q", got, "first")
 	}
 }

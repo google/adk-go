@@ -482,6 +482,7 @@ func TestCreateSessionRejectsEveryEventActionsField(t *testing.T) {
 // rather than failing to decode.
 var decodableActionValues = map[string]string{
 	"RequestedAuthConfigs": `{"call-1":{"authScheme":{"type":"apiKey","in":"header","name":"X-Key"}}}`,
+	"AgentState":           `{"step":1}`,
 }
 
 // setNonZero sets v to a value that still reads as set after a JSON round trip.

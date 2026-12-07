@@ -16,6 +16,7 @@ package artifact
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -109,6 +110,42 @@ func buildArtifactURI(appName, userID, sessionID, fileName string, version int64
 		return fmt.Sprintf("artifact://apps/%s/users/%s/artifacts/%s/versions/%d", appName, userID, fileName, version)
 	}
 	return fmt.Sprintf("artifact://apps/%s/users/%s/sessions/%s/artifacts/%s/versions/%d", appName, userID, sessionID, fileName, version)
+}
+
+// IsRewindTombstone reports whether part is the rewind marker: the part that
+// [NewRewindTombstone] returns and that a session rewind saves as the newest
+// version of an artifact to remove it. It returns true exactly when part is
+// non-nil, part.InlineData is non-nil with MIMEType == "application/octet-stream",
+// len(Data) == 0 (nil or empty slice), DisplayName == "", and every other field of
+// genai.Part and genai.Blob is zero. An empty part of that media type that a
+// caller saves is therefore a marker too.
+//
+// [InMemoryService] loads a version that holds the marker as not found, and
+// earlier versions still load.
+func IsRewindTombstone(part *genai.Part) bool {
+	if part == nil || part.InlineData == nil {
+		return false
+	}
+	blob := *part.InlineData
+	if blob.MIMEType != rewindTombstoneMIMEType || len(blob.Data) != 0 {
+		return false
+	}
+	// Data may be nil or empty: clonePart keeps an empty slice non-nil.
+	blob.MIMEType, blob.Data = "", nil
+	rest := *part
+	rest.InlineData = nil
+	return reflect.ValueOf(blob).IsZero() && reflect.ValueOf(rest).IsZero()
+}
+
+// rewindTombstoneMIMEType is the media type of the rewind marker, as
+// adk-python's _REWIND_TOMBSTONE.
+const rewindTombstoneMIMEType = "application/octet-stream"
+
+// NewRewindTombstone returns a new marker part that a session rewind saves to remove an artifact.
+// The part is safe for the caller to store or modify. It returns a fresh part on each call that
+// passes SaveRequest.Validate and that IsRewindTombstone accepts.
+func NewRewindTombstone() *genai.Part {
+	return &genai.Part{InlineData: &genai.Blob{MIMEType: rewindTombstoneMIMEType}}
 }
 
 // isArtifactRef reports whether part is an artifact reference, i.e. its

@@ -1409,6 +1409,74 @@ func TestChatCoordinator_ResumesUnresolvedTaskFC(t *testing.T) {
 	}
 }
 
+// TestChatCoordinator_TaskWaitingOnLongRunningCallStaysPaused pins that a
+// pending task delegation whose task agent still waits on an unanswered
+// long-running call is not re-dispatched by a plain user message: the
+// coordinator runs nothing, as adk-python's scheduler keeps a child waiting
+// on an unresolved interrupt waiting.
+func TestChatCoordinator_TaskWaitingOnLongRunningCallStaysPaused(t *testing.T) {
+	t.Parallel()
+	const (
+		coordName = "coord"
+		taskName  = "doer"
+		fcID      = "fc-task-1"
+	)
+	taskLLM := &scriptedLLM{turns: []*model.LLMResponse{{
+		Content: fcContent("finish-1", "finish_task", map[string]any{"result": "answered"}),
+	}}}
+	taskAgent := makeLLMAgent(t, taskName,
+		withMode(llmagent.ModeTask),
+		func(c *llmagent.Config) { c.Model = taskLLM },
+	)
+	coordLLM := &scriptedLLM{turns: []*model.LLMResponse{{
+		Content: &genai.Content{Role: "model", Parts: []*genai.Part{genai.NewPartFromText("coordinator reply")}},
+	}}}
+	coord, err := llmagent.New(llmagent.Config{
+		Name:      coordName,
+		Model:     coordLLM,
+		Mode:      llmagent.ModeChat,
+		SubAgents: []agent.Agent{taskAgent},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	svc := session.InMemoryService()
+	createResp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delegation := session.NewEvent(t.Context(), "inv-prior")
+	delegation.Author = coordName
+	delegation.LLMResponse = model.LLMResponse{Content: fcContent(fcID, taskName, map[string]any{"q": "x"})}
+	waiting := session.NewEvent(t.Context(), "inv-prior")
+	waiting.Author = taskName
+	waiting.IsolationScope = fcID
+	waiting.LongRunningToolIDs = []string{"lr-1"}
+	waiting.LLMResponse = model.LLMResponse{Content: fcContent("lr-1", "ask", map[string]any{})}
+	for _, ev := range []*session.Event{delegation, waiting} {
+		if err := svc.AppendEvent(t.Context(), createResp.Session, ev); err != nil {
+			t.Fatalf("AppendEvent: %v", err)
+		}
+	}
+
+	r, err := runner.New(runner.Config{Agent: coord, SessionService: svc, AppName: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []*session.Event
+	for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("continue", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("runner.Run: %v", err)
+		}
+		events = append(events, ev)
+	}
+
+	if len(events) != 0 {
+		t.Errorf("Run() yielded %d events, want none while the task waits on lr-1", len(events))
+	}
+}
+
 func fcContent(id, name string, args map[string]any) *genai.Content {
 	return &genai.Content{
 		Role: "model",

@@ -247,7 +247,7 @@ func runNodeInToolContext(ctx agent.Context, node Node, toolName string, input a
 // so the runner delivers no resume inputs of its own.
 func userInputResponses(ctx agent.Context) map[string]any {
 	var out map[string]any
-	for _, fr := range utils.FunctionResponses(ctx.UserContent()) {
+	for _, fr := range utils.FunctionResponses(utils.TurnMessage(ctx)) {
 		if fr == nil || fr.ID == "" {
 			continue
 		}

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adkcontext"
 )
 
 type StreamingMode string
@@ -34,7 +35,7 @@ const (
 // RunConfig carries the per-invocation runtime settings that the flow needs but
 // that are not part of any single agent's configuration. It is stored on the Go
 // context by the runner and must be used by pointer: it holds the invocation's
-// model-call counter.
+// model-call counter and its record of ended agents and agent states.
 type RunConfig struct {
 	StreamingMode StreamingMode
 	Live          *agent.LiveRunConfig
@@ -53,6 +54,22 @@ type RunConfig struct {
 	// tool/agenttool to forward to the nested run, as HTTPOptions is.
 	Labels *map[string]string
 
+	// Resumable reports whether the runner that installed this RunConfig is
+	// resumable. A context without a RunConfig is not resumable.
+	Resumable bool
+
+	// runs records which agents ended in this invocation and which hold a
+	// restorable state. The runner seeds it with SeedAgentRuns when it resumes
+	// the invocation on the classic path; see agent_runs.go.
+	runs agentRuns
+
+	// NodePath reports whether the run entered through the runner's node
+	// path (an LlmAgent or node root). Only that entry sets it. On a
+	// resumable node-path run, an LlmAgent that transfers writes its
+	// end-of-agent event before the transfer target runs and writes none
+	// after; on the classic path it writes it after the target returns.
+	NodePath bool
+
 	// llmCalls counts model calls made during this invocation, across every
 	// agent it runs, so one budget covers the whole invocation rather than one
 	// budget per agent.
@@ -61,17 +78,13 @@ type RunConfig struct {
 
 func ToContext(ctx context.Context, cfg *RunConfig) context.Context {
 	// TODO(kdroste): move to invocationContext?
-	return context.WithValue(ctx, runConfigCtxKey, cfg)
+	return context.WithValue(ctx, adkcontext.RunConfigKey, cfg)
 }
 
 func FromContext(ctx context.Context) *RunConfig {
-	m, ok := ctx.Value(runConfigCtxKey).(*RunConfig)
+	m, ok := ctx.Value(adkcontext.RunConfigKey).(*RunConfig)
 	if !ok {
 		return nil
 	}
 	return m
 }
-
-type ctxKey int
-
-const runConfigCtxKey ctxKey = 0

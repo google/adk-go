@@ -2570,11 +2570,23 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			},
 		},
 		{
-			name: "Function response without ID is preserved",
+			// A response without an ID pairs only with a call without an ID of
+			// the same name; with none it is an orphan and dropped, as in
+			// adk-python's drop_orphaned_function_responses.
+			name: "Function response without ID and without an ID-less call is dropped",
 			events: []*session.Event{
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frWithoutID, "user")}},
 			},
+			want: nil,
+		},
+		{
+			name: "Function response without ID pairs with an ID-less call of its name",
+			events: []*session.Event{
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(&genai.FunctionCall{Name: frWithoutID.Name, Args: map[string]any{}}, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frWithoutID, "user")}},
+			},
 			want: []*genai.Content{
+				NewContentFromFunctionCall(&genai.FunctionCall{Name: frWithoutID.Name, Args: map[string]any{}}, "model"),
 				NewContentFromFunctionResponse(frWithoutID, "user"),
 			},
 		},
