@@ -563,3 +563,23 @@ func TestRemoteAgent_FileURIPolicyGetsRunContext(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckFileURIs_LeavesConverterPartsUnchanged(t *testing.T) {
+	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	const uri = "gs://other-bucket/a.png"
+	file := &genai.Part{FileData: &genai.FileData{FileURI: uri, MIMEType: "image/png"}}
+	// The parts a converter returned, which it may still hold.
+	parts := []*genai.Part{genai.NewPartFromText("chart"), file}
+	content := &genai.Content{Role: genai.RoleModel, Parts: parts}
+	event := &session.Event{}
+	event.Content = content
+
+	checkFileURIs(t.Context(), nil, event)
+
+	if parts[1] != file || content.Parts[1] != file {
+		t.Errorf("the converter's parts were edited: parts[1] = %+v", parts[1])
+	}
+	if got := event.Content.Parts[1]; got.FileData != nil || got.Text != deniedPNG {
+		t.Errorf("event part = %+v, want the placeholder", got)
+	}
+}
