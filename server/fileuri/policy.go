@@ -88,13 +88,13 @@ func init() {
 // address as host (gs:// bucket names excepted), a host with more than one
 // colon, a host that is not plain ASCII, also when percent-encoded, a space or
 // a non-ASCII character (except in the path of a gs:// URI, where Cloud
-// Storage object names keep them literally, as long as they are not control or
-// invisible formatting characters), a control character, a backslash, one of
+// Storage object names keep them literally, as long as they are not control,
+// line separator or invisible formatting characters), a control character, a backslash, one of
 // the characters "<>^`{|}, a literal "%" that does not start an escape, or a
 // dot segment, also when an encoded "/", ";", "?" or "#" delimits it or
 // spaces pad it (plain, no-break or ideographic, literal or encoded). In its
 // path, it denies an encoded dot, backslash,
-// percent sign or control character, an encoded "/" on a scheme other than
+// percent sign, control character or line or paragraph separator, an encoded "/" on a scheme other than
 // http and https, escapes that do not decode to UTF-8, and, except on gs://
 // URIs, characters whose Unicode compatibility form is made only of dots,
 // slashes, backslashes, semicolons, percent signs, question marks or number
@@ -352,11 +352,14 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	if !utf8.ValidString(decoded) || (u.Scheme != "gs" && strings.ContainsAny(decoded, pathLookalikes)) {
 		return nil, "", 0, false
 	}
-	// No path may hold a control character, encoded or not, C1 controls
-	// included. The gs:// exemption for literal non-ASCII characters does not
-	// extend to invisible formatting characters such as bidi overrides and
-	// zero-width spaces either.
-	if strings.ContainsFunc(decoded, func(r rune) bool { return unicode.IsControl(r) || (u.Scheme == "gs" && unicode.Is(unicode.Cf, r)) }) {
+	// No path may hold a control character or a line or paragraph separator
+	// (U+2028, U+2029), encoded or not, C1 controls included. The gs://
+	// exemption for literal non-ASCII characters does not extend to invisible
+	// formatting characters such as bidi overrides and zero-width spaces
+	// either.
+	if strings.ContainsFunc(decoded, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || (u.Scheme == "gs" && unicode.Is(unicode.Cf, r))
+	}) {
 		return nil, "", 0, false
 	}
 	// A server that decodes %2F or %3B before it resolves dot segments reads
