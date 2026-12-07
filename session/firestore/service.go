@@ -1306,16 +1306,25 @@ func encodeCompactionForPython(eventMap map[string]any, c *session.EventCompacti
 	return nil
 }
 
-// decodeEventData decodes event_data stored as a JSON string, in the
-// snake_case shape adk-python writes or with camelCase field names.
+// decodeEventData decodes event_data in the snake_case shape adk-python
+// writes, or with camelCase field names: the JSON string adk-python 2.14.0
+// and later and ADK Go store, or the native map adk-python 2.13.0 and earlier
+// stored (event.model_dump(exclude_none=True, mode="json")).
 func decodeEventData(raw any) (*session.Event, error) {
-	s, ok := raw.(string)
-	if !ok {
-		return nil, fmt.Errorf("unexpected event_data type %T, want a JSON string", raw)
-	}
 	var m map[string]any
-	if err := json.Unmarshal([]byte(s), &m); err != nil {
-		return nil, err
+	switch v := raw.(type) {
+	case string:
+		if err := json.Unmarshal([]byte(v), &m); err != nil {
+			return nil, err
+		}
+	case map[string]any:
+		// adk-python 2.13.0 and earlier could not store a nested array in
+		// this map, and validate it as is
+		// (firestore_session_service.py:344 in 2.13.0), so it is not
+		// unwrapped.
+		m = v
+	default:
+		return nil, fmt.Errorf("unexpected event_data type %T", raw)
 	}
 
 	// Normalize snake_case structural keys from adk-python's

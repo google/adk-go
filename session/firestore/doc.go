@@ -72,18 +72,21 @@
 // [session.Service.AppendEvent] refuses an event that would not decode from
 // what it stores, such as one whose requested auth config does not decode as a
 // [google.golang.org/adk/v2/tool/toolauth.Config], rather than store an event
-// that makes the session fail to load. On read, the service also accepts
-// camelCase field names, and bytes that adk-python wrote in URL-safe base64,
-// such as thought signatures and inline data.
+// that makes the session fail to load. On read, the service also accepts the
+// native map adk-python 2.13.0 and earlier stored as event_data
+// (event.model_dump(exclude_none=True, mode="json")), camelCase field names,
+// and bytes that adk-python wrote in URL-safe base64, such as thought
+// signatures and inline data.
 //
-// In practice, for an application that moves between adk-python 2.14.0 or
-// later and ADK Go on one database:
+// In practice, for an application that moves between adk-python and ADK Go
+// on one database:
 //
-//   - Each runtime loads the sessions the other writes. adk-python 2.13.0
-//     and earlier read no event stored as a string, so they fail to load a
-//     session that ADK Go or adk-python 2.14.0 or later has appended to.
-//     ADK Go reads no event those releases stored as a map, so a session
-//     holding one fails to load.
+//   - ADK Go loads sessions written by any adk-python release, and
+//     adk-python 2.14.0 and later load sessions written by ADK Go. A session
+//     that adk-python 2.13.0 or earlier started keeps its stored events when
+//     ADK Go appends to it. adk-python 2.13.0 and earlier read no event
+//     stored as a string, though, so they fail to load a session that ADK Go
+//     or adk-python 2.14.0 or later has appended to.
 //   - Event fields that [session.Event] does not define, such as
 //     adk-python's actions.route, agent_state, end_of_agent and
 //     rewind_before_invocation_id, are not read. A session whose state holds

@@ -1699,6 +1699,17 @@ func TestFirestoreService_Get_ReadsAdkPythonEventData(t *testing.T) {
 	// release; the 2.11.0 one by its main branch, which stored this form
 	// before a release did.
 	const python211JSON = `{"content":{"parts":[{"function_call":{"id":"call-1","args":{"camelArg":1},"name":"t"},"thought_signature":"-_-_","part_metadata":{"snake_key":2}},{"function_response":{"id":"call-1","name":"t","response":{"rows":[["a",1]]}}},{"inline_data":{"data":"-_-_AQ==","mime_type":"image/png"}}],"role":"model"},"custom_metadata":{"myKey":"v"},"invocation_id":"py-inv-3","author":"agent","actions":{"state_delta":{"camelKey":"v","user:count":2},"artifact_delta":{"f.txt":1},"transfer_to_agent":"helper","requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1733040000.5,"end_timestamp":1733040001.75,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"long_running_tool_ids":["lr-1"],"branch":"b","id":"py-evt-3","timestamp":1733040002.25}`
+	// adk-python 2.13.0 and earlier store
+	// event.model_dump(exclude_none=True, mode="json") as a native map, here
+	// as produced by google-adk 2.11.0 and 2.13.0 from the same Event, with
+	// the function response swapped for one without a nested array, which
+	// Firestore rejects in a map, and with a wrapper-like key that adk-python
+	// reads verbatim.
+	const python213MapJSON = `{"actions": {"artifact_delta": {"f.txt": 1}, "compaction": {"compacted_content": {"parts": [{"text": "summary"}], "role": "model"}, "end_timestamp": 1733040001.75, "start_timestamp": 1733040000.5}, "requested_auth_configs": {}, "requested_tool_confirmations": {}, "state_delta": {"camelKey": "v", "user:count": 2}, "transfer_to_agent": "helper"}, "author": "agent", "branch": "b", "content": {"parts": [{"function_call": {"args": {"camelArg": 1}, "id": "call-1", "name": "t"}, "part_metadata": {"snake_key": 2}, "thought_signature": "-_-_"}, {"function_response": {"id": "call-1", "name": "t", "response": {"rows": [{"_adk_list": ["a"]}]}}}, {"inline_data": {"data": "-_-_AQ==", "mime_type": "image/png"}}], "role": "model"}, "custom_metadata": {"myKey": "v"}, "id": "py-evt-3", "invocation_id": "py-inv-3", "long_running_tool_ids": ["lr-1"], "node_info": {"path": ""}, "timestamp": 1733040002.25}`
+	var python213Map map[string]any
+	if err := json.Unmarshal([]byte(python213MapJSON), &python213Map); err != nil {
+		t.Fatal(err)
+	}
 	const python216JSON = `{"content":{"parts":[{"function_call":{"id":"call-1","args":{"camelArg":1},"name":"t"},"thought_signature":"-_-_","part_metadata":{"snake_key":2}},{"function_response":{"id":"call-1","name":"t","response":{"rows":[["a",1]]}}},{"inline_data":{"data":"-_-_AQ==","mime_type":"image/png"}}],"role":"model"},"custom_metadata":{"myKey":"v"},"id":"py-evt-3","invocation_id":"py-inv-3","author":"agent","actions":{"state_delta":{"camelKey":"v","user:count":2},"artifact_delta":{"f.txt":1},"transfer_to_agent":"helper","requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1733040000.5,"end_timestamp":1733040001.75,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"long_running_tool_ids":["lr-1"],"branch":"b","timestamp":1733040002.25}`
 
 	tests := []struct {
@@ -1708,6 +1719,7 @@ func TestFirestoreService_Get_ReadsAdkPythonEventData(t *testing.T) {
 	}{
 		{name: "google-adk_2.16.0", eventData: python216JSON, wantResponse: map[string]any{"rows": []any{[]any{"a", float64(1)}}}},
 		{name: "google-adk_2.11.0_main_branch", eventData: python211JSON, wantResponse: map[string]any{"rows": []any{[]any{"a", float64(1)}}}},
+		{name: "google-adk_2.13.0_map", eventData: python213Map, wantResponse: map[string]any{"rows": []any{map[string]any{"_adk_list": []any{"a"}}}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1994,11 +2006,72 @@ func TestEventData_KeepsUserKeysVerbatim(t *testing.T) {
 	}
 }
 
-func TestDecodeEventData_RequiresJSONString(t *testing.T) {
-	for _, raw := range []any{map[string]any{"id": "e", "author": "a"}, nil, int64(1)} {
+func TestDecodeEventData_ReadsStringOrMap(t *testing.T) {
+	want := &session.Event{ID: "e", Author: "a", Timestamp: time.Unix(1733040002, 0).UTC(), InvocationID: "inv"}
+	for _, raw := range []any{
+		`{"id": "e", "author": "a", "invocation_id": "inv", "timestamp": 1733040002}`,
+		map[string]any{"id": "e", "author": "a", "invocation_id": "inv", "timestamp": float64(1733040002)},
+	} {
+		got, err := decodeEventData(raw)
+		if err != nil {
+			t.Fatalf("decodeEventData(%T) error = %v", raw, err)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("decodeEventData(%T) mismatch (-want +got):\n%s", raw, diff)
+		}
+	}
+	for _, raw := range []any{nil, int64(1), []any{}} {
 		if _, err := decodeEventData(raw); err == nil {
 			t.Errorf("decodeEventData(%T) error = nil, want an error", raw)
 		}
+	}
+}
+
+func TestFirestoreService_ContinuesSessionWrittenAsMaps(t *testing.T) {
+	// A session adk-python 2.13.0 started keeps its map events when ADK Go
+	// appends to it, and Get returns both kinds in order.
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+	srv.putDoc("adk-session/app/users/user/sessions/py-sess", map[string]*pb.Value{
+		"id":         {ValueType: &pb.Value_StringValue{StringValue: "py-sess"}},
+		"appName":    {ValueType: &pb.Value_StringValue{StringValue: "app"}},
+		"userId":     {ValueType: &pb.Value_StringValue{StringValue: "user"}},
+		"state":      {ValueType: &pb.Value_StringValue{StringValue: "{}"}},
+		"updateTime": {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(time.Unix(1733040000, 0))}},
+		"revision":   {ValueType: &pb.Value_IntegerValue{IntegerValue: 1}},
+	})
+	srv.putDoc("adk-session/app/users/user/sessions/py-sess/events/py-evt", map[string]*pb.Value{
+		"event_data": {ValueType: &pb.Value_MapValue{MapValue: &pb.MapValue{Fields: map[string]*pb.Value{
+			"id":            {ValueType: &pb.Value_StringValue{StringValue: "py-evt"}},
+			"author":        {ValueType: &pb.Value_StringValue{StringValue: "user"}},
+			"invocation_id": {ValueType: &pb.Value_StringValue{StringValue: "py-inv"}},
+			"timestamp":     {ValueType: &pb.Value_DoubleValue{DoubleValue: 1733040000.5}},
+		}}}},
+		"timestamp": {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(time.UnixMilli(1733040000500))}},
+	})
+
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "py-sess"})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if err := svc.AppendEvent(ctx, got.Session, &session.Event{ID: "go-evt", Author: "agent", Timestamp: time.Unix(1733040001, 0)}); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+	storedEventData(t, srv, "adk-session/app/users/user/sessions/py-sess/events/go-evt")
+
+	got, err = svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "py-sess"})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	var ids []string
+	for ev := range got.Session.Events().All() {
+		ids = append(ids, ev.ID)
+	}
+	if diff := cmp.Diff([]string{"py-evt", "go-evt"}, ids); diff != "" {
+		t.Errorf("event IDs mismatch (-want +got):\n%s", diff)
+	}
+	if inv := got.Session.Events().At(0).InvocationID; inv != "py-inv" {
+		t.Errorf("map event InvocationID = %q, want py-inv", inv)
 	}
 }
 
