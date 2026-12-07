@@ -213,7 +213,7 @@ func (p *Policy) admits(ctx context.Context, req Request) bool {
 func (p *Policy) admitsWithoutPredicate(req Request) bool {
 	u, path, kind, ok := parseFileURI(req.URI)
 	switch {
-	case !ok || p.allow != nil:
+	case !ok:
 		return false
 	case p.allowAll:
 		return kind == fileURIKindFilesAPI || u.Scheme == "gs" || u.Scheme == "http" || u.Scheme == "https"
