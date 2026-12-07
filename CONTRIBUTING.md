@@ -397,6 +397,15 @@ otherwise read the relevant `SKILL.md` before starting that kind of work.
     `examples/`: directory layout, `main.go` anatomy, the README template with
     its diagram and transcript, and the checks to run before opening the PR.
 
+One skill is for applications built on ADK Go rather than for this repo:
+
+-   **`adk-go-agent-builder`** — writing code that imports
+    `google.golang.org/adk/v2`: which callback or plugin hook to use, what each
+    one's return value does, what gets stored in the session, and the traps that
+    compile and pass tests but misbehave at runtime. It ships in the module, so
+    a project that depends on ADK Go finds it under
+    `$(go list -m -f '{{.Dir}}' google.golang.org/adk/v2)/.agents/skills`.
+
 `AGENTS.md` carries the rest of the project context an agent needs.
 
 # ADK Web
