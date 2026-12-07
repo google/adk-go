@@ -69,7 +69,8 @@ func (c *clientInference) observe(ctx context.Context, resp *model.LLMResponse, 
 	// ADK's stream aggregator marks each chunk partial, then yields the
 	// answer it assembled from them unmarked. Nothing waited for that
 	// aggregate, so it is not timed. A model that never marks a response
-	// partial has every response timed. A response without output, such as
+	// partial has every response timed, except under the legacy schema, whose
+	// span ends at its first response. A response without output, such as
 	// one carrying only usage or a finish reason, is not a chunk.
 	aggregate := c.sawPartial && !resp.Partial
 	c.sawPartial = c.sawPartial || resp.Partial

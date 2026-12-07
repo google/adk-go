@@ -30,8 +30,9 @@ var (
 )
 
 // defaultInstruments are created on the global provider at package
-// initialization. They forward to whichever provider the application installs
-// later, so this works before telemetry setup runs.
+// initialization. They forward to the first provider the application installs
+// later, so this works before telemetry setup runs. The global delegates only
+// once: a later otel.SetMeterProvider does not move them.
 var defaultInstruments = newInstruments(otel.GetMeterProvider())
 
 // instrumentsOverride is atomic because goroutines a test leaves behind can
