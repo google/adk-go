@@ -76,8 +76,8 @@ func init() {
 // or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" when a part
-// is checked, in which case it behaves as [AllowAll]. The variable is a
+// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true", in any
+// case, when a part is checked, in which case it behaves as [AllowAll]. The variable is a
 // rollback switch for operators: it never affects a policy set in code. The
 // zero value, &Policy{}, is a policy set in code that denies every URI.
 //
@@ -171,7 +171,11 @@ func AllowAll() *Policy {
 // context of the check: on the A2A server path, the request's context after
 // the executor's BeforeExecuteCallback, which carries the a2asrv call context
 // and so the caller. It can read state the application updates, which lets
-// the allowed set change while the agent runs. A nil allow denies every URI.
+// the allowed set change while the agent runs. allow may be called more than
+// once for the same file, for example when a custom converter calls
+// ToGenAIPartWithPolicy and the executor's policy then checks the converter's
+// output, so it should be fast and give the same answer for the same request.
+// A nil allow denies every URI.
 func Predicate(allow func(context.Context, Request) bool) *Policy {
 	return &Policy{allow: allow}
 }
@@ -179,7 +183,9 @@ func Predicate(allow func(context.Context, Request) bool) *Policy {
 // CheckPart returns part, or part with each file URI p denies replaced: a
 // file data part becomes the placeholder text, and a denied file in a function
 // response is dropped from a copy of it. part itself is never modified. Use it
-// on parts produced from caller input before they reach a model.
+// on parts produced from caller input before they reach a model. A part that
+// passes through more than one check, such as a custom converter's output,
+// asks a predicate again each time.
 func (p *Policy) CheckPart(ctx context.Context, part *genai.Part) *genai.Part {
 	eff := p.effective()
 	return fileuriinternal.Filter(part,
