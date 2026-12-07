@@ -16,6 +16,7 @@
 package sequentialagent
 
 import (
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -38,6 +39,13 @@ type seqAgent struct {
 }
 
 func (s *seqAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+	if ctx == nil {
+		return nil, nil, errors.New("invocation context must not be nil")
+	}
+	var ag agent.Agent = s
+	if ctx.Agent() != ag {
+		ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &ag})
+	}
 	return s.impl.RunLive(ctx)
 }
 
@@ -58,6 +66,9 @@ func (s *seqAgent) FindAgent(name string) agent.Agent {
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("SequentialAgent doesn't allow custom Run implementations")
+	}
+	if cfg.AgentConfig.RunLive != nil {
+		return nil, fmt.Errorf("SequentialAgent doesn't allow custom RunLive implementations")
 	}
 
 	sequentialAgentImpl := &sequentialAgent{}
@@ -86,10 +97,6 @@ type Config struct {
 }
 
 type sequentialAgent struct{}
-
-type liveRunner interface {
-	RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
-}
 
 func (a *sequentialAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
@@ -215,7 +222,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 						state.Instruction += instructionSuffix
 					}
 				})
-			} else if _, live := subAgent.(liveRunner); live && len(subAgent.SubAgents()) > 0 {
+			} else if _, live := subAgent.(agent.LiveAgent); live && len(subAgent.SubAgents()) > 0 {
 				injectSubAgents(subAgent.SubAgents())
 			}
 		}
@@ -229,8 +236,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 			if seqSess.isClosed() {
 				return
 			}
-			liveAgent, ok := subAgent.(liveRunner)
-			if !ok {
+			if _, ok := subAgent.(agent.LiveAgent); !ok {
 				if !yield(nil, fmt.Errorf("sub-agent %s does not support Live Run", subAgent.Name())) {
 					return
 				}
@@ -238,7 +244,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 			}
 
 			subCtx := ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &subAgent})
-			subSess, innerIter, err := liveAgent.RunLive(subCtx)
+			subSess, innerIter, err := agent.RunLive(subCtx, subAgent)
 			if err != nil {
 				if !yield(nil, fmt.Errorf("sub-agent %s RunLive failed: %w", subAgent.Name(), err)) {
 					return

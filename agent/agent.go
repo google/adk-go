@@ -54,15 +54,64 @@ type Agent interface {
 	internal() *agent
 }
 
+// LiveAgent is an optional interface implemented by [Agent] values that support
+// bidirectional live runs.
+//
+// Preconditions on RunLive: ctx must be a non-nil InvocationContext carrying a
+// session and, for LLM agents, a non-nil RunConfig (directly on ctx.RunConfig
+// or installed by the runner).
+//
+// Postconditions: On success, RunLive returns a non-nil LiveSession, a
+// single-use event sequence, and a nil error. Callers should start live runs
+// through [RunLive] rather than calling the method directly so agent context
+// derivation applies uniformly. Unlike [Agent.Run], live runs do not execute
+// BeforeAgentCallbacks or AfterAgentCallbacks.
+type LiveAgent interface {
+	Agent
+	RunLive(ctx InvocationContext) (LiveSession, iter.Seq2[*session.Event, error], error)
+}
+
+// RunLive starts a bidirectional live run of a using parent context ctx,
+// preserving ctx.Branch(), ctx.Session(), ctx.InvocationID(),
+// ctx.IsolationScope(), ctx.UserContent(), ctx.RunConfig(), and any attached
+// [LiveRequestQueue].
+//
+// Preconditions: ctx and a must be non-nil, and a must implement [LiveAgent].
+//
+// Postconditions: Derives a child InvocationContext with Agent set to a (via
+// ctx.WithICDelta) and invokes la.RunLive(childCtx), returning the resulting
+// [LiveSession] and single-use event iterator. Unlike [Agent.Run], RunLive does
+// not run BeforeAgentCallbacks, AfterAgentCallbacks, or plugin agent callbacks.
+//
+// Failure: Returns (nil, nil, err) synchronously if ctx is nil, a is nil, a
+// does not implement [LiveAgent], or a's RunLive setup fails (such as missing
+// RunConfig or unsupported live model). Subsequent runtime or connection errors
+// are yielded by the returned event iterator.
+//
+// Safe for concurrent use provided ctx, its attached RunConfig/queue, and a
+// satisfy their own concurrency contracts.
+func RunLive(ctx InvocationContext, a Agent) (LiveSession, iter.Seq2[*session.Event, error], error) {
+	if ctx == nil {
+		return nil, nil, errors.New("invocation context must not be nil")
+	}
+	if a == nil {
+		return nil, nil, errors.New("agent must not be nil")
+	}
+	la, ok := a.(LiveAgent)
+	if !ok {
+		return nil, nil, fmt.Errorf("agent %s does not support Live Run", a.Name())
+	}
+	childCtx := ctx.WithICDelta(&InvocationContextDelta{Agent: &a})
+	return la.RunLive(childCtx)
+}
+
 // New creates an Agent with a custom logic defined by Run function. It returns
 // an error if cfg.Name is empty or a sub-agent appears more than once in
 // cfg.SubAgents.
 func New(cfg Config) (Agent, error) {
 	// Under agenttool or as a transfer target, an empty name puts an empty
 	// function name or enum value in the parent's model request, which Vertex
-	// AI rejects. adk-python also requires a valid identifier other than
-	// "user"; that is not enforced here because it would reject names that
-	// work today, such as "research-agent".
+	// AI rejects.
 	if cfg.Name == "" {
 		return nil, fmt.Errorf("error creating agent: name must not be empty")
 	}
@@ -73,7 +122,7 @@ func New(cfg Config) (Agent, error) {
 		}
 		subAgentSet[subAgent] = true
 	}
-	return &agent{
+	a := &agent{
 		name:                 cfg.Name,
 		description:          cfg.Description,
 		subAgents:            cfg.SubAgents,
@@ -83,7 +132,14 @@ func New(cfg Config) (Agent, error) {
 		State: agentinternal.State{
 			AgentType: agentinternal.TypeCustomAgent,
 		},
-	}, nil
+	}
+	if cfg.RunLive != nil {
+		return &liveCustomAgent{
+			agent:   a,
+			runLive: cfg.RunLive,
+		}, nil
+	}
+	return a, nil
 }
 
 // Config is the configuration for creating a new Agent.
@@ -112,6 +168,11 @@ type Config struct {
 	// run. See [AfterAgentCallback] for when they are skipped and how return
 	// values affect execution.
 	AfterAgentCallbacks []AfterAgentCallback
+	// RunLive defines custom bidirectional live behavior for an agent built with
+	// [New]. When non-nil, the returned agent implements [LiveAgent]. When nil,
+	// the returned agent does not implement [LiveAgent], matching agents that
+	// support only unary Run.
+	RunLive func(InvocationContext) (LiveSession, iter.Seq2[*session.Event, error], error)
 }
 
 // Artifacts interface provides methods to work with artifacts of the current
@@ -172,8 +233,12 @@ func (a *agent) SubAgents() []Agent {
 }
 
 func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
+	return a.runWithSelf(ctx, a)
+}
+
+func (a *agent) runWithSelf(ctx InvocationContext, self Agent) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		spanCtx, span := telemetry.StartNodeSpan(ctx, ctx, telemetry.OperationAgent{Agent: a})
+		spanCtx, span := telemetry.StartNodeSpan(ctx, ctx, telemetry.OperationAgent{Agent: self})
 		yield, endSpan := telemetry.WrapYield(span, yield, func(span trace.Span, event *session.Event, err error) {
 			telemetry.TraceAgentResult(span, telemetry.TraceAgentResultParams{
 				ResponseEvent: event,
@@ -182,7 +247,7 @@ func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
 		})
 		defer endSpan()
 
-		var aa Agent = a
+		aa := self
 		var newCtx context.Context = ctx.WithContext(spanCtx)
 
 		icDelta := &InvocationContextDelta{Agent: &aa, Context: &newCtx}
@@ -262,6 +327,33 @@ func (a *agent) FindSubAgent(name string) Agent {
 	}
 	return nil
 }
+
+type liveCustomAgent struct {
+	*agent
+	runLive func(InvocationContext) (LiveSession, iter.Seq2[*session.Event, error], error)
+}
+
+func (a *liveCustomAgent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
+	return a.runWithSelf(ctx, a)
+}
+
+func (a *liveCustomAgent) RunLive(ctx InvocationContext) (LiveSession, iter.Seq2[*session.Event, error], error) {
+	if ctx == nil {
+		return nil, nil, errors.New("invocation context must not be nil")
+	}
+	var ag Agent = a
+	ctx = ctx.WithICDelta(&InvocationContextDelta{Agent: &ag})
+	return a.runLive(ctx)
+}
+
+func (a *liveCustomAgent) FindAgent(name string) Agent {
+	if a.Name() == name {
+		return a
+	}
+	return a.FindSubAgent(name)
+}
+
+var _ LiveAgent = (*liveCustomAgent)(nil)
 
 func getAuthorForEvent(ctx Context, event *session.Event) string {
 	if event.LLMResponse.Content != nil && event.LLMResponse.Content.Role == genai.RoleUser {
