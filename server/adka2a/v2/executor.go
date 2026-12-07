@@ -145,6 +145,28 @@ type ExecutorConfig struct {
 	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered
 	// as transport-level JSON-RPC errors; use [a2asrv.NewErrorSanitizer] to sanitize those.
 	ExposeErrorDetails bool
+
+	// RejectUnauthenticatedToolConfirmations makes the executor reject every
+	// answer to a tool confirmation request that comes from a caller the A2A
+	// server did not authenticate. A caller is authenticated when the
+	// [a2asrv.CallContext] carries a user with Authenticated set and a non-empty
+	// Name, as an authenticating [a2asrv.CallInterceptor] leaves it. This is the
+	// rule that decides whether the request runs as that user's ADK user ID,
+	// and it is checked on the context BeforeExecuteCallback returns.
+	//
+	// A rejected answer is replaced with an adk_request_confirmation function
+	// response of {"confirmed": false} before the agent runs, so the paused tool
+	// call resolves as rejected instead of waiting for another answer, and any
+	// payload the caller sent is discarded. This applies to the parts a custom
+	// A2APartConverter returns as well. The A2A task history still records the
+	// message as the caller sent it. Requests from authenticated callers are
+	// passed on unchanged.
+	//
+	// The default, false, honors answers from any caller, so a deployment that
+	// approves tool calls over A2A without authenticating its callers keeps
+	// working. The option does not decide which authenticated callers may
+	// approve a tool call: an answer from any authenticated caller is honored.
+	RejectUnauthenticatedToolConfirmations bool
 }
 
 var _ a2asrv.AgentExecutor = (*Executor)(nil)
@@ -207,6 +229,12 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 				yield(nil, fmt.Errorf("before execute: callback returned nil context"))
 				return
 			}
+		}
+
+		// After BeforeExecuteCallback, so the check reads the same context the
+		// ADK user ID is derived from below.
+		if e.config.RejectUnauthenticatedToolConfirmations {
+			rejectUnauthenticatedToolConfirmations(ctx, content)
 		}
 
 		if event, err := HandleInputRequired(execCtx, content); event != nil || err != nil {
