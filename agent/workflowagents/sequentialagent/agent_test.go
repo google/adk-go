@@ -16,8 +16,10 @@ package sequentialagent_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1140,6 +1142,28 @@ func (m *singleCallLLM) GenerateContent(context.Context, *model.LLMRequest, bool
 	}
 }
 
+type streamingStep struct {
+	resp *model.LLMResponse
+	err  error
+}
+
+type streamingLLM struct {
+	model.LLM
+	steps []streamingStep
+}
+
+func (m *streamingLLM) Name() string { return "streaming-llm" }
+
+func (m *streamingLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		for _, step := range m.steps {
+			if !yield(step.resp, step.err) {
+				return
+			}
+		}
+	}
+}
+
 func TestSequentialAgentStopsOnSubAgentPause(t *testing.T) {
 	t.Run("tool confirmation pauses sequence and answer goes only to caller", func(t *testing.T) {
 		askTool, err := functiontool.New(functiontool.Config{
@@ -1329,4 +1353,150 @@ func TestSequentialAgentStopsOnSubAgentPause(t *testing.T) {
 			t.Errorf("second agent's model called %d times after sign-in, want 0", secondLLM.callCounter)
 		}
 	})
+
+	longRunningCall := func() *genai.Content {
+		return &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{
+					ID:   "call-1",
+					Name: "wait_for_user",
+					Args: map[string]any{},
+				},
+			}},
+		}
+	}
+
+	streamingTests := []struct {
+		name              string
+		steps             []streamingStep
+		afterModel        []llmagent.AfterModelCallback
+		onModelError      []llmagent.OnModelErrorCallback
+		wantSecondCalls   int
+		wantToolCalls     int
+		wantNoPersistedLR bool
+	}{
+		{
+			name: "partial streaming long-running chunk replaced by AfterModelCallback does not pause",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{resp: &model.LLMResponse{Partial: false, Content: longRunningCall()}},
+			},
+			afterModel: []llmagent.AfterModelCallback{
+				func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+					if resp != nil && !resp.Partial {
+						return &model.LLMResponse{
+							Content: genai.NewContentFromText("replaced", genai.RoleModel),
+						}, nil
+					}
+					return nil, nil
+				},
+			},
+			wantSecondCalls:   1,
+			wantNoPersistedLR: true,
+		},
+		{
+			name: "partial streaming long-running chunk recovered by OnModelErrorCallback does not pause",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{err: errors.New("stream interrupted")},
+			},
+			onModelError: []llmagent.OnModelErrorCallback{
+				func(agent.Context, *model.LLMRequest, error) (*model.LLMResponse, error) {
+					return &model.LLMResponse{
+						Content: genai.NewContentFromText("fallback", genai.RoleModel),
+					}, nil
+				},
+			},
+			wantSecondCalls:   1,
+			wantNoPersistedLR: true,
+		},
+		{
+			name: "streaming long-running call without replacement still pauses",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{resp: &model.LLMResponse{Partial: false, Content: longRunningCall()}},
+			},
+			wantSecondCalls: 0,
+			wantToolCalls:   1,
+		},
+	}
+
+	for _, tc := range streamingTests {
+		t.Run(tc.name, func(t *testing.T) {
+			toolCalls := 0
+			waitTool, err := functiontool.New(functiontool.Config{
+				Name:          "wait_for_user",
+				Description:   "long-running tool",
+				IsLongRunning: true,
+			}, func(agent.Context, struct{}) (map[string]any, error) {
+				toolCalls++
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := llmagent.New(llmagent.Config{
+				Name:                  "first",
+				Model:                 &streamingLLM{steps: tc.steps},
+				Tools:                 []tool.Tool{waitTool},
+				AfterModelCallbacks:   tc.afterModel,
+				OnModelErrorCallbacks: tc.onModelError,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondLLM := &FakeLLM{id: 1}
+			second, err := llmagent.New(llmagent.Config{Name: "second", Model: secondLLM})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessSvc := session.InMemoryService()
+			r, err := runner.New(runner.Config{
+				AppName:           "test_app",
+				Agent:             newSequentialAgent(t, []agent.Agent{first, second}, "pipeline"),
+				SessionService:    sessSvc,
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sawPartialLongRunning := false
+			for ev, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{
+				StreamingMode: agent.StreamingModeSSE,
+			}) {
+				if err != nil {
+					t.Fatalf("Run() unexpected error: %v", err)
+				}
+				if ev != nil && ev.Partial && slices.Contains(ev.LongRunningToolIDs, "call-1") {
+					sawPartialLongRunning = true
+				}
+			}
+			if !sawPartialLongRunning {
+				t.Fatal("expected streaming partial event with LongRunningToolIDs")
+			}
+			if toolCalls != tc.wantToolCalls {
+				t.Errorf("wait_for_user tool called %d times, want %d", toolCalls, tc.wantToolCalls)
+			}
+			if secondLLM.callCounter != tc.wantSecondCalls {
+				t.Errorf("second agent's model called %d times, want %d", secondLLM.callCounter, tc.wantSecondCalls)
+			}
+			if tc.wantNoPersistedLR {
+				gotSess, err := sessSvc.Get(t.Context(), &session.GetRequest{
+					AppName:   "test_app",
+					UserID:    "user_id",
+					SessionID: "session_id",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for ev := range gotSess.Session.Events().All() {
+					if len(ev.LongRunningToolIDs) > 0 {
+						t.Errorf("persisted session event has unexpected LongRunningToolIDs: %v", ev.LongRunningToolIDs)
+					}
+				}
+			}
+		})
+	}
 }
