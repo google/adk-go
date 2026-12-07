@@ -216,12 +216,14 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 			// A completed response can contain text that never arrived as a
 			// delta. Use its content for the final response without re-emitting
 			// it as a delta. Keep the aggregate if the snapshot is unusable or
-			// omits content that was already streamed.
+			// omits content that was already streamed. Python uses the
+			// completed response directly; Go checks that it keeps what
+			// callers already received.
 			if genaiResp, err := convertResponse(term.resp); err == nil {
 				completedContent = genaiResp.Candidates[0].Content
 				// If the snapshot preserves the streamed content, use it before
 				// adoption so additional calls do not borrow streamed arguments.
-				if shared.CompletedContentSupersedes(final.Content, completedContent) {
+				if shared.CompletedContentSupersedes(final.Content, completedContent, true) {
 					final.Content = completedContent
 				}
 			} else {
@@ -238,7 +240,7 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 		}
 		// Retry after adoption: when the snapshot restates the call's ID and
 		// arguments, correcting an item-ID fallback can make it supersede.
-		if shared.CompletedContentSupersedes(final.Content, completedContent) {
+		if shared.CompletedContentSupersedes(final.Content, completedContent, true) {
 			final.Content = completedContent
 		}
 		// Record only recovered failures; errors returned above belong to the
