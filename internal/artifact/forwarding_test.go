@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -198,6 +199,71 @@ func TestForwardingService_Errors(t *testing.T) {
 						t.Error("missing service was treated as an unsupported operation")
 					}
 				})
+			}
+		})
+	}
+}
+
+type recordingMetaService struct {
+	artifact.Service
+	lastSaveReq *artifact.SaveRequest
+}
+
+func (r *recordingMetaService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	r.lastSaveReq = req
+	return r.Service.Save(ctx, req)
+}
+
+func TestForwardingService_SaveCustomMetadata(t *testing.T) {
+	ctx := t.Context()
+	meta := map[string]any{
+		"formatVersion": 1,
+		"type":          "video_frame_sequence",
+	}
+
+	for _, tc := range []struct {
+		name   string
+		nested bool
+	}{
+		{name: "direct", nested: false},
+		{name: "nested", nested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingMetaService{Service: artifact.InMemoryService()}
+			actions := &session.EventActions{}
+			ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+				Artifacts: &artifactinternal.Artifacts{
+					Service: rec, AppName: "parent_app", UserID: "parent_user", SessionID: "parent_session",
+				},
+			})
+			parent := agent.NewToolContext(ic, "call", actions, nil).Artifacts()
+			svc := artifactinternal.NewForwardingService(parent)
+			if tc.nested {
+				svc = artifactinternal.NewForwardingService(&artifactinternal.Artifacts{Service: svc})
+			}
+
+			resp, err := svc.Save(ctx, &artifact.SaveRequest{
+				AppName:        "child_app",
+				UserID:         "child_user",
+				SessionID:      "child_session",
+				FileName:       "frames.zip",
+				Part:           genai.NewPartFromBytes([]byte("zip-bytes"), "application/zip"),
+				CustomMetadata: meta,
+			})
+			if err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+			if resp.Version != 0 {
+				t.Errorf("Save version = %d, want 0", resp.Version)
+			}
+			if got, ok := actions.ArtifactDelta["frames.zip"]; !ok || got != 0 {
+				t.Errorf("parent ArtifactDelta[frames.zip] = (%d, %v), want (0, true)", got, ok)
+			}
+			if rec.lastSaveReq == nil {
+				t.Fatal("backing service Save was not called")
+			}
+			if diff := cmp.Diff(meta, rec.lastSaveReq.CustomMetadata); diff != "" {
+				t.Errorf("forwarded CustomMetadata mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

@@ -20,9 +20,17 @@ import (
 	"fmt"
 	"sync"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
 )
+
+type metadataSaver interface {
+	SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error)
+}
+
+var _ metadataSaver = (*Artifacts)(nil)
 
 var errArtifactServiceNotSet = errors.New("parent artifact service is not set")
 
@@ -46,6 +54,11 @@ func (s *forwardingService) Save(ctx context.Context, req *artifact.SaveRequest)
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	if len(req.CustomMetadata) > 0 {
+		if saver, ok := s.parent.(metadataSaver); ok {
+			return saver.SaveWithMetadata(ctx, req.FileName, req.Part, req.CustomMetadata)
+		}
+	}
 	return s.parent.Save(ctx, req.FileName, req.Part)
 }
 
