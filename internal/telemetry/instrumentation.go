@@ -159,9 +159,11 @@ func (c *generateContentCall[T]) end(ctx context.Context) {
 
 // reportError hands an error of the call to every signal: the span and its
 // event, which record it if they have not ended, and the metrics, which record
-// the first one. A cancellation reaches none of them.
+// the first one. A cancellation reaches none of them, and only sets the finish
+// reason to error.
 func (c *generateContentCall[T]) reportError(err error) {
 	if err = notCanceledError(err); err == nil {
+		c.result.Canceled = true
 		return
 	}
 	c.result.Error = err

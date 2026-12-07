@@ -171,12 +171,23 @@ type generateContentResult struct {
 	Response *model.LLMResponse
 	EventID  string
 	Error    error
+	// Canceled reports that the call was canceled. A cancellation is not an
+	// Error, but the call still reports finish reason error.
+	Canceled bool
 	// Responses are every response of the call, in order, ending with
 	// Response. Nil means Response alone. The legacy schema reads only Response.
 	Responses []*model.LLMResponse
 	// RequestModel is the model name requested for the call, used as a
 	// fallback for gen_ai.response.model when no response reports ModelVersion.
 	RequestModel string
+}
+
+// finishErr is the error the finish reason reflects: Error, or a cancellation.
+func (r generateContentResult) finishErr() error {
+	if r.Error == nil && r.Canceled {
+		return context.Canceled
+	}
+	return r.Error
 }
 
 func (r generateContentResult) responses() []*model.LLMResponse {
@@ -239,12 +250,12 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	var attrs []attribute.KeyValue
 	// Record a finish reason when the call produced a response or an error; a
 	// nil response and nil error means there is no result to describe.
-	if params.Response != nil || params.Error != nil {
-		finishReason := schemaFinishReason(params.Response, params.Error)
+	if err := params.finishErr(); params.Response != nil || err != nil {
+		finishReason := schemaFinishReason(params.Response, err)
 		if !useLegacySchema() {
 			// Omitted rather than guessed when the model reported none, as in
 			// adk-python's _to_finish_reason.
-			finishReason = reportedFinishReason(params.Response, params.Error)
+			finishReason = reportedFinishReason(params.Response, err)
 		}
 		if finishReason != "" {
 			attrs = append(attrs, semconv.GenAIResponseFinishReasons(finishReason))

@@ -523,47 +523,70 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 }
 
 // A canceled call did not fail, so neither its span, its event nor its
-// metrics name an error, under either schema.
+// metrics name an error, under either schema. It still reports finish reason
+// error, since the model never sent one.
 func TestInstrumentGenerateContent_CanceledIsNotAnError(t *testing.T) {
+	canceled := fmt.Errorf("stream: %w", context.Canceled)
+	chunk := func() *model.LLMResponse {
+		return &model.LLMResponse{Partial: true, Content: genai.NewContentFromText("a", genai.RoleModel)}
+	}
 	for _, schema := range []string{otelSemconv136, "otel_semconv_1_44"} {
-		t.Run(schema, func(t *testing.T) {
-			t.Setenv(adkTelemetrySchemaVersionOptIn, schema)
-			spans := setupTestTracer(t)
-			reader := setupTestMeter(t)
-			logs := &inMemoryExporter{}
-			OverrideLoggerForTesting(t, sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(logs))))
-			params := GenerateContentParams{ModelName: "m", Request: &model.LLMRequest{}, Stream: true}
+		for _, shape := range []struct {
+			name  string
+			steps []modelStep
+		}{
+			{"chunk then canceled", []modelStep{{resp: chunk()}, {err: canceled}}},
+			{"chunk with canceled", []modelStep{{resp: chunk(), err: canceled}}},
+		} {
+			t.Run(schema+"/"+shape.name, func(t *testing.T) {
+				t.Setenv(adkTelemetrySchemaVersionOptIn, schema)
+				spans := setupTestTracer(t)
+				reader := setupTestMeter(t)
+				logs := &inMemoryExporter{}
+				OverrideLoggerForTesting(t, sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(logs))))
+				params := GenerateContentParams{ModelName: "m", Request: &model.LLMRequest{}, Stream: true}
 
-			generate(t, params, 0, modelStep{resp: &model.LLMResponse{Partial: true}}, modelStep{err: fmt.Errorf("stream: %w", context.Canceled)})
+				generate(t, params, 0, shape.steps...)
 
-			span := spans.GetSpans()[0]
-			if span.Status.Code != codes.Unset {
-				t.Errorf("span status = %v, want %v", span.Status.Code, codes.Unset)
-			}
-			for _, kv := range span.Attributes {
-				if kv.Key == semconv.ErrorTypeKey {
-					t.Errorf("span error.type = %q, want none", kv.Value.Emit())
+				span := spans.GetSpans()[0]
+				if span.Status.Code != codes.Unset {
+					t.Errorf("span status = %v, want %v", span.Status.Code, codes.Unset)
 				}
-				if kv.Key == semconv.GenAIResponseFinishReasonsKey && slices.Contains(kv.Value.AsStringSlice(), "error") {
-					t.Errorf("span finish reasons = %v, want no error", kv.Value.AsStringSlice())
+				if len(span.Events) != 0 {
+					t.Errorf("span events = %v, want none", span.Events)
 				}
-			}
-			for _, r := range logs.records {
-				r.WalkAttributes(func(kv attribute.KeyValue) bool {
+				var finishReasons []string
+				for _, kv := range span.Attributes {
 					if kv.Key == semconv.ErrorTypeKey {
-						t.Errorf("event %q error.type = %v, want none", r.EventName(), kv.Value.Emit())
+						t.Errorf("span error.type = %q, want none", kv.Value.Emit())
 					}
-					return true
-				})
-			}
-			for name, points := range collectMetrics(t, reader) {
-				for _, p := range points {
-					if v, ok := p.Attrs[semconv.ErrorTypeKey]; ok {
-						t.Errorf("%s error.type = %q, want none", name, v)
+					if kv.Key == semconv.GenAIResponseFinishReasonsKey {
+						finishReasons = kv.Value.AsStringSlice()
 					}
 				}
-			}
-		})
+				if want := []string{"error"}; !slices.Equal(finishReasons, want) {
+					t.Errorf("span finish reasons = %v, want %v", finishReasons, want)
+				}
+				for _, r := range logs.records {
+					r.WalkAttributes(func(kv attribute.KeyValue) bool {
+						if kv.Key == semconv.ErrorTypeKey {
+							t.Errorf("event %q error.type = %v, want none", r.EventName(), kv.Value.Emit())
+						}
+						if kv.Key == semconv.GenAIResponseFinishReasonsKey && !slices.Equal(kv.Value.AsStringSlice(), finishReasons) {
+							t.Errorf("event %q finish reasons = %v, want the span's %v", r.EventName(), kv.Value.AsStringSlice(), finishReasons)
+						}
+						return true
+					})
+				}
+				for name, points := range collectMetrics(t, reader) {
+					for _, p := range points {
+						if v, ok := p.Attrs[semconv.ErrorTypeKey]; ok {
+							t.Errorf("%s error.type = %q, want none", name, v)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
