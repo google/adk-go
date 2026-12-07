@@ -190,7 +190,9 @@ func (p *Plugin) OnToolErrorCallback() llmagent.OnToolErrorCallback {
 }
 
 // OnUserMessageCallback is invoked when the user sends a message, and may
-// return a replacement message.
+// return a replacement message. The replacement is what the session stores.
+// The user message does not pass through [OnEventCallback]. See
+// examples/redaction for redacting both before they are stored.
 type OnUserMessageCallback func(agent.InvocationContext, *genai.Content) (*genai.Content, error)
 
 // BeforeRunCallback is invoked before a run starts, and may return content that
@@ -231,6 +233,7 @@ type AfterRunCallback func(agent.InvocationContext)
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
+// The replacement is what the session stores and the caller receives.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
 
 // pluginLister decouples package plugin from internal/plugininternal to avoid
