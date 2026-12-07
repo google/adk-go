@@ -22,6 +22,7 @@ import (
 	legacyASrv "github.com/a2aproject/a2a-go/a2asrv"
 	v2a2a "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -186,6 +187,48 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 				t.Errorf("model request carries %q, want [%q]", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCompat_ExecutorConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {
+	const edited = "gs://caller-files/edited.png"
+	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
+	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
+		RunnerConfig:  runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()},
+		FileURIPolicy: mustAllowPrefixes(t, "gs://caller-files/"),
+		// The legacy adapter converts the request context to a new message
+		// after the callback, so an edit in place must still reach the model.
+		BeforeExecuteCallback: func(ctx context.Context, reqCtx *legacyASrv.RequestContext) (context.Context, error) {
+			reqCtx.Message.Parts[0] = a2av0.FromV1Part(v2a2a.NewFileURLPart(edited, "image/png"))
+			return ctx, nil
+		},
+	})
+	reqCtx := &legacyASrv.RequestContext{
+		ContextID: "ctx",
+		TaskID:    legacyA2A.NewTaskID(),
+		Message: legacyA2A.NewMessage(legacyA2A.MessageRoleUser,
+			a2av0.FromV1Part(v2a2a.NewFileURLPart("gs://caller-files/original.png", "image/png"))),
+	}
+	if err := executor.Execute(t.Context(), reqCtx, &mockQueue{}); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if len(llm.Requests) == 0 {
+		t.Fatal("the model was not called")
+	}
+	var got []string
+	for _, c := range llm.Requests[0].Contents {
+		for _, p := range c.Parts {
+			if p.FileData != nil {
+				got = append(got, p.FileData.FileURI)
+			}
+		}
+	}
+	if diff := cmp.Diff([]string{edited}, got); diff != "" {
+		t.Errorf("model request files (-want +got):\n%s", diff)
 	}
 }
 

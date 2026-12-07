@@ -370,3 +370,61 @@ func TestExecutor_ConverterSharesTurnDecisions(t *testing.T) {
 		t.Errorf("predicate called %d times for one file in one turn, want 1", calls)
 	}
 }
+
+func TestExecutor_ConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {
+	policy, err := fileuri.AllowPrefixes("gs://allowed/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := a2a.NewFileURLPart("gs://allowed/original.pdf", "application/pdf")
+	for name, tc := range map[string]struct {
+		edit func(*a2asrv.ExecutorContext)
+		want []string
+	}{
+		"replaced": {
+			edit: func(ec *a2asrv.ExecutorContext) {
+				ec.Message = a2a.NewMessageForTask(a2a.MessageRoleUser, ec, a2a.NewFileURLPart("gs://allowed/replaced.pdf", "application/pdf"))
+			},
+			want: []string{"gs://allowed/replaced.pdf"},
+		},
+		"edited in place": {
+			edit: func(ec *a2asrv.ExecutorContext) {
+				ec.Message.Parts[len(ec.Message.Parts)-1] = a2a.NewFileURLPart("gs://allowed/edited.pdf", "application/pdf")
+			},
+			want: []string{"gs://allowed/edited.pdf"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+				tc.edit(ec)
+				return ctx, nil
+			}
+			llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, BeforeExecuteCallback: before}, genai.BackendUnspecified, original)
+			if diff := cmp.Diff(tc.want, requestFileURIs(llm)); diff != "" {
+				t.Errorf("model request files (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("removed", func(t *testing.T) {
+		cfg := ExecutorConfig{
+			FileURIPolicy: policy,
+			BeforeExecuteCallback: func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+				ec.Message = nil
+				return ctx, nil
+			},
+			RunnerConfig: runner.Config{AppName: "app", Agent: utils.Must(llmagent.New(llmagent.Config{Name: "agent", Model: &testutil.MockModel{}})), SessionService: session.InMemoryService()},
+		}
+		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+		msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, original)
+		var gotErr error
+		for _, err := range NewExecutor(cfg).Execute(t.Context(), &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
+			if err != nil {
+				gotErr = err
+			}
+		}
+		if gotErr == nil {
+			t.Error("Execute() returned no error after the callback removed the message")
+		}
+	})
+}
