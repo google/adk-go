@@ -863,12 +863,12 @@ func TestInstrumentGenerateContent_ChunkTiming(t *testing.T) {
 		},
 		{
 			name:      "error",
-			steps:     []modelStep{partial(text), {resp: &model.LLMResponse{Partial: true}, err: errors.New("boom")}},
+			steps:     []modelStep{partial(text), {resp: &model.LLMResponse{Partial: true, Content: parts(genai.NewPartFromText("x"))}, err: errors.New("boom")}},
 			wantFirst: 1,
 		},
 		{
 			name:      "chunks without output",
-			steps:     []modelStep{partial(model.LLMResponse{Content: parts(&genai.Part{ThoughtSignature: []byte("s")}, nil, &genai.Part{InlineData: &genai.Blob{MIMEType: "audio/pcm"}})}), partial(text), partial(model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 1}}), partial(empty)},
+			steps:     []modelStep{partial(model.LLMResponse{Content: parts(&genai.Part{ThoughtSignature: []byte("s")}, nil, &genai.Part{InlineData: &genai.Blob{MIMEType: "audio/pcm"}})}), partial(text), partial(model.LLMResponse{Content: parts(&genai.Part{FunctionCall: &genai.FunctionCall{}}, &genai.Part{ToolCall: &genai.ToolCall{}})}), partial(model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 1}}), partial(empty)},
 			wantFirst: 1,
 		},
 		{
