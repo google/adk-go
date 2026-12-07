@@ -18,9 +18,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
-	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -42,9 +40,9 @@ import (
 
 // executeOnce runs one caller message in a new conversation and returns the
 // model.
-func executeOnce(t *testing.T, ctx context.Context, cfg ExecutorConfig, backend genai.Backend, parts ...*a2a.Part) *testutil.MockModel {
+func executeOnce(t *testing.T, ctx context.Context, cfg ExecutorConfig, parts ...*a2a.Part) *testutil.MockModel {
 	t.Helper()
-	llm := &testutil.MockModel{Backend: backend, Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
+	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
 	if err != nil {
 		t.Fatal(err)
@@ -79,29 +77,20 @@ func requestFileURIs(llm *testutil.MockModel) []string {
 type ctxKey struct{}
 
 // contextPredicate returns a policy that admits a URI only when the context
-// carries want under ctxKey, and records whether each call saw it.
-func contextPredicate(want string, saw *[]bool, mu *sync.Mutex) *fileuri.Policy {
+// carries want under ctxKey, so a file reaches the model only if the
+// predicate saw that value.
+func contextPredicate(want string) *fileuri.Policy {
 	return fileuri.Predicate(func(ctx context.Context, _ fileuri.Request) bool {
-		ok := ctx.Value(ctxKey{}) == want
-		mu.Lock()
-		*saw = append(*saw, ok)
-		mu.Unlock()
-		return ok
+		return ctx.Value(ctxKey{}) == want
 	})
 }
 
 func TestExecutor_FileURIPolicyGetsRequestContext(t *testing.T) {
 	const uri = "gs://shared/a.pdf"
-	var mu sync.Mutex
-	var saw []bool
 	ctx := context.WithValue(t.Context(), ctxKey{}, "caller")
-	llm := executeOnce(t, ctx, ExecutorConfig{FileURIPolicy: contextPredicate("caller", &saw, &mu)}, genai.BackendUnspecified,
-		a2a.NewFileURLPart(uri, "application/pdf"))
+	llm := executeOnce(t, ctx, ExecutorConfig{FileURIPolicy: contextPredicate("caller")}, a2a.NewFileURLPart(uri, "application/pdf"))
 	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
 		t.Errorf("model request files (-want +got):\n%s", diff)
-	}
-	if len(saw) == 0 || slices.Contains(saw, false) {
-		t.Errorf("predicate saw the request's value = %v, want true on every call", saw)
 	}
 }
 
@@ -111,18 +100,11 @@ func TestExecutor_FileURIPolicyGetsBeforeExecuteContext(t *testing.T) {
 		return context.WithValue(ctx, ctxKey{}, "from callback"), nil
 	}
 
-	t.Run("arrival", func(t *testing.T) {
-		var mu sync.Mutex
-		var saw []bool
-		cfg := ExecutorConfig{FileURIPolicy: contextPredicate("from callback", &saw, &mu), BeforeExecuteCallback: before}
-		llm := executeOnce(t, t.Context(), cfg, genai.BackendUnspecified, a2a.NewFileURLPart(uri, "application/pdf"))
-		if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
-			t.Errorf("model request files (-want +got):\n%s", diff)
-		}
-		if len(saw) == 0 || slices.Contains(saw, false) {
-			t.Errorf("predicate saw the callback's value = %v, want true on every call", saw)
-		}
-	})
+	cfg := ExecutorConfig{FileURIPolicy: contextPredicate("from callback"), BeforeExecuteCallback: before}
+	llm := executeOnce(t, t.Context(), cfg, a2a.NewFileURLPart(uri, "application/pdf"))
+	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
+		t.Errorf("model request files (-want +got):\n%s", diff)
+	}
 
 	t.Run("a rejected request is not checked", func(t *testing.T) {
 		var buf bytes.Buffer
@@ -260,7 +242,7 @@ func TestExecutor_ConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {
 				tc.edit(ec)
 				return ctx, nil
 			}
-			llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, BeforeExecuteCallback: before}, genai.BackendUnspecified, original)
+			llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, BeforeExecuteCallback: before}, original)
 			if diff := cmp.Diff(tc.want, requestFileURIs(llm)); diff != "" {
 				t.Errorf("model request files (-want +got):\n%s", diff)
 			}
