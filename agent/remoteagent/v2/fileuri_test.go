@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adka2a/v2"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/agenttool"
@@ -194,7 +195,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 		}
 	})
 
-	policy, err := adka2a.AllowFileURIPrefixes("gs://peer-charts/")
+	policy, err := fileuri.AllowPrefixes("gs://peer-charts/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +324,7 @@ func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 
 	// C replies with a file. B is an ADK A2A server whose agent is a remote
 	// agent calling C under the default policy. A calls B under
-	// AllowAllFileURIs, so only B's check stands between C's URI and A's local
+	// fileuri.AllowAll, so only B's check stands between C's URI and A's local
 	// model. Any mode but StreamingModeNone streams from the peer.
 	for _, mode := range []agent.StreamingMode{"", agent.StreamingModeNone} {
 		t.Run("peer file from C through B to A/mode="+string(mode), func(t *testing.T) {
@@ -338,7 +339,7 @@ func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 			}))
 			t.Cleanup(serverB.Close)
 
-			remoteB := utils.Must(NewA2A(A2AConfig{Name: "b", AgentCard: newTestAgentCard(serverB), FileURIPolicy: adka2a.AllowAllFileURIs()}))
+			remoteB := utils.Must(NewA2A(A2AConfig{Name: "b", AgentCard: newTestAgentCard(serverB), FileURIPolicy: fileuri.AllowAll()}))
 			llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 			local := utils.Must(llmagent.New(llmagent.Config{Name: "local", Model: llm}))
 			root := utils.Must(sequentialagent.New(sequentialagent.Config{

@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/internal/compactionvalidate"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adka2a/v2"
+	"google.golang.org/adk/v2/server/fileuri"
 )
 
 // compatAPIPath is a suffix used to build an A2A invocation URL for 0.3
@@ -62,7 +63,7 @@ func NewLauncher() web.Sublauncher {
 	fs.StringVar(&config.agentURL, "a2a_agent_url", "http://localhost:8080", "A2A host URL as advertised in the public agent card. It is used by A2A clients as a connection endpoint.")
 	fs.StringVar(&config.fileURIPrefixes, "a2a_file_uri_prefixes", "", "Comma-separated file URI prefixes, such as 'gs://my-bucket/shared/', whose files A2A callers may have the model read. "+
 		"Each ends in '/'. Any caller can name any file under a prefix, so list only locations every caller may read. "+
-		"When empty, file parts with a URI reach the model as a placeholder text, unless ADK_A2A_ALLOW_ALL_FILE_URIS=true. See adka2a.FileURIPolicy.")
+		"When empty, file parts with a URI reach the model as a placeholder text, unless ADK_A2A_ALLOW_ALL_FILE_URIS=true. See fileuri.Policy.")
 
 	return &a2aLauncher{
 		config: config,
@@ -176,7 +177,7 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 // or nil (the default policy) when it lists no prefix. An empty entry in a
 // list that has prefixes is an error, so the position an error names is the
 // entry's position in the flag value.
-func parseFileURIPrefixes(flagValue string) (*adka2a.FileURIPolicy, error) {
+func parseFileURIPrefixes(flagValue string) (*fileuri.Policy, error) {
 	prefixes := strings.Split(flagValue, ",")
 	blank := true
 	for i, prefix := range prefixes {
@@ -186,7 +187,7 @@ func parseFileURIPrefixes(flagValue string) (*adka2a.FileURIPolicy, error) {
 	if blank {
 		return nil, nil
 	}
-	policy, err := adka2a.AllowFileURIPrefixes(prefixes...)
+	policy, err := fileuri.AllowPrefixes(prefixes...)
 	if err != nil {
 		return nil, fmt.Errorf("-a2a_file_uri_prefixes: %w", err)
 	}

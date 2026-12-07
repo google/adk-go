@@ -22,8 +22,10 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -42,11 +44,11 @@ type executorPlugin struct {
 // request of the turn. Model requests of parallel sub-agents read it
 // concurrently.
 type historyFileURIs struct {
-	policy *FileURIPolicy
+	policy *fileuri.Policy
 
 	mu      sync.Mutex
 	uris    map[string]bool
-	allowed map[FileURIRequest]bool
+	allowed map[fileuriinternal.Request]bool
 }
 
 // holds reports whether uri came from one of the caller's messages.
@@ -57,13 +59,13 @@ func (h *historyFileURIs) holds(uri string) bool {
 // admits reports whether the policy admits the caller's file. It asks the
 // policy once per request (URI, MIME type and name, which a predicate may
 // read), so a predicate runs once per turn, not once per model request.
-func (h *historyFileURIs) admits(ctx context.Context, req FileURIRequest) bool {
+func (h *historyFileURIs) admits(ctx context.Context, req fileuriinternal.Request) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if ok, seen := h.allowed[req]; seen {
 		return ok
 	}
-	ok := h.policy.effective().admits(ctx, req)
+	ok := fileuriinternal.Admit(ctx, h.policy, req)
 	h.allowed[req] = ok
 	return ok
 }
@@ -72,7 +74,7 @@ func (h *historyFileURIs) admits(ctx context.Context, req FileURIRequest) bool {
 // it applies policy to the file URIs that earlier caller messages left in the
 // session, each time a model request is built from it, asking the policy once
 // per file per turn.
-func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugin, error) {
+func newExecutorPlugin(policy *fileuri.Policy, checkHistory bool) (*executorPlugin, error) {
 	execPlugin := &executorPlugin{}
 	cfg := plugin.Config{
 		Name: "a2a-executor",
@@ -84,7 +86,7 @@ func newExecutorPlugin(policy *FileURIPolicy, checkHistory bool) (*executorPlugi
 				execPlugin.history = &historyFileURIs{
 					policy:  policy,
 					uris:    callerFileURIs(ic.Session()),
-					allowed: map[FileURIRequest]bool{},
+					allowed: map[fileuriinternal.Request]bool{},
 				}
 			}
 			return nil, nil
@@ -141,8 +143,8 @@ func checkHistoryFileURIs(ctx context.Context, req *model.LLMRequest, h *history
 // caller's message was checked, and logged, when it arrived.
 func checkCallerFiles(ctx context.Context, h *historyFileURIs, p *genai.Part) *genai.Part {
 	if fd := p.FileData; fd != nil && h.holds(fd.FileURI) &&
-		!h.admits(ctx, FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
-		return fileURIPlaceholder(fd.DisplayName, fd.MIMEType)
+		!h.admits(ctx, fileuriinternal.Request{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
+		return fileuriinternal.Placeholder(fd.DisplayName, fd.MIMEType)
 	}
 	if p.FunctionResponse == nil || len(p.FunctionResponse.Parts) == 0 {
 		return p
@@ -151,7 +153,7 @@ func checkCallerFiles(ctx context.Context, h *historyFileURIs, p *genai.Part) *g
 	for _, frp := range p.FunctionResponse.Parts {
 		if frp != nil && frp.FileData != nil && h.holds(frp.FileData.FileURI) {
 			fd := frp.FileData
-			if !h.admits(ctx, FileURIRequest{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
+			if !h.admits(ctx, fileuriinternal.Request{URI: fd.FileURI, MIMEType: fd.MIMEType, Name: fd.DisplayName}) {
 				continue
 			}
 		}

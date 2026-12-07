@@ -26,6 +26,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/converters"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/server/fileuri"
 )
 
 var (
@@ -204,7 +206,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 // toGenAIContent converts a caller's message. Without a converter, policy
 // (nil for the default) decides which file URIs reach the model. With one, only
 // a policy set by the operator checks the converter's parts.
-func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter, policy *FileURIPolicy) (*genai.Content, error) {
+func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter, policy *fileuri.Policy) (*genai.Content, error) {
 	if converter == nil {
 		parts, err := toGenAIPartsUnchecked(msg.Parts)
 		if err != nil {
@@ -235,11 +237,11 @@ func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConv
 
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
 //
-// File URIs go through the default [FileURIPolicy]: unless the
+// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy]: unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
 // with a URI becomes a placeholder text part. A denial is neither logged nor
 // recorded as a span event, because there is no context to do it in. Use
-// [FileURIPolicy.ToGenAIPart] to convert under another policy, or to record
+// [ToGenAIPartWithPolicy] to convert under another policy, or to record
 // denials.
 func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	parts, err := ToGenAIParts([]*a2a.Part{part})
@@ -250,23 +252,20 @@ func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 }
 
 // ToGenAIParts converts the provided A2A parts to genai equivalents. File URIs
-// go through the default [FileURIPolicy], as in [ToGenAIPart].
+// go through the default [google.golang.org/adk/v2/server/fileuri.Policy], as in [ToGenAIPart].
 func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
 	result, err := toGenAIPartsUnchecked(parts)
 	if err != nil {
 		return nil, err
 	}
-	var policy *FileURIPolicy
 	for i, part := range result {
-		// The default policy never calls a predicate, so no caller context is
-		// needed.
-		result[i] = policy.checkPart(context.Background(), part, nil)
+		result[i] = fileuriinternal.Filter(part, fileuriinternal.AdmitDefault, nil)
 	}
 	return result, nil
 }
 
 // toGenAIPartsUnchecked converts parts with every file URI copied as is. Its
-// result must go through a FileURIPolicy before it reaches a model.
+// result must go through a fileuri.Policy before it reaches a model.
 func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 	result := make([]*genai.Part, len(parts))
 	for i, part := range parts {

@@ -21,16 +21,17 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/server/adka2a/v2"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
 // fileURIPartConverter returns the part converter for an operator-set policy:
 // next with every part it returns checked by policy, or policy's own
 // conversion when next is nil.
-func fileURIPartConverter(next adka2a.A2APartConverter, policy *adka2a.FileURIPolicy) adka2a.A2APartConverter {
+func fileURIPartConverter(next adka2a.A2APartConverter, policy *fileuri.Policy) adka2a.A2APartConverter {
 	if next == nil {
 		return func(ctx context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
-			return policy.ToGenAIPart(ctx, part)
+			return adka2a.ToGenAIPartWithPolicy(ctx, part, policy)
 		}
 	}
 	return func(ctx context.Context, event a2a.Event, part *a2a.Part) (*genai.Part, error) {
@@ -45,7 +46,7 @@ func fileURIPartConverter(next adka2a.A2APartConverter, policy *adka2a.FileURIPo
 // checkFileURIs applies policy to the parts of an event a custom Converter
 // returned. It replaces event.Content with a checked copy rather than editing
 // the parts the converter returned.
-func checkFileURIs(ctx context.Context, policy *adka2a.FileURIPolicy, event *session.Event) {
+func checkFileURIs(ctx context.Context, policy *fileuri.Policy, event *session.Event) {
 	if event == nil || event.Content == nil {
 		return
 	}

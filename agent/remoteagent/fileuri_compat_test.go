@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adka2a"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -38,14 +39,14 @@ const compatDenied = `[A2A file reference not loaded: name="", mime="image/png"]
 // below returned, told apart from compatDenied by its MIME type.
 const converterDenied = `[A2A file reference not loaded: name="", mime="image/jpeg"]`
 
-var denyAll = adka2a.FileURIPredicate(func(context.Context, adka2a.FileURIRequest) bool { return false })
+var denyAll = fileuri.Predicate(func(context.Context, fileuri.Request) bool { return false })
 
 // converterURI is the file URI the legacy converters below return, with MIME
 // type image/jpeg, so a test can tell their output from the default
 // conversion's.
 const converterURI = "gs://converter-out/a.jpg"
 
-var admitConverterURI = adka2a.FileURIPredicate(func(_ context.Context, req adka2a.FileURIRequest) bool {
+var admitConverterURI = fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 	return req.URI == converterURI
 })
 
@@ -78,7 +79,7 @@ func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 	tests := []struct {
 		name          string
 		env           string
-		policy        *adka2a.FileURIPolicy
+		policy        *fileuri.Policy
 		converter     A2AEventConverter
 		partConverter adka2a.A2APartConverter
 		want          string // the text or URI the agent's event carries
@@ -132,13 +133,13 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 	tests := []struct {
 		name      string
 		env       string
-		policy    *adka2a.FileURIPolicy
+		policy    *fileuri.Policy
 		converter adka2a.A2APartConverter
 		want      string // the text or URI the model receives for the file
 	}{
 		{name: "default denies", want: compatDenied},
 		{name: "a policy in code wins over the env var", env: "true", policy: denyAll, want: compatDenied},
-		{name: "a policy admits", policy: adka2a.AllowAllFileURIs(), want: "gs://caller-files/a.png"},
+		{name: "a policy admits", policy: fileuri.AllowAll(), want: "gs://caller-files/a.png"},
 		{name: "a converter without a policy keeps its file parts", converter: legacyPartConverter, want: converterURI},
 		{name: "a policy admits a converter's file parts", policy: admitConverterURI, converter: legacyPartConverter, want: converterURI},
 		{name: "a policy checks a converter's file parts", env: "true", policy: denyAll, converter: legacyPartConverter, want: converterDenied},

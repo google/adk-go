@@ -36,6 +36,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	v2 "google.golang.org/adk/v2/agent/remoteagent/v2"
 	"google.golang.org/adk/v2/server/adka2a"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -99,20 +100,21 @@ type A2AConfig struct {
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 	// For the parts it does not convert itself, an implementation should call
-	// [adka2a.FileURIPolicy.ToGenAIPart] with a2av0.ToV1Part(part) on
-	// FileURIPolicy (nil is the default policy): the package-level
-	// [adka2a.ToGenAIPart] denies every file URI unless the
-	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
+	// the v2 package's adka2a.ToGenAIPartWithPolicy with a2av0.ToV1Part(part)
+	// and FileURIPolicy (nil is the default policy): [adka2a.ToGenAIPart]
+	// denies every file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment
+	// variable is set.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
 
 	// FileURIPolicy decides which file URIs in the remote agent's responses
 	// reach the local agents, as the v2 package's A2AConfig.FileURIPolicy does.
 	// Nil is the default policy, which denies them all unless the
-	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set. When
-	// A2APartConverter or Converter is set, a nil policy leaves file URIs to
-	// that converter, and a policy set here also checks every part it returns.
-	FileURIPolicy *adka2a.FileURIPolicy
+	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set: see
+	// [fileuri.Policy]. When A2APartConverter or Converter is set, a nil
+	// policy leaves file URIs to that converter, and a policy set here also
+	// checks every part it returns.
+	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage adka2a.ToA2APart for default conversions

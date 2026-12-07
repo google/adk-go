@@ -12,12 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package adka2a
+package fileuri
 
 import (
-	"bytes"
 	"context"
-	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -25,13 +23,13 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"golang.org/x/text/unicode/norm"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 )
 
 func fileDataPart(uri string) *genai.Part {
@@ -41,7 +39,7 @@ func fileDataPart(uri string) *genai.Part {
 const reportPlaceholder = `[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]`
 
 // admitted reports whether policy lets uri through CheckPart unchanged.
-func admitted(t *testing.T, policy *FileURIPolicy, uri string) bool {
+func admitted(t *testing.T, policy *Policy, uri string) bool {
 	t.Helper()
 	in := fileDataPart(uri)
 	got := policy.CheckPart(t.Context(), in)
@@ -56,7 +54,7 @@ func admitted(t *testing.T, policy *FileURIPolicy, uri string) bool {
 	}
 }
 
-// neverSafe are URIs every policy denies, AllowAllFileURIs included.
+// neverSafe are URIs every policy denies, AllowAll included.
 var neverSafe = []string{
 	"",
 	// Each denied scheme with a host, so only the scheme list denies it.
@@ -184,9 +182,9 @@ var neverSafe = []string{
 	"https://example.com/" + strings.Repeat("a", 2100),
 }
 
-func TestFileURIPolicy_DefaultDenies(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
-	var policy *FileURIPolicy
+func TestPolicy_DefaultDenies(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	var policy *Policy
 	for _, uri := range []string{
 		"gs://other-bucket/sessions/s1/report.pdf",
 		"https://files.example.com/report.pdf",
@@ -200,19 +198,19 @@ func TestFileURIPolicy_DefaultDenies(t *testing.T) {
 	}
 }
 
-func TestFileURIPolicy_EnvVar(t *testing.T) {
+func TestPolicy_EnvVar(t *testing.T) {
 	for _, value := range []string{"1", "true", "TRUE", "True"} {
 		t.Run(value, func(t *testing.T) {
-			t.Setenv(fileURIAllowAllEnv, value)
-			var policy *FileURIPolicy
+			t.Setenv(allowAllEnv, value)
+			var policy *Policy
 			for _, uri := range []string{"gs://bucket/a.pdf", "https://example.com/a.pdf", "files/abc123"} {
 				if !admitted(t, policy, uri) {
-					t.Errorf("default policy with %s=%s denied %q, want admitted", fileURIAllowAllEnv, value, uri)
+					t.Errorf("default policy with %s=%s denied %q, want admitted", allowAllEnv, value, uri)
 				}
 			}
 			for _, uri := range neverSafe {
 				if admitted(t, policy, uri) {
-					t.Errorf("default policy with %s=%s admitted never-safe %q", fileURIAllowAllEnv, value, uri)
+					t.Errorf("default policy with %s=%s admitted never-safe %q", allowAllEnv, value, uri)
 				}
 			}
 		})
@@ -221,33 +219,33 @@ func TestFileURIPolicy_EnvVar(t *testing.T) {
 	// deny default.
 	for _, value := range []string{"", "0", "false", "yes", " true", "true ", " 1", "01"} {
 		t.Run("off/"+value, func(t *testing.T) {
-			t.Setenv(fileURIAllowAllEnv, value)
-			var policy *FileURIPolicy
+			t.Setenv(allowAllEnv, value)
+			var policy *Policy
 			if admitted(t, policy, "gs://bucket/a.pdf") {
-				t.Errorf("default policy with %s=%q admitted a URI", fileURIAllowAllEnv, value)
+				t.Errorf("default policy with %s=%q admitted a URI", allowAllEnv, value)
 			}
 		})
 	}
 	t.Run("loses to a policy in code", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "true")
-		policy, err := AllowFileURIPrefixes("gs://docs/")
+		t.Setenv(allowAllEnv, "true")
+		policy, err := AllowPrefixes("gs://docs/")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if admitted(t, policy, "gs://uploads/a.pdf") {
 			t.Error("the env var widened a policy set in code")
 		}
-		if admitted(t, FileURIPredicate(nil), "gs://uploads/a.pdf") {
+		if admitted(t, Predicate(nil), "gs://uploads/a.pdf") {
 			t.Error("the env var widened a nil predicate")
 		}
-		if admitted(t, &FileURIPolicy{}, "gs://uploads/a.pdf") {
+		if admitted(t, &Policy{}, "gs://uploads/a.pdf") {
 			t.Error("the env var widened the zero-value policy")
 		}
 	})
 }
 
-func TestFileURIPolicy_LengthLimit(t *testing.T) {
-	policy := AllowAllFileURIs()
+func TestPolicy_LengthLimit(t *testing.T) {
+	policy := AllowAll()
 	for _, base := range []string{"https://example.com/", "gs://bucket/"} {
 		for _, tc := range []struct {
 			n    int
@@ -255,14 +253,14 @@ func TestFileURIPolicy_LengthLimit(t *testing.T) {
 		}{{2047, true}, {2048, true}, {2049, false}} {
 			uri := base + strings.Repeat("a", tc.n-len(base))
 			if got := admitted(t, policy, uri); got != tc.want {
-				t.Errorf("AllowAllFileURIs admitted a %d-byte %s URI = %v, want %v", tc.n, base, got, tc.want)
+				t.Errorf("AllowAll admitted a %d-byte %s URI = %v, want %v", tc.n, base, got, tc.want)
 			}
 		}
 	}
 }
 
-func TestAllowAllFileURIs(t *testing.T) {
-	policy := AllowAllFileURIs()
+func TestAllowAll(t *testing.T) {
+	policy := AllowAll()
 	for _, uri := range []string{
 		"gs://my-bucket/a/b.pdf",
 		"gs://my.bucket_1/a.pdf",
@@ -282,20 +280,20 @@ func TestAllowAllFileURIs(t *testing.T) {
 		"files/abc-123",
 	} {
 		if !admitted(t, policy, uri) {
-			t.Errorf("AllowAllFileURIs denied %q, want admitted", uri)
+			t.Errorf("AllowAll denied %q, want admitted", uri)
 		}
 	}
 	for _, uri := range append(neverSafe, "s3://bucket/a.pdf", "artifact://apps/app/users/u/artifacts/f/versions/1", "files/ABC") {
 		if admitted(t, policy, uri) {
-			t.Errorf("AllowAllFileURIs admitted %q, want denied", uri)
+			t.Errorf("AllowAll admitted %q, want denied", uri)
 		}
 	}
 }
 
-func TestAllowFileURIPrefixes(t *testing.T) {
-	policy, err := AllowFileURIPrefixes("gs://my-bucket/uploads/", "https://files.example.com/public/", "s3://bucket/x/")
+func TestAllowPrefixes(t *testing.T) {
+	policy, err := AllowPrefixes("gs://my-bucket/uploads/", "https://files.example.com/public/", "s3://bucket/x/")
 	if err != nil {
-		t.Fatalf("AllowFileURIPrefixes() error = %v", err)
+		t.Fatalf("AllowPrefixes() error = %v", err)
 	}
 	for _, uri := range []string{
 		"gs://my-bucket/uploads/a.pdf",
@@ -337,7 +335,7 @@ func TestAllowFileURIPrefixes(t *testing.T) {
 	}
 }
 
-func TestAllowFileURIPrefixes_Invalid(t *testing.T) {
+func TestAllowPrefixes_Invalid(t *testing.T) {
 	for _, prefixes := range [][]string{
 		nil,
 		{"gs://my-bucket/uploads"},
@@ -356,23 +354,23 @@ func TestAllowFileURIPrefixes_Invalid(t *testing.T) {
 		{"gs://my-bucket/a/", ""},
 		{"not a url/"},
 	} {
-		policy, err := AllowFileURIPrefixes(prefixes...)
+		policy, err := AllowPrefixes(prefixes...)
 		if err == nil {
-			t.Errorf("AllowFileURIPrefixes(%q) = %v, want an error", prefixes, policy)
+			t.Errorf("AllowPrefixes(%q) = %v, want an error", prefixes, policy)
 			continue
 		}
 		for _, prefix := range prefixes {
 			if prefix != "" && strings.Contains(err.Error(), prefix) {
-				t.Errorf("AllowFileURIPrefixes(%q) error %q echoes the prefix", prefixes, err)
+				t.Errorf("AllowPrefixes(%q) error %q echoes the prefix", prefixes, err)
 			}
 		}
 	}
 }
 
-func TestAllowFileURIPrefixes_UnicodeHost(t *testing.T) {
-	policy, err := AllowFileURIPrefixes("https://files.example.com/public/", "https://files.example.co.uk/public/")
+func TestAllowPrefixes_UnicodeHost(t *testing.T) {
+	policy, err := AllowPrefixes("https://files.example.com/public/", "https://files.example.co.uk/public/")
 	if err != nil {
-		t.Fatalf("AllowFileURIPrefixes() error = %v", err)
+		t.Fatalf("AllowPrefixes() error = %v", err)
 	}
 	// U+017F folds to "s" and U+212A to "k" under Unicode case folding.
 	for _, uri := range []string{"https://file%C5%BF.example.com/public/a.pdf", "https://files.example.co.u%E2%84%AA/public/a.pdf"} {
@@ -382,22 +380,22 @@ func TestAllowFileURIPrefixes_UnicodeHost(t *testing.T) {
 	}
 }
 
-func TestAllowFileURIPrefixes_NumericBucket(t *testing.T) {
-	policy, err := AllowFileURIPrefixes("gs://123456789/")
+func TestAllowPrefixes_NumericBucket(t *testing.T) {
+	policy, err := AllowPrefixes("gs://123456789/")
 	if err != nil {
-		t.Fatalf("AllowFileURIPrefixes() error = %v", err)
+		t.Fatalf("AllowPrefixes() error = %v", err)
 	}
 	if !admitted(t, policy, "gs://123456789/a.pdf") {
 		t.Error("prefix policy denied a file in a numeric bucket")
 	}
 }
 
-func TestAllowFileURIPrefixes_GCSArtifactNames(t *testing.T) {
+func TestAllowPrefixes_GCSArtifactNames(t *testing.T) {
 	// ADK's GCS artifact service builds gs://bucket/app/user/session/name/version
 	// with the name kept literal.
-	policy, err := AllowFileURIPrefixes("gs://bucket/app/u/", "gs://bucket/my docs/")
+	policy, err := AllowPrefixes("gs://bucket/app/u/", "gs://bucket/my docs/")
 	if err != nil {
-		t.Fatalf("AllowFileURIPrefixes() error = %v", err)
+		t.Fatalf("AllowPrefixes() error = %v", err)
 	}
 	for uri, want := range map[string]bool{
 		"gs://bucket/app/u/s/my report.pdf/0": true,
@@ -414,22 +412,6 @@ func TestAllowFileURIPrefixes_GCSArtifactNames(t *testing.T) {
 		if got := admitted(t, policy, uri); got != want {
 			t.Errorf("prefix policy admitted %q = %v, want %v", uri, got, want)
 		}
-	}
-}
-
-func TestFileURIPolicy_LogsDenials(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
-	var buf bytes.Buffer
-	ctx := log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil)))
-	var policy *FileURIPolicy
-	policy.CheckPart(ctx, fileDataPart("gs://secret-bucket/a.pdf"))
-	policy.CheckPart(ctx, &genai.Part{Text: "no file"})
-	got := buf.String()
-	if strings.Count(got, "\n") != 1 || !strings.Contains(got, "level=WARN") || !strings.Contains(got, "uri_scheme=gs") {
-		t.Errorf("log = %q, want one WARN line with uri_scheme=gs", got)
-	}
-	if strings.Contains(got, "secret") {
-		t.Errorf("log %q reveals the URI", got)
 	}
 }
 
@@ -451,12 +433,12 @@ func TestPathLookalikes_MatchesNFKC(t *testing.T) {
 	}
 }
 
-func TestFileURIPredicate(t *testing.T) {
+func TestPredicate(t *testing.T) {
 	var allow atomic.Bool
-	var asked []FileURIRequest
+	var asked []Request
 	var mu sync.Mutex
 	type ctxKey struct{}
-	policy := FileURIPredicate(func(ctx context.Context, req FileURIRequest) bool {
+	policy := Predicate(func(ctx context.Context, req Request) bool {
 		if ctx.Value(ctxKey{}) != "caller" {
 			t.Errorf("predicate got a context without the caller's value")
 		}
@@ -465,7 +447,7 @@ func TestFileURIPredicate(t *testing.T) {
 		mu.Unlock()
 		return allow.Load()
 	})
-	admitted := func(t *testing.T, policy *FileURIPolicy, uri string) bool {
+	admitted := func(t *testing.T, policy *Policy, uri string) bool {
 		t.Helper()
 		in := fileDataPart(uri)
 		return policy.CheckPart(context.WithValue(t.Context(), ctxKey{}, "caller"), in) == in
@@ -482,21 +464,21 @@ func TestFileURIPredicate(t *testing.T) {
 			t.Errorf("predicate policy admitted never-safe %q", uri)
 		}
 	}
-	want := []FileURIRequest{
+	want := []Request{
 		{URI: "gs://bucket/a.pdf", MIMEType: "application/pdf", Name: "report.pdf"},
 		{URI: "gs://bucket/a.pdf", MIMEType: "application/pdf", Name: "report.pdf"},
 	}
 	if diff := cmp.Diff(want, asked); diff != "" {
 		t.Errorf("predicate calls (-want +got):\n%s", diff)
 	}
-	if admitted(t, FileURIPredicate(nil), "gs://bucket/a.pdf") {
-		t.Error("FileURIPredicate(nil) admitted a URI")
+	if admitted(t, Predicate(nil), "gs://bucket/a.pdf") {
+		t.Error("Predicate(nil) admitted a URI")
 	}
 }
 
-func TestFileURIPolicy_Placeholder(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
-	var policy *FileURIPolicy
+func TestPolicy_Placeholder(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	var policy *Policy
 	tests := []struct {
 		name, fileName, mimeType, want string
 	}{
@@ -509,12 +491,9 @@ func TestFileURIPolicy_Placeholder(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			const uri = "gs://secret-bucket/secret/path.pdf"
-			got, err := policy.ToGenAIPart(t.Context(), &a2a.Part{Content: a2a.URL(uri), MediaType: tc.mimeType, Filename: tc.fileName})
-			if err != nil {
-				t.Fatalf("ToGenAIPart() error = %v", err)
-			}
+			got := policy.CheckPart(t.Context(), &genai.Part{FileData: &genai.FileData{FileURI: uri, MIMEType: tc.mimeType, DisplayName: tc.fileName}})
 			if got.Text != tc.want || got.FileData != nil {
-				t.Errorf("ToGenAIPart() = %+v, want text %q", got, tc.want)
+				t.Errorf("CheckPart() = %+v, want text %q", got, tc.want)
 			}
 			if strings.Contains(got.Text, "secret") {
 				t.Errorf("placeholder %q echoes the URI", got.Text)
@@ -523,30 +502,8 @@ func TestFileURIPolicy_Placeholder(t *testing.T) {
 	}
 }
 
-func TestFileURIPolicy_KeepsOtherParts(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
-	got, err := ToGenAIParts([]*a2a.Part{
-		a2a.NewTextPart("before"),
-		a2a.NewFileURLPart("gs://bucket/a.pdf", "application/pdf"),
-		{Content: a2a.Raw("bytes"), MediaType: "text/plain"},
-		a2a.NewTextPart("after"),
-	})
-	if err != nil {
-		t.Fatalf("ToGenAIParts() error = %v", err)
-	}
-	want := []*genai.Part{
-		{Text: "before"},
-		{Text: `[A2A file reference not loaded: name="", mime="application/pdf"]`},
-		{InlineData: &genai.Blob{Data: []byte("bytes"), MIMEType: "text/plain"}},
-		{Text: "after"},
-	}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("ToGenAIParts() (-want +got):\n%s", diff)
-	}
-}
-
-func TestFileURIPolicy_FunctionResponseFiles(t *testing.T) {
-	policy, err := AllowFileURIPrefixes("gs://ok-bucket/")
+func TestPolicy_FunctionResponseFiles(t *testing.T) {
+	policy, err := AllowPrefixes("gs://ok-bucket/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,11 +563,11 @@ func TestFileURIPolicy_FunctionResponseFiles(t *testing.T) {
 	}
 }
 
-func TestFileURIPolicy_SpanEvent(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+func TestPolicy_SpanEvent(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
 	recorder := tracetest.NewSpanRecorder()
 	ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test").Start(t.Context(), "request")
-	var policy *FileURIPolicy
+	var policy *Policy
 	for _, uri := range []string{
 		"gs://secret-bucket/a.pdf", "files/abc123", "s3://secret/a.pdf",
 		"http://secret.example.com/a.pdf", "https://secret.example.com/a.pdf", "https:secret.example.com",
@@ -626,7 +583,7 @@ func TestFileURIPolicy_SpanEvent(t *testing.T) {
 	}
 	var got []string
 	for _, ev := range spans[0].Events() {
-		if ev.Name != fileURIDeniedEvent {
+		if ev.Name != fileuriinternal.DeniedEvent {
 			t.Errorf("unexpected event %q", ev.Name)
 		}
 		for _, attr := range ev.Attributes {
@@ -645,8 +602,8 @@ func TestFileURIPolicy_SpanEvent(t *testing.T) {
 	}
 }
 
-func TestFileURIPolicy_ConcurrentUse(t *testing.T) {
-	policy, err := AllowFileURIPrefixes("gs://ok-bucket/")
+func TestPolicy_ConcurrentUse(t *testing.T) {
+	policy, err := AllowPrefixes("gs://ok-bucket/")
 	if err != nil {
 		t.Fatal(err)
 	}

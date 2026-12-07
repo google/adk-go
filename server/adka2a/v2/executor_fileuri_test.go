@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -65,6 +66,9 @@ func modelFileParts(t *testing.T, config ExecutorConfig, parts ...*a2a.Part) []s
 	return got
 }
 
+// allowAllEnv names the environment variable that widens the default policy.
+const allowAllEnv = "ADK_A2A_ALLOW_ALL_FILE_URIS"
+
 func placeholderFor(mimeType string) string {
 	return `[A2A file reference not loaded: name="", mime="` + mimeType + `"]`
 }
@@ -74,7 +78,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	denied := placeholderFor("application/pdf")
 
 	t.Run("default denies every URI", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		for _, uri := range []string{
 			"gs://other-bucket/sessions/s1/report.pdf",
 			"https://files.example.com/report.pdf",
@@ -89,7 +93,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	})
 
 	t.Run("env var allows all", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "true")
+		t.Setenv(allowAllEnv, "true")
 		got := modelFileParts(t, ExecutorConfig{}, pdf("gs://bucket-a/a.pdf"), pdf("file:///etc/passwd"))
 		if diff := cmp.Diff([]string{"gs://bucket-a/a.pdf", denied}, got); diff != "" {
 			t.Errorf("model request (-want +got):\n%s", diff)
@@ -97,8 +101,8 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	})
 
 	t.Run("prefixes admit their URIs only", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "true")
-		policy, err := AllowFileURIPrefixes("gs://shared-docs/public/")
+		t.Setenv(allowAllEnv, "true")
+		policy, err := fileuri.AllowPrefixes("gs://shared-docs/public/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +121,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	}
 
 	t.Run("a converter without a policy keeps its file parts", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		got := modelFileParts(t, ExecutorConfig{A2APartConverter: toFileData}, pdf("gs://bucket-a/a.pdf"))
 		if diff := cmp.Diff([]string{"gs://bucket-a/a.pdf"}, got); diff != "" {
 			t.Errorf("model request (-want +got):\n%s", diff)
@@ -125,7 +129,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	})
 
 	t.Run("a policy checks a converter's file parts", func(t *testing.T) {
-		policy, err := AllowFileURIPrefixes("gs://bucket-a/")
+		policy, err := fileuri.AllowPrefixes("gs://bucket-a/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,7 +142,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 }
 
 func TestToGenAIContent_FunctionResponseFiles(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+	t.Setenv(allowAllEnv, "")
 	frPart := a2a.NewDataPart(map[string]any{
 		"id":       "call-1",
 		"name":     "fetch",

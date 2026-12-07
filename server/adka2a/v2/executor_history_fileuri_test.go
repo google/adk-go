@@ -26,9 +26,11 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -146,12 +148,12 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 		conv := newA2AConversation()
 		// A release without the policy copied every file URI to the model. The
 		// rollback switch reproduces that behavior for the caller's first turn.
-		t.Setenv(fileURIAllowAllEnv, "true")
+		t.Setenv(allowAllEnv, "true")
 		if diff := cmp.Diff([]string{victim}, conv.turn(t, ExecutorConfig{}, pdf(victim))); diff != "" {
 			t.Fatalf("planting turn (-want +got):\n%s", diff)
 		}
 		// After the upgrade, the same caller sends text only.
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		got := conv.turn(t, ExecutorConfig{})
 		if diff := cmp.Diff([]string{denied}, got); diff != "" {
 			t.Errorf("later turn, model request (-want +got):\n%s", diff)
@@ -162,9 +164,9 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("narrowing a policy applies to URIs it admitted earlier", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
-		wide, err := AllowFileURIPrefixes("gs://shared-docs/")
+		wide, err := fileuri.AllowPrefixes("gs://shared-docs/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +174,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 		if diff := cmp.Diff([]string{private}, conv.turn(t, ExecutorConfig{FileURIPolicy: wide}, pdf(private))); diff != "" {
 			t.Fatalf("first turn (-want +got):\n%s", diff)
 		}
-		narrow, err := AllowFileURIPrefixes("gs://shared-docs/public/")
+		narrow, err := fileuri.AllowPrefixes("gs://shared-docs/public/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +184,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("a stored remote agent reply is left to the remote agent's policy", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
 		// The remote agent admitted this URI under its own FileURIPolicy.
 		conv.store(t, storedEvent("peer", map[string]any{ToADKMetaKey("response"): map[string]any{}}, victim))
@@ -206,18 +208,18 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 			"parts":    []any{map[string]any{"fileData": map[string]any{"fileUri": victim, "mimeType": "image/png"}}},
 		})
 		fr.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
-		t.Setenv(fileURIAllowAllEnv, "true")
+		t.Setenv(allowAllEnv, "true")
 		if diff := cmp.Diff([]string{"function response: " + victim}, conv.turn(t, ExecutorConfig{}, fr)); diff != "" {
 			t.Fatalf("planting turn (-want +got):\n%s", diff)
 		}
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		if diff := cmp.Diff([]string(nil), conv.turn(t, ExecutorConfig{})); diff != "" {
 			t.Errorf("later turn, model request (-want +got):\n%s", diff)
 		}
 	})
 
 	t.Run("a tool output repeating a caller's URI is checked", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
 		conv.store(t, storedEvent("user", nil, victim))
 		conv.store(t, storedEvent("agent", nil, victim))
@@ -227,7 +229,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("file data that did not come from A2A is kept", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
 		const own = "gs://agent-bucket/report.pdf"
 		conv.store(t, storedEvent("agent", nil, own))
@@ -237,7 +239,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("a converter without a policy is trusted with stored URIs", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
 		conv.store(t, storedEvent("user", nil, victim))
 		cfg := ExecutorConfig{A2APartConverter: func(_ context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
@@ -249,10 +251,10 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("a policy set with a converter checks stored URIs", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "")
+		t.Setenv(allowAllEnv, "")
 		conv := newA2AConversation()
 		conv.store(t, storedEvent("user", nil, victim))
-		policy, err := AllowFileURIPrefixes("gs://shared-docs/")
+		policy, err := fileuri.AllowPrefixes("gs://shared-docs/")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -265,7 +267,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 	})
 
 	t.Run("the rollback switch keeps stored URIs", func(t *testing.T) {
-		t.Setenv(fileURIAllowAllEnv, "true")
+		t.Setenv(allowAllEnv, "true")
 		conv := newA2AConversation()
 		conv.store(t, storedEvent("user", nil, victim))
 		if diff := cmp.Diff([]string{victim}, conv.turn(t, ExecutorConfig{})); diff != "" {
@@ -275,7 +277,7 @@ func TestExecutor_FileURIPolicyAppliesToHistory(t *testing.T) {
 }
 
 func TestCheckHistoryFileURIs_CopiesSharedContent(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+	t.Setenv(allowAllEnv, "")
 	const uri = "gs://victim-bucket/secret.pdf"
 	// A request processor may append content it shares, such as a loaded
 	// artifact; the check must not write through to it.
@@ -293,7 +295,7 @@ func TestCheckHistoryFileURIs_CopiesSharedContent(t *testing.T) {
 }
 
 func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+	t.Setenv(allowAllEnv, "")
 	const caller, own = "gs://victim-bucket/secret.pdf", "gs://agent-bucket/chart.png"
 	file := func(uri string) *genai.FunctionResponsePart {
 		return &genai.FunctionResponsePart{FileData: &genai.FunctionResponseFileData{FileURI: uri, MIMEType: "image/png"}}
@@ -315,7 +317,7 @@ func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
 }
 
 func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+	t.Setenv(allowAllEnv, "")
 	const caller = "gs://victim-bucket/secret.pdf"
 	req := &model.LLMRequest{Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{
 		FileData: &genai.FileData{FileURI: caller, MIMEType: "application/pdf"},
@@ -331,8 +333,8 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 	}
 }
 
-func newHistory(policy *FileURIPolicy, uris ...string) *historyFileURIs {
-	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[FileURIRequest]bool{}}
+func newHistory(policy *fileuri.Policy, uris ...string) *historyFileURIs {
+	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[fileuriinternal.Request]bool{}}
 	for _, u := range uris {
 		h.uris[u] = true
 	}
@@ -340,12 +342,12 @@ func newHistory(policy *FileURIPolicy, uris ...string) *historyFileURIs {
 }
 
 func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
-	t.Setenv(fileURIAllowAllEnv, "")
+	t.Setenv(allowAllEnv, "")
 	const victim = "gs://victim-bucket/secret.pdf"
 	conv := newA2AConversation()
 	conv.store(t, storedEvent("user", nil, victim))
 	asked := map[string]int{}
-	policy := FileURIPredicate(func(_ context.Context, req FileURIRequest) bool {
+	policy := fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 		asked[req.URI]++
 		return false
 	})
@@ -390,23 +392,23 @@ func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
 
 func TestHistoryFileURIs_DecidesPerFile(t *testing.T) {
 	const uri = "gs://uploads/f"
-	var asked []FileURIRequest
+	var asked []fileuri.Request
 	// Admits only PNG images, so the decision depends on more than the URI.
-	h := newHistory(FileURIPredicate(func(_ context.Context, req FileURIRequest) bool {
+	h := newHistory(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 		asked = append(asked, req)
 		return req.MIMEType == "image/png"
 	}), uri)
-	png := FileURIRequest{URI: uri, MIMEType: "image/png", Name: "a.png"}
-	pdf := FileURIRequest{URI: uri, MIMEType: "application/pdf", Name: "a.pdf"}
+	png := fileuriinternal.Request{URI: uri, MIMEType: "image/png", Name: "a.png"}
+	pdf := fileuriinternal.Request{URI: uri, MIMEType: "application/pdf", Name: "a.pdf"}
 	for _, tc := range []struct {
-		req  FileURIRequest
+		req  fileuriinternal.Request
 		want bool
 	}{{png, true}, {pdf, false}, {png, true}, {pdf, false}} {
 		if got := h.admits(t.Context(), tc.req); got != tc.want {
 			t.Errorf("admits(%+v) = %v, want %v", tc.req, got, tc.want)
 		}
 	}
-	if diff := cmp.Diff([]FileURIRequest{png, pdf}, asked); diff != "" {
+	if diff := cmp.Diff([]fileuri.Request{fileuri.Request(png), fileuri.Request(pdf)}, asked); diff != "" {
 		t.Errorf("predicate calls (-want +got):\n%s", diff)
 	}
 }

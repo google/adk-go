@@ -43,6 +43,7 @@ import (
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	v2 "google.golang.org/adk/v2/server/adka2a/v2"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -57,10 +58,9 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 
 // A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 // For the parts it does not convert itself, an implementation should call
-// [FileURIPolicy.ToGenAIPart] with a2av0.ToV1Part(part) on the configured
-// FileURIPolicy (nil is the default policy): the package-level [ToGenAIPart]
-// denies every file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment
-// variable is set.
+// [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) and the configured
+// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every file
+// URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 // nil returns are considered intentionally dropped parts.
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part a2a.Part) (*genai.Part, error)
 
@@ -125,21 +125,21 @@ type ExecutorConfig struct {
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 	// For the parts it does not convert itself, an implementation should call
-	// [FileURIPolicy.ToGenAIPart] with a2av0.ToV1Part(part) on the configured
-	// FileURIPolicy (nil is the default policy): the package-level [ToGenAIPart]
-	// denies every file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment
-	// variable is set.
+	// [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) and the configured
+	// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every
+	// file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is
+	// set.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter A2APartConverter
 
 	// FileURIPolicy decides which file URIs in the caller's message reach the
 	// model, as [v2.ExecutorConfig.FileURIPolicy] does. Nil is the default
 	// policy, which denies them all unless the ADK_A2A_ALLOW_ALL_FILE_URIS
-	// environment variable is set. When A2APartConverter is set, a nil policy
-	// leaves file URIs to the converter, and a policy set here also checks
-	// every part the converter returns. Like the v2 policy, it also applies to
-	// file URIs in the caller's earlier messages.
-	FileURIPolicy *FileURIPolicy
+	// environment variable is set: see [fileuri.Policy]. When A2APartConverter
+	// is set, a nil policy leaves file URIs to the converter, and a policy set
+	// here also checks every part the converter returns. Like the v2 policy, it
+	// also applies to file URIs in the caller's earlier messages.
+	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage [adka2a.ToA2APart] for default conversions

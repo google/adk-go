@@ -72,19 +72,18 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 }
 
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
-// File URIs go through the default [FileURIPolicy], which denies them unless the
+// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is set.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	return ToSessionEventWithParts(ctx, event, nil)
 }
 
 // ToSessionEventWithParts converts the provided a2a event to session event with custom part converter.
-// With a nil partConverter, file URIs go through the default [FileURIPolicy].
+// With a nil partConverter, file URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy].
 func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partConverter A2APartConverter) (*session.Event, error) {
 	if partConverter == nil {
 		partConverter = func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error) {
-			var policy *FileURIPolicy // the default: see FileURIPolicy
-			return policy.ToGenAIPart(ctx, part)
+			return ToGenAIPartWithPolicy(ctx, part, nil)
 		}
 	}
 	switch v := event.(type) {
