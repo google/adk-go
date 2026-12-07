@@ -236,7 +236,7 @@ func init() {
 		for i, arg := range serverArgs {
 			s, ok := arg.(string)
 			if !ok {
-				return nil, fmt.Errorf("server_params.args[%d]: expected string, got %T (%v)", i, arg, arg)
+				return nil, fmt.Errorf("server_params.args[%d]: expected string, got %T", i, arg)
 			}
 			serverArgsStr[i] = s
 		}
@@ -244,7 +244,7 @@ func init() {
 		for i, t := range toolFilter {
 			s, ok := t.(string)
 			if !ok {
-				return nil, fmt.Errorf("tool_filter[%d]: expected string, got %T (%v)", i, t, t)
+				return nil, fmt.Errorf("tool_filter[%d]: expected string, got %T", i, t)
 			}
 			toolFilterStr[i] = s
 		}

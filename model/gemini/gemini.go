@@ -387,7 +387,7 @@ func (m *geminiModel) modelName(req *model.LLMRequest) string {
 // CONTINUATION and returns the responses of every request merged into one.
 func (m *geminiModel) generate(ctx context.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
 	config := m.requestConfig(req)
-	resp, err := m.client.Models.GenerateContent(ctx, m.modelName(req), req.Contents, config)
+	resp, err := m.client.Models.GenerateContent(ctx, m.modelName(req), contentsForBackend(req.Contents, m.client.ClientConfig().Backend), config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to call model: %w", err)
 	}
@@ -405,7 +405,7 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 
 	return func(yield func(*model.LLMResponse, error) bool) {
 		config := m.requestConfig(req)
-		for resp, err := range m.client.Models.GenerateContentStream(ctx, m.modelName(req), req.Contents, config) {
+		for resp, err := range m.client.Models.GenerateContentStream(ctx, m.modelName(req), contentsForBackend(req.Contents, m.client.ClientConfig().Backend), config) {
 			if err != nil {
 				yield(nil, err)
 				return
@@ -434,6 +434,68 @@ func (m *geminiModel) requestConfig(req *model.LLMRequest) *genai.GenerateConten
 		config.Labels = nil
 	}
 	return config
+}
+
+// contentsForBackend returns the contents to hand to the genai SDK. The SDK
+// rejects any part carrying PartMetadata on the Vertex AI backend: partToVertex
+// fails before the request is sent. Parts pick PartMetadata up outside this
+// model — anthropicmodel tags its empty-text thinking parts with it, and a
+// session reloaded from VertexAiSessionService restores it from raw_event — so
+// drop it there, on shallow copies, and the caller's contents keep theirs.
+// Every other backend passes the contents through unchanged, as does a Vertex
+// request whose parts carry no PartMetadata.
+func contentsForBackend(contents []*genai.Content, backend genai.Backend) []*genai.Content {
+	if backend != genai.BackendVertexAI {
+		return contents
+	}
+	needsStrip := false
+	for _, content := range contents {
+		if content == nil {
+			continue
+		}
+		for _, part := range content.Parts {
+			if part != nil && part.PartMetadata != nil {
+				needsStrip = true
+				break
+			}
+		}
+		if needsStrip {
+			break
+		}
+	}
+	if !needsStrip {
+		return contents
+	}
+	out := make([]*genai.Content, len(contents))
+	for i, content := range contents {
+		out[i] = content
+		if content == nil {
+			continue
+		}
+		affected := false
+		for _, part := range content.Parts {
+			if part != nil && part.PartMetadata != nil {
+				affected = true
+				break
+			}
+		}
+		if !affected {
+			continue
+		}
+		copied := *content
+		copied.Parts = make([]*genai.Part, len(content.Parts))
+		for j, part := range content.Parts {
+			if part == nil || part.PartMetadata == nil {
+				copied.Parts[j] = part
+				continue
+			}
+			partCopy := *part
+			partCopy.PartMetadata = nil
+			copied.Parts[j] = &partCopy
+		}
+		out[i] = &copied
+	}
+	return out
 }
 
 // configPreservingEmptyTextThoughtSignatures works around googleapis/go-genai#931.
