@@ -56,7 +56,7 @@ type Config struct {
 	// the contents must reach before they are truncated: the truncation runs
 	// only when the contents hold at least NumInvocationsToKeep +
 	// RemoveAmount invocations, and then cuts them back to the last
-	// NumInvocationsToKeep. It must be at least 1; 1 truncates as soon as
+	// NumInvocationsToKeep. 0 defaults to 1. It must be at least 1; 1 truncates as soon as
 	// there are more invocations than kept.
 	RemoveAmount int
 
@@ -69,25 +69,30 @@ type Config struct {
 }
 
 // New returns a plugin whose BeforeModelCallback filters the request's
-// contents as cfg describes and lets the model call proceed. It returns an
-// error if cfg.RemoveAmount is less than 0.
+// contents as cfg describes and lets the model call proceed. If cfg.RemoveAmount == 0 it defaults to 1.
+//
+//	It returns an error if cfg.RemoveAmount is less than 0.
 //
 // If filtering fails, for example because CustomFilter returns an error, the
 // request's contents are left exactly as they were and the run continues.
 // adk-python logs such a failure; this plugin drops it, since ADK has no
 // logger for library code.
 func New(cfg Config) (*plugin.Plugin, error) {
-	if cfg.RemoveAmount < 0 {
-		return nil, errors.New("remove_amount must be at least 0")
+	newCfg := cfg
+	if newCfg.RemoveAmount == 0 {
+		newCfg.RemoveAmount = 1
 	}
-	name := cfg.Name
+	if newCfg.RemoveAmount < 1 {
+		return nil, errors.New("remove_amount must be at least 1")
+	}
+	name := newCfg.Name
 	if name == "" {
 		name = DefaultName
 	}
 	return plugin.New(plugin.Config{
 		Name: name,
 		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			if contents, err := filter(cfg, req.Contents); err == nil {
+			if contents, err := filter(newCfg, req.Contents); err == nil {
 				req.Contents = contents
 			}
 			return nil, nil
