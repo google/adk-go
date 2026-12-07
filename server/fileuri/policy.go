@@ -90,7 +90,8 @@ func init() {
 // Storage object names keep them literally, as long as they are not control or
 // invisible formatting characters), a control character, a backslash, one of
 // the characters "<>^`{|}, a literal "%" that does not start an escape, or a
-// dot segment, also when an encoded "/" or ";" delimits it. In its path, it denies an encoded dot, backslash,
+// dot segment, also when an encoded "/", ";", "?" or "#" delimits it or an
+// encoded space pads it. In its path, it denies an encoded dot, backslash,
 // percent sign or control character, an encoded "/" on a scheme other than
 // http and https, escapes that do not decode to UTF-8, and, except on gs://
 // URIs, characters whose Unicode compatibility form is made only of dots,
@@ -352,9 +353,13 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 		return nil, "", 0, false
 	}
 	// A server that decodes %2F or %3B before it resolves dot segments reads
-	// "a/..%2Fb" as "a/../b", so the check splits on their encoded forms too.
+	// "a/..%2Fb" as "a/../b", and one that decodes %3F or %23 before it splits
+	// off the query or fragment reads "a/..%3F" as "a/..", so the check splits
+	// on their encoded forms too. Some servers also trim spaces from a
+	// segment, so ".." padded with spaces is a dot segment as well.
 	for seg := range strings.SplitSeq(encodedDelimiters.Replace(path), "/") {
-		if seg == "." || seg == ".." || strings.HasPrefix(seg, "..;") || strings.HasPrefix(seg, ".;") {
+		head, _, _ := strings.Cut(seg, ";")
+		if head = strings.Trim(head, " "); head == "." || head == ".." {
 			return nil, "", 0, false
 		}
 	}
@@ -375,9 +380,12 @@ const pathLookalikes = "\u2024\u2025\u2026\uFE19\uFE30\uFE52\uFF0E\uFF0F\uFE68\u
 	"\u037E\uFE14\uFE54\uFF1B\uFE6A\uFF05" +
 	"\u2047\uFE16\uFE56\uFF1F\uFE5F\uFF03"
 
-// encodedDelimiters decodes the escapes of "/" and ";" for the dot-segment
-// check.
-var encodedDelimiters = strings.NewReplacer("%2F", "/", "%2f", "/", "%3B", ";", "%3b", ";")
+// encodedDelimiters prepares a path for the dot-segment check: it turns the
+// escapes of "/", "?" and "#" into segment breaks, decodes the escapes of ";"
+// and of a space.
+var encodedDelimiters = strings.NewReplacer(
+	"%2F", "/", "%2f", "/", "%3F", "/", "%3f", "/", "%23", "/",
+	"%3B", ";", "%3b", ";", "%20", " ")
 
 func isDigits(s string) bool {
 	for _, r := range s {
