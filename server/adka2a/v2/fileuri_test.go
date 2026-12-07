@@ -16,15 +16,134 @@ package adka2a
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/server/fileuri"
+	"google.golang.org/adk/v2/session"
 )
+
+// executeOnce runs one caller message in a new conversation and returns the
+// model.
+func executeOnce(t *testing.T, ctx context.Context, cfg ExecutorConfig, backend genai.Backend, parts ...*a2a.Part) *testutil.MockModel {
+	t.Helper()
+	llm := &testutil.MockModel{Backend: backend, Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
+	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RunnerConfig = runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()}
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, append([]*a2a.Part{a2a.NewTextPart("summarize")}, parts...)...)
+	for _, err := range NewExecutor(cfg).Execute(ctx, &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
+		if err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+	}
+	if len(llm.Requests) == 0 {
+		t.Fatal("the model was not called")
+	}
+	return llm
+}
+
+// requestFileURIs returns the FileData URIs in the model's first request.
+func requestFileURIs(llm *testutil.MockModel) []string {
+	var got []string
+	for _, c := range llm.Requests[0].Contents {
+		for _, p := range c.Parts {
+			if p.FileData != nil {
+				got = append(got, p.FileData.FileURI)
+			}
+		}
+	}
+	return got
+}
+
+func TestCurrentFileDecidedOnce(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return true
+	})
+	executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy}, genai.BackendUnspecified,
+		a2a.NewFileURLPart("gs://shared/a.pdf", "application/pdf"))
+	if calls != 1 {
+		t.Errorf("predicate called %d times for one file in one turn, want 1", calls)
+	}
+}
+
+func TestExecutor_FileURIPolicyReadsNameAsSent(t *testing.T) {
+	// The Gemini API request processor clears FileData.DisplayName in the
+	// model request, before the history re-check sees it.
+	for _, backend := range []genai.Backend{genai.BackendUnspecified, genai.BackendGeminiAPI, genai.BackendVertexAI} {
+		var mu sync.Mutex
+		var names []string
+		policy := fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			names = append(names, req.Name)
+			return req.Name == "a.pdf"
+		})
+		part := a2a.NewFileURLPart("gs://shared/a.pdf", "application/pdf")
+		part.Filename = "a.pdf"
+		llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy}, backend, part)
+		if diff := cmp.Diff([]string{"gs://shared/a.pdf"}, requestFileURIs(llm)); diff != "" {
+			t.Errorf("backend %v: model request files (-want +got):\n%s", backend, diff)
+		}
+		if diff := cmp.Diff([]string{"a.pdf"}, names); diff != "" {
+			t.Errorf("backend %v: names asked (-want +got):\n%s", backend, diff)
+		}
+	}
+}
+
+func TestFileDecisions_ConcurrentUse(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	d := newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[req.URI]++
+		return strings.HasPrefix(req.URI, "gs://ok-bucket/")
+	}))
+	reqs := []fileuriinternal.Request{
+		{URI: "gs://ok-bucket/a.pdf"}, {URI: "gs://ok-bucket/b.pdf"}, {URI: "gs://no-bucket/a.pdf"}, {URI: "gs://no-bucket/b.pdf"},
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				for _, req := range reqs {
+					if got, want := d.admits(t.Context(), req), strings.HasPrefix(req.URI, "gs://ok-bucket/"); got != want {
+						t.Errorf("admits(%q) = %v, want %v", req.URI, got, want)
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, req := range reqs {
+		if calls[req.URI] != 1 {
+			t.Errorf("predicate asked about %q %d times, want 1", req.URI, calls[req.URI])
+		}
+	}
+}
 
 func TestToGenAIPartWithPolicy_LogsDenials(t *testing.T) {
 	t.Setenv(allowAllEnv, "")

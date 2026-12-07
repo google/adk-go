@@ -27,7 +27,6 @@ import (
 
 	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
-	"google.golang.org/adk/v2/server/fileuri"
 )
 
 var (
@@ -203,34 +202,31 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 	return a2a.NewDataPart(mapStruct), nil
 }
 
-// toGenAIContent converts a caller's message. Without a converter, policy
-// (nil for the default) decides which file URIs reach the model. With one, only
-// a policy set by the operator checks the converter's parts.
-func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter, policy *fileuri.Policy) (*genai.Content, error) {
+// toGenAIContent converts a caller's message. Unless decisions is nil, it
+// applies them to the converted parts, the converter's included.
+func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter, decisions *fileDecisions) (*genai.Content, error) {
+	var parts []*genai.Part
 	if converter == nil {
-		parts, err := toGenAIPartsUnchecked(msg.Parts)
-		if err != nil {
+		var err error
+		if parts, err = toGenAIPartsUnchecked(msg.Parts); err != nil {
 			return nil, err
 		}
-		for i, part := range parts {
-			parts[i] = policy.CheckPart(ctx, part)
+	} else {
+		parts = make([]*genai.Part, 0, len(msg.Parts))
+		for _, part := range msg.Parts {
+			cp, err := converter(ctx, a2a.Event(msg), part)
+			if err != nil {
+				return nil, err
+			}
+			if cp != nil {
+				parts = append(parts, cp)
+			}
 		}
-		return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
 	}
-
-	parts := make([]*genai.Part, 0, len(msg.Parts))
-	for _, part := range msg.Parts {
-		cp, err := converter(ctx, a2a.Event(msg), part)
-		if err != nil {
-			return nil, err
+	if decisions != nil {
+		for i, part := range parts {
+			parts[i] = decisions.checkPart(ctx, part)
 		}
-		if cp == nil {
-			continue
-		}
-		if policy != nil {
-			cp = policy.CheckPart(ctx, cp)
-		}
-		parts = append(parts, cp)
 	}
 	return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
 }

@@ -74,6 +74,12 @@ func (c *a2aConversation) store(t *testing.T, ev *session.Event) {
 // URI, and each placeholder that replaced one.
 func (c *a2aConversation) turn(t *testing.T, config ExecutorConfig, parts ...*a2a.Part) []string {
 	t.Helper()
+	return c.turnContext(t, t.Context(), config, parts...)
+}
+
+// turnContext is turn with the request's context ctx.
+func (c *a2aConversation) turnContext(t *testing.T, ctx context.Context, config ExecutorConfig, parts ...*a2a.Part) []string {
+	t.Helper()
 	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
 	if err != nil {
@@ -83,7 +89,7 @@ func (c *a2aConversation) turn(t *testing.T, config ExecutorConfig, parts ...*a2
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: c.contextID}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, append([]*a2a.Part{a2a.NewTextPart("go on")}, parts...)...)
 	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}
-	for _, err := range NewExecutor(config).Execute(t.Context(), reqCtx) {
+	for _, err := range NewExecutor(config).Execute(ctx, reqCtx) {
 		if err != nil {
 			t.Fatalf("Execute() error = %v", err)
 		}
@@ -284,7 +290,7 @@ func TestCheckHistoryFileURIs_CopiesSharedContent(t *testing.T) {
 	shared := genai.NewContentFromParts([]*genai.Part{{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf"}}}, genai.RoleUser)
 	req := &model.LLMRequest{Contents: []*genai.Content{shared}}
 
-	checkHistoryFileURIs(t.Context(), req, newHistory(nil, uri))
+	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, uri))
 
 	if got := req.Contents[0].Parts[0].Text; got != placeholderFor("application/pdf") {
 		t.Errorf("request part = %q, want the placeholder", got)
@@ -305,7 +311,7 @@ func TestCheckHistoryFileURIs_KeepsOtherFilesInAFunctionResponse(t *testing.T) {
 		FunctionResponse: &genai.FunctionResponse{Name: "fetch", Parts: []*genai.FunctionResponsePart{file(caller), file(own)}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, newHistory(nil, caller))
+	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, caller))
 
 	var got []string
 	for _, frp := range req.Contents[0].Parts[0].FunctionResponse.Parts {
@@ -326,19 +332,21 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 		}},
 	}}}}}
 
-	checkHistoryFileURIs(t.Context(), req, newHistory(nil, caller))
+	checkHistoryFileURIs(t.Context(), req, newCallerFiles(nil, caller))
 
 	if got := req.Contents[0].Parts[0]; got.FileData != nil {
 		t.Errorf("request part kept the caller's file data %q", got.FileData.FileURI)
 	}
 }
 
-func newHistory(policy *fileuri.Policy, uris ...string) *historyFileURIs {
-	h := &historyFileURIs{policy: policy, uris: map[string]bool{}, allowed: map[fileuriinternal.Request]bool{}}
+// newCallerFiles returns the caller files of a turn under policy, as if the
+// caller had sent each URI as a PDF without a name.
+func newCallerFiles(policy *fileuri.Policy, uris ...string) *callerFiles {
+	c := &callerFiles{decisions: newFileDecisions(policy), byURI: map[string][]fileuriinternal.Request{}}
 	for _, u := range uris {
-		h.uris[u] = true
+		c.byURI[u] = append(c.byURI[u], fileuriinternal.Request{URI: u, MIMEType: "application/pdf"})
 	}
-	return h
+	return c
 }
 
 func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
@@ -390,25 +398,39 @@ func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
 	}
 }
 
-func TestHistoryFileURIs_DecidesPerFile(t *testing.T) {
+func TestFileDecisions_DecidesPerFile(t *testing.T) {
 	const uri = "gs://uploads/f"
 	var asked []fileuri.Request
 	// Admits only PNG images, so the decision depends on more than the URI.
-	h := newHistory(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+	d := newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
 		asked = append(asked, req)
 		return req.MIMEType == "image/png"
-	}), uri)
+	}))
 	png := fileuriinternal.Request{URI: uri, MIMEType: "image/png", Name: "a.png"}
 	pdf := fileuriinternal.Request{URI: uri, MIMEType: "application/pdf", Name: "a.pdf"}
 	for _, tc := range []struct {
 		req  fileuriinternal.Request
 		want bool
 	}{{png, true}, {pdf, false}, {png, true}, {pdf, false}} {
-		if got := h.admits(t.Context(), tc.req); got != tc.want {
+		if got := d.admits(t.Context(), tc.req); got != tc.want {
 			t.Errorf("admits(%+v) = %v, want %v", tc.req, got, tc.want)
 		}
 	}
 	if diff := cmp.Diff([]fileuri.Request{fileuri.Request(png), fileuri.Request(pdf)}, asked); diff != "" {
 		t.Errorf("predicate calls (-want +got):\n%s", diff)
+	}
+}
+
+func TestCallerFiles_AdmitsURIOnlyIfEveryRequestIs(t *testing.T) {
+	const uri = "gs://uploads/f"
+	c := &callerFiles{
+		decisions: newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" })),
+		byURI: map[string][]fileuriinternal.Request{uri: {
+			{URI: uri, MIMEType: "image/png", Name: "a.png"},
+			{URI: uri, MIMEType: "image/png", Name: "b.png"},
+		}},
+	}
+	if c.admitsURI(t.Context(), uri) {
+		t.Error("admitsURI() = true for a URI the caller also sent under a denied name")
 	}
 }
