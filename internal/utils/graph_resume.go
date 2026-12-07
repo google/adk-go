@@ -55,10 +55,12 @@ func findCallEvent(events session.Events, callID string) *session.Event {
 
 // ShouldPauseInvocation reports whether event pauses the invocation to wait for
 // a long-running tool response (such as adk_request_confirmation,
-// adk_request_credential, or adk_request_input), matching adk-python's
-// InvocationContext.should_pause_invocation.
+// adk_request_credential, or adk_request_input). It returns false for partial
+// streaming events, deliberately diverging from adk-python's
+// InvocationContext.should_pause_invocation, because Go populates
+// LongRunningToolIDs on partial chunks that are neither executed nor persisted.
 func ShouldPauseInvocation(event *session.Event) bool {
-	if event == nil || len(event.LongRunningToolIDs) == 0 {
+	if event == nil || event.Partial || len(event.LongRunningToolIDs) == 0 {
 		return false
 	}
 	for _, call := range FunctionCalls(event.Content) {
