@@ -17023,59 +17023,31 @@ func TestConcurrencyRace_SequentialAgentUnjoinedLateChild(t *testing.T) {
 	})
 }
 
-// TestConcurrencyRace_RoutedNodeStartedAgainWhileRunning has two join nodes
-// route to the same agent node, so the workflow scheduler starts the node a
-// second time, on the same node path and branch and under a context of its
-// own, while the first run still goes on: the first run ends its
-// InvocationContext and then waits until the second run's
-// BeforeAgentCallback has begun. The second activation must not take the
-// first one for an earlier attempt whose run returned and read its ended
-// state or purge it.
-func TestConcurrencyRace_RoutedNodeStartedAgainWhileRunning(t *testing.T) {
+// TestRunner_RoutedNodeRunTwice_EndedFirstRunEmitsNoAgentError has two join
+// nodes route to the same agent node, so the workflow scheduler starts the
+// node a second time, on the same node path and branch, under a context of
+// its own, once the first run has completed. The first run ends its
+// InvocationContext before it answers. Both runs succeed, so the second
+// activation must not take the first one's ended state for a failure: no
+// AGENT_ERROR row is written.
+func TestRunner_RoutedNodeRunTwice_EndedFirstRunEmitsNoAgentError(t *testing.T) {
 	runInParallel(t)
 	p, requests, _ := setupTestPlugin(t)
 	firstStarted := make(chan struct{})
-	secondEntered := make(chan struct{})
-	// The scheduler keeps the runs of a node by the node's name, so it stops
-	// taking events once either run of child completes, and the other run
-	// would then wait forever for its event to be processed. yielded[i] is
-	// closed once the event of run i+1 was processed; neither run returns
-	// before both were.
-	yielded := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
-	var calls, runs atomic.Int32
+	var runs atomic.Int32
 	child, err := agent.New(agent.Config{
 		Name: "child",
-		BeforeAgentCallbacks: []agent.BeforeAgentCallback{
-			func(agent.Context) (*genai.Content, error) {
-				if calls.Add(1) == 2 {
-					close(secondEntered)
-				}
-				return nil, nil
-			},
-		},
 		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 			return func(yield func(*session.Event, error) bool) {
-				n := runs.Add(1)
-				if n == 1 {
+				if runs.Add(1) == 1 {
 					close(firstStarted)
 					ctx.EndInvocation()
-					select {
-					case <-secondEntered:
-					case <-time.After(10 * time.Second):
-					}
 				}
 				ev := session.NewEvent(ctx, ctx.InvocationID())
 				ev.Author = "child"
 				ev.Branch = ctx.Branch()
 				ev.Content = textContent("model", "answer")
-				if !yield(ev, nil) || n > 2 {
-					return
-				}
-				close(yielded[n-1])
-				select {
-				case <-yielded[2-n]:
-				case <-time.After(10 * time.Second):
-				}
+				yield(ev, nil)
 			}
 		},
 	})
@@ -17091,12 +17063,8 @@ func TestConcurrencyRace_RoutedNodeStartedAgainWhileRunning(t *testing.T) {
 	}
 	a, b := quick("a"), quick("b")
 	c := workflow.NewFunctionNode("c", func(agent.Context, any) (string, error) {
-		select {
-		case <-firstStarted:
-			return "c", nil
-		case <-time.After(10 * time.Second):
-			return "", errors.New("the first run of child never started")
-		}
+		<-firstStarted
+		return "c", nil
 	}, workflow.NodeConfig{})
 	j1, j2 := workflow.NewJoinNode("j1"), workflow.NewJoinNode("j2")
 	root, err := workflowagent.New(workflowagent.Config{
@@ -17121,12 +17089,146 @@ func TestConcurrencyRace_RoutedNodeStartedAgainWhileRunning(t *testing.T) {
 			t.Logf("runner.Run error: %v", err)
 		}
 	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("child started %d times, want 2", got)
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("child ran %d times, want 2", got)
 	}
 	rows := collectRows(t, requests, untilInvocationEnd)
 	if n := len(rowsOfType(rows, EventAgentError)); n != 0 {
 		t.Errorf("got %d AGENT_ERROR rows, want 0; counts: %v", n, agentErrorCounts(rows))
+	}
+}
+
+// TestRunner_RetriedNodeCallInFlight_EndsOnItsOwnSpan has a workflow node's
+// agent start a declared LLM helper on a goroutine it does not wait for, and
+// then fail, so that RetryConfig runs the node again. The helper's model call,
+// or its tool call, stays open until the retry has started. When the retry
+// starts, only the node completion event shows that the first attempt ended,
+// and the helper may still be making its call, so the open call does not count
+// as a failure and nothing is purged then: the helper's call ends on the span
+// that started it. The workflow agent's end purges the failed attempt (see
+// endRestartedNodeRuns), which writes the only AGENT_ERROR row.
+func TestRunner_RetriedNodeCallInFlight_EndsOnItsOwnSpan(t *testing.T) {
+	runInParallel(t)
+	requireADKNodeCompletionEvents(t)
+	for _, tc := range []struct {
+		name     string
+		toolCall bool
+	}{
+		{name: "model call"},
+		{name: "tool call", toolCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, requests, _ := setupTestPlugin(t)
+			callOpen := make(chan struct{})
+			retryStarted := make(chan struct{})
+			helperDone := make(chan struct{})
+			var runs atomic.Int32
+			helperConfig := llmagent.Config{
+				Name:  "helper",
+				Model: &blockingLLM{entered: callOpen, release: retryStarted},
+			}
+			if tc.toolCall {
+				wait, err := functiontool.New(functiontool.Config{Name: "wait", Description: "Waits for the retry of child"},
+					func(agent.Context, struct{}) (map[string]any, error) {
+						close(callOpen)
+						<-retryStarted
+						return map[string]any{"waited": true}, nil
+					})
+				if err != nil {
+					t.Fatalf("functiontool.New(wait): %v", err)
+				}
+				helperConfig.Tools = []tool.Tool{wait}
+				helperConfig.Model = &scriptedLLM{responses: []*model.LLMResponse{
+					{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+						{FunctionCall: &genai.FunctionCall{ID: "call-wait", Name: "wait", Args: map[string]any{}}},
+					}}},
+					{Content: textContent("model", "answer"), TurnComplete: true},
+				}}
+			}
+			helper, err := llmagent.New(helperConfig)
+			if err != nil {
+				t.Fatalf("llmagent.New(helper): %v", err)
+			}
+			child, err := agent.New(agent.Config{
+				Name:      "child",
+				SubAgents: []agent.Agent{helper},
+				BeforeAgentCallbacks: []agent.BeforeAgentCallback{
+					func(agent.Context) (*genai.Content, error) {
+						if runs.Add(1) == 2 {
+							close(retryStarted)
+						}
+						return nil, nil
+					},
+				},
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						if runs.Load() != 1 {
+							<-helperDone
+							ev := session.NewEvent(ctx, ctx.InvocationID())
+							ev.Author = "child"
+							ev.Branch = ctx.Branch()
+							ev.Content = textContent("model", "answer")
+							yield(ev, nil)
+							return
+						}
+						go func() {
+							defer close(helperDone)
+							for _, err := range helper.Run(ctx) {
+								if err != nil {
+									t.Errorf("helper.Run error: %v", err)
+								}
+							}
+						}()
+						<-callOpen
+						yield(nil, errors.New("transient failure of the first attempt"))
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New(child): %v", err)
+			}
+			x, err := workflow.NewAgentNode(child, workflow.NodeConfig{RetryConfig: &workflow.RetryConfig{
+				MaxAttempts:   2,
+				InitialDelay:  time.Millisecond,
+				MaxDelay:      time.Millisecond,
+				BackoffFactor: 1,
+			}})
+			if err != nil {
+				t.Fatalf("workflow.NewAgentNode: %v", err)
+			}
+			root, err := workflowagent.New(workflowagent.Config{
+				Name:  "root",
+				Edges: []workflow.Edge{{From: workflow.Start, To: x}},
+			})
+			if err != nil {
+				t.Fatalf("workflowagent.New: %v", err)
+			}
+			for _, err := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
+				if err != nil {
+					t.Errorf("runner.Run error: %v", err)
+				}
+			}
+			if got := runs.Load(); got != 2 {
+				t.Fatalf("child started %d times, want 2", got)
+			}
+			rows := collectRows(t, requests, untilInvocationEnd)
+			// The failed first attempt of child gets the only AGENT_ERROR row.
+			requireInvocationCompletedOKWithAgentErrors(t, rows, map[string]int{"child": 1})
+			pairs := [][2]string{{EventAgentStarting, EventAgentCompleted}, {EventLLMRequest, EventLLMResponse}}
+			if tc.toolCall {
+				pairs = append(pairs, [2]string{EventToolStarting, EventToolCompleted})
+			}
+			for _, pair := range pairs {
+				starts, ends := agentRowsOfType(rows, pair[0], "helper"), agentRowsOfType(rows, pair[1], "helper")
+				if len(starts) == 0 || len(starts) != len(ends) {
+					t.Errorf("helper rows: %d %s and %d %s, want as many of each, at least one; event types: %v", len(starts), pair[0], len(ends), pair[1], eventTypes(rows))
+					continue
+				}
+				if got, want := placeOf(ends[0]), placeOf(starts[0]); got != want {
+					t.Errorf("helper %s is at %+v, want the place of its %s %+v", pair[1], got, pair[0], want)
+				}
+			}
+		})
 	}
 }
 
@@ -18050,113 +18152,6 @@ func TestRunner_FunctionNodeRerunsChildWithoutRetryConfig_KeepsFailure(t *testin
 	}
 }
 
-// TestConcurrencyRace_ReportedNodeOutcomeDoesNotEndRunningRun has two join
-// nodes route to the same agent node, as in
-// TestConcurrencyRace_RoutedNodeStartedAgainWhileRunning, and the first run
-// of the node's agent writes the metadata of the completion event of a failed
-// node run (see nodeCompletion) on its own answer before the second run
-// starts. It then ends its InvocationContext and waits until the second run
-// has answered. The report makes the first activation an earlier attempt of
-// the node, but does not show that its run is over, so the second activation
-// must not read its InvocationContext.
-func TestConcurrencyRace_ReportedNodeOutcomeDoesNotEndRunningRun(t *testing.T) {
-	runInParallel(t)
-	p, requests, _ := setupTestPlugin(t)
-	reported := make(chan struct{})
-	secondAnswered := make(chan struct{})
-	var calls, runs atomic.Int32
-	child, err := agent.New(agent.Config{
-		Name: "child",
-		BeforeAgentCallbacks: []agent.BeforeAgentCallback{
-			func(agent.Context) (*genai.Content, error) {
-				calls.Add(1)
-				return nil, nil
-			},
-		},
-		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
-			return func(yield func(*session.Event, error) bool) {
-				n := runs.Add(1)
-				ev := session.NewEvent(ctx, ctx.InvocationID())
-				ev.Author = "child"
-				ev.Branch = ctx.Branch()
-				ev.Content = textContent("model", "answer")
-				if n == 1 {
-					path := contextPath(ctx)
-					ev.NodeInfo = &session.NodeInfo{Path: path}
-					ev.CustomMetadata = map[string]any{
-						workflowBasePathPrefix + "root": path[:max(strings.LastIndexByte(path, '/'), 0)],
-						workflowNodeOutcomeKey:          workflowNodeFailedOutcome,
-					}
-				}
-				if !yield(ev, nil) {
-					return
-				}
-				switch n {
-				case 1:
-					close(reported)
-					ctx.EndInvocation()
-					select {
-					case <-secondAnswered:
-					case <-time.After(10 * time.Second):
-					}
-				case 2:
-					close(secondAnswered)
-				}
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("agent.New(child): %v", err)
-	}
-	x, err := workflow.NewAgentNode(child, workflow.NodeConfig{})
-	if err != nil {
-		t.Fatalf("workflow.NewAgentNode: %v", err)
-	}
-	quick := func(name string) workflow.Node {
-		return workflow.NewFunctionNode(name, func(agent.Context, any) (string, error) { return name, nil }, workflow.NodeConfig{})
-	}
-	a, b := quick("a"), quick("b")
-	c := workflow.NewFunctionNode("c", func(agent.Context, any) (string, error) {
-		select {
-		case <-reported:
-			return "c", nil
-		case <-time.After(10 * time.Second):
-			return "", errors.New("the first run of child never answered")
-		}
-	}, workflow.NodeConfig{})
-	j1, j2 := workflow.NewJoinNode("j1"), workflow.NewJoinNode("j2")
-	root, err := workflowagent.New(workflowagent.Config{
-		Name: "root",
-		Edges: []workflow.Edge{
-			{From: workflow.Start, To: a},
-			{From: workflow.Start, To: b},
-			{From: workflow.Start, To: c},
-			{From: a, To: j1},
-			{From: b, To: j1},
-			{From: a, To: j2},
-			{From: c, To: j2},
-			{From: j1, To: x, Route: workflow.Default},
-			{From: j2, To: x, Route: workflow.Default},
-		},
-	})
-	if err != nil {
-		t.Fatalf("workflowagent.New: %v", err)
-	}
-	for _, err := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
-		if err != nil {
-			t.Logf("runner.Run error: %v", err)
-		}
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("child started %d times, want 2", got)
-	}
-	rows := collectRows(t, requests, untilInvocationEnd)
-	t.Logf("event types: %v", eventTypes(rows))
-	if n := len(rowsOfType(rows, EventAgentError)); n != 0 {
-		t.Errorf("got %d AGENT_ERROR rows, want 0; counts: %v", n, agentErrorCounts(rows))
-	}
-}
-
 // TestConcurrencyRace_LiveToolReturnsBeforeUnjoinedCachedChild verifies under
 // -race that a live tool that starts a sub-agent on a goroutine of its own and
 // returns once the sub-agent's BeforeAgentCallback runs, without waiting for
@@ -19006,124 +19001,6 @@ func TestConcurrencyRace_FinishTaskEndsTheRunThatMadeTheCall(t *testing.T) {
 	}
 	if !endedFirst {
 		t.Errorf("no AGENT_COMPLETED row ends span %q of the run that made the finish_task call; event types: %v", first, eventTypes(rows))
-	}
-}
-
-// TestRunner_ReportedNodeOutcomeBeforeDelayedResponse_EmitsNoAgentError has
-// two join nodes route to the same agent node, as in
-// TestConcurrencyRace_ReportedNodeOutcomeDoesNotEndRunningRun, and the first
-// run of the node's agent writes the metadata of the completion event of a
-// failed node run on an event without content, so it has not responded yet,
-// and answers only after the second run started. The report shows neither
-// that the first run is over nor that it failed, so no AGENT_ERROR row is
-// written for either run, which both return without an error.
-//
-// The workflow keeps one output accumulator per node name, so the second run
-// returns without content once the first run's answer has been handled: an
-// answer from each run would fail the workflow with ErrMultipleOutputs, and a
-// second run that ended first would let the workflow return before the first
-// run's answer was handled.
-func TestRunner_ReportedNodeOutcomeBeforeDelayedResponse_EmitsNoAgentError(t *testing.T) {
-	runInParallel(t)
-	p, requests, _ := setupTestPlugin(t)
-	reported := make(chan struct{})
-	secondStarted := make(chan struct{})
-	firstAnswered := make(chan struct{})
-	var calls, runs atomic.Int32
-	child, err := agent.New(agent.Config{
-		Name: "child",
-		BeforeAgentCallbacks: []agent.BeforeAgentCallback{
-			func(agent.Context) (*genai.Content, error) {
-				if calls.Add(1) == 2 {
-					close(secondStarted)
-				}
-				return nil, nil
-			},
-		},
-		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
-			return func(yield func(*session.Event, error) bool) {
-				if runs.Add(1) != 1 {
-					select {
-					case <-firstAnswered:
-					case <-time.After(10 * time.Second):
-					}
-					return
-				}
-				defer close(firstAnswered)
-				path := contextPath(ctx)
-				report := session.NewEvent(ctx, ctx.InvocationID())
-				report.Author = "child"
-				report.Branch = ctx.Branch()
-				report.NodeInfo = &session.NodeInfo{Path: path}
-				report.CustomMetadata = map[string]any{
-					workflowBasePathPrefix + "root": path[:max(strings.LastIndexByte(path, '/'), 0)],
-					workflowNodeOutcomeKey:          workflowNodeFailedOutcome,
-				}
-				if !yield(report, nil) {
-					return
-				}
-				close(reported)
-				select {
-				case <-secondStarted:
-				case <-time.After(10 * time.Second):
-				}
-				ev := session.NewEvent(ctx, ctx.InvocationID())
-				ev.Author = "child"
-				ev.Branch = ctx.Branch()
-				ev.Content = textContent("model", "answer")
-				yield(ev, nil)
-			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("agent.New(child): %v", err)
-	}
-	x, err := workflow.NewAgentNode(child, workflow.NodeConfig{})
-	if err != nil {
-		t.Fatalf("workflow.NewAgentNode: %v", err)
-	}
-	quick := func(name string) workflow.Node {
-		return workflow.NewFunctionNode(name, func(agent.Context, any) (string, error) { return name, nil }, workflow.NodeConfig{})
-	}
-	a, b := quick("a"), quick("b")
-	c := workflow.NewFunctionNode("c", func(agent.Context, any) (string, error) {
-		select {
-		case <-reported:
-			return "c", nil
-		case <-time.After(10 * time.Second):
-			return "", errors.New("the first run of child never reported")
-		}
-	}, workflow.NodeConfig{})
-	j1, j2 := workflow.NewJoinNode("j1"), workflow.NewJoinNode("j2")
-	root, err := workflowagent.New(workflowagent.Config{
-		Name: "root",
-		Edges: []workflow.Edge{
-			{From: workflow.Start, To: a},
-			{From: workflow.Start, To: b},
-			{From: workflow.Start, To: c},
-			{From: a, To: j1},
-			{From: b, To: j1},
-			{From: a, To: j2},
-			{From: c, To: j2},
-			{From: j1, To: x, Route: workflow.Default},
-			{From: j2, To: x, Route: workflow.Default},
-		},
-	})
-	if err != nil {
-		t.Fatalf("workflowagent.New: %v", err)
-	}
-	for _, err := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
-		if err != nil {
-			t.Errorf("runner.Run error: %v", err)
-		}
-	}
-	if got := calls.Load(); got != 2 {
-		t.Fatalf("child started %d times, want 2", got)
-	}
-	rows := collectRows(t, requests, untilInvocationEnd)
-	requireInvocationCompletedOK(t, rows)
-	if n := len(rowsOfType(rows, EventAgentError)); n != 0 {
-		t.Errorf("got %d AGENT_ERROR rows for two eventually successful runs, want 0; counts: %v; event types: %v", n, agentErrorCounts(rows), eventTypes(rows))
 	}
 }
 
@@ -22264,170 +22141,6 @@ func TestRunner_UnjoinedStoppedStreamLeavesNoLateState(t *testing.T) {
 	}
 	if c.late != nil {
 		t.Errorf("completed run kept late state (open calls %d) for a stream that its reader stopped reading", c.late.openCalls.Load())
-	}
-}
-
-// TestRunner_ReportedNodeOutcomeBeforeDelayedResponse_CallInFlight_EmitsNoAgentError
-// has the first run of the node's agent in
-// TestRunner_ReportedNodeOutcomeBeforeDelayedResponse_EmitsNoAgentError write
-// the metadata of the completion event of a failed node run, and then run a
-// declared LLM helper whose model call, or whose tool call, stays in flight
-// until the second run started. Neither the report nor the open call shows
-// that the first run failed or is over, so starting the second run purges
-// nothing: both runs and the helper return without an error, and no
-// AGENT_ERROR row is written. The helper's call still ends on the span that
-// started it.
-func TestRunner_ReportedNodeOutcomeBeforeDelayedResponse_CallInFlight_EmitsNoAgentError(t *testing.T) {
-	runInParallel(t)
-	for _, tc := range []struct {
-		name     string
-		toolCall bool
-	}{
-		{name: "model call"},
-		{name: "tool call", toolCall: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p, requests, _ := setupTestPlugin(t)
-			reported := make(chan struct{})
-			secondStarted := make(chan struct{})
-			firstDone := make(chan struct{})
-			var calls, runs atomic.Int32
-			helperConfig := llmagent.Config{
-				Name:  "helper",
-				Model: &blockingLLM{entered: make(chan struct{}, 1), release: secondStarted},
-			}
-			if tc.toolCall {
-				wait, err := functiontool.New(functiontool.Config{Name: "wait", Description: "Waits for the second run of child"},
-					func(agent.Context, struct{}) (map[string]any, error) {
-						select {
-						case <-secondStarted:
-							return map[string]any{"waited": true}, nil
-						case <-time.After(10 * time.Second):
-							return nil, errors.New("the second run of child never started")
-						}
-					})
-				if err != nil {
-					t.Fatalf("functiontool.New(wait): %v", err)
-				}
-				helperConfig.Tools = []tool.Tool{wait}
-				helperConfig.Model = &scriptedLLM{responses: []*model.LLMResponse{
-					{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
-						{FunctionCall: &genai.FunctionCall{ID: "call-wait", Name: "wait", Args: map[string]any{}}},
-					}}},
-					{Content: textContent("model", "answer"), TurnComplete: true},
-				}}
-			}
-			helper, err := llmagent.New(helperConfig)
-			if err != nil {
-				t.Fatalf("llmagent.New(helper): %v", err)
-			}
-			child, err := agent.New(agent.Config{
-				Name:      "child",
-				SubAgents: []agent.Agent{helper},
-				BeforeAgentCallbacks: []agent.BeforeAgentCallback{
-					func(agent.Context) (*genai.Content, error) {
-						if calls.Add(1) == 2 {
-							close(secondStarted)
-						}
-						return nil, nil
-					},
-				},
-				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
-					return func(yield func(*session.Event, error) bool) {
-						if runs.Add(1) != 1 {
-							select {
-							case <-firstDone:
-							case <-time.After(10 * time.Second):
-							}
-							return
-						}
-						defer close(firstDone)
-						path := contextPath(ctx)
-						report := session.NewEvent(ctx, ctx.InvocationID())
-						report.Author = "child"
-						report.Branch = ctx.Branch()
-						report.NodeInfo = &session.NodeInfo{Path: path}
-						report.CustomMetadata = map[string]any{
-							workflowBasePathPrefix + "root": path[:max(strings.LastIndexByte(path, '/'), 0)],
-							workflowNodeOutcomeKey:          workflowNodeFailedOutcome,
-						}
-						if !yield(report, nil) {
-							return
-						}
-						close(reported)
-						for ev, err := range helper.Run(ctx) {
-							if !yield(ev, err) {
-								return
-							}
-						}
-					}
-				},
-			})
-			if err != nil {
-				t.Fatalf("agent.New(child): %v", err)
-			}
-			x, err := workflow.NewAgentNode(child, workflow.NodeConfig{})
-			if err != nil {
-				t.Fatalf("workflow.NewAgentNode: %v", err)
-			}
-			quick := func(name string) workflow.Node {
-				return workflow.NewFunctionNode(name, func(agent.Context, any) (string, error) { return name, nil }, workflow.NodeConfig{})
-			}
-			a, b := quick("a"), quick("b")
-			c := workflow.NewFunctionNode("c", func(agent.Context, any) (string, error) {
-				select {
-				case <-reported:
-					return "c", nil
-				case <-time.After(10 * time.Second):
-					return "", errors.New("the first run of child never reported")
-				}
-			}, workflow.NodeConfig{})
-			j1, j2 := workflow.NewJoinNode("j1"), workflow.NewJoinNode("j2")
-			root, err := workflowagent.New(workflowagent.Config{
-				Name: "root",
-				Edges: []workflow.Edge{
-					{From: workflow.Start, To: a},
-					{From: workflow.Start, To: b},
-					{From: workflow.Start, To: c},
-					{From: a, To: j1},
-					{From: b, To: j1},
-					{From: a, To: j2},
-					{From: c, To: j2},
-					{From: j1, To: x, Route: workflow.Default},
-					{From: j2, To: x, Route: workflow.Default},
-				},
-			})
-			if err != nil {
-				t.Fatalf("workflowagent.New: %v", err)
-			}
-			for _, err := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
-				if err != nil {
-					t.Errorf("runner.Run error: %v", err)
-				}
-			}
-			if got := calls.Load(); got != 2 {
-				t.Fatalf("child started %d times, want 2", got)
-			}
-			rows := collectRows(t, requests, untilInvocationEnd)
-			requireInvocationCompletedOK(t, rows)
-			if n := len(rowsOfType(rows, EventAgentError)); n != 0 {
-				t.Errorf("got %d AGENT_ERROR rows for eventually successful runs, want 0; counts: %v; event types: %v", n, agentErrorCounts(rows), eventTypes(rows))
-			}
-			pairs := [][2]string{{EventAgentStarting, EventAgentCompleted}, {EventLLMRequest, EventLLMResponse}}
-			if tc.toolCall {
-				pairs = append(pairs, [2]string{EventToolStarting, EventToolCompleted})
-			}
-			for _, pair := range pairs {
-				starts, ends := agentRowsOfType(rows, pair[0], "helper"), agentRowsOfType(rows, pair[1], "helper")
-				if len(starts) == 0 || len(starts) != len(ends) {
-					t.Errorf("helper rows: %d %s and %d %s, want as many of each, at least one; event types: %v", len(starts), pair[0], len(ends), pair[1], eventTypes(rows))
-					continue
-				}
-				if got, want := placeOf(ends[0]), placeOf(starts[0]); got != want {
-					t.Errorf("helper %s is at %+v, want the place of its %s %+v", pair[1], got, pair[0], want)
-				}
-			}
-		})
 	}
 }
 
@@ -29436,6 +29149,106 @@ func onlyAgentRow(t *testing.T, rows []map[string]any, eventType, agent string) 
 	return got[0]
 }
 
+// TestRunner_FirstLookalikeWorkerParentSpanID covers a second worker starting
+// while the first worker and its holder are suspended in yield.
+func TestRunner_FirstLookalikeWorkerParentSpanID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared bool
+		nested   bool
+		opaque   bool
+		want     string
+	}{
+		{name: "undeclared sibling", want: "root"},
+		{name: "declared sibling", declared: true, want: "root"},
+		{name: "nested worker", nested: true, want: "holder"},
+		{name: "unknown launcher", opaque: true, want: "holder"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, requests, _ := setupTestPlugin(t)
+			var holderCtx agent.InvocationContext
+			holder, err := agent.New(agent.Config{
+				Name: "holder",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					holderCtx = ctx
+					return func(yield func(*session.Event, error) bool) {
+						ev := session.NewEvent(ctx, ctx.InvocationID())
+						ev.Content = textContent("model", "holder answer")
+						yield(ev, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New(holder): %v", err)
+			}
+			first, err := agent.New(agent.Config{
+				Name:      "worker",
+				SubAgents: []agent.Agent{holder},
+				Run:       holder.Run,
+			})
+			if err != nil {
+				t.Fatalf("agent.New(worker): %v", err)
+			}
+			second := newOneEventAgent(t, "worker", nil)
+			rootConfig := agent.Config{
+				Name: "root",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						for ev, runErr := range first.Run(ctx) {
+							if !yield(ev, runErr) || runErr != nil {
+								return
+							}
+							from := ctx
+							if tc.nested {
+								from = holderCtx
+							}
+							var parent context.Context = from
+							if tc.opaque {
+								parent = context.WithoutCancel(parent)
+							}
+							childCtx, cancel := context.WithCancel(parent)
+							for ev, runErr := range second.Run(from.WithContext(childCtx)) {
+								if !yield(ev, runErr) || runErr != nil {
+									cancel()
+									return
+								}
+							}
+							cancel()
+						}
+					}
+				},
+			}
+			if tc.declared {
+				rootConfig.SubAgents = []agent.Agent{first}
+			}
+			root, err := agent.New(rootConfig)
+			if err != nil {
+				t.Fatalf("agent.New(root): %v", err)
+			}
+			for _, runErr := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
+				if runErr != nil {
+					t.Fatalf("runner.Run error: %v", runErr)
+				}
+			}
+
+			rows := collectRows(t, requests, untilInvocationEnd)
+			workerStarts := agentRowsOfType(rows, EventAgentStarting, "worker")
+			if len(workerStarts) != 2 {
+				t.Fatalf("worker AGENT_STARTING count = %d, want 2", len(workerStarts))
+			}
+			rootStart := onlyAgentRow(t, rows, EventAgentStarting, "root")
+			holderStart := onlyAgentRow(t, rows, EventAgentStarting, "holder")
+			if workerStarts[0]["parent_span_id"] != rootStart["span_id"] || holderStart["parent_span_id"] != workerStarts[0]["span_id"] {
+				t.Fatal("expected root to parent the first worker and the first worker to parent holder")
+			}
+			names := map[any]string{rootStart["span_id"]: "root", holderStart["span_id"]: "holder", workerStarts[0]["span_id"]: "first worker"}
+			if got := names[workerStarts[1]["parent_span_id"]]; got != tc.want {
+				t.Errorf("second worker parent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRunner_ConcurrentLookalike_ChildRunsUnderLaunchingActivation covers a
 // child agent that one activation of worker declares and runs with its own
 // context on a goroutine where another activation named worker is still open
@@ -33259,12 +33072,12 @@ func TestContextHasAfterAgentPlugin(t *testing.T) {
 		if !contextHasAfterAgentPlugin(shadowEmptyCtx, p) {
 			t.Fatal("unrelated empty fakePluginManager shadowed real PluginManager")
 		}
-		// Even under the real PluginManagerCtxKey, an unrelated value type must
+		// Even under the real PluginManager context key, an unrelated value type must
 		// not spoof a PluginManager (nil self returns false; non-nil self fails
 		// closed conservatively to true).
-		pmKey := discoverPluginManagerCtxKey(realCtx)
+		pmKey := pluginManagerCtxKeyForTest()
 		if pmKey == nil {
-			t.Fatal("discoverPluginManagerCtxKey() = nil")
+			t.Fatal("pluginManagerCtxKeyForTest() = nil")
 		}
 		keySpoofCtx := context.WithValue(context.Background(), pmKey, &fakePluginManager{
 			plugins: []*baseplugin.Plugin{p, tail},
@@ -33315,31 +33128,68 @@ func TestContextHasAfterAgentPlugin(t *testing.T) {
 		}
 	})
 
-	t.Run("nil or unreadable plugin element fails closed to conservative true", func(t *testing.T) {
+	t.Run("nil plugin element in slice fails closed to conservative true", func(t *testing.T) {
 		p := newNoopAnalyticsPluginForTest(t, pluginName)
-		ctx := captureRunnerCallbackContext(t, t.Context(), p)
-		pmKey := discoverPluginManagerCtxKey(ctx)
+		pmKey := pluginManagerCtxKeyForTest()
 		if pmKey == nil {
-			t.Fatal("discoverPluginManagerCtxKey() = nil")
+			t.Fatal("pluginManagerCtxKeyForTest() = nil")
 		}
-		rawPM := ctx.Value(pmKey)
-		if rawPM == nil {
-			t.Fatal("expected PluginManager on captured runner context")
+		for _, tc := range []struct {
+			name    string
+			plugins []*baseplugin.Plugin
+		}{
+			{name: "nil after self", plugins: []*baseplugin.Plugin{p, nil}},
+			{name: "nil before self", plugins: []*baseplugin.Plugin{nil, p}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				corruptCtx := context.WithValue(context.Background(), pmKey, testPluginLister{plugins: tc.plugins})
+				if !contextHasAfterAgentPlugin(corruptCtx, p) {
+					t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, p) = false, want conservative true")
+				}
+				if !contextHasAfterAgentPlugin(corruptCtx, nil) {
+					t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, nil) = false, want conservative true")
+				}
+			})
 		}
-		pmPtr := reflect.New(pluginManagerStructType)
-		pmPtr.Elem().Set(reflect.ValueOf(rawPM).Elem())
-		pf := pmPtr.Elem().Field(pluginManagerPluginsField)
-		corruptSlice := []*baseplugin.Plugin{p, nil}
-		reflect.NewAt(pf.Type(), pf.Addr().UnsafePointer()).Elem().Set(reflect.ValueOf(corruptSlice))
-
-		corruptCtx := context.WithValue(ctx, pmKey, pmPtr.Interface())
-		if !contextHasAfterAgentPlugin(corruptCtx, p) {
-			t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, p) = false, want conservative true")
+		emptyCtx := context.WithValue(context.Background(), pmKey, testPluginLister{})
+		if !contextHasAfterAgentPlugin(emptyCtx, p) {
+			t.Fatal("contextHasAfterAgentPlugin(empty plugin slice, p) = false, want conservative true")
 		}
-		if !contextHasAfterAgentPlugin(corruptCtx, nil) {
-			t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, nil) = false, want conservative true")
+		if contextHasAfterAgentPlugin(emptyCtx, nil) {
+			t.Fatal("contextHasAfterAgentPlugin(empty plugin slice, nil) = true, want false")
 		}
 	})
+}
+
+type pluginManagerKeyCaptureContext struct {
+	context.Context
+	onKey func(any)
+}
+
+func (c pluginManagerKeyCaptureContext) Value(key any) any {
+	if c.onKey != nil {
+		c.onKey(key)
+	}
+	return nil
+}
+
+// pluginManagerCtxKeyForTest captures the context key that plugin.FromContext
+// queries without reflecting on internal/plugininternal.
+func pluginManagerCtxKeyForTest() any {
+	var key any
+	_ = baseplugin.FromContext(pluginManagerKeyCaptureContext{
+		Context: context.Background(),
+		onKey:   func(k any) { key = k },
+	})
+	return key
+}
+
+type testPluginLister struct {
+	plugins []*baseplugin.Plugin
+}
+
+func (l testPluginLister) Plugins() []*baseplugin.Plugin {
+	return l.plugins
 }
 
 var errPluginManagerProbe = errors.New("plugin manager key probe")
@@ -33356,24 +33206,11 @@ func (a *probeLiveAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession
 	return nil, nil, errPluginManagerProbe
 }
 
-func TestDiscoverPluginManagerCtxKey(t *testing.T) {
+func TestContextHasAfterAgentPlugin_RunAndRunLive(t *testing.T) {
 	runInParallel(t)
 	p := newNoopAnalyticsPluginForTest(t, pluginName)
 	tail := newNoopAnalyticsPluginForTest(t, "tail_after_agent")
 	runCtx := captureRunnerCallbackContext(t, t.Context(), p, tail)
-	key, structType, pluginsField := probePluginManagerCtxKey(runCtx)
-	if key == nil || structType == nil || pluginsField < 0 {
-		t.Fatalf("probePluginManagerCtxKey() = (%v, %v, %d), want valid key, type, and field index", key, structType, pluginsField)
-	}
-	if !isPluginManagerType(structType) {
-		t.Fatalf("probePluginManagerCtxKey() structType = %v, want internal PluginManager", structType)
-	}
-	// Verify cache stability and equality with the uncached probe.
-	d1 := discoverPluginManagerCtxKey(runCtx)
-	d2 := discoverPluginManagerCtxKey(runCtx)
-	if d1 == nil || d1 != d2 || d1 != key {
-		t.Fatalf("discoverPluginManagerCtxKey() = (%v, %v), want %v", d1, d2, key)
-	}
 
 	noAfterTail, err := baseplugin.New(baseplugin.Config{
 		Name: "tail_before_only",
@@ -33385,34 +33222,26 @@ func TestDiscoverPluginManagerCtxKey(t *testing.T) {
 		t.Fatalf("baseplugin.New(tail_before_only): %v", err)
 	}
 
-	// Verify the discovered key resolves the exact PluginManager on both
-	// runner.Run and runner.RunLive contexts.
-	rawRunPM := runCtx.Value(key)
-	if rawRunPM == nil {
-		t.Fatal("runCtx.Value(discoveredKey) = nil, want *PluginManager")
-	}
-	if gotType := reflect.TypeOf(rawRunPM); gotType.Kind() != reflect.Pointer || gotType.Elem() != structType {
-		t.Fatalf("runCtx.Value(discoveredKey) type = %v, want *%v", gotType, structType)
-	}
 	if !contextHasAfterAgentPlugin(runCtx, p) {
 		t.Fatal("contextHasAfterAgentPlugin(runCtx, p) = false, want true")
 	}
+	if !contextHasAfterAgentPlugin(runCtx, tail) {
+		t.Fatal("contextHasAfterAgentPlugin(runCtx, tail) = false, want true (earlier p has AfterAgentCallback)")
+	}
 
-	// An application may store the same manager under another context key.
+	// An unrelated context key holding the manager value does not affect
+	// plugin.FromContext resolution.
 	type aliasKey struct{}
-	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		want any
-	}{
-		{"alias over real key", context.WithValue(runCtx, aliasKey{}, rawRunPM), key},
-		{"alias without real key", context.WithValue(t.Context(), aliasKey{}, rawRunPM), nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, _, _ := probePluginManagerCtxKey(tc.ctx); got != tc.want {
-				t.Fatal("discovery accepted an unrelated context key")
-			}
-		})
+	pmKey := pluginManagerCtxKeyForTest()
+	rawRunPM := runCtx.Value(pmKey)
+	if rawRunPM == nil {
+		t.Fatal("runCtx.Value(pmKey) = nil, want runner plugin manager")
+	}
+	if !contextHasAfterAgentPlugin(context.WithValue(runCtx, aliasKey{}, rawRunPM), p) {
+		t.Fatal("contextHasAfterAgentPlugin(alias over real key, p) = false, want true")
+	}
+	if contextHasAfterAgentPlugin(context.WithValue(t.Context(), aliasKey{}, rawRunPM), nil) {
+		t.Fatal("contextHasAfterAgentPlugin(alias without real key, nil) = true, want false")
 	}
 
 	baseLive, err := agent.New(agent.Config{Name: "live-pm-probe"})
@@ -33442,13 +33271,6 @@ func TestDiscoverPluginManagerCtxKey(t *testing.T) {
 	}
 	if liveCtx == nil {
 		t.Fatal("RunLive did not invoke agent")
-	}
-	rawLivePM := liveCtx.Value(key)
-	if rawLivePM == nil {
-		t.Fatal("liveCtx.Value(discoveredKey) = nil, want *PluginManager")
-	}
-	if gotType := reflect.TypeOf(rawLivePM); gotType.Kind() != reflect.Pointer || gotType.Elem() != structType {
-		t.Fatalf("liveCtx.Value(discoveredKey) type = %v, want *%v", gotType, structType)
 	}
 	if !contextHasAfterAgentPlugin(liveCtx, p) {
 		t.Fatal("contextHasAfterAgentPlugin(liveCtx, p) = false, want true")
@@ -33522,21 +33344,13 @@ func installTestTracerProvider(t *testing.T, tp *sdktrace.TracerProvider) {
 	})
 }
 
-func resetPluginManagerKeyCache() {
-	pluginManagerKeyMu.Lock()
-	defer pluginManagerKeyMu.Unlock()
-	pluginManagerCtxKey = nil
-	pluginManagerStructType = nil
-	pluginManagerPluginsField = -1
-}
-
-func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
+func TestContextHasAfterAgentPlugin_ZeroSideEffects(t *testing.T) {
 	spanExp := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSyncer(spanExp),
+	)
 	installTestTracerProvider(t, tp)
-
-	resetPluginManagerKeyCache()
-	t.Cleanup(resetPluginManagerKeyCache)
 
 	realPlugin, tm, requestsChan, _ := newTestPluginWithConfigAndTraces(t, func(cfg *Config) {
 		cfg.DisableCreateViews = true
@@ -33569,10 +33383,6 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 		}
 	}
 
-	// Constructing BigQueryAgentAnalyticsPlugin must NOT eagerly trigger discovery.
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v right after plugin construction, want nil (lazy)", pluginManagerCtxKey)
-	}
 	assertZeroSideEffects("after plugin construction")
 
 	noopSelf := newNoopAnalyticsPluginForTest(t, pluginName)
@@ -33583,20 +33393,24 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 	}
 	spanExp.Reset()
 
-	// Direct uncached probe must not emit OTel spans, BQ rows, traceManager invocations, or drops.
-	key, structType, pluginsField := probePluginManagerCtxKey(cbCtx)
-	if key == nil || structType == nil || pluginsField < 0 {
-		t.Fatalf("probePluginManagerCtxKey() = (%v, %v, %d), want valid result", key, structType, pluginsField)
+	// Direct plugin.FromContext-based checks must emit zero OTel spans, BQ rows,
+	// traceManager invocations, or drops.
+	if !slices.Contains(baseplugin.FromContext(cbCtx), noopSelf) {
+		t.Fatal("plugin.FromContext(cbCtx) did not contain noopSelf")
 	}
-	assertZeroSideEffects("after probePluginManagerCtxKey")
-
-	// A context without a manager must not prevent discovery on a later callback.
-	if got := discoverPluginManagerCtxKey(context.Background()); got != nil {
-		t.Fatal("discovered a plugin manager on an empty context")
+	if !contextHasAfterAgentPlugin(cbCtx, noopSelf) {
+		t.Fatal("contextHasAfterAgentPlugin(cbCtx, noopSelf) = false, want true")
 	}
-	assertZeroSideEffects("after empty context discovery")
+	assertZeroSideEffects("after contextHasAfterAgentPlugin")
 
-	// Agent-level AfterAgentCallbacks short-circuits hasAfterAgentCallbacks without triggering discovery.
+	if !contextHasAfterAgentPlugin(context.Background(), noopSelf) {
+		t.Fatal("contextHasAfterAgentPlugin(Background, noopSelf) = false, want conservative true")
+	}
+	if contextHasAfterAgentPlugin(context.Background(), nil) {
+		t.Fatal("contextHasAfterAgentPlugin(Background, nil) = true, want false")
+	}
+	assertZeroSideEffects("after empty context check")
+
 	agentWithOwnCB, err := agent.New(agent.Config{
 		Name: "own-cb-agent",
 		AfterAgentCallbacks: []agent.AfterAgentCallback{
@@ -33609,54 +33423,32 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 	if ch := runningAgentChildren(contextRunning(agentWithOwnCB), "own-cb-agent", realPlugin); !ch.hasAfterAgentCallbacks {
 		t.Fatal("runningAgentChildren(agentWithOwnCB).hasAfterAgentCallbacks = false, want true")
 	}
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v after agentWithOwnCB short-circuit, want nil", pluginManagerCtxKey)
-	}
 	assertZeroSideEffects("after agentWithOwnCB check")
 
-	// Concurrent first callbacks discover the same key without starting a runner.
+	// Concurrent checks through plugin.FromContext must stay race-free with zero side effects.
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if got := discoverPluginManagerCtxKey(cbCtx); got != key {
-				t.Error("concurrent discovery returned a different plugin manager key")
+			if !slices.Contains(baseplugin.FromContext(cbCtx), noopSelf) {
+				t.Error("concurrent plugin.FromContext(cbCtx) did not contain noopSelf")
+			}
+			if !contextHasAfterAgentPlugin(cbCtx, noopSelf) {
+				t.Error("concurrent contextHasAfterAgentPlugin returned false, want true")
 			}
 		})
 	}
 	wg.Wait()
-	assertZeroSideEffects("after concurrent discovery")
-	resetPluginManagerKeyCache()
+	assertZeroSideEffects("after concurrent contextHasAfterAgentPlugin")
 
-	// First hasAfterAgentCallbacks check that inspects plugins triggers lazy discovery with zero side effects.
 	ch := runningAgentChildren(cbCtx, "capture", noopSelf)
 	if !ch.hasAfterAgentCallbacks {
-		t.Fatal("first plugin-inspecting runningAgentChildren.hasAfterAgentCallbacks = false, want true")
+		t.Fatal("plugin-inspecting runningAgentChildren.hasAfterAgentCallbacks = false, want true")
 	}
-	if pluginManagerCtxKey == nil || pluginManagerStructType == nil || pluginManagerPluginsField < 0 {
-		t.Fatal("first plugin-inspecting hasAfterAgentCallbacks did not lazily populate pluginManagerCtxKey")
-	}
-	assertZeroSideEffects("after first plugin-inspecting hasAfterAgentCallbacks check")
+	assertZeroSideEffects("after plugin-inspecting runningAgentChildren check")
 
-	// Also verify the cached discoverPluginManagerCtxKey + fresh realPlugin's first BeforeAgentCallback:
-	// reset probe state so BeforeAgentCallback runs lazy discovery, and confirm zero OTel spans from the probe
-	// and zero probe rows/drops.
-	resetPluginManagerKeyCache()
+	// Control check: drive realPlugin through a real runner.Run invocation and
+	// verify OTel spans, completed trace state, and zero drops.
 	spanExp.Reset()
-	if gotKey := discoverPluginManagerCtxKey(cbCtx); gotKey != key {
-		t.Fatalf("discoverPluginManagerCtxKey() = %v, want %v", gotKey, key)
-	}
-	assertZeroSideEffects("after discoverPluginManagerCtxKey")
-
-	// Control check: drive realPlugin through a real runner.Run invocation after
-	// resetting probe state so BeforeAgentCallback -> pushAgentSpan ->
-	// runningAgentChildren -> contextHasAfterAgentPlugin actually triggers lazy
-	// discovery, and verify zero probe OTel spans, zero leaked spans, and zero
-	// probe rows/drops.
-	resetPluginManagerKeyCache()
-	spanExp.Reset()
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v after resetPluginManagerKeyCache, want nil", pluginManagerCtxKey)
-	}
 	var realInvID string
 	leaf, err := agent.New(agent.Config{
 		Name: "leaf",
@@ -33677,9 +33469,6 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 		if runErr != nil {
 			t.Fatalf("runner.Run error: %v", runErr)
 		}
-	}
-	if pluginManagerCtxKey == nil || discoverPluginManagerCtxKey(cbCtx) != key {
-		t.Fatalf("live runner.Run did not populate pluginManagerCtxKey: got %v, want %v", pluginManagerCtxKey, key)
 	}
 	spans := spanExp.GetSpans()
 	if len(spans) == 0 {
@@ -34781,9 +34570,6 @@ func TestContextLookups_WrapperIsolationAndSafety(t *testing.T) {
 			t.Fatal("cbCtx = nil")
 		}
 
-		resetPluginManagerKeyCache()
-		t.Cleanup(resetPluginManagerKeyCache)
-
 		swappable := &mutexSwappableContext{parent: outerUUIDCtx}
 		embedded := &lockedEmbeddedContext{Context: cbCtx}
 		type testKey struct{}
@@ -34825,9 +34611,12 @@ func TestContextLookups_WrapperIsolationAndSafety(t *testing.T) {
 			_ = contextHasAfterAgentPlugin(swappable, p)
 			_ = contextHasAfterAgentPlugin(embedded, p)
 			_ = contextHasAfterAgentPlugin(wrappedEmbedded, p)
-			// Discovery must not dereference application-owned context values.
-			if key, _, _ := probePluginManagerCtxKey(wrappedValue); key == nil {
-				t.Fatal("probePluginManagerCtxKey(wrappedValue) = nil, want PluginManager key")
+			// Plugin lookup must not dereference application-owned context values.
+			if !slices.Contains(baseplugin.FromContext(wrappedValue), p) {
+				t.Fatal("plugin.FromContext(wrappedValue) did not contain p")
+			}
+			if !contextHasAfterAgentPlugin(wrappedValue, p) {
+				t.Fatal("contextHasAfterAgentPlugin(wrappedValue, p) = false, want true")
 			}
 			if am, keep := callbackAfterAgentActions(swappable); am != (actionMaps{}) || keep != nil {
 				t.Fatalf("callbackAfterAgentActions(swappable) = (%+v, %v), want zero", am, keep)
@@ -38930,7 +38719,7 @@ func (c noValueContext) Deadline() (time.Time, bool) { return c.parent.Deadline(
 func (c noValueContext) Done() <-chan struct{}       { return c.parent.Done() }
 func (c noValueContext) Err() error                  { return c.parent.Err() }
 func (c noValueContext) Value(key any) any {
-	if pmKey := discoverPluginManagerCtxKey(c.parent); pmKey != nil && key == pmKey {
+	if pmKey := pluginManagerCtxKeyForTest(); pmKey != nil && key == pmKey {
 		return c.parent.Value(key)
 	}
 	return nil

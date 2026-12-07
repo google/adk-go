@@ -255,18 +255,12 @@ func logUserMessage(ctx context.Context, logger log.Logger, content *genai.Conte
 }
 
 // GenAISystemAttr returns the gen_ai.system attribute for a backend, and
-// whether this repo can name one.
+// whether one is known. The v1 schema's log records and the compaction spans
+// share it.
 //
-// The single definition, so telemetry that reports a provider agrees with
-// itself. It reports false for a provider it cannot identify, since naming the
-// wrong one is worse than saying nothing.
-//
-// Ref: https://github.com/open-telemetry/semantic-conventions/blob/v1.36.0/docs/registry/attributes/gen-ai.md#gen-ai-system well-known values.
-// GenAISystemAttr reports the semconv gen_ai.system attribute for a Google
-// backend, and whether one is known at all.
-//
-// Split out so the compaction spans can set the same attribute the rest of the
-// telemetry does, rather than deriving it a second way.
+// gen_ai.system is deprecated: new code reports gen_ai.provider.name from
+// genaiprovider.Resolve. It keeps its values for backward compatibility.
+// Delete it when the v1 format is removed.
 func GenAISystemAttr(variant genai.Backend) (attribute.KeyValue, bool) {
 	switch variant {
 	case genai.BackendVertexAI:
