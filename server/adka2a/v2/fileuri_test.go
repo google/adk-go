@@ -245,6 +245,15 @@ func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("ToGenAIParts() (-want +got):\n%s", diff)
 	}
+
+	t.Setenv(allowAllEnv, "true")
+	got, err = ToGenAIParts([]*a2a.Part{a2a.NewFileURLPart("gs://bucket/a.pdf", "application/pdf")})
+	if err != nil {
+		t.Fatalf("ToGenAIParts() with the env var error = %v", err)
+	}
+	if len(got) != 1 || got[0].FileData == nil || got[0].FileData.FileURI != "gs://bucket/a.pdf" {
+		t.Errorf("ToGenAIParts() with the env var = %+v, want the file kept", got)
+	}
 }
 
 func TestExecutor_ConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {

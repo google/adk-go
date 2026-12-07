@@ -103,7 +103,7 @@ type A2AConfig struct {
 	// the v2 package's adka2a.ToGenAIPartWithPolicy with a2av0.ToV1Part(part)
 	// and FileURIPolicy (nil is the default policy): [adka2a.ToGenAIPart]
 	// denies every file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment
-	// variable is set.
+	// variable is "1" or "true".
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
 

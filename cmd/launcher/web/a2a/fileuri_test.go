@@ -73,6 +73,28 @@ func TestParseFileURIPrefixes(t *testing.T) {
 	}
 }
 
+func TestA2ALauncher_InvalidFileURIPrefixesFlag(t *testing.T) {
+	agnt, err := agent.New(agent.Config{
+		Name: "files",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"gs://bucket/no-slash", ","} {
+		l := NewLauncher()
+		if _, err := l.Parse([]string{"--a2a_agent_url", "http://localhost:8080", "--a2a_file_uri_prefixes", value}); err != nil {
+			t.Fatalf("Parse(%q) error = %v", value, err)
+		}
+		config := &launcher.Config{AgentLoader: agent.NewSingleLoader(agnt), SessionService: session.InMemoryService()}
+		if err := l.SetupSubrouters(mux.NewRouter(), config); err == nil {
+			t.Errorf("SetupSubrouters() with -a2a_file_uri_prefixes=%q succeeded, want an error", value)
+		}
+	}
+}
+
 func TestA2ALauncher_FileURIPrefixesFlag(t *testing.T) {
 	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
 	router := mux.NewRouter()
