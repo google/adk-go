@@ -154,7 +154,7 @@ func TestToGenAIContent_FunctionResponseFiles(t *testing.T) {
 	frPart.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
 	msg := a2a.NewMessage(a2a.MessageRoleUser, frPart)
 
-	content, err := toGenAIContent(t.Context(), msg, nil, newFileDecisions(nil))
+	content, err := toGenAIContent(t.Context(), msg, nil, nil)
 	if err != nil {
 		t.Fatalf("toGenAIContent() error = %v", err)
 	}

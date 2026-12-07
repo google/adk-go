@@ -24,7 +24,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/internal/testutil"
@@ -32,8 +31,6 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
-	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/functiontool"
 )
 
 // a2aConversation drives several executor turns in one A2A context, all
@@ -342,89 +339,17 @@ func TestCheckHistoryFileURIs_ChecksFileDataBesideAFunctionResponse(t *testing.T
 // newCallerFiles returns the caller files of a turn under policy, as if the
 // caller had sent each URI as a PDF without a name.
 func newCallerFiles(policy *fileuri.Policy, uris ...string) *callerFiles {
-	c := &callerFiles{decisions: newFileDecisions(policy), byURI: map[string][]fileuriinternal.Request{}}
+	c := &callerFiles{policy: policy, byURI: map[string][]fileuriinternal.Request{}}
 	for _, u := range uris {
 		c.byURI[u] = append(c.byURI[u], fileuriinternal.Request{URI: u, MIMEType: "application/pdf"})
 	}
 	return c
 }
 
-func TestExecutor_FileURIPolicyAsksOncePerTurn(t *testing.T) {
-	t.Setenv(allowAllEnv, "")
-	const victim = "gs://victim-bucket/secret.pdf"
-	conv := newA2AConversation()
-	conv.store(t, storedEvent("user", nil, victim))
-	asked := map[string]int{}
-	policy := fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
-		asked[req.URI]++
-		return false
-	})
-	// One tool call, so the turn makes two model requests.
-	llm := &testutil.MockModel{Responses: []*genai.Content{
-		genai.NewContentFromFunctionCall("noop", nil, genai.RoleModel),
-		genai.NewContentFromText("ok", genai.RoleModel),
-	}}
-	noop, err := functiontool.New(functiontool.Config{Name: "noop", Description: "does nothing"},
-		func(agent.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm, Tools: []tool.Tool{noop}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := ExecutorConfig{FileURIPolicy: policy, RunnerConfig: runner.Config{AppName: "app", Agent: ag, SessionService: conv.svc}}
-	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: conv.contextID}
-	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("go on"))
-	for _, err := range NewExecutor(cfg).Execute(t.Context(), &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
-		if err != nil {
-			t.Fatalf("Execute() error = %v", err)
-		}
-	}
-	if len(llm.Requests) != 2 {
-		t.Fatalf("model requests = %d, want 2", len(llm.Requests))
-	}
-	for i, r := range llm.Requests {
-		for _, c := range r.Contents {
-			for _, p := range c.Parts {
-				if p.FileData != nil && p.FileData.FileURI == victim {
-					t.Errorf("model request %d carries the stored URI", i)
-				}
-			}
-		}
-	}
-	if asked[victim] != 1 {
-		t.Errorf("predicate asked about the stored URI %d times, want 1", asked[victim])
-	}
-}
-
-func TestFileDecisions_DecidesPerFile(t *testing.T) {
-	const uri = "gs://uploads/f"
-	var asked []fileuri.Request
-	// Admits only PNG images, so the decision depends on more than the URI.
-	d := newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
-		asked = append(asked, req)
-		return req.MIMEType == "image/png"
-	}))
-	png := fileuriinternal.Request{URI: uri, MIMEType: "image/png", Name: "a.png"}
-	pdf := fileuriinternal.Request{URI: uri, MIMEType: "application/pdf", Name: "a.pdf"}
-	for _, tc := range []struct {
-		req  fileuriinternal.Request
-		want bool
-	}{{png, true}, {pdf, false}, {png, true}, {pdf, false}} {
-		if got := d.admits(t.Context(), tc.req); got != tc.want {
-			t.Errorf("admits(%+v) = %v, want %v", tc.req, got, tc.want)
-		}
-	}
-	if diff := cmp.Diff([]fileuri.Request{fileuri.Request(png), fileuri.Request(pdf)}, asked); diff != "" {
-		t.Errorf("predicate calls (-want +got):\n%s", diff)
-	}
-}
-
 func TestCallerFiles_AdmitsURIOnlyIfEveryRequestIs(t *testing.T) {
 	const uri = "gs://uploads/f"
 	c := &callerFiles{
-		decisions: newFileDecisions(fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" })),
+		policy: fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool { return req.Name == "a.png" }),
 		byURI: map[string][]fileuriinternal.Request{uri: {
 			{URI: uri, MIMEType: "image/png", Name: "a.png"},
 			{URI: uri, MIMEType: "image/png", Name: "b.png"},

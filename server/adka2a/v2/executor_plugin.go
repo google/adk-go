@@ -24,6 +24,7 @@ import (
 	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -38,9 +39,9 @@ type executorPlugin struct {
 }
 
 // callerFiles is the set of files in the caller's stored messages, read once
-// per turn, with the turn's decisions for them.
+// per turn, with the policy that decides them.
 type callerFiles struct {
-	decisions *fileDecisions
+	policy *fileuri.Policy
 	// byURI holds each file request the caller sent, by URI: the name and
 	// MIME type come from the stored event, because a request processor may
 	// clear them in the model request.
@@ -53,23 +54,22 @@ func (c *callerFiles) holds(uri string) bool {
 	return ok
 }
 
-// admitsURI reports whether the turn's decisions admit every file request the
-// caller sent with uri. A URI sent twice with different names is denied if
-// either request is.
+// admitsURI reports whether the policy admits every file request the caller
+// sent with uri, asking it in ctx. A URI sent twice with different names is
+// denied if either request is.
 func (c *callerFiles) admitsURI(ctx context.Context, uri string) bool {
 	for _, req := range c.byURI[uri] {
-		if !c.decisions.admits(ctx, req) {
+		if !fileuriinternal.Admit(ctx, c.policy, req) {
 			return false
 		}
 	}
 	return true
 }
 
-// newExecutorPlugin creates the executor's plugin. Unless decisions is nil,
-// it applies them to the files that the caller's messages left in the
-// session, each time a model request is built from it.
-func newExecutorPlugin(decisions *fileDecisions) (*executorPlugin, error) {
-	checkHistory := decisions != nil
+// newExecutorPlugin creates the executor's plugin. When checkHistory is set,
+// it applies policy (nil for the default) to the files that the caller's
+// messages left in the session, each time a model request is built from it.
+func newExecutorPlugin(policy *fileuri.Policy, checkHistory bool) (*executorPlugin, error) {
 	execPlugin := &executorPlugin{}
 	cfg := plugin.Config{
 		Name: "a2a-executor",
@@ -78,7 +78,7 @@ func newExecutorPlugin(decisions *fileDecisions) (*executorPlugin, error) {
 			if checkHistory {
 				// The caller's message for this turn is already stored, and no
 				// other caller message arrives until the next turn.
-				execPlugin.callerFiles = &callerFiles{decisions: decisions, byURI: callerFileRequests(ic.Session())}
+				execPlugin.callerFiles = &callerFiles{policy: policy, byURI: callerFileRequests(ic.Session())}
 			}
 			return nil, nil
 		},

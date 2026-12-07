@@ -149,11 +149,15 @@ type ExecutorConfig struct {
 	// Replies from remote agents are checked by the remote agent's own
 	// FileURIPolicy.
 	//
-	// The policy is asked about each file (URI, MIME type and name, as the
-	// caller sent them) at most once per turn, in the context
-	// BeforeExecuteCallback returns, whether the file is in the caller's new
-	// message or an earlier one. A part in a model request is admitted only if
-	// every file the caller sent with its URI is.
+	// The policy reads each file's URI, MIME type and name as the caller sent
+	// them, also on the re-check, where a request processor may have cleared
+	// the name in the model request. A part in a model request is admitted only
+	// if every file the caller sent with its URI is. A predicate may be called
+	// more than once for the same file, when the message arrives and each time
+	// the re-check runs, so it should be fast and give the same answer for the
+	// same request. It runs in the context of the check that called it: on
+	// arrival, the context BeforeExecuteCallback returns, and on the re-check,
+	// the model call's context.
 	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
@@ -214,13 +218,7 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("message not provided"))
 			return
 		}
-		// One table of decisions for the turn, so the arrival check and the
-		// history re-check ask the policy at most once per file.
-		var decisions *fileDecisions
-		if e.config.checksFileURIs() {
-			decisions = newFileDecisions(e.config.FileURIPolicy)
-		}
-		executorPlugin, err := newExecutorPlugin(decisions)
+		executorPlugin, err := newExecutorPlugin(e.config.FileURIPolicy, e.config.checksFileURIs())
 		if err != nil {
 			yield(nil, fmt.Errorf("failed to create a2a-executor plugin: %w", err))
 			return
@@ -248,7 +246,7 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			}
 		}
 
-		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter, decisions)
+		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter, e.config.FileURIPolicy)
 		if err != nil {
 			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
 			return
@@ -504,7 +502,7 @@ func (e *Executor) prepareSession(ctx context.Context, cfg RunnerConfig, meta in
 }
 
 func (e *Executor) createRunnerConfig(ctx context.Context, reqCtx *a2asrv.ExecutorContext) (RunnerConfig, error) {
-	executorPlugin, err := newExecutorPlugin(nil)
+	executorPlugin, err := newExecutorPlugin(nil, false)
 	if err != nil {
 		return RunnerConfig{}, fmt.Errorf("failed to create a2a-plugin: %w", err)
 	}
