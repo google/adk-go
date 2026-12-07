@@ -41,6 +41,18 @@ func (a *Artifacts) Save(ctx context.Context, name string, data *genai.Part) (*a
 	})
 }
 
+// SaveWithMetadata saves data under name in a's session with customMetadata.
+func (a *Artifacts) SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	return a.Service.Save(ctx, &artifact.SaveRequest{
+		AppName:        a.AppName,
+		UserID:         a.UserID,
+		SessionID:      a.SessionID,
+		FileName:       name,
+		Part:           data,
+		CustomMetadata: customMetadata,
+	})
+}
+
 func (a *Artifacts) Load(ctx context.Context, name string) (*artifact.LoadResponse, error) {
 	return a.Service.Load(ctx, &artifact.LoadRequest{
 		AppName:   a.AppName,
