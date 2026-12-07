@@ -710,6 +710,50 @@ func TestInstrumentGenerateContent_Panic(t *testing.T) {
 	}
 }
 
+// A panic in the caller's code while it handles a chunk keeps propagating, but
+// the model answered, so neither the span nor the metrics record an error.
+func TestInstrumentGenerateContent_CallerPanic(t *testing.T) {
+	t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+	spans := setupTestTracer(t)
+	reader := setupTestMeter(t)
+	params := GenerateContentParams{ModelName: "m", Backend: genai.BackendGeminiAPI, Request: &model.LLMRequest{}, Stream: true}
+	call := func(context.Context) iter.Seq2[*model.LLMResponse, error] {
+		return func(yield func(*model.LLMResponse, error) bool) {
+			_ = yield(&model.LLMResponse{Partial: true, Content: genai.NewContentFromText("a", genai.RoleModel)}, nil) &&
+				yield(&model.LLMResponse{FinishReason: genai.FinishReasonStop}, nil)
+		}
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r != "caller bug" {
+				t.Errorf("recovered %v, want the caller's panic", r)
+			}
+		}()
+		for range InstrumentGenerateContent(t.Context(), params, func(r *model.LLMResponse) (*model.LLMResponse, string) { return r, "" }, call) { //nolint:errcheck // the caller panics
+			panic("caller bug")
+		}
+	}()
+
+	got := spans.GetSpans()
+	if len(got) != 1 {
+		t.Fatalf("got %d ended spans, want 1", len(got))
+	}
+	if got[0].Status.Code != codes.Unset {
+		t.Errorf("span status = %v, want %v", got[0].Status.Code, codes.Unset)
+	}
+	if v, ok := attributesToMap(got[0].Attributes)[semconv.ErrorTypeKey]; ok {
+		t.Errorf("span error.type = %q, want none", v)
+	}
+	for name, points := range collectMetrics(t, reader) {
+		for _, p := range points {
+			if v, ok := p.Attrs[semconv.ErrorTypeKey]; ok {
+				t.Errorf("%s error.type = %q, want none", name, v)
+			}
+		}
+	}
+}
+
 // A panic after the span ended keeps propagating, but the call had already
 // finished, so neither the span nor the metrics record an error.
 func TestInstrumentGenerateContent_PanicAfterSpanEnded(t *testing.T) {

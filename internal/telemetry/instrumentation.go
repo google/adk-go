@@ -112,14 +112,15 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 		// The metrics count responses that arrive after the span ended, such
 		// as an aggregate carrying usage, so they wait for the whole call.
 		defer func() {
-			if !completed && !c.ended {
+			// A panic or runtime.Goexit skips setting completed. Only one
+			// raised by the model counts as a failed call, not one raised by
+			// the caller while it handled a response.
+			if !completed && !c.inYield && !c.ended {
 				c.reportError(errInferencePanicked)
 			}
 			c.end(ctx)
 			c.metrics.record(ctx, c.duration)
 		}()
-		// Any return from relay is a normal end, so only a panic skips
-		// setting completed.
 		c.relay(ctx, call, yield)
 		completed = true
 	}
@@ -138,6 +139,8 @@ type generateContentCall[T any] struct {
 	result        generateContentResult
 	duration      time.Duration
 	ended         bool
+	// inYield reports that the caller is handling a response.
+	inYield bool
 }
 
 // end records the result on the span and its event and ends the span. Only
@@ -170,6 +173,13 @@ func (c *generateContentCall[T]) reportError(err error) {
 // relay passes the model's responses to yield and ends the span when the call
 // is over. It returns when the model is done or yield asks to stop.
 func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Context) iter.Seq2[T, error], yield func(T, error) bool) {
+	callerYield := yield
+	yield = func(v T, err error) bool {
+		c.inYield = true
+		more := callerYield(v, err)
+		c.inYield = false
+		return more
+	}
 	legacy := useLegacySchema()
 	for v, err := range call(ctx) {
 		resp, eventID := c.response(v)
@@ -207,8 +217,8 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 	}
 }
 
-// errInferencePanicked stands for a panic that unwound a model call while its
-// span was open.
+// errInferencePanicked stands for a panic or runtime.Goexit in the model that
+// unwound a model call while its span was open.
 var errInferencePanicked = errors.New("model call panicked")
 
 // notCanceledError is the error the inference span, its event and its metrics
