@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -105,7 +106,8 @@ func record(t *testing.T, tc testcasedata.Case) *telemetrytest.Digest {
 		t.Fatalf("run error = %v, want error: %t", err, tc.Scenario.WantErr())
 	}
 
-	d, err := telemetrytest.BuildDigest(spanExp.GetSpans(), logExp.Records())
+	var metrics metricdata.ResourceMetrics
+	d, err := telemetrytest.BuildDigest(spanExp.GetSpans(), logExp.Records(), metrics)
 	if err != nil {
 		t.Fatalf("build digest: %v", err)
 	}

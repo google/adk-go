@@ -131,7 +131,7 @@ func TestBuildTransport(t *testing.T) {
 			},
 			check: func(t *testing.T, tr mcp.Transport) {
 				st := mustStreamable(t, tr)
-				at, ok := st.HTTPClient.Transport.(*auth.Transport)
+				at, ok := st.HTTPClient.Transport.(*statusTransport).base.(*auth.Transport)
 				if !ok {
 					t.Fatalf("HTTPClient.Transport = %T, want *auth.Transport", st.HTTPClient.Transport)
 				}
@@ -165,7 +165,7 @@ func TestBuildTransport(t *testing.T) {
 				if st.HTTPClient == nil {
 					t.Fatal("HTTPClient = nil, want a client carrying the tracking transport")
 				}
-				if _, ok := st.HTTPClient.Transport.(*trackingTransport); !ok {
+				if _, ok := st.HTTPClient.Transport.(*statusTransport).base.(*trackingTransport); !ok {
 					t.Errorf("HTTPClient.Transport = %T, want *trackingTransport", st.HTTPClient.Transport)
 				}
 			},
@@ -267,7 +267,7 @@ func wantsAuthTransport(t *testing.T, c *http.Client) {
 	if c == nil {
 		t.Fatal("HTTPClient = nil, want a client carrying the auth transport")
 	}
-	if _, ok := c.Transport.(*auth.Transport); !ok {
+	if _, ok := c.Transport.(*statusTransport).base.(*auth.Transport); !ok {
 		t.Errorf("HTTPClient.Transport = %T, want *auth.Transport", c.Transport)
 	}
 }

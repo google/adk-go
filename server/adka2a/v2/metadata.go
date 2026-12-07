@@ -62,10 +62,14 @@ type invocationMeta struct {
 func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.ExecutorContext) invocationMeta {
 	userID, sessionID := "A2A_USER_"+reqCtx.ContextID, reqCtx.ContextID
 
-	// a2a sdk attaches authn info to the call context, use it when provided
+	// The user ID scopes the session, user-prefixed state, artifacts and memory,
+	// so it comes only from a caller the server authenticated. A name on an
+	// unauthenticated user is a claim the caller made, not one the server
+	// checked, so such a request runs as the anonymous user for its context, as
+	// adk-python and adk-js do.
 	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		if callCtx.User != nil && callCtx.User.Name != "" {
-			userID = callCtx.User.Name
+		if u := callCtx.User; u != nil && u.Authenticated && u.Name != "" {
+			userID = u.Name
 		}
 	}
 
