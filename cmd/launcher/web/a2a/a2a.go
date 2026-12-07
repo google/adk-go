@@ -174,18 +174,16 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 }
 
 // parseFileURIPrefixes turns the -a2a_file_uri_prefixes value into a policy,
-// or nil (the default policy) when it lists no prefix. An empty entry in a
-// list that has prefixes is an error, so the position an error names is the
-// entry's position in the flag value.
+// or nil (the default policy) when the value is empty or only spaces. An
+// empty entry is an error, also in a value that is only commas, and the
+// position an error names is the entry's position in the flag value.
 func parseFileURIPrefixes(flagValue string) (*fileuri.Policy, error) {
+	if strings.TrimSpace(flagValue) == "" {
+		return nil, nil
+	}
 	prefixes := strings.Split(flagValue, ",")
-	blank := true
 	for i, prefix := range prefixes {
 		prefixes[i] = strings.TrimSpace(prefix)
-		blank = blank && prefixes[i] == ""
-	}
-	if blank {
-		return nil, nil
 	}
 	policy, err := fileuri.AllowPrefixes(prefixes...)
 	if err != nil {

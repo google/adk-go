@@ -33,10 +33,15 @@ import (
 )
 
 func TestParseFileURIPrefixes(t *testing.T) {
-	for _, value := range []string{"", " ", ",", " , "} {
+	for _, value := range []string{"", " ", "\t"} {
 		policy, err := parseFileURIPrefixes(value)
 		if err != nil || policy != nil {
 			t.Errorf("parseFileURIPrefixes(%q) = %v, %v, want nil, nil", value, policy, err)
+		}
+	}
+	for _, value := range []string{",", " , ", ",,"} {
+		if _, err := parseFileURIPrefixes(value); err == nil || !strings.Contains(err.Error(), "a2a_file_uri_prefixes") {
+			t.Errorf("parseFileURIPrefixes(%q) error = %v, want one naming the flag", value, err)
 		}
 	}
 
