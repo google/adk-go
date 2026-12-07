@@ -58,9 +58,13 @@ var FilesAPIName = regexp.MustCompile(`^files/[a-z0-9-]{1,64}$`)
 
 // Filter returns part, or a copy of it with each file admit rejects replaced:
 // file data becomes the placeholder text, and a file in a function response
-// is dropped from it. part itself is never modified. denied, if not nil, is
-// called with the URI of each file admit rejects.
+// is dropped from it. part itself is never modified. A nil admit rejects
+// every file. denied, if not nil, is called with the URI of each file admit
+// rejects.
 func Filter(part *genai.Part, admit func(Request) bool, denied func(uri string)) *genai.Part {
+	if admit == nil {
+		admit = func(Request) bool { return false }
+	}
 	if part == nil || (part.FileData == nil && (part.FunctionResponse == nil || len(part.FunctionResponse.Parts) == 0)) {
 		return part
 	}
@@ -68,7 +72,7 @@ func Filter(part *genai.Part, admit func(Request) bool, denied func(uri string))
 		if denied != nil {
 			denied(fd.FileURI)
 		}
-		return Placeholder(fd.DisplayName, fd.MIMEType)
+		return placeholder(fd.DisplayName, fd.MIMEType)
 	}
 	fr := part.FunctionResponse
 	if fr == nil || len(fr.Parts) == 0 {
@@ -105,16 +109,16 @@ func Filter(part *genai.Part, admit func(Request) bool, denied func(uri string))
 // event on the span in ctx, if there is one. Both carry the URI's scheme
 // class, never the URI.
 func ReportDenied(ctx context.Context, uri string) {
-	scheme := SchemeClass(uri)
+	scheme := schemeClass(uri)
 	if Warn != nil {
 		Warn(ctx, scheme)
 	}
 	trace.SpanFromContext(ctx).AddEvent(DeniedEvent, trace.WithAttributes(attribute.String("uri_scheme", scheme)))
 }
 
-// SchemeClass names a URI's scheme for telemetry without revealing the URI:
+// schemeClass names a URI's scheme for telemetry without revealing the URI:
 // gs, http, https, files_api or other.
-func SchemeClass(uri string) string {
+func schemeClass(uri string) string {
 	if FilesAPIName.MatchString(uri) {
 		return "files_api"
 	}
@@ -128,9 +132,9 @@ func SchemeClass(uri string) string {
 	return "other"
 }
 
-// Placeholder is the text part that replaces a denied file part. It matches
+// placeholder is the text part that replaces a denied file part. It matches
 // ADK Java's, so agents written in either see the same text.
-func Placeholder(name, mimeType string) *genai.Part {
+func placeholder(name, mimeType string) *genai.Part {
 	return genai.NewPartFromText(fmt.Sprintf(`[A2A file reference not loaded: name="%s", mime="%s"]`,
 		sanitizePlaceholderValue(name), sanitizePlaceholderValue(mimeType)))
 }
