@@ -412,6 +412,7 @@ func TestCallToolDoesNotReplayAfterConnectionFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Failed to create MCP tool set: %v", err)
 			}
+			t.Cleanup(func() { _ = ts.(io.Closer).Close() })
 
 			invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 			toolCtx := agent.NewToolContext(invCtx, "", nil, nil)
@@ -467,6 +468,7 @@ func TestCallToolDoesNotReplayServerConnectionError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create MCP tool set: %v", err)
 	}
+	t.Cleanup(func() { _ = ts.(io.Closer).Close() })
 
 	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 	tools, err := ts.Tools(icontext.NewReadonlyContext(invCtx))
