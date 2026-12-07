@@ -91,8 +91,9 @@ func init() {
 // Storage object names keep them literally, as long as they are not control or
 // invisible formatting characters), a control character, a backslash, one of
 // the characters "<>^`{|}, a literal "%" that does not start an escape, or a
-// dot segment, also when an encoded "/", ";", "?" or "#" delimits it or an
-// encoded space pads it. In its path, it denies an encoded dot, backslash,
+// dot segment, also when an encoded "/", ";", "?" or "#" delimits it or
+// spaces pad it (plain, no-break or ideographic, literal or encoded). In its
+// path, it denies an encoded dot, backslash,
 // percent sign or control character, an encoded "/" on a scheme other than
 // http and https, escapes that do not decode to UTF-8, and, except on gs://
 // URIs, characters whose Unicode compatibility form is made only of dots,
@@ -359,7 +360,10 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	// segment, so ".." padded with spaces is a dot segment as well.
 	for seg := range strings.SplitSeq(encodedDelimiters.Replace(path), "/") {
 		head, _, _ := strings.Cut(seg, ";")
-		if head = strings.Trim(head, " "); head == "." || head == ".." {
+		if decoded, err := url.PathUnescape(head); err == nil {
+			head = decoded
+		}
+		if head = strings.Trim(head, segmentPadding); head == "." || head == ".." {
 			return nil, "", 0, false
 		}
 	}
@@ -381,11 +385,15 @@ const pathLookalikes = "\u2024\u2025\u2026\uFE19\uFE30\uFE52\uFF0E\uFF0F\uFE68\u
 	"\u2047\uFE16\uFE56\uFF1F\uFE5F\uFF03"
 
 // encodedDelimiters prepares a path for the dot-segment check: it turns the
-// escapes of "/", "?" and "#" into segment breaks, decodes the escapes of ";"
-// and of a space.
+// escapes of "/", "?" and "#" into segment breaks, and decodes the escape of
+// ";".
 var encodedDelimiters = strings.NewReplacer(
 	"%2F", "/", "%2f", "/", "%3F", "/", "%3f", "/", "%23", "/",
-	"%3B", ";", "%3b", ";", "%20", " ")
+	"%3B", ";", "%3b", ";")
+
+// segmentPadding holds the spaces the dot-segment check trims from a decoded
+// segment: plain, no-break (U+00A0) and ideographic (U+3000).
+const segmentPadding = " \u00a0\u3000"
 
 func isDigits(s string) bool {
 	for _, r := range s {

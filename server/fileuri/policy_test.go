@@ -141,6 +141,11 @@ var neverSafe = []string{
 	"https://example.com/pub/a/..%3F/b",
 	"https://example.com/pub/.%23/b",
 	"s3://bucket/x/..%3F/a.pdf",
+	"https://example.com/pub/..%C2%A0",
+	"https://example.com/pub/..%c2%a0/a.pdf",
+	"https://example.com/pub/%C2%A0..",
+	"https://example.com/pub/..%E3%80%80",
+	"https://example.com/pub/%E3%80%80.%20/a.pdf",
 	"https://ex%25ample.com/a.pdf",
 	"//example.com/a.pdf",
 	"ws://127.0.0.1/x",
@@ -286,6 +291,9 @@ func TestAllowAll(t *testing.T) {
 		"https://example.com/a%23b.pdf",
 		"https://example.com/my%20..notes.pdf",
 		"https://example.com/..a%3F/b.pdf",
+		"https://example.com/a%C2%A0b.pdf",
+		"https://example.com/my%C2%A0..notes.pdf",
+		"https://example.com/%E3%80%80a.pdf",
 		"gs://123456789/a.pdf",
 		"gs://bucket/app/u/s/my report.pdf/0",
 		"gs://bucket/app/u/s/résumé.txt/0",
@@ -322,6 +330,7 @@ func TestAllowPrefixes(t *testing.T) {
 		"s3://bucket/x/a.pdf",
 		"https://files.example.com/public/a%3Fb.pdf",
 		"https://files.example.com/public/a%23b%20c.pdf",
+		"https://files.example.com/public/a%C2%A0b.pdf",
 	} {
 		if !admitted(t, policy, uri) {
 			t.Errorf("prefix policy denied %q, want admitted", uri)
@@ -345,6 +354,8 @@ func TestAllowPrefixes(t *testing.T) {
 		"https://files.example.com/public/..%20",
 		"https://files.example.com/public/%20..",
 		"https://files.example.com/public/a/..%3F/b",
+		"https://files.example.com/public/..%C2%A0",
+		"https://files.example.com/public/..%E3%80%80/x.pdf",
 		"https://files.example.com.evil.com/public/a.pdf",
 		"https://evil.com/files.example.com/public/a.pdf",
 		"https://files.example.com:8443/public/a.pdf",
