@@ -1940,6 +1940,12 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mcptoolset.New() error = %v", err)
 			}
+			// Close drains asynchronous session evictions before these flags
+			// can be reset for the next subtest.
+			defer func() {
+				redirectAfterDrop.Store(false)
+				redirectPosts.Store(false)
+			}()
 			defer func() { _ = ts.(io.Closer).Close() }()
 			inv := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 			tools, err := ts.Tools(icontext.NewReadonlyContext(inv))
@@ -1953,10 +1959,8 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 				// Eviction closes the old session asynchronously. Keep POST
 				// redirects enabled when that close reaches the DELETE handler.
 				redirectAfterDrop.Store(true)
-				defer redirectAfterDrop.Store(false)
 			}
 			redirectPosts.Store(true)
-			defer redirectPosts.Store(false)
 			if tc.callTool {
 				_, err = tools[0].(toolinternal.FunctionTool).Run(agent.NewToolContext(inv, "", nil, nil), map[string]any{})
 			} else {
@@ -1972,6 +1976,9 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 				t.Error("operation error carries the Location's query string")
 			}
 		})
+		if redirectAfterDrop.Load() || redirectPosts.Load() {
+			t.Errorf("%s left redirect flags set after cleanup", tc.name)
+		}
 	}
 
 	for _, callTool := range []bool{false, true} {
@@ -1984,6 +1991,10 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 			if err != nil {
 				t.Fatalf("mcptoolset.New() error = %v", err)
 			}
+			defer func() {
+				redirectAfterDrop.Store(false)
+				redirectPosts.Store(false)
+			}()
 			defer func() { _ = ts.(io.Closer).Close() }()
 			inv := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 			tools, err := ts.Tools(icontext.NewReadonlyContext(inv))
@@ -1991,10 +2002,6 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 				t.Fatalf("Tools() error = %v", err)
 			}
 			redirectAfterDrop.Store(true)
-			defer func() {
-				redirectAfterDrop.Store(false)
-				redirectPosts.Store(false)
-			}()
 			dropPosts.Store(true)
 			if callTool {
 				_, err = tools[0].(toolinternal.FunctionTool).Run(agent.NewToolContext(inv, "", nil, nil), map[string]any{})
