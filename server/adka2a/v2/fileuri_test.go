@@ -31,6 +31,7 @@ import (
 
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
@@ -179,6 +180,38 @@ func TestFileURIPolicy_DeniedFunctionResponseFileIsReported(t *testing.T) {
 	if diff := cmp.Diff([]string{fileuriinternal.DeniedEvent + " uri_scheme=gs"}, events); diff != "" {
 		t.Errorf("span events (-want +got):\n%s", diff)
 	}
+}
+
+func TestExecutor_DefaultPolicyReportsDenial(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
+	var buf bytes.Buffer
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	telemetry.OverrideTracerForTesting(t, tp)
+	ctx, span := tp.Tracer("test").Start(log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
+
+	executeOnce(t, ctx, ExecutorConfig{}, a2a.NewFileURLPart("gs://secret-bucket/a.pdf", "application/pdf"))
+	span.End()
+
+	if log := buf.String(); strings.Count(log, "level=WARN") != 1 || !strings.Contains(log, "uri_scheme=gs") || strings.Contains(log, "secret") {
+		t.Errorf("log = %q, want one WARN with uri_scheme=gs and no URI", log)
+	}
+	if got := deniedEvents(recorder); got != 1 {
+		t.Errorf("%s span events = %d, want 1", fileuriinternal.DeniedEvent, got)
+	}
+}
+
+// deniedEvents counts the denial events on every span recorder saw end.
+func deniedEvents(recorder *tracetest.SpanRecorder) int {
+	n := 0
+	for _, s := range recorder.Ended() {
+		for _, ev := range s.Events() {
+			if ev.Name == fileuriinternal.DeniedEvent {
+				n++
+			}
+		}
+	}
+	return n
 }
 
 func TestToGenAIParts_DefaultPolicy(t *testing.T) {

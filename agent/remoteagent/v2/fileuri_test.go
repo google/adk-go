@@ -15,21 +15,28 @@
 package remoteagent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
@@ -581,5 +588,33 @@ func TestCheckFileURIs_LeavesConverterPartsUnchanged(t *testing.T) {
 	}
 	if got := event.Content.Parts[1]; got.FileData != nil || got.Text != deniedPNG {
 		t.Errorf("event part = %+v, want the placeholder", got)
+	}
+}
+
+func TestRemoteAgent_DefaultPolicyReportsDenial(t *testing.T) {
+	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	var buf bytes.Buffer
+	recorder := tracetest.NewSpanRecorder()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+	ctx := log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil)))
+
+	emitted, _, _ := remoteFilePartsContext(t, ctx, A2AConfig{}, peerEventKinds["message"]("gs://secret-bucket/a.png"), "")
+
+	if diff := cmp.Diff([]string{deniedPNG}, emitted); diff != "" {
+		t.Errorf("remote agent events (-want +got):\n%s", diff)
+	}
+	if log := buf.String(); strings.Count(log, "level=WARN") != 1 || !strings.Contains(log, "uri_scheme=gs") || strings.Contains(log, "secret") {
+		t.Errorf("log = %q, want one WARN with uri_scheme=gs and no URI", log)
+	}
+	events := 0
+	for _, s := range recorder.Ended() {
+		for _, ev := range s.Events() {
+			if ev.Name == fileuriinternal.DeniedEvent {
+				events++
+			}
+		}
+	}
+	if events != 1 {
+		t.Errorf("%s span events = %d, want 1", fileuriinternal.DeniedEvent, events)
 	}
 }
