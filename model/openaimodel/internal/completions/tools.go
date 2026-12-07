@@ -63,13 +63,7 @@ func convertFunctionDeclaration(fn *genai.FunctionDeclaration) (*openai.ChatComp
 		return nil, err
 	}
 	if paramsMap == nil && fn.ParametersJsonSchema != nil {
-		// A genai schema uses upper-case type names, unlike raw JSON Schema.
-		// Preserve explicit JSON Schema as written, but normalize genai types.
-		if schema, ok := fn.ParametersJsonSchema.(*genai.Schema); ok {
-			paramsMap, err = shared.SchemaToMap(schema)
-		} else {
-			paramsMap, err = shared.NormalizeSchema(fn.ParametersJsonSchema)
-		}
+		paramsMap, err = shared.NormalizeToolSchema(fn.ParametersJsonSchema)
 		if err != nil {
 			return nil, err
 		}

@@ -38,6 +38,7 @@
                 }
               ],
               "gen_ai.operation.name": "generate_content",
+              "gen_ai.provider.name": "gcp.gemini",
               "gen_ai.request.model": "mock",
               "gen_ai.response.finish_reasons": [
                 "error"
@@ -70,6 +71,7 @@
                     }
                   ],
                   "gen_ai.operation.name": "generate_content",
+                  "gen_ai.provider.name": "gcp.gemini",
                   "gen_ai.request.model": "mock",
                   "gen_ai.response.finish_reasons": [
                     "error"
@@ -89,5 +91,6 @@
       }
     ],
     "logs": []
-  }
+  },
+  "metric_points": {}
 }

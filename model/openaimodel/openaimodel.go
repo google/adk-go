@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -61,13 +62,13 @@ type ClientConfig struct {
 	// UseOutputSchemaTool makes agents send their OutputSchema (including a
 	// typed workflow node's output schema) as a set_model_response function
 	// tool instead of a native response format. Enable it for endpoints that
-	// support function calling but cannot use native structured output, either
-	// alone or together with tools. The zero value keeps native output.
-	// Unlike API-enforced strict structured output, this tool is sent without
-	// strict mode on either OpenAI API; set_model_response validates returned
-	// arguments after generation, and an invalid response can require another
-	// model call. Wrappers must forward UseOutputSchemaTool() to preserve this
-	// preference; otherwise the agent may fall back to native response_format.
+	// support function calling but cannot use native structured output. The
+	// zero value keeps native output.
+	//
+	// The fallback requires an object-shaped schema and does not support
+	// OutputArtifact. Neither API enforces the schema during generation:
+	// set_model_response validates arguments afterward, and invalid arguments
+	// can prevent the agent from producing a valid structured result.
 	// Task-mode agents continue to use finish_task. Direct GenerateContent
 	// calls and schemas explicitly set in GenerateContentConfig are unchanged.
 	UseOutputSchemaTool bool
@@ -108,23 +109,28 @@ func NewModel(_ context.Context, modelName string, cfg *ClientConfig) (model.LLM
 	}
 	opts = append(opts, cfg.Options...)
 	client := openai.NewClient(opts...)
-	var llm model.LLM
+	// openai-go applies OPENAI_BASE_URL whenever it is set, even to "", and an
+	// option may change the base URL without a way to inspect it.
+	_, envBaseURL := os.LookupEnv("OPENAI_BASE_URL")
+	openAIEndpoint := cfg.BaseURL == "" && !envBaseURL && len(cfg.Options) == 0
+	caps := model.Capabilities{
+		AcceptsOutputSchemaAndTools: !cfg.UseOutputSchemaTool,
+		NoNativeOutputSchema:        cfg.UseOutputSchemaTool,
+	}
 	switch cfg.API {
 	case "", APIResponses:
-		llm = responses.New(&client, modelName)
+		m := responses.New(&client, modelName, caps)
+		if openAIEndpoint {
+			return responses.OpenAIModel{Model: m}, nil
+		}
+		return m, nil
 	case APIChatCompletions:
-		llm = completions.New(&client, modelName)
+		m := completions.New(&client, modelName, caps)
+		if openAIEndpoint {
+			return completions.OpenAIModel{Model: m}, nil
+		}
+		return m, nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedAPI, cfg.API)
 	}
-	if cfg.UseOutputSchemaTool {
-		return &outputSchemaToolModel{LLM: llm}, nil
-	}
-	return llm, nil
 }
-
-type outputSchemaToolModel struct {
-	model.LLM
-}
-
-func (*outputSchemaToolModel) UseOutputSchemaTool() bool { return true }

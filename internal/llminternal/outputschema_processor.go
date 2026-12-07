@@ -18,11 +18,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"strings"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -48,12 +48,12 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		}
 
 		state := llmAgent.internal()
-		// Check if we need the processor in the first place.
-		if !needOutputSchemaProcessor(state) {
+		schema := outputSchemaFor(ctx, state)
+		if schema == nil || !needOutputSchemaProcessor(state) {
 			return
 		}
-		schema := outputSchemaFor(ctx, state)
-		if schema == nil {
+		if state.Model.Capabilities().NoNativeOutputSchema && !strings.EqualFold(string(schema.Type), string(genai.TypeObject)) {
+			yield(nil, fmt.Errorf("set_model_response requires an object output schema for model %q; got type %q", state.Model.Name(), schema.Type))
 			return
 		}
 
@@ -109,6 +109,12 @@ func retrieveStructuredModelResponse(ev *session.Event) (string, error) {
 	return "", nil
 }
 
+// NeedsOutputSchemaProcessor reports whether state requires set_model_response
+// instead of a native OutputSchema.
+func NeedsOutputSchemaProcessor(state *State) bool {
+	return state != nil && state.OutputSchema != nil && needOutputSchemaProcessor(state)
+}
+
 func needOutputSchemaProcessor(state *State) bool {
 	if state == nil || state.Model == nil {
 		return false
@@ -119,13 +125,14 @@ func needOutputSchemaProcessor(state *State) bool {
 	if state.Mode == ModeTask {
 		return false
 	}
+	caps := state.Model.Capabilities()
 	// Unlike Python's combo-only capability, this opt-in also covers endpoints
 	// without native structured output when no other tools are configured.
-	if m, ok := state.Model.(model.OutputSchemaTool); ok && m.UseOutputSchemaTool() {
+	if caps.NoNativeOutputSchema {
 		return true
 	}
 	hasTools := len(state.Tools) > 0 || len(state.Toolsets) > 0
-	return hasTools && googlellm.NeedsOutputSchemaProcessor(state.Model)
+	return hasTools && !caps.AcceptsOutputSchemaAndTools
 }
 
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.

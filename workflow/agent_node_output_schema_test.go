@@ -68,6 +68,8 @@ type requestRecorder struct {
 func (r *requestRecorder) Name() string                       { return r.name }
 func (r *requestRecorder) GetGoogleLLMVariant() genai.Backend { return r.backend }
 
+func (*requestRecorder) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (r *requestRecorder) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	r.reqs = append(r.reqs, req)
 	text := r.reply
@@ -533,6 +535,8 @@ type statelessLLM struct{}
 
 func (statelessLLM) Name() string { return "stateless" }
 
+func (statelessLLM) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (statelessLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		yield(&model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: `{"city":"Paris","temp":20}`}}}}, nil)
@@ -769,7 +773,9 @@ func TestAgentNode_SetModelResponseWithoutArgs(t *testing.T) {
 // name, including when the agent has no other tools.
 type schemaToolOptInModel struct{ model.LLM }
 
-func (*schemaToolOptInModel) UseOutputSchemaTool() bool { return true }
+func (*schemaToolOptInModel) Capabilities() model.Capabilities {
+	return model.Capabilities{NoNativeOutputSchema: true}
+}
 
 func TestAgentNode_OutputSchemaToolOptIn(t *testing.T) {
 	for _, withTools := range []bool{false, true} {

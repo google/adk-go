@@ -18,8 +18,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -27,6 +30,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -52,7 +56,7 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 
 	handler := func(ctx agent.Context, args Args) iter.Seq2[string, error] {
 		return func(yield func(string, error) bool) {
-			for i := 0; i < args.Count; i++ {
+			for i := range args.Count {
 				if !yield(fmt.Sprintf("chunk %d", i), nil) {
 					return
 				}
@@ -222,6 +226,155 @@ func TestHandleFunctionCalls_StreamingToolErrors(t *testing.T) {
 				t.Errorf("FunctionResponse error = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// customStreamTool is a streaming tool that is not built with
+// functiontool.NewStreaming, so nothing recovers its panic before the flow.
+type customStreamTool struct {
+	stream iter.Seq2[string, error]
+}
+
+func (customStreamTool) Name() string                            { return "custom_stream" }
+func (customStreamTool) Description() string                     { return "custom stream" }
+func (customStreamTool) IsLongRunning() bool                     { return false }
+func (customStreamTool) Declaration() *genai.FunctionDeclaration { return nil }
+
+func (c customStreamTool) RunStream(agent.Context, any) iter.Seq2[string, error] {
+	return c.stream
+}
+
+func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
+	toolsDict := map[string]tool.Tool{"custom_stream": customStreamTool{
+		stream: func(func(string, error) bool) { _ = any(12345.0).(string) },
+	}}
+	resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "custom_stream", Args: map[string]any{}},
+	}}}}
+	newInvCtx := func(t *testing.T) agent.InvocationContext {
+		return icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+	}
+
+	t.Run("non-live", func(t *testing.T) {
+		mergedEvent, err := (&Flow{}).handleFunctionCalls(newInvCtx(t), toolsDict, resp, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "Invoking `custom_stream()` failed with an internal error."
+		if got := mergedEvent.LLMResponse.Content.Parts[0].FunctionResponse.Response["error"]; got != want {
+			t.Errorf("FunctionResponse error = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("live", func(t *testing.T) {
+		liveSess := newLiveSessionImpl()
+		liveSess.activeTools = make(map[string][]activeTask)
+		if _, err := (&Flow{}).handleFunctionCalls(newInvCtx(t), toolsDict, resp, nil, liveSess); err != nil {
+			t.Fatal(err)
+		}
+		// Wait for the goroutine that runs the tool to finish. An unrecovered
+		// panic in it ends the test process.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			liveSess.mu.Lock()
+			running := len(liveSess.activeTools["custom_stream"])
+			liveSess.mu.Unlock()
+			if running == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the streaming tool is still registered after it panicked")
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+}
+
+// A panic in the loop that reads the stream is the reader's own, so it is not
+// turned into a tool error.
+func TestRecoverStreamPanicPropagatesConsumerPanic(t *testing.T) {
+	streamTool := customStreamTool{
+		stream: func(yield func(string, error) bool) { yield("chunk", nil) },
+	}
+	original := errors.New("consumer panic")
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		for range recoverStreamPanic(streamTool, nil, nil) { //nolint:errcheck // the body panics on the first chunk; the test asserts the recovered value
+			panic(original)
+		}
+	}()
+	if got != original {
+		t.Errorf("recovered panic has type %T, want the original consumer panic value", got)
+	}
+}
+
+// A consumer that stops reading stops the stream it reads.
+func TestRecoverStreamPanicStopsStreamWhenConsumerStops(t *testing.T) {
+	var stopped bool
+	streamTool := customStreamTool{
+		stream: func(yield func(string, error) bool) { stopped = !yield("first", nil) },
+	}
+	for range recoverStreamPanic(streamTool, nil, nil) { //nolint:errcheck // the consumer stops at the first chunk; the test asserts that the stream is told
+		break
+	}
+	if !stopped {
+		t.Error("the stream was not told that its consumer stopped")
+	}
+}
+
+// A panic after the stream has yielded is recovered like one before it.
+func TestRecoverStreamPanicRecoversPanicAfterAYield(t *testing.T) {
+	streamTool := customStreamTool{
+		stream: func(yield func(string, error) bool) {
+			if !yield("chunk", nil) {
+				return
+			}
+			panic("boom")
+		},
+	}
+	var chunks int
+	var errs []error
+	for _, err := range recoverStreamPanic(streamTool, nil, nil) {
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		chunks++
+	}
+	if chunks != 1 || len(errs) != 1 {
+		t.Fatalf("stream yielded %d chunks and %d errors, want one chunk and one error", chunks, len(errs))
+	}
+	if _, ok := errs[0].(*toolinternal.PanicError); !ok {
+		t.Errorf("stream yielded an error of type %T, want *toolinternal.PanicError", errs[0])
+	}
+	if text := errs[0].Error(); !strings.HasPrefix(text, `panic in tool "custom_stream": boom`) || !strings.Contains(text, "\nstack: ") || !strings.Contains(text, "runtime/debug.Stack") {
+		t.Error("the stream error does not carry the tool name, the panic value and the stack")
+	}
+}
+
+// A panic the stream raises after its consumer stopped cannot be yielded, so it
+// propagates, as it does for a streaming function tool.
+func TestRecoverStreamPanicPropagatesCleanupPanicAfterStop(t *testing.T) {
+	original := errors.New("cleanup panic")
+	streamTool := customStreamTool{
+		stream: func(yield func(string, error) bool) {
+			defer func() { panic(original) }()
+			yield("chunk", nil)
+		},
+	}
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		for range recoverStreamPanic(streamTool, nil, nil) { //nolint:errcheck // the consumer stops at the first chunk; the test asserts the recovered value
+			break
+		}
+	}()
+	if got != original {
+		t.Errorf("recovered panic has type %T, want the original cleanup panic value", got)
 	}
 }
 
@@ -460,6 +613,89 @@ func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *
 	}
 }
 
+// A live stream runs after handleFunctionCalls returns, so it gets its own
+// copy of the arguments. A before-tool callback that keeps args does not see
+// the tool's edits, and is not racing with them; an after-tool callback that
+// edits args does not change what the tool runs with.
+func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
+	invCtx := func(t *testing.T) agent.InvocationContext {
+		t.Helper()
+		return icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+	}
+
+	t.Run("a before-tool callback that keeps args", func(t *testing.T) {
+		sent := make(chan struct{}, 1)
+		liveSess := &mockLiveSession{sendFunc: func(agent.LiveRequest) error {
+			sent <- struct{}{}
+			return nil
+		}}
+		st := argEditingStreamTool{}
+		var kept map[string]any
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				kept = args
+				return nil, nil
+			},
+		}}
+		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
+		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
+
+		if _, err := flow.handleFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, nil, liveSess); err != nil {
+			t.Fatal(err)
+		}
+		// Read while the stream may still be running, as a plugin that
+		// records its args does; -race reports a shared map here.
+		got := kept["input_str"]
+
+		select {
+		case <-sent:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming tool sent no result")
+		}
+		if got != "original" || kept["input_str"] != "original" {
+			t.Errorf("kept args input_str = %v, then %v; want original", got, kept["input_str"])
+		}
+	})
+
+	t.Run("an after-tool callback that edits args", func(t *testing.T) {
+		st := &argsCapturingStreamTool{gotArgs: make(chan any, 1)}
+		flow := &Flow{
+			BeforeToolCallbacks: []BeforeToolCallback{
+				func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+					args["added"] = "by before-tool"
+					return nil, nil
+				},
+			},
+			AfterToolCallbacks: []AfterToolCallback{
+				func(_ agent.Context, _ tool.Tool, args, _ map[string]any, _ error) (map[string]any, error) {
+					args["secret"] = "[REDACTED]"
+					return nil, nil
+				},
+			},
+		}
+		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"secret": "s3cr3t"}}
+		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
+
+		if _, err := flow.handleFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, nil, &mockLiveSession{}); err != nil {
+			t.Fatal(err)
+		}
+
+		var got any
+		select {
+		case got = <-st.gotArgs:
+		case <-time.After(5 * time.Second):
+			t.Fatal("streaming tool did not run")
+		}
+		want := map[string]any{"secret": "s3cr3t", "added": "by before-tool"}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("streaming tool args mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
 // noRunTool is a tool that is neither a function tool nor a streaming one.
 type noRunTool struct{}
 
@@ -500,4 +736,400 @@ func TestHandleFunctionCalls_NoArgsReachOnToolErrorForNonFunctionTool(t *testing
 	if diff := cmp.Diff(map[string]any{}, gotArgs); diff != "" {
 		t.Errorf("on-tool-error args mismatch (-want +got):\n%s", diff)
 	}
+}
+
+// streamRecorder records the arguments a streaming tool ran with.
+type streamRecorder struct {
+	mu   sync.Mutex
+	runs []string
+}
+
+func (r *streamRecorder) record(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runs = append(r.runs, msg)
+}
+
+func (r *streamRecorder) calls() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.runs...)
+}
+
+// A streaming tool goes through the same callback pipeline as a plain function
+// tool: a before-tool callback can answer the call or rewrite its arguments,
+// and the outcome of the call reaches the on-tool-error and after-tool
+// callbacks.
+func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
+	type Args struct {
+		Msg string `json:"msg"`
+	}
+
+	// newStreamTool returns a streaming tool that records what it ran with and
+	// then yields its argument back, or fails with failWith.
+	newStreamTool := func(t *testing.T, failWith error) (tool.Tool, *streamRecorder) {
+		t.Helper()
+		rec := &streamRecorder{}
+		streamTool, err := functiontool.NewStreaming(functiontool.Config{
+			Name:        "test_stream",
+			Description: "streams chunks",
+		}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				rec.record(args.Msg)
+				if failWith != nil {
+					yield("", failWith)
+					return
+				}
+				yield(args.Msg, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return streamTool, rec
+	}
+
+	call := &model.LLMResponse{Content: &genai.Content{
+		Role: "model",
+		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+			ID:   "call_1",
+			Name: "test_stream",
+			Args: map[string]any{"msg": "sent"},
+		}}},
+	}}
+
+	// run calls the tool and returns the function response for the model.
+	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, liveSess agent.LiveSession) map[string]any {
+		t.Helper()
+		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+		event, err := flow.handleFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, nil, liveSess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event == nil {
+			t.Fatal("handleFunctionCalls returned no event")
+		}
+		if len(event.LLMResponse.Content.Parts) != 1 {
+			t.Fatalf("got %d parts, want 1", len(event.LLMResponse.Content.Parts))
+		}
+		part := event.LLMResponse.Content.Parts[0].FunctionResponse
+		if part == nil {
+			t.Fatal("event part is not a function response")
+		}
+		return part.Response
+	}
+
+	t.Run("before-tool callback answers instead of the tool", func(t *testing.T) {
+		streamTool, rec := newStreamTool(t, nil)
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+				return map[string]any{"denied": true}, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, nil)
+
+		if diff := cmp.Diff(map[string]any{"denied": true}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+		if runs := rec.calls(); len(runs) != 0 {
+			t.Errorf("tool ran %v, want it not to run", runs)
+		}
+	})
+
+	t.Run("before-tool callback fails the call", func(t *testing.T) {
+		streamTool, rec := newStreamTool(t, nil)
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+				return nil, errors.New("not allowed")
+			},
+		}}
+
+		got := run(t, flow, streamTool, nil)
+
+		if diff := cmp.Diff(map[string]any{"error": "not allowed"}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+		if runs := rec.calls(); len(runs) != 0 {
+			t.Errorf("tool ran %v, want it not to run", runs)
+		}
+	})
+
+	t.Run("before-tool callback rewrites the arguments", func(t *testing.T) {
+		streamTool, rec := newStreamTool(t, nil)
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				args["msg"] = "rewritten"
+				return nil, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, nil)
+
+		if diff := cmp.Diff(map[string]any{"result": "rewritten"}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"rewritten"}, rec.calls()); diff != "" {
+			t.Errorf("tool arguments mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("after-tool callback sees the result", func(t *testing.T) {
+		streamTool, _ := newStreamTool(t, nil)
+		var gotResult map[string]any
+		var gotErr error
+		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+			func(_ agent.Context, _ tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
+				gotResult, gotErr = result, err
+				return map[string]any{"wrapped": result["result"]}, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, nil)
+
+		if diff := cmp.Diff(map[string]any{"result": "sent"}, gotResult); diff != "" {
+			t.Errorf("after-tool result mismatch (-want +got):\n%s", diff)
+		}
+		if gotErr != nil {
+			t.Errorf("after-tool err = %v, want nil", gotErr)
+		}
+		if diff := cmp.Diff(map[string]any{"wrapped": "sent"}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("on-tool-error callback answers a failing stream", func(t *testing.T) {
+		streamTool, _ := newStreamTool(t, errors.New("order not found"))
+		var gotErr error
+		flow := &Flow{OnToolErrorCallbacks: []OnToolErrorCallback{
+			func(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+				gotErr = err
+				return map[string]any{"handled": true}, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, nil)
+
+		if gotErr == nil || gotErr.Error() != "order not found" {
+			t.Errorf("on-tool-error err = %v, want \"order not found\"", gotErr)
+		}
+		if diff := cmp.Diff(map[string]any{"handled": true}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("live mode: before-tool callback keeps the stream from starting", func(t *testing.T) {
+		streamTool, rec := newStreamTool(t, nil)
+		var sends atomic.Int64
+		sess := &mockLiveSession{sendFunc: func(agent.LiveRequest) error {
+			sends.Add(1)
+			return nil
+		}}
+		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
+			func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+				return map[string]any{"denied": true}, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, sess)
+
+		if diff := cmp.Diff(map[string]any{"denied": true}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+		if runs := rec.calls(); len(runs) != 0 {
+			t.Errorf("tool ran %v, want it not to run", runs)
+		}
+		if n := sends.Load(); n != 0 {
+			t.Errorf("live session received %d requests, want 0", n)
+		}
+	})
+
+	t.Run("live mode: after-tool callback sees the pending status", func(t *testing.T) {
+		streamTool, _ := newStreamTool(t, nil)
+		var sent sync.WaitGroup
+		sent.Add(1)
+		sess := &mockLiveSession{sendFunc: func(agent.LiveRequest) error {
+			sent.Done()
+			return nil
+		}}
+		var gotResult map[string]any
+		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+			func(_ agent.Context, _ tool.Tool, _, result map[string]any, _ error) (map[string]any, error) {
+				gotResult = result
+				return nil, nil
+			},
+		}}
+
+		got := run(t, flow, streamTool, sess)
+		sent.Wait()
+
+		want := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+		if diff := cmp.Diff(want, gotResult); diff != "" {
+			t.Errorf("after-tool result mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+// A live streaming tool is registered before the after-tool callbacks run, so
+// a stop_streaming call issued in the same batch can still find it, and it
+// does not start when one of those callbacks fails the call.
+func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
+	type Args struct {
+		Msg string `json:"msg"`
+	}
+
+	newLive := func(t *testing.T) *liveSessionImpl {
+		t.Helper()
+		sess := newLiveSessionImpl()
+		sess.activeTools = make(map[string][]activeTask)
+		// Close leaves inputCh open, so the drain exits on done.
+		t.Cleanup(func() { _ = sess.Close() })
+		go func() {
+			for {
+				select {
+				case <-sess.inputCh:
+				case <-sess.done:
+					return
+				}
+			}
+		}()
+		return sess
+	}
+
+	call := &model.LLMResponse{Content: &genai.Content{
+		Role: "model",
+		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+			ID:   "call_1",
+			Name: "test_stream",
+			Args: map[string]any{"msg": "sent"},
+		}}},
+	}}
+
+	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, sess *liveSessionImpl) map[string]any {
+		t.Helper()
+		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			InvocationID: "inv_1",
+			Agent:        &mockAgent{name: "agent_1"},
+		})
+		event, err := flow.handleFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, nil, sess)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return event.LLMResponse.Content.Parts[0].FunctionResponse.Response
+	}
+
+	t.Run("registered while the after-tool callbacks run", func(t *testing.T) {
+		streamTool, err := functiontool.NewStreaming(functiontool.Config{
+			Name:        "test_stream",
+			Description: "streams chunks",
+		}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) { yield(args.Msg, nil) }
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := newLive(t)
+		var registered bool
+		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+				sess.mu.Lock()
+				registered = len(sess.activeTools["test_stream"]) == 1
+				sess.mu.Unlock()
+				return nil, nil
+			},
+		}}
+
+		run(t, flow, streamTool, sess)
+
+		if !registered {
+			t.Error("streaming tool was not registered while the after-tool callback ran")
+		}
+	})
+
+	t.Run("stopped while the after-tool callbacks run, the stream does not start", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var ran atomic.Bool
+			streamTool, err := functiontool.NewStreaming(functiontool.Config{
+				Name:        "test_stream",
+				Description: "streams chunks",
+			}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
+				return func(yield func(string, error) bool) {
+					ran.Store(true)
+					yield(args.Msg, nil)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sess := newLive(t)
+			var stopped bool
+			flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+					// What a stop_streaming call from the same batch does when
+					// it runs while this callback is still running.
+					stopped = sess.CancelAllStreamingTools("test_stream")
+					return nil, nil
+				},
+			}}
+
+			run(t, flow, streamTool, sess)
+			synctest.Wait()
+
+			if !stopped {
+				t.Fatal("stop found no registered streaming tool")
+			}
+			if ran.Load() {
+				t.Error("streaming tool started after it was stopped")
+			}
+			sess.mu.Lock()
+			left := len(sess.activeTools["test_stream"])
+			sess.mu.Unlock()
+			if left != 0 {
+				t.Errorf("%d streaming tools still registered, want 0", left)
+			}
+		})
+	})
+
+	t.Run("after-tool callback failure keeps the stream from starting", func(t *testing.T) {
+		var ran atomic.Bool
+		streamTool, err := functiontool.NewStreaming(functiontool.Config{
+			Name:        "test_stream",
+			Description: "streams chunks",
+		}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				ran.Store(true)
+				yield(args.Msg, nil)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := newLive(t)
+		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+				return nil, errors.New("not allowed")
+			},
+		}}
+
+		got := run(t, flow, streamTool, sess)
+
+		if diff := cmp.Diff(map[string]any{"error": "not allowed"}, got); diff != "" {
+			t.Errorf("function response mismatch (-want +got):\n%s", diff)
+		}
+		if ran.Load() {
+			t.Error("streaming tool ran, want it not to start")
+		}
+		sess.mu.Lock()
+		left := len(sess.activeTools["test_stream"])
+		sess.mu.Unlock()
+		if left != 0 {
+			t.Errorf("%d streaming tools still registered, want 0", left)
+		}
+	})
 }

@@ -457,6 +457,8 @@ type streamingTextModel struct {
 
 func (m *streamingTextModel) Name() string { return "streaming-text" }
 
+func (*streamingTextModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (m *streamingTextModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		for _, delta := range []string{"Hello ", "world."} {
@@ -829,6 +831,7 @@ func TestInstructionProvider(t *testing.T) {
 							},
 							Role: genai.RoleUser,
 						},
+						Labels: map[string]string{"adk_agent_name": "test_agent"},
 					},
 				},
 			},
@@ -861,6 +864,7 @@ func TestInstructionProvider(t *testing.T) {
 							},
 							Role: genai.RoleUser,
 						},
+						Labels: map[string]string{"adk_agent_name": "test_agent"},
 					},
 				},
 			},
@@ -893,6 +897,7 @@ func TestInstructionProvider(t *testing.T) {
 							},
 							Role: genai.RoleUser,
 						},
+						Labels: map[string]string{"adk_agent_name": "test_agent"},
 					},
 				},
 			},
@@ -927,6 +932,7 @@ func TestInstructionProvider(t *testing.T) {
 							},
 							Role: genai.RoleUser,
 						},
+						Labels: map[string]string{"adk_agent_name": "test_agent"},
 					},
 				},
 			},
@@ -1064,6 +1070,49 @@ func TestAgentTransferAfterToolCallbackSeesNoResult(t *testing.T) {
 	}
 }
 
+// A Google Search time range in the agent's config reaches every request,
+// although the genai.Interval it is held in has time.Time values, whose
+// fields are unexported (#2585).
+func TestGoogleSearchTimeRangeInConfig(t *testing.T) {
+	model := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromText("first", genai.RoleModel),
+		genai.NewContentFromText("second", genai.RoleModel),
+	}}
+	start := time.Date(2026, time.November, 1, 0, 0, 0, 0, time.UTC)
+	want := &genai.Interval{StartTime: start, EndTime: start.Add(24 * time.Hour)}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "searcher",
+		Model: model,
+		GenerateContentConfig: &genai.GenerateContentConfig{Tools: []*genai.Tool{
+			{GoogleSearch: &genai.GoogleSearch{TimeRangeFilter: want}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+
+	runner := testutil.NewTestAgentRunner(t, a)
+	for _, msg := range []string{"first turn", "second turn"} {
+		for _, err := range runner.Run(t, "session_id", msg) {
+			if err != nil {
+				t.Fatalf("Run(%q) error = %v", msg, err)
+			}
+		}
+	}
+
+	if len(model.Requests) != 2 {
+		t.Fatalf("model got %d requests, want 2", len(model.Requests))
+	}
+	for i, req := range model.Requests {
+		if len(req.Config.Tools) != 1 || req.Config.Tools[0].GoogleSearch == nil {
+			t.Fatalf("request %d tools = %+v, want the Google Search tool", i+1, req.Config.Tools)
+		}
+		if diff := cmp.Diff(want, req.Config.Tools[0].GoogleSearch.TimeRangeFilter); diff != "" {
+			t.Errorf("request %d TimeRangeFilter mismatch (-want +got):\n%s", i+1, diff)
+		}
+	}
+}
+
 func TestAgentTransfer(t *testing.T) {
 	// Helpers to create genai.Content conveniently.
 	transferCall := func(agentName string) *genai.Content {
@@ -1118,10 +1167,10 @@ func TestAgentTransfer(t *testing.T) {
 
 	check := func(t *testing.T, rootAgent agent.Agent, wants [][]content) {
 		runner := testutil.NewTestAgentRunner(t, rootAgent)
-		for i := range len(wants) {
+		for i := range wants {
 			got, err := contents(runner.Run(t, "session_id", fmt.Sprintf("round %d", i)))
 			if err != nil {
-				t.Fatalf("[round $d]: stream ended with an error: %v", err)
+				t.Fatalf("[round %d]: stream ended with an error: %v", i, err)
 			}
 			if diff := cmp.Diff(wants[i], got); diff != "" {
 				t.Errorf("[round %d] events diff (-want, +got) = %v", i, diff)
