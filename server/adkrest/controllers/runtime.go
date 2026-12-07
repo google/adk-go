@@ -242,6 +242,10 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 }
 
 // RunHandler executes a non-streaming agent run for a given session and message.
+//
+// The request's stateDelta is recorded on the turn's user event. It may not
+// change "app:" or "user:" state, which other sessions read: such a key is
+// refused with 400 unless its value is the one a read of the session returns.
 func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Request) error {
 	runAgentRequest, err := decodeRequestBody(req)
 	if err != nil {
@@ -271,7 +275,11 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 
 // RunAgent executes a non-streaming agent run for a given session and message.
 func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest models.RunAgentRequest) ([]*session.Event, error) {
-	err := c.validateSessionExists(ctx, runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
+	stored, err := c.sessionStateForRun(ctx, runAgentRequest)
+	if err != nil {
+		return nil, err
+	}
+	stateDelta, err := runStateDelta(runAgentRequest.StateDelta, stored)
 	if err != nil {
 		return nil, err
 	}
@@ -282,8 +290,8 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	}
 
 	var opts []runner.RunOption
-	if runAgentRequest.StateDelta != nil {
-		opts = append(opts, runner.WithStateDelta(*runAgentRequest.StateDelta))
+	if stateDelta != nil {
+		opts = append(opts, runner.WithStateDelta(stateDelta))
 	}
 	resp := r.Run(ctx, runAgentRequest.UserId, runAgentRequest.SessionId, &runAgentRequest.NewMessage, *rCfg, opts...)
 
@@ -306,6 +314,8 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 }
 
 // RunSSEHandler executes an agent run and streams the resulting events using Server-Sent Events (SSE).
+//
+// The request's stateDelta is checked as in [RuntimeAPIController.RunHandler].
 func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.Request) {
 	// set custom deadlines for this request - it overrides server-wide timeouts
 	rc := http.NewResponseController(rw)
@@ -332,9 +342,14 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 		}
 	}
 
-	err = c.validateSessionExists(req.Context(), runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
+	stored, err := c.sessionStateForRun(req.Context(), runAgentRequest)
 	if err != nil {
 		http.Error(rw, "failed to find the session: "+err.Error(), statusOf(err))
+		return
+	}
+	stateDelta, err := runStateDelta(runAgentRequest.StateDelta, stored)
+	if err != nil {
+		http.Error(rw, err.Error(), statusOf(err))
 		return
 	}
 
@@ -359,8 +374,8 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 	}
 
 	opts := []runner.RunOption{}
-	if runAgentRequest.StateDelta != nil {
-		opts = append(opts, runner.WithStateDelta(*runAgentRequest.StateDelta))
+	if stateDelta != nil {
+		opts = append(opts, runner.WithStateDelta(stateDelta))
 	}
 	resp := r.Run(req.Context(), runAgentRequest.UserId, runAgentRequest.SessionId, &runAgentRequest.NewMessage, *rCfg, opts...)
 
@@ -424,33 +439,68 @@ func flashEvent(rc *http.ResponseController, rw http.ResponseWriter, data string
 	return nil
 }
 
-// validateSessionExists answers 404 before a run starts when the session is
+// sessionStateForRun reads the session a run names, without its events, and
+// returns its state. It answers 404 before a run starts when the session is
 // missing.
-func (c *RuntimeAPIController) validateSessionExists(ctx context.Context, appName, userID, sessionID string) error {
-	// When AutoCreateSession is enabled, the runner is responsible for
-	// creating a missing session. Skip the existence check so the request
-	// can reach the runner, matching ADK-Python behavior.
-	if c.autoCreateSession {
-		return nil
+//
+// When AutoCreateSession is enabled, the runner is responsible for creating a
+// missing session, matching ADK-Python behavior, so a missing session is not
+// an error and has no state. The read is then skipped unless the request
+// carries a state delta to check against the session's state.
+func (c *RuntimeAPIController) sessionStateForRun(ctx context.Context, req models.RunAgentRequest) (session.ReadonlyState, error) {
+	if c.autoCreateSession && req.StateDelta == nil {
+		return nil, nil
 	}
 	// The runner reads the events when the run starts, so this read skips them.
-	_, err := c.sessionService.Get(ctx, &session.GetRequest{
-		AppName:       appName,
-		UserID:        userID,
-		SessionID:     sessionID,
+	resp, err := c.sessionService.Get(ctx, &session.GetRequest{
+		AppName:       req.AppName,
+		UserID:        req.UserId,
+		SessionID:     req.SessionId,
 		ExcludeEvents: true,
 	})
-	if err != nil {
-		// A session the service reports missing, or one the request does not
-		// fully name, is the client's 404. A service that failed to answer is
-		// the server's fault, as in writeSessionServiceError.
-		code := http.StatusInternalServerError
-		if errors.Is(err, session.ErrNotFound) || appName == "" || userID == "" || sessionID == "" {
-			code = http.StatusNotFound
-		}
-		return newStatusError(fmt.Errorf("failed to get session: %w", err), code)
+	if err == nil {
+		return resp.Session.State(), nil
 	}
-	return nil
+	// Services reject an empty ID with a validation error rather than
+	// session.ErrNotFound. The runner creates a session for it too.
+	if c.autoCreateSession && (req.SessionId == "" || errors.Is(err, session.ErrNotFound)) {
+		return nil, nil
+	}
+	// A session the service reports missing, or one the request does not
+	// fully name, is the client's 404. A service that failed to answer is the
+	// server's fault, as in writeSessionServiceError.
+	code := http.StatusInternalServerError
+	if errors.Is(err, session.ErrNotFound) || req.AppName == "" || req.UserId == "" || req.SessionId == "" {
+		code = http.StatusNotFound
+	}
+	return nil, newStatusError(fmt.Errorf("failed to get session: %w", err), code)
+}
+
+// runStateDelta returns the state delta to run with, given the one a run
+// request carries and stored, the state of the session it names.
+//
+// The runner records the delta on the turn's user event, and a session service
+// splits it by prefix as it splits the delta [SessionsAPIController.UpdateSessionHandler]
+// appends, so it is filtered the same way: keys the client echoed back from a
+// read are dropped (see dropEchoedKeys), and an "app:" or "user:" key still
+// left is refused with 400, since it would change state that other sessions
+// read. Unlike a session update, a run keeps "temp:" keys: they reach this
+// run's invocation and are never stored.
+//
+// adk-python passes the delta to the runner as sent. adk-js refuses every
+// scoped key, echoed or not, which breaks the web UI's "Update state" dialog
+// for an agent that uses scoped state.
+func runStateDelta(requested *map[string]any, stored session.ReadonlyState) (map[string]any, error) {
+	if requested == nil {
+		return nil, nil
+	}
+	delta := dropEchoedKeys(*requested, stored)
+	if shared := keysMatching(delta, isSharedStateKey); len(shared) > 0 {
+		return nil, newStatusError(fmt.Errorf(
+			"stateDelta may not change app- or user-scoped state; remove %v (the %q and %q prefixes write state that other sessions read)",
+			shared, session.KeyPrefixApp, session.KeyPrefixUser), http.StatusBadRequest)
+	}
+	return delta, nil
 }
 
 func (c *RuntimeAPIController) getRunner(req models.RunAgentRequest) (*runner.Runner, *agent.RunConfig, error) {
