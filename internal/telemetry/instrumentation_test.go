@@ -558,7 +558,7 @@ func TestInstrumentGenerateContent_CanceledIsNotAnError(t *testing.T) {
 				var finishReasons []string
 				for _, kv := range span.Attributes {
 					if kv.Key == semconv.ErrorTypeKey {
-						t.Errorf("span error.type = %q, want none", kv.Value.Emit())
+						t.Errorf("span error.type = %q, want none", kv.Value.String())
 					}
 					if kv.Key == semconv.GenAIResponseFinishReasonsKey {
 						finishReasons = kv.Value.AsStringSlice()
@@ -570,7 +570,7 @@ func TestInstrumentGenerateContent_CanceledIsNotAnError(t *testing.T) {
 				for _, r := range logs.records {
 					r.WalkAttributes(func(kv attribute.KeyValue) bool {
 						if kv.Key == semconv.ErrorTypeKey {
-							t.Errorf("event %q error.type = %v, want none", r.EventName(), kv.Value.Emit())
+							t.Errorf("event %q error.type = %v, want none", r.EventName(), kv.Value.String())
 						}
 						if kv.Key == semconv.GenAIResponseFinishReasonsKey && !slices.Equal(kv.Value.AsStringSlice(), finishReasons) {
 							t.Errorf("event %q finish reasons = %v, want the span's %v", r.EventName(), kv.Value.AsStringSlice(), finishReasons)
