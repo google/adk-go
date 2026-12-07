@@ -32,6 +32,7 @@ import (
 
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/runner"
@@ -212,8 +213,10 @@ func TestExecutor_HistoryRecheckLogsNothing(t *testing.T) {
 	conv.store(t, storedEvent("user", nil, victim))
 	var buf bytes.Buffer
 	recorder := tracetest.NewSpanRecorder()
-	ctx, span := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)).Tracer("test").Start(
-		log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	// The model callback runs inside ADK's own spans, so they must record too.
+	telemetry.OverrideTracerForTesting(t, tp)
+	ctx, span := tp.Tracer("test").Start(log.AttachLogger(t.Context(), slog.New(slog.NewTextHandler(&buf, nil))), "request")
 	got := conv.turnContext(t, ctx, ExecutorConfig{})
 	span.End()
 	if diff := cmp.Diff([]string{placeholderFor("application/pdf")}, got); diff != "" {

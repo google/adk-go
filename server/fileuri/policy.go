@@ -19,8 +19,8 @@
 // a caller, or by a remote agent the agent talks to, would otherwise let that
 // party have the model read anything the agent can read. A server applies a
 // [Policy] to the file references it accepts from callers: the A2A server in
-// server/adka2a/v2 to the caller's messages, and the A2A remote agent in
-// agent/remoteagent/v2 to the remote agent's replies.
+// server/adka2a/v2 applies it to the caller's messages. The A2A remote agent
+// in agent/remoteagent/v2 applies one to the replies it receives.
 package fileuri
 
 import (
@@ -68,11 +68,12 @@ func init() {
 //	[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]
 //
 // A denied file inside a function response is dropped from it. Denying never
-// fails the request. On the A2A server and remote agent paths, each denial
-// logs a warning through the a2a-go log package (the logger attached to the
-// context, or slog's default) and adds an event named "a2a.file_uri_denied"
-// to the span in the context, if there is one. Both carry the URI's scheme
-// (gs, http, https, files_api or other) and never the URI itself.
+// fails the request. Each denial adds an event named "a2a.file_uri_denied" to
+// the span in the context, if there is one. In a program that imports
+// server/adka2a/v2, as the A2A server and remote agent do, it also logs a
+// warning through the a2a-go log package (the logger attached to the context,
+// or slog's default). Both carry the URI's scheme (gs, http, https, files_api
+// or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
 // ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" when a part
