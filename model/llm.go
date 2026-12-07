@@ -93,6 +93,19 @@ type LLMRequest struct {
 	Contents []*genai.Content
 	Config   *genai.GenerateContentConfig
 
+	// LiveConnectConfig holds the live session settings of a request of a
+	// live run (RunLive): the response modalities, speech, transcription and
+	// other live settings of the run, and the sampling values of Config
+	// (temperature, top-p, top-k, maximum output tokens, seed, media
+	// resolution). The flow sets it while it prepares the request, so request
+	// processors that run after that and the tools' ProcessRequest see it and
+	// may edit it. The live connection opens with this config after the flow
+	// adds Config's system instruction and tools, Config's safety settings
+	// when none are set, and each sampling value that is still unset. It is nil
+	// on requests of non-live runs, and on requests no LLM agent's flow
+	// prepared.
+	LiveConnectConfig *genai.LiveConnectConfig
+
 	Tools map[string]any `json:"-"`
 
 	// CacheConfig turns on context caching for this request when non-nil. The
@@ -138,12 +151,27 @@ type LLMResponse struct {
 	TurnComplete bool `json:"turnComplete,omitempty"`
 	// Flag indicating that LLM was interrupted when generating the content.
 	// Usually it is due to user interruption during a bidi streaming.
-	Interrupted             bool               `json:"interrupted,omitempty"`
-	SessionResumptionHandle string             `json:"sessionResumptionHandle,omitempty"`
-	ErrorCode               string             `json:"errorCode,omitempty"`
-	ErrorMessage            string             `json:"errorMessage,omitempty"`
-	FinishReason            genai.FinishReason `json:"finishReason,omitempty"`
-	AvgLogprobs             float64            `json:"avgLogprobs,omitempty"`
+	Interrupted             bool   `json:"interrupted,omitempty"`
+	SessionResumptionHandle string `json:"sessionResumptionHandle,omitempty"`
+	// GoAway is the server signal warning that the current live connection will
+	// soon be terminated. Live flows intercept it to reconnect proactively and
+	// do not yield it as a session event.
+	//
+	// A nil value means the response carried no GoAway signal. It is safe for
+	// concurrent readers once the response is constructed; callers and plugins
+	// must treat the pointed-to struct as immutable.
+	GoAway *genai.LiveServerGoAway `json:"goAway,omitempty"`
+	// VoiceActivity is the server-detected user voice activity signal (such as
+	// speech start or end) emitted on a live connection.
+	//
+	// A nil value means the response carried no voice activity signal. Callers,
+	// plugins, and response processors must treat the pointed-to struct as
+	// immutable once constructed. Safe for concurrent readers once constructed.
+	VoiceActivity *genai.VoiceActivity `json:"voiceActivity,omitempty"`
+	ErrorCode     string               `json:"errorCode,omitempty"`
+	ErrorMessage  string               `json:"errorMessage,omitempty"`
+	FinishReason  genai.FinishReason   `json:"finishReason,omitempty"`
+	AvgLogprobs   float64              `json:"avgLogprobs,omitempty"`
 	// CacheMetadata is the context cache state of the request that produced
 	// this response, set when the request had a CacheConfig. Only complete
 	// responses carry it, not partial streaming chunks.
