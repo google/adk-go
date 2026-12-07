@@ -33,14 +33,17 @@ import (
 func fullyPopulatedEvent() *session.Event {
 	return &session.Event{
 		LLMResponse: model.LLMResponse{
-			Content:      genai.NewContentFromText("hello", genai.RoleModel),
-			ModelVersion: "gemini-3-pro",
-			Partial:      true,
-			TurnComplete: true,
-			Interrupted:  true,
-			ErrorCode:    "429",
-			ErrorMessage: "rate limited",
-			AvgLogprobs:  -0.25,
+			Content:       genai.NewContentFromText("hello", genai.RoleModel),
+			ModelVersion:  "gemini-3-pro",
+			Partial:       true,
+			TurnComplete:  true,
+			Interrupted:   true,
+			ErrorCode:     "429",
+			ErrorMessage:  "rate limited",
+			AvgLogprobs:   -0.25,
+			LiveSessionID: "live-sess-1",
+			GoAway:        &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
+			VoiceActivity: &genai.VoiceActivity{VoiceActivityType: genai.VoiceActivityTypeActivityStart, AudioOffset: 2 * time.Second},
 		},
 		ID:                 "evt-1",
 		Timestamp:          time.Unix(1733040000, 0).UTC(),
@@ -83,9 +86,9 @@ func TestEventJSONKeys(t *testing.T) {
 
 	want := []string{
 		"actions", "author", "avgLogprobs", "branch", "content", "errorCode",
-		"errorMessage", "id", "interrupted", "invocationId", "isolationScope",
-		"longRunningToolIds", "modelVersion", "nodeInfo", "output", "partial",
-		"requestedInput", "routes", "timestamp", "turnComplete",
+		"errorMessage", "goAway", "id", "interrupted", "invocationId", "isolationScope",
+		"liveSessionId", "longRunningToolIds", "modelVersion", "nodeInfo", "output", "partial",
+		"requestedInput", "routes", "timestamp", "turnComplete", "voiceActivity",
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Event JSON keys mismatch (-want +got):\n%s", diff)
