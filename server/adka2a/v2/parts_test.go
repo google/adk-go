@@ -25,6 +25,7 @@ import (
 )
 
 func TestPartsTwoWayConversion(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
 	testCases := []struct {
 		name      string
 		a2aPart   *a2a.Part
@@ -51,14 +52,15 @@ func TestPartsTwoWayConversion(t *testing.T) {
 		{
 			name: "file uri",
 			a2aPart: func() *a2a.Part {
-				p := a2a.NewFileURLPart("ftp://cat.com", "image/jpeg")
+				p := a2a.NewFileURLPart("https://cat.example.com/cat.jpeg", "image/jpeg")
 				p.Filename = "cat.jpeg"
 				return p
 			}(),
 			genaiPart: &genai.Part{
-				FileData: &genai.FileData{FileURI: "ftp://cat.com", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
+				FileData: &genai.FileData{FileURI: "https://cat.example.com/cat.jpeg", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
 			},
-			// The default file URI policy denies the URI.
+			// The default file URI policy denies the URI, which AllowAll
+			// would admit.
 			genaiFromA2A: genai.NewPartFromText(`[A2A file reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
 		},
 		{
