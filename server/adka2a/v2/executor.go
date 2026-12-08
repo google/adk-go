@@ -116,7 +116,7 @@ type ExecutorConfig struct {
 	// It runs after the caller's message is converted and RunnerProvider is called, and before the
 	// message's file URIs are checked: FileURIPolicy sees the context the callback returns, and a
 	// message it rejects is never checked. The callback must not modify execCtx.Message, which the
-	// task history shares; the agent gets the message as the caller sent it.
+	// task history shares. The agent gets the message converted before the callback ran.
 	BeforeExecuteCallback BeforeExecuteCallback
 
 	// AfterEventCallback is the callback which will be called after an ADK event is successfully converted to an A2A event.

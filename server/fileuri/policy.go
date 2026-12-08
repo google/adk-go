@@ -94,14 +94,15 @@ func init() {
 // characters), a control character, a backslash, one of the characters
 // "<>^`{|}, a literal "%" that does not start an escape, or a dot segment,
 // also when an encoded "/", ";", "?" or "#" delimits it or Unicode white
-// space or a zero-width no-break space (U+FEFF) pads it, literal or encoded. In its path, it denies
-// an encoded dot, backslash, percent sign, control character or line or
-// paragraph separator, an encoded "/" on a scheme other than http and https,
-// escapes that do not decode to UTF-8, and, except on gs:// URIs, characters
-// whose Unicode compatibility form holds a slash, backslash, semicolon,
-// percent sign, question mark or number sign, or is made only of dots, such
-// as the fullwidth full stop or the account-of sign. Host names are not resolved, so a
-// DNS name that points at a denied address is not caught.
+// space or a zero-width no-break space (U+FEFF) pads it, literal or encoded.
+// In its path, it denies an encoded dot, backslash, percent sign, control
+// character or line or paragraph separator, an encoded "/" on a scheme other
+// than http and https, escapes that do not decode to UTF-8, and, except on
+// gs:// URIs, characters whose Unicode compatibility form holds a slash,
+// backslash, semicolon, percent sign, question mark or number sign, or is
+// made only of dots, such as the fullwidth full stop or the account-of sign.
+// Host names are not resolved, so a DNS name that points at a denied address
+// is not caught.
 //
 // A Policy is immutable and safe for concurrent use.
 type Policy struct {
@@ -174,8 +175,8 @@ func AllowAll() *Policy {
 // context after the executor's BeforeExecuteCallback, which carries the
 // a2asrv call context and so the caller. A custom A2APartConverter runs before
 // the callback, so a call to ToGenAIPartWithPolicy inside it passes the
-// request's context without the values the callback adds. It can read state
-// the application updates, which lets the allowed set change while the agent
+// request's context without the values the callback adds. allow can read
+// state the application updates, which lets the allowed set change while the agent
 // runs. allow may be called more than once for the same file, for example
 // when a custom converter calls ToGenAIPartWithPolicy and the executor's
 // policy then checks the converter's output, so it should be fast and give
