@@ -78,18 +78,17 @@ type Config struct {
 // adk-python logs such a failure; this plugin drops it, since ADK has no
 // logger for library code.
 func New(cfg Config) (*plugin.Plugin, error) {
-	newCfg := cfg
-	if newCfg.RemoveAmount < 1 {
+	if cfg.NumInvocationsToKeep > 0 && cfg.RemoveAmount < 1 {
 		return nil, errors.New("remove_amount must be at least 1")
 	}
-	name := newCfg.Name
+	name := cfg.Name
 	if name == "" {
 		name = DefaultName
 	}
 	return plugin.New(plugin.Config{
 		Name: name,
 		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			if contents, err := filter(newCfg, req.Contents); err == nil {
+			if contents, err := filter(cfg, req.Contents); err == nil {
 				req.Contents = contents
 			}
 			return nil, nil

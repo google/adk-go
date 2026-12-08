@@ -27,7 +27,7 @@ import (
 	"github.com/openai/openai-go/v3/shared/constant"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/internal/llminternal/converters"
+	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -109,7 +109,7 @@ func appendContinuation(input oairesponses.ResponseInputParam) oairesponses.Resp
 	if last := input[len(input)-1]; last.OfOutputMessage == nil && last.OfFunctionCall == nil {
 		return input
 	}
-	return append(input, oairesponses.ResponseInputItemParamOfMessage(converters.ContinuationPrompt, oairesponses.EasyInputMessageRoleUser))
+	return append(input, oairesponses.ResponseInputItemParamOfMessage(llminternal.ContinuationPrompt, oairesponses.EasyInputMessageRoleUser))
 }
 
 // convertContents converts contents into Responses API input items, reporting
