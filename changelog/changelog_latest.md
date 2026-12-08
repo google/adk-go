@@ -10,6 +10,7 @@
 - **llminternal:** The live media cache can keep user image frames and pack them into one uncompressed ZIP artifact with a `metadata.json` manifest; each cache is saved independently and a failed save drops only that cache.
 - **runner:** Adds `runner.WithLiveRequestQueue`.
 - **exp/cascadelive:** Adds the experimental `cascadelive` package with the `LiveIngress` and `LiveEgress` transform interfaces and their ingress and egress events.
+- **exp/cascadelive:** Adds `GeminiSTT`, a `LiveIngress` over Gemini streaming live transcription.
 
 ## Breaking & Behavior Changes
 
