@@ -18,6 +18,7 @@ import (
 	"context"
 	"testing"
 
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/plugin"
 )
 
@@ -64,6 +65,13 @@ func TestFromContext(t *testing.T) {
 	if got := FromContext(context.Background()); got != nil {
 		t.Errorf("FromContext() on an empty context = non-nil, want nil")
 	}
+	if got := plugin.FromContext(ToContext(context.Background(), nil)); got != nil {
+		t.Errorf("plugin.FromContext(ToContext(ctx, nil)) = %v, want nil", got)
+	}
+	nonListerCtx := context.WithValue(context.Background(), plugincontext.PluginManagerCtxKey, struct{}{})
+	if got := plugin.FromContext(nonListerCtx); got != nil {
+		t.Errorf("plugin.FromContext(non-lister value) = %v, want nil", got)
+	}
 }
 
 func TestTakeInheritedPlugins(t *testing.T) {
@@ -87,4 +95,61 @@ func TestTakeInheritedPlugins(t *testing.T) {
 	if _, again := TakeInheritedPlugins(cleared); again != nil {
 		t.Errorf("TakeInheritedPlugins() on a cleared context = non-nil, want nil")
 	}
+}
+
+func TestPluginManager_Plugins(t *testing.T) {
+	p1, err := plugin.New(plugin.Config{Name: "p1"})
+	if err != nil {
+		t.Fatalf("plugin.New(p1) error = %v", err)
+	}
+	p2, err := plugin.New(plugin.Config{Name: "p2"})
+	if err != nil {
+		t.Fatalf("plugin.New(p2) error = %v", err)
+	}
+	withPlugins, err := NewPluginManager(PluginConfig{Plugins: []*plugin.Plugin{p1, p2}})
+	if err != nil {
+		t.Fatalf("NewPluginManager() error = %v", err)
+	}
+	empty, err := NewPluginManager(PluginConfig{})
+	if err != nil {
+		t.Fatalf("NewPluginManager() error = %v", err)
+	}
+
+	tests := []struct {
+		name string
+		pm   *PluginManager
+		want []*plugin.Plugin
+	}{
+		{name: "nil manager", pm: nil, want: nil},
+		{name: "empty manager", pm: empty, want: nil},
+		{name: "registered plugins in order", pm: withPlugins, want: []*plugin.Plugin{p1, p2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.pm.Plugins()
+			if tt.want == nil {
+				if got != nil {
+					t.Fatalf("Plugins() = %v, want nil", got)
+				}
+				return
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("len(Plugins()) = %d, want %d", len(got), len(tt.want))
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("Plugins()[%d] = %p, want %p", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+
+	t.Run("defensive copy", func(t *testing.T) {
+		got := withPlugins.Plugins()
+		got[0] = nil
+		again := withPlugins.Plugins()
+		if len(again) != 2 || again[0] != p1 || again[1] != p2 {
+			t.Fatalf("mutating returned slice affected manager: got %v", again)
+		}
+	})
 }
