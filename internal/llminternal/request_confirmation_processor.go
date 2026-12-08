@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -40,11 +41,6 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 		llmAgent := asLLMAgent(ctx.Agent())
 		if llmAgent == nil {
 			return // In python, no error is yielded.
-		}
-
-		toolsmap := make(map[string]tool.Tool)
-		for _, tool := range f.Tools {
-			toolsmap[tool.Name()] = tool
 		}
 
 		var events []*session.Event
@@ -67,45 +63,10 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 				if funcResp.Name != toolconfirmation.FunctionCallName {
 					continue
 				}
-				var tc toolconfirmation.ToolConfirmation
-				if funcResp.Response != nil {
-					resp, hasResponseKey := funcResp.Response["response"]
-					// ADK web client will send a request that is always encapsulated in a 'response' key.
-					// A client that has already decoded that JSON sends the decoded value
-					// instead, which adk-python accepts too (tool_confirmation.py,
-					// ToolConfirmation.from_response_dict).
-					if hasResponseKey && len(funcResp.Response) == 1 {
-						var jsonBytes []byte
-						switch v := resp.(type) {
-						case string:
-							jsonBytes = []byte(v)
-						case nil:
-							yield(nil, fmt.Errorf("error 'response' key found but value is null for confirmation function response for event id %q", event.ID))
-							return
-						default:
-							b, err := json.Marshal(v)
-							if err != nil {
-								yield(nil, fmt.Errorf("error 'response' key found but failed marshaling its value for confirmation function response for event id %q: %w", event.ID, err))
-								return
-							}
-							jsonBytes = b
-						}
-						if err := json.Unmarshal(jsonBytes, &tc); err != nil {
-							yield(nil, fmt.Errorf("error 'response' key found but failed unmarshalling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-					} else {
-						tempJSON, err := json.Marshal(funcResp.Response)
-						if err != nil {
-							yield(nil, fmt.Errorf("error failed marshaling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-						err = json.Unmarshal(tempJSON, &tc)
-						if err != nil {
-							yield(nil, fmt.Errorf("error failed unmarshalling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-					}
+				tc, err := decodeToolConfirmation(event.ID, funcResp.Response)
+				if err != nil {
+					yield(nil, err)
+					return
 				}
 				confirmationResponses[funcResp.ID] = tc
 			}
@@ -128,6 +89,7 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 		}
 
 		agentName := ctx.Agent().Name()
+		var toolsmap map[string]tool.Tool
 
 		// Detect tampered confirmations before resuming any tool.
 		//
@@ -268,12 +230,225 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 				toolsToResumeConfirmation[callID] = cc.confirmation
 			}
 
+			// List the agent's tools once a confirmed call is ready to run.
+			if toolsmap == nil {
+				if err := f.listToolsForRerun(ctx); err != nil {
+					yield(nil, err)
+					return
+				}
+				toolsmap = make(map[string]tool.Tool, len(f.Tools))
+				for _, t := range f.Tools {
+					toolsmap[t.Name()] = t
+				}
+			}
 			ev, err := f.handleFunctionCalls(ctx, toolsmap, &model.LLMResponse{
 				Content: &genai.Content{Parts: parts, Role: genai.RoleUser},
 			}, toolsToResumeConfirmation, nil)
-			if !yield(ev, err) {
+			if err != nil {
+				yield(nil, err)
 				return
+			}
+			if ev != nil {
+				if !yield(ev, nil) {
+					return
+				}
+				if !yieldAuthRequest(ctx, ev, yield) {
+					return
+				}
 			}
 		}
 	}
+}
+
+func decodeToolConfirmation(eventID string, respMap map[string]any) (toolconfirmation.ToolConfirmation, error) {
+	var tc toolconfirmation.ToolConfirmation
+	if respMap == nil {
+		return tc, nil
+	}
+	resp, hasResponseKey := respMap["response"]
+	// The ADK web client encapsulates the decision in a single "response" key;
+	// direct callers may pass the decoded confirmation fields at the top level.
+	if hasResponseKey && len(respMap) == 1 {
+		var jsonBytes []byte
+		switch v := resp.(type) {
+		case string:
+			jsonBytes = []byte(v)
+		case nil:
+			return tc, fmt.Errorf("error 'response' key found but value is null for confirmation function response for event id %q", eventID)
+		default:
+			b, err := json.Marshal(v)
+			if err != nil {
+				return tc, fmt.Errorf("error 'response' key found but failed marshaling its value for confirmation function response for event id %q: %w", eventID, err)
+			}
+			jsonBytes = b
+		}
+		if err := json.Unmarshal(jsonBytes, &tc); err != nil {
+			return tc, fmt.Errorf("error 'response' key found but failed unmarshalling confirmation function response for event id %q: %w", eventID, err)
+		}
+		return tc, nil
+	}
+	tempJSON, err := json.Marshal(respMap)
+	if err != nil {
+		return tc, fmt.Errorf("error failed marshaling confirmation function response for event id %q: %w", eventID, err)
+	}
+	if err := json.Unmarshal(tempJSON, &tc); err != nil {
+		return tc, fmt.Errorf("error failed unmarshalling confirmation function response for event id %q: %w", eventID, err)
+	}
+	return tc, nil
+}
+
+// canonicalFunctionCall serializes call after round-tripping through
+// converters.FromMapStructure, matching the representation OriginalCallFrom
+// produces from stored confirmation-request arguments.
+func canonicalFunctionCall(call *genai.FunctionCall) (string, bool) {
+	if call == nil || call.ID == "" || call.Name == "" {
+		return "", false
+	}
+	raw, err := converters.ToMapStructure(call)
+	if err != nil {
+		return "", false
+	}
+	normalized, err := converters.FromMapStructure[genai.FunctionCall](raw)
+	if err != nil {
+		return "", false
+	}
+	b, err := json.Marshal(normalized)
+	if err != nil {
+		return "", false
+	}
+	return string(b), true
+}
+
+// priorToolConfirmations returns user confirmation decisions recorded after the
+// rerun FunctionCall event (events[callIdx]) that match each rerun FunctionCall
+// canonically by ID, Name, and Args. Any later unanswered, malformed,
+// mismatched, or conflicting confirmation request for the same original call ID
+// clears an earlier decision so the call asks for confirmation again.
+func priorToolConfirmations(events []*session.Event, callIdx int, agentName string, rerunParts []*genai.Part) map[string]*toolconfirmation.ToolConfirmation {
+	if callIdx < 0 || callIdx+1 >= len(events) || len(rerunParts) == 0 {
+		return nil
+	}
+
+	// A confirmation map is keyed by FunctionCall.ID, so a call ID shared by
+	// multiple parts cannot say which part the user approved.
+	idCount := make(map[string]int, len(rerunParts))
+	for _, p := range rerunParts {
+		if p != nil && p.FunctionCall != nil && p.FunctionCall.ID != "" {
+			idCount[p.FunctionCall.ID]++
+		}
+	}
+	wantCanonical := make(map[string]string, len(rerunParts))
+	for _, p := range rerunParts {
+		if p == nil || p.FunctionCall == nil || idCount[p.FunctionCall.ID] != 1 {
+			continue
+		}
+		canon, ok := canonicalFunctionCall(p.FunctionCall)
+		if !ok {
+			continue
+		}
+		wantCanonical[p.FunctionCall.ID] = canon
+	}
+	if len(wantCanonical) == 0 {
+		return nil
+	}
+
+	tail := events[callIdx+1:]
+	answersByConfID := map[string]toolconfirmation.ToolConfirmation{}
+	answerIdxByConfID := map[string]int{}
+	invalidAnswerConfID := map[string]bool{}
+	for idx, ev := range tail {
+		if ev.Author != "user" {
+			continue
+		}
+		for _, resp := range utils.FunctionResponses(ev.Content) {
+			if resp.Name != toolconfirmation.FunctionCallName {
+				continue
+			}
+			tc, err := decodeToolConfirmation(ev.ID, resp.Response)
+			if err != nil {
+				invalidAnswerConfID[resp.ID] = true
+				delete(answersByConfID, resp.ID)
+				continue
+			}
+			if invalidAnswerConfID[resp.ID] {
+				continue
+			}
+			answersByConfID[resp.ID] = tc
+			answerIdxByConfID[resp.ID] = idx
+		}
+	}
+	if len(answersByConfID) == 0 {
+		return nil
+	}
+
+	// Detect conflicting confirmation-call IDs across the whole session, just as
+	// RequestConfirmationRequestProcessor does.
+	conflicting := map[string]bool{}
+	canonicalByConfID := map[string]string{}
+	for _, ev := range events {
+		if ev.Author != agentName {
+			continue
+		}
+		for _, fc := range utils.FunctionCalls(ev.Content) {
+			if fc.Name != toolconfirmation.FunctionCallName {
+				continue
+			}
+			orig, err := toolconfirmation.OriginalCallFrom(fc)
+			if err != nil {
+				conflicting[fc.ID] = true
+				continue
+			}
+			canonical, ok := canonicalFunctionCall(orig)
+			if !ok {
+				conflicting[fc.ID] = true
+				continue
+			}
+			if prev, seen := canonicalByConfID[fc.ID]; seen {
+				if prev != canonical {
+					conflicting[fc.ID] = true
+				}
+				continue
+			}
+			canonicalByConfID[fc.ID] = canonical
+		}
+	}
+
+	var out map[string]*toolconfirmation.ToolConfirmation
+	for reqIdx, ev := range tail {
+		if ev.Author != agentName {
+			continue
+		}
+		for _, fc := range utils.FunctionCalls(ev.Content) {
+			if fc.Name != toolconfirmation.FunctionCallName {
+				continue
+			}
+			orig, err := toolconfirmation.OriginalCallFrom(fc)
+			if err != nil {
+				continue
+			}
+			expectedCanon, wanted := wantCanonical[orig.ID]
+			if !wanted {
+				continue
+			}
+			origCanon, ok := canonicalFunctionCall(orig)
+			if !ok || origCanon != expectedCanon || conflicting[fc.ID] || invalidAnswerConfID[fc.ID] {
+				delete(out, orig.ID)
+				continue
+			}
+			tc, answered := answersByConfID[fc.ID]
+			if !answered || answerIdxByConfID[fc.ID] <= reqIdx {
+				delete(out, orig.ID)
+				continue
+			}
+			if out == nil {
+				out = make(map[string]*toolconfirmation.ToolConfirmation)
+			}
+			tcCopy := tc
+			out[orig.ID] = &tcCopy
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

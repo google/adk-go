@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/credentialservice"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
@@ -36,6 +37,7 @@ import (
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	icontext "google.golang.org/adk/v2/internal/context"
+	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
 	"google.golang.org/adk/v2/internal/llminternal"
 	imemory "google.golang.org/adk/v2/internal/memory"
 	"google.golang.org/adk/v2/internal/plugininternal"
@@ -61,6 +63,23 @@ type Config struct {
 	ArtifactService artifact.Service
 	// optional
 	MemoryService memory.Service
+	// CredentialService stores the credentials that tools and callbacks of
+	// the runner's invocations save and load with [agent.SaveCredential] and
+	// [agent.LoadCredential], passing it the invocation's app name and user
+	// ID. The service decides what scopes a credential: an
+	// [credentialservice.InMemoryService] keeps credentials apart by app name
+	// and user ID, and the service of
+	// [google.golang.org/adk/v2/credentialservice/sessionstate.New] keeps
+	// them in the session state and ignores both. Runners that share one
+	// service share its credentials.
+	//
+	// Nil, the default, means the invocations have no credential service:
+	// those calls return the error "credential service is not initialized",
+	// whatever service the context passed to Run or RunLive carries.
+	// [NewInMemory] sets none either.
+	//
+	// optional
+	CredentialService credentialservice.Service
 	// optional
 	PluginConfig PluginConfig
 	// optional. When true, Run and RunLive create the session if it does not
@@ -177,6 +196,7 @@ func New(cfg Config) (*Runner, error) {
 		sessionService:    cfg.SessionService,
 		artifactService:   cfg.ArtifactService,
 		memoryService:     cfg.MemoryService,
+		credentialService: cfg.CredentialService,
 		parents:           parents,
 		pluginManager:     pluginManager,
 		autoCreateSession: cfg.AutoCreateSession,
@@ -263,6 +283,8 @@ type Runner struct {
 	sessionService  session.Service
 	artifactService artifact.Service
 	memoryService   memory.Service
+	// credentialService is Config.CredentialService; nil means none.
+	credentialService credentialservice.Service
 
 	parents           parentmap.Map
 	pluginManager     *plugininternal.PluginManager
@@ -666,6 +688,12 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 	//   see adk-python/src/google/adk/runners.py Runner._new_invocation_context.
 	// TODO: setup tracer.
 	return func(yield func(*session.Event, error) bool) {
+		r.runOnce(ctx, userID, sessionID, msg, cfg, yield, opts...)
+	}
+}
+
+func (r *Runner) runOnce(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, yield func(*session.Event, error) bool, opts ...RunOption) {
+	{
 		// An invocation that ended in an error is not a finished turn and must
 		// not be summarized: the window would hold a question with no answer,
 		// and that summary is stored permanently and degrades every later
@@ -684,6 +712,8 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		for _, opt := range opts {
 			opt(&options)
 		}
+		// Before the node branch, so that node roots reach it too.
+		ctx = icredentialservice.WithResolved(r.withCredentialService(ctx))
 
 		// The inbound message is always a user turn, whatever Role the caller
 		// set. Normalize it once here so that findAgentToRun, the invocation
@@ -1114,6 +1144,8 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		Live:          &cfg,
 	})
 	ctx = r.withPluginManager(ctx)
+	ctx = r.withCredentialService(ctx)
+	ctx = icredentialservice.WithResolved(ctx)
 	// Deliberately no compactionctx here: context compaction does not apply to
 	// live runs. A live session streams over a persistent connection instead of
 	// re-sending assembled history each turn, so replacing older events with a
@@ -1536,4 +1568,13 @@ func (r *Runner) withPluginManager(ctx context.Context) context.Context {
 		return plugininternal.ToContext(ctx, inherited)
 	}
 	return plugininternal.ToContext(ctx, r.pluginManager)
+}
+
+// withCredentialService puts this runner's credential service in ctx, where
+// agent.LoadCredential and agent.SaveCredential look it up. A nil service is
+// put there too, so a service that ctx already carries, such as the one of a
+// run that started this runner from a tool, does not reach this runner's
+// invocations: a runner without a service gives its invocations none.
+func (r *Runner) withCredentialService(ctx context.Context) context.Context {
+	return icredentialservice.WithService(ctx, r.credentialService)
 }
