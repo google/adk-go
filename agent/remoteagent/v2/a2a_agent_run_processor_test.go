@@ -370,6 +370,64 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 				newCompletedEvent(),
 			},
 		},
+		{
+			name: "long-running calls streamed in chunks of a task waiting for input stay long-running",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c2")),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c2")}, LongRunningToolIDs: []string{"c2"}},
+				{LLMResponse: model.LLMResponse{Content: callContent("c1", "c2")}, LongRunningToolIDs: []string{"c1", "c2"}},
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "long-running calls streamed in chunks of a completed task await no answer",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				newEvent(callContent("c1").Parts...),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "long-running calls closed by their last chunk stay long-running",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				func() a2a.Event {
+					ev := a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c2"))
+					ev.Append, ev.LastChunk = true, true
+					return ev
+				}(),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c2")}, LongRunningToolIDs: []string{"c2"}},
+				{LLMResponse: model.LLMResponse{Content: callContent("c1", "c2")}, LongRunningToolIDs: []string{"c1", "c2"}},
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "chunks flushed by a final status are not flushed again",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hello")),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hello"),
+				newEvent(&genai.Part{Text: "Hello"}),
+				newCompletedEvent(),
+				newCompletedEvent(),
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -453,4 +511,25 @@ func BenchmarkA2AAgentRunProcessor_updateAggregation(b *testing.B) {
 			}
 		})
 	}
+}
+
+// newLongRunningCallPart returns the A2A part an ADK peer sends for a
+// long-running call with the given ID.
+func newLongRunningCallPart(t *testing.T, id string) *a2a.Part {
+	t.Helper()
+	part := &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}}
+	converted, err := adka2a.ToA2APart(part, []string{id})
+	if err != nil {
+		t.Fatalf("ToA2APart() error = %v", err)
+	}
+	return converted
+}
+
+// callContent returns the model content holding one call per ID.
+func callContent(ids ...string) *genai.Content {
+	content := &genai.Content{Role: genai.RoleModel}
+	for _, id := range ids {
+		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}})
+	}
+	return content
 }

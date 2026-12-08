@@ -38,6 +38,7 @@ import (
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
 	"google.golang.org/adk/v2/internal/googlemtls"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
@@ -754,6 +755,7 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 			return nil, fmt.Errorf("event part conversion failed: %w", err)
 		}
 		msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
+		msg.ID = platform.NewUUID(ctx)
 		msg.TaskID = userFnCall.taskID
 		msg.ContextID = userFnCall.contextID
 		return msg, nil
@@ -776,6 +778,7 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 		}
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
+	msg.ID = platform.NewUUID(ctx)
 	msg.ContextID = contextID
 	return msg, nil
 }

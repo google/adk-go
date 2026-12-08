@@ -3497,8 +3497,8 @@ type invocationTrace struct {
 	// callback of the invocation ran in when no OpenTelemetry span was active
 	// at invocation start (for example, when neither the caller nor the runner
 	// opened a span before plugin callbacks). Later callbacks that run in no
-	// span adopt this trace ID once an agent or model span establishes one.
-	// Eviction reads it without holding mu.
+	// span adopt this trace ID once a callback runs in a span (for example, an
+	// agent, model, tool, or caller span). Eviction reads it without holding mu.
 	adoptedTraceID atomic.Value
 
 	// traceID, rootSpanID and rootParentSpanID are initialized before inv is
@@ -4743,7 +4743,9 @@ func (inv *invocationTrace) launcherLockedCounted(act any, excluded []bool) (int
 //     peers of the member that runs on goid (or has a non-excluded open span
 //     in its subtree that does) or, failing that, started goid (origin.parent),
 //     keeping the winning member, its ancestors, and any earlier activations
-//     on its goroutine unexcluded.
+//     on its goroutine unexcluded; and
+//   - when the incoming run would create the first lookalike pair, the
+//     existing peer and its subtree if the known launcher is outside it.
 //
 // When no open activation is on the context chain and the resolved parent (or
 // any ancestor of it) belongs to an unmatched multi-member concurrent lookalike
@@ -5534,15 +5536,15 @@ func (s maxSegTree) query(l, r int) int {
 // excludePeerLookalikesLocked inspects non-excluded open agent activations on
 // inv.agentStack[1:] grouped by lookalikeKey in O(N log N) worst-case time
 // (O(N + G log G) when no witness node is excluded mid-pass), and in O(1)
-// time without allocating while no two open activations share a lookalikeKey
-// (see lookalikes). When an open activation is on the context chain of the
-// run whose activation key is activation (see launcherLocked), every member
-// of every group that neither is nor encloses it is excluded with the agents
-// under it, and no group is left unmatched: the context that the run was
-// started with tells the members apart better than any goroutine does, as a
-// lookalike can stay open on a goroutine while suspended in yield or after
-// its BeforeAgentCallback answered for it, and a goroutine can run work that
-// any activation hands it after the one that created it. Otherwise, groups
+// time without allocating when neither the open activations nor the incoming
+// run with id share a lookalikeKey (see lookalikes). When an open activation
+// is on the context chain of the run with key activation (see launcherLocked),
+// every member of every group that neither is nor encloses it is excluded
+// with the agents under it. This includes a singleton that matches id. No
+// group is left unmatched: the launch context tells members apart better than
+// any goroutine does, as a lookalike can stay open while suspended in yield
+// or after its BeforeAgentCallback answered for it, and a goroutine can run
+// work that any activation hands it after the one that created it. Otherwise, groups
 // with a live goroutine match (goid in Pass 1, then origin.parent in Pass 2)
 // are resolved in outer-to-inner topological order over the SCC condensation
 // DAG of group dependencies, excluding losing peers (while keeping the winner,
@@ -5557,10 +5559,10 @@ func (inv *invocationTrace) excludePeerLookalikesLocked(id identity, exclude map
 	if (goid == 0 && activation == nil) || len(inv.agentStack) <= 2 {
 		return exclude, nil, nil, nil
 	}
-	if inv.syncLookalikesLocked(); inv.lookalikeDups == 0 {
+	idKey := lookalikeKey{name: id.agentName, branch: id.branch, path: id.path}
+	if inv.syncLookalikesLocked(); inv.lookalikeDups == 0 && (activation == nil || inv.lookalikes[idKey] == 0) {
 		return exclude, nil, nil, nil
 	}
-	idKey := lookalikeKey{name: id.agentName, branch: id.branch, path: id.path}
 	n := len(inv.agentStack)
 	firstIdx := make(map[lookalikeKey]int, n-1)
 	var multiKeys []lookalikeKey
@@ -5585,7 +5587,13 @@ func (inv *invocationTrace) excludePeerLookalikesLocked(id identity, exclude map
 			}
 		}
 	}
-	if len(multiKeys) == 0 {
+	// A matching singleton is a prospective peer. The launcher context
+	// distinguishes a sibling launch from a nested run sharing Go's open spans.
+	var incomingPeer int
+	if activation != nil && len(groups[idKey]) == 0 {
+		incomingPeer = firstIdx[idKey]
+	}
+	if len(multiKeys) == 0 && incomingPeer == 0 {
 		return exclude, nil, nil, nil
 	}
 
@@ -5626,17 +5634,23 @@ func (inv *invocationTrace) excludePeerLookalikesLocked(id identity, exclude map
 
 	if launcher := inv.launcherLocked(activation, excluded); launcher > 0 {
 		var excludeRoot []bool
+		excludePeer := func(mIdx int) {
+			inv.lastLauncherExcludeVisits++
+			if excluded[mIdx] || mIdx == launcher || tree.isOpenAncestor(mIdx, launcher) {
+				return
+			}
+			if excludeRoot == nil {
+				excludeRoot = make([]bool, n)
+				ensureExcludeMutable()
+			}
+			excludeRoot[mIdx] = true
+		}
+		if incomingPeer != 0 {
+			excludePeer(incomingPeer)
+		}
 		for _, k := range multiKeys {
 			for _, mIdx := range groups[k] {
-				inv.lastLauncherExcludeVisits++
-				if excluded[mIdx] || mIdx == launcher || tree.isOpenAncestor(mIdx, launcher) {
-					continue
-				}
-				if excludeRoot == nil {
-					excludeRoot = make([]bool, n)
-					ensureExcludeMutable()
-				}
-				excludeRoot[mIdx] = true
+				excludePeer(mIdx)
 			}
 		}
 		if excludeRoot != nil {
@@ -5651,7 +5665,7 @@ func (inv *invocationTrace) excludePeerLookalikesLocked(id identity, exclude map
 		}
 		return exclude, nil, nil, tree
 	}
-	if goid == 0 {
+	if goid == 0 || len(multiKeys) == 0 {
 		return exclude, nil, nil, nil
 	}
 
@@ -12184,17 +12198,10 @@ func contextParentMap(ctx context.Context) (res map[string]agent.Agent) {
 }
 
 var (
-	pluginPtrType        = reflect.TypeFor[*baseplugin.Plugin]()
-	uuidProviderType     = reflect.TypeFor[platform.UUIDProvider]()
-	pluginManagerPkgPath = adkPkgPrefix + "internal/plugininternal"
+	uuidProviderType = reflect.TypeFor[platform.UUIDProvider]()
 
 	uuidProviderKeyOnce sync.Once
 	uuidProviderCtxKey  any
-
-	pluginManagerKeyMu        sync.Mutex
-	pluginManagerCtxKey       any
-	pluginManagerStructType   reflect.Type
-	pluginManagerPluginsField = -1
 )
 
 // directStructField returns the direct field of v named name without traversing
@@ -12207,11 +12214,6 @@ func directStructField(v reflect.Value, name string) reflect.Value {
 		}
 	}
 	return reflect.Value{}
-}
-
-func isPluginManagerType(t reflect.Type) bool {
-	return t != nil && t.Kind() == reflect.Struct &&
-		t.Name() == "PluginManager" && t.PkgPath() == pluginManagerPkgPath
 }
 
 func discoverUUIDProviderCtxKey() any {
@@ -12245,130 +12247,41 @@ func discoverUUIDProviderCtxKey() any {
 	return uuidProviderCtxKey
 }
 
-func discoverPluginManagerCtxKey(ctx context.Context) any {
-	pluginManagerKeyMu.Lock()
-	defer pluginManagerKeyMu.Unlock()
-	if pluginManagerCtxKey == nil {
-		key, structType, pluginsField := probePluginManagerCtxKey(ctx)
-		if key != nil && structType != nil && pluginsField >= 0 {
-			pluginManagerStructType = structType
-			pluginManagerPluginsField = pluginsField
-			pluginManagerCtxKey = key
-		}
-	}
-	return pluginManagerCtxKey
-}
-
-// probePluginManagerCtxKey reads ADK's unexported PluginManager context key
-// and layout from an existing callback context. Starting a runner for discovery
-// would emit an invocation span, even if its agent returned immediately.
-func probePluginManagerCtxKey(ctx context.Context) (key any, structType reflect.Type, pluginsField int) {
-	pluginsField = -1
-	defer func() {
-		if r := recover(); r != nil {
-			key, structType, pluginsField = nil, nil, -1
-		}
-	}()
-	queue := []reflect.Value{reflect.ValueOf(ctx)}
-	seen := map[visitedContextStruct]bool{}
-	for len(queue) > 0 {
-		v := queue[0]
-		queue = queue[1:]
-		var ptr uintptr
-		for v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface {
-			if v.IsNil() {
-				v = reflect.Value{}
-				break
-			}
-			if v.Kind() == reflect.Pointer {
-				ptr = v.Pointer()
-			}
-			v = v.Elem()
-		}
-		if !v.IsValid() || v.Kind() != reflect.Struct {
-			continue
-		}
-		if ptr != 0 {
-			visitKey := visitedContextStruct{ptr: ptr, typ: v.Type()}
-			if seen[visitKey] {
-				continue
-			}
-			seen[visitKey] = true
-		}
-		if v.Type().PkgPath() == "context" && v.Type().Name() == "valueCtx" {
-			if kVal, val := directStructField(v, "key"), directStructField(v, "val"); kVal.IsValid() && val.IsValid() {
-				if val.Kind() == reflect.Interface && !val.IsNil() {
-					val = val.Elem()
-				}
-				if val.Kind() == reflect.Pointer && !val.IsNil() && isPluginManagerType(val.Type().Elem()) {
-					vt := val.Type().Elem()
-					for sf := range vt.Fields() {
-						if len(sf.Index) == 1 && sf.Name == "plugins" && sf.Type.Kind() == reflect.Slice && sf.Type.Elem() == pluginPtrType {
-							if k, ok := exportContextKey(kVal); ok && reflect.TypeOf(k).PkgPath() == pluginManagerPkgPath+"/plugincontext" {
-								return k, vt, sf.Index[0]
-							}
-						}
-					}
-				}
-			}
-		}
-		c1, c2 := adkContextChildren(v)
-		queue = append(queue, c1, c2)
-	}
-	return nil, nil, -1
-}
-
-// contextHasAfterAgentPlugin queries ctx for ADK's PluginManager using the
-// once-discovered context key and reports whether any other registered plugin
-// (before or after self) defines an AfterAgentCallback, since ADK builds the
-// single after-agent event after all AfterAgentCallbacks run. When self != nil
-// and PluginManager or self cannot be resolved (for example, when self is
-// wrapped inside a composing plugin), it conservatively reports true so
-// post-retirement after-agent events are never falsely excluded. When self is
-// nil (as in direct traceManager unit tests), it falls back to matching
-// pluginName once and reports false if ctx carries no PluginManager.
+// contextHasAfterAgentPlugin queries ctx via plugin.FromContext and reports
+// whether any other registered plugin (before or after self) defines an
+// AfterAgentCallback, since ADK builds the single after-agent event after all
+// AfterAgentCallbacks run. When self != nil and ctx carries no plugins or self
+// is not in the returned list (for example, when self is wrapped inside a
+// composing plugin or ctx was rebound without the runner's plugins), it
+// conservatively reports true so post-retirement after-agent events are never
+// falsely excluded. When self is nil (as in direct traceManager unit tests),
+// it falls back to matching pluginName once and reports false if ctx carries
+// no plugins.
 func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) (res bool) {
 	unknown := self != nil
 	if ctx == nil {
 		return unknown
 	}
-	key := discoverPluginManagerCtxKey(ctx)
-	if key == nil || pluginManagerStructType == nil || pluginManagerPluginsField < 0 {
-		return unknown
-	}
-	raw, ok := func() (val any, ok bool) {
+	plugins, ok := func() (ps []*baseplugin.Plugin, ok bool) {
 		defer func() {
 			if recover() != nil {
-				val, ok = nil, false
+				ps, ok = nil, false
 			}
 		}()
-		return ctx.Value(key), true
+		return baseplugin.FromContext(ctx), true
 	}()
-	if !ok || raw == nil {
+	if !ok || len(plugins) == 0 {
 		return unknown
 	}
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
 			res = true
 		}
 	}()
-	v := reflect.ValueOf(raw)
-	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
-		return unknown
-	}
-	elem := v.Elem()
-	if elem.Type() != pluginManagerStructType {
-		return unknown
-	}
-	plugins := elem.Field(pluginManagerPluginsField)
-	n := plugins.Len()
-	pluginElemType := pluginPtrType.Elem()
 	selfIdx := -1
 	if self != nil {
-		selfPtr := reflect.ValueOf(self).Pointer()
-		for i := range n {
-			elem := plugins.Index(i)
-			if elem.Kind() == reflect.Pointer && !elem.IsNil() && elem.Pointer() == selfPtr {
+		for i, p := range plugins {
+			if p == self {
 				selfIdx = i
 				break
 			}
@@ -12377,34 +12290,21 @@ func contextHasAfterAgentPlugin(ctx context.Context, self *baseplugin.Plugin) (r
 			return true
 		}
 	} else {
-		for i := range n {
-			elem := plugins.Index(i)
-			if elem.Kind() != reflect.Pointer || elem.IsNil() || elem.Elem().Type() != pluginElemType {
+		for i, p := range plugins {
+			if p == nil {
 				return true
 			}
-			nameField := directStructField(elem.Elem(), "name")
-			if !nameField.IsValid() || nameField.Kind() != reflect.String {
-				return true
-			}
-			if nameField.String() == pluginName {
+			if p.Name() == pluginName {
 				selfIdx = i
 				break
 			}
 		}
 	}
-	for k := range n {
-		if k == selfIdx {
+	for i, p := range plugins {
+		if i == selfIdx {
 			continue
 		}
-		elem := plugins.Index(k)
-		if elem.Kind() != reflect.Pointer || elem.IsNil() || elem.Elem().Type() != pluginElemType {
-			return true
-		}
-		cb := directStructField(elem.Elem(), "afterAgentCallback")
-		if !cb.IsValid() || cb.Kind() != reflect.Func {
-			return true
-		}
-		if !cb.IsNil() {
+		if p == nil || p.AfterAgentCallback() != nil {
 			return true
 		}
 	}
