@@ -11,3 +11,4 @@
 
 - **model,session,adkrest:** Adds `model.LLMResponse.LiveSessionID` (embedded on `session.Event`), serialized as `liveSessionId`, stored via `raw_event` in `session/vertexai`, and written to a nullable `live_session_id` column in `session/database` that self-managed schemas must add.
 - **agent:** Adds `StateDelta` (`map[string]any`) to `agent.LiveRequest`, making `agent.LiveRequest` uncomparable with `==`.
+- **gemini:** The Gemini live connection buffers streamed text chunks as partial events followed by one joined complete turn event, and stamps `LiveSessionID` on its responses.
