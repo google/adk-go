@@ -287,7 +287,26 @@ type liveSessionImpl struct {
 	// consumedClose is set once a close sentinel (LiveRequest{Close: true}) has
 	// been accepted by this session's sender.
 	consumedClose atomic.Bool
+
+	// A live transfer hands the session to the target agent's session in
+	// three steps. beginHandoff closes handoffCh when the consumer receives
+	// the transfer's function response event: the connection's sender stops
+	// reading requests, and a Send made from then on waits. completeHandoff
+	// stores the target's session in childSess and closes handoffDone: the
+	// waiting Sends, and every later Send, Close and ConsumedQueueClose, go
+	// to childSess. abortHandoff closes handoffDone without a target, which
+	// refuses the waiting Sends with io.EOF.
+	handoffCh       chan struct{}
+	handoffDone     chan struct{}
+	handoffOnce     sync.Once
+	handoffDoneOnce sync.Once
+	// delegateMu guards childSess. It is never held across a call of
+	// childSess or a channel wait.
+	delegateMu sync.Mutex
+	childSess  agent.LiveSession
 }
+
+var errLiveHandedOff = errors.New("live session handed off")
 
 const (
 	liveHandoffSettle   = 100 * time.Millisecond
@@ -300,6 +319,8 @@ type liveFlushRequest struct {
 }
 
 type liveHandoff struct {
+	respEvID      string
+	target        string
 	respContent   *genai.Content
 	taskCompleted bool
 }
@@ -424,21 +445,86 @@ func awaitStreamingTools(ctx context.Context, dones []<-chan struct{}, limit tim
 }
 
 type eventOrError struct {
-	event *session.Event
-	err   error
+	event     *session.Event
+	err       error
+	onReceive func()
 }
 
 func newLiveSessionImpl() *liveSessionImpl {
 	return &liveSessionImpl{
-		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
-		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
+		inputCh:     make(chan agent.LiveRequest),
+		outputCh:    make(chan eventOrError),
+		done:        make(chan struct{}),
+		audioMgr:    NewAudioCacheManager(),
+		handoffCh:   make(chan struct{}),
+		handoffDone: make(chan struct{}),
 	}
 }
 
 func (s *liveSessionImpl) ConsumedQueueClose() bool {
-	return s.consumedClose.Load()
+	if s.consumedClose.Load() {
+		return true
+	}
+	child, ok := s.getChildSession().(interface{ ConsumedQueueClose() bool })
+	return ok && child.ConsumedQueueClose()
+}
+
+func (s *liveSessionImpl) beginHandoff() {
+	s.handoffOnce.Do(func() { close(s.handoffCh) })
+}
+
+func (s *liveSessionImpl) handoffStarted() bool {
+	select {
+	case <-s.handoffCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) completeHandoff(child agent.LiveSession) {
+	s.delegateMu.Lock()
+	closed := s.closeCalled.Load()
+	if !closed {
+		s.childSess = child
+	}
+	s.delegateMu.Unlock()
+	if closed {
+		_ = child.Close()
+	}
+	s.handoffDoneOnce.Do(func() { close(s.handoffDone) })
+}
+
+func (s *liveSessionImpl) abortHandoff() {
+	s.handoffDoneOnce.Do(func() { close(s.handoffDone) })
+}
+
+func (s *liveSessionImpl) getChildSession() agent.LiveSession {
+	s.delegateMu.Lock()
+	defer s.delegateMu.Unlock()
+	return s.childSess
+}
+
+func (s *liveSessionImpl) sendAfterHandoff(req agent.LiveRequest) (bool, error) {
+	select {
+	case <-s.handoffDone:
+	case <-s.done:
+		return false, io.EOF
+	}
+	child := s.getChildSession()
+	if child == nil {
+		return false, io.EOF
+	}
+	return sendAndRecordTo(child, req)
+}
+
+func sendAndRecordTo(sess agent.LiveSession, req agent.LiveRequest) (bool, error) {
+	if r, ok := sess.(interface {
+		SendAndRecord(agent.LiveRequest) (bool, error)
+	}); ok {
+		return r.SendAndRecord(req)
+	}
+	return false, sess.Send(req)
 }
 
 func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
@@ -452,6 +538,10 @@ func (s *liveSessionImpl) SendAndRecord(req agent.LiveRequest) (bool, error) {
 		return false, io.EOF
 	default:
 	}
+	if child := s.getChildSession(); child != nil {
+		return sendAndRecordTo(child, req)
+	}
+	orig := req
 	if err := utils.PrepareLiveRequest(&req); err != nil {
 		return false, err
 	}
@@ -459,14 +549,22 @@ func (s *liveSessionImpl) SendAndRecord(req agent.LiveRequest) (bool, error) {
 		s.liveQueue.Send(req)
 		return false, nil
 	}
+	if s.handoffStarted() {
+		return s.sendAfterHandoff(orig)
+	}
 	if s.sendCh != nil {
 		ack := make(chan error, 1)
 		select {
 		case s.sendCh <- liveSendRequest{req: req, ack: ack}:
+		case <-s.handoffCh:
+			return s.sendAfterHandoff(orig)
 		case <-s.done:
 			return false, io.EOF
 		}
 		err := <-ack
+		if errors.Is(err, errLiveHandedOff) {
+			return s.sendAfterHandoff(orig)
+		}
 		return err == nil && s.onSend != nil, err
 	}
 	select {
@@ -475,6 +573,8 @@ func (s *liveSessionImpl) SendAndRecord(req agent.LiveRequest) (bool, error) {
 			s.consumedClose.Store(true)
 		}
 		return false, nil
+	case <-s.handoffCh:
+		return s.sendAfterHandoff(orig)
 	case <-s.done:
 		return false, io.EOF
 	}
@@ -509,6 +609,9 @@ func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 		for {
 			select {
 			case res := <-s.outputCh:
+				if res.onReceive != nil {
+					res.onReceive()
+				}
 				if !yield(res.event, res.err) {
 					return
 				}
@@ -528,6 +631,9 @@ func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 func (s *liveSessionImpl) Close() error {
 	s.closeCalled.Store(true)
 	s.stop(errLiveSessionClosed)
+	if child := s.getChildSession(); child != nil {
+		_ = child.Close()
+	}
 	if s.finished != nil {
 		<-s.finished
 	}
@@ -546,6 +652,15 @@ func (s *liveSessionImpl) stop(cause error) {
 func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
 	select {
 	case s.outputCh <- eventOrError{event: ev}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) pushHandoffEvent(ev *session.Event) bool {
+	select {
+	case s.outputCh <- eventOrError{event: ev, onReceive: s.beginHandoff}:
 		return true
 	case <-s.done:
 		return false
@@ -1263,7 +1378,21 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			flush := func(fReq liveFlushRequest) {
 				fReq.ack <- liveConn.SendContent(connCtx, fReq.content, false)
 			}
-			handleSend := handleExternalSend
+			afterHandoff := func() {
+				select {
+				case <-connCtx.Done():
+				case fReq := <-flushCh:
+					flush(fReq)
+				}
+			}
+			handleSend := func(msg liveSendRequest) bool {
+				if sess.handoffStarted() {
+					msg.ack <- errLiveHandedOff
+					afterHandoff()
+					return false
+				}
+				return handleExternalSend(msg)
+			}
 
 			connWG.Go(func() {
 				defer close(senderDone)
@@ -1274,6 +1403,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				for {
 					select {
 					case <-connCtx.Done():
+						return
+					case <-sess.handoffCh:
+						afterHandoff()
 						return
 					case req, ok := <-sess.inputCh:
 						if !ok {
@@ -1297,6 +1429,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					select {
 					case <-connCtx.Done():
 						return
+					case <-sess.handoffCh:
+						afterHandoff()
+						return
 					case fReq := <-flushCh:
 						flush(fReq)
 						return
@@ -1317,6 +1452,11 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 					case req := <-queueCh:
+						if sess.handoffStarted() {
+							rc.PushUnreadLiveRequest(req)
+							afterHandoff()
+							return
+						}
 						if !sendLiveRequest(req, true) {
 							return
 						}
@@ -1328,6 +1468,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			handOff := func(h liveHandoff) {
 				abort := func(err error) {
 					cleanup()
+					sess.abortHandoff()
 					if err != nil {
 						endWithUserError(err)
 					}
@@ -1381,6 +1522,52 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					}
 				}
 				cleanup()
+				if h.target == "" {
+					return
+				}
+				target := f.agentToRun(runICtx, h.target)
+				if target == nil {
+					sess.abortHandoff()
+					endWithUserError(fmt.Errorf("failed to find agent: %s", h.target))
+					return
+				}
+				if rc != nil && rc.WaitLiveTransferPersist != nil && !rc.WaitLiveTransferPersist(runCtx, h.respEvID) {
+					sess.abortHandoff()
+					return
+				}
+				childLive := CloneLiveRunConfig(live)
+				if childLive.SessionResumption != nil {
+					childLive.SessionResumption.Handle = ""
+				}
+				childRC := rc.ForNewLiveSession(childLive)
+				callerRC := ctx.RunConfig()
+				childCtx := runICtx.WithContext(runconfig.ToContext(runCtx, childRC))
+				if ic, ok := childCtx.(*icontext.InvocationContext); ok {
+					var childCallerRC *agent.RunConfig
+					if callerRC != nil {
+						cp := *callerRC
+						cp.Live = childLive
+						childCallerRC = &cp
+					}
+					childCtx = ic.ForLiveTransfer(childCallerRC)
+				}
+				childSess, childEvents, err := agent.RunLive(childCtx, target)
+				if err != nil {
+					sess.abortHandoff()
+					endWithUserError(err)
+					return
+				}
+				sess.completeHandoff(childSess)
+				defer func() { _ = childSess.Close() }()
+				for cev, cerr := range childEvents {
+					if cerr != nil {
+						endWithUserError(cerr)
+						return
+					}
+					if cev != nil && !sess.pushEvent(cev) {
+						return
+					}
+				}
 			}
 
 			var pendingSend *genai.Content
@@ -1499,16 +1686,23 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						closeStartGate()
 					} else {
 						h := liveHandoff{
+							respEvID:      respEv.ID,
+							target:        respEv.Actions.TransferToAgent,
 							respContent:   clone(respEv.LLMResponse.Content),
 							taskCompleted: respondsTaskCompleted(respEv.LLMResponse.Content),
 						}
-						endsConn := h.taskCompleted
+						endsConn := h.target != "" || h.taskCompleted
 						var toolDones []<-chan struct{}
 						if endsConn {
 							toolDones = sess.cancelAllStreamingTools()
 							unawaitedToolDones = toolDones
 						}
-						if !sess.pushEvent(respEv) {
+						if endsConn && h.target != "" {
+							if !sess.pushHandoffEvent(respEv) {
+								cleanup()
+								return false
+							}
+						} else if !sess.pushEvent(respEv) {
 							if !endsConn {
 								closeStartGate()
 							}

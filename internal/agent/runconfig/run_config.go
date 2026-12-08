@@ -64,6 +64,15 @@ type RunConfig struct {
 	// buffered in a queue.
 	OnLiveRequestSend func(agent.LiveRequest) error
 
+	// WaitLiveTransferPersist, when set, blocks until the event with eventID,
+	// the function response event of a live transfer, has been handled by the
+	// runner: persisted, or skipped as an event the runner does not persist.
+	// It reports whether the target may start: false when persisting failed,
+	// when ctx ended, or when the runner stopped consuming events first.
+	// Runner.RunLive sets it; Flow.RunLive calls it before it starts the
+	// transfer target, so that the target sees the response in the session.
+	WaitLiveTransferPersist func(ctx context.Context, eventID string) bool
+
 	// MaxLLMCalls is the resolved model-call budget for this invocation. See
 	// ResolveMaxLLMCalls. Non-positive means no limit.
 	MaxLLMCalls int
@@ -89,7 +98,7 @@ type RunConfig struct {
 	unreadLive atomic.Pointer[unreadLiveRequests]
 
 	// parent points to the root RunConfig of the invocation when this RunConfig
-	// was derived via WithLiveRequestQueue, sharing llmCalls
+	// was derived via WithLiveRequestQueue or ForNewLiveSession, sharing llmCalls
 	// without copying atomics.
 	parent *RunConfig
 }
@@ -150,6 +159,7 @@ func (c *RunConfig) hasConfigBesidesQueue() bool {
 		c.RunnerManagedLive ||
 		c.OnLiveRequestRead != nil ||
 		c.OnLiveRequestSend != nil ||
+		c.WaitLiveTransferPersist != nil ||
 		c.MaxLLMCalls != 0 ||
 		c.HTTPOptions != nil ||
 		c.Labels != nil)
@@ -174,21 +184,49 @@ func (c *RunConfig) WithLiveRequestQueue(q *agent.LiveRequestQueue) *RunConfig {
 		return nil
 	}
 	out := &RunConfig{
-		StreamingMode:     StreamingModeBidi,
-		Live:              c.Live,
-		LiveRequestQueue:  q,
-		RunnerQueueLocked: c.RunnerQueueLocked,
-		RunnerManagedLive: c.RunnerManagedLive,
-		OnLiveRequestRead: c.OnLiveRequestRead,
-		OnLiveRequestSend: c.OnLiveRequestSend,
-		MaxLLMCalls:       c.MaxLLMCalls,
-		HTTPOptions:       c.HTTPOptions,
-		Labels:            c.Labels,
-		parent:            c.root(),
+		StreamingMode:           StreamingModeBidi,
+		Live:                    c.Live,
+		LiveRequestQueue:        q,
+		RunnerQueueLocked:       c.RunnerQueueLocked,
+		RunnerManagedLive:       c.RunnerManagedLive,
+		OnLiveRequestRead:       c.OnLiveRequestRead,
+		OnLiveRequestSend:       c.OnLiveRequestSend,
+		WaitLiveTransferPersist: c.WaitLiveTransferPersist,
+		MaxLLMCalls:             c.MaxLLMCalls,
+		HTTPOptions:             c.HTTPOptions,
+		Labels:                  c.Labels,
+		parent:                  c.root(),
 	}
 	if q != nil && q == c.LiveRequestQueue {
 		out.unreadLive.Store(c.ensureUnread())
 	}
+	return out
+}
+
+// ForNewLiveSession returns the RunConfig for a new live session of the same
+// invocation, such as the target of a live transfer, that connects with live.
+// It keeps c's queue, its unread-request buffer, its recording hooks and its
+// invocation-wide settings, and shares llmCalls with c's root, leaving c
+// unmodified. A nil c yields a RunConfig carrying only live.
+func (c *RunConfig) ForNewLiveSession(live *agent.LiveRunConfig) *RunConfig {
+	if c == nil {
+		return &RunConfig{StreamingMode: StreamingModeBidi, Live: live}
+	}
+	out := &RunConfig{
+		StreamingMode:           StreamingModeBidi,
+		Live:                    live,
+		LiveRequestQueue:        c.LiveRequestQueue,
+		RunnerQueueLocked:       c.RunnerQueueLocked,
+		RunnerManagedLive:       c.RunnerManagedLive,
+		OnLiveRequestRead:       c.OnLiveRequestRead,
+		OnLiveRequestSend:       c.OnLiveRequestSend,
+		WaitLiveTransferPersist: c.WaitLiveTransferPersist,
+		MaxLLMCalls:             c.MaxLLMCalls,
+		HTTPOptions:             c.HTTPOptions,
+		Labels:                  c.Labels,
+		parent:                  c.root(),
+	}
+	out.unreadLive.Store(c.ensureUnread())
 	return out
 }
 

@@ -533,6 +533,101 @@ func ExampleRunner_RunLive_eventFields() {
 	// geo_agent: audio/pcm;rate=24000 audio, turn complete false, LiveSessionID "live-session-1"
 }
 
+// When a live agent transfers to a sub-agent via transfer_to_agent, ADK sends
+// the function response as the connection's last message, closes the parent's
+// connection, and opens a new live connection for the target agent in the same
+// event stream without carrying over the parent's session resumption handle.
+func ExampleRunner_RunLive_transfer() {
+	srv := startScriptedLiveServer(
+		liveScript{afterInput: []string{
+			`{"sessionResumptionUpdate":{"newHandle":"parent-handle","resumable":true}}`,
+			`{"toolCall":{"functionCalls":[{"id":"call-1","name":"transfer_to_agent","args":{"agent_name":"billing_agent"}}]}}`,
+		}},
+		liveScript{afterSetup: []string{
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"Billing here. How can I help?"}]},"turnComplete":true}}`,
+		}},
+	)
+	defer srv.stop()
+
+	ctx := context.Background()
+	llm, err := gemini.NewModel(ctx, "gemini-live-2.5-flash-native-audio", &genai.ClientConfig{
+		Backend:     genai.BackendGeminiAPI,
+		APIKey:      "fake-key",
+		HTTPOptions: genai.HTTPOptions{BaseURL: srv.url},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	billing, err := llmagent.New(llmagent.Config{
+		Name:        "billing_agent",
+		Description: "Handles billing questions.",
+		Model:       llm,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	triage, err := llmagent.New(llmagent.Config{
+		Name:      "triage_agent",
+		Model:     llm,
+		SubAgents: []agent.Agent{billing},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             triage,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	queue := agent.NewLiveRequestQueue()
+	queue.SendContent(genai.NewContentFromText("I have a billing question.", genai.RoleUser))
+	cfg := agent.LiveRunConfig{
+		ResponseModalities: []genai.Modality{genai.ModalityText},
+		SessionResumption:  &genai.SessionResumptionConfig{},
+	}
+	liveSess, events, err := r.RunLive(ctx, "user", "s1", cfg, runner.WithLiveRequestQueue(queue))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = liveSess.Close() }()
+
+	for ev, err := range events {
+		if err != nil {
+			log.Fatal(err)
+		}
+		if ev.Actions.TransferToAgent != "" {
+			fmt.Printf("%s transferred to %s\n", ev.Author, ev.Actions.TransferToAgent)
+		}
+		if ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				if p.Text != "" {
+					fmt.Printf("%s: %s\n", ev.Author, p.Text)
+				}
+			}
+		}
+		if ev.Author == "billing_agent" && ev.TurnComplete {
+			queue.Close()
+		}
+	}
+
+	srv.mu.Lock()
+	for i, s := range srv.setups {
+		fmt.Printf("connection %d sessionResumption: %s\n", i+1, orNotSent(s.SessionResumption))
+	}
+	srv.mu.Unlock()
+
+	// Output:
+	// triage_agent transferred to billing_agent
+	// billing_agent: Billing here. How can I help?
+	// connection 1 sessionResumption: {}
+	// connection 2 sessionResumption: {}
+}
+
 // Under a sequentialagent, ADK injects the task_completed tool into each live
 // sub-agent. When a sub-agent calls task_completed, ADK sends the function
 // response, ends that sub-agent's connection, and starts the next sub-agent in

@@ -23,6 +23,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/genai"
@@ -1031,6 +1032,70 @@ type runnerLiveSession struct {
 	iCtx          agent.InvocationContext
 	storedSession session.Session
 	recordOnRead  bool
+
+	transferMu      sync.Mutex
+	transferCommits map[string]*transferCommit
+	transferClosed  bool
+}
+
+type transferCommit struct {
+	done chan struct{}
+	ok   bool
+}
+
+func (s *runnerLiveSession) transferCommitLocked(eventID string) *transferCommit {
+	if s.transferCommits == nil {
+		s.transferCommits = make(map[string]*transferCommit)
+	}
+	c, ok := s.transferCommits[eventID]
+	if !ok {
+		c = &transferCommit{done: make(chan struct{})}
+		s.transferCommits[eventID] = c
+		if s.transferClosed {
+			close(c.done)
+		}
+	}
+	return c
+}
+
+func (s *runnerLiveSession) markTransferEventCommitted(eventID string, ok bool) {
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
+	c := s.transferCommitLocked(eventID)
+	select {
+	case <-c.done:
+	default:
+		c.ok = ok
+		close(c.done)
+	}
+}
+
+func (s *runnerLiveSession) waitTransferEventCommitted(ctx context.Context, eventID string) bool {
+	s.transferMu.Lock()
+	c := s.transferCommitLocked(eventID)
+	s.transferMu.Unlock()
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		return false
+	}
+	s.transferMu.Lock()
+	delete(s.transferCommits, eventID)
+	s.transferMu.Unlock()
+	return c.ok
+}
+
+func (s *runnerLiveSession) releaseTransferWaiters() {
+	s.transferMu.Lock()
+	defer s.transferMu.Unlock()
+	s.transferClosed = true
+	for _, c := range s.transferCommits {
+		select {
+		case <-c.done:
+		default:
+			close(c.done)
+		}
+	}
 }
 
 func (s *runnerLiveSession) Send(req agent.LiveRequest) error {
@@ -1169,13 +1234,14 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		cfg.ResponseModalities = []genai.Modality{genai.ModalityAudio}
 	}
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
-		StreamingMode:     runconfig.StreamingModeBidi,
-		Live:              llminternal.CloneLiveRunConfig(&cfg),
-		LiveRequestQueue:  options.liveRequestQueue,
-		RunnerQueueLocked: options.liveRequestQueue != nil,
-		RunnerManagedLive: true,
-		OnLiveRequestRead: onLiveRequestRead,
-		OnLiveRequestSend: onLiveRequestSend,
+		StreamingMode:           runconfig.StreamingModeBidi,
+		Live:                    llminternal.CloneLiveRunConfig(&cfg),
+		LiveRequestQueue:        options.liveRequestQueue,
+		RunnerQueueLocked:       options.liveRequestQueue != nil,
+		RunnerManagedLive:       true,
+		OnLiveRequestRead:       onLiveRequestRead,
+		OnLiveRequestSend:       onLiveRequestSend,
+		WaitLiveTransferPersist: liveSess.waitTransferEventCommitted,
 	})
 	ctx = r.withPluginManager(ctx)
 
@@ -1246,6 +1312,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		if r.pluginManager != nil {
 			defer r.pluginManager.RunAfterRunCallback(iCtx)
 		}
+		defer liveSess.releaseTransferWaiters()
 
 		var bufferedEvents []*session.Event
 		isTranscribing := false
@@ -1281,6 +1348,8 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				return
 			}
 			stampTimestamp(iCtx, event)
+			isTransferEv := event.Actions.TransferToAgent != ""
+			transferEvID := event.ID
 
 			if !event.LLMResponse.Partial {
 				if event.NodeInfo != nil && event.NodeInfo.MessageAsOutput && event.LLMResponse.Content != nil {
@@ -1294,6 +1363,9 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				record := event.Actions.Compaction
 				modifiedEvent, pluginErr := r.pluginManager.RunOnEventCallback(iCtx, event)
 				if pluginErr != nil {
+					if isTransferEv {
+						liveSess.markTransferEventCommitted(transferEvID, false)
+					}
 					if !yield(nil, pluginErr) {
 						return
 					}
@@ -1301,6 +1373,36 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 				event = fromPlugin(event, modifiedEvent, record)
 				stampTimestamp(iCtx, event)
+			}
+
+			authorChanged := len(bufferedEvents) > 0 && event.Author != "" && bufferedEvents[0].Author != "" && event.Author != bufferedEvents[0].Author
+			if isTransferEv || event.Actions.TransferToAgent != "" || authorChanged {
+				isTranscribing = false
+				type persisted struct {
+					ev  *session.Event
+					err error
+				}
+				out := make([]persisted, 0, len(bufferedEvents)+1)
+				flushOK := true
+				for _, bufferedEvent := range bufferedEvents {
+					ev, err := persist(iCtx, bufferedEvent, true)
+					if err != nil {
+						flushOK = false
+					}
+					out = append(out, persisted{ev, err})
+				}
+				bufferedEvents = nil
+				ev, err := persist(iCtx, event, false)
+				if isTransferEv {
+					liveSess.markTransferEventCommitted(transferEvID, flushOK && err == nil)
+				}
+				out = append(out, persisted{ev, err})
+				for _, p := range out {
+					if !yield(p.ev, p.err) {
+						return
+					}
+				}
+				continue
 			}
 
 			if event.LLMResponse.Partial && (event.LLMResponse.InputTranscription != nil || event.LLMResponse.OutputTranscription != nil) {

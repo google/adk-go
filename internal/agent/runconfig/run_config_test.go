@@ -15,6 +15,7 @@
 package runconfig
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -23,7 +24,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 )
 
-func TestWithLiveRequestQueue(t *testing.T) {
+func TestWithLiveRequestQueueAndForNewLiveSession(t *testing.T) {
 	var nilRC *RunConfig
 	if got := nilRC.WithLiveRequestQueue(nil); got != nil {
 		t.Fatalf("(*RunConfig)(nil).WithLiveRequestQueue(nil) = %+v, want nil", got)
@@ -42,18 +43,20 @@ func TestWithLiveRequestQueue(t *testing.T) {
 
 	liveCfg := &agent.LiveRunConfig{SaveLiveBlob: true}
 	root := &RunConfig{
-		StreamingMode:     StreamingModeBidi,
-		Live:              liveCfg,
-		LiveRequestQueue:  q1,
-		RunnerQueueLocked: true,
-		RunnerManagedLive: true,
-		OnLiveRequestRead: func(*agent.LiveRequest) error { return nil },
-		OnLiveRequestSend: func(agent.LiveRequest) error { return nil },
-		MaxLLMCalls:       2,
+		StreamingMode:           StreamingModeBidi,
+		Live:                    liveCfg,
+		LiveRequestQueue:        q1,
+		RunnerQueueLocked:       true,
+		RunnerManagedLive:       true,
+		OnLiveRequestRead:       func(*agent.LiveRequest) error { return nil },
+		OnLiveRequestSend:       func(agent.LiveRequest) error { return nil },
+		WaitLiveTransferPersist: func(context.Context, string) bool { return true },
+		MaxLLMCalls:             2,
 	}
 
 	sameQueueChild := root.WithLiveRequestQueue(q1)
 	otherQueueChild := root.WithLiveRequestQueue(q2)
+	transferChild := root.ForNewLiveSession(&agent.LiveRunConfig{})
 
 	root.PushUnreadLiveRequest(agent.LiveRequest{Content: genai.NewContentFromText("shared", genai.RoleUser)})
 	if _, ok := otherQueueChild.PopUnreadLiveRequest(); ok {
@@ -63,6 +66,11 @@ func TestWithLiveRequestQueue(t *testing.T) {
 		t.Errorf("sameQueueChild.PopUnreadLiveRequest() = (%+v, %v), want shared", got, ok)
 	}
 
+	root.PushUnreadLiveRequest(agent.LiveRequest{Content: genai.NewContentFromText("handoff", genai.RoleUser)})
+	if got, ok := transferChild.PopUnreadLiveRequest(); !ok || got.Content.Parts[0].Text != "handoff" {
+		t.Errorf("transferChild.PopUnreadLiveRequest() = (%+v, %v), want handoff", got, ok)
+	}
+
 	// Shared llmCalls budget across root and derived RunConfigs.
 	if err := root.IncrementAndEnforceLLMCallsLimit(); err != nil {
 		t.Fatalf("call 1 error = %v", err)
@@ -70,7 +78,7 @@ func TestWithLiveRequestQueue(t *testing.T) {
 	if err := sameQueueChild.IncrementAndEnforceLLMCallsLimit(); err != nil {
 		t.Fatalf("call 2 error = %v", err)
 	}
-	if err := otherQueueChild.IncrementAndEnforceLLMCallsLimit(); !errors.Is(err, agent.ErrLLMCallsLimitExceeded) {
+	if err := transferChild.IncrementAndEnforceLLMCallsLimit(); !errors.Is(err, agent.ErrLLMCallsLimitExceeded) {
 		t.Errorf("call 3 error = %v, want ErrLLMCallsLimitExceeded", err)
 	}
 }

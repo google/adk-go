@@ -611,9 +611,13 @@ func (a *llmAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter
 	}
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
+		// Events after a live transfer belong to the target agent's RunLive,
+		// so an agent that transfers back to this one must not save its output twice.
+		transferred := false
 		for ev, err := range innerIter {
-			if err == nil {
+			if err == nil && !transferred {
 				a.maybeSaveOutputToState(ev)
+				transferred = ev != nil && ev.Actions.TransferToAgent != ""
 			}
 			if !yield(ev, err) {
 				return
