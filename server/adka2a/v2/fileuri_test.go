@@ -424,3 +424,54 @@ func TestExecutor_ConversionErrorBeforeRunnerProvider(t *testing.T) {
 		t.Errorf("RunnerProvider called %d times, BeforeExecuteCallback %d times, want 0 and 0", providerCalls, callbackCalls)
 	}
 }
+
+func TestExecutor_ConverterContext(t *testing.T) {
+	type requestKey struct{}
+	const uri = "gs://shared/a.pdf"
+	var converterSawRequest bool
+	converter := func(ctx context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
+		converterSawRequest = ctx.Value(requestKey{}) == "request"
+		if url := part.URL(); url != "" {
+			return &genai.Part{FileData: &genai.FileData{FileURI: string(url), MIMEType: part.MediaType}}, nil
+		}
+		return ToGenAIPart(part)
+	}
+	cfg := ExecutorConfig{
+		A2APartConverter: converter,
+		// The executor checks the converter's output in the callback's context.
+		FileURIPolicy: contextPredicate("from callback"),
+		BeforeExecuteCallback: func(ctx context.Context, _ *a2asrv.ExecutorContext) (context.Context, error) {
+			return context.WithValue(ctx, ctxKey{}, "from callback"), nil
+		},
+	}
+	ctx := context.WithValue(t.Context(), requestKey{}, "request")
+
+	llm := executeOnce(t, ctx, cfg, a2a.NewFileURLPart(uri, "application/pdf"))
+
+	if !converterSawRequest {
+		t.Error("the converter did not get the request's context")
+	}
+	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
+		t.Errorf("model request files (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecutor_RoleReadBeforeCallback(t *testing.T) {
+	var role string
+	cfg := ExecutorConfig{
+		BeforeExecuteCallback: func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+			ec.Message.Role = a2a.MessageRoleAgent
+			return ctx, nil
+		},
+		// The runner rewrites the inbound role for the model, so read the
+		// content the executor hands to the runner.
+		AfterExecuteCallback: func(ec ExecutorContext, _ *a2a.TaskStatusUpdateEvent, _ error) error {
+			role = ec.UserContent().Role
+			return nil
+		},
+	}
+	executeOnce(t, t.Context(), cfg)
+	if role != genai.RoleUser {
+		t.Errorf("UserContent().Role = %q, want %q", role, genai.RoleUser)
+	}
+}
