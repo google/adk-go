@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/adk/agent"
 	agentinternal "google.golang.org/adk/internal/agent"
+	"google.golang.org/adk/internal/utils"
 	"google.golang.org/adk/session"
 )
 
@@ -97,7 +98,7 @@ func (a *loopAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, e
 
 			shouldExit := false
 			for _, subAgent := range ctx.Agent().SubAgents() {
-				for event, err := range subAgent.Run(ctx) {
+				for event, err := range subAgent.Run(utils.PassErrRelay(ctx, subAgent)) {
 					// A failed sub-agent ends the loop, as in adk-python. Retrying
 					// it would repeat the same failure, forever when there is no
 					// MaxIterations.
