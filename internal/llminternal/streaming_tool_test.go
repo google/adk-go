@@ -1068,21 +1068,35 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			sess := newLive(t)
-			var stopped bool
+			stopDone := make(chan struct{})
+			var (
+				stopResp map[string]any
+				stopErr  error
+			)
 			flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-					// What a stop_streaming call from the same batch does when
-					// it runs while this callback is still running.
-					stopped = sess.CancelAllStreamingTools("test_stream")
+					// A concurrent stop_streaming call runs while this callback
+					// is still running, cancels the registered tool, and waits
+					// on toolDone until handleFunctionCalls finishes cleanup.
+					go func() {
+						defer close(stopDone)
+						stopResp, stopErr = stopStreaming(t.Context(), sess, "test_stream")
+					}()
+					synctest.Wait()
 					return nil, nil
 				},
 			}}
 
 			run(t, flow, streamTool, sess)
+			<-stopDone
 			synctest.Wait()
 
-			if !stopped {
-				t.Fatal("stop found no registered streaming tool")
+			if stopErr != nil {
+				t.Fatalf("stopStreaming failed: %v", stopErr)
+			}
+			wantStop := map[string]any{"status": "Successfully stopped all running instances of test_stream"}
+			if diff := cmp.Diff(wantStop, stopResp); diff != "" {
+				t.Fatalf("stopStreaming response mismatch (-want +got):\n%s", diff)
 			}
 			if ran.Load() {
 				t.Error("streaming tool started after it was stopped")

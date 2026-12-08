@@ -651,6 +651,65 @@ func TestLiveConnectionRecvKeepsUsageOnBufferedTurnComplete(t *testing.T) {
 	}
 }
 
+// Recv stamps the identifier from the connection's setupComplete on every
+// response, including the ones it buffers when a turn ends. The test fails if
+// the stamp is dropped from Recv, or moved before the return of a buffered
+// response.
+func TestLiveConnectionRecvStampsLiveSessionID(t *testing.T) {
+	t.Run("session id from setupComplete stamped on every response kind", func(t *testing.T) {
+		conn := connectFakeLiveServingWithSetupComplete(t,
+			`{"setupComplete":{"sessionId":"live-sess-42"}}`,
+			`{"sessionResumptionUpdate":{"newHandle":"h-1","resumable":true}}`,
+			`{"toolCall":{"functionCalls":[{"id":"c-1","name":"fn","args":{}}]}}`,
+			`{"serverContent":{"inputTranscription":{"text":"in-txt"},"outputTranscription":{"text":"out-txt"}}}`,
+			`{"serverContent":{"turnComplete":true}}`,
+		)
+		var got []*model.LLMResponse
+		for range 6 {
+			resp, err := conn.Recv(t.Context())
+			if err != nil {
+				t.Fatalf("Recv failed: %v", err)
+			}
+			got = append(got, resp)
+		}
+		want := []*model.LLMResponse{
+			{SessionResumptionHandle: "h-1", LiveSessionID: "live-sess-42"},
+			{
+				Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "c-1", Name: "fn", Args: map[string]any{}}},
+				}},
+				LiveSessionID: "live-sess-42",
+			},
+			{
+				InputTranscription:  &genai.Transcription{Text: "in-txt"},
+				OutputTranscription: &genai.Transcription{Text: "out-txt"},
+				Partial:             true,
+				LiveSessionID:       "live-sess-42",
+			},
+			{InputTranscription: &genai.Transcription{Text: "in-txt", Finished: true}, LiveSessionID: "live-sess-42"},
+			{OutputTranscription: &genai.Transcription{Text: "out-txt", Finished: true}, LiveSessionID: "live-sess-42"},
+			{TurnComplete: true, LiveSessionID: "live-sess-42"},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Recv sequence mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("empty setupComplete leaves LiveSessionID empty", func(t *testing.T) {
+		conn := connectFakeLiveServingWithSetupComplete(t,
+			`{"setupComplete":{}}`,
+			`{"serverContent":{"modelTurn":{"parts":[{"text":"hi"}],"role":"model"},"turnComplete":true}}`,
+		)
+		got, err := conn.Recv(t.Context())
+		if err != nil {
+			t.Fatalf("Recv failed: %v", err)
+		}
+		if got.LiveSessionID != "" {
+			t.Errorf("Recv LiveSessionID = %q, want \"\"", got.LiveSessionID)
+		}
+	})
+}
+
 func TestLiveConnectionSendAudioStreamEnd(t *testing.T) {
 	conn, frames := connectFakeLive(t, genai.BackendGeminiAPI, "gemini-2.5-flash-native-audio-latest")
 	if err := conn.SendAudioStreamEnd(t.Context()); err != nil {
@@ -692,7 +751,8 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 			messages: []string{`{"goAway":{"timeLeft":"5s"}}`},
 			want: []*model.LLMResponse{
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -702,9 +762,11 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 			want: []*model.LLMResponse{
 				{
 					SessionResumptionHandle: "h-co",
+					LiveSessionID:           "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 3 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 3 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -718,21 +780,26 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 				{
 					OutputTranscription: &genai.Transcription{Text: "bye"},
 					Partial:             true,
+					LiveSessionID:       "live-s1",
 				},
 				{
 					OutputTranscription: &genai.Transcription{Text: "bye", Finished: true},
+					LiveSessionID:       "live-s1",
 				},
 				{
 					Content: &genai.Content{
 						Role:  "model",
 						Parts: []*genai.Part{{Text: "bye"}},
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					TurnComplete: true,
+					TurnComplete:  true,
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -745,12 +812,15 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 						Role:  "model",
 						Parts: []*genai.Part{{Text: "hello"}},
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					TurnComplete: true,
+					TurnComplete:  true,
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -765,9 +835,11 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 							{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: "fn", Args: map[string]any{}}},
 						},
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 1 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 1 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -781,9 +853,11 @@ func TestLiveConnectionRecvGoAway(t *testing.T) {
 						CandidatesTokenCount: 2,
 						TotalTokenCount:      6,
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 4 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 4 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -858,12 +932,13 @@ func connectFakeLiveServingBackendModel(t *testing.T, backend genai.Backend, mod
 	return conn
 }
 
-func assertRecvSequence(t *testing.T, conn *googlellm.LiveConnection, want []*model.LLMResponse) {
+func assertRecvSequence(t *testing.T, conn *googlellm.LiveConnection, sessionID string, want []*model.LLMResponse) {
 	t.Helper()
 	wantWithEOF := make([]*model.LLMResponse, 0, len(want)+1)
 	wantWithEOF = append(wantWithEOF, want...)
 	wantWithEOF = append(wantWithEOF, &model.LLMResponse{
 		SessionResumptionHandle: "__eof__",
+		LiveSessionID:           sessionID,
 	})
 	got := make([]*model.LLMResponse, 0, len(wantWithEOF))
 	for i := range wantWithEOF {
@@ -897,6 +972,7 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 						VoiceActivityType: genai.VoiceActivityTypeActivityEnd,
 						AudioOffset:       2 * time.Second,
 					},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -910,6 +986,7 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 						VoiceActivityType: genai.VoiceActivityTypeActivityEnd,
 						AudioOffset:       2 * time.Second,
 					},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -920,6 +997,7 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 			want: []*model.LLMResponse{
 				{
 					VoiceActivity: &genai.VoiceActivity{},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -932,15 +1010,18 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 			want: []*model.LLMResponse{
 				{
 					SessionResumptionHandle: "h-1",
+					LiveSessionID:           "live-s1",
 				},
 				{
 					VoiceActivity: &genai.VoiceActivity{
 						VoiceActivityType: genai.VoiceActivityTypeActivityStart,
 						AudioOffset:       500 * time.Millisecond,
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 3 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 3 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -955,27 +1036,33 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 				{
 					OutputTranscription: &genai.Transcription{Text: "hi"},
 					Partial:             true,
+					LiveSessionID:       "live-s1",
 				},
 				{
 					OutputTranscription: &genai.Transcription{Text: "hi", Finished: true},
+					LiveSessionID:       "live-s1",
 				},
 				{
 					Content: &genai.Content{
 						Role:  "model",
 						Parts: []*genai.Part{{Text: "ok"}},
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					TurnComplete: true,
+					TurnComplete:  true,
+					LiveSessionID: "live-s1",
 				},
 				{
 					VoiceActivity: &genai.VoiceActivity{
 						VoiceActivityType: genai.VoiceActivityTypeActivityEnd,
 						AudioOffset:       1500 * time.Millisecond,
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -993,15 +1080,18 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 							{FunctionCall: &genai.FunctionCall{ID: "fc-1", Name: "fn", Args: map[string]any{}}},
 						},
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
 					VoiceActivity: &genai.VoiceActivity{
 						VoiceActivityType: genai.VoiceActivityTypeActivityStart,
 						AudioOffset:       500 * time.Millisecond,
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 2 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -1014,15 +1104,18 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 			want: []*model.LLMResponse{
 				{
 					UsageMetadata: wantLiveUsage,
+					LiveSessionID: "live-s1",
 				},
 				{
 					VoiceActivity: &genai.VoiceActivity{
 						VoiceActivityType: genai.VoiceActivityTypeActivityEnd,
 						AudioOffset:       time.Second,
 					},
+					LiveSessionID: "live-s1",
 				},
 				{
-					GoAway: &genai.LiveServerGoAway{TimeLeft: 4 * time.Second},
+					GoAway:        &genai.LiveServerGoAway{TimeLeft: 4 * time.Second},
+					LiveSessionID: "live-s1",
 				},
 			},
 		},
@@ -1035,10 +1128,12 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 			want: []*model.LLMResponse{
 				{
 					SessionResumptionHandle: "h-nonterm",
+					LiveSessionID:           "live-s1",
 				},
 				{
 					InputTranscription: &genai.Transcription{Text: "hi"},
 					Partial:            true,
+					LiveSessionID:      "live-s1",
 				},
 			},
 		},
@@ -1047,7 +1142,7 @@ func TestLiveConnectionRecvVoiceActivityAndCoOccurrence(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := connectFakeLiveServingBackendModel(t, tc.backend, "gemini-live-2.5-flash-preview", setupWithSessionID, tc.messages...)
-			assertRecvSequence(t, conn, tc.want)
+			assertRecvSequence(t, conn, "live-s1", tc.want)
 		})
 	}
 }
@@ -1065,10 +1160,10 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{},
-			{TurnComplete: true},
+			{LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("finished with empty incoming text returns accumulated and resets", func(t *testing.T) {
@@ -1079,12 +1174,12 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "hel"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "lo"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "hello", Finished: true}},
-			{TurnComplete: true},
+			{InputTranscription: &genai.Transcription{Text: "hel"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "lo"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "hello", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("finished with incoming equal to accumulated deduplicates", func(t *testing.T) {
@@ -1098,15 +1193,15 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "hello"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: " there"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "hello there", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "hello"}, Partial: true},
-			{OutputTranscription: &genai.Transcription{Text: " there"}, Partial: true},
-			{OutputTranscription: &genai.Transcription{Text: "hello there", Finished: true}},
-			{TurnComplete: true},
+			{InputTranscription: &genai.Transcription{Text: "hello"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: " there"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "hello there", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "hello"}, Partial: true, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: " there"}, Partial: true, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "hello there", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("finished with new incoming suffix appends to accumulated", func(t *testing.T) {
@@ -1116,11 +1211,11 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{OutputTranscription: &genai.Transcription{Text: "hello "}, Partial: true},
-			{OutputTranscription: &genai.Transcription{Text: "hello world", Finished: true}},
-			{TurnComplete: true},
+			{OutputTranscription: &genai.Transcription{Text: "hello "}, Partial: true, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "hello world", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("finished with empty accumulators emits empty finished transcription", func(t *testing.T) {
@@ -1129,10 +1224,10 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"outputTranscription":{"finished":true}}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "", Finished: true}},
+			{InputTranscription: &genai.Transcription{Text: "", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "", Finished: true}, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("generationComplete flushes accumulators and omits trailing empty response", func(t *testing.T) {
@@ -1143,13 +1238,13 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "in-1"}, Partial: true},
-			{OutputTranscription: &genai.Transcription{Text: "out-1"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "in-1", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "out-1", Finished: true}},
-			{TurnComplete: true},
+			{InputTranscription: &genai.Transcription{Text: "in-1"}, Partial: true, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "out-1"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "in-1", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "out-1", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("generationComplete with empty accumulators returns single empty response", func(t *testing.T) {
@@ -1157,9 +1252,9 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"generationComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{},
+			{LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("generationComplete with usageMetadata yields flushed transcriptions then usage", func(t *testing.T) {
@@ -1168,11 +1263,11 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"generationComplete":true},`+liveUsageJSON+`}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "in-u"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "in-u", Finished: true}},
-			{UsageMetadata: wantLiveUsage},
+			{InputTranscription: &genai.Transcription{Text: "in-u"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "in-u", Finished: true}, LiveSessionID: "live-s1"},
+			{UsageMetadata: wantLiveUsage, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("multi-field serverContent isolates transcriptions", func(t *testing.T) {
@@ -1183,22 +1278,23 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "hi"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "hi", Finished: true}},
-			{TurnComplete: true},
-			{InputTranscription: &genai.Transcription{Text: "u", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "m", Finished: true}},
+			{InputTranscription: &genai.Transcription{Text: "hi"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "hi", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "u", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "m", Finished: true}, LiveSessionID: "live-s1"},
 			{
 				Content: &genai.Content{
 					Role:  "model",
 					Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{0, 0, 0}}}},
 				},
+				LiveSessionID: "live-s1",
 			},
-			{InputTranscription: &genai.Transcription{Text: "u2"}, Partial: true},
-			{InputTranscription: &genai.Transcription{Text: "u2", Finished: true}},
-			{TurnComplete: true},
+			{InputTranscription: &genai.Transcription{Text: "u2"}, Partial: true, LiveSessionID: "live-s1"},
+			{InputTranscription: &genai.Transcription{Text: "u2", Finished: true}, LiveSessionID: "live-s1"},
+			{TurnComplete: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("gemini 3.x splits single-frame input and output transcriptions", func(t *testing.T) {
@@ -1206,10 +1302,10 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"inputTranscription":{"text":"hi"},"outputTranscription":{"text":"hello"}}}`,
 		)
 		want := []*model.LLMResponse{
-			{InputTranscription: &genai.Transcription{Text: "hi", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "hello"}, Partial: true},
+			{InputTranscription: &genai.Transcription{Text: "hi", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "hello"}, Partial: true, LiveSessionID: "live-s1"},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("partless modelTurn and empty toolCall preserve Content nil and grounding", func(t *testing.T) {
@@ -1223,21 +1319,24 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 			`{"serverContent":{"turnComplete":true}}`,
 		)
 		want := []*model.LLMResponse{
-			{},
+			{LiveSessionID: "live-s1"},
 			{
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-partless"}},
+				LiveSessionID:     "live-s1",
 			},
-			{},
+			{LiveSessionID: "live-s1"},
 			{
 				InputTranscription:  &genai.Transcription{Text: "in-p"},
 				OutputTranscription: &genai.Transcription{Text: "out-p"},
 				Partial:             true,
+				LiveSessionID:       "live-s1",
 			},
-			{InputTranscription: &genai.Transcription{Text: "in-p", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "out-p", Finished: true}},
+			{InputTranscription: &genai.Transcription{Text: "in-p", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "out-p", Finished: true}, LiveSessionID: "live-s1"},
 			{
 				TurnComplete:      true,
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-partless"}},
+				LiveSessionID:     "live-s1",
 			},
 			{
 				Content: &genai.Content{
@@ -1245,6 +1344,7 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 					Parts: []*genai.Part{{Text: "thinking"}},
 				},
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-combo"}},
+				LiveSessionID:     "live-s1",
 			},
 			{
 				Content: &genai.Content{
@@ -1253,12 +1353,14 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 						{FunctionCall: &genai.FunctionCall{ID: "fc-c", Name: "act", Args: map[string]any{}}},
 					},
 				},
+				LiveSessionID: "live-s1",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s1",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 
 	t.Run("serverContent toolCall without modelTurn, non-terminal usage, grounding with dual transcriptions, and empty toolCall with usage", func(t *testing.T) {
@@ -1276,37 +1378,45 @@ func TestLiveConnectionRecvTranscriptionLifecycleAndEdges(t *testing.T) {
 					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "fc-sc", Name: "do", Args: map[string]any{}}}},
 				},
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-sc"}},
+				LiveSessionID:     "live-s1",
 			},
 			{
 				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "hi"}}},
 				Partial:       true,
 				UsageMetadata: wantLiveUsage,
+				LiveSessionID: "live-s1",
 			},
 			{
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-dual"}},
+				LiveSessionID:     "live-s1",
 			},
 			{
 				InputTranscription: &genai.Transcription{Text: "in-d"},
 				Partial:            true,
+				LiveSessionID:      "live-s1",
 			},
 			{
 				OutputTranscription: &genai.Transcription{Text: "out-d"},
 				Partial:             true,
+				LiveSessionID:       "live-s1",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "hi"}}},
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-dual"}},
+				LiveSessionID:     "live-s1",
 			},
 			{
 				UsageMetadata: wantLiveUsage,
+				LiveSessionID: "live-s1",
 			},
-			{InputTranscription: &genai.Transcription{Text: "in-d", Finished: true}},
-			{OutputTranscription: &genai.Transcription{Text: "out-d", Finished: true}},
+			{InputTranscription: &genai.Transcription{Text: "in-d", Finished: true}, LiveSessionID: "live-s1"},
+			{OutputTranscription: &genai.Transcription{Text: "out-d", Finished: true}, LiveSessionID: "live-s1"},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s1",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s1", want)
 	})
 }
 
@@ -1323,31 +1433,37 @@ func TestLiveConnectionRecvGemini3xTranscriptionAndGroundingDefault(t *testing.T
 	)
 
 	want := []*model.LLMResponse{
-		{},
-		{},
+		{LiveSessionID: "live-s3"},
+		{LiveSessionID: "live-s3"},
 		{
 			InputTranscription: &genai.Transcription{Text: "ask 3.1", Finished: true},
+			LiveSessionID:      "live-s3",
 		},
 		{
 			OutputTranscription: &genai.Transcription{Text: "ans"},
 			Partial:             true,
+			LiveSessionID:       "live-s3",
 		},
 		{
 			OutputTranscription: &genai.Transcription{Text: "wer"},
 			Partial:             true,
+			LiveSessionID:       "live-s3",
 		},
 		{
 			OutputTranscription: &genai.Transcription{Text: "answer", Finished: true},
+			LiveSessionID:       "live-s3",
 		},
 		{
 			TurnComplete:      true,
 			GroundingMetadata: &genai.GroundingMetadata{},
+			LiveSessionID:     "live-s3",
 		},
 		{
-			Interrupted: true,
+			Interrupted:   true,
+			LiveSessionID: "live-s3",
 		},
 	}
-	assertRecvSequence(t, conn, want)
+	assertRecvSequence(t, conn, "live-s3", want)
 }
 
 func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *testing.T) {
@@ -1471,6 +1587,7 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 					GoogleMapsWidgetContextToken: "tok-1",
 					SourceFlaggingUris:           []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "s1", FlagContentURI: "https://flag/1"}},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
 				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "p2"}}},
@@ -1490,6 +1607,7 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 						},
 					},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
 				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "p1p2"}}},
@@ -1521,12 +1639,15 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 					GoogleMapsWidgetContextToken: "tok-1",
 					SourceFlaggingUris:           []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "s1", FlagContentURI: "https://flag/1"}},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s4",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s4",
 			},
 		}
 		if diff := cmp.Diff(want, got); diff != "" {
@@ -1556,6 +1677,7 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 					GoogleMapsWidgetContextToken: "tok-old",
 					SourceFlaggingUris:           []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "old", FlagContentURI: "https://flag/old"}},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
 				GroundingMetadata: &genai.GroundingMetadata{
@@ -1564,6 +1686,7 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 					GoogleMapsWidgetContextToken: "tok-new",
 					SourceFlaggingUris:           []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "new", FlagContentURI: "https://flag/new"}},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
 				Content: &genai.Content{
@@ -1579,36 +1702,44 @@ func TestLiveConnectionRecvGroundingMetadataMergeLifecycleAndConcurrentRead(t *t
 					GoogleMapsWidgetContextToken: "tok-new",
 					SourceFlaggingUris:           []*genai.GroundingMetadataSourceFlaggingURI{{SourceID: "new", FlagContentURI: "https://flag/new"}},
 				},
+				LiveSessionID: "live-s4",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s4",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "a"}}},
 				Partial:           true,
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-int"}},
+				LiveSessionID:     "live-s4",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ab"}}},
 				Interrupted:       true,
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-int"}},
+				LiveSessionID:     "live-s4",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s4",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "c"}}},
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-mt-tc"}},
+				LiveSessionID:     "live-s4",
 			},
 			{
 				TurnComplete:      true,
 				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q-mt-tc"}},
+				LiveSessionID:     "live-s4",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-s4",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-s4", want)
 	})
 }
 
@@ -1768,24 +1899,29 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 		)
 		want := []*model.LLMResponse{
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "t1", Thought: true}}},
-				Partial: true,
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "t1", Thought: true}}},
+				Partial:       true,
+				LiveSessionID: "live-buf",
 			},
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "t1 t2", Thought: true}}},
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "t1 t2", Thought: true}}},
+				LiveSessionID: "live-buf",
 			},
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ans"}}},
-				Partial: true,
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ans"}}},
+				Partial:       true,
+				LiveSessionID: "live-buf",
 			},
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ans"}}},
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ans"}}},
+				LiveSessionID: "live-buf",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-buf",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-buf", want)
 	})
 
 	t.Run("interleaved_inline_data_empty_tool_call_flush_and_standalone_tool_call", func(t *testing.T) {
@@ -1802,32 +1938,38 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "he"}}},
 				Partial:           true,
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 			{
 				Content: &genai.Content{
 					Role:  "model",
 					Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{0, 0, 0}}}},
 				},
+				LiveSessionID: "live-buf",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "he"}}},
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "llo"}}},
-				Partial: true,
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "llo"}}},
+				Partial:       true,
+				LiveSessionID: "live-buf",
 			},
 			{
-				Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "llo"}}},
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "llo"}}},
+				LiveSessionID: "live-buf",
 			},
 			{
 				Content: &genai.Content{
 					Role:  "model",
 					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "fn", Args: map[string]any{}}}},
 				},
+				LiveSessionID: "live-buf",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-buf", want)
 	})
 
 	t.Run("remaining_parts_keep_partial_true_when_frame_contained_text", func(t *testing.T) {
@@ -1837,7 +1979,8 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 			)
 			want := []*model.LLMResponse{
 				{
-					Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "a"}}},
+					Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "a"}}},
+					LiveSessionID: "live-buf",
 				},
 				{
 					Content: &genai.Content{
@@ -1846,10 +1989,11 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 							ExecutableCode: &genai.ExecutableCode{Code: "print(1)", Language: genai.LanguagePython},
 						}},
 					},
-					Partial: true,
+					Partial:       true,
+					LiveSessionID: "live-buf",
 				},
 			}
-			assertRecvSequence(t, conn, want)
+			assertRecvSequence(t, conn, "live-buf", want)
 		})
 
 		t.Run("text_and_inline_data_with_turn_complete", func(t *testing.T) {
@@ -1862,16 +2006,19 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 						Role:  "model",
 						Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{0, 0, 0}}}},
 					},
-					Partial: true,
+					Partial:       true,
+					LiveSessionID: "live-buf",
 				},
 				{
-					Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "a"}}},
+					Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "a"}}},
+					LiveSessionID: "live-buf",
 				},
 				{
-					TurnComplete: true,
+					TurnComplete:  true,
+					LiveSessionID: "live-buf",
 				},
 			}
-			assertRecvSequence(t, conn, want)
+			assertRecvSequence(t, conn, "live-buf", want)
 		})
 	})
 
@@ -1886,14 +2033,16 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "hel"}}},
 				Partial:           true,
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 			{
 				Content:           &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "hel"}}},
 				Interrupted:       true,
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-buf", want)
 	})
 
 	t.Run("interrupted_inline_data_with_empty_pending_text_emits_standalone_interrupted_and_resets_grounding", func(t *testing.T) {
@@ -1906,23 +2055,27 @@ func TestLiveConnectionRecv_ModelTurnBufferingAndFlushBoundaries(t *testing.T) {
 		want := []*model.LLMResponse{
 			{
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 			{
 				Content: &genai.Content{
 					Role:  "model",
 					Parts: []*genai.Part{{InlineData: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{0, 0, 0}}}},
 				},
-				Interrupted: true,
+				Interrupted:   true,
+				LiveSessionID: "live-buf",
 			},
 			{
 				Interrupted:       true,
 				GroundingMetadata: g1,
+				LiveSessionID:     "live-buf",
 			},
 			{
-				TurnComplete: true,
+				TurnComplete:  true,
+				LiveSessionID: "live-buf",
 			},
 		}
-		assertRecvSequence(t, conn, want)
+		assertRecvSequence(t, conn, "live-buf", want)
 	})
 
 	t.Run("normal_websocket_close_wraps_ErrLiveConnectionClosed", func(t *testing.T) {

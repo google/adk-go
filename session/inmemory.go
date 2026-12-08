@@ -416,6 +416,13 @@ func (s *session) appendEvent(event *Event) error {
 	return nil
 }
 
+// CommitDirectEvent appends event and applies its state delta to s under s.mu.
+func (s *session) CommitDirectEvent(event *Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendEvent(event)
+}
+
 type events []*Event
 
 func (e events) All() iter.Seq[*Event] {
