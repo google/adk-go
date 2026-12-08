@@ -22,6 +22,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -201,4 +202,153 @@ func TestForwardingService_Errors(t *testing.T) {
 			}
 		})
 	}
+}
+
+type recordingMetaService struct {
+	artifact.Service
+	lastSaveReq *artifact.SaveRequest
+}
+
+func (r *recordingMetaService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	r.lastSaveReq = req
+	return r.Service.Save(ctx, req)
+}
+
+type metadataTrackingParent struct {
+	*artifactinternal.Artifacts
+	actions *session.EventActions
+}
+
+func (p *metadataTrackingParent) Save(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error) {
+	resp, err := p.Artifacts.Save(ctx, name, data)
+	if err == nil && p.actions != nil {
+		p.actions.ArtifactDelta[name] = resp.Version
+	}
+	return resp, err
+}
+
+func (p *metadataTrackingParent) SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	resp, err := p.Artifacts.SaveWithMetadata(ctx, name, data, customMetadata)
+	if err == nil && p.actions != nil {
+		p.actions.ArtifactDelta[name] = resp.Version
+	}
+	return resp, err
+}
+
+type unwrappingSaveOnlyParent struct {
+	inner     agent.Artifacts
+	saveCalls int
+}
+
+func (p *unwrappingSaveOnlyParent) Unwrap() agent.Artifacts { return p.inner }
+
+func (p *unwrappingSaveOnlyParent) Save(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error) {
+	p.saveCalls++
+	return p.inner.Save(ctx, name, data)
+}
+
+func (p *unwrappingSaveOnlyParent) Load(ctx context.Context, name string) (*artifact.LoadResponse, error) {
+	return p.inner.Load(ctx, name)
+}
+
+func (p *unwrappingSaveOnlyParent) LoadVersion(ctx context.Context, name string, version *int64) (*artifact.LoadResponse, error) {
+	return p.inner.LoadVersion(ctx, name, version)
+}
+
+func (p *unwrappingSaveOnlyParent) List(ctx context.Context) (*artifact.ListResponse, error) {
+	return p.inner.List(ctx)
+}
+
+func TestForwardingService_SaveCustomMetadata(t *testing.T) {
+	ctx := t.Context()
+	meta := map[string]any{
+		"formatVersion": 1,
+		"type":          "video_frame_sequence",
+	}
+
+	for _, tc := range []struct {
+		name    string
+		wrapped bool
+		nested  bool
+	}{
+		{name: "direct", wrapped: false, nested: false},
+		{name: "nested", wrapped: false, nested: true},
+		{name: "metadata_saver_decorator", wrapped: true, nested: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingMetaService{Service: artifact.InMemoryService()}
+			base := &artifactinternal.Artifacts{
+				Service: rec, AppName: "parent_app", UserID: "parent_user", SessionID: "parent_session",
+			}
+			actions := &session.EventActions{ArtifactDelta: make(map[string]int64)}
+			var parent agent.Artifacts = base
+			if tc.wrapped {
+				parent = &metadataTrackingParent{Artifacts: base, actions: actions}
+			}
+			svc := artifactinternal.NewForwardingService(parent)
+			if tc.nested {
+				svc = artifactinternal.NewForwardingService(&artifactinternal.Artifacts{Service: svc})
+			}
+
+			resp, err := svc.Save(ctx, &artifact.SaveRequest{
+				AppName:        "child_app",
+				UserID:         "child_user",
+				SessionID:      "child_session",
+				FileName:       "frames.zip",
+				Part:           genai.NewPartFromBytes([]byte("zip-bytes"), "application/zip"),
+				CustomMetadata: meta,
+			})
+			if err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+			if resp.Version != 0 {
+				t.Errorf("Save version = %d, want 0", resp.Version)
+			}
+			if tc.wrapped {
+				if got, ok := actions.ArtifactDelta["frames.zip"]; !ok || got != 0 {
+					t.Errorf("parent ArtifactDelta[frames.zip] = (%d, %v), want (0, true)", got, ok)
+				}
+			}
+			if rec.lastSaveReq == nil {
+				t.Fatal("backing service Save was not called")
+			}
+			if rec.lastSaveReq.AppName != "parent_app" || rec.lastSaveReq.UserID != "parent_user" || rec.lastSaveReq.SessionID != "parent_session" {
+				t.Errorf("SaveRequest scope = (%q, %q, %q), want (parent_app, parent_user, parent_session)",
+					rec.lastSaveReq.AppName, rec.lastSaveReq.UserID, rec.lastSaveReq.SessionID)
+			}
+			if diff := cmp.Diff(meta, rec.lastSaveReq.CustomMetadata); diff != "" {
+				t.Errorf("forwarded CustomMetadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("save_only_wrapper_not_bypassed_via_unwrap", func(t *testing.T) {
+		rec := &recordingMetaService{Service: artifact.InMemoryService()}
+		inner := &artifactinternal.Artifacts{
+			Service: rec, AppName: "parent_app", UserID: "parent_user", SessionID: "parent_session",
+		}
+		wrapper := &unwrappingSaveOnlyParent{inner: inner}
+		svc := artifactinternal.NewForwardingService(wrapper)
+
+		resp, err := svc.Save(ctx, &artifact.SaveRequest{
+			AppName:        "child_app",
+			UserID:         "child_user",
+			SessionID:      "child_session",
+			FileName:       "frames.zip",
+			Part:           genai.NewPartFromBytes([]byte("zip-bytes"), "application/zip"),
+			CustomMetadata: meta,
+		})
+		if err != nil {
+			t.Fatalf("Save failed: %v", err)
+		}
+		if resp.Version != 0 {
+			t.Errorf("Save version = %d, want 0", resp.Version)
+		}
+		if wrapper.saveCalls != 1 {
+			t.Errorf("wrapper.saveCalls = %d, want 1", wrapper.saveCalls)
+		}
+		if rec.lastSaveReq == nil || rec.lastSaveReq.CustomMetadata != nil {
+			t.Errorf("lastSaveReq.CustomMetadata = %v, want nil when wrapper lacks SaveWithMetadata", rec.lastSaveReq)
+		}
+	})
 }
