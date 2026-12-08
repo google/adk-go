@@ -186,7 +186,13 @@ func (m *anthropicModel) buildMessages(
 		// Coalesce adjacent messages with the same role so conversation turns
 		// strictly alternate between user and assistant.
 		if len(messages) > 0 && messages[len(messages)-1].Role == role {
-			merged := append(messages[len(messages)-1].Content, blocks...)
+			prev := messages[len(messages)-1].Content
+			if role == anthropic.MessageParamRoleAssistant && isThinkingBlock(blocks[0]) {
+				// The blocks are ordered above. Only replace earlier thinking
+				// when the new turn supplies thinking of its own.
+				prev = slices.DeleteFunc(prev, isThinkingBlock)
+			}
+			merged := append(prev, blocks...)
 			if role == anthropic.MessageParamRoleAssistant {
 				merged = orderAssistantBlocks(merged)
 			}
@@ -206,13 +212,17 @@ func (m *anthropicModel) buildMessages(
 	return messages, nil
 }
 
+func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {
+	return b.OfThinking != nil || b.OfRedactedThinking != nil
+}
+
 // orderAssistantBlocks places thinking and redacted_thinking blocks before
 // text and tool_use blocks on assistant turns, as required by Claude.
 func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
 	var thinkingBlocks []anthropic.ContentBlockParamUnion
 	var otherBlocks []anthropic.ContentBlockParamUnion
 	for _, b := range blocks {
-		if b.OfThinking != nil || b.OfRedactedThinking != nil {
+		if isThinkingBlock(b) {
 			thinkingBlocks = append(thinkingBlocks, b)
 		} else {
 			otherBlocks = append(otherBlocks, b)

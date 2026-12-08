@@ -2309,6 +2309,222 @@ func TestEmptyThinkingBlockRoundTrip(t *testing.T) {
 	}
 }
 
+func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_merge","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-5-5", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	t.Run("redacted_thought_only_turns", func(t *testing.T) {
+		// Two adjacent model turns both carry thinking (retry of a thought-only
+		// MAX_TOKENS turn). Merging must keep only the latest response's thinking.
+		req := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Describe the printing press", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_first_response")},
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_second_response")},
+					},
+				},
+				genai.NewContentFromText("continue", genai.RoleUser),
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req, false) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs, _ := lastBody["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("messages len = %d, want 3 (user + merged assistant + user)", len(msgs))
+		}
+		assistant, _ := msgs[1].(map[string]any)
+		if assistant["role"] != "assistant" {
+			t.Fatalf("messages[1].role = %v, want assistant", assistant["role"])
+		}
+		content, _ := assistant["content"].([]any)
+		var thinkingCount int
+		var thinkingData []string
+		for _, block := range content {
+			b, _ := block.(map[string]any)
+			switch b["type"] {
+			case "thinking", "redacted_thinking":
+				thinkingCount++
+				if d, ok := b["data"].(string); ok {
+					thinkingData = append(thinkingData, d)
+				}
+				if s, ok := b["signature"].(string); ok {
+					thinkingData = append(thinkingData, s)
+				}
+			}
+		}
+		if thinkingCount != 1 {
+			t.Fatalf("thinking blocks in merged assistant = %d, want 1 from the latest turn", thinkingCount)
+		}
+		joined := strings.Join(thinkingData, ",")
+		if !strings.Contains(joined, "sig_second_response") {
+			t.Error("merged thinking is missing the second response signature")
+		}
+		if strings.Contains(joined, "sig_first_response") {
+			t.Error("merged thinking still contains the first response signature")
+		}
+	})
+
+	for _, tt := range []struct {
+		name  string
+		texts []string
+	}{
+		{"tool_only_after_one_thinking_turn", []string{"first"}},
+		{"tool_only_after_two_thinking_turns", []string{"first", "second"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			contents := []*genai.Content{genai.NewContentFromText("Compute 6*7", genai.RoleUser)}
+			for _, text := range tt.texts {
+				contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Thought: true, Text: text, ThoughtSignature: []byte("sig_" + text)},
+					genai.NewPartFromText(text),
+				}})
+			}
+			contents = append(contents,
+				&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+				}},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+				}},
+			)
+			req := &model.LLMRequest{
+				Contents: contents,
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: new(int32(1024))},
+				},
+			}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			msgs, _ := lastBody["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("got %d messages, want 3", len(msgs))
+			}
+			assistant, _ := msgs[1].(map[string]any)
+			blocks, _ := assistant["content"].([]any)
+			if len(blocks) != len(tt.texts)+2 {
+				t.Fatalf("got %d blocks, want thinking, %d text blocks, and tool_use", len(blocks), len(tt.texts))
+			}
+			thought, _ := blocks[0].(map[string]any)
+			latest := tt.texts[len(tt.texts)-1]
+			if thought["type"] != "thinking" || thought["signature"] != "sig_"+latest || thought["thinking"] != latest {
+				t.Error("first block did not retain the latest signed thought")
+			}
+			for i, text := range tt.texts {
+				block, _ := blocks[i+1].(map[string]any)
+				if block["type"] != "text" || block["text"] != text {
+					t.Errorf("text from turn %d is missing or out of order", i+1)
+				}
+			}
+			call, _ := blocks[len(blocks)-1].(map[string]any)
+			if call["type"] != "tool_use" || call["id"] != "toolu_calc" {
+				t.Error("last block did not retain the tool call")
+			}
+		})
+	}
+
+	t.Run("signed_thinking_with_text_and_tool_use", func(t *testing.T) {
+		// Second case: earlier turn has signed thinking with text plus a text part;
+		// later turn has signed thinking plus a function call. Merging must keep
+		// only the later thinking, preserve the earlier text, then the tool_use.
+		req2 := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Compute 6*7", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "I should use the calc tool.", ThoughtSignature: []byte("sig_earlier_thought")},
+						genai.NewPartFromText("Calling calc."),
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "Now invoke calc with expr.", ThoughtSignature: []byte("sig_later_thought")},
+						{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+					},
+				},
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+					},
+				},
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req2, false) {
+			if err != nil {
+				t.Fatalf("second case GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs2, _ := lastBody["messages"].([]any)
+		if len(msgs2) != 3 {
+			t.Fatalf("second case messages len = %d, want 3 (user + merged assistant + tool_result user)", len(msgs2))
+		}
+		asst2, _ := msgs2[1].(map[string]any)
+		content2, _ := asst2["content"].([]any)
+		if len(content2) != 3 {
+			t.Fatalf("merged blocks = %d, want 3 [thinking, text, tool_use]", len(content2))
+		}
+		b0, _ := content2[0].(map[string]any)
+		b1, _ := content2[1].(map[string]any)
+		b2, _ := content2[2].(map[string]any)
+		if b0["type"] != "thinking" || b0["signature"] != "sig_later_thought" {
+			t.Error("first block is missing the later turn's signed thought")
+		}
+		if b0["thinking"] != "Now invoke calc with expr." {
+			t.Error("first block is missing the later turn's thought text")
+		}
+		if b1["type"] != "text" || b1["text"] != "Calling calc." {
+			t.Error("second block is missing the earlier turn's text")
+		}
+		if b2["type"] != "tool_use" || b2["name"] != "calc" {
+			t.Error("third block is missing the tool call")
+		}
+		// Ensure earlier thinking signature did not survive.
+		for _, block := range content2 {
+			b, _ := block.(map[string]any)
+			if b["type"] == "thinking" || b["type"] == "redacted_thinking" {
+				sig, _ := b["signature"].(string)
+				data, _ := b["data"].(string)
+				if strings.Contains(sig+data, "sig_earlier_thought") {
+					t.Error("merged content still contains the earlier turn's signature")
+				}
+			}
+		}
+	})
+}
+
 func TestPromptCaching(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
