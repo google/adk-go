@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -56,7 +57,8 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 }
 
 // clone returns a deep copy of the src.
-// NOTE: this does not work for types with unexported fields.
+// NOTE: this panics on a struct with unexported fields that it walks into,
+// other than a time.Time. A value held in an interface is not walked.
 func clone[M any](src M) M {
 	val := reflect.ValueOf(src)
 
@@ -86,11 +88,16 @@ func clone[M any](src M) M {
 	return newVal.Interface().(M)
 }
 
-// deepCopy copies src to dst using reflect.
+// deepCopy copies src to dst using reflect. A time.Time is assigned: its fields
+// are unexported, and the time package intends it to be copied by value.
 func deepCopy(src, dst reflect.Value) {
 	switch src.Kind() {
 	case reflect.Struct:
 		t := src.Type()
+		if t == timeType {
+			dst.Set(src)
+			return
+		}
 		for i := 0; i < src.NumField(); i++ {
 			if !t.Field(i).IsExported() {
 				panic(fmt.Sprintf("deepCopy: unexported field %q in type %q", t.Field(i).Name, t.Name()))
@@ -137,3 +144,7 @@ func deepCopy(src, dst reflect.Value) {
 		dst.Set(src)
 	}
 }
+
+// timeType is the one struct type with unexported fields that deepCopy
+// assigns rather than walks.
+var timeType = reflect.TypeFor[time.Time]()
