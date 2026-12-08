@@ -62,12 +62,18 @@ func configure(ctx context.Context, opts ...Option) (*config, error) {
 		return nil, fmt.Errorf("failed to resolve resource: %w", err)
 	}
 
-	spanProcessors, logProcessors, err := configureExporters(ctx, cfg)
+	spanExporters, logExporters, err := configureExporters(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to configure exporters: %w", err)
 	}
-	cfg.spanProcessors = append(cfg.spanProcessors, spanProcessors...)
-	cfg.logProcessors = append(cfg.logProcessors, logProcessors...)
+	// Batch processors run from construction, so they are built only once
+	// nothing else can fail; one built earlier would outlive the error.
+	for _, e := range spanExporters {
+		cfg.spanProcessors = append(cfg.spanProcessors, sdktrace.NewBatchSpanProcessor(e))
+	}
+	for _, e := range logExporters {
+		cfg.logProcessors = append(cfg.logProcessors, sdklog.NewBatchProcessor(e))
+	}
 	return cfg, nil
 }
 
@@ -175,9 +181,9 @@ func resolveResource(ctx context.Context, cfg *config) (*resource.Resource, erro
 }
 
 // configureExporters initializes OTel exporters from environment variables and otelToCloud.
-func configureExporters(ctx context.Context, cfg *config) ([]sdktrace.SpanProcessor, []sdklog.Processor, error) {
-	var spanProcessors []sdktrace.SpanProcessor
-	var logProcessors []sdklog.Processor
+func configureExporters(ctx context.Context, cfg *config) ([]sdktrace.SpanExporter, []sdklog.Exporter, error) {
+	var spanExporters []sdktrace.SpanExporter
+	var logExporters []sdklog.Exporter
 
 	otelEndpointEnv := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
 	// Tracing section.
@@ -187,16 +193,14 @@ func configureExporters(ctx context.Context, cfg *config) ([]sdktrace.SpanProces
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create OTLP HTTP exporter: %w", err)
 		}
-		spanProcessors = append(spanProcessors, sdktrace.NewBatchSpanProcessor(
-			exporter,
-		))
+		spanExporters = append(spanExporters, exporter)
 	}
 	if cfg.oTelToCloud {
 		spanExporter, err := newGcpSpanExporter(ctx, cfg)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create GCP span exporter: %w", err)
 		}
-		spanProcessors = append(spanProcessors, sdktrace.NewBatchSpanProcessor(spanExporter))
+		spanExporters = append(spanExporters, spanExporter)
 	}
 	// Logs section.
 	otelLogsEndpointEnv := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"))
@@ -205,12 +209,10 @@ func configureExporters(ctx context.Context, cfg *config) ([]sdktrace.SpanProces
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to create OTLP HTTP log exporter: %w", err)
 		}
-		logProcessors = append(logProcessors, sdklog.NewBatchProcessor(
-			exporter,
-		))
+		logExporters = append(logExporters, exporter)
 	}
 	// Golang OTel exporter to CloudLogging is not yet available.
-	return spanProcessors, logProcessors, nil
+	return spanExporters, logExporters, nil
 }
 
 func initTracerProvider(cfg *config) *sdktrace.TracerProvider {
