@@ -17,6 +17,7 @@ package llminternal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -32,141 +33,240 @@ import (
 
 // AudioCacheManager manages audio caching and flushing for live streaming flows.
 type AudioCacheManager struct {
+	// flushMu serializes FlushCaches calls so concurrent flushes complete in
+	// order while mu protects only the in-memory slices (keeping CacheInput
+	// and CacheOutput non-blocking during artifact I/O). Lock order: flushMu -> mu.
+	flushMu         sync.Mutex
 	mu              sync.Mutex
 	inputCache      [][]byte
 	outputCache     [][]byte
 	inputStartTime  time.Time
 	outputStartTime time.Time
-	inputMimeType   string
-	outputMimeType  string
+	// First chunk's MIME type per flush; raw byte concatenation assumes a
+	// single continuous audio format within each turn.
+	inputMimeType  string
+	outputMimeType string
 }
 
 // NewAudioCacheManager creates a new AudioCacheManager.
 func NewAudioCacheManager() *AudioCacheManager {
 	return &AudioCacheManager{
-		inputMimeType:  "audio/pcm", // Default to audio/pcm
-		outputMimeType: "audio/pcm", // Default to audio/pcm
+		inputMimeType:  "audio/pcm",
+		outputMimeType: "audio/pcm",
 	}
 }
 
-// CacheInput caches incoming user audio data.
+// CacheInput appends an incoming user audio chunk to the input cache.
+// Non-empty MIME types without an "audio/" prefix are ignored. An empty
+// mimeType defaults to "audio/pcm" when starting a new cache; callers that want
+// to drop unlabeled blobs should filter before calling CacheInput. The payload
+// slice is cloned on entry. Safe for concurrent use.
 func (m *AudioCacheManager) CacheInput(ctx context.Context, data []byte, mimeType string) {
 	if mimeType != "" && !strings.HasPrefix(mimeType, "audio/") {
 		return
 	}
+	copied := bytes.Clone(data)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.inputCache) == 0 {
 		m.inputStartTime = platform.Now(ctx)
 		if mimeType != "" {
 			m.inputMimeType = mimeType
+		} else {
+			m.inputMimeType = "audio/pcm"
 		}
 	}
-	m.inputCache = append(m.inputCache, data)
+	m.inputCache = append(m.inputCache, copied)
 }
 
-// CacheOutput caches outgoing model audio data.
+// CacheOutput appends an outgoing model audio chunk to the output cache.
+// Non-empty MIME types without an "audio/" prefix are ignored. An empty
+// mimeType defaults to "audio/pcm" when starting a new cache; callers that want
+// to drop unlabeled blobs should filter before calling CacheOutput. The payload
+// slice is cloned on entry. Safe for concurrent use.
 func (m *AudioCacheManager) CacheOutput(ctx context.Context, data []byte, mimeType string) {
 	if mimeType != "" && !strings.HasPrefix(mimeType, "audio/") {
 		return
 	}
+	copied := bytes.Clone(data)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(m.outputCache) == 0 {
 		m.outputStartTime = platform.Now(ctx)
 		if mimeType != "" {
 			m.outputMimeType = mimeType
+		} else {
+			m.outputMimeType = "audio/pcm"
 		}
 	}
-	m.outputCache = append(m.outputCache, data)
+	m.outputCache = append(m.outputCache, copied)
 }
 
-// FlushCaches flushes audio caches to artifact services and returns created events.
+type pendingAudioCache struct {
+	chunks    [][]byte
+	cacheType string
+	mimeType  string
+	startTime time.Time
+}
+
+// FlushCaches detaches and saves the requested audio caches to the artifact
+// service, returning file-data events in fixed order: user audio, then model
+// audio.
+//
+// Each requested cache is emptied before its artifact save begins, so audio
+// cached while a save is in flight belongs to the next flush and failed caches
+// are dropped. Caches are flushed independently: a save failure on one cache
+// leaves the other requested cache to be saved and returned.
+//
+// If both caches fail, the returned error joins both failures with
+// errors.Join. When one cache succeeds and the other fails, FlushCaches
+// returns both the created event and the non-nil joined error. Flushing model
+// audio requires a non-nil ctx.Agent(); if it is nil, that cache fails with an
+// error before calling Save. If ctx is canceled before or during a flush,
+// requested caches remain emptied, remaining saves are skipped, and
+// FlushCaches returns any events already created together with the joined error
+// (including ctx.Err()). If ctx is nil, or ctx.Session() or ctx.Artifacts()
+// returns nil, requested caches are still emptied and FlushCaches returns
+// (nil, nil).
+//
+// Preconditions: m is non-nil. Safe for concurrent use with CacheInput,
+// CacheOutput, and other FlushCaches calls.
 func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, flushModel bool) ([]*session.Event, error) {
+	m.flushMu.Lock()
+	defer m.flushMu.Unlock()
+
+	var pending []pendingAudioCache
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var events []*session.Event
-
 	if flushUser && len(m.inputCache) > 0 {
-		ev, err := m.flushCache(ctx, m.inputCache, "input_audio", m.inputMimeType, m.inputStartTime)
-		if err != nil {
-			return nil, err
-		}
-		if ev != nil {
-			events = append(events, ev)
-		}
+		pending = append(pending, pendingAudioCache{
+			chunks:    m.inputCache,
+			cacheType: "input_audio",
+			mimeType:  m.inputMimeType,
+			startTime: m.inputStartTime,
+		})
 		m.inputCache = nil
 	}
-
 	if flushModel && len(m.outputCache) > 0 {
-		ev, err := m.flushCache(ctx, m.outputCache, "output_audio", m.outputMimeType, m.outputStartTime)
-		if err != nil {
-			return nil, err
-		}
-		if ev != nil {
-			events = append(events, ev)
-		}
+		pending = append(pending, pendingAudioCache{
+			chunks:    m.outputCache,
+			cacheType: "output_audio",
+			mimeType:  m.outputMimeType,
+			startTime: m.outputStartTime,
+		})
 		m.outputCache = nil
 	}
+	m.mu.Unlock()
 
-	return events, nil
-}
-
-func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]byte, cacheType, mimeType string, startTime time.Time) (*session.Event, error) {
-	if len(cache) == 0 {
+	if len(pending) == 0 || ctx == nil {
+		return nil, nil
+	}
+	arts := ctx.Artifacts()
+	sess := ctx.Session()
+	if arts == nil || sess == nil {
 		return nil, nil
 	}
 
-	// Combine chunks
+	var (
+		events []*session.Event
+		errs   []error
+	)
+	for _, p := range pending {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return events, errors.Join(errs...)
+		}
+		ev, err := m.flushCache(ctx, arts, sess, p)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		events = append(events, ev)
+	}
+
+	return events, errors.Join(errs...)
+}
+
+func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, arts agent.Artifacts, sess session.Session, p pendingAudioCache) (*session.Event, error) {
+	author := "user"
+	role := "user"
+	if p.cacheType != "input_audio" {
+		if ctx.Agent() == nil {
+			return nil, fmt.Errorf("failed to flush %s cache: agent is nil", p.cacheType)
+		}
+		author = ctx.Agent().Name()
+		role = "model"
+	}
+
 	var buf bytes.Buffer
-	for _, chunk := range cache {
+	for _, chunk := range p.chunks {
 		buf.Write(chunk)
 	}
 	combinedData := buf.Bytes()
 
-	// Generate filename
-	timestamp := startTime.UnixMilli()
-	ext := "pcm"
-	if mimeType == "audio/mp3" {
-		ext = "mp3"
-	}
+	timestamp := p.startTime.UnixMilli()
+	ext := audioFileExtension(p.mimeType)
+	filename := fmt.Sprintf("adk_live_audio_storage_%s_%d.%s", p.cacheType, timestamp, ext)
 
-	filename := fmt.Sprintf("adk_live_audio_storage_%s_%d.%s", cacheType, timestamp, ext)
-
-	// Save to artifact service
-	part := genai.NewPartFromBytes(combinedData, mimeType)
-	resp, err := ctx.Artifacts().Save(ctx, filename, part)
+	part := genai.NewPartFromBytes(combinedData, p.mimeType)
+	resp, err := arts.Save(ctx, filename, part)
 	if err != nil {
-		return nil, fmt.Errorf("failed to save audio artifact: %w", err)
+		return nil, fmt.Errorf("failed to save %s artifact: %w", p.cacheType, err)
 	}
 
-	// Create artifact reference
-	sess := ctx.Session()
 	artifactRef := fmt.Sprintf("artifact://%s/%s/%s/%s/%s#%d", sess.AppName(), sess.UserID(), sess.ID(), googlellm.LiveArtifactNamespace, filename, resp.Version)
-
-	// Create event with file data reference
-	author := ctx.Agent().Name()
-	role := "model"
-	if cacheType == "input_audio" {
-		author = "user"
-		role = "user"
-	}
 
 	ev := session.NewEvent(ctx, ctx.InvocationID())
 	ev.Author = author
-	ev.Timestamp = startTime
+	// Deliberate divergence from adk-python (_realtime_cache_manager.py:91-106):
+	// stamp the invocation branch so flushed audio events stay scoped to
+	// sub-agent branches in contents_processor.go.
+	ev.Branch = ctx.Branch()
+	ev.Timestamp = p.startTime
 	ev.Content = &genai.Content{
 		Role: role,
 		Parts: []*genai.Part{
 			{
 				FileData: &genai.FileData{
 					FileURI:  artifactRef,
-					MIMEType: mimeType,
+					MIMEType: p.mimeType,
 				},
 			},
 		},
 	}
 
 	return ev, nil
+}
+
+func audioFileExtension(mimeType string) string {
+	after, ok := strings.CutPrefix(mimeType, "audio/")
+	if !ok {
+		return "pcm"
+	}
+	after, _, _ = strings.Cut(after, ";")
+	after = strings.TrimSpace(after)
+	if !isValidAudioExtension(after) {
+		return "pcm"
+	}
+	return after
+}
+
+func isValidAudioExtension(s string) bool {
+	if s == "" || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '.' && c != '_' && c != '+' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
