@@ -70,21 +70,9 @@ func (c *LiveConnection) SendHistory(ctx context.Context, history []*genai.Conte
 	log.Printf("sending preprocessed content %d\n", len(history)) //nolint:forbidigo // pre-slog call site
 
 	var filteredHistory []*genai.Content
-	for _, content := range history {
-		if content == nil {
-			continue
-		}
+	for _, content := range FilterOutMediaHistory(history) {
 		var filteredParts []*genai.Part
 		for _, part := range content.Parts {
-			if part == nil {
-				continue
-			}
-			if part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "audio/") {
-				continue
-			}
-			if IsInternalLiveArtifactPart(part) {
-				continue
-			}
 			sendPart, ok := withoutThoughtSignature(part)
 			if !ok {
 				continue

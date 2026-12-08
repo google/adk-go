@@ -301,14 +301,6 @@ func TestAudioCacheManager(t *testing.T) {
 	}
 }
 
-type missingServiceStandInArtifacts struct {
-	agent.Artifacts
-}
-
-func (missingServiceStandInArtifacts) ArtifactServiceErr() error {
-	return errors.New("artifact service is not initialized")
-}
-
 type failingAudioArtifacts struct {
 	audioMockArtifacts
 	saveErr   error
@@ -494,15 +486,6 @@ func TestAudioCacheManager_MimeSubtypeExtensions(t *testing.T) {
 				name: "no_service_artifacts_stand_in",
 				ctx: &audioMockInvocationContext{
 					artifacts:    noSvcCtx.Artifacts(),
-					session:      mockSess,
-					invocationID: "inv1",
-					agentObj:     mockAg,
-				},
-			},
-			{
-				name: "artifact_service_err_stand_in",
-				ctx: &audioMockInvocationContext{
-					artifacts:    missingServiceStandInArtifacts{},
 					session:      mockSess,
 					invocationID: "inv1",
 					agentObj:     mockAg,

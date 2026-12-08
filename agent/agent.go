@@ -125,6 +125,15 @@ type Artifacts interface {
 	LoadVersion(ctx context.Context, name string, version *int64) (*artifact.LoadResponse, error)
 }
 
+// ArtifactMetadataSaver is implemented by an [Artifacts] that can store custom
+// metadata with a saved artifact. Not every Artifacts implements it, so check
+// with a type assertion before calling SaveWithMetadata.
+type ArtifactMetadataSaver interface {
+	// SaveWithMetadata saves data under name, as [Artifacts.Save] does, and
+	// stores customMetadata with the saved version.
+	SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error)
+}
+
 // Memory interface provides methods to access agent memory across the
 // sessions of the current user_id.
 type Memory interface {

@@ -88,19 +88,6 @@ type visualFrameManifest struct {
 	Frames           []visualFrameManifestEntry `json:"frames"`
 }
 
-// roundTimeToUnixMilli rounds t to the nearest whole millisecond since the Unix
-// epoch using half-to-even tie-breaking.
-func roundTimeToUnixMilli(t time.Time) int64 {
-	sec := t.Unix()
-	nsec := int64(t.Nanosecond())
-	ms := sec*1000 + nsec/1_000_000
-	rem := nsec % 1_000_000
-	if rem > 500_000 || (rem == 500_000 && ms%2 != 0) {
-		ms++
-	}
-	return ms
-}
-
 // visualFrameExtension resolves the archive member file extension for mimeType,
 // normalizing jpg/jpe and falling back to "jpeg" for empty or unrecognized values.
 func visualFrameExtension(mimeType string) string {
@@ -162,7 +149,7 @@ func packVisualFrames(frames []visualFrame) ([]byte, map[string]any, int64, erro
 			return nil, nil, 0, fmt.Errorf("frame %d timestamp precedes previous frame", i)
 		}
 		prev = ts
-		timestampsMs[i] = roundTimeToUnixMilli(ts)
+		timestampsMs[i] = ts.Round(time.Millisecond).UnixMilli()
 	}
 
 	startMs := timestampsMs[0]

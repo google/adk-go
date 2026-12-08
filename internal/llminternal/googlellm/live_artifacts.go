@@ -59,10 +59,10 @@ func IsAudioPart(part *genai.Part) bool {
 	return part.FileData != nil && strings.HasPrefix(part.FileData.MIMEType, "audio/")
 }
 
-// FilterMediaParts returns a new Content with nil parts, audio parts, and
+// FilterOutMediaParts returns a new Content with nil parts, audio parts, and
 // internal live artifact references removed, or nil if content is nil or no
 // parts remain. The caller's Content and Parts slice are not modified.
-func FilterMediaParts(content *genai.Content) *genai.Content {
+func FilterOutMediaParts(content *genai.Content) *genai.Content {
 	if content == nil || len(content.Parts) == 0 {
 		return nil
 	}
@@ -82,15 +82,16 @@ func FilterMediaParts(content *genai.Content) *genai.Content {
 	}
 }
 
-// FilterMediaHistory applies FilterMediaParts to each element of history and
-// returns the surviving contents in original order without modifying history.
-func FilterMediaHistory(history []*genai.Content) []*genai.Content {
+// FilterOutMediaHistory applies FilterOutMediaParts to each element of history
+// and returns the surviving contents in original order without modifying
+// history.
+func FilterOutMediaHistory(history []*genai.Content) []*genai.Content {
 	if len(history) == 0 {
 		return nil
 	}
 	out := make([]*genai.Content, 0, len(history))
 	for _, content := range history {
-		if filtered := FilterMediaParts(content); filtered != nil {
+		if filtered := FilterOutMediaParts(content); filtered != nil {
 			out = append(out, filtered)
 		}
 	}

@@ -131,25 +131,13 @@ type pendingAudioCache struct {
 	startTime time.Time
 }
 
-type artifactMetadataSaver interface {
-	SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error)
-}
-
 func saveArtifactWithMetadata(ctx context.Context, arts agent.Artifacts, name string, part *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
 	if len(customMetadata) > 0 {
-		if saver, ok := arts.(artifactMetadataSaver); ok {
+		if saver, ok := arts.(agent.ArtifactMetadataSaver); ok {
 			return saver.SaveWithMetadata(ctx, name, part, customMetadata)
 		}
 	}
 	return arts.Save(ctx, name, part)
-}
-
-func artifactServiceMissing(arts agent.Artifacts) bool {
-	if arts == nil {
-		return true
-	}
-	_, missing := arts.(interface{ ArtifactServiceErr() error })
-	return missing
 }
 
 // FlushCaches detaches and saves the requested audio and visual caches to the
@@ -168,8 +156,8 @@ func artifactServiceMissing(arts agent.Artifacts) bool {
 // both the created events and the non-nil joined error. If ctx is canceled
 // before or during a flush, requested caches remain emptied, remaining saves
 // are skipped, and FlushCaches returns any events already created together with
-// the joined error (including ctx.Err()). If ctx, ctx.Session(), or the
-// artifact service is missing, requested caches are still emptied and
+// the joined error (including ctx.Err()). If ctx is nil, or ctx.Session() or
+// ctx.Artifacts() returns nil, requested caches are still emptied and
 // FlushCaches returns (nil, nil).
 //
 // Preconditions: m is non-nil (constructed with NewAudioCacheManager for the
@@ -212,7 +200,7 @@ func (m *AudioCacheManager) flushCaches(ctx agent.InvocationContext, flushUserAu
 	}
 	m.mu.Unlock()
 
-	if (len(pendingAudio) == 0 && len(pendingVisual) == 0) || ctx == nil || artifactServiceMissing(ctx.Artifacts()) || ctx.Session() == nil {
+	if (len(pendingAudio) == 0 && len(pendingVisual) == 0) || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
 		return nil, nil
 	}
 
@@ -251,7 +239,7 @@ func (m *AudioCacheManager) flushCaches(ctx agent.InvocationContext, flushUserAu
 }
 
 func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]byte, cacheType, mimeType string, startTime time.Time) (*session.Event, error) {
-	if len(cache) == 0 || ctx == nil || artifactServiceMissing(ctx.Artifacts()) || ctx.Session() == nil {
+	if len(cache) == 0 || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
 		return nil, nil
 	}
 
@@ -283,7 +271,7 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]by
 }
 
 func (m *AudioCacheManager) flushVisualCache(ctx agent.InvocationContext, frames []visualFrame) (*session.Event, error) {
-	if len(frames) == 0 || ctx == nil || artifactServiceMissing(ctx.Artifacts()) || ctx.Session() == nil {
+	if len(frames) == 0 || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
 		return nil, nil
 	}
 

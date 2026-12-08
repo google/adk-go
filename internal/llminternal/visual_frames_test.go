@@ -266,25 +266,6 @@ func TestPackVisualFrames_MillisecondRoundingConsistency(t *testing.T) {
 	if diff := cmp.Diff(wantOffsets, gotOffsets); diff != "" {
 		t.Errorf("offsetMs mismatch (-want +got):\n%s", diff)
 	}
-
-	for _, tc := range []struct {
-		name string
-		t    time.Time
-		want int64
-	}{
-		{name: "exact half rounds to even down", t: time.Unix(100, 500_000).UTC(), want: 100000},
-		{name: "exact half rounds to even up", t: time.Unix(100, 1_500_000).UTC(), want: 100002},
-		{name: "just below half", t: time.Unix(100, 499_999).UTC(), want: 100000},
-		{name: "just above half", t: time.Unix(100, 500_001).UTC(), want: 100001},
-		{name: "negative half to even up", t: time.Unix(-2, 999_500_000).UTC(), want: -1000},
-		{name: "negative half to even down", t: time.Unix(-1, 500_000).UTC(), want: -1000},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := roundTimeToUnixMilli(tc.t); got != tc.want {
-				t.Errorf("roundTimeToUnixMilli(%v) = %d, want %d", tc.t, got, tc.want)
-			}
-		})
-	}
 }
 
 func TestClampFrameTimestamps(t *testing.T) {

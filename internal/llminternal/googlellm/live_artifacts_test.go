@@ -92,7 +92,7 @@ func TestIsInternalLiveArtifactPart(t *testing.T) {
 	}
 }
 
-func TestFilterMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
+func TestFilterOutMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
 	t.Parallel()
 
 	t.Run("IsAudioPart", func(t *testing.T) {
@@ -123,7 +123,7 @@ func TestFilterMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
 		}
 	})
 
-	t.Run("FilterMediaHistory_MixedAndNonMutating", func(t *testing.T) {
+	t.Run("FilterOutMediaHistory_MixedAndNonMutating", func(t *testing.T) {
 		t.Parallel()
 		inlineImg := &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("png")}}
 		inlineVid := &genai.Part{InlineData: &genai.Blob{MIMEType: "video/mp4", Data: []byte("mp4")}}
@@ -160,15 +160,15 @@ func TestFilterMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
 			{Role: genai.RoleUser, Parts: []*genai.Part{fnResp}},
 		}
 
-		got := FilterMediaHistory(history)
+		got := FilterOutMediaHistory(history)
 		if len(got) != 4 {
-			t.Fatalf("len(FilterMediaHistory) = %d, want 4", len(got))
+			t.Fatalf("len(FilterOutMediaHistory) = %d, want 4", len(got))
 		}
 		if len(userTurn.Parts) != 9 {
 			t.Errorf("caller userTurn.Parts mutated: len = %d, want 9", len(userTurn.Parts))
 		}
 		if got[0] == userTurn {
-			t.Errorf("FilterMediaParts returned caller Content pointer instead of a new wrapper")
+			t.Errorf("FilterOutMediaParts returned caller Content pointer instead of a new wrapper")
 		}
 		if got[0].Role != genai.RoleUser || len(got[0].Parts) != 5 {
 			t.Fatalf("got[0] = (role=%q, len=%d), want (role=%q, len=5)", got[0].Role, len(got[0].Parts), genai.RoleUser)
@@ -189,13 +189,13 @@ func TestFilterMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
 
 	t.Run("AllFilteredAndEmptyInputs", func(t *testing.T) {
 		t.Parallel()
-		if got := FilterMediaParts(nil); got != nil {
-			t.Errorf("FilterMediaParts(nil) = %+v, want nil", got)
+		if got := FilterOutMediaParts(nil); got != nil {
+			t.Errorf("FilterOutMediaParts(nil) = %+v, want nil", got)
 		}
-		if got := FilterMediaParts(&genai.Content{Role: genai.RoleUser}); got != nil {
-			t.Errorf("FilterMediaParts(empty) = %+v, want nil", got)
+		if got := FilterOutMediaParts(&genai.Content{Role: genai.RoleUser}); got != nil {
+			t.Errorf("FilterOutMediaParts(empty) = %+v, want nil", got)
 		}
-		allDropped := FilterMediaHistory([]*genai.Content{
+		allDropped := FilterOutMediaHistory([]*genai.Content{
 			nil,
 			{Role: genai.RoleUser, Parts: []*genai.Part{
 				nil,
@@ -206,8 +206,8 @@ func TestFilterMediaHistory_DropsAudioAndInternalArtifacts(t *testing.T) {
 		if len(allDropped) != 0 {
 			t.Errorf("len(allDropped) = %d, want 0", len(allDropped))
 		}
-		if got := FilterMediaHistory(nil); len(got) != 0 {
-			t.Errorf("len(FilterMediaHistory(nil)) = %d, want 0", len(got))
+		if got := FilterOutMediaHistory(nil); len(got) != 0 {
+			t.Errorf("len(FilterOutMediaHistory(nil)) = %d, want 0", len(got))
 		}
 	})
 }
