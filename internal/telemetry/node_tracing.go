@@ -17,6 +17,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -53,6 +55,18 @@ type invocationScopeKey struct{}
 type invocationScope struct {
 	span     trace.Span
 	workflow *agentinternal.State
+}
+
+// agentScopeKey stores the active agent invocation's direct call counters.
+// Nested invoke_agent spans install a new scope; invoke_workflow spans clear it.
+type agentScopeKey struct{}
+
+// agentInvocationScope holds direct inference/tool call counters for an active
+// invoke_agent span. Fields are atomic because parallel tool calls run
+// concurrently.
+type agentInvocationScope struct {
+	inferenceCalls atomic.Int64
+	toolCalls      atomic.Int64
 }
 
 // Operation is the internal sum-type which describes what can be used to start a span.
@@ -142,28 +156,80 @@ func sessionID(ictx InvocationContext) string {
 	return s.ID()
 }
 
+// metricErrorRecorder is implemented by span wrappers that carry an error to
+// their corresponding duration metric when ended.
+type metricErrorRecorder interface {
+	recordMetricError(error)
+}
+
+// agentSpan wraps an invoke_agent span so End records its duration and call counts.
+type agentSpan struct {
+	timedSpan
+	name            string
+	emitsCallCounts bool
+	scope           *agentInvocationScope
+}
+
+func (s *agentSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.end(options...); ok {
+		recordInvokeAgentMetrics(s.ctx, s.name, s.emitsCallCounts, d, err, s.scope)
+	}
+}
+
+// workflowSpan wraps an invoke_workflow span so End records its duration metric.
+type workflowSpan struct {
+	timedSpan
+	name   string
+	nested bool
+}
+
+func (s *workflowSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.end(options...); ok {
+		recordInvokeWorkflowDuration(s.ctx, s.name, s.nested, d, err)
+	}
+}
+
 func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLike) (context.Context, trace.Span) {
-	return tracer().Start(ctx, fmt.Sprintf("invoke_agent %s", a.Name()), trace.WithAttributes(
+	fallbackStart := platform.Now(ctx)
+	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_agent %s", a.Name()), trace.WithAttributes(
 		gcpVertexAgentInvocationID.String(ictx.InvocationID()), // used by adk-web
 		semconv.GenAIOperationNameInvokeAgent,
 		semconv.GenAIAgentDescription(a.Description()),
 		semconv.GenAIAgentName(a.Name()),
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
+	scope := &agentInvocationScope{}
+	spanCtx = context.WithValue(spanCtx, agentScopeKey{}, scope)
+	return spanCtx, &agentSpan{
+		timedSpan:       timedSpan{Span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+		name:            a.Name(),
+		emitsCallCounts: agentEmitsCallCounts(a),
+		scope:           scope,
+	}
 }
 
 // startInvokeWorkflowSpan starts an invoke_workflow span, marked nested inside another one.
 func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (context.Context, trace.Span) {
+	fallbackStart := platform.Now(ctx)
+	nested := ctx.Value(workflowScopeKey{}) != nil
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
 		genAIWorkflowName.String(name),
 		semconv.GenAIConversationID(conversationID),
 	}
-	if ctx.Value(workflowScopeKey{}) != nil && !useLegacySchema() {
+	if nested && !useLegacySchema() {
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
-	ctx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
-	return context.WithValue(ctx, workflowScopeKey{}, true), span
+	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
+	spanCtx = context.WithValue(spanCtx, workflowScopeKey{}, true)
+	// Clear any enclosing agent scope so nested workflows do not count calls
+	// against the caller agent.
+	spanCtx = context.WithValue(spanCtx, agentScopeKey{}, nil)
+	return spanCtx, &workflowSpan{
+		timedSpan: timedSpan{Span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+		name:      name,
+		nested:    nested,
+	}
 }
 
 func startInvokeNodeSpan(ctx context.Context, ictx InvocationContext, n WorkflowNodeLike) (context.Context, trace.Span) {

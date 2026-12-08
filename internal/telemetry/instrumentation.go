@@ -179,6 +179,7 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 			}
 			c.end(ctx)
 			c.metrics.record(ctx, c.duration)
+			countInferenceCall(ctx)
 		}()
 		c.relay(ctx, call, yield)
 		completed = true

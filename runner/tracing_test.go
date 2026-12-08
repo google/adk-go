@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -392,6 +394,8 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					tp, exp := newInvocationTraceExporter(t)
+					metricReader := sdkmetric.NewManualReader()
+					telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader)))
 					ctx := t.Context()
 					var parentSC trace.SpanContext
 					if parentTrace {
@@ -551,6 +555,35 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 						if child.EndTime.After(sp.EndTime) {
 							t.Error("live child outlived invocation span")
 						}
+					}
+
+					var rm metricdata.ResourceMetrics
+					if err := metricReader.Collect(t.Context(), &rm); err != nil {
+						t.Fatal(err)
+					}
+					var wfPoints []metricdata.HistogramDataPoint[float64]
+					for _, sm := range rm.ScopeMetrics {
+						for _, m := range sm.Metrics {
+							if m.Name == "gen_ai.invoke_workflow.duration" {
+								wfPoints = append(wfPoints, m.Data.(metricdata.Histogram[float64]).DataPoints...)
+							}
+						}
+					}
+					if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+						if len(wfPoints) != 1 || wfPoints[0].Count != 1 {
+							t.Fatalf("gen_ai.invoke_workflow.duration points = %+v, want 1", wfPoints)
+						}
+						var gotErrType string
+						for _, kv := range wfPoints[0].Attributes.ToSlice() {
+							if kv.Key == "error.type" {
+								gotErrType = kv.Value.AsString()
+							}
+						}
+						if gotErrType != wantType {
+							t.Errorf("workflow duration error.type = %q, want %q", gotErrType, wantType)
+						}
+					} else if len(wfPoints) != 0 {
+						t.Errorf("legacy schema unexpectedly emitted gen_ai.invoke_workflow.duration: %+v", wfPoints)
 					}
 				})
 			}

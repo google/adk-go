@@ -39,6 +39,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -298,8 +299,27 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
+// executeToolSpan wraps an execute_tool span so End records its duration metric
+// and counts the tool call against the enclosing agent invocation.
+type executeToolSpan struct {
+	timedSpan
+	toolName  string
+	toolType  tooltype.Type
+	agentName string
+}
+
+// End ends the span, counts the tool call against the enclosing agent, and
+// records gen_ai.execute_tool.duration.
+func (s *executeToolSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.end(options...); ok {
+		countToolCall(s.ctx)
+		recordExecuteToolDuration(s.ctx, s.toolName, s.toolType, s.agentName, d, err)
+	}
+}
+
 // StartExecuteToolSpan starts a new semconv execute_tool span.
 func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
+	fallbackStart := platform.Now(ctx)
 	toolName := params.ToolName
 	typ := tooltype.Resolve(params.Tool)
 	attrs := []attribute.KeyValue{
@@ -325,7 +345,12 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
-	return spanCtx, span
+	return spanCtx, &executeToolSpan{
+		timedSpan: timedSpan{Span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+		toolName:  toolName,
+		toolType:  typ,
+		agentName: params.AgentName,
+	}
 }
 
 type TraceToolResultParams struct {
@@ -337,12 +362,12 @@ type TraceToolResultParams struct {
 
 // TraceToolResult records the tool execution events.
 func TraceToolResult(span trace.Span, params TraceToolResultParams) {
+	RecordError(span, params.Error)
 	// A span that does not record drops all of it, the serialized response
 	// included.
 	if !span.IsRecording() {
 		return
 	}
-	RecordError(span, params.Error)
 
 	attributes := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(executeToolName),
@@ -391,11 +416,16 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
-// error.type. A nil or canceled err records nothing. Every span set to ERROR
-// goes through it.
+// error.type. A nil or canceled err records nothing. When span is the wrapped
+// handle returned by a metric-bearing Start* call (rather than
+// trace.SpanFromContext), err is also noted for its duration metric. Every
+// span set to ERROR goes through it.
 func RecordError(span trace.Span, err error) {
 	if err = notCanceledError(err); err == nil {
 		return
+	}
+	if r, ok := span.(metricErrorRecorder); ok {
+		r.recordMetricError(err)
 	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
