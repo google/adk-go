@@ -9,6 +9,7 @@
 - **gemini:** `gemini.NewModel` implements `model.LiveConnector`, defaults `projects/` model names to the Vertex AI backend, and selects the live API version (`v1alpha` on Gemini API, `v1beta1` on Vertex AI) unless the caller set one.
 - **llminternal:** The live media cache can keep user image frames and pack them into one uncompressed ZIP artifact with a `metadata.json` manifest; each cache is saved independently and a failed save drops only that cache.
 - **runner:** Adds `runner.WithLiveRequestQueue`.
+- **exp/cascadelive:** Adds the experimental `cascadelive` package with the `LiveIngress` and `LiveEgress` transform interfaces and their ingress and egress events.
 
 ## Breaking & Behavior Changes
 
