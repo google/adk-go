@@ -191,30 +191,22 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 	}
 }
 
-func TestCompat_ExecutorConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {
-	const edited = "gs://caller-files/edited.png"
+// compatExecuteFiles runs one caller message holding a file with uri through
+// the legacy executor and returns the file URIs in the model's request.
+func compatExecuteFiles(t *testing.T, cfg adka2a.ExecutorConfig, uri string) []string {
+	t.Helper()
 	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
 	if err != nil {
 		t.Fatal(err)
 	}
-	executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
-		RunnerConfig:  runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()},
-		FileURIPolicy: mustAllowPrefixes(t, "gs://caller-files/"),
-		// The legacy adapter converts the request context to a new message
-		// after the callback, so an edit in place must still reach the model.
-		BeforeExecuteCallback: func(ctx context.Context, reqCtx *legacyASrv.RequestContext) (context.Context, error) {
-			reqCtx.Message.Parts[0] = a2av0.FromV1Part(v2a2a.NewFileURLPart(edited, "image/png"))
-			return ctx, nil
-		},
-	})
+	cfg.RunnerConfig = runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()}
 	reqCtx := &legacyASrv.RequestContext{
 		ContextID: "ctx",
 		TaskID:    legacyA2A.NewTaskID(),
-		Message: legacyA2A.NewMessage(legacyA2A.MessageRoleUser,
-			a2av0.FromV1Part(v2a2a.NewFileURLPart("gs://caller-files/original.png", "image/png"))),
+		Message:   legacyA2A.NewMessage(legacyA2A.MessageRoleUser, a2av0.FromV1Part(v2a2a.NewFileURLPart(v2a2a.URL(uri), "image/png"))),
 	}
-	if err := executor.Execute(t.Context(), reqCtx, &mockQueue{}); err != nil {
+	if err := adka2a.NewExecutor(cfg).Execute(t.Context(), reqCtx, &mockQueue{}); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
 	if len(llm.Requests) == 0 {
@@ -228,7 +220,47 @@ func TestCompat_ExecutorConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T)
 			}
 		}
 	}
-	if diff := cmp.Diff([]string{edited}, got); diff != "" {
+	return got
+}
+
+func TestCompat_ExecutorAgentGetsCallerMessage(t *testing.T) {
+	const sent = "gs://caller-files/original.png"
+	for name, edit := range map[string]func(*legacyASrv.RequestContext){
+		"edited in place": func(reqCtx *legacyASrv.RequestContext) {
+			reqCtx.Message.Parts[0] = a2av0.FromV1Part(v2a2a.NewFileURLPart("gs://caller-files/edited.png", "image/png"))
+		},
+		"replaced": func(reqCtx *legacyASrv.RequestContext) {
+			reqCtx.Message = legacyA2A.NewMessage(legacyA2A.MessageRoleUser,
+				a2av0.FromV1Part(v2a2a.NewFileURLPart("gs://caller-files/replaced.png", "image/png")))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := compatExecuteFiles(t, adka2a.ExecutorConfig{
+				FileURIPolicy: mustAllowPrefixes(t, "gs://caller-files/"),
+				BeforeExecuteCallback: func(ctx context.Context, reqCtx *legacyASrv.RequestContext) (context.Context, error) {
+					edit(reqCtx)
+					return ctx, nil
+				},
+			}, sent)
+			if diff := cmp.Diff([]string{sent}, got); diff != "" {
+				t.Errorf("model request files (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestCompat_ExecutorPolicyGetsBeforeExecuteContext(t *testing.T) {
+	type tenantKey struct{}
+	const uri = "gs://caller-files/a.png"
+	got := compatExecuteFiles(t, adka2a.ExecutorConfig{
+		FileURIPolicy: fileuri.Predicate(func(ctx context.Context, _ fileuri.Request) bool {
+			return ctx.Value(tenantKey{}) == "from callback"
+		}),
+		BeforeExecuteCallback: func(ctx context.Context, _ *legacyASrv.RequestContext) (context.Context, error) {
+			return context.WithValue(ctx, tenantKey{}, "from callback"), nil
+		},
+	}, uri)
+	if diff := cmp.Diff([]string{uri}, got); diff != "" {
 		t.Errorf("model request files (-want +got):\n%s", diff)
 	}
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -34,6 +35,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/utils"
+	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
@@ -256,60 +258,169 @@ func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 	}
 }
 
-func TestExecutor_ConvertsMessageBeforeExecuteCallbackLeaves(t *testing.T) {
+func TestExecutor_AgentGetsCallerMessage(t *testing.T) {
 	policy, err := fileuri.AllowPrefixes("gs://allowed/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	original := a2a.NewFileURLPart("gs://allowed/original.pdf", "application/pdf")
-	for name, tc := range map[string]struct {
-		edit func(*a2asrv.ExecutorContext)
-		want []string
-	}{
-		"replaced": {
-			edit: func(ec *a2asrv.ExecutorContext) {
-				ec.Message = a2a.NewMessageForTask(a2a.MessageRoleUser, ec, a2a.NewFileURLPart("gs://allowed/replaced.pdf", "application/pdf"))
-			},
-			want: []string{"gs://allowed/replaced.pdf"},
+	const sent = "gs://allowed/original.pdf"
+	for name, edit := range map[string]func(*a2asrv.ExecutorContext){
+		"replaced": func(ec *a2asrv.ExecutorContext) {
+			ec.Message = a2a.NewMessageForTask(a2a.MessageRoleUser, ec, a2a.NewFileURLPart("gs://allowed/replaced.pdf", "application/pdf"))
 		},
-		"edited in place": {
-			edit: func(ec *a2asrv.ExecutorContext) {
-				ec.Message.Parts[len(ec.Message.Parts)-1] = a2a.NewFileURLPart("gs://allowed/edited.pdf", "application/pdf")
-			},
-			want: []string{"gs://allowed/edited.pdf"},
+		"edited in place": func(ec *a2asrv.ExecutorContext) {
+			ec.Message.Parts[len(ec.Message.Parts)-1] = a2a.NewFileURLPart("gs://allowed/edited.pdf", "application/pdf")
 		},
+		"removed": func(ec *a2asrv.ExecutorContext) { ec.Message = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			before := func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
-				tc.edit(ec)
+				edit(ec)
 				return ctx, nil
 			}
-			llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, BeforeExecuteCallback: before}, original)
-			if diff := cmp.Diff(tc.want, requestFileURIs(llm)); diff != "" {
+			llm := executeOnce(t, t.Context(), ExecutorConfig{FileURIPolicy: policy, BeforeExecuteCallback: before},
+				a2a.NewFileURLPart(sent, "application/pdf"))
+			if diff := cmp.Diff([]string{sent}, requestFileURIs(llm)); diff != "" {
 				t.Errorf("model request files (-want +got):\n%s", diff)
 			}
 		})
 	}
+}
 
-	t.Run("removed", func(t *testing.T) {
-		cfg := ExecutorConfig{
-			FileURIPolicy: policy,
-			BeforeExecuteCallback: func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
-				ec.Message = nil
+// replyingConfig returns an executor config whose agent answers twice, and
+// that counts the calls to RunnerProvider and to before, if not nil.
+func replyingConfig(t *testing.T, before BeforeExecuteCallback, providerCalls, callbackCalls *int) (ExecutorConfig, *testutil.MockModel) {
+	t.Helper()
+	llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel), genai.NewContentFromText("ok", genai.RoleModel)}}
+	ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := runner.Config{AppName: "app", Agent: ag, SessionService: session.InMemoryService()}
+	provider := newDefaultRunnerProvider(rc)
+	return ExecutorConfig{
+		RunnerConfig: rc,
+		RunnerProvider: func(ctx context.Context, ec *a2asrv.ExecutorContext, p *plugin.Plugin) (RunnerConfig, Runner, error) {
+			*providerCalls++
+			return provider(ctx, ec, p)
+		},
+		BeforeExecuteCallback: func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+			*callbackCalls++
+			if before == nil {
 				return ctx, nil
-			},
-			RunnerConfig: runner.Config{AppName: "app", Agent: utils.Must(llmagent.New(llmagent.Config{Name: "agent", Model: &testutil.MockModel{}})), SessionService: session.InMemoryService()},
-		}
-		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
-		msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, original)
-		var gotErr error
-		for _, err := range NewExecutor(cfg).Execute(t.Context(), &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
-			if err != nil {
-				gotErr = err
 			}
+			return before(ctx, ec)
+		},
+	}, llm
+}
+
+func TestExecutor_TaskHistoryHoldsCallerMessage(t *testing.T) {
+	var providerCalls, callbackCalls int
+	cfg, _ := replyingConfig(t, func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+		ec.Message = a2a.NewMessageForTask(a2a.MessageRoleUser, ec, a2a.NewTextPart("server only"))
+		return ctx, nil
+	}, &providerCalls, &callbackCalls)
+
+	res, err := a2asrv.NewHandler(NewExecutor(cfg)).SendMessage(t.Context(),
+		&a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("from caller"))})
+	if err != nil {
+		t.Fatalf("SendMessage() error = %v", err)
+	}
+	task, ok := res.(*a2a.Task)
+	if !ok {
+		t.Fatalf("SendMessage() = %T, want *a2a.Task", res)
+	}
+	var got []string
+	for _, m := range task.History {
+		if m.Role != a2a.MessageRoleUser {
+			continue
 		}
-		if gotErr == nil {
-			t.Error("Execute() returned no error after the callback removed the message")
+		for _, p := range m.Parts {
+			got = append(got, p.Text())
 		}
-	})
+	}
+	if diff := cmp.Diff([]string{"from caller"}, got); diff != "" {
+		t.Errorf("caller messages in Task.History (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecutor_CallbackDoesNotChangeInputRequired(t *testing.T) {
+	response := func() *a2a.Part {
+		fr := a2a.NewDataPart(map[string]any{"id": "c1", "name": "f", "response": map[string]any{"ok": true}})
+		fr.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
+		return fr
+	}
+	for name, tc := range map[string]struct {
+		sent      *a2a.Part
+		edit      func(*a2asrv.ExecutorContext)
+		wantState a2a.TaskState
+		wantModel bool
+	}{
+		"callback supplies the missing response": {
+			sent: a2a.NewTextPart("from caller"),
+			edit: func(ec *a2asrv.ExecutorContext) {
+				ec.Message = a2a.NewMessageForTask(a2a.MessageRoleUser, ec, response())
+			},
+			wantState: a2a.TaskStateInputRequired,
+		},
+		"callback removes the sent response": {
+			sent:      response(),
+			edit:      func(ec *a2asrv.ExecutorContext) { ec.Message.Parts[0] = a2a.NewTextPart("server only") },
+			wantState: a2a.TaskStateCompleted,
+			wantModel: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var providerCalls, callbackCalls int
+			cfg, llm := replyingConfig(t, func(ctx context.Context, ec *a2asrv.ExecutorContext) (context.Context, error) {
+				tc.edit(ec)
+				return ctx, nil
+			}, &providerCalls, &callbackCalls)
+			store := taskstore.NewInMemory(nil)
+			call := a2a.NewDataPart(map[string]any{"id": "c1", "name": "f", "args": map[string]any{}})
+			call.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionCall)
+			call.SetMeta(a2aDataPartMetaLongRunningKey, true)
+			task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+			task.Status = a2a.TaskStatus{State: a2a.TaskStateInputRequired, Message: a2a.NewMessageForTask(a2a.MessageRoleAgent, task, call)}
+			if _, err := store.Create(t.Context(), task); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := a2asrv.NewHandler(NewExecutor(cfg), a2asrv.WithTaskStore(store)).SendMessage(t.Context(),
+				&a2a.SendMessageRequest{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, task, tc.sent)})
+			if err != nil {
+				t.Fatalf("SendMessage() error = %v", err)
+			}
+			got, ok := res.(*a2a.Task)
+			if !ok {
+				t.Fatalf("SendMessage() = %T, want *a2a.Task", res)
+			}
+			if got.Status.State != tc.wantState {
+				t.Errorf("task state = %v, want %v", got.Status.State, tc.wantState)
+			}
+			if called := len(llm.Requests) > 0; called != tc.wantModel {
+				t.Errorf("model called = %v, want %v", called, tc.wantModel)
+			}
+		})
+	}
+}
+
+func TestExecutor_ConversionErrorBeforeRunnerProvider(t *testing.T) {
+	var providerCalls, callbackCalls int
+	cfg, _ := replyingConfig(t, nil, &providerCalls, &callbackCalls)
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	// A part with no content fails conversion.
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, &a2a.Part{})
+	var gotErr error
+	for _, err := range NewExecutor(cfg).Execute(t.Context(), &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID, Message: msg, StoredTask: task}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if gotErr == nil {
+		t.Fatal("Execute() returned no error for a message that fails conversion")
+	}
+	if providerCalls != 0 || callbackCalls != 0 {
+		t.Errorf("RunnerProvider called %d times, BeforeExecuteCallback %d times, want 0 and 0", providerCalls, callbackCalls)
+	}
 }

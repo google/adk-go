@@ -61,6 +61,10 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 // [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) and the configured
 // FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every file
 // URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+// The converter runs before BeforeExecuteCallback, in the request's context,
+// so a predicate it reaches through ToGenAIPartWithPolicy does not see values
+// the callback adds. The executor's own check of the converter's parts, when
+// FileURIPolicy is set, runs after the callback.
 // nil returns are considered intentionally dropped parts.
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part a2a.Part) (*genai.Part, error)
 
@@ -110,10 +114,10 @@ type ExecutorConfig struct {
 
 	// BeforeExecuteCallback is the callback which will be called before an execution is started.
 	// It can be used to instrument a context or prevent the execution by returning an error.
-	// It runs after RunnerProvider and before the caller's message is converted. The executor converts
-	// reqCtx.Message as the callback leaves it, so a callback that edits or replaces the message changes
-	// what the agent sees. FileURIPolicy sees the context the callback returns, and a message it
-	// rejects is never checked.
+	// It runs after the caller's message is converted and RunnerProvider is called, and before the
+	// message's file URIs are checked: FileURIPolicy sees the context the callback returns, and a
+	// message it rejects is never checked. Changes the callback makes to reqCtx.Message do not reach
+	// the agent, which gets the message as the caller sent it.
 	BeforeExecuteCallback BeforeExecuteCallback
 
 	// AfterEventCallback is the callback which will be called after an ADK event is successfully converted to an A2A event.
@@ -132,6 +136,10 @@ type ExecutorConfig struct {
 	// FileURIPolicy (nil is the default policy): [ToGenAIPart] denies every
 	// file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is
 	// "1" or "true".
+	// The converter runs before BeforeExecuteCallback, in the request's context,
+	// so a predicate it reaches through ToGenAIPartWithPolicy does not see
+	// values the callback adds. The executor's own check of the converter's
+	// parts, when FileURIPolicy is set, runs after the callback.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter A2APartConverter
 

@@ -141,7 +141,7 @@ func TestExecutor_FileURIPolicy(t *testing.T) {
 	})
 }
 
-func TestToGenAIContent_FunctionResponseFiles(t *testing.T) {
+func TestCheckContent_FunctionResponseFiles(t *testing.T) {
 	t.Setenv(allowAllEnv, "")
 	frPart := a2a.NewDataPart(map[string]any{
 		"id":       "call-1",
@@ -154,12 +154,13 @@ func TestToGenAIContent_FunctionResponseFiles(t *testing.T) {
 	frPart.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
 	msg := a2a.NewMessage(a2a.MessageRoleUser, frPart)
 
-	content, err := toGenAIContent(t.Context(), msg, nil, nil)
+	content, err := convertMessage(t.Context(), msg, nil)
 	if err != nil {
-		t.Fatalf("toGenAIContent() error = %v", err)
+		t.Fatalf("convertMessage() error = %v", err)
 	}
+	checkContent(t.Context(), content, nil, nil)
 	fr := content.Parts[0].FunctionResponse
 	if fr == nil || fr.Name != "fetch" || len(fr.Parts) != 0 {
-		t.Errorf("toGenAIContent() function response = %+v, want it without its file part", fr)
+		t.Errorf("checkContent() function response = %+v, want it without its file part", fr)
 	}
 }

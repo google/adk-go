@@ -203,10 +203,10 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 	return a2a.NewDataPart(mapStruct), nil
 }
 
-// toGenAIContent converts a caller's message. Without a converter, policy
-// (nil for the default) decides which file URIs reach the model. With one, only
-// a policy set by the operator checks the converter's parts.
-func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter, policy *fileuri.Policy) (*genai.Content, error) {
+// convertMessage converts a caller's message, with the converter if one is
+// set. File URIs are left as converted: the result must go through
+// checkContent before it reaches a model.
+func convertMessage(ctx context.Context, msg *a2a.Message, converter A2APartConverter) (*genai.Content, error) {
 	var parts []*genai.Part
 	if converter == nil {
 		var err error
@@ -225,12 +225,19 @@ func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConv
 			}
 		}
 	}
-	if converter == nil || policy != nil {
-		for i, part := range parts {
-			parts[i] = policy.CheckPart(ctx, part)
-		}
-	}
 	return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
+}
+
+// checkContent applies policy (nil for the default) to the parts of content,
+// which convertMessage returned, replacing them in place. With a converter,
+// only a policy set by the operator checks the converter's parts.
+func checkContent(ctx context.Context, content *genai.Content, converter A2APartConverter, policy *fileuri.Policy) {
+	if converter != nil && policy == nil {
+		return
+	}
+	for i, part := range content.Parts {
+		content.Parts[i] = policy.CheckPart(ctx, part)
+	}
 }
 
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
