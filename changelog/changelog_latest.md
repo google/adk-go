@@ -11,6 +11,7 @@
 - **runner:** Adds `runner.WithLiveRequestQueue`.
 - **exp/cascadelive:** Adds the experimental `cascadelive` package with the `LiveIngress` and `LiveEgress` transform interfaces and their ingress and egress events.
 - **exp/cascadelive:** Adds `GeminiSTT`, a `LiveIngress` over Gemini streaming live transcription.
+- **exp/cascadelive:** Adds `GeminiTTS`, a `LiveEgress` over Gemini streaming text-to-speech.
 
 ## Breaking & Behavior Changes
 
