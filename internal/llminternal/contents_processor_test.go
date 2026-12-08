@@ -242,7 +242,7 @@ func TestContentsRequestProcessor_IncludeContents(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentsRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -291,7 +291,35 @@ func TestContentsRequestProcessor_IncludeContentsNone_IsolationScopePivot(t *tes
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("unscoped turn", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestContentsRequestProcessor_EndsOnModelTurn checks that contents ending on
+// a model turn are left as built: the continuation user turn is the Gemini
+// model's to append, as in adk-python, so plugins and other models do not see
+// it.
+func TestContentsRequestProcessor_EndsOnModelTurn(t *testing.T) {
+	t.Parallel()
+	events := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("q1", "user")}},
+		{Author: "testAgent", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("a1", "model")}},
+	}
+	testAgent := utils.Must(llmagent.New(llmagent.Config{Name: "testAgent", Model: &testModel{}}))
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:   testAgent,
+		Session: &fakeSession{events: events},
+	})
+
+	req := &model.LLMRequest{}
+	for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+		if err != nil {
+			t.Fatalf("ContentsRequestProcessor failed: %v", err)
+		}
+	}
+	want := []*genai.Content{genai.NewContentFromText("q1", "user"), genai.NewContentFromText("a1", "model")}
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -533,7 +561,7 @@ func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *tes
 					t.Fatalf("ContentsRequestProcessor() error = %v", err)
 				}
 			}
-			if diff := cmp.Diff(wantWithContinuation(tc.want), req.Contents); diff != "" {
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
 				t.Errorf("contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -803,7 +831,7 @@ func TestContentsRequestProcessor_StrictIsolationFilterExcludesForeignScope(t *t
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("my task brief", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -861,7 +889,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: string(argsJSON)}}},
 			genai.NewContentFromText("working on it", "model"),
 		}
-		if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+		if diff := cmp.Diff(want, req.Contents); diff != "" {
 			t.Errorf("contents mismatch (-want +got):\n%s", diff)
 		}
 	})
@@ -938,7 +966,7 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 		{Role: genai.RoleUser, Parts: userInput.Parts},
 		genai.NewContentFromText("ack", "model"),
 	}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -1456,7 +1484,7 @@ func TestContentsRequestProcessor(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -2662,7 +2690,7 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			}
 
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest.Contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -2739,15 +2767,3 @@ var (
 	_ session.Session = (*fakeSession)(nil)
 	_ session.Events  = (*fakeSession)(nil)
 )
-
-func wantWithContinuation(want []*genai.Content) []*genai.Content {
-	if len(want) > 0 {
-		if last := want[len(want)-1]; last != nil && last.Role != "user" {
-			res := make([]*genai.Content, len(want), len(want)+1)
-			copy(res, want)
-			res = append(res, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			return res
-		}
-	}
-	return want
-}
