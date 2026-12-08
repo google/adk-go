@@ -396,3 +396,42 @@ func TestForbiddenAfterReconnect(t *testing.T) {
 		t.Errorf("Run() after refusal error = %v, want a new session", err)
 	}
 }
+
+// TestDroppedToolCallIsNotResent pins the 1.x rule that a tools/call whose
+// connection drops after the request went out is reported, not resent. The
+// server may have run the tool, so a resend could run it twice. go-sdk v1.6.0
+// started wrapping transport errors, which made io.EOF match
+// refreshableErrors through the *url.Error http.Client adds.
+func TestDroppedToolCallIsNotResent(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "get_weather", Description: "returns weather in the given city"}, weatherFunc)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	var toolCalls atomic.Int32
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPOST(r) && isToolCall(r) && toolCalls.Add(1) == 1 {
+			// The request reached the server. Drop the connection before
+			// any response is written.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("Hijack() failed: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hs.Close)
+	weather, ctx := weatherTool(t, streamableConfig(hs.URL))
+
+	_, err := weather.Run(ctx, map[string]any{"city": "Paris"})
+	if !errors.Is(err, io.EOF) {
+		t.Errorf("Run() error = %v, want io.EOF", err)
+	}
+	if got := toolCalls.Load(); got != 1 {
+		t.Errorf("server received %d tools/call requests, want 1", got)
+	}
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err != nil {
+		t.Errorf("Run() after the dropped call error = %v, want the same session to keep working", err)
+	}
+}

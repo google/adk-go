@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -179,6 +180,12 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 // shouldRefreshConnection returns true if the error indicates we should
 // attempt to refresh the MCP connection.
 func shouldRefreshConnection(err error) bool {
+	// An error that passed through http.Client means the request may have
+	// reached the server, so a resend could run a tool twice. go-sdk before
+	// v1.6.0 formatted these errors to text, so 1.x never retried them.
+	if _, ok := errors.AsType[*url.Error](err); ok {
+		return false
+	}
 	for _, target := range refreshableErrors {
 		if errors.Is(err, target) {
 			return true
