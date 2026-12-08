@@ -489,6 +489,18 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 		if err != nil {
 			return nil, fmt.Errorf("firestore: decoding event %q in session %q: %w", evDoc.Ref.ID, req.SessionID, err)
 		}
+		// adk-python stores the "timestamp" field as the event's float time
+		// rounded half to even (firestore_session_service.py:705), and the
+		// float in event_data decodes rounded half away from zero, so the
+		// two can differ by a microsecond. The field is what After and the
+		// window were compared against, so the event carries it, and
+		// resuming from its Timestamp returns it. A field holding another
+		// time, such as the write time some releases stored, is left alone.
+		if ts, ok := evData["timestamp"].(time.Time); ok {
+			if d := ts.Sub(ev.Timestamp); d != 0 && d.Abs() <= time.Microsecond {
+				ev.Timestamp = ts.UTC()
+			}
+		}
 		indexedEvents = append(indexedEvents, indexedEvent{
 			ev:       ev,
 			revision: parseRevision(evData["revision"]),
@@ -889,6 +901,9 @@ func (s *firestoreService) AppendEvent(ctx context.Context, curSession session.S
 				return fmt.Errorf("updating session %q: %w", sess.ID(), err)
 			}
 
+			// Create rather than adk-python's set: a reused event ID fails
+			// with AlreadyExists and leaves the stored event unchanged, as
+			// session/database does, instead of overwriting it.
 			if err := tx.Create(eventRef, map[string]any{
 				"event_data":   eventData,
 				"timestamp":    eventTimeUTC,
@@ -1108,11 +1123,26 @@ func decodeFirestoreList(items []any) []any {
 	return out
 }
 
+// marshalStoredJSON returns v as JSON without escaping '<', '>' and '&', as
+// adk-python writes event_data (model_dump_json) and session state
+// (json.dumps). json.Marshal escapes each of them as a six-byte \u sequence,
+// so text such as a fetched HTML page would reach the payload limit well
+// before its size as adk-python stores it.
+func marshalStoredJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func marshalSessionState(state map[string]any) (string, error) {
 	if state == nil {
 		state = make(map[string]any)
 	}
-	b, err := json.Marshal(state)
+	b, err := marshalStoredJSON(state)
 	if err != nil {
 		return "", err
 	}
@@ -1192,7 +1222,7 @@ func encodeEventData(event *session.Event) (string, error) {
 			dropNilParts(comp["compacted_content"])
 		}
 	}
-	data, err := json.Marshal(out)
+	data, err := marshalStoredJSON(out)
 	if err != nil {
 		return "", fmt.Errorf("firestore: marshaling event %q: %w", event.ID, err)
 	}
@@ -1327,10 +1357,10 @@ func decodeEventData(raw any) (*session.Event, error) {
 		return nil, fmt.Errorf("unexpected event_data type %T", raw)
 	}
 
-	// Normalize snake_case structural keys from adk-python's
-	// event.model_dump(exclude_none=True, mode="json") to Go's camelCase json
-	// tags while keeping user-defined keys in state_delta, function_call.args,
-	// function_response.response, custom_metadata, and output untouched.
+	// Normalize the snake_case structural keys adk-python writes, in either
+	// form, to Go's camelCase json tags while keeping user-defined keys in
+	// state_delta, function_call.args, function_response.response,
+	// custom_metadata, and output untouched.
 	m = convertEventMapKeyCase(m, snakeToCamel)
 	restoreGoCompaction(m)
 	normalizeCompactionTimestampsForGo(m)
