@@ -115,30 +115,30 @@ func (s *inMemoryService) Get(ctx context.Context, req *GetRequest) (*GetRespons
 	copiedSession := copySessionWithoutStateAndEvents(res)
 	copiedSession.state = s.mergeStates(res.state, appName, userID)
 
-	filteredEvents := res.events
-	if req.NumRecentEvents > 0 {
-		start := max(len(filteredEvents)-req.NumRecentEvents, 0)
-		// create a new slice header pointing to the same array
-		filteredEvents = filteredEvents[start:]
-	}
+	events := res.events
 
-	copiedSession.events = make([]*Event, 0, len(filteredEvents))
-	for _, event := range filteredEvents {
-		// Test every event rather than searching for a cut point: events are
-		// kept in append order, which need not be timestamp order, so a
-		// binary search over it could keep events from before req.After and
-		// drop ones at or after it. With NumRecentEvents unset, this returns
-		// every event at or after req.After, as the database and Vertex AI
-		// backends do. With it set, the trim above runs first, in append
-		// order, as in adk-python, while those backends filter first and
-		// then take the newest N. adk-python's in-memory filter scans back
-		// from the newest event to the first one before After, so it also
-		// drops a qualifying event appended ahead of that one.
-		if !req.After.IsZero() && event.Timestamp.Before(req.After) {
+	// Keep the events at or after req.After, then the last NumRecentEvents of
+	// those, as adk-python's in-memory service and the database and Vertex AI
+	// backends do. Trimming first could return fewer than NumRecentEvents
+	// events while more at or after req.After exist. Every event is tested
+	// rather than searched for a cut point: events are kept in append order,
+	// which need not be timestamp order, so a binary search could keep events
+	// from before req.After and drop ones at or after it.
+	//
+	// Scan from the newest event and stop once there are enough, so that Get
+	// neither copies nor keeps reachable events it does not return.
+	limit := len(events)
+	if req.NumRecentEvents > 0 {
+		limit = min(limit, req.NumRecentEvents)
+	}
+	copiedSession.events = make([]*Event, 0, limit)
+	for i := len(events) - 1; i >= 0 && len(copiedSession.events) < limit; i-- {
+		if !req.After.IsZero() && events[i].Timestamp.Before(req.After) {
 			continue
 		}
-		copiedSession.events = append(copiedSession.events, event)
+		copiedSession.events = append(copiedSession.events, events[i])
 	}
+	slices.Reverse(copiedSession.events)
 
 	return &GetResponse{
 		Session: copiedSession,
