@@ -93,8 +93,8 @@ func init() {
 // characters, line or paragraph separators, or invisible formatting
 // characters), a control character, a backslash, one of the characters
 // "<>^`{|}, a literal "%" that does not start an escape, or a dot segment,
-// also when an encoded "/", ";", "?" or "#" delimits it or spaces pad it
-// (plain, no-break or ideographic, literal or encoded). In its path, it denies
+// also when an encoded "/", ";", "?" or "#" delimits it or Unicode white
+// space or a zero-width no-break space (U+FEFF) pads it, literal or encoded. In its path, it denies
 // an encoded dot, backslash, percent sign, control character or line or
 // paragraph separator, an encoded "/" on a scheme other than http and https,
 // escapes that do not decode to UTF-8, and, except on gs://
@@ -377,7 +377,7 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 		if decoded, err := url.PathUnescape(head); err == nil {
 			head = decoded
 		}
-		if head = strings.Trim(head, segmentPadding); head == "." || head == ".." {
+		if head = strings.TrimFunc(head, isSegmentPadding); head == "." || head == ".." {
 			return nil, "", 0, false
 		}
 	}
@@ -405,9 +405,12 @@ var encodedDelimiters = strings.NewReplacer(
 	"%2F", "/", "%2f", "/", "%3F", "/", "%3f", "/", "%23", "/",
 	"%3B", ";", "%3b", ";")
 
-// segmentPadding holds the spaces the dot-segment check trims from a decoded
-// segment: plain, no-break (U+00A0) and ideographic (U+3000).
-const segmentPadding = " \u00a0\u3000"
+// isSegmentPadding reports whether the dot-segment check trims r from a
+// decoded segment: Unicode white space, which takes in every character whose
+// NFKC form is a space, and the zero-width no-break space (U+FEFF).
+func isSegmentPadding(r rune) bool {
+	return unicode.IsSpace(r) || r == '\ufeff'
+}
 
 func isDigits(s string) bool {
 	for _, r := range s {
