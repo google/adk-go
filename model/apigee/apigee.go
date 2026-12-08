@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/internal/llminternal/googlellm"
 	"google.golang.org/adk/model"
 	"google.golang.org/adk/model/gemini"
 )
@@ -125,6 +126,18 @@ func NewModel(ctx context.Context, modelName string, opts ...Option) (*apigeeMod
 func (m *apigeeModel) Name() string {
 	return m.name
 }
+
+// GetGoogleLLMVariant returns the backend the proxy serves, the Gemini API or
+// Vertex AI. The flow reads it to shape the request for that backend, for
+// example to drop display names, which the Gemini API rejects.
+func (m *apigeeModel) GetGoogleLLMVariant() genai.Backend {
+	if m == nil {
+		return genai.BackendUnspecified
+	}
+	return googlellm.GetGoogleLLMVariant(m.delegate)
+}
+
+var _ googlellm.GoogleLLM = (*apigeeModel)(nil)
 
 // GenerateContent calls the underlying model.
 func (m *apigeeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
