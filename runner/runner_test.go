@@ -573,10 +573,11 @@ func TestRunner_UserFunctionCallCheckedAfterPlugin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
+			ran := false
 			testAgent := must(agent.New(agent.Config{
 				Name: "test_agent",
 				Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
-					return func(func(*session.Event, error) bool) {}
+					return func(func(*session.Event, error) bool) { ran = true }
 				},
 			}))
 			replacer, err := plugin.New(plugin.Config{
@@ -604,8 +605,11 @@ func TestRunner_UserFunctionCallCheckedAfterPlugin(t *testing.T) {
 				}
 			}
 
-			if gotErr := runErr != nil; gotErr != tc.wantErr {
-				t.Errorf("r.Run() error = %v, want error %t", runErr, tc.wantErr)
+			if gotErr := errors.Is(runErr, errUserFunctionCall); gotErr != tc.wantErr {
+				t.Errorf("r.Run() error = %v, want errUserFunctionCall %t", runErr, tc.wantErr)
+			}
+			if ran == tc.wantErr {
+				t.Errorf("agent ran = %t, want %t", ran, !tc.wantErr)
 			}
 		})
 	}
@@ -1030,9 +1034,11 @@ func userText(text string) *genai.Content {
 
 // TestRunner_StampsEventsYieldedWithoutTimestamp checks that an event built as
 // a struct literal, with no timestamp, is stored with the run's current time,
-// whether an agent yielded it or a plugin returned it in place of the agent's
-// event, under both a sequential root and an LlmAgent root that transfers to
-// the agent. An event that already carries a timestamp keeps it.
+// under both a sequential root and an LlmAgent root that transfers to the
+// agent. That holds when an agent yielded the event, when a plugin returned a
+// copy of it, which inherits the timestamp the runner stamped on the original
+// before the plugin ran, and when a plugin overwrote it in place. An event that
+// already carries a timestamp keeps it.
 func TestRunner_StampsEventsYieldedWithoutTimestamp(t *testing.T) {
 	const appName, userID, sessionID = "testApp", "testUser", "testSession"
 	runTime := time.Date(2026, time.March, 2, 10, 0, 0, 0, time.UTC)
@@ -1086,7 +1092,8 @@ func TestRunner_StampsEventsYieldedWithoutTimestamp(t *testing.T) {
 		// none.
 		own time.Time
 		// replace makes a plugin swap the custom agent's event for a struct
-		// literal copy, which has no timestamp whatever the original carried.
+		// literal copy with no timestamp of its own. The copy takes the
+		// original's, which the runner stamped before the plugin ran.
 		replace bool
 		// rewrite makes a plugin overwrite the custom agent's event in place
 		// with such a copy and return nil.
