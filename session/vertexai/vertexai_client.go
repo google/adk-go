@@ -612,6 +612,9 @@ func createAiplatformpbContent(event *session.Event) (*aiplatformpb.Content, err
 	if event.Content != nil {
 		parts := make([]*aiplatformpb.Part, 0)
 		for _, part := range event.Content.Parts {
+			if part == nil {
+				continue
+			}
 			aiplatformPart := &aiplatformpb.Part{}
 			aiplatformPart.Thought = part.Thought
 			aiplatformPart.ThoughtSignature = part.ThoughtSignature
