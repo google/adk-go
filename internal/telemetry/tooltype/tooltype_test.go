@@ -34,9 +34,9 @@ func TestResolve(t *testing.T) {
 	}{
 		{name: "nil", tool: nil, want: ""},
 		{name: "non-reporter", tool: struct{}{}, want: ""},
-		{name: "function", tool: stubReporter{tooltype.Function}, want: tooltype.Function},
-		{name: "extension", tool: stubReporter{tooltype.Extension}, want: tooltype.Extension},
-		{name: "datastore", tool: stubReporter{tooltype.Datastore}, want: tooltype.Datastore},
+		{name: "function", tool: stubReporter{tooltype.Function}, want: "function"},
+		{name: "extension", tool: stubReporter{tooltype.Extension}, want: "extension"},
+		{name: "datastore", tool: stubReporter{tooltype.Datastore}, want: "datastore"},
 		{name: "empty reporter", tool: stubReporter{}, want: ""},
 	}
 	for _, tc := range tests {

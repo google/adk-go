@@ -738,6 +738,15 @@ func TestWithConfirmation_StreamingProcessRequest_Packing(t *testing.T) {
 	}
 }
 
+type typedStreamingTool struct {
+	*dualTool
+	typ tooltype.Type
+}
+
+func (t *typedStreamingTool) GenAIToolType() tooltype.Type {
+	return t.typ
+}
+
 func TestConfirmationWrappersPreserveGenAIToolType(t *testing.T) {
 	type args struct{}
 	fnTool, err := functiontool.New(functiontool.Config{Name: "fn", Description: "fn"}, func(agent.Context, args) (string, error) {
@@ -752,16 +761,41 @@ func TestConfirmationWrappersPreserveGenAIToolType(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	subAgent, err := agent.New(agent.Config{Name: "sub_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	ts := &testToolset{tools: []tool.Tool{fnTool, streamTool}}
-	wrapped := tool.WithConfirmation(ts, true, nil)
+	cases := []struct {
+		name string
+		tool tool.Tool
+		want tooltype.Type
+	}{
+		{name: "functiontool", tool: fnTool, want: tooltype.Function},
+		{name: "datastore", tool: loadartifactstool.New(), want: tooltype.Datastore},
+		{name: "non-reporting agenttool", tool: agenttool.New(subAgent, nil), want: ""},
+		{name: "streaming functiontool", tool: streamTool, want: tooltype.Function},
+		{name: "streaming extension", tool: &typedStreamingTool{dualTool: &dualTool{}, typ: tooltype.Extension}, want: tooltype.Extension},
+		{name: "streaming non-reporting", tool: &dualTool{}, want: ""},
+	}
+	tools := make([]tool.Tool, len(cases))
+	for i, tc := range cases {
+		tools[i] = tc.tool
+	}
+
+	wrapped := tool.WithConfirmation(&testToolset{tools: tools}, true, nil)
 	gotTools, err := wrapped.Tools(&testContext{Context: t.Context()})
 	if err != nil {
 		t.Fatalf("Tools() error = %v", err)
 	}
-	for _, tl := range gotTools {
-		if got := tooltype.Resolve(tl); got != tooltype.Function {
-			t.Errorf("tooltype.Resolve(%q) = %q, want %q", tl.Name(), got, tooltype.Function)
-		}
+	if len(gotTools) != len(cases) {
+		t.Fatalf("len(Tools()) = %d, want %d", len(gotTools), len(cases))
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tooltype.Resolve(gotTools[i]); got != tc.want {
+				t.Errorf("tooltype.Resolve(%q) = %q, want %q", gotTools[i].Name(), got, tc.want)
+			}
+		})
 	}
 }

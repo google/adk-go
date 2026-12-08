@@ -32,9 +32,9 @@ const (
 )
 
 // Reporter is implemented by built-in tools that know their gen_ai.tool.type.
-// Framework routing and agent-delegation tools omit it because no documented
-// semconv category fits them. Because Type lives in an internal package,
-// external tools cannot implement Reporter.
+// Agent-transfer and delegation tools omit it because no documented semconv
+// category fits them. Because Type lives in an internal package, external tools
+// cannot implement Reporter.
 type Reporter interface {
 	GenAIToolType() Type
 }
