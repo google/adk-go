@@ -7,6 +7,7 @@
 - **agent:** Adds `agent.LiveRequestQueue`, `agent.WithLiveRequestQueue`, `agent.LiveRequestQueueFromContext`, `agent.RunConfig.Live`, `LiveRequest.Partial`, `LiveRequest.AudioStreamEnd`, `LiveRequest.Close`, and `LiveRunConfig` connection options (`DisableInputAudioTranscription`, `DisableOutputAudioTranscription`, `ExplicitVADSignal`, `EnableAffectiveDialogSet`, `HistoryConfig`, `ContextWindowCompression`, `AvatarConfig`, `TranslationConfig`).
 - **agent:** Adds `agent.LiveAgent`, `agent.RunLive`, and `agent.Config.RunLive` so custom agents can run live and callers can start a live run of any agent directly.
 - **gemini:** `gemini.NewModel` implements `model.LiveConnector`, defaults `projects/` model names to the Vertex AI backend, and selects the live API version (`v1alpha` on Gemini API, `v1beta1` on Vertex AI) unless the caller set one.
+- **llminternal:** The live media cache can keep user image frames and pack them into one uncompressed ZIP artifact with a `metadata.json` manifest; each cache is saved independently and a failed save drops only that cache.
 
 ## Breaking & Behavior Changes
 
