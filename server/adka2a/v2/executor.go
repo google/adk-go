@@ -142,7 +142,7 @@ type ExecutorConfig struct {
 	//
 	// Note that this only applies to task status updates. Errors yielded directly by
 	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered
-	// as transport-level JSON-RPC errors; use [a2asrv.NewErrorSanitizer] to sanitize those.
+	// as transport-level JSON-RPC errors, which this setting does not cover.
 	ExposeErrorDetails bool
 }
 
