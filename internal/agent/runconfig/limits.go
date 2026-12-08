@@ -64,7 +64,7 @@ func (c *RunConfig) IncrementAndEnforceLLMCallsLimit() error {
 	if c == nil {
 		return nil
 	}
-	calls := c.llmCalls.Add(1)
+	calls := c.root().llmCalls.Add(1)
 	if c.MaxLLMCalls <= 0 || calls <= int64(c.MaxLLMCalls) {
 		return nil
 	}

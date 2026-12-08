@@ -16,13 +16,18 @@
 package sequentialagent
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log"
 	"sync"
+	"sync/atomic"
 
 	"google.golang.org/adk/v2/agent"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/agent/parentmap"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
@@ -38,6 +43,19 @@ type seqAgent struct {
 }
 
 func (s *seqAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+	if ctx == nil {
+		return nil, nil, errors.New("invocation context must not be nil")
+	}
+	var ag agent.Agent = s
+	if ctx.Agent() != ag {
+		ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &ag})
+	}
+	if parentmap.FromContext(ctx) == nil && len(s.SubAgents()) > 0 {
+		if pm, err := parentmap.New(s); err == nil {
+			newCtx := parentmap.ToContext(ctx, pm)
+			ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Context: &newCtx})
+		}
+	}
 	return s.impl.RunLive(ctx)
 }
 
@@ -58,6 +76,9 @@ func (s *seqAgent) FindAgent(name string) agent.Agent {
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("SequentialAgent doesn't allow custom Run implementations")
+	}
+	if cfg.AgentConfig.RunLive != nil {
+		return nil, fmt.Errorf("SequentialAgent doesn't allow custom RunLive implementations")
 	}
 
 	sequentialAgentImpl := &sequentialAgent{}
@@ -87,10 +108,6 @@ type Config struct {
 
 type sequentialAgent struct{}
 
-type liveRunner interface {
-	RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
-}
-
 func (a *sequentialAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		subAgents := ctx.Agent().SubAgents()
@@ -110,22 +127,45 @@ func (a *sequentialAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Ev
 }
 
 type sequentialLiveSession struct {
-	mu         sync.Mutex
-	activeSess agent.LiveSession
-	closed     bool
+	mu            sync.Mutex
+	activeSess    agent.LiveSession
+	liveQueue     *agent.LiveRequestQueue
+	closed        bool
+	consumedClose atomic.Bool
+}
+
+func (s *sequentialLiveSession) ConsumedQueueClose() bool {
+	return s.consumedClose.Load()
 }
 
 func (s *sequentialLiveSession) Send(req agent.LiveRequest) error {
+	_, err := s.SendAndRecord(req)
+	return err
+}
+
+func (s *sequentialLiveSession) SendAndRecord(req agent.LiveRequest) (bool, error) {
 	s.mu.Lock()
-	closed, activeSess := s.closed, s.activeSess
+	closed, activeSess, liveQueue := s.closed, s.activeSess, s.liveQueue
 	s.mu.Unlock()
 	if closed {
-		return fmt.Errorf("session is closed")
+		return false, io.EOF
+	}
+	if err := utils.PrepareLiveRequest(&req); err != nil {
+		return false, err
+	}
+	if liveQueue != nil {
+		liveQueue.Send(req)
+		return false, nil
 	}
 	if activeSess == nil {
-		return fmt.Errorf("no active sub-agent live session")
+		return false, fmt.Errorf("no active sub-agent live session")
 	}
-	return activeSess.Send(req)
+	if sr, ok := activeSess.(interface {
+		SendAndRecord(agent.LiveRequest) (bool, error)
+	}); ok {
+		return sr.SendAndRecord(req)
+	}
+	return false, activeSess.Send(req)
 }
 
 func (s *sequentialLiveSession) Close() error {
@@ -137,6 +177,12 @@ func (s *sequentialLiveSession) Close() error {
 		return activeSess.Close()
 	}
 	return nil
+}
+
+func (s *sequentialLiveSession) markEnded() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
 }
 
 func (s *sequentialLiveSession) isClosed() bool {
@@ -180,15 +226,15 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 	visited := make(map[agent.Agent]bool)
 	var injectSubAgents func(agents []agent.Agent)
 	injectSubAgents = func(agents []agent.Agent) {
-		for _, subAgent := range agents {
-			if llmAgent, ok := subAgent.(llminternal.Agent); ok && llminternal.Reveal(llmAgent).OutputArtifact != "" {
+		for _, child := range agents {
+			if llmAgent, ok := child.(llminternal.Agent); ok && llminternal.Reveal(llmAgent).OutputArtifact != "" {
 				continue
 			}
-			if visited[subAgent] {
+			if visited[child] {
 				continue
 			}
-			visited[subAgent] = true
-			if llmAgent, ok := subAgent.(llminternal.Agent); ok {
+			visited[child] = true
+			if llmAgent, ok := child.(llminternal.Agent); ok {
 				state := llminternal.Reveal(llmAgent)
 				// Live callers must observe the completed injection before using
 				// the shared tool slice and instruction.
@@ -201,8 +247,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 					state.Tools = append(state.Tools, taskCompletedTool)
 					instructionSuffix := "\nIf you finished the user's request according to its description, call the task_completed function to exit so the next agents can take over. When calling this function, do not generate any text other than the function call."
 					// InstructionProvider takes over Instruction when both are set,
-					// so the suffix goes on whichever one the agent's requests use,
-					// as in adk-python's _append_instruction.
+					// so the suffix goes on whichever one the agent's requests use.
 					if provider := state.InstructionProvider; provider != nil {
 						state.InstructionProvider = func(ctx agent.ReadonlyContext) (string, error) {
 							instruction, err := provider(ctx)
@@ -215,32 +260,59 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 						state.Instruction += instructionSuffix
 					}
 				})
-			} else if _, live := subAgent.(liveRunner); live && len(subAgent.SubAgents()) > 0 {
-				injectSubAgents(subAgent.SubAgents())
+			} else if _, live := child.(agent.LiveAgent); live && len(child.SubAgents()) > 0 {
+				injectSubAgents(child.SubAgents())
 			}
 		}
 	}
 	injectSubAgents(subAgents)
 
-	seqSess := &sequentialLiveSession{}
+	var liveQueue *agent.LiveRequestQueue
+	rc := runconfig.FromContext(ctx)
+	if rc == nil || !rc.RunnerQueueLocked {
+		if qCtx := agent.LiveRequestQueueFromContext(ctx); qCtx != nil {
+			liveQueue = qCtx
+			if rc == nil || rc.LiveRequestQueue != qCtx {
+				internalRC := rc.WithLiveRequestQueue(qCtx)
+				newCtx := runconfig.ToContext(ctx, internalRC)
+				ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Context: &newCtx})
+			}
+		} else if rc != nil && rc.LiveRequestQueue != nil {
+			internalRC := rc.WithLiveRequestQueue(nil)
+			newCtx := runconfig.ToContext(ctx, internalRC)
+			ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Context: &newCtx})
+		}
+	} else {
+		liveQueue = rc.LiveRequestQueue
+	}
+	seqSess := &sequentialLiveSession{liveQueue: liveQueue}
+
+	type queueCloseConsumer interface {
+		ConsumedQueueClose() bool
+	}
+	recordConsumedClose := func(subSess agent.LiveSession) {
+		if c, ok := subSess.(queueCloseConsumer); ok && c.ConsumedQueueClose() {
+			seqSess.consumedClose.Store(true)
+		}
+	}
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
-		for _, subAgent := range subAgents {
-			if seqSess.isClosed() {
+		defer seqSess.markEnded()
+		for _, child := range subAgents {
+			if seqSess.isClosed() || seqSess.ConsumedQueueClose() {
 				return
 			}
-			liveAgent, ok := subAgent.(liveRunner)
-			if !ok {
-				if !yield(nil, fmt.Errorf("sub-agent %s does not support Live Run", subAgent.Name())) {
+			if _, ok := child.(agent.LiveAgent); !ok {
+				if !yield(nil, fmt.Errorf("sub-agent %s does not support Live Run", child.Name())) {
 					return
 				}
 				return
 			}
 
-			subCtx := ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &subAgent})
-			subSess, innerIter, err := liveAgent.RunLive(subCtx)
+			subCtx := ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &child})
+			subSess, innerIter, err := agent.RunLive(subCtx, child)
 			if err != nil {
-				if !yield(nil, fmt.Errorf("sub-agent %s RunLive failed: %w", subAgent.Name(), err)) {
+				if !yield(nil, fmt.Errorf("sub-agent %s RunLive failed: %w", child.Name(), err)) {
 					return
 				}
 				return
@@ -253,6 +325,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 						if err := subSess.Close(); err != nil {
 							log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
 						}
+						recordConsumedClose(subSess)
 						return
 					}
 				}
@@ -260,6 +333,7 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 			if err := subSess.Close(); err != nil {
 				log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
 			}
+			recordConsumedClose(subSess)
 		}
 	}
 
