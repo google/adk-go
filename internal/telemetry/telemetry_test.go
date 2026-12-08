@@ -651,6 +651,49 @@ func TestInvokeWorkflowNested(t *testing.T) {
 	}
 }
 
+// RecordPanicSpan marks its span failed with the generic error under every
+// configuration, and records the panic value and the stack only when content
+// capture on spans is enabled, because the value may be user data.
+func TestRecordPanicSpan(t *testing.T) {
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{{"", false}, {"EVENT_ONLY", false}, {"SPAN_ONLY", true}, {"SPAN_AND_EVENT", true}} {
+		t.Run(fmt.Sprintf("capture=%q", tc.capture), func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{captureMessageContentEnvVar: tc.capture})
+			exporter := setupTestTracer(t)
+
+			err := errors.New(`node "boom" panicked`)
+			panicErr := errors.New("node \"boom\" panicked: secret-user-data-123\nstack: goroutine 7 [running]:")
+			RecordPanicSpan(t.Context(), err, panicErr)
+
+			spans := exporter.GetSpans()
+			if len(spans) != 1 || spans[0].Name != "node_panic" {
+				t.Fatalf("exported spans = %v, want one node_panic span", spans)
+			}
+			s := spans[0]
+			if s.Status.Code != codes.Error || s.Status.Description != err.Error() {
+				t.Errorf("status = %v %q, want Error %q", s.Status.Code, s.Status.Description, err.Error())
+			}
+			var messages []string
+			for _, ev := range s.Events {
+				for _, at := range ev.Attributes {
+					if at.Key == "exception.message" {
+						messages = append(messages, at.Value.Emit())
+					}
+				}
+			}
+			want := []string{err.Error()}
+			if tc.wantDetail {
+				want = []string{panicErr.Error(), err.Error()}
+			}
+			if diff := cmp.Diff(want, messages); diff != "" {
+				t.Errorf("exception messages mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func setEnvForTesting(t *testing.T, env map[string]string) {
 	t.Helper()
 	// Runs after t.Setenv restores the environment.
