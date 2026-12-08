@@ -807,8 +807,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && runCfg.Live.SaveLiveBlob && strings.HasPrefix(blob.MIMEType, "audio/") {
-								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && runCfg.Live.SaveLiveBlob {
+								if strings.HasPrefix(blob.MIMEType, "audio/") {
+									sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+								} else if strings.HasPrefix(blob.MIMEType, "image/") {
+									sess.audioMgr.CacheVisualFrame(ctx, blob.Data, blob.MIMEType)
+								}
 							}
 							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
 								select {

@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -26,16 +27,19 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
-// AudioCacheManager manages audio caching and flushing for live streaming flows.
+// AudioCacheManager manages audio and visual frame caching and flushing for
+// live streaming flows.
 type AudioCacheManager struct {
 	// flushMu serializes FlushCaches calls so concurrent flushes complete in
-	// order while mu protects only the in-memory slices (keeping CacheInput
-	// and CacheOutput non-blocking during artifact I/O). Lock order: flushMu -> mu.
+	// order while mu protects only the in-memory slices (keeping CacheInput,
+	// CacheOutput, and CacheVisualFrame non-blocking during artifact I/O).
+	// Lock order: flushMu -> mu.
 	flushMu         sync.Mutex
 	mu              sync.Mutex
 	inputCache      [][]byte
@@ -46,6 +50,7 @@ type AudioCacheManager struct {
 	// single continuous audio format within each turn.
 	inputMimeType  string
 	outputMimeType string
+	visualInput    []visualFrame
 }
 
 // NewAudioCacheManager creates a new AudioCacheManager.
@@ -102,6 +107,31 @@ func (m *AudioCacheManager) CacheOutput(ctx context.Context, data []byte, mimeTy
 	m.outputCache = append(m.outputCache, copied)
 }
 
+// CacheVisualFrame appends an incoming user image frame for the next turn
+// flush. Only MIME types starting with "image/" (case-sensitive) with non-empty
+// payloads are kept. Up to 600 frames are retained in FIFO order, dropping the
+// oldest first. The payload slice is cloned on entry. Safe for concurrent use.
+func (m *AudioCacheManager) CacheVisualFrame(ctx context.Context, data []byte, mimeType string) {
+	if !strings.HasPrefix(mimeType, "image/") || len(data) == 0 {
+		return
+	}
+	copied := slices.Clone(data)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	frame := visualFrame{
+		data:      copied,
+		mimeType:  mimeType,
+		timestamp: platform.Now(ctx).Round(0),
+	}
+	if len(m.visualInput) >= maxVisualCacheFrames {
+		copy(m.visualInput, m.visualInput[1:])
+		m.visualInput[len(m.visualInput)-1] = frame
+		return
+	}
+	m.visualInput = append(m.visualInput, frame)
+}
+
 type pendingAudioCache struct {
 	chunks    [][]byte
 	cacheType string
@@ -109,33 +139,38 @@ type pendingAudioCache struct {
 	startTime time.Time
 }
 
-// FlushCaches detaches and saves the requested audio caches to the artifact
-// service, returning file-data events in fixed order: user audio, then model
-// audio.
+// FlushCaches detaches and saves the requested audio and visual caches to the
+// artifact service, returning file-data events in fixed order: user audio,
+// model audio, then user visual frames.
 //
-// Each requested cache is emptied before its artifact save begins, so audio
+// When flushUser is true, both user audio and user visual frames are flushed;
+// when flushUser is false, both remain cached for a later turn completion.
+//
+// Each requested cache is emptied before its artifact save begins, so data
 // cached while a save is in flight belongs to the next flush and failed caches
 // are dropped. Caches are flushed independently: a save failure on one cache
-// leaves the other requested cache to be saved and returned.
+// leaves the other requested caches to be saved and returned.
 //
-// If both caches fail, the returned error joins both failures with
-// errors.Join. When one cache succeeds and the other fails, FlushCaches
-// returns both the created event and the non-nil joined error. Flushing model
-// audio requires a non-nil ctx.Agent(); if it is nil, that cache fails with an
-// error before calling Save. If ctx is canceled before or during a flush,
-// requested caches remain emptied, remaining saves are skipped, and
-// FlushCaches returns any events already created together with the joined error
-// (including ctx.Err()). If ctx is nil, or ctx.Session() or ctx.Artifacts()
-// returns nil, requested caches are still emptied and FlushCaches returns
-// (nil, nil).
+// If multiple caches fail, the returned error joins all failures with
+// errors.Join. When some caches succeed and others fail, FlushCaches returns
+// both the created events and the non-nil joined error. Flushing model audio
+// requires a non-nil ctx.Agent(); if it is nil, that cache fails with an error
+// before calling Save. If ctx is canceled before or during a flush, requested
+// caches remain emptied, remaining saves are skipped, and FlushCaches returns
+// any events already created together with the joined error (including
+// ctx.Err()). If ctx is nil, or ctx.Session() or ctx.Artifacts() returns nil,
+// requested caches are still emptied and FlushCaches returns (nil, nil).
 //
 // Preconditions: m is non-nil. Safe for concurrent use with CacheInput,
-// CacheOutput, and other FlushCaches calls.
+// CacheOutput, CacheVisualFrame, and other FlushCaches calls.
 func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, flushModel bool) ([]*session.Event, error) {
 	m.flushMu.Lock()
 	defer m.flushMu.Unlock()
 
-	var pending []pendingAudioCache
+	var (
+		pending       []pendingAudioCache
+		pendingVisual []visualFrame
+	)
 
 	m.mu.Lock()
 	if flushUser && len(m.inputCache) > 0 {
@@ -156,9 +191,13 @@ func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, 
 		})
 		m.outputCache = nil
 	}
+	if flushUser && len(m.visualInput) > 0 {
+		pendingVisual = m.visualInput
+		m.visualInput = nil
+	}
 	m.mu.Unlock()
 
-	if len(pending) == 0 || ctx == nil {
+	if (len(pending) == 0 && len(pendingVisual) == 0) || ctx == nil {
 		return nil, nil
 	}
 	arts := ctx.Artifacts()
@@ -182,6 +221,19 @@ func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, 
 			continue
 		}
 		events = append(events, ev)
+	}
+
+	if len(pendingVisual) > 0 {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return events, errors.Join(errs...)
+		}
+		ev, err := m.flushVisualCache(ctx, arts, sess, pendingVisual)
+		if err != nil {
+			errs = append(errs, err)
+		} else if ev != nil {
+			events = append(events, ev)
+		}
 	}
 
 	return events, errors.Join(errs...)
@@ -230,6 +282,41 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, arts agent.A
 				FileData: &genai.FileData{
 					FileURI:  artifactRef,
 					MIMEType: p.mimeType,
+				},
+			},
+		},
+	}
+
+	return ev, nil
+}
+
+func (m *AudioCacheManager) flushVisualCache(ctx agent.InvocationContext, arts agent.Artifacts, sess session.Session, frames []visualFrame) (*session.Event, error) {
+	clamped := clampFrameTimestamps(frames)
+	archiveBytes, customMetadata, startMs, err := packVisualFrames(clamped)
+	if err != nil {
+		return nil, fmt.Errorf("failed to pack visual frames: %w", err)
+	}
+
+	filename := fmt.Sprintf("adk_live_visual_storage_input_visual_%d.zip", startMs)
+	part := genai.NewPartFromBytes(archiveBytes, visualFramesZipMIMEType)
+	resp, err := artifactinternal.SaveWithMetadata(ctx, arts, filename, part, customMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("failed to save visual frame archive: %w", err)
+	}
+
+	artifactRef := fmt.Sprintf("artifact://%s/%s/%s/%s/%s#%d", sess.AppName(), sess.UserID(), sess.ID(), googlellm.LiveArtifactNamespace, filename, resp.Version)
+
+	ev := session.NewEvent(ctx, ctx.InvocationID())
+	ev.Author = "user"
+	ev.Branch = ctx.Branch()
+	ev.Timestamp = clamped[0].timestamp
+	ev.Content = &genai.Content{
+		Role: "user",
+		Parts: []*genai.Part{
+			{
+				FileData: &genai.FileData{
+					FileURI:  artifactRef,
+					MIMEType: visualFramesZipMIMEType,
 				},
 			},
 		},

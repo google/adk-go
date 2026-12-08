@@ -1648,10 +1648,10 @@ func TestRunLive_SaveLiveBlobMimeFiltering(t *testing.T) {
 			wantFileEvents: 0,
 		},
 		{
-			name: "non_audio_realtime_input_not_cached",
+			name: "non_audio_or_image_realtime_input_not_cached",
 			userBlobs: []*genai.Blob{
-				{Data: []byte("img_bytes"), MIMEType: "image/jpeg"},
 				{Data: []byte("vid_bytes"), MIMEType: "video/mp4"},
+				{Data: []byte("bin_bytes"), MIMEType: "application/octet-stream"},
 			},
 			serverFrames: []string{
 				`{"serverContent":{"turnComplete":true}}`,
