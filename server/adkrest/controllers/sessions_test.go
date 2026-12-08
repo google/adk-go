@@ -32,6 +32,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gorilla/mux"
 
+	"google.golang.org/adk/platform"
 	"google.golang.org/adk/server/adkrest/controllers"
 	"google.golang.org/adk/server/adkrest/internal/fakes"
 	"google.golang.org/adk/server/adkrest/internal/models"
@@ -160,6 +161,9 @@ func TestGetSession(t *testing.T) {
 }
 
 func TestCreateSession(t *testing.T) {
+	// The clock every request reads, so an event sent without a timestamp is
+	// stamped with a known time.
+	createTime := time.Date(2026, 11, 17, 10, 0, 0, 123456000, time.UTC)
 	id := fakes.SessionKey{
 		AppName:   "testApp",
 		UserID:    "testUser",
@@ -213,8 +217,11 @@ func TestCreateSession(t *testing.T) {
 				},
 				Events: []models.Event{
 					{
-						ID:     "eventID",
-						Author: "testUser",
+						ID: "eventID",
+						// Sent without a timestamp, so stamped with the time
+						// it was stored.
+						Timestamp: float64(createTime.UnixMicro()) / 1e6,
+						Author:    "testUser",
 					},
 				},
 			},
@@ -245,6 +252,9 @@ func TestCreateSession(t *testing.T) {
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
+			ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return createTime })
+			req = req.WithContext(ctx)
+
 			// Manually set the URL variables on the request using mux.SetURLVars.
 			req = mux.SetURLVars(req, sessionVars(tt.sessionID))
 			rr := httptest.NewRecorder()
@@ -458,6 +468,43 @@ func setNonZero(t *testing.T, v reflect.Value) {
 		v.Set(reflect.New(v.Type().Elem()))
 	default:
 		t.Fatalf("setNonZero has no value for a %v field; add one", v.Kind())
+	}
+}
+
+func TestCreateSessionDropsNilParts(t *testing.T) {
+	id := fakes.SessionKey{AppName: "testApp", UserID: "testUser", SessionID: "testSession"}
+	sessionService := session.InMemoryService()
+	apiController := controllers.NewSessionsAPIController(sessionService)
+	rr := httptest.NewRecorder()
+
+	// The event without content exercises the nil check in the handler.
+	body := strings.NewReader(`{"events": [
+		{"author": "other_agent"},
+		{"author": "other_agent", "content": {"role": "model", "parts": [null, {"text": "It is sunny in Paris."}, null]}}
+	]}`)
+	apiController.CreateSessionHandler(rr, newSessionRequest(t, http.MethodPost, id, body))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("CreateSessionHandler() status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	stored, err := sessionService.Get(t.Context(), &session.GetRequest{
+		AppName:   id.AppName,
+		UserID:    id.UserID,
+		SessionID: id.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	events := stored.Session.Events()
+	if events.Len() != 2 {
+		t.Fatalf("session has %d events, want 2", events.Len())
+	}
+	parts, err := json.Marshal(events.At(1).Content.Parts)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if want := `[{"text":"It is sunny in Paris."}]`; string(parts) != want {
+		t.Errorf("stored parts = %s, want %s", parts, want)
 	}
 }
 
