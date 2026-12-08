@@ -139,19 +139,25 @@ func (s *vertexAiService) Delete(ctx context.Context, req *session.DeleteRequest
 }
 
 func (s *vertexAiService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
-	if sess.ID() == "" || event == nil {
-		return fmt.Errorf("session_id and event are required, got session_id: %q, event_id: %t", sess.ID(), event == nil)
+	if sess == nil {
+		return fmt.Errorf("session is nil")
+	}
+	if event == nil {
+		return fmt.Errorf("event is nil")
+	}
+	sessInt, ok := sess.(*localSession)
+	if !ok || sessInt == nil {
+		return fmt.Errorf("AppendEvent for Vertex AI service only supports sessions created by it, got %T", sess)
+	}
+	if sessInt.ID() == "" {
+		return fmt.Errorf("session_id is required, got session_id: %q", sessInt.ID())
 	}
 	// temp: keys are scoped to the current invocation and must not reach storage.
 	// The local session below still receives the untrimmed event, which is what
 	// keeps them readable for the rest of the invocation.
-	err := s.client.appendEvent(ctx, sess.AppName(), sess.ID(), trimTempDeltaState(event))
+	err := s.client.appendEvent(ctx, sessInt.AppName(), sessInt.ID(), trimTempDeltaState(event))
 	if err != nil {
 		return fmt.Errorf("failed to append event: %w", err)
-	}
-	sessInt, ok := sess.(*localSession)
-	if !ok {
-		return fmt.Errorf("AppendEvent for Vertex AI service only supports sessions created by it, got %T", sess)
 	}
 	err = sessInt.appendEvent(event)
 	if err != nil {
