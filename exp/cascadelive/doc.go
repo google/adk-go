@@ -24,7 +24,10 @@
 // generation directly to the underlying text model (bypassing speech
 // transforms).
 //
-// Speech transforms implement [LiveIngress] and [LiveEgress]:
+// The package provides two built-in Google speech transforms, [GeminiSTT] (over
+// Gemini streaming live transcription) and [GeminiTTS] (over Gemini streaming
+// text-to-speech), and supports custom transforms via [LiveIngress] and
+// [LiveEgress]:
 //
 //   - [LiveIngress] reads a segment's audio blobs and yields sealed
 //     [IngressEvent] values: [UserSpeechStarted], [PartialTranscript], and

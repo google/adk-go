@@ -13,3 +13,4 @@
 
 - **model,gemini:** Adds `model.LiveConnector`, `model.LiveConnection`, `model.LiveContextUpdate`, `model.ErrLiveConnectionClosed`, `model.LLMRequest.LiveConnectConfig`, `model.LLMResponse.GoAway`, `model.LLMResponse.VoiceActivity`, and `Connect` on Gemini models.
 - **exp/cascadelive:** Adds experimental `CascadeLive`, `Config`, `New`, `ErrInvalidConfig`, `LiveIngress`, `LiveEgress`, `IngressEvent` (`PartialTranscript`, `UserTurnFinished`, `UserSpeechStarted`), and `EgressEvent` (`AudioChunk`, `AgentSpokenOutput`) to compose text LLMs with speech-to-text and text-to-speech transforms in live sessions.
+- **exp/cascadelive:** Adds experimental `GeminiSTT`, `GeminiSTTConfig`, `NewGeminiSTT`, `GeminiTTS`, `GeminiTTSConfig`, and `NewGeminiTTS` for Gemini streaming live transcription and sentence-level text-to-speech synthesis.
