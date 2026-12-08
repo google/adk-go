@@ -97,10 +97,10 @@ func init() {
 // space or a zero-width no-break space (U+FEFF) pads it, literal or encoded. In its path, it denies
 // an encoded dot, backslash, percent sign, control character or line or
 // paragraph separator, an encoded "/" on a scheme other than http and https,
-// escapes that do not decode to UTF-8, and, except on gs://
-// URIs, characters whose Unicode compatibility form is made only of dots,
-// slashes, backslashes, semicolons, percent signs, question marks or number
-// signs, such as the fullwidth full stop. Host names are not resolved, so a
+// escapes that do not decode to UTF-8, and, except on gs:// URIs, characters
+// whose Unicode compatibility form holds a slash, backslash, semicolon,
+// percent sign, question mark or number sign, or is made only of dots, such
+// as the fullwidth full stop or the account-of sign. Host names are not resolved, so a
 // DNS name that points at a denied address is not caught.
 //
 // A Policy is immutable and safe for concurrent use.
@@ -384,19 +384,23 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	return u, path, fileURIKindURL, true
 }
 
-// pathLookalikes are the characters whose NFKC form is made only of
-// characters that delimit or encode a path: ".", "..", "...", "/", "\\", ";",
-// "%", "?", "??" or "#". They are one and two dot leader, ellipsis, vertical
-// ellipsis, presentation form for vertical two dot leader, small full stop,
-// fullwidth full stop, fullwidth solidus, small reverse solidus, fullwidth
-// reverse solidus, Greek question mark, presentation form for vertical
-// semicolon, small semicolon, fullwidth semicolon, small percent sign,
-// fullwidth percent sign, double question mark, presentation form for
-// vertical question mark, small question mark, fullwidth question mark, small
-// number sign and fullwidth number sign.
+// pathLookalikes are the characters whose NFKC form holds a character that
+// delimits or encodes a path ("/", "\\", ";", "%", "?" or "#"), or is made
+// only of dots. A form that mixes dots with other characters, such as "1."
+// for U+2488, is not a dot segment and stays allowed. They are one and two
+// dot leader, ellipsis, vertical ellipsis, presentation form for vertical
+// two dot leader, small full stop, fullwidth full stop, fullwidth solidus,
+// small reverse solidus, fullwidth reverse solidus, Greek question mark,
+// presentation form for vertical semicolon, small semicolon, fullwidth
+// semicolon, small percent sign, fullwidth percent sign, double question
+// mark, question exclamation mark, exclamation question mark, presentation
+// form for vertical question mark, small question mark, fullwidth question
+// mark, small number sign, fullwidth number sign, account of, addressed to
+// the subject, care of and cada una.
 const pathLookalikes = "\u2024\u2025\u2026\uFE19\uFE30\uFE52\uFF0E\uFF0F\uFE68\uFF3C" +
 	"\u037E\uFE14\uFE54\uFF1B\uFE6A\uFF05" +
-	"\u2047\uFE16\uFE56\uFF1F\uFE5F\uFF03"
+	"\u2047\u2048\u2049\uFE16\uFE56\uFF1F\uFE5F\uFF03" +
+	"\u2100\u2101\u2105\u2106"
 
 // encodedDelimiters prepares a path for the dot-segment check: it turns the
 // escapes of "/", "?" and "#" into segment breaks, and decodes the escape of

@@ -155,6 +155,12 @@ var neverSafe = []string{
 	"https://example.com/pub/%E2%81%9F..",
 	"https://example.com/pub/..%E1%9A%80",
 	"https://example.com/pub/..%EF%BB%BF/a.pdf",
+	"https://example.com/a%E2%81%88b.pdf",
+	"https://example.com/a%E2%81%89b.pdf",
+	"https://example.com/a%E2%84%80b.pdf",
+	"https://example.com/a%E2%84%81b.pdf",
+	"https://example.com/a%E2%84%85b.pdf",
+	"https://example.com/a%E2%84%86b.pdf",
 	"https://ex%25ample.com/a.pdf",
 	"//example.com/a.pdf",
 	"ws://127.0.0.1/x",
@@ -306,6 +312,7 @@ func TestAllowAll(t *testing.T) {
 		"https://example.com/a%C2%A0b.pdf",
 		"https://example.com/my%C2%A0..notes.pdf",
 		"https://example.com/%E3%80%80a.pdf",
+		"https://example.com/%E2%92%88/a.pdf",
 		"gs://123456789/a.pdf",
 		"gs://bucket/app/u/s/my report.pdf/0",
 		"gs://bucket/app/u/s/résumé.txt/0",
@@ -474,14 +481,14 @@ func TestPathLookalikes_MatchesNFKC(t *testing.T) {
 			continue
 		}
 		n := norm.NFKC.String(string(r))
-		if n != string(r) && n != "" && strings.Trim(n, `./\;%?#`) == "" {
+		if n != string(r) && n != "" && (strings.Trim(n, ".") == "" || strings.ContainsAny(n, `/\;%?#`)) {
 			want = append(want, r)
 		}
 	}
 	got := []rune(pathLookalikes)
 	slices.Sort(got)
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("pathLookalikes differs from the runes whose NFKC form is only path delimiters (-want +got):\n%s", diff)
+		t.Errorf("pathLookalikes differs from the runes whose NFKC form holds a path delimiter or is only dots (-want +got):\n%s", diff)
 	}
 }
 
