@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"maps"
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -66,16 +68,69 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 		// structured output for tasks is collected via the FinishTaskTool's
 		// declaration (the model emits the value inside the finish_task
 		// FC args, not as a structured text response).
-		if state.Mode != ModeTask {
+		if state.Mode != ModeTask && liveSettingsFrom(ctx, f) == nil {
 			if schema := outputSchemaFor(ctx, state); schema != nil && !needOutputSchemaProcessor(state) {
 				req.Config.ResponseSchema = schema
 				req.Config.ResponseMIMEType = "application/json"
 			}
 		}
 
-		// TODO: missing features
-		//  populate LLMRequest LiveConnectConfig setting
+		if live := liveSettingsFrom(ctx, f); live != nil {
+			modelName := req.Model
+			if f.Model != nil {
+				modelName = f.Model.Name()
+			}
+			req.LiveConnectConfig = newLiveConnectConfig(live, req.Config, modelName)
+		}
 	}
+}
+
+type liveSettingsKey struct{ flow *Flow }
+
+func withLiveSettings(ctx agent.InvocationContext, f *Flow, live *agent.LiveRunConfig) agent.InvocationContext {
+	return ctx.WithContext(context.WithValue(ctx, liveSettingsKey{flow: f}, live))
+}
+
+func liveSettingsFrom(ctx context.Context, f *Flow) *agent.LiveRunConfig {
+	live, _ := ctx.Value(liveSettingsKey{flow: f}).(*agent.LiveRunConfig)
+	return live
+}
+
+func newLiveConnectConfig(live *agent.LiveRunConfig, cfg *genai.GenerateContentConfig, modelName string) *genai.LiveConnectConfig {
+	live = CloneLiveRunConfig(live)
+	if live == nil {
+		live = &agent.LiveRunConfig{}
+	}
+	if cfg == nil {
+		cfg = &genai.GenerateContentConfig{}
+	}
+	lcc := &genai.LiveConnectConfig{
+		ResponseModalities:       live.ResponseModalities,
+		SpeechConfig:             live.SpeechConfig,
+		SessionResumption:        live.SessionResumption,
+		InputAudioTranscription:  resolveAudioTranscription(live.InputAudioTranscription, live.DisableInputAudioTranscription),
+		OutputAudioTranscription: resolveAudioTranscription(live.OutputAudioTranscription, live.DisableOutputAudioTranscription),
+		RealtimeInputConfig:      live.RealtimeInputConfig,
+		ContextWindowCompression: live.ContextWindowCompression,
+		ExplicitVADSignal:        live.ExplicitVADSignal,
+		AvatarConfig:             live.AvatarConfig,
+		TranslationConfig:        live.TranslationConfig,
+		Temperature:              clone(cfg.Temperature),
+		TopP:                     clone(cfg.TopP),
+		TopK:                     clone(cfg.TopK),
+		MaxOutputTokens:          cfg.MaxOutputTokens,
+		Seed:                     clone(cfg.Seed),
+		MediaResolution:          cfg.MediaResolution,
+	}
+	if !googlellm.IsGemini3xLive(modelName) {
+		if live.EnableAffectiveDialog {
+			lcc.EnableAffectiveDialog = new(true)
+		} else if live.EnableAffectiveDialogSet {
+			lcc.EnableAffectiveDialog = new(false)
+		}
+		lcc.Proactivity = live.Proactivity
+	}
+	return lcc
 }
 
 // runHTTPOptionsFor returns the part of the run's HTTP options opts to merge

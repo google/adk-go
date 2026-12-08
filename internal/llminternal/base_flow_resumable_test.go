@@ -28,6 +28,7 @@ import (
 	"testing"
 
 	"github.com/gorilla/websocket"
+	"google.golang.org/genai"
 )
 
 // socketErr rebuilds the error the net package returns for a failed read or
@@ -232,6 +233,108 @@ func TestIsResumableAgreesAcrossReaderAndSender(t *testing.T) {
 			}
 			if !reader {
 				t.Errorf("a dropped connection should be resumable, got reader=%v sender=%v", reader, sender)
+			}
+		})
+	}
+}
+
+func TestIsResumableWithHandle(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: false,
+		},
+		{
+			name: "typed nil *genai.APIError",
+			err:  (*genai.APIError)(nil),
+			want: false,
+		},
+		{
+			name: "wrapped websocket CloseNormalClosure 1000",
+			err:  fmt.Errorf("failed to receive message: %w", &websocket.CloseError{Code: websocket.CloseNormalClosure}),
+			want: true,
+		},
+		{
+			name: "wrapped websocket CloseAbnormalClosure 1006",
+			err:  fmt.Errorf("failed to receive message: %w", &websocket.CloseError{Code: websocket.CloseAbnormalClosure}),
+			want: true,
+		},
+		{
+			name: "wrapped websocket CloseInternalServerErr 1011",
+			err:  fmt.Errorf("failed to receive message: %w", &websocket.CloseError{Code: websocket.CloseInternalServerErr}),
+			want: true,
+		},
+		{
+			name: "value genai.APIError 1000",
+			err:  genai.APIError{Code: 1000},
+			want: true,
+		},
+		{
+			name: "value genai.APIError 1006",
+			err:  genai.APIError{Code: 1006},
+			want: true,
+		},
+		{
+			name: "value genai.APIError 1011",
+			err:  genai.APIError{Code: 1011},
+			want: true,
+		},
+		{
+			name: "pointer *genai.APIError 1000",
+			err:  &genai.APIError{Code: 1000},
+			want: true,
+		},
+		{
+			name: "pointer *genai.APIError 1006",
+			err:  &genai.APIError{Code: 1006},
+			want: true,
+		},
+		{
+			name: "pointer *genai.APIError 1011",
+			err:  &genai.APIError{Code: 1011},
+			want: true,
+		},
+		{
+			name: "websocket CloseProtocolError 1002 with 1011 in text",
+			err:  &websocket.CloseError{Code: websocket.CloseProtocolError, Text: "1011"},
+			want: false,
+		},
+		{
+			name: "websocket CloseUnsupportedData 1003",
+			err:  &websocket.CloseError{Code: websocket.CloseUnsupportedData},
+			want: false,
+		},
+		{
+			name: "websocket CloseInvalidFramePayloadData 1007",
+			err:  &websocket.CloseError{Code: websocket.CloseInvalidFramePayloadData},
+			want: false,
+		},
+		{
+			name: "value genai.APIError 400",
+			err:  genai.APIError{Code: 400, Message: "1000"},
+			want: false,
+		},
+		{
+			name: "value genai.APIError 500 with 1011 in message",
+			err:  genai.APIError{Code: 500, Message: "1011"},
+			want: false,
+		},
+		{
+			name: "plain error mentioning 1011",
+			err:  errors.New("server closed with 1011"),
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isResumableWithHandle(tc.err); got != tc.want {
+				t.Errorf("isResumableWithHandle(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
