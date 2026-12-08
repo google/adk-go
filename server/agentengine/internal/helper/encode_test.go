@@ -17,7 +17,9 @@ package helper
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -402,10 +404,11 @@ func TestConvertSnakeDepth(t *testing.T) {
 	}
 }
 
-// TestConvertSnakeUnsignedAndIntegerKeys covers the unsigned integer and
-// integer map key paths. On main they are reached through Event.Output; 1.x has
-// no such field, so the values travel in Actions.StateDelta.
-func TestConvertSnakeUnsignedAndIntegerKeys(t *testing.T) {
+// TestEmitJSONStateDeltaValues covers the unsigned integer, integer map key,
+// array and encoding/json fallback paths. On main they are reached through
+// Event.Output; 1.x has no such field, so the values travel in
+// Actions.StateDelta.
+func TestEmitJSONStateDeltaValues(t *testing.T) {
 	type result struct {
 		ItemCount int `json:"itemCount"`
 	}
@@ -413,8 +416,21 @@ func TestConvertSnakeUnsignedAndIntegerKeys(t *testing.T) {
 		name  string
 		value any
 		want  any
+		// fallback means the snake_case walk refused the value and the whole
+		// event went through encoding/json, which on 1.x keys the event by
+		// its Go field names.
+		fallback bool
 	}{
 		{name: "unsigned", value: uint(7), want: float64(7)},
+		{name: "array", value: [2]uint8{1, 2}, want: []any{float64(1), float64(2)}},
+		{
+			name: "standard json fallback",
+			value: struct {
+				Value int `json:"value,string"`
+			}{7},
+			want:     map[string]any{"value": "7"},
+			fallback: true,
+		},
 		{
 			name:  "integer map keys",
 			value: map[int]result{-1: {ItemCount: 3}, 2: {ItemCount: 4}},
@@ -442,9 +458,16 @@ func TestConvertSnakeUnsignedAndIntegerKeys(t *testing.T) {
 			if err := json.Unmarshal(rw.Body.Bytes(), &got); err != nil {
 				t.Fatalf("json.Unmarshal() failed: %v", err)
 			}
-			state := got["actions"].(map[string]any)["state_delta"]
-			if diff := cmp.Diff(map[string]any{"v": tc.want}, state); diff != "" {
-				t.Errorf("state_delta mismatch (-want +got):\n%s", diff)
+			actionsKey, stateKey := "actions", "state_delta"
+			if tc.fallback {
+				actionsKey, stateKey = "Actions", "StateDelta"
+			}
+			actions, ok := got[actionsKey].(map[string]any)
+			if !ok {
+				t.Fatalf("event has no %q object, keys: %v", actionsKey, slices.Sorted(maps.Keys(got)))
+			}
+			if diff := cmp.Diff(map[string]any{"v": tc.want}, actions[stateKey]); diff != "" {
+				t.Errorf("%s.%s mismatch (-want +got):\n%s", actionsKey, stateKey, diff)
 			}
 		})
 	}
