@@ -1108,11 +1108,26 @@ func decodeFirestoreList(items []any) []any {
 	return out
 }
 
+// marshalStoredJSON returns v as JSON without escaping '<', '>' and '&', as
+// adk-python writes event_data (model_dump_json) and session state
+// (json.dumps). json.Marshal escapes each of them as a six-byte \u sequence,
+// so text such as a fetched HTML page would reach the payload limit well
+// before its size as adk-python stores it.
+func marshalStoredJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 func marshalSessionState(state map[string]any) (string, error) {
 	if state == nil {
 		state = make(map[string]any)
 	}
-	b, err := json.Marshal(state)
+	b, err := marshalStoredJSON(state)
 	if err != nil {
 		return "", err
 	}
@@ -1192,7 +1207,7 @@ func encodeEventData(event *session.Event) (string, error) {
 			dropNilParts(comp["compacted_content"])
 		}
 	}
-	data, err := json.Marshal(out)
+	data, err := marshalStoredJSON(out)
 	if err != nil {
 		return "", fmt.Errorf("firestore: marshaling event %q: %w", event.ID, err)
 	}

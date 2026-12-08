@@ -864,6 +864,79 @@ func TestFirestoreService_AppendEvent_RejectsOversizedInlinePayload(t *testing.T
 	}
 }
 
+// '<', '>' and '&' are stored as written, as adk-python stores them.
+// Escaped as six-byte \u sequences, as json.Marshal does, the event's two
+// copies of this text would be about 1.6 MB and over the payload limit.
+func TestFirestoreService_AppendEvent_StoresHTMLCharactersUnescaped(t *testing.T) {
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+
+	created, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	text := strings.Repeat("<a&b>", 40_000)
+	ev := &session.Event{
+		ID:           "html-event",
+		Author:       "agent",
+		InvocationID: "inv1",
+		Timestamp:    time.Now(),
+		LLMResponse: model.LLMResponse{
+			Content: genai.NewContentFromText(text, genai.RoleModel),
+		},
+		Actions: session.EventActions{StateDelta: map[string]any{"page": text}},
+	}
+	if err := svc.AppendEvent(ctx, created.Session, ev); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	doc, ok := srv.getDoc("adk-session/app/users/user/sessions/s1/events/html-event")
+	if !ok {
+		t.Fatal("event document not found")
+	}
+	raw := doc.GetFields()["event_data"].GetStringValue()
+	if strings.Contains(raw, "\\u003c") || strings.Contains(raw, "\\u0026") {
+		t.Error("event_data escapes HTML characters, want them as written")
+	}
+	// The text twice (content and state delta) plus the rest of the event.
+	if got, max := len(raw), 2*len(text)+1024; got > max {
+		t.Errorf("len(event_data) = %d, want at most %d", got, max)
+	}
+	sessDoc, ok := srv.getDoc("adk-session/app/users/user/sessions/s1")
+	if !ok {
+		t.Fatal("session document not found")
+	}
+	if state := sessDoc.GetFields()["state"].GetStringValue(); strings.Contains(state, "\\u003c") {
+		t.Error("session state escapes HTML characters, want them as written")
+	}
+
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if n := got.Session.Events().Len(); n != 1 {
+		t.Fatalf("Get() returned %d events, want 1", n)
+	}
+	if gotText := got.Session.Events().At(0).Content.Parts[0].Text; gotText != text {
+		t.Errorf("event text round trip differs: got %d bytes, want %d", len(gotText), len(text))
+	}
+	if page, err := got.Session.State().Get("page"); err != nil || page != text {
+		t.Errorf("state %q round trip differs (err %v)", "page", err)
+	}
+}
+
+func TestMarshalStoredJSON(t *testing.T) {
+	got, err := marshalStoredJSON(map[string]any{"k": "<a&b>\u2028"})
+	if err != nil {
+		t.Fatalf("marshalStoredJSON() error = %v", err)
+	}
+	// Like json.Marshal, it keeps no trailing newline and escapes U+2028.
+	if want := "{\"k\":\"<a&b>\\u2028\"}"; string(got) != want {
+		t.Errorf("marshalStoredJSON() = %s, want %s", got, want)
+	}
+}
+
 func TestFirestoreService_ValidationAndStorageErrors(t *testing.T) {
 	ctx := t.Context()
 	svc, srv := newTestService(t, Config{})
