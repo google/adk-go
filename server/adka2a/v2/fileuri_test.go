@@ -430,7 +430,9 @@ func TestExecutor_ConverterContext(t *testing.T) {
 	const uri = "gs://shared/a.pdf"
 	var converterSawRequest bool
 	converter := func(ctx context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
-		converterSawRequest = ctx.Value(requestKey{}) == "request"
+		// The converter runs before the callback: it sees the request's
+		// values but not the one the callback adds.
+		converterSawRequest = ctx.Value(requestKey{}) == "request" && ctx.Value(ctxKey{}) == nil
 		if url := part.URL(); url != "" {
 			return &genai.Part{FileData: &genai.FileData{FileURI: string(url), MIMEType: part.MediaType}}, nil
 		}
@@ -449,7 +451,7 @@ func TestExecutor_ConverterContext(t *testing.T) {
 	llm := executeOnce(t, ctx, cfg, a2a.NewFileURLPart(uri, "application/pdf"))
 
 	if !converterSawRequest {
-		t.Error("the converter did not get the request's context")
+		t.Error("the converter did not get the request's context from before the callback")
 	}
 	if diff := cmp.Diff([]string{uri}, requestFileURIs(llm)); diff != "" {
 		t.Errorf("model request files (-want +got):\n%s", diff)

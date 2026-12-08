@@ -176,11 +176,11 @@ func AllowAll() *Policy {
 // a2asrv call context and so the caller. A custom A2APartConverter runs before
 // the callback, so a call to ToGenAIPartWithPolicy inside it passes the
 // request's context without the values the callback adds. allow can read
-// state the application updates, which lets the allowed set change while the agent
-// runs. allow may be called more than once for the same file, for example
-// when a custom converter calls ToGenAIPartWithPolicy and the executor's
-// policy then checks the converter's output, so it should be fast and give
-// the same answer for the same request and context.
+// state the application updates, which lets the allowed set change while the
+// agent runs. allow may be called more than once for the same file, for
+// example when a custom converter calls ToGenAIPartWithPolicy and the
+// executor's policy then checks the converter's output, so it should be fast
+// and give the same answer for the same request and context.
 // A nil allow denies every URI.
 func Predicate(allow func(context.Context, Request) bool) *Policy {
 	return &Policy{allow: allow}
