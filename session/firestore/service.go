@@ -489,6 +489,18 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 		if err != nil {
 			return nil, fmt.Errorf("firestore: decoding event %q in session %q: %w", evDoc.Ref.ID, req.SessionID, err)
 		}
+		// adk-python stores the "timestamp" field as the event's float time
+		// rounded half to even (firestore_session_service.py:705), and the
+		// float in event_data decodes rounded half away from zero, so the
+		// two can differ by a microsecond. The field is what After and the
+		// window were compared against, so the event carries it, and
+		// resuming from its Timestamp returns it. A field holding another
+		// time, such as the write time some releases stored, is left alone.
+		if ts, ok := evData["timestamp"].(time.Time); ok {
+			if d := ts.Sub(ev.Timestamp); d != 0 && d.Abs() <= time.Microsecond {
+				ev.Timestamp = ts.UTC()
+			}
+		}
 		indexedEvents = append(indexedEvents, indexedEvent{
 			ev:       ev,
 			revision: parseRevision(evData["revision"]),

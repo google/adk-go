@@ -2256,6 +2256,49 @@ func TestFirestoreService_Get_OrdersTiedTimestampsByRevision(t *testing.T) {
 	}
 }
 
+// adk-python stores an event's "timestamp" field as its float time rounded
+// half to even (firestore_session_service.py:705 in 2.16.0), while the float
+// in event_data decodes rounded half away from zero, so for about one event
+// in eight the two differ by a microsecond. The values below are such a pair,
+// as google-adk 2.16.0 writes them. Get returns the field, the value After
+// is compared against, so resuming from an event's timestamp returns it.
+func TestFirestoreService_Get_PythonEventTimestampMatchesAfter(t *testing.T) {
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+
+	srv.putDoc("adk-session/app/users/user/sessions/py-sess", map[string]*pb.Value{
+		"id":       {ValueType: &pb.Value_StringValue{StringValue: "py-sess"}},
+		"appName":  {ValueType: &pb.Value_StringValue{StringValue: "app"}},
+		"userId":   {ValueType: &pb.Value_StringValue{StringValue: "user"}},
+		"state":    {ValueType: &pb.Value_StringValue{StringValue: "{}"}},
+		"revision": {ValueType: &pb.Value_IntegerValue{IntegerValue: 1}},
+	})
+	stored := time.Date(2025, 12, 7, 19, 6, 4, 244112000, time.UTC)
+	srv.putDoc("adk-session/app/users/user/sessions/py-sess/events/py-evt", map[string]*pb.Value{
+		"event_data": {ValueType: &pb.Value_StringValue{StringValue: `{"id":"py-evt","invocation_id":"inv","author":"user","timestamp":1765134364.2441125}`}},
+		"timestamp":  {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(stored)}},
+	})
+
+	get := func(after time.Time) []*session.Event {
+		t.Helper()
+		resp, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "py-sess", After: after})
+		if err != nil {
+			t.Fatalf("Get(After: %v) error = %v", after, err)
+		}
+		return slices.Collect(resp.Session.Events().All())
+	}
+	events := get(time.Time{})
+	if len(events) != 1 {
+		t.Fatalf("Get() returned %d events, want 1", len(events))
+	}
+	if got := events[0].Timestamp; !got.Equal(stored) {
+		t.Errorf("event Timestamp = %v, want the stored field %v", got, stored)
+	}
+	if got := get(events[0].Timestamp); len(got) != 1 {
+		t.Errorf("Get(After: the event's Timestamp) returned %d events, want 1", len(got))
+	}
+}
+
 func TestFirestoreService_Get_AfterIsExact(t *testing.T) {
 	// Events are stored at microsecond resolution, and After keeps its
 	// nanoseconds, as session/database does: an event is returned exactly
