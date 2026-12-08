@@ -889,6 +889,9 @@ func (s *firestoreService) AppendEvent(ctx context.Context, curSession session.S
 				return fmt.Errorf("updating session %q: %w", sess.ID(), err)
 			}
 
+			// Create rather than adk-python's set: a reused event ID fails
+			// with AlreadyExists and leaves the stored event unchanged, as
+			// session/database does, instead of overwriting it.
 			if err := tx.Create(eventRef, map[string]any{
 				"event_data":   eventData,
 				"timestamp":    eventTimeUTC,
@@ -1334,8 +1337,8 @@ func decodeEventData(raw any) (*session.Event, error) {
 	}
 
 	// Normalize snake_case structural keys from adk-python's
-	// event.model_dump(exclude_none=True, mode="json") to Go's camelCase json
-	// tags while keeping user-defined keys in state_delta, function_call.args,
+	// event.model_dump_json(exclude_none=True) to Go's camelCase json tags
+	// while keeping user-defined keys in state_delta, function_call.args,
 	// function_response.response, custom_metadata, and output untouched.
 	m = convertEventMapKeyCase(m, snakeToCamel)
 	restoreGoCompaction(m)

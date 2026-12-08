@@ -139,9 +139,12 @@
 //
 // [session.Service.Get] orders events by "timestamp" on the server and reads
 // only the last [session.GetRequest.NumRecentEvents] of them, as adk-python
-// does, so its cost does not grow with the session's history. Events that
-// share a timestamp are returned in insertion order (the event's session
-// revision, then its document ID), but which of several events sharing the
+// does, so its cost does not grow with the session's history. Events ADK Go
+// wrote that share a timestamp are returned in insertion order (the event's
+// session revision, then its document ID). adk-python writes no revision, so
+// its events that share a timestamp are returned in document ID order, which
+// for random IDs is not insertion order, and before any ADK Go event with
+// that timestamp. Which of several events sharing the
 // timestamp at the edge of the window are read is not specified.
 // [session.GetRequest.After] is compared exactly: an event is returned when
 // its timestamp is not before After. With [session.GetRequest.ExcludeEvents]
