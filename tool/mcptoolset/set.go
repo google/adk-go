@@ -19,8 +19,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -80,13 +82,41 @@ func New(cfg Config) (tool.Toolset, error) {
 }
 
 // buildTransport wraps a *mcp.CommandTransport with a non-nil Command so it
-// can connect more than once (see Config.Transport). Other transports are
-// returned as given.
+// can connect more than once (see Config.Transport). A
+// *mcp.StreamableClientTransport without an OAuthHandler is copied, and the
+// copy's HTTP client reports a 401 or 403 response together with its body.
+// Other transports are returned as given.
 func buildTransport(transport mcp.Transport) mcp.Transport {
-	if t, ok := transport.(*mcp.CommandTransport); ok && t != nil && t.Command != nil {
-		return newCommandTransport(t)
+	switch t := transport.(type) {
+	case *mcp.StreamableClientTransport:
+		// An OAuthHandler needs to see 401 and 403 responses, so such a
+		// transport is used as given.
+		if t != nil && t.OAuthHandler == nil {
+			stCopy := *t
+			stCopy.HTTPClient = statusHTTPClient(t.HTTPClient)
+			return &stCopy
+		}
+	case *mcp.CommandTransport:
+		if t != nil && t.Command != nil {
+			return newCommandTransport(t)
+		}
 	}
 	return transport
+}
+
+// statusHTTPClient returns a shallow copy of base whose Transport is wrapped in
+// a statusTransport. A nil base stands for http.DefaultClient, as it does in
+// the SDK, and a nil Transport for http.DefaultTransport.
+func statusHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		base = http.DefaultClient
+	}
+	c := *base
+	if c.Transport == nil {
+		c.Transport = http.DefaultTransport
+	}
+	c.Transport = &statusTransport{base: c.Transport}
+	return &c
 }
 
 // commandTransport lets a CommandTransport connect more than once. An
@@ -148,11 +178,65 @@ func (t *commandTransport) reconnectTransport() *mcp.CommandTransport {
 	return &tr
 }
 
+// replaceLeaf returns err with the wrapped error old replaced by new, keeping
+// the message of every layer above it and every other error those layers
+// wrap. It follows fmt.Errorf's %w chains, including one wrapping two errors,
+// which the SDK uses between a request and its transport error.
+func replaceLeaf(err, old, new error) error {
+	if err == old {
+		return new
+	}
+	var inner []error
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		inner = u.Unwrap()
+	case interface{ Unwrap() error }:
+		if e := u.Unwrap(); e != nil {
+			inner = []error{e}
+		}
+	}
+	msg := err.Error()
+	for i, e := range inner {
+		replaced := replaceLeaf(e, old, new)
+		if replaced == e {
+			continue
+		}
+		// Rebuild the layer around the replaced error when its message
+		// carries the old one; otherwise the layer added nothing worth
+		// keeping over the redacted error.
+		before, after, ok := strings.Cut(msg, e.Error())
+		if !ok {
+			return replaced
+		}
+		errs := append(append(append([]error{}, inner[:i]...), replaced), inner[i+1:]...)
+		return &wrappedErrors{msg: before + replaced.Error() + after, errs: errs}
+	}
+	return err
+}
+
+// wrappedErrors is a rebuilt error layer: the layer's message with the
+// redacted error's text in place of the old, over the same wrapped errors.
+type wrappedErrors struct {
+	msg  string
+	errs []error
+}
+
+func (e *wrappedErrors) Error() string   { return e.msg }
+func (e *wrappedErrors) Unwrap() []error { return e.errs }
+
 // Config provides initial configuration for the MCP ToolSet.
 type Config struct {
 	// Client is an optional custom MCP client to use. If nil, a default client will be created.
 	Client *mcp.Client
 	// Transport that will be used to connect to MCP server.
+	//
+	// A *mcp.StreamableClientTransport without an OAuthHandler is copied
+	// together with its HTTPClient when New is called, so later changes to
+	// either have no effect. A nil HTTPClient stands for http.DefaultClient.
+	// The copied client turns a 401 or 403 response to a POST into an error
+	// that carries the response body, so the model sees why the server
+	// refused the request. A body that is a JSON-RPC error is left to the
+	// SDK.
 	//
 	// A *mcp.CommandTransport with a non-nil Command is wrapped when New is
 	// called, so the server can be started again after the connection is
