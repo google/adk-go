@@ -26,6 +26,9 @@
 //     sublauncher that serves it
 //   - [google.golang.org/adk/v2/exp/authflow]: lets a tool ask the end user
 //     for a credential, such as an OAuth2 sign-in, and read the answer
+//   - [google.golang.org/adk/v2/exp/cascadelive]: a live-composing model that
+//     adapts a text-only LLM with speech-to-text ingress and text-to-speech
+//     egress transforms
 //   - [google.golang.org/adk/v2/exp/classifier]: decision models that answer
 //     typed questions with probability distributions
 //   - [google.golang.org/adk/v2/exp/classifier/typesafe]: a classifier backed
