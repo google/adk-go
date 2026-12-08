@@ -50,3 +50,9 @@ func TestFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestFilter_NilPart(t *testing.T) {
+	if got := Filter(nil, func(Request) bool { return false }, nil); got != nil {
+		t.Errorf("Filter(nil) = %+v, want nil", got)
+	}
+}

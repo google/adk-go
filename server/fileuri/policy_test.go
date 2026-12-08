@@ -684,3 +684,19 @@ func TestPolicy_ConcurrentUse(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCheckPart_NilPart(t *testing.T) {
+	var policy *Policy
+	if got := policy.CheckPart(t.Context(), nil); got != nil {
+		t.Errorf("CheckPart(nil) = %+v, want nil", got)
+	}
+}
+
+func TestCheckPart_NoAllocationWithoutFile(t *testing.T) {
+	var policy *Policy
+	part := genai.NewPartFromText("streamed chunk")
+	ctx := t.Context()
+	if allocs := testing.AllocsPerRun(100, func() { policy.CheckPart(ctx, part) }); allocs != 0 {
+		t.Errorf("CheckPart() on a text part allocated %v times, want 0", allocs)
+	}
+}

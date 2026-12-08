@@ -192,9 +192,16 @@ func Predicate(allow func(context.Context, Request) bool) *Policy {
 // passes through more than one check, such as a custom converter's output,
 // asks a predicate again each time.
 func (p *Policy) CheckPart(ctx context.Context, part *genai.Part) *genai.Part {
-	eff := p.effective()
+	// Resolved on the first file, so a part without one, such as a streamed
+	// text chunk, reads no environment and allocates nothing.
+	var eff *Policy
 	return fileuriinternal.Filter(part,
-		func(req fileuriinternal.Request) bool { return eff.admits(ctx, Request(req)) },
+		func(req fileuriinternal.Request) bool {
+			if eff == nil {
+				eff = p.effective()
+			}
+			return eff.admits(ctx, Request(req))
+		},
 		func(uri string) { fileuriinternal.ReportDenied(ctx, uri) })
 }
 
