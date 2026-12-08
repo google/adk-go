@@ -8,9 +8,11 @@
 - **agent:** Adds `agent.LiveAgent`, `agent.RunLive`, and `agent.Config.RunLive` so custom agents can run live and callers can start a live run of any agent directly.
 - **gemini:** `gemini.NewModel` implements `model.LiveConnector`, defaults `projects/` model names to the Vertex AI backend, and selects the live API version (`v1alpha` on Gemini API, `v1beta1` on Vertex AI) unless the caller set one.
 - **llminternal:** The live media cache can keep user image frames and pack them into one uncompressed ZIP artifact with a `metadata.json` manifest; each cache is saved independently and a failed save drops only that cache.
+- **runner:** Adds `runner.WithLiveRequestQueue`.
 
 ## Breaking & Behavior Changes
 
 - **model,session,adkrest:** Adds `model.LLMResponse.LiveSessionID` (embedded on `session.Event`), serialized as `liveSessionId`, stored via `raw_event` in `session/vertexai`, and written to a nullable `live_session_id` column in `session/database` that self-managed schemas must add.
 - **agent:** Adds `StateDelta` (`map[string]any`) to `agent.LiveRequest`, making `agent.LiveRequest` uncomparable with `==`.
 - **gemini:** The Gemini live connection buffers streamed text chunks as partial events followed by one joined complete turn event, and stamps `LiveSessionID` on its responses.
+- **runner,agent:** Runs live through `model.LiveConnector`: defaults nil `LiveRunConfig.ResponseModalities` to `AUDIO` in `Runner.RunLive`, enables input and output audio transcription by default unless opted out, stamps `LiveSessionID` on live model and function response events, reconnects on GoAway through the reconnect policy, honors `LiveRequestQueue`, `LiveRequest.StateDelta`/`Partial`/`AudioStreamEnd`/`Close`, and makes `LiveSession.Close` wait for the run's goroutines to stop (so `Close` must not be called from a tool, callback or processor of the same run).

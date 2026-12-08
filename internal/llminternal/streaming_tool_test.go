@@ -1073,7 +1073,14 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
 					// What a stop_streaming call from the same batch does when
 					// it runs while this callback is still running.
-					stopped = sess.CancelAllStreamingTools("test_stream")
+					// It cancels the registered calls; it does not wait for
+					// them here, since this call has not returned yet.
+					sess.mu.Lock()
+					for _, task := range sess.activeTools["test_stream"] {
+						task.cancel()
+						stopped = true
+					}
+					sess.mu.Unlock()
 					return nil, nil
 				},
 			}}

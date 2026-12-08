@@ -65,8 +65,9 @@ func liveReconnectGaveUpError(bound string, cause error) error {
 // consumed: the consumer loop also runs tools and blocks on the caller, so
 // reading the clock there would credit that delay to the connection as uptime.
 type liveConnError struct {
-	err error
-	at  time.Time
+	err   error
+	at    time.Time
+	fatal bool
 }
 
 // liveReconnectPolicy bounds how hard RunLive retries a live connection that

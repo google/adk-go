@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/agent/parentmap"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/utils"
@@ -354,6 +355,10 @@ type Config struct {
 	// set_model_response tool so the model can still invoke other tools
 	// (function tools, RAG, agent transfer, etc.) while producing structured
 	// output. See internal/llminternal/outputschema_processor.go for details.
+	//
+	// Live runs (RunLive) ignore OutputSchema: no response schema or
+	// set_model_response tool is added to the live request, and no
+	// structured text event is synthesized from a set_model_response call.
 	OutputSchema *genai.Schema
 
 	// Callbacks are executed in the order they are provided.
@@ -558,20 +563,34 @@ func (a *llmAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 }
 
 func (a *llmAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+	if ctx == nil {
+		return nil, nil, fmt.Errorf("invocation context must not be nil")
+	}
 	if a.OutputArtifact != "" {
 		return nil, nil, fmt.Errorf("agent %q cannot use OutputArtifact %q in RunLive: live mode is not supported", a.Name(), a.OutputArtifact)
 	}
 
-	ctx = icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
-		Artifacts:      ctx.Artifacts(),
-		Memory:         ctx.Memory(),
-		Session:        ctx.Session(),
-		Branch:         ctx.Branch(),
-		IsolationScope: ctx.IsolationScope(),
-		Agent:          a,
-		UserContent:    ctx.UserContent(),
-		RunConfig:      ctx.RunConfig(),
-		InvocationID:   ctx.InvocationID(),
+	baseCtx := ctx.WithContext(ctx)
+	if parentmap.FromContext(baseCtx) == nil && len(a.SubAgents()) > 0 {
+		if pm, err := parentmap.New(a); err == nil {
+			baseCtx = baseCtx.WithContext(parentmap.ToContext(baseCtx, pm))
+		}
+	}
+	var resumptionHandle string
+	if ic, ok := ctx.(*icontext.InvocationContext); ok {
+		resumptionHandle = ic.LiveSessionResumptionHandle()
+	}
+	ctx = icontext.NewInvocationContext(baseCtx, icontext.InvocationContextParams{
+		Artifacts:                   ctx.Artifacts(),
+		Memory:                      ctx.Memory(),
+		Session:                     ctx.Session(),
+		Branch:                      ctx.Branch(),
+		IsolationScope:              ctx.IsolationScope(),
+		Agent:                       a,
+		UserContent:                 ctx.UserContent(),
+		RunConfig:                   ctx.RunConfig(),
+		InvocationID:                ctx.InvocationID(),
+		LiveSessionResumptionHandle: resumptionHandle,
 	})
 
 	f := &llminternal.Flow{

@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"sync"
 	"testing"
@@ -27,7 +28,11 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 )
 
 func TestLiveRequestQueue_ZeroValueStartsOpenAndQueuesFIFO(t *testing.T) {
@@ -442,4 +447,326 @@ func TestLiveRequestQueue_ClonesStateDeltaAndPreservesPartial(t *testing.T) {
 	if diff := cmp.Diff(wantSecond, gotSecond); diff != "" {
 		t.Errorf("Get(1) mismatch (-want +got):\n%s", diff)
 	}
+}
+
+type sendAndRecordStubSession struct {
+	onSend func(agent.LiveRequest) error
+	done   chan struct{}
+	once   sync.Once
+}
+
+func (s *sendAndRecordStubSession) Send(req agent.LiveRequest) error {
+	_, err := s.SendAndRecord(req)
+	return err
+}
+
+func (s *sendAndRecordStubSession) SendAndRecord(req agent.LiveRequest) (bool, error) {
+	if s.onSend != nil {
+		if err := s.onSend(req); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *sendAndRecordStubSession) Close() error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+type plainLiveStubSession struct {
+	errRefuse error
+	done      chan struct{}
+	once      sync.Once
+}
+
+func (s *plainLiveStubSession) Send(req agent.LiveRequest) error {
+	if req.StateDelta["refuse"] == true {
+		return s.errRefuse
+	}
+	return nil
+}
+
+func (s *plainLiveStubSession) Close() error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+func TestRunnerAndSequentialLiveSession_StateDeltaPartialAndPumpJoin(t *testing.T) {
+	t.Run("send_and_record_delegation_and_refused_send", func(t *testing.T) {
+		sub1Ready := make(chan struct{})
+		sub1Stub := &sendAndRecordStubSession{done: make(chan struct{})}
+		sub2Ready := make(chan struct{})
+		errRefused := errors.New("custom refusal")
+		sub2Stub := &plainLiveStubSession{errRefuse: errRefused, done: make(chan struct{})}
+
+		sub1, err := agent.New(agent.Config{
+			Name: "sub1",
+			RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				rc := runconfig.FromContext(ic)
+				sub1Stub.onSend = rc.OnLiveRequestSend
+				return sub1Stub, func(yield func(*session.Event, error) bool) {
+					close(sub1Ready)
+					<-sub1Stub.done
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(sub1): %v", err)
+		}
+
+		var inMemTempVal any
+		sub2, err := agent.New(agent.Config{
+			Name: "sub2",
+			RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return sub2Stub, func(yield func(*session.Event, error) bool) {
+					inMemTempVal, _ = ic.Session().State().Get("temp:t1")
+					close(sub2Ready)
+					<-sub2Stub.done
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(sub2): %v", err)
+		}
+
+		seqRoot, err := sequentialagent.New(sequentialagent.Config{
+			AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{sub1, sub2}},
+		})
+		if err != nil {
+			t.Fatalf("sequentialagent.New: %v", err)
+		}
+
+		svc := session.InMemoryService()
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             seqRoot,
+			SessionService:    svc,
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		sess, events, err := r.RunLive(ctx, "u1", "s1", agent.LiveRunConfig{})
+		if err != nil {
+			t.Fatalf("RunLive: %v", err)
+		}
+
+		// Before iteration starts, SequentialAgent has no active sub-agent and must refuse without persisting.
+		if sendErr := sess.Send(agent.LiveRequest{StateDelta: map[string]any{"pre_start": "bad"}}); sendErr == nil {
+			t.Fatalf("Send before iteration started succeeded, want error")
+		}
+
+		iterDone := make(chan error, 1)
+		go func() {
+			for _, evErr := range events {
+				if evErr != nil {
+					iterDone <- evErr
+					return
+				}
+			}
+			iterDone <- nil
+		}()
+
+		<-sub1Ready
+		if err := sess.Send(agent.LiveRequest{
+			Content:    genai.NewContentFromText("partial-1", genai.RoleUser),
+			Partial:    true,
+			StateDelta: map[string]any{"s1_partial": "v1"},
+		}); err != nil {
+			t.Fatalf("Send(s1_partial): %v", err)
+		}
+		if err := sess.Send(agent.LiveRequest{
+			Content:    genai.NewContentFromText("hello-s1", genai.RoleUser),
+			Partial:    false,
+			StateDelta: map[string]any{"s1_full": "v2", "temp:t1": "tv"},
+		}); err != nil {
+			t.Fatalf("Send(s1_full): %v", err)
+		}
+		if err := sess.Send(agent.LiveRequest{
+			Content: genai.NewContentFromText("partial-no-delta", genai.RoleUser),
+			Partial: true,
+		}); err != nil {
+			t.Fatalf("Send(partial-no-delta): %v", err)
+		}
+		_ = sub1Stub.Close()
+
+		<-sub2Ready
+		if sendErr := sess.Send(agent.LiveRequest{StateDelta: map[string]any{"refuse": true}}); !errors.Is(sendErr, errRefused) {
+			t.Fatalf("refused Send error = %v, want %v", sendErr, errRefused)
+		}
+		if err := sess.Send(agent.LiveRequest{
+			Close:      true,
+			StateDelta: map[string]any{"closed": "ok"},
+		}); err != nil {
+			t.Fatalf("Send(Close+StateDelta): %v", err)
+		}
+		_ = sub2Stub.Close()
+
+		if err := <-iterDone; err != nil {
+			t.Fatalf("events stream error: %v", err)
+		}
+		if inMemTempVal != "tv" {
+			t.Errorf("in-memory temp:t1 = %v, want %q", inMemTempVal, "tv")
+		}
+
+		gotSess, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u1", SessionID: "s1"})
+		if err != nil {
+			t.Fatalf("svc.Get: %v", err)
+		}
+		if gotSess.Session.Events().Len() != 3 {
+			t.Fatalf("persisted Events().Len() = %d, want 3", gotSess.Session.Events().Len())
+		}
+		ev0 := gotSess.Session.Events().At(0)
+		ev1 := gotSess.Session.Events().At(1)
+		ev2 := gotSess.Session.Events().At(2)
+		if ev0.Content != nil || !cmp.Equal(map[string]any{"s1_partial": "v1"}, ev0.Actions.StateDelta) {
+			t.Errorf("ev0 = (Content=%+v, StateDelta=%v), want nil Content and {s1_partial:v1}", ev0.Content, ev0.Actions.StateDelta)
+		}
+		if ev1.Content == nil || ev1.Content.Parts[0].Text != "hello-s1" || !cmp.Equal(map[string]any{"s1_full": "v2"}, ev1.Actions.StateDelta) {
+			t.Errorf("ev1 = (Content=%+v, StateDelta=%v), want hello-s1 and {s1_full:v2}", ev1.Content, ev1.Actions.StateDelta)
+		}
+		if ev2.Content != nil || !cmp.Equal(map[string]any{"closed": "ok"}, ev2.Actions.StateDelta) {
+			t.Errorf("ev2 = (Content=%+v, StateDelta=%v), want nil Content and {closed:ok}", ev2.Content, ev2.Actions.StateDelta)
+		}
+		for _, forbidden := range []string{"pre_start", "refuse"} {
+			if _, err := gotSess.Session.State().Get(forbidden); !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Errorf("state[%q] unexpectedly persisted (err=%v)", forbidden, err)
+			}
+		}
+	})
+
+	t.Run("context_queue_on_runner_run_live_and_locked_runner_queue", func(t *testing.T) {
+		var clearedRC *runconfig.RunConfig
+		queueReaderSub, _ := agent.New(agent.Config{
+			Name: "queue_reader_sub",
+			RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				rc := runconfig.FromContext(ic)
+				return &plainLiveStubSession{done: make(chan struct{})}, func(yield func(*session.Event, error) bool) {
+					if rc == nil || rc.LiveRequestQueue == nil || rc.OnLiveRequestRead == nil {
+						yield(nil, fmt.Errorf("missing queue or OnLiveRequestRead on rc: %+v", rc))
+						return
+					}
+					for {
+						req, err := rc.LiveRequestQueue.Get(ic)
+						if err != nil {
+							yield(nil, err)
+							return
+						}
+						if err := rc.OnLiveRequestRead(&req); err != nil {
+							yield(nil, err)
+							return
+						}
+						if req.Close {
+							return
+						}
+					}
+				}, nil
+			},
+		})
+		clearedLeaf, _ := agent.New(agent.Config{
+			Name: "cleared_leaf",
+			RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				clearedRC = runconfig.FromContext(ic)
+				return &plainLiveStubSession{done: make(chan struct{})}, func(func(*session.Event, error) bool) {}, nil
+			},
+		})
+		clearedInnerSeq, _ := sequentialagent.New(sequentialagent.Config{
+			AgentConfig: agent.Config{Name: "cleared_inner_seq", SubAgents: []agent.Agent{clearedLeaf}},
+		})
+		clearWrapper, _ := agent.New(agent.Config{
+			Name: "clear_wrapper",
+			RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				cNil := agent.WithLiveRequestQueue(ic, nil)
+				return agent.RunLive(ic.WithICDelta(&agent.InvocationContextDelta{Context: &cNil}), clearedInnerSeq)
+			},
+		})
+		seqRoot, _ := sequentialagent.New(sequentialagent.Config{
+			AgentConfig: agent.Config{Name: "seq_ctx_q", SubAgents: []agent.Agent{clearWrapper, queueReaderSub}},
+		})
+
+		svc := session.InMemoryService()
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             seqRoot,
+			SessionService:    svc,
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		qCtx := agent.NewLiveRequestQueue()
+		qCtx.Send(agent.LiveRequest{
+			Content:    genai.NewContentFromText("q-msg", genai.RoleUser),
+			StateDelta: map[string]any{"q": "1"},
+		})
+		qCtx.Send(agent.LiveRequest{
+			Close:      true,
+			StateDelta: map[string]any{"q_close": "2"},
+		})
+		qCtx.Send(agent.LiveRequest{
+			Content:    genai.NewContentFromText("unread-q", genai.RoleUser),
+			StateDelta: map[string]any{"unread_q": "never"},
+		})
+
+		ctx, cancel := context.WithTimeout(agent.WithLiveRequestQueue(t.Context(), qCtx), 5*time.Second)
+		defer cancel()
+		sess, events, err := r.RunLive(ctx, "u1", "s2", agent.LiveRunConfig{})
+		if err != nil {
+			t.Fatalf("RunLive: %v", err)
+		}
+		if err := sess.Send(agent.LiveRequest{
+			Content:    genai.NewContentFromText("unread-send", genai.RoleUser),
+			StateDelta: map[string]any{"unread_send": "never"},
+		}); err != nil {
+			t.Fatalf("sess.Send behind close sentinel: %v", err)
+		}
+		for _, evErr := range events {
+			if evErr != nil {
+				t.Fatalf("events error: %v", evErr)
+			}
+		}
+
+		if clearedRC == nil || !clearedRC.RunnerManagedLive || clearedRC.LiveRequestQueue != nil {
+			t.Errorf("clearedRC = %+v, want non-nil with RunnerManagedLive=true and LiveRequestQueue=nil", clearedRC)
+		}
+		gotSess, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u1", SessionID: "s2"})
+		if err != nil {
+			t.Fatalf("svc.Get(s2): %v", err)
+		}
+		if gotSess.Session.Events().Len() != 2 {
+			t.Fatalf("s2 Events().Len() = %d, want 2", gotSess.Session.Events().Len())
+		}
+		for _, k := range []string{"unread_q", "unread_send"} {
+			if _, err := gotSess.Session.State().Get(k); !errors.Is(err, session.ErrStateKeyNotExist) {
+				t.Errorf("s2 state[%q] unexpectedly persisted", k)
+			}
+		}
+
+		// RunnerQueueLocked ignores context queue when runner.WithLiveRequestQueue is supplied.
+		qLocked := agent.NewLiveRequestQueue()
+		qLocked.Send(agent.LiveRequest{Close: true, StateDelta: map[string]any{"locked": "yes"}})
+		sessLocked, eventsLocked, err := r.RunLive(ctx, "u1", "s3", agent.LiveRunConfig{}, runner.WithLiveRequestQueue(qLocked))
+		if err != nil {
+			t.Fatalf("RunLive(locked): %v", err)
+		}
+		defer func() { _ = sessLocked.Close() }()
+		for _, evErr := range eventsLocked {
+			if evErr != nil {
+				t.Fatalf("eventsLocked error: %v", evErr)
+			}
+		}
+		gotLocked, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "u1", SessionID: "s3"})
+		if err != nil {
+			t.Fatalf("svc.Get(s3): %v", err)
+		}
+		if v, err := gotLocked.Session.State().Get("locked"); err != nil || v != "yes" {
+			t.Errorf("s3 state[locked] = (%v, %v), want (yes, nil)", v, err)
+		}
+	})
 }

@@ -28,7 +28,9 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/loopagent"
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -37,6 +39,17 @@ type noopLiveSession struct{}
 
 func (noopLiveSession) Send(agent.LiveRequest) error { return nil }
 func (noopLiveSession) Close() error                 { return nil }
+
+type recordingLiveSession struct {
+	sent []agent.LiveRequest
+}
+
+func (s *recordingLiveSession) Send(req agent.LiveRequest) error {
+	s.sent = append(s.sent, req)
+	return nil
+}
+
+func (s *recordingLiveSession) Close() error { return nil }
 
 type externalLiveWrapper struct {
 	agent.Agent
@@ -439,5 +452,195 @@ func TestNew_RunLiveCustomAgentPreservesIdentityAndContext(t *testing.T) {
 	_ = seqSess.Close()
 	if seqSubSaw != "seq_sub" {
 		t.Errorf("seqLive.RunLive(enclosingIC) ran sub-agent %q, want %q", seqSubSaw, "seq_sub")
+	}
+
+	// AM4.1 & AM3.1: sequentialLiveSession.Send normalizes and validates unconditionally
+	// (both when liveQueue == nil with an active custom sub-agent and when liveQueue != nil).
+	recSess := &recordingLiveSession{}
+	unblockSub := make(chan struct{})
+	recSub, err := agent.New(agent.Config{
+		Name: "rec_sub",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			seq := func(yield func(*session.Event, error) bool) {
+				ev := session.NewEvent(ic, ic.InvocationID())
+				ev.Author = ic.Agent().Name()
+				ev.Content = genai.NewContentFromText("ready", genai.RoleModel)
+				if !yield(ev, nil) {
+					return
+				}
+				<-unblockSub
+			}
+			return recSess, seq, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New(rec_sub) error = %v", err)
+	}
+	seqRec, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "seq_rec",
+			SubAgents: []agent.Agent{recSub},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New(seq_rec) error = %v", err)
+	}
+
+	seqSessNoQ, seqEventsNoQ, err := agent.RunLive(nilAgentIC, seqRec)
+	if err != nil {
+		t.Fatalf("agent.RunLive(nilAgentIC, seqRec) error = %v", err)
+	}
+	next, stop := iter.Pull2(seqEventsNoQ)
+	defer stop()
+	if _, pullErr, ok := next(); !ok || pullErr != nil {
+		t.Fatalf("first pull = (%v, %v), want ready event", pullErr, ok)
+	}
+
+	badReq := agent.LiveRequest{
+		Content: &genai.Content{
+			Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "forged"}}},
+		},
+	}
+	if sendErr := seqSessNoQ.Send(badReq); !errors.Is(sendErr, utils.ErrUserFunctionCall) {
+		t.Errorf("seqSessNoQ.Send(FunctionCall) error = %v, want errors.Is(_, ErrUserFunctionCall)", sendErr)
+	}
+	if len(recSess.sent) != 0 {
+		t.Errorf("recSess.sent after rejected FunctionCall = %d, want 0", len(recSess.sent))
+	}
+
+	rawContent := &genai.Content{
+		Parts: []*genai.Part{nil, genai.NewPartFromText("normalized")},
+	}
+	if sendErr := seqSessNoQ.Send(agent.LiveRequest{Content: rawContent}); sendErr != nil {
+		t.Fatalf("seqSessNoQ.Send(rawContent) error = %v", sendErr)
+	}
+	if len(recSess.sent) != 1 || recSess.sent[0].Content == nil ||
+		recSess.sent[0].Content.Role != genai.RoleUser || len(recSess.sent[0].Content.Parts) != 1 ||
+		recSess.sent[0].Content.Parts[0].Text != "normalized" {
+		t.Errorf("recSess.sent[0] = %+v, want Role=%q and 1 text part", recSess.sent, genai.RoleUser)
+	}
+	close(unblockSub)
+	stop()
+	_ = seqSessNoQ.Close()
+
+	qPre := agent.NewLiveRequestQueue()
+	withQIC := icontext.NewInvocationContext(
+		agent.WithLiveRequestQueue(t.Context(), qPre),
+		icontext.InvocationContextParams{Session: created.Session},
+	)
+	seqSessQ, _, err := agent.RunLive(withQIC, seq)
+	if err != nil {
+		t.Fatalf("agent.RunLive(withQIC, seq) error = %v", err)
+	}
+	if sendErr := seqSessQ.Send(badReq); !errors.Is(sendErr, utils.ErrUserFunctionCall) {
+		t.Errorf("seqSessQ.Send(FunctionCall) error = %v, want errors.Is(_, ErrUserFunctionCall)", sendErr)
+	}
+	if sendErr := seqSessQ.Send(agent.LiveRequest{Content: &genai.Content{Parts: []*genai.Part{genai.NewPartFromText("pre")}}}); sendErr != nil {
+		t.Fatalf("seqSessQ.Send(pre) error = %v", sendErr)
+	}
+	gotQueued, err := qPre.Get(t.Context())
+	if err != nil {
+		t.Fatalf("qPre.Get error = %v", err)
+	}
+	if gotQueued.Content == nil || gotQueued.Content.Role != genai.RoleUser {
+		t.Errorf("gotQueued.Content = %+v, want Role=%q", gotQueued.Content, genai.RoleUser)
+	}
+	_ = seqSessQ.Close()
+
+	// AM3.1: sequentialagent installs an internal runconfig.RunConfig sharing q1 across
+	// sub-agents, replaces it when a sub-agent overrides q2, and clears it when cleared to nil.
+	qOuter := agent.NewLiveRequestQueue()
+	qOverride := agent.NewLiveRequestQueue()
+	var (
+		sharedRC1, sharedRC2 *runconfig.RunConfig
+		overrideRC           *runconfig.RunConfig
+		clearedRC            *runconfig.RunConfig
+	)
+	innerShared1, _ := agent.New(agent.Config{
+		Name: "inner_shared_1",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			sharedRC1 = runconfig.FromContext(ic)
+			return noopLiveSession{}, func(func(*session.Event, error) bool) {}, nil
+		},
+	})
+	innerShared2, _ := agent.New(agent.Config{
+		Name: "inner_shared_2",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			sharedRC2 = runconfig.FromContext(ic)
+			return noopLiveSession{}, func(func(*session.Event, error) bool) {}, nil
+		},
+	})
+	innerOverrideLeaf, _ := agent.New(agent.Config{
+		Name: "inner_override_leaf",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			overrideRC = runconfig.FromContext(ic)
+			return noopLiveSession{}, func(func(*session.Event, error) bool) {}, nil
+		},
+	})
+	innerOverrideSeq, _ := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "inner_override_seq", SubAgents: []agent.Agent{innerOverrideLeaf}},
+	})
+	overrideWrapper, _ := agent.New(agent.Config{
+		Name: "override_wrapper",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			c2 := agent.WithLiveRequestQueue(ic, qOverride)
+			return agent.RunLive(ic.WithICDelta(&agent.InvocationContextDelta{Context: &c2}), innerOverrideSeq)
+		},
+	})
+	innerClearedLeaf, _ := agent.New(agent.Config{
+		Name: "inner_cleared_leaf",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			clearedRC = runconfig.FromContext(ic)
+			return noopLiveSession{}, func(func(*session.Event, error) bool) {}, nil
+		},
+	})
+	innerClearedSeq, _ := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "inner_cleared_seq", SubAgents: []agent.Agent{innerClearedLeaf}},
+	})
+	clearWrapper, _ := agent.New(agent.Config{
+		Name: "clear_wrapper",
+		RunLive: func(ic agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			cNil := agent.WithLiveRequestQueue(ic, nil)
+			return agent.RunLive(ic.WithICDelta(&agent.InvocationContextDelta{Context: &cNil}), innerClearedSeq)
+		},
+	})
+	outerSeq, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "outer_seq",
+			SubAgents: []agent.Agent{innerShared1, innerShared2, overrideWrapper, clearWrapper},
+		},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New(outer_seq) error = %v", err)
+	}
+	outerIC := icontext.NewInvocationContext(
+		agent.WithLiveRequestQueue(t.Context(), qOuter),
+		icontext.InvocationContextParams{Session: created.Session},
+	)
+	outerSess, outerEvents, err := agent.RunLive(outerIC, outerSeq)
+	if err != nil {
+		t.Fatalf("agent.RunLive(outerIC, outerSeq) error = %v", err)
+	}
+	for _, evErr := range outerEvents {
+		if evErr != nil {
+			t.Fatalf("outerEvents error = %v", evErr)
+		}
+	}
+	_ = outerSess.Close()
+
+	if sharedRC1 == nil || sharedRC1 != sharedRC2 || sharedRC1.LiveRequestQueue != qOuter {
+		t.Errorf("shared sub-agents got rc1=%p rc2=%p queue=%p, want same non-nil rc with qOuter=%p",
+			sharedRC1, sharedRC2, func() *agent.LiveRequestQueue {
+				if sharedRC1 == nil {
+					return nil
+				}
+				return sharedRC1.LiveRequestQueue
+			}(), qOuter)
+	}
+	if overrideRC == nil || overrideRC == sharedRC1 || overrideRC.LiveRequestQueue != qOverride {
+		t.Errorf("override sub-agent got rc=%p, want distinct rc with qOverride=%p", overrideRC, qOverride)
+	}
+	if clearedRC != nil {
+		t.Errorf("cleared sub-agent got rc=%+v, want nil", clearedRC)
 	}
 }
