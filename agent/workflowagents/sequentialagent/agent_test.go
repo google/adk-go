@@ -20,6 +20,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -915,6 +916,69 @@ func TestSequentialAgent_RunLive_CloseDuringSubAgentRunLive(t *testing.T) {
 	case <-subSess.closed:
 	default:
 		t.Error("sub-agent session returned after Close was left open")
+	}
+}
+
+func TestSequentialAgent_RunLive_CloseDuringFirstChildSkipsNext(t *testing.T) {
+	firstSess := &closeSignalingLiveSession{closed: make(chan struct{})}
+	t.Cleanup(func() { _ = firstSess.Close() })
+	tailSess := &closeSignalingLiveSession{closed: make(chan struct{})}
+	t.Cleanup(func() { _ = tailSess.Close() })
+	firstEventsStarted := make(chan struct{})
+	var tailStarted atomic.Bool
+	first := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "first"})),
+		runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			return firstSess, func(func(*session.Event, error) bool) {
+				close(firstEventsStarted)
+				<-firstSess.closed
+			}, nil
+		},
+	}
+	tail := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "tail"})),
+		runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			tailStarted.Store(true)
+			return tailSess, func(func(*session.Event, error) bool) { <-tailSess.closed }, nil
+		},
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "test_app",
+		Agent:             newSequentialAgent(t, []agent.Agent{first, tail}, "pipeline"),
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveSess, events, err := r.RunLive(t.Context(), "user_id", "session_id", agent.LiveRunConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventsDone := make(chan struct{})
+	go func() {
+		defer close(eventsDone)
+		for _, err := range events {
+			_ = err
+		}
+	}()
+
+	select {
+	case <-firstEventsStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first sub-agent events did not start")
+	}
+	if err := liveSess.Close(); err != nil {
+		t.Fatalf("Close() failed: %v", err)
+	}
+
+	select {
+	case <-eventsDone:
+	case <-time.After(time.Second):
+		t.Fatal("live events did not end after Close")
+	}
+	if tailStarted.Load() {
+		t.Error("closed sequence started the next sub-agent")
 	}
 }
 
