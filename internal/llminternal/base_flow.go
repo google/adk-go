@@ -763,7 +763,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
+							if err := liveConn.SendContent(connCtx, req.Content, false); err != nil {
 								select {
 								case errChan <- liveConnError{err: err, at: time.Now()}:
 								case <-connCtx.Done():

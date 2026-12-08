@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
@@ -349,42 +350,36 @@ func TestCreateResponse(t *testing.T) {
 	}
 }
 
-func TestLLMResponseLiveSessionIDJSONTag(t *testing.T) {
-	t.Run("set", func(t *testing.T) {
-		in := model.LLMResponse{LiveSessionID: "live-sess-1"}
-		raw, err := json.Marshal(in)
-		if err != nil {
-			t.Fatalf("json.Marshal failed: %v", err)
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			t.Fatalf("json.Unmarshal map failed: %v", err)
-		}
-		wantObj := map[string]any{"liveSessionId": "live-sess-1"}
-		if diff := cmp.Diff(wantObj, obj); diff != "" {
-			t.Errorf("JSON map mismatch (-want +got):\n%s", diff)
-		}
+func TestLLMResponseVoiceActivityJSONTag(t *testing.T) {
+	in := model.LLMResponse{
+		VoiceActivity: &genai.VoiceActivity{
+			VoiceActivityType: genai.VoiceActivityTypeActivityStart,
+			AudioOffset:       2 * time.Second,
+		},
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatalf("json.Unmarshal map failed: %v", err)
+	}
+	wantObj := map[string]any{
+		"voiceActivity": map[string]any{
+			"voiceActivityType": "ACTIVITY_START",
+			"audioOffset":       "2s",
+		},
+	}
+	if diff := cmp.Diff(wantObj, obj); diff != "" {
+		t.Errorf("JSON map mismatch (-want +got):\n%s", diff)
+	}
 
-		var roundTripped model.LLMResponse
-		if err := json.Unmarshal(raw, &roundTripped); err != nil {
-			t.Fatalf("json.Unmarshal LLMResponse failed: %v", err)
-		}
-		if diff := cmp.Diff(in, roundTripped); diff != "" {
-			t.Errorf("round-tripped LLMResponse mismatch (-want +got):\n%s", diff)
-		}
-	})
-
-	t.Run("empty omitted", func(t *testing.T) {
-		raw, err := json.Marshal(model.LLMResponse{})
-		if err != nil {
-			t.Fatalf("json.Marshal failed: %v", err)
-		}
-		var obj map[string]any
-		if err := json.Unmarshal(raw, &obj); err != nil {
-			t.Fatalf("json.Unmarshal map failed: %v", err)
-		}
-		if got, ok := obj["liveSessionId"]; ok {
-			t.Errorf("obj[\"liveSessionId\"] = %v, want key omitted", got)
-		}
-	})
+	var roundTripped model.LLMResponse
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatalf("json.Unmarshal LLMResponse failed: %v", err)
+	}
+	if diff := cmp.Diff(in, roundTripped); diff != "" {
+		t.Errorf("round-tripped LLMResponse mismatch (-want +got):\n%s", diff)
+	}
 }

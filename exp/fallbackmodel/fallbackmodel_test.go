@@ -953,6 +953,7 @@ func TestEveryRequestFieldIsAccountedFor(t *testing.T) {
 	left := []string{
 		"Model",                    // Set for each call.
 		"Tools",                    // Live tool values, shared rather than copied.
+		"LiveConnectConfig",        // Set for live runs, which this package does not support.
 		"CacheConfig",              // Set by the flow, read by models.
 		"CacheMetadata",            // Set by the flow, read by models.
 		"PreviousPromptTokenCount", // Set by the flow, read by models.
