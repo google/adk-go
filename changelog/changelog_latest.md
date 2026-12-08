@@ -12,6 +12,7 @@
 - **exp/cascadelive:** Adds the experimental `cascadelive` package with the `LiveIngress` and `LiveEgress` transform interfaces and their ingress and egress events.
 - **exp/cascadelive:** Adds `GeminiSTT`, a `LiveIngress` over Gemini streaming live transcription.
 - **exp/cascadelive:** Adds `GeminiTTS`, a `LiveEgress` over Gemini streaming text-to-speech.
+- **exp/cascadelive:** Adds experimental `CascadeLive`, a `model.LiveConnector` that composes a text model with `LiveIngress` and `LiveEgress` transforms, with barge-in interruption and mid-session context updates.
 
 ## Breaking & Behavior Changes
 
