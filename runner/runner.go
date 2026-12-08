@@ -1156,11 +1156,10 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			return nil, nil, err
 		}
 		if earlyExitEvent != nil {
-			earlyExitIter := func(yield func(*session.Event, error) bool) {
-				defer span.End()
+			earlyExitIter := telemetry.WrapInvocationIter(span, func(yield func(*session.Event, error) bool) {
 				defer r.pluginManager.RunAfterRunCallback(iCtx)
 				yield(earlyExitEvent, nil)
-			}
+			})
 			ownedByIterator = true
 			return &closedLiveSession{}, earlyExitIter, nil
 		}
@@ -1171,22 +1170,9 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		return nil, nil, err
 	}
 
-	wrappedIter := func(yield func(*session.Event, error) bool) {
+	wrappedIter := telemetry.WrapInvocationIter(span, func(yield func(*session.Event, error) bool) {
 		// Close can precede iteration; keep the span open through the
 		// remaining events and AfterRunCallback.
-		var firstErr error
-		defer func() {
-			telemetry.RecordError(span, firstErr)
-			span.End()
-		}()
-		emit := yield
-		yield = func(ev *session.Event, err error) bool {
-			if err != nil && firstErr == nil {
-				firstErr = err
-			}
-			return emit(ev, err)
-		}
-
 		if r.pluginManager != nil {
 			defer r.pluginManager.RunAfterRunCallback(iCtx)
 		}
@@ -1324,7 +1310,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				return
 			}
 		}
-	}
+	})
 
 	ownedByIterator = true
 	return &runnerLiveSession{

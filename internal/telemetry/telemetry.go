@@ -36,6 +36,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -95,16 +96,6 @@ func schemaURL() string {
 func OverrideTracerForTesting(t interface{ Cleanup(func()) }, tp trace.TracerProvider) {
 	original := tracerOverride.Swap(&tp)
 	t.Cleanup(func() { tracerOverride.Store(original) })
-}
-
-type TraceAgentResultParams struct {
-	ResponseEvent *session.Event
-	Error         error
-}
-
-// TraceAgentResult records the result of the agent invocation, including status and error.
-func TraceAgentResult(span trace.Span, params TraceAgentResultParams) {
-	RecordError(span, params.Error)
 }
 
 type GenerateContentParams struct {
@@ -296,11 +287,16 @@ type StartExecuteToolSpanParams struct {
 	ToolName string
 	// Args is the arguments of the tool call.
 	Args map[string]any
+	// AgentName is the name of the agent executing the tool.
+	AgentName string
+	// Tool is the tool being executed, or nil if no tool has the name.
+	Tool any
 }
 
 // StartExecuteToolSpan starts a new semconv execute_tool span.
 func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
 	toolName := params.ToolName
+	typ := tooltype.Resolve(params.Tool)
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameExecuteTool,
 		semconv.GenAIToolName(toolName),
@@ -308,6 +304,13 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	legacy := useLegacySchema()
 	if legacy {
 		attrs = append(attrs, gcpVertexAgentToolCallArgsName.String(safeSerialize(params.Args)))
+	} else {
+		if params.AgentName != "" {
+			attrs = append(attrs, semconv.GenAIAgentName(params.AgentName))
+		}
+		if typ != "" {
+			attrs = append(attrs, semconv.GenAIToolType(string(typ)))
+		}
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("execute_tool %s", toolName), trace.WithAttributes(attrs...))
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
@@ -375,9 +378,10 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
-// error.type. A nil err records nothing. Every span set to ERROR goes through it.
+// error.type. A nil or canceled err records nothing. Every span set to ERROR
+// goes through it.
 func RecordError(span trace.Span, err error) {
-	if err == nil {
+	if err = notCanceledError(err); err == nil {
 		return
 	}
 	span.RecordError(err)
@@ -403,35 +407,6 @@ func errorType(err error) attribute.KeyValue {
 		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
 	}
 	return semconv.ErrorType(err)
-}
-
-// WrapYield wraps a yield function to add tracing of values returned by iterators. Read [iter.Seq2] for more information about yield.
-// Limitations:
-// * if yield is called multiple times, then the span will be finalized with the values from the last call.
-//
-// Parameters:
-//
-//	span: The OpenTelemetry span to be managed.
-//	yield: The original yield function `func(T, error) bool`.
-//	finalizeSpan: A function `func(trace.Span, T, error)` called just before the span is ended to record final attributes.
-//
-// Returns:
-//
-//	wrapped: A wrapped yield function with the same signature as the original.
-//	endSpan: A function to be called via `defer` to ensure the span is finalized with capture data and ended.
-func WrapYield[T any](span trace.Span, yield func(T, error) bool, finalizeSpan func(trace.Span, T, error)) (wrapped func(T, error) bool, endSpan func()) {
-	var val T
-	var err error
-	wrapped = func(v T, e error) bool {
-		val = v
-		err = e
-		return yield(v, e)
-	}
-	endSpan = func() {
-		finalizeSpan(span, val, err)
-		span.End()
-	}
-	return wrapped, endSpan
 }
 
 // StartTrace starts a new span with the given name.

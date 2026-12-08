@@ -512,7 +512,7 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 						}
 					}
 					sp := invocationSpan(t, exp)
-					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error" || outcome == "cancel"
+					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error"
 					wantStatus := codes.Unset
 					if failed {
 						wantStatus = codes.Error
@@ -537,9 +537,6 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 					wantType := ""
 					if failed && os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
 						wantType = "429"
-						if outcome == "cancel" {
-							wantType = "*errors.errorString"
-						}
 					}
 					if errorType != wantType {
 						t.Error("span error.type does not match the failure and schema")
