@@ -146,7 +146,7 @@ func AllowPrefixes(prefixes ...string) (*Policy, error) {
 	for i, pre := range prefixes {
 		u, path, kind, ok := parseFileURI(pre)
 		switch {
-		case !ok || kind != fileURIKindURL:
+		case !ok || kind != uriKindURL:
 			return nil, fmt.Errorf("AllowPrefixes: prefix at index %d is not a URL that can be checked safely", i)
 		case strings.ContainsAny(pre, "?#"):
 			return nil, fmt.Errorf("AllowPrefixes: prefix at index %d has a query or fragment", i)
@@ -234,8 +234,8 @@ func (p *Policy) admitsWithoutPredicate(req Request) bool {
 	case !ok:
 		return false
 	case p.allowAll:
-		return kind == fileURIKindFilesAPI || u.Scheme == "gs" || u.Scheme == "http" || u.Scheme == "https"
-	case kind != fileURIKindURL:
+		return kind == uriKindFilesAPI || u.Scheme == "gs" || u.Scheme == "http" || u.Scheme == "https"
+	case kind != uriKindURL:
 		return false
 	}
 	for _, pre := range p.prefixes {
@@ -246,22 +246,22 @@ func (p *Policy) admitsWithoutPredicate(req Request) bool {
 	return false
 }
 
-type fileURIKind int
+type uriKind int
 
 const (
-	fileURIKindURL fileURIKind = iota
-	fileURIKindFilesAPI
+	uriKindURL uriKind = iota
+	uriKindFilesAPI
 )
 
-// deniedFileURISchemes lists schemes that never name a remote file the policy
+// deniedSchemes lists schemes that never name a remote file the policy
 // can reason about.
-var deniedFileURISchemes = map[string]bool{
+var deniedSchemes = map[string]bool{
 	"file": true, "data": true, "javascript": true, "ftp": true, "jar": true, "blob": true, "about": true,
 }
 
-// deniedFileURIHosts lists hosts that serve the machine's own credentials or
+// deniedHosts lists hosts that serve the machine's own credentials or
 // services.
-var deniedFileURIHosts = map[string]bool{
+var deniedHosts = map[string]bool{
 	"localhost": true, "localhost.localdomain": true, "ip6-localhost": true, "ip6-loopback": true,
 	"metadata": true, "metadata.goog": true, "metadata.google": true, "metadata.google.internal": true,
 	"instance-data": true, "instance-data.ec2.internal": true,
@@ -271,7 +271,7 @@ var deniedFileURIHosts = map[string]bool{
 // It also returns the path it checked, which prefixes are matched against: the
 // path as sent for gs://, and the escaped path for other schemes. It returns a
 // nil URL and an empty path for a Files API name.
-func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
+func parseFileURI(s string) (*url.URL, string, uriKind, bool) {
 	if s == "" || len(s) > 2048 {
 		return nil, "", 0, false
 	}
@@ -298,10 +298,10 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 		}
 	}
 	if fileuriinternal.FilesAPIName.MatchString(s) {
-		return nil, "", fileURIKindFilesAPI, true
+		return nil, "", uriKindFilesAPI, true
 	}
 	u, err := url.Parse(s)
-	if err != nil || u.Scheme == "" || deniedFileURISchemes[u.Scheme] || u.Opaque != "" || u.User != nil {
+	if err != nil || u.Scheme == "" || deniedSchemes[u.Scheme] || u.Opaque != "" || u.User != nil {
 		return nil, "", 0, false
 	}
 	// url.Parse does not check the escapes in a query.
@@ -318,7 +318,7 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 	last := labels[len(labels)-1]
 	// Outside http and https, url.Parse accepts a host with several colons, and
 	// Hostname strips only the last ":port", as in "localhost:80:80".
-	if host == "" || last == "" || strings.Contains(host, ":") || deniedFileURIHosts[host] || strings.HasSuffix(host, ".localhost") {
+	if host == "" || last == "" || strings.Contains(host, ":") || deniedHosts[host] || strings.HasSuffix(host, ".localhost") {
 		return nil, "", 0, false
 	}
 	web := u.Scheme == "http" || u.Scheme == "https"
@@ -388,7 +388,7 @@ func parseFileURI(s string) (*url.URL, string, fileURIKind, bool) {
 			return nil, "", 0, false
 		}
 	}
-	return u, path, fileURIKindURL, true
+	return u, path, uriKindURL, true
 }
 
 // pathLookalikes are the characters whose NFKC form holds a character that

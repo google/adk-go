@@ -156,7 +156,7 @@ func TestToGenAIPartWithPolicy_LogsDenials(t *testing.T) {
 	}
 }
 
-func TestFileURIPolicy_DeniedFunctionResponseFileIsReported(t *testing.T) {
+func TestCheckPart_ReportsDeniedFunctionResponseFile(t *testing.T) {
 	t.Setenv(allowAllEnv, "")
 	var buf bytes.Buffer
 	recorder := tracetest.NewSpanRecorder()
