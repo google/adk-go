@@ -40,6 +40,14 @@ type GoogleLLM interface {
 	GetGoogleLLMVariant() genai.Backend
 }
 
+// LiveClientChecker is an optional interface implemented by models whose live
+// client may be unavailable at run start, allowing the live flow to report the
+// missing client synchronously before launching connection goroutines without
+// invoking Client on other model.LiveConnector implementations.
+type LiveClientChecker interface {
+	HasLiveClient() bool
+}
+
 // IsGeminiModel returns true if the model is a Gemini model.
 func IsGeminiModel(model string) bool {
 	return strings.HasPrefix(extractModelName(model), "gemini-")
