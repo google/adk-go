@@ -70,6 +70,14 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// Null parts are dropped rather than rejected; see decodeRequestBody.
+	for _, event := range createSessionRequest.Events {
+		if event.Content != nil {
+			event.Content.Parts = slices.DeleteFunc(event.Content.Parts, func(p *genai.Part) bool {
+				return p == nil
+			})
+		}
+	}
 	// Convert every event before creating anything, so an event the request
 	// cannot carry is a 400 with no session left behind, rather than a 500
 	// after the session is already stored.
