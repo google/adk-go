@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"maps"
@@ -66,7 +67,14 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 		// structured output for tasks is collected via the FinishTaskTool's
 		// declaration (the model emits the value inside the finish_task
 		// FC args, not as a structured text response).
-		if state.Mode != ModeTask {
+		//
+		// Live runs (RunLive) skip OutputSchema too: the Live API accepts no
+		// response schema and has no single final turn to structure. Unlike
+		// adk-python's basic.py:110-115, which still writes response_schema onto
+		// llm_request.config (then ignored by live_connect_config), skipping it
+		// here keeps LLMRequest.Config free of unused ResponseSchema and
+		// ResponseMIMEType for subsequent request processors.
+		if state.Mode != ModeTask && !isLivePreprocess(ctx, f) {
 			if schema := outputSchemaFor(ctx, state); schema != nil && !needOutputSchemaProcessor(state) {
 				req.Config.ResponseSchema = schema
 				req.Config.ResponseMIMEType = "application/json"
@@ -76,6 +84,17 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 		// TODO: missing features
 		//  populate LLMRequest LiveConnectConfig setting
 	}
+}
+
+type livePreprocessKey struct{ flow *Flow }
+
+func withLivePreprocess(ctx agent.InvocationContext, f *Flow) agent.InvocationContext {
+	return ctx.WithContext(context.WithValue(ctx, livePreprocessKey{flow: f}, true))
+}
+
+func isLivePreprocess(ctx context.Context, f *Flow) bool {
+	live, _ := ctx.Value(livePreprocessKey{flow: f}).(bool)
+	return live
 }
 
 // runHTTPOptionsFor returns the part of the run's HTTP options opts to merge
