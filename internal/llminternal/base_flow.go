@@ -561,6 +561,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			InputAudioTranscription:  runCfg.Live.InputAudioTranscription,
 			OutputAudioTranscription: runCfg.Live.OutputAudioTranscription,
 			RealtimeInputConfig:      runCfg.Live.RealtimeInputConfig,
+			ContextWindowCompression: runCfg.Live.ContextWindowCompression,
+			AvatarConfig:             runCfg.Live.AvatarConfig,
+			TranslationConfig:        runCfg.Live.TranslationConfig,
 		}
 		// Leave affective dialog and proactivity unset for the models
 		// IsGemini3xLive matches. Affective dialog is not supported on them,
@@ -569,9 +572,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
 		// IsGemini3xLive and still gets both.
 		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			if runCfg.Live.EnableAffectiveDialog {
-				liveConnectConfig.EnableAffectiveDialog = new(true)
-			}
+			liveConnectConfig.EnableAffectiveDialog = runCfg.Live.EnableAffectiveDialog
 			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
 		}
 
