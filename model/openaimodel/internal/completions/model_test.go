@@ -31,7 +31,7 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
 )
@@ -689,7 +689,7 @@ func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
 				t.Fatalf("message roles (-want +got):\n%s", diff)
 			}
 			if len(tt.wantRoles) > 1 {
-				if got := sent.Messages[len(sent.Messages)-1].Content; got != llminternal.ContinuationPrompt {
+				if got := sent.Messages[len(sent.Messages)-1].Content; got != converters.ContinuationPrompt {
 					t.Errorf("last message content = %v, want the continuation prompt", got)
 				}
 			}

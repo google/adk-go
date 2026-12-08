@@ -30,7 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"github.com/openai/openai-go/v3/option"
@@ -2615,7 +2615,7 @@ func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
 			}
 			if len(tt.wantTypes) > 1 {
 				last := sent.Input[len(sent.Input)-1]
-				if last.Role != "user" || last.Content != llminternal.ContinuationPrompt {
+				if last.Role != "user" || last.Content != converters.ContinuationPrompt {
 					t.Errorf("last input item = {role: %q, content: %v}, want the user continuation prompt", last.Role, last.Content)
 				}
 			}

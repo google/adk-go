@@ -577,7 +577,7 @@ func (m *geminiModel) maybeAppendUserContent(req *model.LLMRequest) {
 	// Note: We omit placeholder user prompts when req.Contents is empty to match Python ADK behavior.
 	if len(req.Contents) > 0 {
 		if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-			req.Contents = append(req.Contents, genai.NewContentFromText(llminternal.ContinuationPrompt, "user"))
+			req.Contents = append(req.Contents, genai.NewContentFromText(converters.ContinuationPrompt, "user"))
 		}
 	}
 }

@@ -31,6 +31,7 @@ package contextfilter
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 
 	"google.golang.org/genai"
@@ -60,8 +61,9 @@ type Config struct {
 	// there are more invocations than kept.
 	RemoveAmount int
 
-	// CustomFilter, if set, is applied to the contents after the truncation.
-	// If it returns an error, the request's contents are left unchanged.
+	// CustomFilter, if set, is applied to a copy of the contents after the
+	// truncation. If it returns an error, the request's contents are left
+	// unchanged and the model call fails with that error.
 	CustomFilter func(contents []*genai.Content) ([]*genai.Content, error)
 
 	// Name is the plugin name. It defaults to [DefaultName].
@@ -71,12 +73,14 @@ type Config struct {
 // New returns a plugin whose BeforeModelCallback filters the request's
 // contents as cfg describes and lets the model call proceed.
 //
-//	It returns an error if cfg.RemoveAmount is less than 0.
+// It returns an error if cfg.NumInvocationsToKeep is positive and
+// cfg.RemoveAmount is less than 1.
 //
-// If filtering fails, for example because CustomFilter returns an error, the
-// request's contents are left exactly as they were and the run continues.
-// adk-python logs such a failure; this plugin drops it, since ADK has no
-// logger for library code.
+// If CustomFilter returns an error, BeforeModelCallback returns it wrapped,
+// which stops the model call, and the request's contents are left exactly as
+// they were. adk-python logs such a failure and continues with the unfiltered
+// contents; this plugin fails instead, since ADK has no logger for library
+// code and dropping the error would hide it.
 func New(cfg Config) (*plugin.Plugin, error) {
 	if cfg.NumInvocationsToKeep > 0 && cfg.RemoveAmount < 1 {
 		return nil, errors.New("remove_amount must be at least 1")
@@ -88,9 +92,11 @@ func New(cfg Config) (*plugin.Plugin, error) {
 	return plugin.New(plugin.Config{
 		Name: name,
 		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			if contents, err := filter(cfg, req.Contents); err == nil {
-				req.Contents = contents
+			contents, err := filter(cfg, req.Contents)
+			if err != nil {
+				return nil, fmt.Errorf("context filter plugin %q: custom filter: %w", name, err)
 			}
+			req.Contents = contents
 			return nil, nil
 		},
 	})

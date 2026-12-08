@@ -29,7 +29,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -118,7 +118,7 @@ func (m *anthropicModel) buildMessageParams(
 	return params, reqOpts, unwrapOutput, nil
 }
 
-// appendContinuation appends a user turn with llminternal.ContinuationPrompt
+// appendContinuation appends a user turn with converters.ContinuationPrompt
 // when messages end on an assistant turn. Claude rejects a conversation that
 // ends on an assistant message for models without prefill support, which a
 // LoopAgent's later iterations and sub-agent hand-offs produce. adk-python
@@ -128,7 +128,7 @@ func appendContinuation(messages []anthropic.MessageParam) []anthropic.MessagePa
 	if len(messages) == 0 || messages[len(messages)-1].Role != anthropic.MessageParamRoleAssistant {
 		return messages
 	}
-	return append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(llminternal.ContinuationPrompt)))
+	return append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(converters.ContinuationPrompt)))
 }
 
 func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockParam {

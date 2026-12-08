@@ -27,7 +27,7 @@ import (
 	"github.com/openai/openai-go/v3/shared/constant"
 	"google.golang.org/genai"
 
-	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -96,7 +96,7 @@ func buildParams(modelName string, req *model.LLMRequest) (oairesponses.Response
 }
 
 // appendContinuation appends a user message with
-// llminternal.ContinuationPrompt when input ends on a model turn: an assistant
+// converters.ContinuationPrompt when input ends on a model turn: an assistant
 // output message or a function call. It runs on the converted items rather
 // than on the request's contents, so a request that converts to nothing still
 // fails with shared.ErrNoContents and a model turn whose parts were all dropped
@@ -109,7 +109,7 @@ func appendContinuation(input oairesponses.ResponseInputParam) oairesponses.Resp
 	if last := input[len(input)-1]; last.OfOutputMessage == nil && last.OfFunctionCall == nil {
 		return input
 	}
-	return append(input, oairesponses.ResponseInputItemParamOfMessage(llminternal.ContinuationPrompt, oairesponses.EasyInputMessageRoleUser))
+	return append(input, oairesponses.ResponseInputItemParamOfMessage(converters.ContinuationPrompt, oairesponses.EasyInputMessageRoleUser))
 }
 
 // convertContents converts contents into Responses API input items, reporting

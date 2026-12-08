@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package llminternal
+package converters
 
 // ContinuationPrompt is the text of the user turn a model appends when a
 // request ends on a model turn, so the model keeps producing output instead of

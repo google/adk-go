@@ -193,14 +193,6 @@ func TestFilter(t *testing.T) {
 			contents: []*genai.Content{user("u1"), modelText("m1"), user("u2"), modelText("m2")},
 			want:     []*genai.Content{modelText("m2")},
 		},
-		{
-			name: "failing custom filter leaves contents unchanged",
-			cfg: contextfilter.Config{NumInvocationsToKeep: 1, RemoveAmount: 1, CustomFilter: func([]*genai.Content) ([]*genai.Content, error) {
-				return nil, errors.New("filter error")
-			}},
-			contents: []*genai.Content{user("u1"), modelText("m1"), user("u2")},
-			want:     []*genai.Content{user("u1"), modelText("m1"), user("u2")},
-		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -209,5 +201,34 @@ func TestFilter(t *testing.T) {
 				t.Errorf("contents mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestCustomFilterErrorFailsModelCall(t *testing.T) {
+	errFilter := errors.New("filter error")
+	p, err := contextfilter.New(contextfilter.Config{
+		NumInvocationsToKeep: 1,
+		RemoveAmount:         1,
+		CustomFilter: func(cs []*genai.Content) ([]*genai.Content, error) {
+			// Mutate the input in place to check the request is unaffected.
+			cs[0] = nil
+			return nil, errFilter
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	contents := []*genai.Content{user("u1"), modelText("m1"), user("u2"), modelText("m2")}
+	req := &model.LLMRequest{Contents: contents}
+	resp, err := p.BeforeModelCallback()(nil, req)
+	if resp != nil {
+		t.Errorf("BeforeModelCallback() response = %v, want nil", resp)
+	}
+	if !errors.Is(err, errFilter) {
+		t.Errorf("BeforeModelCallback() error = %v, want %v", err, errFilter)
+	}
+	want := []*genai.Content{user("u1"), modelText("m1"), user("u2"), modelText("m2")}
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
