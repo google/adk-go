@@ -1910,6 +1910,21 @@ func TestMultimodalSupport(t *testing.T) {
 	})
 }
 
+// roundTripPart marshals a part to JSON and back, the way session storage
+// persists parts between turns.
+func roundTripPart(t *testing.T, part *genai.Part) *genai.Part {
+	t.Helper()
+	data, err := json.Marshal(part)
+	if err != nil {
+		t.Fatalf("marshal part: %v", err)
+	}
+	out := &genai.Part{}
+	if err := json.Unmarshal(data, out); err != nil {
+		t.Fatalf("unmarshal part: %v", err)
+	}
+	return out
+}
+
 func TestExtendedThinkingAndEffort(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2118,6 +2133,395 @@ func TestExtendedThinkingAndEffort(t *testing.T) {
 		}
 		if asstBlocks[0].(map[string]any)["type"] != "thinking" || asstBlocks[1].(map[string]any)["type"] != "redacted_thinking" {
 			t.Errorf("thinking blocks were not ordered first on assistant turn: %+v", asstBlocks)
+		}
+	})
+}
+
+// TestEmptyThinkingBlockRoundTrip covers issue #2463: a thinking block with
+// empty text and only a signature must replay as a thinking block, not as
+// redacted_thinking, while a genuine redacted_thinking block — and a signed
+// empty-text thought part carrying no recorded provenance — still replay as
+// redacted_thinking.
+func TestEmptyThinkingBlockRoundTrip(t *testing.T) {
+	var bodies []map[string]any
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(data, &body)
+		bodies = append(bodies, body)
+		calls++
+
+		if isStream, _ := body["stream"].(bool); isStream {
+			// Streamed turn: a thinking block with empty text and only a
+			// signature, followed by a tool call — the shape Claude models
+			// stream by default when no thinking parameter is set.
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			events := []string{
+				`event: message_start` + "\n" + `data: {"type":"message_start","message":{"id":"msg_e1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n",
+				`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}` + "\n\n",
+				`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_empty_thinking"}}` + "\n\n",
+				`event: content_block_stop` + "\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n",
+				`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"search_docs","input":{}}}` + "\n\n",
+				`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}}` + "\n\n",
+				`event: content_block_stop` + "\n" + `data: {"type":"content_block_stop","index":1}` + "\n\n",
+				`event: message_delta` + "\n" + `data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}` + "\n\n",
+				`event: message_stop` + "\n" + `data: {"type":"message_stop"}` + "\n\n",
+			}
+			for _, ev := range events {
+				_, _ = io.WriteString(w, ev)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 3 {
+			// Non-streamed turn holding an empty-text thinking block and a
+			// genuine redacted_thinking block side by side.
+			_, _ = io.WriteString(w, `{"id":"msg_e3","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"","signature":"sig_ns_empty"},{"type":"redacted_thinking","data":"enc_ns_redacted"},{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":3}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"msg_e2","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	generate := func(req *model.LLMRequest, stream bool) *model.LLMResponse {
+		t.Helper()
+		var final *model.LLMResponse
+		for resp, err := range m.GenerateContent(t.Context(), req, stream) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+			if !resp.Partial {
+				final = resp
+			}
+		}
+		if final == nil {
+			t.Fatal("GenerateContent() returned no final response")
+		}
+		return final
+	}
+
+	assistantBlocks := func(body map[string]any) []map[string]any {
+		t.Helper()
+		msgs, _ := body["messages"].([]any)
+		for _, raw := range msgs {
+			msg, _ := raw.(map[string]any)
+			if msg["role"] != "assistant" {
+				continue
+			}
+			content, _ := msg["content"].([]any)
+			blocks := make([]map[string]any, 0, len(content))
+			for _, c := range content {
+				if b, ok := c.(map[string]any); ok {
+					blocks = append(blocks, b)
+				}
+			}
+			return blocks
+		}
+		t.Fatal("no assistant message in request body")
+		return nil
+	}
+
+	// Streamed turn (call 1), then its replay in a tool loop (call 2). The
+	// replayed history also carries a hand-built signed thought part with no
+	// recorded provenance, which must keep the historical redacted_thinking
+	// replay.
+	resp1 := generate(&model.LLMRequest{Contents: genai.Text("go")}, true)
+	if len(resp1.Content.Parts) != 2 {
+		t.Fatalf("streamed parts = %+v, want 2 parts (thinking, tool_use)", resp1.Content.Parts)
+	}
+	if p := resp1.Content.Parts[0]; !p.Thought || p.Text != "" || string(p.ThoughtSignature) != "sig_empty_thinking" {
+		t.Errorf("streamed part[0] = %+v, want empty-text thought part signed sig_empty_thinking", p)
+	}
+	legacyPart := &genai.Part{Thought: true, ThoughtSignature: []byte("legacy_sig")}
+	// The streamed thinking part goes through a JSON round-trip first, the
+	// way session storage persists and reloads it between turns; the
+	// recorded provenance has to survive that for the replay to work.
+	generate(&model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("go", genai.RoleUser),
+		{Role: genai.RoleModel, Parts: []*genai.Part{roundTripPart(t, resp1.Content.Parts[0]), legacyPart, resp1.Content.Parts[1]}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_01", Name: "search_docs", Response: map[string]any{"r": "ok"}}}}},
+	}}, false)
+
+	blocks := assistantBlocks(bodies[1])
+	if len(blocks) != 3 {
+		t.Fatalf("replayed assistant blocks = %d (%+v), want 3 (thinking, redacted_thinking, tool_use)", len(blocks), blocks)
+	}
+	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "" || blocks[0]["signature"] != "sig_empty_thinking" {
+		t.Errorf("replayed block[0] = %+v, want thinking block with empty text and signature sig_empty_thinking", blocks[0])
+	}
+	if blocks[1]["type"] != "redacted_thinking" || blocks[1]["data"] != "legacy_sig" {
+		t.Errorf("replayed block[1] = %+v, want redacted_thinking block with data legacy_sig", blocks[1])
+	}
+	if blocks[2]["type"] != "tool_use" {
+		t.Errorf("replayed block[2] = %+v, want tool_use block", blocks[2])
+	}
+
+	// Non-streamed turn (call 3), then its replay (call 4): the empty-text
+	// thinking block replays as thinking, the genuine redacted_thinking
+	// block still replays as redacted_thinking.
+	resp2 := generate(&model.LLMRequest{Contents: genai.Text("again")}, false)
+	if len(resp2.Content.Parts) != 3 {
+		t.Fatalf("non-streamed parts = %+v, want 3 parts (thinking, redacted_thinking, text)", resp2.Content.Parts)
+	}
+	if p := resp2.Content.Parts[0]; !p.Thought || p.Text != "" || string(p.ThoughtSignature) != "sig_ns_empty" {
+		t.Errorf("non-streamed part[0] = %+v, want empty-text thought part signed sig_ns_empty", p)
+	}
+	if p := resp2.Content.Parts[1]; !p.Thought || string(p.ThoughtSignature) != "enc_ns_redacted" {
+		t.Errorf("non-streamed part[1] = %+v, want redacted thought part with data enc_ns_redacted", p)
+	}
+	// Reload the non-streamed parts through JSON too, as a stored session
+	// would, before replaying them.
+	reloaded := &genai.Content{Role: resp2.Content.Role}
+	for _, part := range resp2.Content.Parts {
+		reloaded.Parts = append(reloaded.Parts, roundTripPart(t, part))
+	}
+	generate(&model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("again", genai.RoleUser),
+		reloaded,
+		genai.NewContentFromText("next", genai.RoleUser),
+	}}, false)
+
+	blocks = assistantBlocks(bodies[3])
+	if len(blocks) != 3 {
+		t.Fatalf("replayed assistant blocks = %d (%+v), want 3 (thinking, redacted_thinking, text)", len(blocks), blocks)
+	}
+	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "" || blocks[0]["signature"] != "sig_ns_empty" {
+		t.Errorf("replayed block[0] = %+v, want thinking block with empty text and signature sig_ns_empty", blocks[0])
+	}
+	if blocks[1]["type"] != "redacted_thinking" || blocks[1]["data"] != "enc_ns_redacted" {
+		t.Errorf("replayed block[1] = %+v, want redacted_thinking block with data enc_ns_redacted", blocks[1])
+	}
+	if blocks[2]["type"] != "text" || blocks[2]["text"] != "done" {
+		t.Errorf("replayed block[2] = %+v, want text block \"done\"", blocks[2])
+	}
+}
+
+func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_merge","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-5-5", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	t.Run("redacted_thought_only_turns", func(t *testing.T) {
+		// Two adjacent model turns both carry thinking (retry of a thought-only
+		// MAX_TOKENS turn). Merging must keep only the latest response's thinking.
+		req := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Describe the printing press", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_first_response")},
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_second_response")},
+					},
+				},
+				genai.NewContentFromText("continue", genai.RoleUser),
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req, false) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs, _ := lastBody["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("messages len = %d, want 3 (user + merged assistant + user)", len(msgs))
+		}
+		assistant, _ := msgs[1].(map[string]any)
+		if assistant["role"] != "assistant" {
+			t.Fatalf("messages[1].role = %v, want assistant", assistant["role"])
+		}
+		content, _ := assistant["content"].([]any)
+		var thinkingCount int
+		var thinkingData []string
+		for _, block := range content {
+			b, _ := block.(map[string]any)
+			switch b["type"] {
+			case "thinking", "redacted_thinking":
+				thinkingCount++
+				if d, ok := b["data"].(string); ok {
+					thinkingData = append(thinkingData, d)
+				}
+				if s, ok := b["signature"].(string); ok {
+					thinkingData = append(thinkingData, s)
+				}
+			}
+		}
+		if thinkingCount != 1 {
+			t.Fatalf("thinking blocks in merged assistant = %d, want 1 from the latest turn", thinkingCount)
+		}
+		joined := strings.Join(thinkingData, ",")
+		if !strings.Contains(joined, "sig_second_response") {
+			t.Error("merged thinking is missing the second response signature")
+		}
+		if strings.Contains(joined, "sig_first_response") {
+			t.Error("merged thinking still contains the first response signature")
+		}
+	})
+
+	for _, tt := range []struct {
+		name  string
+		texts []string
+	}{
+		{"tool_only_after_one_thinking_turn", []string{"first"}},
+		{"tool_only_after_two_thinking_turns", []string{"first", "second"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			contents := []*genai.Content{genai.NewContentFromText("Compute 6*7", genai.RoleUser)}
+			for _, text := range tt.texts {
+				contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Thought: true, Text: text, ThoughtSignature: []byte("sig_" + text)},
+					genai.NewPartFromText(text),
+				}})
+			}
+			contents = append(contents,
+				&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+				}},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+				}},
+			)
+			req := &model.LLMRequest{
+				Contents: contents,
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: new(int32(1024))},
+				},
+			}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			msgs, _ := lastBody["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("got %d messages, want 3", len(msgs))
+			}
+			assistant, _ := msgs[1].(map[string]any)
+			blocks, _ := assistant["content"].([]any)
+			if len(blocks) != len(tt.texts)+2 {
+				t.Fatalf("got %d blocks, want thinking, %d text blocks, and tool_use", len(blocks), len(tt.texts))
+			}
+			thought, _ := blocks[0].(map[string]any)
+			latest := tt.texts[len(tt.texts)-1]
+			if thought["type"] != "thinking" || thought["signature"] != "sig_"+latest || thought["thinking"] != latest {
+				t.Error("first block did not retain the latest signed thought")
+			}
+			for i, text := range tt.texts {
+				block, _ := blocks[i+1].(map[string]any)
+				if block["type"] != "text" || block["text"] != text {
+					t.Errorf("text from turn %d is missing or out of order", i+1)
+				}
+			}
+			call, _ := blocks[len(blocks)-1].(map[string]any)
+			if call["type"] != "tool_use" || call["id"] != "toolu_calc" {
+				t.Error("last block did not retain the tool call")
+			}
+		})
+	}
+
+	t.Run("signed_thinking_with_text_and_tool_use", func(t *testing.T) {
+		// Second case: earlier turn has signed thinking with text plus a text part;
+		// later turn has signed thinking plus a function call. Merging must keep
+		// only the later thinking, preserve the earlier text, then the tool_use.
+		req2 := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Compute 6*7", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "I should use the calc tool.", ThoughtSignature: []byte("sig_earlier_thought")},
+						genai.NewPartFromText("Calling calc."),
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "Now invoke calc with expr.", ThoughtSignature: []byte("sig_later_thought")},
+						{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+					},
+				},
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+					},
+				},
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req2, false) {
+			if err != nil {
+				t.Fatalf("second case GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs2, _ := lastBody["messages"].([]any)
+		if len(msgs2) != 3 {
+			t.Fatalf("second case messages len = %d, want 3 (user + merged assistant + tool_result user)", len(msgs2))
+		}
+		asst2, _ := msgs2[1].(map[string]any)
+		content2, _ := asst2["content"].([]any)
+		if len(content2) != 3 {
+			t.Fatalf("merged blocks = %d, want 3 [thinking, text, tool_use]", len(content2))
+		}
+		b0, _ := content2[0].(map[string]any)
+		b1, _ := content2[1].(map[string]any)
+		b2, _ := content2[2].(map[string]any)
+		if b0["type"] != "thinking" || b0["signature"] != "sig_later_thought" {
+			t.Error("first block is missing the later turn's signed thought")
+		}
+		if b0["thinking"] != "Now invoke calc with expr." {
+			t.Error("first block is missing the later turn's thought text")
+		}
+		if b1["type"] != "text" || b1["text"] != "Calling calc." {
+			t.Error("second block is missing the earlier turn's text")
+		}
+		if b2["type"] != "tool_use" || b2["name"] != "calc" {
+			t.Error("third block is missing the tool call")
+		}
+		// Ensure earlier thinking signature did not survive.
+		for _, block := range content2 {
+			b, _ := block.(map[string]any)
+			if b["type"] == "thinking" || b["type"] == "redacted_thinking" {
+				sig, _ := b["signature"].(string)
+				data, _ := b["data"].(string)
+				if strings.Contains(sig+data, "sig_earlier_thought") {
+					t.Error("merged content still contains the earlier turn's signature")
+				}
+			}
 		}
 	})
 }
@@ -3608,6 +4012,196 @@ func TestFunctionResponseStructSerializationAndEmptyResult(t *testing.T) {
 	trEmpty, _ := userBlocks[1].(map[string]any)
 	if contentVal, exists := trEmpty["content"]; exists {
 		t.Errorf("empty FunctionResponse tool_result had content = %+v, want content omitted", contentVal)
+	}
+}
+
+func TestFunctionResponseIsError(t *testing.T) {
+	cases := []struct {
+		name     string
+		response map[string]any
+		want     bool
+	}{
+		{name: "flow_error_message", response: map[string]any{"error": "Error in tool \"get_weather\": upstream timeout"}, want: true},
+		{name: "mcp_isError", response: map[string]any{"isError": true, "content": []any{}}, want: true},
+		{name: "mcp_is_error", response: map[string]any{"is_error": true}, want: true},
+		{name: "mcp_is_error_number", response: map[string]any{"is_error": 1}, want: false},
+		{name: "mcp_is_error_zero", response: map[string]any{"is_error": 0, "transaction_id": "tx_42"}, want: false},
+		{name: "mcp_is_error_string", response: map[string]any{"is_error": "false"}, want: false},
+		{name: "mcp_is_error_empty_list", response: map[string]any{"is_error": []any{}}, want: false},
+		{name: "mcp_isError_empty_map", response: map[string]any{"isError": map[string]any{}}, want: false},
+		{name: "measurement_error_number", response: map[string]any{"estimate": 42, "error": 0.125}, want: false},
+		{name: "measurement_error_string", response: map[string]any{"estimate": 42, "error": "+/-0.1"}, want: false},
+		{name: "error_number_alone", response: map[string]any{"error": 0.125}, want: false},
+		{name: "error_object", response: map[string]any{"error": map[string]any{"code": 500}}, want: false},
+		{name: "error_true", response: map[string]any{"error": true}, want: false},
+		{name: "error_empty_string", response: map[string]any{"error": ""}, want: false},
+		{name: "result", response: map[string]any{"result": "sunny"}, want: false},
+		{name: "empty_response", response: map[string]any{}, want: false},
+		{name: "error_nil", response: map[string]any{"error": nil, "result": "sunny"}, want: false},
+		{name: "mcp_isError_false", response: map[string]any{"isError": false, "content": []any{}}, want: false},
+		{name: "mcp_is_error_empty_string", response: map[string]any{"is_error": ""}, want: false},
+	}
+
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body = nil
+		_ = json.Unmarshal(data, &body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	// One call and one response per case, so a single request carries them all.
+	calls := &genai.Content{Role: genai.RoleModel}
+	responses := &genai.Content{Role: genai.RoleUser}
+	for i, tc := range cases {
+		id := fmt.Sprintf("toolu_%d", i)
+		calls.Parts = append(calls.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "get_weather"}})
+		responses.Parts = append(responses.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "get_weather", Response: tc.response}})
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("weather?", genai.RoleUser), calls, responses}}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+
+	msgs, _ := body["messages"].([]any)
+	blocks, _ := msgs[len(msgs)-1].(map[string]any)["content"].([]any)
+	if len(blocks) != len(cases) {
+		t.Fatalf("len(tool_result blocks) = %d, want %d", len(blocks), len(cases))
+	}
+	for i, tc := range cases {
+		block, _ := blocks[i].(map[string]any)
+		if got := block["is_error"]; got != tc.want {
+			t.Errorf("%s: tool_result is_error = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The Messages API rejects a tool_result with is_error set unless its content is
+// non-empty text, and the rejected result would stay in the session history.
+func TestFunctionResponseIsErrorContent(t *testing.T) {
+	image := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "image/png", Data: []byte("png")}}}
+	unsupported := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "audio/mpeg", Data: []byte("mp3")}}}
+	emptyText := map[string]any{"type": "text", "text": ""}
+	cases := []struct {
+		name      string
+		response  map[string]any
+		parts     []*genai.FunctionResponsePart
+		wantError bool
+		wantTypes []string
+		wantText  string // text of the first content block
+	}{
+		{
+			name:      "empty_text_block",
+			response:  map[string]any{"isError": true, "content": []any{emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "nil_content_item",
+			response:  map[string]any{"is_error": true, "content": []any{nil}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[null],"is_error":true}`,
+		},
+		{
+			name:      "only_newlines",
+			response:  map[string]any{"isError": true, "content": []any{emptyText, emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"},{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "error_text_kept",
+			response:  map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "disk full"}}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  "disk full",
+		},
+		{
+			name:      "error_with_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     image,
+			wantError: false,
+			wantTypes: []string{"text", "image"},
+			wantText:  `{"error":"boom"}`,
+		},
+		{
+			name:      "error_with_skipped_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     unsupported,
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"error":"boom"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{Contents: []*genai.Content{
+				genai.NewContentFromText("go", genai.RoleUser),
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "toolu_1", Name: "run"}}}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_1", Name: "run", Response: tc.response, Parts: tc.parts}}}},
+			}}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+
+			msgs, _ := body["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("len(messages) = %d, want 3", len(msgs))
+			}
+			blocks, _ := msgs[2].(map[string]any)["content"].([]any)
+			if len(blocks) != 1 {
+				t.Fatalf("len(tool_result blocks) = %d, want 1", len(blocks))
+			}
+			result, _ := blocks[0].(map[string]any)
+			if got := result["is_error"]; got != tc.wantError {
+				t.Errorf("is_error = %v, want %v", got, tc.wantError)
+			}
+			content, _ := result["content"].([]any)
+			var types []string
+			for _, c := range content {
+				kind, _ := c.(map[string]any)["type"].(string)
+				types = append(types, kind)
+			}
+			if diff := cmp.Diff(tc.wantTypes, types); diff != "" {
+				t.Fatalf("content block types mismatch (-want +got):\n%s", diff)
+			}
+			if got, _ := content[0].(map[string]any)["text"].(string); got != tc.wantText {
+				t.Errorf("text = %q, want %q", got, tc.wantText)
+			}
+		})
 	}
 }
 

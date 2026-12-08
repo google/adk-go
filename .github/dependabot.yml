@@ -23,3 +23,37 @@ updates:
       go-minor-patch:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+
+  # Keep scheduled Go version updates within each module's release boundary
+  # (matches .github/release-please-config.json); keep shared policy fields aligned with "/" above.
+  - package-ecosystem: "gomod"
+    directory: "/plugin/agentanalytics"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "02:00"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    labels:
+      - "dependencies"
+    open-pull-requests-limit: 10
+    # Let a release age before we adopt it, so regressions and compromised
+    # releases have time to surface. Security updates ignore cooldown.
+    cooldown:
+      default-days: 7
+      semver-patch-days: 7
+      semver-minor-days: 7
+      semver-major-days: 14
+    groups:
+      go-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    # Coordinate google.golang.org/adk/v2 version bumps explicitly in-repo,
+    # while keeping Dependabot security updates enabled.
+    ignore:
+      - dependency-name: "google.golang.org/adk/v2"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"

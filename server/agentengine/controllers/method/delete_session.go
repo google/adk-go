@@ -85,6 +85,9 @@ func (g *deleteSessionHandler) Handle(ctx context.Context, rw http.ResponseWrite
 	if err != nil {
 		return fmt.Errorf("json.Unmarshal() failed: %w", err)
 	}
+	if err := requireUserID(req.Input.UserID); err != nil {
+		return err
+	}
 
 	ssReq := &session.DeleteRequest{
 		AppName:   g.agentEngineID,
