@@ -35,7 +35,6 @@ import (
 
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
-	"google.golang.org/genai"
 )
 
 const (
@@ -481,12 +480,6 @@ func (m *anthropicModel) GenerateContent(ctx context.Context, req *model.LLMRequ
 		if req == nil {
 			yield(nil, fmt.Errorf("%w: request must not be nil", ErrNoContent))
 			return
-		}
-
-		if n := len(req.Contents); n > 0 {
-			if last := req.Contents[n-1]; last != nil && last.Role != genai.RoleUser {
-				req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", genai.RoleUser))
-			}
 		}
 
 		params, reqOpts, unwrapOutput, err := m.buildMessageParams(ctx, req)

@@ -27,6 +27,7 @@ import (
 	"github.com/openai/openai-go/v3/shared/constant"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -38,11 +39,7 @@ func buildParams(modelName string, req *model.LLMRequest) (oairesponses.Response
 	if req == nil {
 		return oairesponses.ResponseNewParams{}, shared.ErrRequestNil
 	}
-	if n := len(req.Contents); n > 0 {
-		if last := req.Contents[n-1]; last != nil && last.Role != genai.RoleUser {
-			req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", genai.RoleUser))
-		}
-	}
+
 	params := oairesponses.ResponseNewParams{
 		Model: modelName,
 	}
@@ -96,6 +93,23 @@ func buildParams(modelName string, req *model.LLMRequest) (oairesponses.Response
 	}
 
 	return params, nil
+}
+
+// appendContinuation appends a user message with
+// llminternal.ContinuationPrompt when input ends on a model turn: an assistant
+// output message or a function call. It runs on the converted items rather
+// than on the request's contents, so a request that converts to nothing still
+// fails with shared.ErrNoContents and a model turn whose parts were all dropped
+// does not count. adk-python appends the same turn
+// (models/base_llm.py _maybe_append_user_content).
+func appendContinuation(input oairesponses.ResponseInputParam) oairesponses.ResponseInputParam {
+	if len(input) == 0 {
+		return input
+	}
+	if last := input[len(input)-1]; last.OfOutputMessage == nil && last.OfFunctionCall == nil {
+		return input
+	}
+	return append(input, oairesponses.ResponseInputItemParamOfMessage(converters.ContinuationPrompt, oairesponses.EasyInputMessageRoleUser))
 }
 
 // convertContents converts contents into Responses API input items, reporting

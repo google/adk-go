@@ -26,6 +26,7 @@ import (
 	oaishared "github.com/openai/openai-go/v3/shared"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -111,6 +112,19 @@ func convertContents(contents []*genai.Content) ([]openai.ChatCompletionMessageP
 		messages = append(messages, converted...)
 	}
 	return messages, nil
+}
+
+// appendContinuation appends a user message with
+// llminternal.ContinuationPrompt when messages end on an assistant message, so
+// the model is asked to continue rather than handed a conversation it has
+// already answered. It runs on the converted messages, so a model turn whose
+// parts were all dropped does not count. adk-python appends the same turn
+// (models/lite_llm.py, via BaseLlm._maybe_append_user_content).
+func appendContinuation(messages []openai.ChatCompletionMessageParamUnion) []openai.ChatCompletionMessageParamUnion {
+	if len(messages) == 0 || messages[len(messages)-1].OfAssistant == nil {
+		return messages
+	}
+	return append(messages, openai.UserMessage(llminternal.ContinuationPrompt))
 }
 
 // convertContent converts one content into the messages it becomes: a tool
