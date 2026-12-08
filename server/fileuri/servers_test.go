@@ -46,6 +46,7 @@ import (
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/server/agentengine"
 	"google.golang.org/adk/v2/server/authn"
+	"google.golang.org/adk/v2/server/authz"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
@@ -394,6 +395,83 @@ func TestAgentEngine_StreamMethods(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestREST_PolicyRunsAfterAuthorization sends file parts as another user. The
+// strict authorizer refuses each request, so the policy's predicate must never
+// be asked about them.
+func TestREST_PolicyRunsAfterAuthorization(t *testing.T) {
+	a, vertex := newVictimAgent(t)
+	var asked sync.Map
+	srv, err := adkrest.NewServer(adkrest.ServerConfig{
+		SessionService: session.InMemoryService(),
+		AgentLoader:    agent.NewSingleLoader(a),
+		Authenticator: authn.NewCustom(func(*http.Request) (*authn.Caller, error) {
+			return &authn.Caller{UserID: "attacker"}, nil
+		}),
+		Authorizer: authz.NewStrict(),
+		FileURIPolicy: fileuri.Predicate(func(_ context.Context, req fileuri.Request) bool {
+			asked.Store(req.URI, true)
+			return true
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	t.Cleanup(ts.Close)
+
+	for path, body := range map[string]map[string]any{
+		"/run":                                   {"appName": "victim_app", "userId": "victim", "sessionId": "s", "newMessage": fileMessage("x")},
+		"/run_sse":                               {"appName": "victim_app", "userId": "victim", "sessionId": "s", "newMessage": fileMessage("x"), "streaming": true},
+		"/apps/victim_app/users/victim/sessions": {"events": []any{map[string]any{"author": "user", "content": fileMessage("x")}}},
+	} {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(ts.URL+path, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("POST %s as another user: status %d, want it refused", path, resp.StatusCode)
+		}
+	}
+	asked.Range(func(k, _ any) bool {
+		t.Errorf("the predicate was asked about %v for a refused request", k)
+		return true
+	})
+	if got := vertex.fetches(); len(got) != 0 {
+		t.Errorf("Vertex fetched %d file(s) for refused requests", len(got))
+	}
+}
+
+// TestREST_SessionEventFunctionResponseFile puts the file inside a function
+// response of a new session's events, the other place a part carries a file
+// URI.
+func TestREST_SessionEventFunctionResponseFile(t *testing.T) {
+	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	a, vertex := newVictimAgent(t)
+	ts := newRESTServer(t, a, nil)
+	sid := newSession(t, ts, map[string]any{"events": []any{
+		map[string]any{"author": "victim_agent", "content": map[string]any{"role": "model", "parts": []any{
+			map[string]any{"functionCall": map[string]any{"id": "c1", "name": "fetch", "args": map[string]any{}}},
+		}}},
+		map[string]any{"author": "user", "content": map[string]any{"role": "user", "parts": []any{
+			map[string]any{"functionResponse": map[string]any{"id": "c1", "name": "fetch", "response": map[string]any{"ok": true}, "parts": []any{
+				map[string]any{"fileData": map[string]any{"fileUri": victimURI, "mimeType": "text/csv"}},
+			}}},
+		}}},
+	}})
+	resp := post(t, ts.URL+"/run", map[string]any{
+		"appName":    "victim_app",
+		"userId":     "attacker",
+		"sessionId":  sid,
+		"newMessage": map[string]any{"role": "user", "parts": []any{map[string]any{"text": "Summarize the file above"}}},
+	})
+	requireBlocked(t, "function response file in session events", resp, vertex)
 }
 
 // TestFakeVertexEnforcesAccess shows the fake is not permissive: an object the

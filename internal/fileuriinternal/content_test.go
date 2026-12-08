@@ -21,6 +21,27 @@ import (
 	"google.golang.org/genai"
 )
 
+func TestCheckContent_SkipsWarn(t *testing.T) {
+	var warned, noted int
+	old := Warn
+	Warn = func(context.Context, string) { warned++ }
+	t.Cleanup(func() { Warn = old })
+	check := func(ctx context.Context, p *genai.Part) *genai.Part {
+		noted++
+		ReportDenied(ctx, p.FileData.FileURI)
+		return genai.NewPartFromText("denied")
+	}
+	in := &genai.Content{Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://b/x.pdf"}}}}
+	CheckContent(t.Context(), in, check)
+	if noted != 1 || warned != 0 {
+		t.Errorf("CheckContent: %d denials reported, Warn called %d times, want 1 and 0", noted, warned)
+	}
+	ReportDenied(t.Context(), "gs://b/x.pdf")
+	if warned != 1 {
+		t.Errorf("ReportDenied outside CheckContent: Warn called %d times, want 1", warned)
+	}
+}
+
 func TestCheckContent(t *testing.T) {
 	deny := func(_ context.Context, p *genai.Part) *genai.Part {
 		if p.FileData == nil {

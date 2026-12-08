@@ -242,7 +242,10 @@ type ServerConfig struct {
 	//
 	// When nil, every file URI is denied, unless the ADK_ALLOW_ALL_FILE_URIS
 	// environment variable is "1" or "true". Use [fileuri.AllowPrefixes]
-	// for a frontend that sends links to files every caller may read.
+	// for a frontend that sends links to files every caller may read. A denial
+	// still answers 200 and is not logged; it adds an event to the request's
+	// span only when HTTP tracing middleware started one, so the placeholder
+	// text stored in the session is often its only trace.
 	FileURIPolicy *fileuri.Policy
 
 	// BindHost is the address the caller will bind this server to.
