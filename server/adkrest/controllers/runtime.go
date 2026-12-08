@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -258,7 +260,9 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 	if err != nil {
 		return err
 	}
-	var events []models.Event
+	// Not `var events []models.Event`: a nil slice encodes as JSON null, and
+	// clients expect a list, empty for a run that produced no events.
+	events := []models.Event{}
 	for _, event := range sessionEvents {
 		events = append(events, models.FromSessionEvent(*event))
 	}
@@ -331,7 +335,7 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 
 	err = c.validateSessionExists(req.Context(), runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
 	if err != nil {
-		http.Error(rw, "failed to find the session: "+err.Error(), http.StatusNotFound)
+		http.Error(rw, "failed to find the session: "+err.Error(), statusOf(err))
 		return
 	}
 
@@ -421,14 +425,31 @@ func flashEvent(rc *http.ResponseController, rw http.ResponseWriter, data string
 	return nil
 }
 
+// validateSessionExists answers 404 before a run starts when the session is
+// missing.
 func (c *RuntimeAPIController) validateSessionExists(ctx context.Context, appName, userID, sessionID string) error {
+	// When AutoCreateSession is enabled, the runner is responsible for
+	// creating a missing session. Skip the existence check so the request
+	// can reach the runner, matching ADK-Python behavior.
+	if c.autoCreateSession {
+		return nil
+	}
+	// The runner reads the events when the run starts, so this read skips them.
 	_, err := c.sessionService.Get(ctx, &session.GetRequest{
-		AppName:   appName,
-		UserID:    userID,
-		SessionID: sessionID,
+		AppName:       appName,
+		UserID:        userID,
+		SessionID:     sessionID,
+		ExcludeEvents: true,
 	})
 	if err != nil {
-		return newStatusError(fmt.Errorf("failed to get session: %w", err), http.StatusNotFound)
+		// A session the service reports missing, or one the request does not
+		// fully name, is the client's 404. A service that failed to answer is
+		// the server's fault, as in writeSessionServiceError.
+		code := http.StatusInternalServerError
+		if errors.Is(err, session.ErrNotFound) || appName == "" || userID == "" || sessionID == "" {
+			code = http.StatusNotFound
+		}
+		return newStatusError(fmt.Errorf("failed to get session: %w", err), code)
 	}
 	return nil
 }
@@ -470,6 +491,11 @@ func decodeRequestBody(req *http.Request) (models.RunAgentRequest, error) {
 	if err := d.Decode(&runAgentRequest); err != nil {
 		return runAgentRequest, newStatusError(fmt.Errorf("failed to decode request: %w", err), http.StatusBadRequest)
 	}
+	// A null part carries no content, so it is dropped; adk-python rejects the
+	// request instead.
+	runAgentRequest.NewMessage.Parts = slices.DeleteFunc(runAgentRequest.NewMessage.Parts, func(p *genai.Part) bool {
+		return p == nil
+	})
 	return runAgentRequest, nil
 }
 
@@ -569,8 +595,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	}()
 	// Once the keepalive gives up, neither a reader blocked in Send nor the
 	// loop below waiting on the agent would see the socket close. Closing the
-	// session returns both, except on a sequentialagent root, whose Close
-	// waits on the mutex a blocked Send holds (issue #1749).
+	// session returns both.
 	defer context.AfterFunc(peerGone, func() { _ = liveSession.Close() })()
 
 	// Spawning goroutine for reading from the client over WebSocket and pushing it to Runner
@@ -747,7 +772,13 @@ const maxCloseReason = 123
 // because the reason must be valid UTF-8. gorilla refuses to send an over-long
 // control frame at all, so without this a long error reaches the browser as a
 // bare abnormal closure carrying no explanation.
+//
+// Bytes that are not valid UTF-8, such as an app name decoded from the query
+// string, are replaced first: a client fails the connection on a close reason
+// that is not valid UTF-8, and trimming alone would cut the reason off at the
+// first such byte.
 func truncateCloseReason(reason string) string {
+	reason = strings.ToValidUTF8(reason, "\uFFFD")
 	if len(reason) <= maxCloseReason {
 		return reason
 	}

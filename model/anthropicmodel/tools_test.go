@@ -1,0 +1,172 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package anthropicmodel
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+	"google.golang.org/genai"
+)
+
+// marshalToolInputSchema returns input_schema as it appears in the serialized
+// tool, so the tests also catch a copy of the schema that loses its order.
+func marshalToolInputSchema(t *testing.T, decl *genai.FunctionDeclaration) []byte {
+	t.Helper()
+	tool, err := convertFunctionDeclaration(decl)
+	if err != nil {
+		t.Fatalf("convertFunctionDeclaration(%q) error = %v", decl.Name, err)
+	}
+	data, err := json.Marshal(tool)
+	if err != nil {
+		t.Fatalf("json.Marshal(%q) error = %v", decl.Name, err)
+	}
+	var fields struct {
+		InputSchema json.RawMessage `json:"input_schema"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatalf("json.Unmarshal(%s) error = %v", data, err)
+	}
+	return fields.InputSchema
+}
+
+func topLevelKeys(t *testing.T, data []byte) []string {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if _, err := dec.Token(); err != nil {
+		t.Fatalf("decoding %s: %v", data, err)
+	}
+	var keys []string
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("decoding %s: %v", data, err)
+		}
+		keys = append(keys, tok.(string))
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			t.Fatalf("decoding %s: %v", data, err)
+		}
+	}
+	return keys
+}
+
+func TestBuildToolInputSchemaStableKeyOrder(t *testing.T) {
+	nested := map[string]any{"type": "object", "title": "N", "description": "n", "properties": map[string]any{"v": map[string]any{"type": "string"}}}
+	for _, decl := range []*genai.FunctionDeclaration{
+		{Name: "two_extras", ParametersJsonSchema: map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{"q": map[string]any{"type": "string"}},
+			"$schema":              "http://json-schema.org/draft-07/schema#",
+			"additionalProperties": false,
+		}},
+		{Name: "five_extras", ParametersJsonSchema: map[string]any{
+			"type":                 "object",
+			"properties":           map[string]any{"o": nested},
+			"required":             []any{"o"},
+			"$schema":              "http://json-schema.org/draft-07/schema#",
+			"additionalProperties": false,
+			"title":                "Five",
+			"description":          "Five extra keywords.",
+			"$defs":                map[string]any{"a": nested, "b": nested},
+		}},
+	} {
+		t.Run(decl.Name, func(t *testing.T) {
+			first := marshalToolInputSchema(t, decl)
+			for range 20 {
+				if got := marshalToolInputSchema(t, decl); !bytes.Equal(got, first) {
+					t.Fatalf("identical schema serialized differently:\n%s\n%s", first, got)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildToolInputSchemaContent(t *testing.T) {
+	props := map[string]any{"q": map[string]any{"type": "string"}}
+	for _, tc := range []struct {
+		name     string
+		schema   map[string]any
+		want     map[string]any
+		wantKeys []string // checked when set
+	}{
+		{
+			name:   "no_extras",
+			schema: map[string]any{"type": "object", "properties": props, "required": []any{"q"}},
+			want:   map[string]any{"type": "object", "properties": props, "required": []any{"q"}},
+		},
+		{
+			name:   "one_extra",
+			schema: map[string]any{"type": "object", "properties": props, "additionalProperties": false},
+			want:   map[string]any{"type": "object", "properties": props, "additionalProperties": false},
+		},
+		{
+			name: "three_extras",
+			schema: map[string]any{
+				"type": "object", "properties": props, "required": []any{"q"},
+				"title": "T", "$schema": "s", "$defs": map[string]any{"d": map[string]any{"type": "STRING", "title": "D"}},
+			},
+			want: map[string]any{
+				"type": "object", "properties": props, "required": []any{"q"},
+				"title": "T", "$schema": "s", "$defs": map[string]any{"d": map[string]any{"type": "string", "title": "D"}},
+			},
+			wantKeys: []string{"properties", "required", "type", "$defs", "$schema", "title"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := marshalToolInputSchema(t, &genai.FunctionDeclaration{Name: tc.name, ParametersJsonSchema: tc.schema})
+			var got map[string]any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("json.Unmarshal(%s) error = %v", data, err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("schema mismatch (-want +got):\n%s", diff)
+			}
+			if tc.wantKeys != nil {
+				if diff := cmp.Diff(tc.wantKeys, topLevelKeys(t, data)); diff != "" {
+					t.Errorf("key order mismatch (-want +got):\n%s", diff)
+				}
+			}
+		})
+	}
+
+	// The SDK rejects an empty key, and the sorted path must not hide that.
+	t.Run("empty_key", func(t *testing.T) {
+		decl := &genai.FunctionDeclaration{Name: "empty_key", ParametersJsonSchema: map[string]any{"type": "object", "": 1, "title": "t"}}
+		schema, err := buildToolInputSchema(decl)
+		if err != nil {
+			t.Fatalf("buildToolInputSchema() error = %v", err)
+		}
+		if data, err := schema.MarshalJSON(); err == nil {
+			t.Errorf("MarshalJSON() = %s, want an error", data)
+		}
+	})
+
+	for name, schema := range map[string]any{
+		"null_schema":   json.RawMessage(`null`),
+		"not_an_object": []any{1, 2},
+		"unmarshalable": map[string]any{"f": func() {}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &genai.GenerateContentConfig{Tools: []*genai.Tool{{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: name, ParametersJsonSchema: schema}}}}}
+			if _, _, err := buildToolsAndChoice(cfg, nil); !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("buildToolsAndChoice() error = %v, want %v", err, ErrInvalidConfig)
+			}
+		})
+	}
+}

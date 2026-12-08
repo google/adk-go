@@ -16,6 +16,8 @@
 package toolinternal
 
 import (
+	"errors"
+	"fmt"
 	"iter"
 
 	"google.golang.org/genai"
@@ -59,4 +61,60 @@ type ResponseDeferrer interface {
 // returning true, get their result surfaced as a visible text part.
 type SkipSummarizationResultDisplayer interface {
 	DisplayResultOnSkipSummarization() bool
+}
+
+// PanicError is a panic recovered from a tool's handler, or from a callback
+// that ran for a call of the tool. Its message includes the panic value and the
+// stack, so callbacks and plugins can record them, but the flow must not show
+// it to the model.
+type PanicError struct {
+	msg string
+	// redacted is msg without the panic value and the stack.
+	redacted string
+}
+
+// NewPanicError returns the error for the value a tool named toolName panicked
+// with, recovered at the stack given.
+func NewPanicError(toolName string, value any, stack []byte) *PanicError {
+	// Format the message now, so that every reader gets the same text even if
+	// value changes later.
+	return newPanicError(fmt.Sprintf("panic in tool %q", toolName), value, stack)
+}
+
+// NewCallbackPanicError returns the error for the value a callback panicked
+// with while it ran for a call of the tool named toolName, recovered at the
+// stack given. callback is the kind of callback, such as "BeforeTool".
+func NewCallbackPanicError(callback, toolName string, value any, stack []byte) *PanicError {
+	return newPanicError(fmt.Sprintf("panic in %s callback of tool %q", callback, toolName), value, stack)
+}
+
+func newPanicError(redacted string, value any, stack []byte) *PanicError {
+	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted}
+}
+
+func (e *PanicError) Error() string { return e.msg }
+
+// Redacted returns the error for the same panic with a message that carries
+// neither the panic value nor the stack, for an error that leaves the process,
+// such as a workflow run error. It is still a *PanicError, so ModelErrorText
+// still recognizes the panic.
+func (e *PanicError) Redacted() *PanicError {
+	return &PanicError{msg: e.redacted, redacted: e.redacted}
+}
+
+// ModelErrorText is the text a failed call of the tool named toolName may show
+// the model, and whether err turned out to be a recovered panic. A recovered
+// panic becomes a generic message, because its own text carries the panic
+// value and the goroutine stack; that holds however deeply it is wrapped,
+// since an error on its way out of a tool is wrapped more than once. Any other
+// error keeps its text, because returning an error is how a Go tool tells the
+// model what went wrong.
+//
+// Call this wherever a tool error becomes a function response. err must not be
+// nil.
+func ModelErrorText(toolName string, err error) (text string, panicked bool) {
+	if _, ok := errors.AsType[*PanicError](err); ok {
+		return fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName), true
+	}
+	return err.Error(), false
 }

@@ -31,13 +31,17 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
 )
 
 func newTestInvocationContext(t *testing.T, agentName string, events ...*session.Event) agent.InvocationContext {
+	return newTestInvocationContextWithContext(t, t.Context(), agentName, events...)
+}
+
+func newTestInvocationContextWithContext(t *testing.T, ctx context.Context, agentName string, events ...*session.Event) agent.InvocationContext {
 	t.Helper()
-	ctx := t.Context()
 	store := session.InMemoryService()
 	resp, err := store.Create(ctx, &session.CreateRequest{AppName: "test", UserID: "test-user"})
 	if err != nil {
@@ -50,16 +54,31 @@ func newTestInvocationContext(t *testing.T, agentName string, events ...*session
 			return nil
 		}
 	}
-	agent, err := agent.New(agent.Config{Name: agentName})
+	name := agentName
+	if name == "" {
+		name = "anonymous"
+	}
+	a, err := agent.New(agent.Config{Name: name})
 	if err != nil {
 		t.Errorf("agent.New() error = %v", err)
 		return nil
 	}
+	if agentName == "" {
+		a = anonymousAgent{a}
+	}
 	return icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
-		Agent:   agent,
+		Agent:   a,
 		Session: resp.Session,
 	})
 }
+
+// anonymousAgent reports an empty name. agent.New rejects one, but a wrapper
+// that embeds an agent and overrides Name can still run with it.
+type anonymousAgent struct {
+	agent.Agent
+}
+
+func (anonymousAgent) Name() string { return "" }
 
 func newEventFromParts(author string, parts ...*genai.Part) *session.Event {
 	var role genai.Role = genai.RoleModel
@@ -171,6 +190,60 @@ func TestGetUserFunctionCallAt(t *testing.T) {
 			}
 			if tc.success && got == nil {
 				t.Error("getUserFunctionCallAt() = nil, want non-nil")
+			}
+		})
+	}
+}
+
+func TestGetUserFunctionCallAtMixedResponseTasks(t *testing.T) {
+	const remoteName = "remote-agent"
+	remoteCall := func(id string, taskID a2a.TaskID) *session.Event {
+		event := newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id}})
+		event.CustomMetadata = adka2a.ToCustomMetadata(taskID, "remote-context")
+		return event
+	}
+	cachedCall := newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "reused"}})
+	cachedCall.CustomMetadata = map[string]any{plugininternal.BeforeRunReplyKey: true}
+	for _, tc := range []struct {
+		name       string
+		events     []*session.Event
+		wantTaskID string
+	}{
+		{
+			name: "first matching response keeps task priority",
+			events: []*session.Event{
+				remoteCall("first", "first-task"),
+				remoteCall("second", "second-task"),
+				newEventFromParts("user",
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "first"}},
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "second"}},
+				),
+			},
+			wantTaskID: "first-task",
+		},
+		{
+			name: "cached response does not hide later peer response",
+			events: []*session.Event{
+				remoteCall("reused", "completed-task"),
+				remoteCall("current", "current-task"),
+				cachedCall,
+				newEventFromParts("user",
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "reused"}},
+					&genai.Part{FunctionResponse: &genai.FunctionResponse{ID: "current"}},
+				),
+			},
+			wantTaskID: "current-task",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newTestInvocationContext(t, remoteName, tc.events...)
+			events := ctx.Session().Events()
+			got := getUserFunctionCallAt(events, events.Len()-1, remoteName, "")
+			if got == nil {
+				t.Fatal("getUserFunctionCallAt() = nil, want a peer response")
+			}
+			if got.taskID != a2a.TaskID(tc.wantTaskID) || got.contextID != "remote-context" {
+				t.Error("mixed responses selected the wrong remote task or context")
 			}
 		})
 	}
@@ -727,4 +800,46 @@ func TestConvertParts_NilPartSkipped(t *testing.T) {
 	if !strings.HasPrefix(parts[0].Text(), "Tool local_tool returned:") {
 		t.Fatalf("part text = %q, want rewritten tool text", parts[0].Text())
 	}
+}
+
+func TestNewMessage_UsesConfiguredUUIDProvider(t *testing.T) {
+	t.Run("standard path", func(t *testing.T) {
+		const customUUID = "00000000-0000-4000-8000-000000000001"
+		ctx := platform.WithUUIDProvider(t.Context(), func() string {
+			return customUUID
+		})
+		events := []*session.Event{
+			newEventFromParts("user", genai.NewPartFromText("hello")),
+		}
+		ictx := newTestInvocationContextWithContext(t, ctx, "remote-agent", events...)
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+		if msg.ID != customUUID {
+			t.Errorf("msg.ID = %q, want %q", msg.ID, customUUID)
+		}
+	})
+
+	t.Run("resume path", func(t *testing.T) {
+		const resumeUUID = "00000000-0000-4000-8000-000000000002"
+		ctx := platform.WithUUIDProvider(t.Context(), func() string {
+			return resumeUUID
+		})
+		remoteName := "remote-agent"
+		events := []*session.Event{
+			newEventFromParts(remoteName, &genai.Part{FunctionCall: &genai.FunctionCall{ID: "fc-remote", Name: "peer_tool"}}),
+			newEventFromParts("user", &genai.Part{FunctionResponse: &genai.FunctionResponse{
+				ID: "fc-remote", Name: "peer_tool", Response: map[string]any{"ok": true},
+			}}),
+		}
+		ictx := newTestInvocationContextWithContext(t, ctx, remoteName, events...)
+		msg, err := newMessage(ictx, A2AConfig{})
+		if err != nil {
+			t.Fatalf("newMessage() error = %v", err)
+		}
+		if msg.ID != resumeUUID {
+			t.Errorf("msg.ID = %q, want %q", msg.ID, resumeUUID)
+		}
+	})
 }

@@ -16,14 +16,18 @@ package workflow
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
+	"runtime/debug"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/google/uuid"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 )
@@ -115,13 +119,57 @@ func (n *ToolNode) runTool(toolCtx agent.Context, input any) (any, error) {
 		return nil, fmt.Errorf("converting input for tool %q: %w", n.tool.Name(), err)
 	}
 
-	output, err := runnable.Run(toolCtx, toolInput)
+	output, err := n.runRecovered(runnable, toolCtx, toolInput)
 	if err != nil {
+		if panicErr, ok := errors.AsType[*toolinternal.PanicError](err); ok {
+			// A recovered panic's text carries the panic value and the
+			// goroutine stack, and a workflow run error can reach REST
+			// clients and models. Surface a generic failure, as a function
+			// response would, and record the panic on a node_panic span of
+			// its own: the span on toolCtx is the node's invoke_node span,
+			// which the runner already marks failed with the returned error,
+			// or, for an EmitsOwnSpan node, an enclosing span the attempt
+			// does not own or a no-op.
+			runErr := &toolPanicError{toolName: n.tool.Name(), panicErr: panicErr.Redacted()}
+			telemetry.RecordPanicSpan(toolCtx, runErr, err)
+			return nil, runErr
+		}
 		return nil, fmt.Errorf("tool %q execution failed: %w", n.tool.Name(), err)
 	}
 
 	return output, nil
 }
+
+// runRecovered runs the tool and turns a panic in it into the
+// *toolinternal.PanicError a panicking function tool returns, as
+// Flow.callTool does, so that the panic fails the node instead of escaping
+// to a runner that drops the PanicError from the error (the scheduler) or
+// does not recover it at all (the dynamic scheduler, the parallel worker).
+func (n *ToolNode) runRecovered(runnable runnableTool, toolCtx agent.Context, toolInput any) (output map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			output, err = nil, toolinternal.NewPanicError(n.tool.Name(), r, debug.Stack())
+		}
+	}()
+	return runnable.Run(toolCtx, toolInput)
+}
+
+// toolPanicError reports a recovered tool panic with a generic message. It
+// unwraps to a redacted *toolinternal.PanicError, so a caller that turns the
+// error into a function response (toolinternal.ModelErrorText) recognizes the
+// panic however deeply the workflow error is wrapped, while no error in the
+// chain that reaches run errors, loggers and models carries the panic value or
+// the stack.
+type toolPanicError struct {
+	toolName string
+	panicErr *toolinternal.PanicError
+}
+
+func (e *toolPanicError) Error() string {
+	return fmt.Sprintf("tool %q execution failed with an internal error", e.toolName)
+}
+
+func (e *toolPanicError) Unwrap() error { return e.panicErr }
 
 // ValidateOutput validates the tool output against the node's output
 // schema, adding a FunctionTool-specific fallback on top of the default
@@ -159,7 +207,7 @@ func (n *ToolNode) ValidateOutput(out any) (any, error) {
 func (n *ToolNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		eventActions := &session.EventActions{StateDelta: make(map[string]any), ArtifactDelta: make(map[string]int64)}
-		toolCtx := agent.NewToolContext(ctx, uuid.NewString(), eventActions, nil)
+		toolCtx := agent.NewToolContext(ctx, platform.NewUUID(ctx), eventActions, nil)
 
 		toolOutput, err := n.runTool(toolCtx, input)
 		if err != nil {

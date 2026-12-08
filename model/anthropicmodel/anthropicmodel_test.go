@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,6 +47,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/httprr"
 	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/internal/version/versiontest"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/anthropicmodel"
 	"google.golang.org/adk/v2/session"
@@ -707,7 +709,6 @@ func TestNewModel_AnthropicCredentialsAndConfig(t *testing.T) {
 	})
 
 	t.Run("invalid_client_configs", func(t *testing.T) {
-		negOne := -1
 		cases := []struct {
 			name      string
 			modelName string
@@ -741,7 +742,7 @@ func TestNewModel_AnthropicCredentialsAndConfig(t *testing.T) {
 			{
 				name:      "negative_max_retries",
 				modelName: "claude-sonnet-4-5-20250929",
-				cfg:       anthropicmodel.ClientConfig{APIKey: "k", MaxRetries: &negOne},
+				cfg:       anthropicmodel.ClientConfig{APIKey: "k", MaxRetries: new(-1)},
 			},
 			{
 				name:      "invalid_effort",
@@ -855,7 +856,7 @@ func TestNewModel_AnthropicCredentialsAndConfig(t *testing.T) {
 			if hcVal.IsNil() {
 				t.Fatal("RequestConfig.HTTPClient is nil after applying client options")
 			}
-			hc, ok := hcVal.Interface().(*http.Client)
+			hc, ok := reflect.TypeAssert[*http.Client](hcVal)
 			if !ok || hc == nil {
 				t.Fatalf("RequestConfig.HTTPClient = %T, want non-nil *http.Client", hcVal.Interface())
 			}
@@ -1448,8 +1449,6 @@ func TestToolsAndToolConfig(t *testing.T) {
 	})
 
 	t.Run("rejected_tools_and_tool_configs", func(t *testing.T) {
-		streamArgs := true
-		budget := int32(1024)
 		cases := []struct {
 			name    string
 			cfg     *genai.GenerateContentConfig
@@ -1534,7 +1533,7 @@ func TestToolsAndToolConfig(t *testing.T) {
 				cfg: &genai.GenerateContentConfig{
 					Tools: weatherTools,
 					ToolConfig: &genai.ToolConfig{
-						IncludeServerSideToolInvocations: &streamArgs,
+						IncludeServerSideToolInvocations: new(true),
 					},
 				},
 				wantSub: "IncludeServerSideToolInvocations",
@@ -1575,7 +1574,7 @@ func TestToolsAndToolConfig(t *testing.T) {
 				name: "any_with_thinking_enabled",
 				cfg: &genai.GenerateContentConfig{
 					Tools:          weatherTools,
-					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &budget},
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: new(int32(1024))},
 					ToolConfig: &genai.ToolConfig{
 						FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny},
 					},
@@ -1601,7 +1600,7 @@ func TestToolsAndToolConfig(t *testing.T) {
 					Tools: weatherTools,
 					ToolConfig: &genai.ToolConfig{
 						FunctionCallingConfig: &genai.FunctionCallingConfig{
-							StreamFunctionCallArguments: &streamArgs,
+							StreamFunctionCallArguments: new(true),
 						},
 					},
 				},
@@ -1910,6 +1909,21 @@ func TestMultimodalSupport(t *testing.T) {
 	})
 }
 
+// roundTripPart marshals a part to JSON and back, the way session storage
+// persists parts between turns.
+func roundTripPart(t *testing.T, part *genai.Part) *genai.Part {
+	t.Helper()
+	data, err := json.Marshal(part)
+	if err != nil {
+		t.Fatalf("marshal part: %v", err)
+	}
+	out := &genai.Part{}
+	if err := json.Unmarshal(data, out); err != nil {
+		t.Fatalf("unmarshal part: %v", err)
+	}
+	return out
+}
+
 func TestExtendedThinkingAndEffort(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2122,6 +2136,395 @@ func TestExtendedThinkingAndEffort(t *testing.T) {
 	})
 }
 
+// TestEmptyThinkingBlockRoundTrip covers issue #2463: a thinking block with
+// empty text and only a signature must replay as a thinking block, not as
+// redacted_thinking, while a genuine redacted_thinking block — and a signed
+// empty-text thought part carrying no recorded provenance — still replay as
+// redacted_thinking.
+func TestEmptyThinkingBlockRoundTrip(t *testing.T) {
+	var bodies []map[string]any
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(data, &body)
+		bodies = append(bodies, body)
+		calls++
+
+		if isStream, _ := body["stream"].(bool); isStream {
+			// Streamed turn: a thinking block with empty text and only a
+			// signature, followed by a tool call — the shape Claude models
+			// stream by default when no thinking parameter is set.
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			events := []string{
+				`event: message_start` + "\n" + `data: {"type":"message_start","message":{"id":"msg_e1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[],"usage":{"input_tokens":1,"output_tokens":1}}}` + "\n\n",
+				`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}` + "\n\n",
+				`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_empty_thinking"}}` + "\n\n",
+				`event: content_block_stop` + "\n" + `data: {"type":"content_block_stop","index":0}` + "\n\n",
+				`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_01","name":"search_docs","input":{}}}` + "\n\n",
+				`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}}` + "\n\n",
+				`event: content_block_stop` + "\n" + `data: {"type":"content_block_stop","index":1}` + "\n\n",
+				`event: message_delta` + "\n" + `data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}` + "\n\n",
+				`event: message_stop` + "\n" + `data: {"type":"message_stop"}` + "\n\n",
+			}
+			for _, ev := range events {
+				_, _ = io.WriteString(w, ev)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if calls == 3 {
+			// Non-streamed turn holding an empty-text thinking block and a
+			// genuine redacted_thinking block side by side.
+			_, _ = io.WriteString(w, `{"id":"msg_e3","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"","signature":"sig_ns_empty"},{"type":"redacted_thinking","data":"enc_ns_redacted"},{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":3}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"msg_e2","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	generate := func(req *model.LLMRequest, stream bool) *model.LLMResponse {
+		t.Helper()
+		var final *model.LLMResponse
+		for resp, err := range m.GenerateContent(t.Context(), req, stream) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+			if !resp.Partial {
+				final = resp
+			}
+		}
+		if final == nil {
+			t.Fatal("GenerateContent() returned no final response")
+		}
+		return final
+	}
+
+	assistantBlocks := func(body map[string]any) []map[string]any {
+		t.Helper()
+		msgs, _ := body["messages"].([]any)
+		for _, raw := range msgs {
+			msg, _ := raw.(map[string]any)
+			if msg["role"] != "assistant" {
+				continue
+			}
+			content, _ := msg["content"].([]any)
+			blocks := make([]map[string]any, 0, len(content))
+			for _, c := range content {
+				if b, ok := c.(map[string]any); ok {
+					blocks = append(blocks, b)
+				}
+			}
+			return blocks
+		}
+		t.Fatal("no assistant message in request body")
+		return nil
+	}
+
+	// Streamed turn (call 1), then its replay in a tool loop (call 2). The
+	// replayed history also carries a hand-built signed thought part with no
+	// recorded provenance, which must keep the historical redacted_thinking
+	// replay.
+	resp1 := generate(&model.LLMRequest{Contents: genai.Text("go")}, true)
+	if len(resp1.Content.Parts) != 2 {
+		t.Fatalf("streamed parts = %+v, want 2 parts (thinking, tool_use)", resp1.Content.Parts)
+	}
+	if p := resp1.Content.Parts[0]; !p.Thought || p.Text != "" || string(p.ThoughtSignature) != "sig_empty_thinking" {
+		t.Errorf("streamed part[0] = %+v, want empty-text thought part signed sig_empty_thinking", p)
+	}
+	legacyPart := &genai.Part{Thought: true, ThoughtSignature: []byte("legacy_sig")}
+	// The streamed thinking part goes through a JSON round-trip first, the
+	// way session storage persists and reloads it between turns; the
+	// recorded provenance has to survive that for the replay to work.
+	generate(&model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("go", genai.RoleUser),
+		{Role: genai.RoleModel, Parts: []*genai.Part{roundTripPart(t, resp1.Content.Parts[0]), legacyPart, resp1.Content.Parts[1]}},
+		{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_01", Name: "search_docs", Response: map[string]any{"r": "ok"}}}}},
+	}}, false)
+
+	blocks := assistantBlocks(bodies[1])
+	if len(blocks) != 3 {
+		t.Fatalf("replayed assistant blocks = %d (%+v), want 3 (thinking, redacted_thinking, tool_use)", len(blocks), blocks)
+	}
+	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "" || blocks[0]["signature"] != "sig_empty_thinking" {
+		t.Errorf("replayed block[0] = %+v, want thinking block with empty text and signature sig_empty_thinking", blocks[0])
+	}
+	if blocks[1]["type"] != "redacted_thinking" || blocks[1]["data"] != "legacy_sig" {
+		t.Errorf("replayed block[1] = %+v, want redacted_thinking block with data legacy_sig", blocks[1])
+	}
+	if blocks[2]["type"] != "tool_use" {
+		t.Errorf("replayed block[2] = %+v, want tool_use block", blocks[2])
+	}
+
+	// Non-streamed turn (call 3), then its replay (call 4): the empty-text
+	// thinking block replays as thinking, the genuine redacted_thinking
+	// block still replays as redacted_thinking.
+	resp2 := generate(&model.LLMRequest{Contents: genai.Text("again")}, false)
+	if len(resp2.Content.Parts) != 3 {
+		t.Fatalf("non-streamed parts = %+v, want 3 parts (thinking, redacted_thinking, text)", resp2.Content.Parts)
+	}
+	if p := resp2.Content.Parts[0]; !p.Thought || p.Text != "" || string(p.ThoughtSignature) != "sig_ns_empty" {
+		t.Errorf("non-streamed part[0] = %+v, want empty-text thought part signed sig_ns_empty", p)
+	}
+	if p := resp2.Content.Parts[1]; !p.Thought || string(p.ThoughtSignature) != "enc_ns_redacted" {
+		t.Errorf("non-streamed part[1] = %+v, want redacted thought part with data enc_ns_redacted", p)
+	}
+	// Reload the non-streamed parts through JSON too, as a stored session
+	// would, before replaying them.
+	reloaded := &genai.Content{Role: resp2.Content.Role}
+	for _, part := range resp2.Content.Parts {
+		reloaded.Parts = append(reloaded.Parts, roundTripPart(t, part))
+	}
+	generate(&model.LLMRequest{Contents: []*genai.Content{
+		genai.NewContentFromText("again", genai.RoleUser),
+		reloaded,
+		genai.NewContentFromText("next", genai.RoleUser),
+	}}, false)
+
+	blocks = assistantBlocks(bodies[3])
+	if len(blocks) != 3 {
+		t.Fatalf("replayed assistant blocks = %d (%+v), want 3 (thinking, redacted_thinking, text)", len(blocks), blocks)
+	}
+	if blocks[0]["type"] != "thinking" || blocks[0]["thinking"] != "" || blocks[0]["signature"] != "sig_ns_empty" {
+		t.Errorf("replayed block[0] = %+v, want thinking block with empty text and signature sig_ns_empty", blocks[0])
+	}
+	if blocks[1]["type"] != "redacted_thinking" || blocks[1]["data"] != "enc_ns_redacted" {
+		t.Errorf("replayed block[1] = %+v, want redacted_thinking block with data enc_ns_redacted", blocks[1])
+	}
+	if blocks[2]["type"] != "text" || blocks[2]["text"] != "done" {
+		t.Errorf("replayed block[2] = %+v, want text block \"done\"", blocks[2])
+	}
+}
+
+func TestMergedAssistantTurnsKeepLatestThinkingOnly(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_merge","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-5-5", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	t.Run("redacted_thought_only_turns", func(t *testing.T) {
+		// Two adjacent model turns both carry thinking (retry of a thought-only
+		// MAX_TOKENS turn). Merging must keep only the latest response's thinking.
+		req := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Describe the printing press", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_first_response")},
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "", ThoughtSignature: []byte("sig_second_response")},
+					},
+				},
+				genai.NewContentFromText("continue", genai.RoleUser),
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req, false) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs, _ := lastBody["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("messages len = %d, want 3 (user + merged assistant + user)", len(msgs))
+		}
+		assistant, _ := msgs[1].(map[string]any)
+		if assistant["role"] != "assistant" {
+			t.Fatalf("messages[1].role = %v, want assistant", assistant["role"])
+		}
+		content, _ := assistant["content"].([]any)
+		var thinkingCount int
+		var thinkingData []string
+		for _, block := range content {
+			b, _ := block.(map[string]any)
+			switch b["type"] {
+			case "thinking", "redacted_thinking":
+				thinkingCount++
+				if d, ok := b["data"].(string); ok {
+					thinkingData = append(thinkingData, d)
+				}
+				if s, ok := b["signature"].(string); ok {
+					thinkingData = append(thinkingData, s)
+				}
+			}
+		}
+		if thinkingCount != 1 {
+			t.Fatalf("thinking blocks in merged assistant = %d, want 1 from the latest turn", thinkingCount)
+		}
+		joined := strings.Join(thinkingData, ",")
+		if !strings.Contains(joined, "sig_second_response") {
+			t.Error("merged thinking is missing the second response signature")
+		}
+		if strings.Contains(joined, "sig_first_response") {
+			t.Error("merged thinking still contains the first response signature")
+		}
+	})
+
+	for _, tt := range []struct {
+		name  string
+		texts []string
+	}{
+		{"tool_only_after_one_thinking_turn", []string{"first"}},
+		{"tool_only_after_two_thinking_turns", []string{"first", "second"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			contents := []*genai.Content{genai.NewContentFromText("Compute 6*7", genai.RoleUser)}
+			for _, text := range tt.texts {
+				contents = append(contents, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Thought: true, Text: text, ThoughtSignature: []byte("sig_" + text)},
+					genai.NewPartFromText(text),
+				}})
+			}
+			contents = append(contents,
+				&genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+				}},
+				&genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+					{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+				}},
+			)
+			req := &model.LLMRequest{
+				Contents: contents,
+				Config: &genai.GenerateContentConfig{
+					ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: new(int32(1024))},
+				},
+			}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			msgs, _ := lastBody["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("got %d messages, want 3", len(msgs))
+			}
+			assistant, _ := msgs[1].(map[string]any)
+			blocks, _ := assistant["content"].([]any)
+			if len(blocks) != len(tt.texts)+2 {
+				t.Fatalf("got %d blocks, want thinking, %d text blocks, and tool_use", len(blocks), len(tt.texts))
+			}
+			thought, _ := blocks[0].(map[string]any)
+			latest := tt.texts[len(tt.texts)-1]
+			if thought["type"] != "thinking" || thought["signature"] != "sig_"+latest || thought["thinking"] != latest {
+				t.Error("first block did not retain the latest signed thought")
+			}
+			for i, text := range tt.texts {
+				block, _ := blocks[i+1].(map[string]any)
+				if block["type"] != "text" || block["text"] != text {
+					t.Errorf("text from turn %d is missing or out of order", i+1)
+				}
+			}
+			call, _ := blocks[len(blocks)-1].(map[string]any)
+			if call["type"] != "tool_use" || call["id"] != "toolu_calc" {
+				t.Error("last block did not retain the tool call")
+			}
+		})
+	}
+
+	t.Run("signed_thinking_with_text_and_tool_use", func(t *testing.T) {
+		// Second case: earlier turn has signed thinking with text plus a text part;
+		// later turn has signed thinking plus a function call. Merging must keep
+		// only the later thinking, preserve the earlier text, then the tool_use.
+		req2 := &model.LLMRequest{
+			Contents: []*genai.Content{
+				genai.NewContentFromText("Compute 6*7", genai.RoleUser),
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "I should use the calc tool.", ThoughtSignature: []byte("sig_earlier_thought")},
+						genai.NewPartFromText("Calling calc."),
+					},
+				},
+				{
+					Role: genai.RoleModel,
+					Parts: []*genai.Part{
+						{Thought: true, Text: "Now invoke calc with expr.", ThoughtSignature: []byte("sig_later_thought")},
+						{FunctionCall: &genai.FunctionCall{ID: "toolu_calc", Name: "calc", Args: map[string]any{"expr": "6*7"}}},
+					},
+				},
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{FunctionResponse: &genai.FunctionResponse{ID: "toolu_calc", Name: "calc", Response: map[string]any{"result": 42}}},
+					},
+				},
+			},
+		}
+		for _, err := range m.GenerateContent(t.Context(), req2, false) {
+			if err != nil {
+				t.Fatalf("second case GenerateContent() error = %v", err)
+			}
+		}
+
+		msgs2, _ := lastBody["messages"].([]any)
+		if len(msgs2) != 3 {
+			t.Fatalf("second case messages len = %d, want 3 (user + merged assistant + tool_result user)", len(msgs2))
+		}
+		asst2, _ := msgs2[1].(map[string]any)
+		content2, _ := asst2["content"].([]any)
+		if len(content2) != 3 {
+			t.Fatalf("merged blocks = %d, want 3 [thinking, text, tool_use]", len(content2))
+		}
+		b0, _ := content2[0].(map[string]any)
+		b1, _ := content2[1].(map[string]any)
+		b2, _ := content2[2].(map[string]any)
+		if b0["type"] != "thinking" || b0["signature"] != "sig_later_thought" {
+			t.Error("first block is missing the later turn's signed thought")
+		}
+		if b0["thinking"] != "Now invoke calc with expr." {
+			t.Error("first block is missing the later turn's thought text")
+		}
+		if b1["type"] != "text" || b1["text"] != "Calling calc." {
+			t.Error("second block is missing the earlier turn's text")
+		}
+		if b2["type"] != "tool_use" || b2["name"] != "calc" {
+			t.Error("third block is missing the tool call")
+		}
+		// Ensure earlier thinking signature did not survive.
+		for _, block := range content2 {
+			b, _ := block.(map[string]any)
+			if b["type"] == "thinking" || b["type"] == "redacted_thinking" {
+				sig, _ := b["signature"].(string)
+				data, _ := b["data"].(string)
+				if strings.Contains(sig+data, "sig_earlier_thought") {
+					t.Error("merged content still contains the earlier turn's signature")
+				}
+			}
+		}
+	})
+}
+
 func TestPromptCaching(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -2273,6 +2676,93 @@ func TestFinishReasonAndErrorClassification(t *testing.T) {
 					t.Errorf("CustomMetadata[%q] = %q, want %q", anthropicmodel.StopReasonMetadataKey, gotMeta, tc.wantMeta)
 				}
 			})
+		}
+	})
+
+	t.Run("content_less_turn_error_code", func(t *testing.T) {
+		const (
+			thinking = `{"type":"thinking","thinking":"I should not answer this.","signature":"sig"}`
+			toolUse  = `{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}`
+		)
+		cases := []struct {
+			name       string
+			stopReason string // "" is sent as null
+			blocks     []string
+			wantCode   string
+		}{
+			{name: "refusal_without_content", stopReason: "refusal", wantCode: "SAFETY"},
+			{name: "max_tokens_without_content", stopReason: "max_tokens", wantCode: "MAX_TOKENS"},
+			{name: "context_window_without_content", stopReason: "model_context_window_exceeded", wantCode: "MAX_TOKENS"},
+			{name: "unknown_reason_without_content", stopReason: "future_unknown_reason", wantCode: "OTHER"},
+			{name: "refusal_with_only_thinking", stopReason: "refusal", blocks: []string{thinking}, wantCode: "SAFETY"},
+			{name: "refusal_with_only_empty_text", stopReason: "refusal", blocks: []string{`{"type":"text","text":""}`}, wantCode: "SAFETY"},
+			{name: "max_tokens_with_only_truncated_tool_use", stopReason: "max_tokens", blocks: []string{toolUse}, wantCode: "MAX_TOKENS"},
+			{name: "refusal_with_text", stopReason: "refusal", blocks: []string{thinking, `{"type":"text","text":"I can't help with that."}`}},
+			{name: "unknown_reason_with_tool_use", stopReason: "future_unknown_reason", blocks: []string{toolUse}},
+			{name: "end_turn_without_content", stopReason: "end_turn"},
+			{name: "pause_turn_without_content", stopReason: "pause_turn"},
+			{name: "no_stop_reason_without_content", stopReason: ""},
+		}
+
+		for _, tc := range cases {
+			for _, stream := range []bool{false, true} {
+				name := tc.name
+				if stream {
+					name += "/stream"
+				}
+				t.Run(name, func(t *testing.T) {
+					stopReason := "null"
+					if tc.stopReason != "" {
+						stopReason = strconv.Quote(tc.stopReason)
+					}
+					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if !stream {
+							w.Header().Set("Content-Type", "application/json")
+							_, _ = fmt.Fprintf(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":%s,"content":[%s],"usage":{"input_tokens":5,"output_tokens":2}}`, stopReason, strings.Join(tc.blocks, ","))
+							return
+						}
+						w.Header().Set("Content-Type", "text/event-stream")
+						_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5-20250929\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n")
+						for i, block := range tc.blocks {
+							_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":%d,\"content_block\":%s}\n\n", i, block)
+							_, _ = fmt.Fprintf(w, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":%d}\n\n", i)
+						}
+						_, _ = fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%s},\"usage\":{\"output_tokens\":2}}\n\n", stopReason)
+						_, _ = io.WriteString(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+					}))
+					defer srv.Close()
+
+					m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+						APIKey:  "test-key",
+						BaseURL: srv.URL,
+					})
+					if err != nil {
+						t.Fatalf("NewModel() error = %v", err)
+					}
+					var got *model.LLMResponse
+					for resp, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Contents: genai.Text("hi")}, stream) {
+						if err != nil {
+							t.Fatalf("GenerateContent() error = %v", err)
+						}
+						got = resp
+					}
+					if got.Partial {
+						t.Fatal("last response is partial, want the final aggregated response")
+					}
+					if got.ErrorCode != tc.wantCode {
+						t.Errorf("ErrorCode = %q, want %q", got.ErrorCode, tc.wantCode)
+					}
+					if tc.wantCode == "" {
+						if got.ErrorMessage != "" {
+							t.Errorf("ErrorMessage = %q, want empty", got.ErrorMessage)
+						}
+						return
+					}
+					if !strings.Contains(got.ErrorMessage, strconv.Quote(tc.stopReason)) {
+						t.Errorf("ErrorMessage = %q, want it to name stop_reason %q", got.ErrorMessage, tc.stopReason)
+					}
+				})
+			}
 		}
 	})
 
@@ -2628,6 +3118,16 @@ func TestGenerateContentConfigValidation(t *testing.T) {
 			cfg:       &genai.GenerateContentConfig{ContinuationToken: []byte("tok")},
 			wantField: "ContinuationToken",
 		},
+		{
+			name:      "generation_output_config",
+			cfg:       &genai.GenerateContentConfig{GenerationOutputConfig: &genai.GenerationOutputConfig{}},
+			wantField: "GenerationOutputConfig",
+		},
+		{
+			name:      "store",
+			cfg:       &genai.GenerateContentConfig{Store: &boolTrue},
+			wantField: "Store",
+		},
 	}
 
 	for _, tc := range rejectedCases {
@@ -2664,6 +3164,75 @@ func TestGenerateContentConfigValidation(t *testing.T) {
 	})
 }
 
+// TestOpenAIAndAnthropic_IgnoreADKAgentNameLabelOnly checks that the
+// adk_agent_name label the flow adds to every request is accepted and never
+// sent, while a label the caller set is still refused before any request
+// leaves.
+func TestOpenAIAndAnthropic_IgnoreADKAgentNameLabelOnly(t *testing.T) {
+	tests := []struct {
+		name    string
+		labels  map[string]string
+		wantErr bool
+	}{
+		{name: "adk_label_only", labels: map[string]string{"adk_agent_name": "my_agent"}},
+		{name: "adk_and_user_label", labels: map[string]string{"adk_agent_name": "my_agent", "env": "prod"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requestBody []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var err error
+				if requestBody, err = io.ReadAll(r.Body); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_labels","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":3,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{
+				Contents: genai.Text("hi"),
+				Config:   &genai.GenerateContentConfig{Labels: tt.labels},
+			}
+			var gotErr error
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+			if tt.wantErr {
+				if !errors.Is(gotErr, anthropicmodel.ErrInvalidConfig) {
+					t.Errorf("GenerateContent() error = %v, want ErrInvalidConfig", gotErr)
+				}
+				if requestBody != nil {
+					t.Error("a request reached the server, want it refused before sending")
+				}
+				return
+			}
+			if gotErr != nil {
+				t.Fatalf("GenerateContent() error = %v", gotErr)
+			}
+			if requestBody == nil {
+				t.Fatal("no request reached the server")
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(requestBody, &payload); err != nil {
+				t.Fatalf("json.Unmarshal(request body) error = %v", err)
+			}
+			if v, ok := payload["labels"]; ok {
+				t.Errorf("request body carries labels %v, want none", v)
+			}
+		})
+	}
+}
+
 func TestConcurrencyAndNonMutation(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -2680,7 +3249,6 @@ func TestConcurrencyAndNonMutation(t *testing.T) {
 		t.Fatalf("NewModel() error = %v", err)
 	}
 
-	temp := float32(0.2)
 	sharedReq := &model.LLMRequest{
 		Model: "claude-sonnet-4-5-20250929",
 		Contents: []*genai.Content{
@@ -2700,7 +3268,7 @@ func TestConcurrencyAndNonMutation(t *testing.T) {
 		},
 		Config: &genai.GenerateContentConfig{
 			SystemInstruction: genai.NewContentFromText("Be helpful.", genai.RoleUser),
-			Temperature:       &temp,
+			Temperature:       new(float32(0.2)),
 			StopSequences:     []string{"STOP"},
 			Tools: []*genai.Tool{
 				{
@@ -2729,15 +3297,13 @@ func TestConcurrencyAndNonMutation(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for _, err := range m.GenerateContent(t.Context(), sharedReq, false) {
 				if err != nil {
-					errs <- fmt.Errorf("worker %d: %w", idx, err)
+					errs <- fmt.Errorf("worker %d: %w", i, err)
 				}
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errs)
@@ -3448,6 +4014,196 @@ func TestFunctionResponseStructSerializationAndEmptyResult(t *testing.T) {
 	}
 }
 
+func TestFunctionResponseIsError(t *testing.T) {
+	cases := []struct {
+		name     string
+		response map[string]any
+		want     bool
+	}{
+		{name: "flow_error_message", response: map[string]any{"error": "Error in tool \"get_weather\": upstream timeout"}, want: true},
+		{name: "mcp_isError", response: map[string]any{"isError": true, "content": []any{}}, want: true},
+		{name: "mcp_is_error", response: map[string]any{"is_error": true}, want: true},
+		{name: "mcp_is_error_number", response: map[string]any{"is_error": 1}, want: false},
+		{name: "mcp_is_error_zero", response: map[string]any{"is_error": 0, "transaction_id": "tx_42"}, want: false},
+		{name: "mcp_is_error_string", response: map[string]any{"is_error": "false"}, want: false},
+		{name: "mcp_is_error_empty_list", response: map[string]any{"is_error": []any{}}, want: false},
+		{name: "mcp_isError_empty_map", response: map[string]any{"isError": map[string]any{}}, want: false},
+		{name: "measurement_error_number", response: map[string]any{"estimate": 42, "error": 0.125}, want: false},
+		{name: "measurement_error_string", response: map[string]any{"estimate": 42, "error": "+/-0.1"}, want: false},
+		{name: "error_number_alone", response: map[string]any{"error": 0.125}, want: false},
+		{name: "error_object", response: map[string]any{"error": map[string]any{"code": 500}}, want: false},
+		{name: "error_true", response: map[string]any{"error": true}, want: false},
+		{name: "error_empty_string", response: map[string]any{"error": ""}, want: false},
+		{name: "result", response: map[string]any{"result": "sunny"}, want: false},
+		{name: "empty_response", response: map[string]any{}, want: false},
+		{name: "error_nil", response: map[string]any{"error": nil, "result": "sunny"}, want: false},
+		{name: "mcp_isError_false", response: map[string]any{"isError": false, "content": []any{}}, want: false},
+		{name: "mcp_is_error_empty_string", response: map[string]any{"is_error": ""}, want: false},
+	}
+
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		body = nil
+		_ = json.Unmarshal(data, &body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+		APIKey:  "test-key",
+		BaseURL: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	// One call and one response per case, so a single request carries them all.
+	calls := &genai.Content{Role: genai.RoleModel}
+	responses := &genai.Content{Role: genai.RoleUser}
+	for i, tc := range cases {
+		id := fmt.Sprintf("toolu_%d", i)
+		calls.Parts = append(calls.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "get_weather"}})
+		responses.Parts = append(responses.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "get_weather", Response: tc.response}})
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("weather?", genai.RoleUser), calls, responses}}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+
+	msgs, _ := body["messages"].([]any)
+	blocks, _ := msgs[len(msgs)-1].(map[string]any)["content"].([]any)
+	if len(blocks) != len(cases) {
+		t.Fatalf("len(tool_result blocks) = %d, want %d", len(blocks), len(cases))
+	}
+	for i, tc := range cases {
+		block, _ := blocks[i].(map[string]any)
+		if got := block["is_error"]; got != tc.want {
+			t.Errorf("%s: tool_result is_error = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The Messages API rejects a tool_result with is_error set unless its content is
+// non-empty text, and the rejected result would stay in the session history.
+func TestFunctionResponseIsErrorContent(t *testing.T) {
+	image := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "image/png", Data: []byte("png")}}}
+	unsupported := []*genai.FunctionResponsePart{{InlineData: &genai.FunctionResponseBlob{MIMEType: "audio/mpeg", Data: []byte("mp3")}}}
+	emptyText := map[string]any{"type": "text", "text": ""}
+	cases := []struct {
+		name      string
+		response  map[string]any
+		parts     []*genai.FunctionResponsePart
+		wantError bool
+		wantTypes []string
+		wantText  string // text of the first content block
+	}{
+		{
+			name:      "empty_text_block",
+			response:  map[string]any{"isError": true, "content": []any{emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "nil_content_item",
+			response:  map[string]any{"is_error": true, "content": []any{nil}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[null],"is_error":true}`,
+		},
+		{
+			name:      "only_newlines",
+			response:  map[string]any{"isError": true, "content": []any{emptyText, emptyText}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"content":[{"text":"","type":"text"},{"text":"","type":"text"}],"isError":true}`,
+		},
+		{
+			name:      "error_text_kept",
+			response:  map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "disk full"}}},
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  "disk full",
+		},
+		{
+			name:      "error_with_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     image,
+			wantError: false,
+			wantTypes: []string{"text", "image"},
+			wantText:  `{"error":"boom"}`,
+		},
+		{
+			name:      "error_with_skipped_media",
+			response:  map[string]any{"error": "boom"},
+			parts:     unsupported,
+			wantError: true,
+			wantTypes: []string{"text"},
+			wantText:  `{"error":"boom"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body map[string]any
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_err","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{Contents: []*genai.Content{
+				genai.NewContentFromText("go", genai.RoleUser),
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "toolu_1", Name: "run"}}}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_1", Name: "run", Response: tc.response, Parts: tc.parts}}}},
+			}}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+
+			msgs, _ := body["messages"].([]any)
+			if len(msgs) != 3 {
+				t.Fatalf("len(messages) = %d, want 3", len(msgs))
+			}
+			blocks, _ := msgs[2].(map[string]any)["content"].([]any)
+			if len(blocks) != 1 {
+				t.Fatalf("len(tool_result blocks) = %d, want 1", len(blocks))
+			}
+			result, _ := blocks[0].(map[string]any)
+			if got := result["is_error"]; got != tc.wantError {
+				t.Errorf("is_error = %v, want %v", got, tc.wantError)
+			}
+			content, _ := result["content"].([]any)
+			var types []string
+			for _, c := range content {
+				kind, _ := c.(map[string]any)["type"].(string)
+				types = append(types, kind)
+			}
+			if diff := cmp.Diff(tc.wantTypes, types); diff != "" {
+				t.Fatalf("content block types mismatch (-want +got):\n%s", diff)
+			}
+			if got, _ := content[0].(map[string]any)["text"].(string); got != tc.wantText {
+				t.Errorf("text = %q, want %q", got, tc.wantText)
+			}
+		})
+	}
+}
+
 func TestThinkingAndEffortOmitSamplingParamsAndDefaultMaxTokens(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -3766,16 +4522,14 @@ func TestExecutableCodeAndURISchemePrivacy(t *testing.T) {
 
 func TestMaxRetriesAndInFlightNonStreamingCancellation(t *testing.T) {
 	t.Run("max_retries_honored", func(t *testing.T) {
-		zero := 0
-		one := 1
 		cases := []struct {
 			name       string
 			maxRetries *int
 			wantCalls  int
 		}{
 			{name: "nil_default_2_retries", maxRetries: nil, wantCalls: 3},
-			{name: "zero_retries", maxRetries: &zero, wantCalls: 1},
-			{name: "one_retry", maxRetries: &one, wantCalls: 2},
+			{name: "zero_retries", maxRetries: new(0), wantCalls: 1},
+			{name: "one_retry", maxRetries: new(1), wantCalls: 2},
 		}
 
 		for _, tc := range cases {
@@ -3849,8 +4603,7 @@ func TestGenaiConfigReflectionCompleteness(t *testing.T) {
 	assertFieldsMatch := func(t *testing.T, typ reflect.Type, known map[string]bool) {
 		t.Helper()
 		exported := make(map[string]bool, typ.NumField())
-		for i := range typ.NumField() {
-			f := typ.Field(i)
+		for f := range typ.Fields() {
 			if !f.IsExported() {
 				continue
 			}
@@ -3902,6 +4655,8 @@ func TestGenaiConfigReflectionCompleteness(t *testing.T) {
 		"AudioTranscriptionConfig":   true,
 		"AutomaticContinuation":      true,
 		"ContinuationToken":          true,
+		"GenerationOutputConfig":     true,
+		"Store":                      true,
 	})
 
 	assertFieldsMatch(t, reflect.TypeFor[genai.HTTPOptions](), map[string]bool{
@@ -3948,4 +4703,257 @@ func TestGenaiConfigReflectionCompleteness(t *testing.T) {
 		"MCPServers":            true,
 		"ExaAISearch":           true,
 	})
+}
+
+// Claude on Vertex AI names the hosting runtime in its tracking headers only
+// on a request that goes to a Google API endpoint, whichever option decided
+// where the request goes.
+func TestNewModel_VertexRuntimeSuffix(t *testing.T) {
+	versiontest.ClearRuntimeEnv(t)
+	t.Setenv("CLOUD_RUN_JOB", "job")
+	const (
+		proxy      = "https://proxy.example.com"
+		regional   = "us-east5-aiplatform.googleapis.com"
+		mtls       = "us-east5-aiplatform.mtls.googleapis.com"
+		proxyHost  = "proxy.example.com"
+		noSuffix   = ""
+		withSuffix = "cloud_run"
+	)
+	// toHost stands for a caller's middleware that sends requests elsewhere.
+	toHost := func(host string) option.RequestOption {
+		return option.WithMiddleware(func(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+			r.URL.Host = host
+			return next(r)
+		})
+	}
+
+	tests := []struct {
+		name       string
+		location   string
+		baseURL    string
+		reqOpts    []option.RequestOption
+		wantHost   string
+		wantSuffix string
+	}{
+		{name: "regional endpoint", location: "us-east5", wantHost: regional, wantSuffix: withSuffix},
+		{name: "global endpoint", location: "global", wantHost: "aiplatform.googleapis.com", wantSuffix: withSuffix},
+		{name: "multi-region endpoint", location: "eu", wantHost: "aiplatform.eu.rep.googleapis.com", wantSuffix: withSuffix},
+		{name: "Google base URL", location: "us-east5", baseURL: "https://" + mtls, wantHost: mtls, wantSuffix: withSuffix},
+		{name: "other base URL", location: "us-east5", baseURL: proxy, wantHost: proxyHost, wantSuffix: noSuffix},
+		{name: "other base URL in the request options", location: "us-east5", reqOpts: []option.RequestOption{option.WithBaseURL(proxy)}, wantHost: proxyHost, wantSuffix: noSuffix},
+		{name: "Google base URL in the request options", location: "us-east5", reqOpts: []option.RequestOption{option.WithBaseURL("https://" + mtls)}, wantHost: mtls, wantSuffix: withSuffix},
+		{name: "request options replace a Google base URL", location: "us-east5", baseURL: "https://" + regional, reqOpts: []option.RequestOption{option.WithBaseURL(proxy)}, wantHost: proxyHost, wantSuffix: noSuffix},
+		// WithConfig sets a base URL only when none is set, and Vertex sets one.
+		{name: "config base URL that Vertex overrides", location: "us-east5", reqOpts: []option.RequestOption{option.WithConfigQuiet(&config.Config{BaseURL: proxy}), option.WithAPIKey("unused")}, wantHost: regional, wantSuffix: withSuffix},
+		{name: "middleware that leaves the host", location: "us-east5", reqOpts: []option.RequestOption{toHost(regional)}, wantHost: regional, wantSuffix: withSuffix},
+		{name: "middleware that changes the host", location: "us-east5", reqOpts: []option.RequestOption{toHost(proxyHost)}, wantHost: proxyHost, wantSuffix: noSuffix},
+		{name: "middleware that changes the host back", location: "us-east5", baseURL: proxy, reqOpts: []option.RequestOption{toHost(regional)}, wantHost: regional, wantSuffix: withSuffix},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sent []*http.Request
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				Backend:        anthropicmodel.BackendVertex,
+				Project:        "proj",
+				Location:       tt.location,
+				TokenSource:    staticTokenSource{token: "vertex-token"},
+				BaseURL:        tt.baseURL,
+				RequestOptions: tt.reqOpts,
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					sent = append(sent, r)
+					// The first attempt fails, so the retry is checked too.
+					if len(sent) == 1 {
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Retry-After-Ms": {"1"}}, Body: http.NoBody, Request: r}, nil
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"id":"msg_v","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":1}}`)),
+						Request:    r,
+					}, nil
+				})},
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			for _, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Contents: genai.Text("ping")}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+			if len(sent) != 2 {
+				t.Fatalf("%d requests were sent, want a failed attempt and its retry", len(sent))
+			}
+			for i, r := range sent {
+				if got := r.URL.Hostname(); got != tt.wantHost {
+					t.Fatalf("attempt %d went to %q, want %q", i, got, tt.wantHost)
+				}
+				for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
+					got := r.Header.Values(name)
+					if len(got) != 1 {
+						t.Fatalf("attempt %d: %s = %q, want one value", i, name, got)
+					}
+					adk, rest, _ := strings.Cut(got[0], " ")
+					label, suffix, _ := strings.Cut(adk, "+")
+					if !strings.HasPrefix(label, "google-adk/") || !strings.HasPrefix(rest, "gl-go/") {
+						t.Errorf("attempt %d: %s = %q, want the google-adk and gl-go labels", i, name, got[0])
+					}
+					if suffix != tt.wantSuffix {
+						t.Errorf("attempt %d: %s = %q, want runtime suffix %q", i, name, got[0], tt.wantSuffix)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A tracking header that RequestOptions replaced, extended or removed is the
+// caller's: it is sent as the caller left it, and the other one still names
+// the hosting runtime.
+func TestNewModel_VertexRuntimeSuffixKeepsCallerHeaders(t *testing.T) {
+	versiontest.ClearRuntimeEnv(t)
+	t.Setenv("K_SERVICE", "svc")
+
+	// send returns the headers of a request made with reqOpts.
+	send := func(t *testing.T, reqOpts ...option.RequestOption) http.Header {
+		t.Helper()
+		var sent *http.Request
+		m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+			Backend:        anthropicmodel.BackendVertex,
+			Project:        "proj",
+			Location:       "us-east5",
+			TokenSource:    staticTokenSource{token: "vertex-token"},
+			RequestOptions: reqOpts,
+			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				sent = r
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"msg_v","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":4,"output_tokens":1}}`)),
+					Request:    r,
+				}, nil
+			})},
+		})
+		if err != nil {
+			t.Fatalf("NewModel() error = %v", err)
+		}
+		for _, err := range m.GenerateContent(t.Context(), &model.LLMRequest{Contents: genai.Text("ping")}, false) {
+			if err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+		}
+		if sent == nil {
+			t.Fatal("no request was sent")
+		}
+		return sent.Header
+	}
+	// The labels with and without the runtime suffix, read off a request no
+	// option touched.
+	tagged := send(t).Get("X-Goog-Api-Client")
+	if !strings.Contains(tagged, "+cloud_run ") {
+		t.Fatalf("X-Goog-Api-Client = %q, want the runtime suffix when no option touches it", tagged)
+	}
+	plain := strings.Replace(tagged, "+cloud_run", "", 1)
+
+	tests := []struct {
+		name    string
+		reqOpt  option.RequestOption
+		wantUA  []string
+		wantAPI []string
+	}{
+		{name: "replaced", reqOpt: option.WithHeader("User-Agent", "caller-app/1.0"), wantUA: []string{"caller-app/1.0"}, wantAPI: []string{tagged}},
+		{name: "extended", reqOpt: option.WithHeaderAdd("X-Goog-Api-Client", "caller-lib/2.0"), wantUA: []string{tagged}, wantAPI: []string{plain, "caller-lib/2.0"}},
+		{name: "removed", reqOpt: option.WithHeaderDel("User-Agent"), wantUA: nil, wantAPI: []string{tagged}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := send(t, tt.reqOpt)
+			if diff := cmp.Diff(tt.wantUA, got.Values("User-Agent")); diff != "" {
+				t.Errorf("User-Agent mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(tt.wantAPI, got.Values("X-Goog-Api-Client")); diff != "" {
+				t.Errorf("X-Goog-Api-Client mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestNewModel_Capabilities(t *testing.T) {
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-3-7-sonnet-latest", anthropicmodel.ClientConfig{
+		Backend: anthropicmodel.BackendAnthropic,
+		APIKey:  "test-anthropic-key",
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	if !m.Capabilities().AcceptsOutputSchemaAndTools {
+		t.Error("Capabilities().AcceptsOutputSchemaAndTools = false, want true")
+	}
+}
+
+// TestRunHTTPOptions_KeepsTimeoutAndHeaders checks that the agent flow is
+// given only the fields of a run's HTTP options that this connector accepts,
+// so that RetryOptions or ExtraBody set for every agent of a run do not make a
+// Claude request fail, as adk-python's AnthropicLlm ignores HTTP options.
+func TestRunHTTPOptions_KeepsTimeoutAndHeaders(t *testing.T) {
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{APIKey: "test-key"})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	filter, ok := m.(model.RunHTTPOptionsFilter)
+	if !ok {
+		t.Fatalf("NewModel() returned %T, which does not implement model.RunHTTPOptionsFilter", m)
+	}
+	tests := []struct {
+		name string
+		opts *genai.HTTPOptions
+		want *genai.HTTPOptions
+	}{
+		{
+			name: "drops_unsendable_fields",
+			opts: &genai.HTTPOptions{
+				Timeout:      genai.Ptr(2 * time.Second),
+				Headers:      http.Header{"X-Run": {"run"}},
+				BaseURL:      "https://proxy.example",
+				APIVersion:   "v1beta",
+				RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3)},
+				ExtraBody:    map[string]any{"k": "v"},
+			},
+			want: &genai.HTTPOptions{Timeout: genai.Ptr(2 * time.Second), Headers: http.Header{"X-Run": {"run"}}},
+		},
+		{
+			name: "nothing_left",
+			opts: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{Attempts: genai.Ptr[int32](3)}},
+			want: nil,
+		},
+		{
+			name: "nil",
+			opts: nil,
+			want: nil,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if diff := cmp.Diff(tt.want, filter.RunHTTPOptions(tt.opts)); diff != "" {
+				t.Errorf("RunHTTPOptions() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestRunLabels_DropsAll checks that the agent flow is given none of a run's
+// labels for a Claude agent, so labels set for every agent of a run do not
+// make a Claude request fail, as adk-python's AnthropicLlm ignores labels.
+func TestRunLabels_DropsAll(t *testing.T) {
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{APIKey: "test-key"})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	filter, ok := m.(model.RunLabelsFilter)
+	if !ok {
+		t.Fatalf("NewModel() returned %T, which does not implement model.RunLabelsFilter", m)
+	}
+	if got := filter.RunLabels(map[string]string{"cost_center": "x"}); got != nil {
+		t.Errorf("RunLabels() = %v, want nil", got)
+	}
 }

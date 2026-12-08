@@ -17,15 +17,23 @@ package workflow
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -186,6 +194,25 @@ func TestToolNode_Run(t *testing.T) {
 			wantErr: "tool \"fail_tool\" execution failed: something went wrong",
 		},
 		{
+			name: "function_call_id_from_uuid_provider",
+			tool: func() (tool.Tool, error) {
+				return functiontool.New(functiontool.Config{
+					Name: "call_id",
+				}, func(ctx agent.Context, in Input) (string, error) {
+					return ctx.FunctionCallID(), nil
+				})
+			},
+			nodeInput: Input{Name: "World"},
+			node: func(t tool.Tool) (Node, error) {
+				return NewToolNodeTyped[Input, string](t, defaultNodeConfig)
+			},
+			extract: func(t *testing.T, out any) string {
+				return out.(map[string]any)["result"].(string)
+			},
+			// The call ID is the first draw, before the event ID.
+			want: "provider-uuid-1",
+		},
+		{
 			name: "nil_output_schema_no_panic",
 			tool: func() (tool.Tool, error) {
 				return functiontool.New(functiontool.Config{
@@ -221,6 +248,11 @@ func TestToolNode_Run(t *testing.T) {
 			}
 
 			mockCtx := newMockCtx(t)
+			var draws int
+			mockCtx.Context = platform.WithUUIDProvider(mockCtx.Context, func() string {
+				draws++
+				return fmt.Sprintf("provider-uuid-%d", draws)
+			})
 			validatedInput, err := node.ValidateInput(tc.nodeInput)
 			if err != nil {
 				t.Fatalf("ValidateInput failed: %v", err)
@@ -465,5 +497,323 @@ func TestToolNode_DropsToolSuppliedCompaction(t *testing.T) {
 	}
 	if saw == 0 {
 		t.Fatal("the node emitted no events, so nothing was checked")
+	}
+}
+
+// wrappedPanicTool returns a *toolinternal.PanicError buried under two
+// fmt.Errorf %w layers, the shape an error has after passing through tool
+// middleware: only errors.AsType can still see it, a direct type
+// assertion cannot.
+type wrappedPanicTool struct{}
+
+func (wrappedPanicTool) Name() string        { return "wrapped_panic" }
+func (wrappedPanicTool) Description() string { return "returns a deeply wrapped PanicError" }
+func (wrappedPanicTool) IsLongRunning() bool { return false }
+func (wrappedPanicTool) Run(ctx agent.Context, args any) (map[string]any, error) {
+	panicErr := toolinternal.NewPanicError("wrapped_panic", "secret-user-data-123", []byte("goroutine 7 [running]:\nexample.com/pkg.fn()"))
+	return nil, fmt.Errorf("middleware: %w", fmt.Errorf("inner: %w", panicErr))
+}
+
+// panickingTool is a tool that implements runnableTool itself, without
+// functiontool's recovery, and panics with secret on its first failFirst
+// calls (every call when failFirst is 0).
+type panickingTool struct {
+	failFirst int32
+	calls     atomic.Int32
+}
+
+func (*panickingTool) Name() string        { return "raw_panic" }
+func (*panickingTool) Description() string { return "panics in Run" }
+func (*panickingTool) IsLongRunning() bool { return false }
+func (p *panickingTool) Run(agent.Context, any) (map[string]any, error) {
+	if n := p.calls.Add(1); p.failFirst == 0 || n <= p.failFirst {
+		panic("secret-user-data-123")
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// newPanickingFunctionTool returns a functiontool, which recovers its own
+// handler's panic into a *toolinternal.PanicError, whose handler panics with
+// secret on its first failFirst calls (every call when failFirst is 0).
+func newPanickingFunctionTool(t *testing.T, failFirst int32) tool.Tool {
+	t.Helper()
+	var calls atomic.Int32
+	ft, err := functiontool.New(functiontool.Config{Name: "lookup_order"}, func(agent.Context, struct{}) (struct{}, error) {
+		if n := calls.Add(1); failFirst == 0 || n <= failFirst {
+			panic("secret-user-data-123")
+		}
+		return struct{}{}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+	return ft
+}
+
+// runToolNode drains node.Run and returns its error, failing the test if a
+// panic escapes the node instead of becoming its error.
+func runToolNode(t *testing.T, node Node, ctx agent.Context) (gotErr error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("a panic escaped ToolNode.Run: %v", r)
+		}
+	}()
+	for _, err := range node.Run(ctx, map[string]any{}) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	return gotErr
+}
+
+// errorChain returns err and every error it wraps, depth first.
+func errorChain(err error) []error {
+	if err == nil {
+		return nil
+	}
+	chain := []error{err}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		chain = append(chain, errorChain(u.Unwrap())...)
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			chain = append(chain, errorChain(e)...)
+		}
+	}
+	return chain
+}
+
+// checkRedactedPanicError checks that err, the run error for a panic in the
+// tool named toolName, carries neither the panic value nor the stack anywhere
+// in its chain, and is still recognized as a panic where a tool error becomes
+// a function response (agenttool, retryandreflect).
+func checkRedactedPanicError(t *testing.T, err error, toolName string) {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected the panicking tool to fail the run")
+	}
+	for _, link := range errorChain(err) {
+		for _, leak := range []string{"secret-user-data-123", "goroutine"} {
+			if strings.Contains(link.Error(), leak) {
+				t.Errorf("error chain link %T carries %q: %.200q", link, leak, link.Error())
+			}
+		}
+	}
+	if _, ok := errors.AsType[*toolinternal.PanicError](err); !ok {
+		t.Errorf("run error %q does not wrap a *toolinternal.PanicError", err)
+	}
+	wantText := fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName)
+	if text, panicked := toolinternal.ModelErrorText(toolName, err); text != wantText || !panicked {
+		t.Errorf("ModelErrorText() = %q, %t; want %q, true", text, panicked, wantText)
+	}
+}
+
+// A tool panic must not reach the run error: the panic text carries the panic
+// value and the goroutine stack, and a workflow run error travels to REST
+// clients and models (#2153). A span is marked failed with the generic error
+// under every configuration; the panic value and the stack are recorded on it
+// only when content capture on spans is enabled. A tool that panics in its own
+// Run, without functiontool's recovery, must be recovered the same way.
+func TestToolNode_PanicTextStaysOutOfRunError(t *testing.T) {
+	tests := []struct {
+		name    string
+		tool    func(*testing.T) tool.Tool
+		wantErr string
+	}{
+		{
+			"functiontool returns the PanicError unwrapped",
+			func(t *testing.T) tool.Tool { return newPanickingFunctionTool(t, 0) },
+			`tool "lookup_order" execution failed with an internal error`,
+		},
+		{
+			"PanicError wrapped by middleware is still caught via errors.AsType",
+			func(*testing.T) tool.Tool { return wrappedPanicTool{} },
+			`tool "wrapped_panic" execution failed with an internal error`,
+		},
+		{
+			"a tool panicking in its own Run is recovered",
+			func(*testing.T) tool.Tool { return &panickingTool{} },
+			`tool "raw_panic" execution failed with an internal error`,
+		},
+	}
+	for _, capture := range []string{"", "EVENT_ONLY", "SPAN_ONLY"} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("capture=%q/%s", capture, tc.name), func(t *testing.T) {
+				setSpanContentCapture(t, capture)
+				spanExp := tracetest.NewInMemoryExporter()
+				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+				telemetry.OverrideTracerForTesting(t, tp)
+
+				node, err := NewToolNode(tc.tool(t), defaultNodeConfig)
+				if err != nil {
+					t.Fatalf("NewToolNode: %v", err)
+				}
+
+				// In production the node runs under an invoke_node span;
+				// recreate one so the record is exported where an operator
+				// can read it.
+				ctx := agent.NewContext(newMockCtx(t))
+				spanCtx, active := tp.Tracer("test").Start(ctx, "invoke_node")
+				ctx = ctx.WithAgentContext(spanCtx)
+
+				gotErr := runToolNode(t, node, ctx)
+				active.End()
+
+				checkRedactedPanicError(t, gotErr, node.tool.Name())
+				if gotErr.Error() != tc.wantErr {
+					t.Errorf("run error = %q, want %q", gotErr.Error(), tc.wantErr)
+				}
+				failed := false
+				for _, s := range spanExp.GetSpans() {
+					if s.Status.Code == codes.Error && s.Status.Description == tc.wantErr {
+						failed = true
+					}
+				}
+				if !failed {
+					t.Errorf("no exported span is marked Error with %q", tc.wantErr)
+				}
+				checkPanicDetailOnSpans(t, spanExp.GetSpans(), "secret-user-data-123", capture == "SPAN_ONLY")
+			})
+		}
+	}
+}
+
+// A ToolNode that emits its own span has a no-op invoke_node stand-in, and the
+// span on its context belongs to the enclosing run or is no span at all. A tool
+// panic must be recorded on a span of its own: a panicked attempt that a retry
+// recovers from must not mark the enclosing span failed, and a panic must be
+// exported even when the context carries no span.
+func TestToolNode_PanicOnEmitsOwnSpanNode(t *testing.T) {
+	t.Run("retried panic leaves the enclosing span unset", func(t *testing.T) {
+		spanExp := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+		telemetry.OverrideTracerForTesting(t, tp)
+
+		cfg := NodeConfig{
+			EmitsOwnSpan: true,
+			RetryConfig:  &RetryConfig{MaxAttempts: 2, InitialDelay: time.Millisecond, BackoffFactor: 1, ShouldRetry: func(error) bool { return true }},
+		}
+		node, err := NewToolNode(newPanickingFunctionTool(t, 1), cfg)
+		if err != nil {
+			t.Fatalf("NewToolNode: %v", err)
+		}
+		w := mustNew(t, []Edge{{From: Start, To: node}})
+
+		ctx := agent.NewContext(newMockCtx(t))
+		spanCtx, enclosing := tp.Tracer("test").Start(ctx, "invoke_workflow")
+		drain(t, w.RunNode(ctx.WithAgentContext(spanCtx), map[string]any{}))
+		enclosing.End()
+
+		panicSpans := 0
+		for _, s := range spanExp.GetSpans() {
+			if s.Name == "node_panic" {
+				panicSpans++
+				continue
+			}
+			if s.Status.Code == codes.Error {
+				t.Errorf("span %q has status Error after the retry completed the run", s.Name)
+			}
+		}
+		if panicSpans != 1 {
+			t.Errorf("got %d node_panic spans, want 1 for the panicked attempt", panicSpans)
+		}
+	})
+
+	t.Run("panic with no span on the context is exported", func(t *testing.T) {
+		spanExp := tracetest.NewInMemoryExporter()
+		telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+
+		node, err := NewToolNode(newPanickingFunctionTool(t, 0), NodeConfig{EmitsOwnSpan: true})
+		if err != nil {
+			t.Fatalf("NewToolNode: %v", err)
+		}
+		checkRedactedPanicError(t, runToolNode(t, node, agent.NewContext(newMockCtx(t))), "lookup_order")
+
+		spans := spanExp.GetSpans()
+		if len(spans) != 1 || spans[0].Status.Code != codes.Error {
+			t.Fatalf("exported spans = %v, want one span marked Error", spans)
+		}
+	})
+}
+
+// Every runner of a plain ToolNode — the scheduler, the dynamic scheduler and
+// the parallel worker — marks the node's invoke_node span failed with the
+// node's error. A tool panic must not record onto that span a second time
+// (a duplicate exception event, and a status the runner's record overwrites),
+// and must reach the runner as an error, not as a panic: the scheduler's
+// recovery would drop the *toolinternal.PanicError, and nothing recovers the
+// parallel worker's goroutine.
+func TestToolNode_PanicUnderRunners(t *testing.T) {
+	runners := []struct {
+		name string
+		run  func(t *testing.T, node Node) error
+	}{
+		{"scheduler", func(t *testing.T, node Node) error {
+			w := mustNew(t, []Edge{{From: Start, To: node}})
+			return drainErr(t, w.RunNode(agent.NewContext(newMockCtx(t)), map[string]any{}))
+		}},
+		{"dynamic scheduler", func(t *testing.T, node Node) error {
+			sub := newDynamicSubScheduler(newTopLevelCtx(t), "wf", noopEmit)
+			_, err := sub.RunNode(node, map[string]any{}, runNodeOptions{})
+			return err
+		}},
+		{"parallel worker", func(t *testing.T, node Node) error {
+			pw, err := NewParallelWorker("parallel", node, 0, defaultNodeConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return drainErr(t, pw.Run(agent.NewContext(newMockCtx(t)), []any{map[string]any{}}))
+		}},
+	}
+	tools := []struct {
+		name string
+		tool func(*testing.T) tool.Tool
+	}{
+		{"functiontool", func(t *testing.T) tool.Tool { return newPanickingFunctionTool(t, 0) }},
+		{"tool panicking in its own Run", func(*testing.T) tool.Tool { return &panickingTool{} }},
+	}
+	for _, capture := range []string{"", "SPAN_ONLY"} {
+		for _, r := range runners {
+			for _, tt := range tools {
+				t.Run(fmt.Sprintf("capture=%q/%s/%s", capture, r.name, tt.name), func(t *testing.T) {
+					setSpanContentCapture(t, capture)
+					spanExp := tracetest.NewInMemoryExporter()
+					telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+
+					tl := tt.tool(t)
+					node, err := NewToolNode(tl, defaultNodeConfig)
+					if err != nil {
+						t.Fatalf("NewToolNode: %v", err)
+					}
+					checkRedactedPanicError(t, r.run(t, node), tl.Name())
+
+					wantSpan := "invoke_node " + tl.Name()
+					found := false
+					for _, s := range spanExp.GetSpans() {
+						if s.Name != wantSpan {
+							continue
+						}
+						found = true
+						exceptions := 0
+						for _, ev := range s.Events {
+							if ev.Name == "exception" {
+								exceptions++
+							}
+						}
+						if exceptions != 1 {
+							t.Errorf("span %q has %d exception events, want 1", s.Name, exceptions)
+						}
+						if s.Status.Code != codes.Error {
+							t.Errorf("span %q status = %v, want Error", s.Name, s.Status.Code)
+						}
+					}
+					if !found {
+						t.Fatalf("no exported span named %q", wantSpan)
+					}
+					checkPanicDetailOnSpans(t, spanExp.GetSpans(), "secret-user-data-123", capture == "SPAN_ONLY")
+				})
+			}
+		}
 	}
 }
