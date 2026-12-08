@@ -338,7 +338,10 @@ func (c *LiveConnection) SendContextUpdate(ctx context.Context, update model.Liv
 	return nil
 }
 
-// Recv receives a response from the live server connection.
+// Recv receives a response from the live server connection. Every non-nil
+// response carries the identifier the server gave the connection in its
+// setupComplete message, as LiveSessionID; it is empty when the server gave
+// none.
 func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 	if c == nil || c.sdkSession == nil {
 		return nil, model.ErrLiveConnectionClosed
@@ -346,7 +349,13 @@ func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return c.recv(ctx)
+	resp, err := c.recv(ctx)
+	// Stamped here rather than where each response is built, so buffered
+	// responses carry it too.
+	if resp != nil && c.sdkSession.SetupComplete != nil {
+		resp.LiveSessionID = c.sdkSession.SetupComplete.SessionID
+	}
+	return resp, err
 }
 
 func (c *LiveConnection) recv(ctx context.Context) (*model.LLMResponse, error) {
