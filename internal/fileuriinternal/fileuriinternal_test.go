@@ -24,7 +24,7 @@ import (
 func TestFilter(t *testing.T) {
 	const uri = "gs://bucket/a.pdf"
 	file := &genai.Part{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf", DisplayName: "a.pdf"}}
-	denied := genai.NewPartFromText(`[A2A file reference not loaded: name="a.pdf", mime="application/pdf"]`)
+	denied := genai.NewPartFromText(`[File reference not loaded: name="a.pdf", mime="application/pdf"]`)
 	for _, tc := range []struct {
 		name  string
 		admit func(Request) bool

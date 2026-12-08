@@ -61,7 +61,7 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			},
 			// The default file URI policy denies the URI, which AllowAll
 			// would admit.
-			genaiFromA2A: genai.NewPartFromText(`[A2A file reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
+			genaiFromA2A: genai.NewPartFromText(`[File reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
 		},
 		{
 			name: "file bytes",

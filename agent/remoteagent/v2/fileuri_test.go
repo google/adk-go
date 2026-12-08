@@ -47,7 +47,7 @@ import (
 	"google.golang.org/adk/v2/tool/agenttool"
 )
 
-const deniedPNG = `[A2A file reference not loaded: name="", mime="image/png"]`
+const deniedPNG = `[File reference not loaded: name="", mime="image/png"]`
 
 func pngPart(uri string) *a2a.Part { return a2a.NewFileURLPart(a2a.URL(uri), "image/png") }
 
@@ -166,7 +166,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 	for name, events := range peerEventKinds {
 		for _, mode := range []agent.StreamingMode{"", agent.StreamingModeNone} {
 			t.Run("default denies/"+name+"/mode="+string(mode), func(t *testing.T) {
-				t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+				t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 				emitted, partial, toModel := remoteFilePartsMode(t, A2AConfig{}, events(uri), mode)
 				wantEmitted, wantPartial := []string{deniedPNG}, []string(nil)
 				streaming := mode != agent.StreamingModeNone
@@ -201,7 +201,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 	}
 
 	t.Run("env var allows all", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "1")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "1")
 		emitted, _ := remoteFileParts(t, A2AConfig{}, peerEventKinds["message"](uri))
 		if diff := cmp.Diff([]string{uri}, emitted); diff != "" {
 			t.Errorf("remote agent events (-want +got):\n%s", diff)
@@ -214,7 +214,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 	}
 
 	t.Run("prefixes admit their URIs only", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "true")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "true")
 		events := []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, pngPart("gs://peer-charts/a.png"), pngPart(uri))}
 		emitted, _ := remoteFileParts(t, A2AConfig{FileURIPolicy: policy}, events)
 		if diff := cmp.Diff([]string{"gs://peer-charts/a.png", deniedPNG}, emitted); diff != "" {
@@ -230,7 +230,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 	}
 
 	t.Run("a part converter without a policy keeps its file parts", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 		emitted, _ := remoteFileParts(t, A2AConfig{A2APartConverter: toFileData}, peerEventKinds["message"](uri))
 		if diff := cmp.Diff([]string{uri}, emitted); diff != "" {
 			t.Errorf("remote agent events (-want +got):\n%s", diff)
@@ -261,7 +261,7 @@ func TestRemoteAgent_FileURIPolicy(t *testing.T) {
 	}
 
 	t.Run("an event converter without a policy keeps its file parts", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 		emitted, _ := remoteFileParts(t, A2AConfig{Converter: toEventFileData}, peerEventKinds["message"](uri))
 		if diff := cmp.Diff([]string{"gs://peer-charts/a.png", uri}, emitted); diff != "" {
 			t.Errorf("remote agent events (-want +got):\n%s", diff)
@@ -333,7 +333,7 @@ func requestContents(llm *testutil.MockModel) []*genai.Content {
 
 func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 	const uri = "gs://victim-bucket/secret.pdf"
-	const denied = `[A2A file reference not loaded: name="", mime="application/pdf"]`
+	const denied = `[File reference not loaded: name="", mime="application/pdf"]`
 
 	// C replies with a file. B is an ADK A2A server whose agent is a remote
 	// agent calling C under the default policy. A calls B under
@@ -341,7 +341,7 @@ func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 	// model. Any mode but StreamingModeNone streams from the peer.
 	for _, mode := range []agent.StreamingMode{"", agent.StreamingModeNone} {
 		t.Run("peer file from C through B to A/mode="+string(mode), func(t *testing.T) {
-			t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+			t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 			serverC := startA2AServer(newA2AEventReplay(t, []a2a.Event{
 				a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("see file"), a2a.NewFileURLPart(uri, "application/pdf")),
 			}))
@@ -394,7 +394,7 @@ func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 	// X sends a file to A, an ADK A2A server whose agent is a remote agent
 	// calling B, an ADK A2A server with a model.
 	t.Run("caller file from X through A to B", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 		llmB := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 		agentB := utils.Must(llmagent.New(llmagent.Config{Name: "bagent", Model: llmB}))
 		// Like llmB.Requests, bGot is written while B serves A's request and
@@ -448,7 +448,7 @@ func TestRemoteAgent_FileURIPolicy_MultiHop(t *testing.T) {
 
 func TestRemoteAgent_FileURIPolicy_Wrappers(t *testing.T) {
 	const uri = "gs://victim-bucket/secret.pdf"
-	const denied = `[A2A file reference not loaded: name="", mime="application/pdf"]`
+	const denied = `[File reference not loaded: name="", mime="application/pdf"]`
 	startPeer := func(t *testing.T) agent.Agent {
 		t.Helper()
 		server := startA2AServer(newA2AEventReplay(t, []a2a.Event{
@@ -459,7 +459,7 @@ func TestRemoteAgent_FileURIPolicy_Wrappers(t *testing.T) {
 	}
 
 	t.Run("transfer to a remote sub-agent", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 		llm := &testutil.MockModel{Responses: []*genai.Content{
 			genai.NewContentFromParts([]*genai.Part{genai.NewPartFromFunctionCall("transfer_to_agent", map[string]any{"agent_name": "peer"})}, genai.RoleModel),
 			genai.NewContentFromText("ok", genai.RoleModel),
@@ -503,7 +503,7 @@ func TestRemoteAgent_FileURIPolicy_Wrappers(t *testing.T) {
 	})
 
 	t.Run("agenttool wrapping a remote agent", func(t *testing.T) {
-		t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+		t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 		llm := &testutil.MockModel{Responses: []*genai.Content{
 			genai.NewContentFromParts([]*genai.Part{genai.NewPartFromFunctionCall("peer", map[string]any{"request": "go"})}, genai.RoleModel),
 			genai.NewContentFromText("ok", genai.RoleModel),
@@ -572,7 +572,7 @@ func TestRemoteAgent_FileURIPolicyGetsRunContext(t *testing.T) {
 }
 
 func TestCheckFileURIs_LeavesConverterPartsUnchanged(t *testing.T) {
-	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	const uri = "gs://other-bucket/a.png"
 	file := &genai.Part{FileData: &genai.FileData{FileURI: uri, MIMEType: "image/png"}}
 	// The parts a converter returned, which it may still hold.
@@ -592,7 +592,7 @@ func TestCheckFileURIs_LeavesConverterPartsUnchanged(t *testing.T) {
 }
 
 func TestRemoteAgent_DefaultPolicyReportsDenial(t *testing.T) {
-	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	var buf bytes.Buffer
 	recorder := tracetest.NewSpanRecorder()
 	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))

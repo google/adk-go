@@ -75,7 +75,7 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
 // File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true". Each denial is logged and recorded on the span in ctx.
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true". Each denial is logged and recorded on the span in ctx.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	v1Event, err := a2av0.ToV1Event(event)
 	if err != nil {
@@ -123,7 +123,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]a2a.Part, e
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
 //
 // File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy]: unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
+// ADK_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
 // with a URI becomes a placeholder text part. A denial is neither logged nor
 // recorded as a span event, because there is no context to do it in. Use
 // [v2.ToGenAIPartWithPolicy] with a2av0.ToV1Part(part) to convert under

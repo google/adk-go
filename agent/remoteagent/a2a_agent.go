@@ -102,7 +102,7 @@ type A2AConfig struct {
 	// For the parts it does not convert itself, an implementation should call
 	// the v2 package's adka2a.ToGenAIPartWithPolicy with a2av0.ToV1Part(part)
 	// and FileURIPolicy (nil is the default policy): [adka2a.ToGenAIPart]
-	// denies every file URI unless the ADK_A2A_ALLOW_ALL_FILE_URIS environment
+	// denies every file URI unless the ADK_ALLOW_ALL_FILE_URIS environment
 	// variable is "1" or "true".
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
@@ -110,7 +110,7 @@ type A2AConfig struct {
 	// FileURIPolicy decides which file URIs in the remote agent's responses
 	// reach the local agents, as the v2 package's A2AConfig.FileURIPolicy does.
 	// Nil is the default policy, which denies them all unless the
-	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
 	// [fileuri.Policy]. When A2APartConverter or Converter is set, a nil
 	// policy leaves file URIs to that converter, and a policy set here also
 	// checks every part it returns.

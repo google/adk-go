@@ -67,10 +67,10 @@ func modelFileParts(t *testing.T, config ExecutorConfig, parts ...*a2a.Part) []s
 }
 
 // allowAllEnv names the environment variable that widens the default policy.
-const allowAllEnv = "ADK_A2A_ALLOW_ALL_FILE_URIS"
+const allowAllEnv = "ADK_ALLOW_ALL_FILE_URIS"
 
 func placeholderFor(mimeType string) string {
-	return `[A2A file reference not loaded: name="", mime="` + mimeType + `"]`
+	return `[File reference not loaded: name="", mime="` + mimeType + `"]`
 }
 
 func TestExecutor_FileURIPolicy(t *testing.T) {

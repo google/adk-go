@@ -243,7 +243,7 @@ func checkContent(ctx context.Context, content *genai.Content, converter A2APart
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
 //
 // File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy]: unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
+// ADK_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
 // with a URI becomes a placeholder text part. A denial is neither logged nor
 // recorded as a span event, because there is no context to do it in. Use
 // [ToGenAIPartWithPolicy] to convert under another policy, or to record

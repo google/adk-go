@@ -63,7 +63,7 @@ func NewLauncher() web.Sublauncher {
 	fs.StringVar(&config.agentURL, "a2a_agent_url", "http://localhost:8080", "A2A host URL as advertised in the public agent card. It is used by A2A clients as a connection endpoint.")
 	fs.StringVar(&config.fileURIPrefixes, "a2a_file_uri_prefixes", "", "Comma-separated file URI prefixes, such as 'gs://my-bucket/shared/', whose files A2A callers may have the model read. "+
 		"Each ends in '/'. Any caller can name any file under a prefix, so list only locations every caller may read. "+
-		"When empty, file parts with a URI reach the model as a placeholder text, unless ADK_A2A_ALLOW_ALL_FILE_URIS=true. See fileuri.Policy.")
+		"When empty, file parts with a URI reach the model as a placeholder text, unless ADK_ALLOW_ALL_FILE_URIS=true. See fileuri.Policy.")
 
 	return &a2aLauncher{
 		config: config,

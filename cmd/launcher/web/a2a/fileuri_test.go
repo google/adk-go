@@ -96,7 +96,7 @@ func TestA2ALauncher_InvalidFileURIPrefixesFlag(t *testing.T) {
 }
 
 func TestA2ALauncher_FileURIPrefixesFlag(t *testing.T) {
-	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	router := mux.NewRouter()
 	server := httptest.NewServer(router)
 	t.Cleanup(server.Close)
@@ -147,7 +147,7 @@ func TestA2ALauncher_FileURIPrefixesFlag(t *testing.T) {
 	if got[0].FileData == nil || got[0].FileData.FileURI != "gs://shared-docs/public/a.pdf" {
 		t.Errorf("first part = %+v, want the admitted file", got[0])
 	}
-	if want := `[A2A file reference not loaded: name="", mime="application/pdf"]`; got[1].FileData != nil || got[1].Text != want {
+	if want := `[File reference not loaded: name="", mime="application/pdf"]`; got[1].FileData != nil || got[1].Text != want {
 		t.Errorf("second part = %+v, want the placeholder", got[1])
 	}
 }

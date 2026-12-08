@@ -49,7 +49,7 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 // For the parts it does not convert itself, an implementation should call
 // [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
 // default policy): [ToGenAIPart] denies every file URI unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 // The converter runs before BeforeExecuteCallback, in the request's context,
 // so a predicate it reaches through ToGenAIPartWithPolicy does not see values
 // the callback adds. The executor's own check of the converter's parts, when
@@ -133,7 +133,7 @@ type ExecutorConfig struct {
 	// For the parts it does not convert itself, an implementation should call
 	// [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
 	// default policy): [ToGenAIPart] denies every file URI unless the
-	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 	// The converter runs before BeforeExecuteCallback, in the request's context,
 	// so a predicate it reaches through ToGenAIPartWithPolicy does not see
 	// values the callback adds. The executor's own check of the converter's
@@ -143,7 +143,7 @@ type ExecutorConfig struct {
 
 	// FileURIPolicy decides which file URIs in the caller's message reach the
 	// model. Nil is the default policy, which denies them all unless the
-	// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
 	// [fileuri.Policy]. When A2APartConverter is set, a nil policy leaves file
 	// URIs to the converter, and a policy set here also checks every part the
 	// converter returns. The executor's check runs in the context

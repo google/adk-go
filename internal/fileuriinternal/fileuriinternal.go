@@ -50,7 +50,7 @@ var AdmitDefault func(Request) bool
 var Warn func(ctx context.Context, scheme string)
 
 // DeniedEvent is the span event recorded for each denied file URI.
-const DeniedEvent = "a2a.file_uri_denied"
+const DeniedEvent = "file_uri_denied"
 
 // FilesAPIName matches a Gemini Files API name, the other form a FileData URI
 // takes besides a URL.
@@ -132,10 +132,11 @@ func schemeClass(uri string) string {
 	return "other"
 }
 
-// placeholder is the text part that replaces a denied file part. It matches
-// ADK Java's, so agents written in either see the same text.
+// placeholder is the text part that replaces a denied file part. ADK Java's
+// text starts with "A2A"; this one does not, because server/fileuri serves
+// more than A2A.
 func placeholder(name, mimeType string) *genai.Part {
-	return genai.NewPartFromText(fmt.Sprintf(`[A2A file reference not loaded: name="%s", mime="%s"]`,
+	return genai.NewPartFromText(fmt.Sprintf(`[File reference not loaded: name="%s", mime="%s"]`,
 		sanitizePlaceholderValue(name), sanitizePlaceholderValue(mimeType)))
 }
 

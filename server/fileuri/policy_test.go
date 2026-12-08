@@ -36,7 +36,7 @@ func fileDataPart(uri string) *genai.Part {
 	return &genai.Part{FileData: &genai.FileData{FileURI: uri, MIMEType: "application/pdf", DisplayName: "report.pdf"}}
 }
 
-const reportPlaceholder = `[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]`
+const reportPlaceholder = `[File reference not loaded: name="report.pdf", mime="application/pdf"]`
 
 // admitted reports whether policy lets uri through CheckPart unchanged.
 func admitted(t *testing.T, policy *Policy, uri string) bool {
@@ -528,10 +528,10 @@ func TestPolicy_Placeholder(t *testing.T) {
 		name, fileName, mimeType, want string
 	}{
 		{"plain", "report.pdf", "application/pdf", reportPlaceholder},
-		{"empty", "", "", `[A2A file reference not loaded: name="", mime=""]`},
-		{"quotes and backslashes", `a"b\c.pdf`, `text/"x"`, `[A2A file reference not loaded: name="abc.pdf", mime="text/x"]`},
-		{"line breaks", "a\nb\u2028c\td.pdf", "text/plain\r", `[A2A file reference not loaded: name="a b c d.pdf", mime="text/plain "]`},
-		{"long", strings.Repeat("é", 200), "text/plain", `[A2A file reference not loaded: name="` + strings.Repeat("é", 128) + `", mime="text/plain"]`},
+		{"empty", "", "", `[File reference not loaded: name="", mime=""]`},
+		{"quotes and backslashes", `a"b\c.pdf`, `text/"x"`, `[File reference not loaded: name="abc.pdf", mime="text/x"]`},
+		{"line breaks", "a\nb\u2028c\td.pdf", "text/plain\r", `[File reference not loaded: name="a b c d.pdf", mime="text/plain "]`},
+		{"long", strings.Repeat("é", 200), "text/plain", `[File reference not loaded: name="` + strings.Repeat("é", 128) + `", mime="text/plain"]`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -34,11 +34,11 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-const compatDenied = `[A2A file reference not loaded: name="", mime="image/png"]`
+const compatDenied = `[File reference not loaded: name="", mime="image/png"]`
 
 // converterDenied is the placeholder for a file part the legacy converters
 // below returned, told apart from compatDenied by its MIME type.
-const converterDenied = `[A2A file reference not loaded: name="", mime="image/jpeg"]`
+const converterDenied = `[File reference not loaded: name="", mime="image/jpeg"]`
 
 var denyAll = fileuri.Predicate(func(context.Context, fileuri.Request) bool { return false })
 
@@ -97,7 +97,7 @@ func TestCompat_FileURIPolicy_RemoteAgent(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", tc.env)
+			t.Setenv("ADK_ALLOW_ALL_FILE_URIS", tc.env)
 			server := startA2AServer(t, &mockV2Executor{events: []v2a2a.Event{
 				v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewFileURLPart("gs://peer-charts/a.png", "image/png")),
 			}})
@@ -150,7 +150,7 @@ func TestCompat_FileURIPolicy_Executor(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", tc.env)
+			t.Setenv("ADK_ALLOW_ALL_FILE_URIS", tc.env)
 			llm := &testutil.MockModel{Responses: []*genai.Content{genai.NewContentFromText("ok", genai.RoleModel)}}
 			ag, err := llmagent.New(llmagent.Config{Name: "agent", Model: llm})
 			if err != nil {
@@ -275,7 +275,7 @@ func mustAllowPrefixes(t *testing.T, prefixes ...string) *fileuri.Policy {
 }
 
 func TestCompat_ToGenAIPart_DeniesFileURIs(t *testing.T) {
-	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	got, err := adka2a.ToGenAIPart(a2av0.FromV1Part(v2a2a.NewFileURLPart("gs://caller-files/a.png", "image/png")))
 	if err != nil {
 		t.Fatalf("ToGenAIPart() error = %v", err)

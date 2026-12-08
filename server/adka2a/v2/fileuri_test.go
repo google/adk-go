@@ -239,7 +239,7 @@ func TestToGenAIParts_DefaultPolicy(t *testing.T) {
 	}
 	want := []*genai.Part{
 		{Text: "before"},
-		{Text: `[A2A file reference not loaded: name="", mime="application/pdf"]`},
+		{Text: `[File reference not loaded: name="", mime="application/pdf"]`},
 		{InlineData: &genai.Blob{Data: []byte("bytes"), MIMEType: "text/plain"}},
 		{FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "fetch", Response: map[string]any{"ok": true}, Parts: []*genai.FunctionResponsePart{}}},
 		{Text: "after"},

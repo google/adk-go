@@ -33,7 +33,7 @@ import (
 )
 
 func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
-	t.Setenv("ADK_A2A_ALLOW_ALL_FILE_URIS", "")
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	type updateFlags struct {
 		append    bool
 		lastChunk bool
@@ -361,11 +361,11 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 				newPartialEvent("lo"),
 				// The default file URI policy turns the file part into text,
 				// which aggregates with the text around it.
-				newPartialEvent(`[A2A file reference not loaded: name="", mime="image/png"]`),
+				newPartialEvent(`[File reference not loaded: name="", mime="image/png"]`),
 				newPartialEvent("wor"),
 				newPartialEvent("ld"),
 				newEvent(
-					&genai.Part{Text: `Hello[A2A file reference not loaded: name="", mime="image/png"]world`},
+					&genai.Part{Text: `Hello[File reference not loaded: name="", mime="image/png"]world`},
 				),
 				newCompletedEvent(),
 			},

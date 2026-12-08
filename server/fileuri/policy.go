@@ -46,7 +46,7 @@ import (
 
 // allowAllEnv names the environment variable that makes the default (nil)
 // policy behave as AllowAll.
-const allowAllEnv = "ADK_A2A_ALLOW_ALL_FILE_URIS"
+const allowAllEnv = "ADK_ALLOW_ALL_FILE_URIS"
 
 // gcsBucket matches a Cloud Storage bucket name.
 var gcsBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$`)
@@ -65,10 +65,10 @@ func init() {
 // A file part whose URI the policy denies reaches the model as a text
 // placeholder that names the file's name and MIME type, never its URI:
 //
-//	[A2A file reference not loaded: name="report.pdf", mime="application/pdf"]
+//	[File reference not loaded: name="report.pdf", mime="application/pdf"]
 //
 // A denied file inside a function response is dropped from it. Denying never
-// fails the request. Each denial adds an event named "a2a.file_uri_denied" to
+// fails the request. Each denial adds an event named "file_uri_denied" to
 // the span in the context, if there is one. In a program that imports
 // server/adka2a/v2, as the A2A server and remote agent do, it also logs a
 // warning through the a2a-go log package (the logger attached to the context,
@@ -76,7 +76,7 @@ func init() {
 // or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
-// ADK_A2A_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" (any
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" (any
 // letter case) when a part is checked. Then it behaves as [AllowAll]. The
 // variable is a rollback switch for operators: it never affects a policy set
 // in code. The zero value, &Policy{}, is a policy set in code that denies
