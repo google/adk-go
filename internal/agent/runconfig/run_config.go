@@ -16,6 +16,7 @@ package runconfig
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"google.golang.org/genai"
@@ -39,6 +40,39 @@ type RunConfig struct {
 	StreamingMode StreamingMode
 	Live          *agent.LiveRunConfig
 
+	// LiveRequestQueue is the caller-supplied queue attached via
+	// runner.WithLiveRequestQueue or agent.WithLiveRequestQueue. Flow.RunLive
+	// drains it directly.
+	LiveRequestQueue *agent.LiveRequestQueue
+
+	// RunnerQueueLocked reports whether the runner installed an explicit
+	// caller-supplied LiveRequestQueue via runner.WithLiveRequestQueue, which
+	// takes precedence over context-attached queues.
+	RunnerQueueLocked bool
+
+	// RunnerManagedLive reports whether this RunConfig belongs to a Runner.RunLive
+	// invocation, so Flow.RunLive skips direct in-memory session updates even when
+	// sub-agents override or clear LiveRequestQueue.
+	RunnerManagedLive bool
+
+	// OnLiveRequestRead validates, normalizes, and records a request dequeued
+	// directly from LiveRequestQueue by Flow.RunLive.
+	OnLiveRequestRead func(*agent.LiveRequest) error
+
+	// OnLiveRequestSend records a request accepted via LiveSession.Send inside
+	// Flow.RunLive before sending it to the live connection when requests are not
+	// buffered in a queue.
+	OnLiveRequestSend func(agent.LiveRequest) error
+
+	// WaitLiveTransferPersist, when set, blocks until the event with eventID,
+	// the function response event of a live transfer, has been handled by the
+	// runner: persisted, or skipped as an event the runner does not persist.
+	// It reports whether the target may start: false when persisting failed,
+	// when ctx ended, or when the runner stopped consuming events first.
+	// Runner.RunLive sets it; Flow.RunLive calls it before it starts the
+	// transfer target, so that the target sees the response in the session.
+	WaitLiveTransferPersist func(ctx context.Context, eventID string) bool
+
 	// MaxLLMCalls is the resolved model-call budget for this invocation. See
 	// ResolveMaxLLMCalls. Non-positive means no limit.
 	MaxLLMCalls int
@@ -57,6 +91,143 @@ type RunConfig struct {
 	// agent it runs, so one budget covers the whole invocation rather than one
 	// budget per agent.
 	llmCalls atomic.Int64
+
+	// unreadLive retains a LiveRequest dequeued from LiveRequestQueue when a
+	// connection or sub-agent stopped before consuming it. RunConfigs reading
+	// the same queue share one buffer; ensureUnread allocates it on first use.
+	unreadLive atomic.Pointer[unreadLiveRequests]
+
+	// parent points to the root RunConfig of the invocation when this RunConfig
+	// was derived via WithLiveRequestQueue or ForNewLiveSession, sharing llmCalls
+	// without copying atomics.
+	parent *RunConfig
+}
+
+type unreadLiveRequests struct {
+	mu    sync.Mutex
+	items []agent.LiveRequest
+}
+
+// PushUnreadLiveRequest prepends req to the retained unread live requests so
+// the next connection or sub-agent consumes it before reading from
+// LiveRequestQueue.
+func (c *RunConfig) PushUnreadLiveRequest(req agent.LiveRequest) {
+	if c == nil {
+		return
+	}
+	u := c.ensureUnread()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.items = append([]agent.LiveRequest{req}, u.items...)
+}
+
+// PopUnreadLiveRequest removes and returns a retained unread live request, and
+// false when none is retained.
+func (c *RunConfig) PopUnreadLiveRequest() (agent.LiveRequest, bool) {
+	if c == nil {
+		return agent.LiveRequest{}, false
+	}
+	u := c.ensureUnread()
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.items) == 0 {
+		return agent.LiveRequest{}, false
+	}
+	req := u.items[0]
+	u.items = u.items[1:]
+	return req, true
+}
+
+func (c *RunConfig) ensureUnread() *unreadLiveRequests {
+	if u := c.unreadLive.Load(); u != nil {
+		return u
+	}
+	c.unreadLive.CompareAndSwap(nil, &unreadLiveRequests{})
+	return c.unreadLive.Load()
+}
+
+func (c *RunConfig) root() *RunConfig {
+	if c != nil && c.parent != nil {
+		return c.parent
+	}
+	return c
+}
+
+func (c *RunConfig) hasConfigBesidesQueue() bool {
+	return c != nil && (c.Live != nil ||
+		c.RunnerQueueLocked ||
+		c.RunnerManagedLive ||
+		c.OnLiveRequestRead != nil ||
+		c.OnLiveRequestSend != nil ||
+		c.WaitLiveTransferPersist != nil ||
+		c.MaxLLMCalls != 0 ||
+		c.HTTPOptions != nil ||
+		c.Labels != nil)
+}
+
+// WithLiveRequestQueue returns a bidirectional RunConfig carrying q while
+// preserving invocation-wide configuration and delegating shared invocation
+// state (llmCalls) to the root RunConfig. The result shares c's unread-request
+// buffer when q is c's own non-nil queue, and has its own otherwise. It returns
+// nil when q is nil and c is nil or holds no settings besides LiveRequestQueue.
+func (c *RunConfig) WithLiveRequestQueue(q *agent.LiveRequestQueue) *RunConfig {
+	if c == nil {
+		if q == nil {
+			return nil
+		}
+		return &RunConfig{
+			StreamingMode:    StreamingModeBidi,
+			LiveRequestQueue: q,
+		}
+	}
+	if q == nil && !c.hasConfigBesidesQueue() {
+		return nil
+	}
+	out := &RunConfig{
+		StreamingMode:           StreamingModeBidi,
+		Live:                    c.Live,
+		LiveRequestQueue:        q,
+		RunnerQueueLocked:       c.RunnerQueueLocked,
+		RunnerManagedLive:       c.RunnerManagedLive,
+		OnLiveRequestRead:       c.OnLiveRequestRead,
+		OnLiveRequestSend:       c.OnLiveRequestSend,
+		WaitLiveTransferPersist: c.WaitLiveTransferPersist,
+		MaxLLMCalls:             c.MaxLLMCalls,
+		HTTPOptions:             c.HTTPOptions,
+		Labels:                  c.Labels,
+		parent:                  c.root(),
+	}
+	if q != nil && q == c.LiveRequestQueue {
+		out.unreadLive.Store(c.ensureUnread())
+	}
+	return out
+}
+
+// ForNewLiveSession returns the RunConfig for a new live session of the same
+// invocation, such as the target of a live transfer, that connects with live.
+// It keeps c's queue, its unread-request buffer, its recording hooks and its
+// invocation-wide settings, and shares llmCalls with c's root, leaving c
+// unmodified. A nil c yields a RunConfig carrying only live.
+func (c *RunConfig) ForNewLiveSession(live *agent.LiveRunConfig) *RunConfig {
+	if c == nil {
+		return &RunConfig{StreamingMode: StreamingModeBidi, Live: live}
+	}
+	out := &RunConfig{
+		StreamingMode:           StreamingModeBidi,
+		Live:                    live,
+		LiveRequestQueue:        c.LiveRequestQueue,
+		RunnerQueueLocked:       c.RunnerQueueLocked,
+		RunnerManagedLive:       c.RunnerManagedLive,
+		OnLiveRequestRead:       c.OnLiveRequestRead,
+		OnLiveRequestSend:       c.OnLiveRequestSend,
+		WaitLiveTransferPersist: c.WaitLiveTransferPersist,
+		MaxLLMCalls:             c.MaxLLMCalls,
+		HTTPOptions:             c.HTTPOptions,
+		Labels:                  c.Labels,
+		parent:                  c.root(),
+	}
+	out.unreadLive.Store(c.ensureUnread())
+	return out
 }
 
 func ToContext(ctx context.Context, cfg *RunConfig) context.Context {

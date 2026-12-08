@@ -670,6 +670,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 
 			connectedAt := time.Now()
+			var liveSessionID string
+			if liveSession.SetupComplete != nil {
+				liveSessionID = liveSession.SetupComplete.SessionID
+			}
 			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
 
 			cleanup := func() {
@@ -717,6 +721,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return
 					}
 					if resp != nil {
+						if resp.LiveSessionID == "" {
+							resp.LiveSessionID = liveSessionID
+						}
 						if resp.SessionResumptionHandle != "" {
 							if isIContext {
 								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
@@ -756,7 +763,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
+							if err := liveConn.SendContent(connCtx, req.Content, false); err != nil {
 								select {
 								case errChan <- liveConnError{err: err, at: time.Now()}:
 								case <-connCtx.Done():
@@ -806,6 +813,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
+						(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
+						ev.LiveSessionID = ""
+					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {
@@ -815,6 +826,20 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						}
 						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
 					}
+					// Snapshot the response fields this loop reads after publishing ev:
+					// downstream consumers such as OnEvent callbacks may rewrite *ev in place.
+					hasContent := ev.LLMResponse.Content != nil
+					interrupted := ev.LLMResponse.Interrupted
+					turnComplete := ev.LLMResponse.TurnComplete
+					callResp := ev.LLMResponse
+					if len(fnCalls) > 0 && callResp.Content != nil {
+						callResp.Content = copyContent(callResp.Content)
+						for _, part := range callResp.Content.Parts {
+							if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
+								part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
+							}
+						}
+					}
 					if !sess.pushEvent(ev) {
 						cleanup()
 						return
@@ -823,17 +848,17 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					// consecutive budget starts over; shortLivedReconnects does
 					// not, which is what bounds a backend that serves one frame
 					// per connection and then hangs up.
-					if ev != nil && ev.LLMResponse.Content != nil {
+					if hasContent {
 						reconnectAttempts = 0
 						currentBackoff = policy.initialBackoff
 					}
 					// Flush caches if needed
 					if runCfg.Live.SaveLiveBlob {
 						var flushUser, flushModel bool
-						if ev.LLMResponse.Interrupted {
+						if interrupted {
 							flushModel = true
 						}
-						if ev.LLMResponse.TurnComplete {
+						if turnComplete {
 							flushUser = true
 							flushModel = true
 						}
@@ -853,7 +878,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						}
 					}
 					if len(fnCalls) > 0 {
-						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
+						respEv, err := f.handleFunctionCalls(ctx, tools, &callResp, nil, sess)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()
@@ -1811,6 +1836,9 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					Parts: parts,
 				},
 			}
+			if liveSess != nil {
+				ev.LiveSessionID = resp.LiveSessionID
+			}
 			ev.Author = ctx.Agent().Name()
 			ev.Branch = ctx.Branch()
 			ev.Actions = *toolCtx.Actions()
@@ -2094,6 +2122,7 @@ func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Even
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: result.LiveSessionID,
 	}
 	result.Actions = *actions
 	return result, nil
