@@ -35,6 +35,13 @@ type LiveRequest struct {
 }
 
 // LiveRunConfig contains options for configuring a live session.
+//
+// The zero value leaves all optional live-connection sub-configs unset. ADK
+// deep-copies LiveRunConfig and its slices and pointed-to sub-configs
+// synchronously before RunLive returns, so callers may reuse and mutate a
+// LiveRunConfig afterward without data races or aliasing server-issued updates
+// such as session resumption handles. Callers must not mutate slices or
+// pointed-to fields concurrently with the RunLive call itself.
 type LiveRunConfig struct {
 	ResponseModalities       []genai.Modality
 	SpeechConfig             *genai.SpeechConfig
