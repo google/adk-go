@@ -235,20 +235,29 @@ func (l *toolsetLister) start(root agent.Agent) {
 func (l *toolsetLister) tools(a agent.Agent, toolset tool.Toolset) ([]tool.Tool, error) {
 	use := toolsetUse{agent: a, toolset: toolset}
 	listing, _ := l.findStarted(use)
-	if listing == nil {
-		listing = listTools(l.ctx, use)
-	}
-	select {
-	case <-listing.done:
-		return listing.tools, listing.err
-	case <-l.waiting.Done():
-	}
-	// Both can be ready at once, and select picks either.
-	select {
-	case <-listing.done:
-		return listing.tools, listing.err
-	default:
-		return nil, errStillListing
+	for retried := false; ; {
+		if listing == nil {
+			listing = listTools(l.ctx, use)
+		}
+		select {
+		case <-listing.done:
+			// A prior graph's timed-out listing can still be tearing down when
+			// this graph begins; retry once it exits if our budget remains.
+			if !retried && errors.Is(listing.err, errStillListing) && l.waiting.Err() == nil {
+				retried = true
+				listing = nil
+				continue
+			}
+			return listing.tools, listing.err
+		case <-l.waiting.Done():
+		}
+		// Both can be ready at once, and select picks either.
+		select {
+		case <-listing.done:
+			return listing.tools, listing.err
+		default:
+			return nil, errStillListing
+		}
 	}
 }
 
