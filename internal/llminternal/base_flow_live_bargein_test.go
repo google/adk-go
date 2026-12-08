@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"iter"
 	"strings"
@@ -24,11 +25,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
+	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -97,6 +101,101 @@ func TestRunLive_GoAwayReconnectAndVoiceActivityEvents(t *testing.T) {
 	}
 	if !sawVoiceActivity {
 		t.Errorf("expected VoiceActivity event in stream")
+	}
+}
+
+func TestRunLive_BargeInFlushAndVisualFrameZipArchive(t *testing.T) {
+	audioB64 := base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4})
+	userFrameReceived := make(chan struct{})
+	client := startLiveServerWithSetupComplete(t, func(int) string {
+		return `{"setupComplete":{"sessionId":"s-blob"}}`
+	}, func(_ int, conn *websocket.Conn) {
+		for range 2 {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+		close(userFrameReceived)
+		if !writeFrames(t, conn,
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"`+audioB64+`"}}]}}}`,
+			`{"serverContent":{"interrupted":true}}`,
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"done"}]},"turnComplete":true}}`,
+		) {
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+
+	artSvc := artifact.InMemoryService()
+	sessSvc := session.InMemoryService()
+	created, err := sessSvc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u1", SessionID: "s1"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	liveCfg := &agent.LiveRunConfig{SaveLiveBlob: true}
+	baseCtx, cancel := context.WithCancel(runconfig.ToContext(t.Context(), &runconfig.RunConfig{
+		StreamingMode: runconfig.StreamingModeBidi,
+		Live:          liveCfg,
+	}))
+	defer cancel()
+	ctx := icontext.NewInvocationContext(baseCtx, icontext.InvocationContextParams{
+		Session: created.Session,
+		Agent:   &mockAgent{name: "live_agent"},
+		Artifacts: &artifactinternal.Artifacts{
+			Service:   artSvc,
+			AppName:   "app",
+			UserID:    "u1",
+			SessionID: "s1",
+		},
+	})
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: liveOnlyProcessors,
+	}
+	liveSess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = liveSess.Close() }()
+
+	if err := liveSess.Send(agent.LiveRequest{RealtimeInput: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{9, 8}}}); err != nil {
+		t.Fatalf("Send audio: %v", err)
+	}
+	if err := liveSess.Send(agent.LiveRequest{RealtimeInput: &genai.Blob{MIMEType: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff}}}); err != nil {
+		t.Fatalf("Send image: %v", err)
+	}
+	<-userFrameReceived
+
+	next, stop := iter.Pull2(seq)
+	defer stop()
+	events := pullLiveUntil(t, next, func(ev *session.Event) bool {
+		return ev.TurnComplete
+	})
+	cancelAndDrainLive(cancel, next)
+
+	var kinds []string
+	for _, ev := range events {
+		switch {
+		case ev.Interrupted:
+			kinds = append(kinds, "interrupted")
+		case ev.Content != nil && len(ev.Content.Parts) > 0 && ev.Content.Parts[0].FileData != nil:
+			uri := ev.Content.Parts[0].FileData.FileURI
+			switch {
+			case strings.Contains(uri, "output_audio"):
+				kinds = append(kinds, "flush_model_audio")
+			case strings.Contains(uri, "input_audio"):
+				kinds = append(kinds, "flush_user_audio")
+			case strings.Contains(uri, "input_visual"):
+				kinds = append(kinds, "flush_user_visual")
+			}
+		case ev.TurnComplete:
+			kinds = append(kinds, "turn_complete")
+		}
+	}
+	wantOrder := []string{"interrupted", "flush_model_audio", "flush_user_audio", "flush_user_visual", "turn_complete"}
+	if diff := cmp.Diff(wantOrder, kinds); diff != "" {
+		t.Errorf("barge-in and turn-complete flush event order mismatch (-want +got):\n%s", diff)
 	}
 }
 

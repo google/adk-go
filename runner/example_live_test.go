@@ -15,6 +15,8 @@
 package runner_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +25,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 
@@ -32,6 +35,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -804,4 +808,104 @@ func ExampleRunner_RunLive_close() {
 	// tool canceled: true
 	// Send after Close returns io.EOF: true
 	// queue closed: false
+}
+
+// With LiveRunConfig.SaveLiveBlob enabled and an ArtifactService on the runner,
+// ADK caches user audio, model audio, and user image frames and flushes them
+// on TurnComplete as FileData events in order (user audio, model audio, user
+// image ZIP archive) before yielding the TurnComplete event.
+func ExampleRunner_RunLive_saveLiveBlob() {
+	srv := startScriptedLiveServer(liveScript{
+		turnOnly: true,
+		afterInput: []string{
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"bW9kZWwtcGNt"}}]},"turnComplete":true}}`,
+		},
+	})
+	defer srv.stop()
+
+	ctx := context.Background()
+	artifacts := artifact.InMemoryService()
+	llm, err := gemini.NewModel(ctx, "gemini-live-2.5-flash-native-audio", &genai.ClientConfig{
+		Backend:     genai.BackendGeminiAPI,
+		APIKey:      "fake-key",
+		HTTPOptions: genai.HTTPOptions{BaseURL: srv.url},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	a, err := llmagent.New(llmagent.Config{Name: "media_agent", Model: llm})
+	if err != nil {
+		log.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		ArtifactService:   artifacts,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	queue := agent.NewLiveRequestQueue()
+	queue.SendRealtime(&genai.Blob{MIMEType: "audio/pcm;rate=16000", Data: []byte("user-pcm")})
+	queue.SendRealtime(&genai.Blob{MIMEType: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff, 0xd9}})
+	queue.SendContent(genai.NewContentFromText("Describe this frame.", genai.RoleUser))
+
+	liveSess, events, err := r.RunLive(ctx, "user", "s1", agent.LiveRunConfig{SaveLiveBlob: true}, runner.WithLiveRequestQueue(queue))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer func() { _ = liveSess.Close() }()
+
+	var zipFileName string
+	for ev, err := range events {
+		if err != nil {
+			log.Fatal(err)
+		}
+		if ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				if p.FileData != nil {
+					fmt.Printf("saved %s artifact: %s\n", ev.Author, p.FileData.MIMEType)
+					if p.FileData.MIMEType == "application/zip" {
+						// URI format: artifact://app/user/s1/<filename>#<version>
+						afterSlash := p.FileData.FileURI[strings.LastIndex(p.FileData.FileURI, "/")+1:]
+						zipFileName, _, _ = strings.Cut(afterSlash, "#")
+					}
+				}
+			}
+		}
+		if ev.TurnComplete {
+			fmt.Println("turn complete received")
+			queue.Close()
+		}
+	}
+
+	loaded, err := artifacts.Load(ctx, &artifact.LoadRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+		FileName:  zipFileName,
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(loaded.Part.InlineData.Data), int64(len(loaded.Part.InlineData.Data)))
+	if err != nil {
+		log.Fatal(err)
+	}
+	var names []string
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+	}
+	slices.Sort(names)
+	fmt.Printf("zip entries: %v\n", names)
+
+	// Output:
+	// saved user artifact: audio/pcm;rate=16000
+	// saved media_agent artifact: audio/pcm;rate=24000
+	// saved user artifact: application/zip
+	// turn complete received
+	// zip entries: [frames/frame_0000.jpeg metadata.json]
 }

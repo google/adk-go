@@ -445,9 +445,11 @@ func awaitStreamingTools(ctx context.Context, dones []<-chan struct{}, limit tim
 }
 
 type eventOrError struct {
-	event     *session.Event
-	err       error
-	onReceive func()
+	event         *session.Event
+	err           error
+	ack           chan struct{}
+	ackOnContinue bool
+	onReceive     func()
 }
 
 func newLiveSessionImpl() *liveSessionImpl {
@@ -604,6 +606,27 @@ func (s *liveSessionImpl) sendInternal(ctxDone <-chan struct{}, req agent.LiveRe
 	}
 }
 
+func (s *liveSessionImpl) runEnded() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) yieldWithAck(yield func(*session.Event, error) bool, res eventOrError) bool {
+	if res.ack == nil {
+		return yield(res.event, res.err)
+	}
+	endedBefore := s.runEnded()
+	ok := yield(res.event, res.err)
+	if (!res.ackOnContinue || ok) && (endedBefore || !s.runEnded()) {
+		close(res.ack)
+	}
+	return ok
+}
+
 func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		for {
@@ -612,7 +635,7 @@ func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 				if res.onReceive != nil {
 					res.onReceive()
 				}
-				if !yield(res.event, res.err) {
+				if !s.yieldWithAck(yield, res) {
 					return
 				}
 			case <-s.done:
@@ -650,8 +673,21 @@ func (s *liveSessionImpl) stop(cause error) {
 }
 
 func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
+	return s.pushEventWithAck(ev, nil)
+}
+
+func (s *liveSessionImpl) pushEventWithAck(ev *session.Event, ack chan struct{}) bool {
 	select {
-	case s.outputCh <- eventOrError{event: ev}:
+	case s.outputCh <- eventOrError{event: ev, ack: ack}:
+		return true
+	case <-s.done:
+		return false
+	}
+}
+
+func (s *liveSessionImpl) pushEventWithContinueAck(ev *session.Event, ack chan struct{}) bool {
+	select {
+	case s.outputCh <- eventOrError{event: ev, ack: ack, ackOnContinue: true}:
 		return true
 	case <-s.done:
 		return false
@@ -974,6 +1010,20 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			if !liveSessionClosed(runCtx) {
 				sess.setFinalError(err)
 			}
+		}
+		waitAck := func(ack <-chan struct{}) bool {
+			select {
+			case <-ack:
+				return true
+			case <-sess.done:
+				return false
+			case <-runCtx.Done():
+				return false
+			}
+		}
+		pushAndWaitContinue := func(ev *session.Event) bool {
+			ack := make(chan struct{})
+			return sess.pushEventWithContinueAck(ev, ack) && waitAck(ack)
 		}
 
 		nreq := &model.LLMRequest{
@@ -1309,8 +1359,13 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return false
 					}
 				} else if hasRealtimeInput(req.RealtimeInput) {
-					if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && strings.HasPrefix(blob.MIMEType, "audio/") {
-						sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+					if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob {
+						switch {
+						case strings.HasPrefix(blob.MIMEType, "audio/"):
+							sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+						case strings.HasPrefix(blob.MIMEType, "image/"):
+							sess.audioMgr.CacheVisualFrame(ctx, blob.Data, blob.MIMEType)
+						}
 					}
 					if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
 						sendConnErr(err, false)
@@ -1635,6 +1690,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				interrupted := ev.LLMResponse.Interrupted
 				turnComplete := ev.LLMResponse.TurnComplete
 				shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
+				isBargeIn := interrupted && !turnComplete
 				flushUser := turnComplete && !interrupted
 				callResp := ev.LLMResponse
 				if len(fnCalls) > 0 && callResp.Content != nil {
@@ -1659,14 +1715,25 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					}
 					return true
 				}
-				if shouldFlush {
+				if shouldFlush && !isBargeIn {
 					if !flushAndPush(flushUser) {
 						return false
 					}
 				}
-				if !sess.pushEvent(ev) {
+				var pushed bool
+				if shouldFlush && isBargeIn {
+					pushed = pushAndWaitContinue(ev)
+				} else {
+					pushed = sess.pushEvent(ev)
+				}
+				if !pushed {
 					cleanup()
 					return false
+				}
+				if shouldFlush && isBargeIn {
+					if !flushAndPush(false) {
+						return false
+					}
 				}
 				if hasContent {
 					reconnectAttempts = 0
