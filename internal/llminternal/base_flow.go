@@ -25,6 +25,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -1546,28 +1547,73 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						case err == lookupErr: // No on-tool-error callback answered.
 							result = toolNotFoundResponse(fnCall.Name, toolNames)
 						case err != nil:
-							result = map[string]any{"error": err.Error()}
+							errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+							result = map[string]any{"error": errText}
 						}
 					}
 				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					if liveSess != nil {
-						result = map[string]any{"status": "The function is running asynchronously and the results are pending."}
+					// A streaming tool goes through the same callback pipeline as
+					// a plain function tool, in live mode and outside it, as it
+					// does in adk-python. A callback that answers the call or
+					// fails it keeps the stream from starting.
+					response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
+					switch {
+					case response != nil || cbErr != nil:
+						// A callback answered the call, so the tool never runs.
+						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+					case liveSess != nil:
 						cancelCtx, cancel := context.WithCancel(toolCtx)
 						cancelToolCtx := &cancelledToolContext{
 							ToolContext: toolCtx,
 							cancelCtx:   cancelCtx,
 						}
-						if impl, ok := liveSess.(*liveSessionImpl); ok {
-							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+						liveImpl, _ := liveSess.(*liveSessionImpl)
+						// The stream outlives this call, so it gets its own copy
+						// of the arguments: the before-tool callbacks' rewrites
+						// reach it, but a callback that keeps args, or an
+						// after-tool callback that edits them, never shares a
+						// map with the background goroutine.
+						streamArgs := cloneArgs(args)
+						// Registering before the after-tool callbacks run keeps a
+						// stop_streaming call from the same batch able to find
+						// this one, as it was before the callbacks ran here.
+						if liveImpl != nil {
+							liveImpl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
+						}
+						// The after-tool callbacks see the pending-result
+						// placeholder the model gets, and one that fails the call
+						// stops the stream before it starts.
+						pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+						response, cbErr := f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
+						if cbErr != nil {
+							if liveImpl != nil {
+								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+							}
+							cancel()
+							errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
+							result = map[string]any{"error": errText}
+							break
+						}
+						result = response
+						// A stop_streaming call in the same batch can run while
+						// the after-tool callbacks do. It finds this tool
+						// registered, cancels it and reports success, so the
+						// stream must not start once they return.
+						if cancelCtx.Err() != nil {
+							if liveImpl != nil {
+								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+							}
+							cancel()
+							break
 						}
 						go func() {
 							defer func() {
-								if impl, ok := liveSess.(*liveSessionImpl); ok {
-									impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
+								if liveImpl != nil {
+									liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
 								}
 								cancel()
 							}()
-							for chunk, err := range streamTool.RunStream(cancelToolCtx, args) {
+							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
 								select {
 								case <-cancelCtx.Done():
 									return
@@ -1591,25 +1637,28 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								}
 							}
 						}()
-					} else {
+					default:
 						var sb strings.Builder
-						for chunk, err := range streamTool.RunStream(toolCtx, args) {
+						var runErr error
+						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
 							if err != nil {
-								errText, _ := toolinternal.ModelErrorText(streamTool.Name(), err)
-								result = map[string]any{"error": errText}
+								runErr = err
 								break
 							}
 							sb.WriteString(chunk)
 						}
-						if result == nil {
-							result = map[string]any{"result": sb.String()}
+						var streamed map[string]any
+						if runErr == nil {
+							streamed = map[string]any{"result": sb.String()}
 						}
+						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
 					}
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 					err := newToolNotFoundError(fnCall.Name, toolNames)
 					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
 					if err != nil {
-						result = map[string]any{"error": err.Error()}
+						errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+						result = map[string]any{"error": errText}
 					}
 				} else {
 					result = f.callTool(toolCtx, funcTool, args)
@@ -1693,29 +1742,82 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 }
 
 func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.ToolContext, tool tool.Tool, fArgs map[string]any, err error) (map[string]any, error) {
-	pluginManager := pluginManagerFromContext(toolCtx)
-	if pluginManager != nil {
-		result, err := pluginManager.RunOnToolErrorCallback(toolCtx, tool, fArgs, err)
-		if result != nil || err != nil {
-			return result, err
+	return recoverToolPanic(tool.Name(), "OnToolError", func() (map[string]any, error) {
+		pluginManager := pluginManagerFromContext(toolCtx)
+		if pluginManager != nil {
+			result, err := pluginManager.RunOnToolErrorCallback(toolCtx, tool, fArgs, err)
+			if result != nil || err != nil {
+				return result, err
+			}
 		}
+		return f.invokeOnToolErrorCallbacks(toolCtx, tool, fArgs, err)
+	})
+}
+
+// recoverToolPanic runs one step of a tool call and turns a panic in it into
+// the error a panicking function tool returns, so that the step fails the call
+// instead of ending the process. callback is the kind of callback the step
+// runs, or empty when it runs the tool itself.
+//
+// adk-python ends the run when one of these steps raises, unless the step runs
+// the tool and an on_tool_error callback answers, and cancels the calls of the
+// turn that are still running. ADK Go fails only this call, because an error
+// from a tool callback already becomes the call's function response.
+func recoverToolPanic(toolName, callback string, step func() (map[string]any, error)) (result map[string]any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			stack := debug.Stack()
+			if callback == "" {
+				result, err = nil, toolinternal.NewPanicError(toolName, r, stack)
+			} else {
+				result, err = nil, toolinternal.NewCallbackPanicError(callback, toolName, r, stack)
+			}
+		}
+	}()
+	return step()
+}
+
+// recoverStreamPanic returns the stream of streamTool with a panic in it turned
+// into the error a panicking streaming function tool yields.
+func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.ToolContext, args any) iter.Seq2[string, error] {
+	return func(yield func(string, error) bool) {
+		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
+		canYield := true
+		callerYield := yield
+		yield = func(chunk string, err error) bool {
+			canYield = false
+			canYield = callerYield(chunk, err)
+			return canYield
+		}
+		defer func() {
+			if r := recover(); r != nil {
+				if !canYield {
+					panic(r)
+				}
+				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
+			}
+		}()
+		streamTool.RunStream(toolCtx, args)(yield)
 	}
-	return f.invokeOnToolErrorCallbacks(toolCtx, tool, fArgs, err)
 }
 
 func (f *Flow) runBeforeToolCallbacks(toolCtx agent.ToolContext, tool tool.Tool, fArgs map[string]any) (map[string]any, error) {
-	if pluginManager := pluginManagerFromContext(toolCtx); pluginManager != nil {
-		if result, err := pluginManager.RunBeforeToolCallback(toolCtx, tool, fArgs); result != nil || err != nil {
-			return result, err
+	return recoverToolPanic(tool.Name(), "BeforeTool", func() (map[string]any, error) {
+		if pluginManager := pluginManagerFromContext(toolCtx); pluginManager != nil {
+			if result, err := pluginManager.RunBeforeToolCallback(toolCtx, tool, fArgs); result != nil || err != nil {
+				return result, err
+			}
 		}
-	}
-	return f.invokeBeforeToolCallbacks(toolCtx, tool, fArgs)
+		return f.invokeBeforeToolCallbacks(toolCtx, tool, fArgs)
+	})
 }
 
 func (f *Flow) callTool(toolCtx agent.ToolContext, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
-		response, err = tool.Run(toolCtx, fArgs)
+		response, err = recoverToolPanic(tool.Name(), "", func() (map[string]any, error) {
+			return tool.Run(toolCtx, fArgs)
+		})
 	}
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
@@ -1724,14 +1826,23 @@ func (f *Flow) callTool(toolCtx agent.ToolContext, tool toolinternal.FunctionToo
 // callbacks and its outcome to the after-tool callbacks, and returns the
 // function response for the model.
 func (f *Flow) finishToolCall(toolCtx agent.ToolContext, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
+	if err != nil {
+		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
+		return map[string]any{"error": errText}
+	}
+	return response
+}
+
+// finishToolCallResult is finishToolCall without the final step of turning an
+// error into a function response, for a caller that acts on the error itself:
+// a live streaming tool does not start when a callback has failed its call.
+func (f *Flow) finishToolCallResult(toolCtx agent.ToolContext, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	pluginManager := pluginManagerFromContext(toolCtx)
 	var errorResponse map[string]any
 	var cbErr error
-	if err != nil && pluginManager != nil {
-		errorResponse, cbErr = pluginManager.RunOnToolErrorCallback(toolCtx, tool, fArgs, err)
-	}
-	if err != nil && errorResponse == nil && cbErr == nil {
-		errorResponse, cbErr = f.invokeOnToolErrorCallbacks(toolCtx, tool, fArgs, err)
+	if err != nil {
+		errorResponse, cbErr = f.runOnToolErrorCallbacks(toolCtx, tool, fArgs, err)
 	}
 	if errorResponse != nil || cbErr != nil {
 		response = errorResponse
@@ -1741,21 +1852,21 @@ func (f *Flow) finishToolCall(toolCtx agent.ToolContext, tool tool.Tool, fArgs, 
 	var alteredResponse map[string]any
 	var alteredErr error
 	if pluginManager != nil {
-		alteredResponse, alteredErr = pluginManager.RunAfterToolCallback(toolCtx, tool, fArgs, response, err)
+		alteredResponse, alteredErr = recoverToolPanic(tool.Name(), "AfterTool", func() (map[string]any, error) {
+			return pluginManager.RunAfterToolCallback(toolCtx, tool, fArgs, response, err)
+		})
 	}
 	if alteredResponse == nil && alteredErr == nil {
-		alteredResponse, alteredErr = f.invokeAfterToolCallbacks(toolCtx, tool, fArgs, response, err)
+		alteredResponse, alteredErr = recoverToolPanic(tool.Name(), "AfterTool", func() (map[string]any, error) {
+			return f.invokeAfterToolCallbacks(toolCtx, tool, fArgs, response, err)
+		})
 	}
 	if alteredResponse != nil || alteredErr != nil {
 		response = alteredResponse
 		err = alteredErr
 	}
 
-	if err != nil {
-		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
-	}
-	return response
+	return response, err
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks
