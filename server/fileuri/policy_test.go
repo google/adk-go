@@ -70,6 +70,8 @@ var neverSafe = []string{
 	"gs://bucket/a\xffb.pdf",
 	"gs://bucket/50%.pdf",
 	"gs://bucket/my report/../secret.pdf",
+	"gs://bucket/a/..\u2009/secret.pdf",
+	"gs://bucket/a/\u3000../secret.pdf",
 	"gs://bucket/a b%2Fc.pdf",
 	"gs://bucket/a b%2e%2e/c.pdf",
 	"gs://bucket/a b/%2E%2E/c.pdf",
