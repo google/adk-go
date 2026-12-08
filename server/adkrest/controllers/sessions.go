@@ -25,6 +25,8 @@ import (
 	"slices"
 	"strings"
 
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+
 	"github.com/gorilla/mux"
 	"google.golang.org/genai"
 
@@ -32,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
@@ -42,8 +45,9 @@ import (
 
 // SessionsAPIController is the controller for the Sessions API.
 type SessionsAPIController struct {
-	service    session.Service
-	authorizer authz.Authorizer
+	service       session.Service
+	authorizer    authz.Authorizer
+	fileURIPolicy *fileuri.Policy
 }
 
 // NewSessionsAPIController creates a new SessionsAPIController.
@@ -54,6 +58,15 @@ func NewSessionsAPIController(service session.Service) *SessionsAPIController {
 // WithAuthorizer sets the authorizer for the Controller. Provided in order not to change NewSessionsAPIController.
 func (c *SessionsAPIController) WithAuthorizer(authorizer authz.Authorizer) {
 	c.authorizer = authorizer
+}
+
+// WithFileURIPolicy sets the policy that decides which file URIs in the events
+// of a new session are stored, and so reach the model on a later run. A denied
+// file part is stored as a text placeholder. A nil policy, the default, denies
+// every file URI, unless the ADK_ALLOW_ALL_FILE_URIS environment variable is
+// "1" or "true". See [fileuri.Policy].
+func (c *SessionsAPIController) WithFileURIPolicy(policy *fileuri.Policy) {
+	c.fileURIPolicy = policy
 }
 
 // CreateSessionHandler is an HTTP handler for the create session API.
@@ -93,6 +106,11 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 	if err := validateSessionInitializationEvents(createSessionRequest.Events); err != nil {
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
+	}
+	// After validation, so a denied file part replaced by placeholder text
+	// cannot hide anything else the part carried from it.
+	for i, event := range createSessionRequest.Events {
+		createSessionRequest.Events[i].Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
 	}
 	// Convert every event before creating anything, so an event the request
 	// cannot carry is a 400 with no session left behind, rather than a 500

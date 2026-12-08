@@ -38,6 +38,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/server/adkrest/internal/fakes"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -288,6 +289,49 @@ func TestRunLiveHandler_ForwardsTextMessages(t *testing.T) {
 	}
 
 	closeLiveClient(t, conn, liveSession)
+}
+
+func TestRunLiveHandler_FileURIPolicy(t *testing.T) {
+	admitting, err := fileuri.AllowPrefixes("gs://shared-bucket/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		policy *fileuri.Policy
+		admit  bool
+	}{
+		{"default denies", nil, false},
+		{"configured prefix admits", admitting, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
+			liveSession := newRecordingLiveSession()
+			wsURL, _ := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: tc.policy},
+				func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+					return liveSession, func(yield func(*session.Event, error) bool) {
+						<-liveSession.closed
+					}, nil
+				})
+			conn := dialLive(t, wsURL)
+
+			if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://shared-bucket/a.pdf", MIMEType: "application/pdf"}}},
+			}}); err != nil {
+				t.Fatalf("WriteJSON(file message) failed: %v", err)
+			}
+
+			got := waitForLiveRequest(t, liveSession)
+			if got.Content == nil || len(got.Content.Parts) != 1 {
+				t.Fatalf("Content = %#v, want one part", got.Content)
+			}
+			if admitted := got.Content.Parts[0].FileData != nil; admitted != tc.admit {
+				t.Errorf("forwarded part = %#v, want file data admitted %v", got.Content.Parts[0], tc.admit)
+			}
+			closeLiveClient(t, conn, liveSession)
+		})
+	}
 }
 
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {

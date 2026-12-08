@@ -26,6 +26,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+
 	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 
@@ -35,6 +37,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -53,6 +56,7 @@ type RuntimeAPIController struct {
 	pluginConfig      runner.PluginConfig
 	autoCreateSession bool
 	authorizer        authz.Authorizer
+	fileURIPolicy     *fileuri.Policy
 
 	checkOrigin func(*http.Request) bool
 
@@ -164,9 +168,19 @@ type RuntimeAPIControllerConfig struct {
 	//
 	// optional; zero or negative means no cap
 	MaxLiveSessions int
+
+	// FileURIPolicy decides which file URIs in the messages of /run, /run_sse
+	// and /run_live reach the model. A denied file part reaches it as a text
+	// placeholder. See [fileuri.Policy].
+	//
+	// optional; nil denies every file URI, unless the ADK_ALLOW_ALL_FILE_URIS
+	// environment variable is "1" or "true"
+	FileURIPolicy *fileuri.Policy
 }
 
-// NewRuntimeAPIController creates the controller for the Runtime API.
+// NewRuntimeAPIController creates the controller for the Runtime API. It sets
+// no file URI policy, so file URIs in messages are denied unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 //
 // Deprecated: use [NewRuntimeAPIControllerWithConfig], which does not have to
 // grow a parameter every time the controller gains a setting. This one is kept
@@ -239,6 +253,7 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 		liveSlots:              liveSlots,
 		eventsCompactionConfig: cfg.Compaction,
 		authorizer:             authorizer,
+		fileURIPolicy:          cfg.FileURIPolicy,
 	}
 }
 
@@ -255,6 +270,7 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 			return nil
 		}
 	}
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	sessionEvents, err := c.runAgent(req.Context(), runAgentRequest)
 	if err != nil {
@@ -332,6 +348,7 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 			return
 		}
 	}
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	err = c.validateSessionExists(req.Context(), runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
 	if err != nil {
@@ -639,7 +656,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 				}
 
 				liveReq := agent.LiveRequest{
-					Content: apiReq.Content,
+					Content: fileuriinternal.CheckContent(req.Context(), apiReq.Content, c.fileURIPolicy.CheckPart),
 				}
 
 				if apiReq.ActivityStart != nil {
