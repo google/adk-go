@@ -163,6 +163,10 @@ func buildTransport(cfg Config) (mcp.Transport, error) {
 		}
 		stCopy := *t
 		stCopy.HTTPClient = httpClient(t.HTTPClient, cfg.Auth)
+		// An OAuthHandler needs to see 401 and 403 responses.
+		if t.OAuthHandler == nil {
+			stCopy.HTTPClient.Transport = &statusTransport{base: stCopy.HTTPClient.Transport}
+		}
 		return &stCopy, nil
 	case *mcp.SSEClientTransport:
 		if t == nil {
