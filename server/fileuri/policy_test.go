@@ -28,8 +28,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"golang.org/x/text/unicode/norm"
 	"google.golang.org/genai"
-
-	"google.golang.org/adk/v2/internal/fileuriinternal"
 )
 
 func fileDataPart(uri string) *genai.Part {
@@ -642,8 +640,9 @@ func TestPolicy_SpanEvent(t *testing.T) {
 	}
 	var got []string
 	for _, ev := range spans[0].Events() {
-		if ev.Name != fileuriinternal.DeniedEvent {
-			t.Errorf("unexpected event %q", ev.Name)
+		// The event name is public: telemetry backends query it.
+		if ev.Name != "file_uri_denied" {
+			t.Errorf("event name = %q, want file_uri_denied", ev.Name)
 		}
 		for _, attr := range ev.Attributes {
 			if strings.Contains(attr.Value.String(), "secret") || strings.Contains(attr.Value.String(), "abc123") {
