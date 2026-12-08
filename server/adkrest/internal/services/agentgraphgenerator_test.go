@@ -1132,14 +1132,13 @@ func buildGraphWithin(t *testing.T, ctx context.Context, root agent.Agent, limit
 	}
 }
 
-// startingToolset stands in for a stdio MCP server that is still starting: it
-// lists its tool once ready is closed. Like mcptoolset reusing the
-// CommandTransport of a process the MCP SDK killed, it breaks for good if the
-// context it is listed with is done before then.
+// startingToolset stands in for a slow toolset that is still starting: it
+// lists its tool once ready is closed. Canceling its listing context aborts
+// the in-flight attempt cleanly and removes it from running so later calls can
+// retry without waiting on a stuck listing.
 type startingToolset struct {
-	ready  chan struct{}
-	calls  atomic.Int32
-	broken atomic.Bool
+	ready chan struct{}
+	calls atomic.Int32
 }
 
 func newStartingToolset(t *testing.T) (ts *startingToolset, release func()) {
@@ -1153,14 +1152,10 @@ func (*startingToolset) Name() string { return "starting" }
 
 func (s *startingToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 	s.calls.Add(1)
-	if s.broken.Load() {
-		return nil, errors.New("exec: Stdout already set")
-	}
 	select {
 	case <-s.ready:
 		return []tool.Tool{&mockTool{name: "started_tool"}}, nil
 	case <-ctx.Done():
-		s.broken.Store(true)
 		return nil, ctx.Err()
 	}
 }
@@ -1310,12 +1305,15 @@ func TestAgentGraphListsToolsetsTogether(t *testing.T) {
 
 // TestAgentGraphSharesAListingStillRunning pins that graphs built while a
 // toolset is still listing wait for that listing instead of starting another,
-// so an MCP server that never answers leaves one goroutine behind rather than
-// one per graph request.
+// so a toolset that hangs in Tools leaves one goroutine behind rather than one
+// per graph request.
 func TestAgentGraphSharesAListingStillRunning(t *testing.T) {
 	shortenToolsetWait(t, 20*time.Millisecond)
-	starting, _ := newStartingToolset(t)
-	root, err := llmagent.New(llmagent.Config{Name: "root", Model: &dummyLLM{}, Toolsets: []tool.Toolset{starting}})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	var calls atomic.Int32
+	hung := sliceToolset{release: release, calls: &calls}
+	root, err := llmagent.New(llmagent.Config{Name: "root", Model: &dummyLLM{}, Toolsets: []tool.Toolset{hung}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1323,8 +1321,73 @@ func TestAgentGraphSharesAListingStillRunning(t *testing.T) {
 	for range 3 {
 		buildGraphWithin(t, context.Background(), root, 5*time.Second)
 	}
-	if got := starting.calls.Load(); got != 1 {
+	if got := calls.Load(); got != 1 {
 		t.Errorf("Tools calls = %d, want 1 shared by every graph", got)
+	}
+}
+
+type blockedToolset struct{ release chan struct{} }
+
+func (blockedToolset) Name() string { return "blocked" }
+func (b blockedToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	<-b.release
+	return nil, nil
+}
+
+type sliceToolset struct {
+	names   []string
+	release chan struct{}
+	calls   *atomic.Int32
+}
+
+func (sliceToolset) Name() string { return "slice" }
+func (s sliceToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	if s.calls != nil {
+		s.calls.Add(1)
+	}
+	if s.release != nil {
+		<-s.release
+	}
+	return []tool.Tool{newTestTool("slice_tool")}, nil
+}
+
+// TestToolsetThatCannotBeAMapKey pins that toolsets whose type cannot be a
+// map key (e.g. structs with slice fields) still start in parallel with
+// earlier slow toolsets and share an in-flight hung listing.
+func TestToolsetThatCannotBeAMapKey(t *testing.T) {
+	shortenToolsetWait(t, 200*time.Millisecond)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	root, err := llmagent.New(llmagent.Config{
+		Name:     "root",
+		Model:    &dummyLLM{},
+		Toolsets: []tool.Toolset{blockedToolset{release}, sliceToolset{names: []string{"a"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dot := buildGraphWithin(t, context.Background(), root, 5*time.Second); !strings.Contains(dot, "slice_tool") {
+		t.Errorf("slice_tool was left out behind an earlier slow toolset\n%s", dot)
+	}
+
+	shortenToolsetWait(t, 50*time.Millisecond)
+	hungRelease := make(chan struct{})
+	t.Cleanup(func() { close(hungRelease) })
+	var calls atomic.Int32
+	hung, err := llmagent.New(llmagent.Config{
+		Name:     "hung",
+		Model:    &dummyLLM{},
+		Toolsets: []tool.Toolset{sliceToolset{names: []string{"a"}, release: hungRelease, calls: &calls}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		buildGraphWithin(t, context.Background(), hung, 5*time.Second)
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("3 graph requests left %d calls to Tools, want 1 shared", n)
 	}
 }
 

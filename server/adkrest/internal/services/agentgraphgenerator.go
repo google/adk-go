@@ -470,8 +470,8 @@ func GetAgentGraph(ctx context.Context, agent agent.Agent, highlightedPairs [][]
 // It draws the tools of every toolset in the tree, so it calls Toolset.Tools,
 // and an MCP toolset connects to its server. It waits for them at most
 // toolsetWaitBudget and leaves out, and logs, a toolset that has not listed its
-// tools by then or cannot list them outside a run. A listing still running
-// when it returns is not canceled; it finishes in the background.
+// tools by then or cannot list them outside a run. Each listing's context is
+// bounded by toolsetWaitBudget and detached from caller cancellation.
 func GetAgentGraphWithTheme(ctx context.Context, agent agent.Agent, highlightedPairs [][]string, theme Theme) (string, error) {
 	graph := gographviz.NewGraph()
 	if err := graph.SetName("AgentGraph"); err != nil {

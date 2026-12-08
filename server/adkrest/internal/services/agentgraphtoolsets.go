@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"reflect"
 	"sync"
 	"time"
 
@@ -33,18 +34,20 @@ import (
 )
 
 // toolsetWaitBudget is how long a graph waits for its toolsets to list their
-// tools, counted from the start of the graph. Every toolset in the tree starts
-// listing at once, so each gets the whole budget. A toolset still listing when
-// it runs out is left out of that graph and logged.
+// tools, counted from the start of the graph, and how long a background
+// listing is allowed to run before its context is canceled. Every toolset in
+// the tree starts listing at once, so each gets the whole budget. A toolset
+// still listing when it runs out is left out of that graph and logged.
 //
-// The graph only stops waiting; it never cancels a listing. Canceling an MCP
-// toolset while it connects makes the MCP SDK close the session and kill a
-// stdio server's process, and mcptoolset cannot start that process again, so
-// every later run of the agent would fail. Left alone, the listing finishes in
-// the background and the agent's runs reuse the session it opened. Because
-// nothing is canceled, the graph's response is bounded by this budget alone,
-// with no MCP shutdown time on top, which keeps it well inside the web
-// launcher's default 15s write timeout.
+// Each listing runs on its own goroutine so the graph never waits past
+// toolsetWaitBudget for a toolset's shutdown (for a stdio MCP server that
+// ignores SIGTERM, the MCP SDK waits 5s after closing stdin and another 5s
+// after SIGTERM before killing the process, which would otherwise add up to 10s
+// and reach the web launcher's 15s write timeout). When the listing's budget
+// runs out, canceling its context frees any MCP session lock held during
+// connect so later agent runs and Close do not block forever, while mcptoolset's
+// reconnectable CommandTransport allows a slow stdio server to connect on the
+// next run.
 //
 // It is a variable so tests can shorten it.
 var toolsetWaitBudget = 5 * time.Second
@@ -69,13 +72,19 @@ type toolsetListing struct {
 	err   error
 }
 
+type unkeyableListing struct {
+	use     toolsetUse
+	listing *toolsetListing
+}
+
 var (
 	runningMu sync.Mutex
 	// running holds the listings that have not returned yet, so a graph built
 	// while one is running waits for it instead of starting another. Without
 	// it, an MCP server that never answers would leave one more goroutine
 	// behind on every graph request. A listing is removed once it returns.
-	running = map[toolsetUse]*toolsetListing{}
+	running          = map[toolsetUse]*toolsetListing{}
+	runningUnkeyable []unkeyableListing
 )
 
 // keyable reports whether use can be a map key. A toolset or agent of an
@@ -89,41 +98,73 @@ func (use toolsetUse) keyable() (ok bool) {
 	return use == use
 }
 
+func sameToolsetUse(a, b toolsetUse) bool {
+	if a.keyable() && b.keyable() {
+		return a == b
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func deleteUnkeyableListing(use toolsetUse) {
+	for i, entry := range runningUnkeyable {
+		if sameToolsetUse(entry.use, use) {
+			runningUnkeyable = append(runningUnkeyable[:i], runningUnkeyable[i+1:]...)
+			return
+		}
+	}
+}
+
 // listTools returns the listing of use's tools, joining the one already running
 // for use, if any, or starting one.
 //
 // The listing runs on its own goroutine under a context that keeps ctx's values
-// but not its cancellation or deadline, so neither the graph's budget nor the
-// request ending can cancel it. See [toolsetWaitBudget].
+// with a toolsetWaitBudget deadline rather than ctx's cancellation, so a client
+// disconnect does not abort a shared listing early, while a stalled server still
+// unblocks within toolsetWaitBudget. See [toolsetWaitBudget].
 func listTools(ctx context.Context, use toolsetUse) *toolsetListing {
 	shared := use.keyable()
+	runningMu.Lock()
+	defer runningMu.Unlock()
 	if shared {
-		runningMu.Lock()
-		defer runningMu.Unlock()
 		if l, ok := running[use]; ok {
 			return l
+		}
+	} else {
+		for _, entry := range runningUnkeyable {
+			if sameToolsetUse(entry.use, use) {
+				return entry.listing
+			}
 		}
 	}
 	l := &toolsetListing{done: make(chan struct{})}
 	if shared {
 		running[use] = l
+	} else {
+		runningUnkeyable = append(runningUnkeyable, unkeyableListing{use: use, listing: l})
 	}
-	listCtx := newGraphContext(context.WithoutCancel(ctx), use.agent)
+	listBase, cancelList := context.WithTimeout(context.WithoutCancel(ctx), toolsetWaitBudget)
+	listCtx := newGraphContext(listBase, use.agent)
 	go func() {
+		defer cancelList()
 		defer func() {
 			// A panic here would end the process: nothing above this goroutine
 			// can recover it.
 			if r := recover(); r != nil {
 				l.tools, l.err = nil, &toolsetPanicError{value: r}
 			}
+			runningMu.Lock()
 			if shared {
-				runningMu.Lock()
 				delete(running, use)
-				runningMu.Unlock()
+			} else {
+				deleteUnkeyableListing(use)
 			}
+			runningMu.Unlock()
 			close(l.done)
 		}()
 		l.tools, l.err = use.toolset.Tools(listCtx)
+		if l.err != nil && errors.Is(listBase.Err(), context.DeadlineExceeded) && errors.Is(l.err, context.DeadlineExceeded) {
+			l.err = errStillListing
+		}
 	}()
 	return l
 }
@@ -135,7 +176,8 @@ type toolsetLister struct {
 	// waiting is done once the graph has waited toolsetWaitBudget.
 	waiting context.Context
 	// started holds the listings start began, by use.
-	started map[toolsetUse]*toolsetListing
+	started          map[toolsetUse]*toolsetListing
+	startedUnkeyable []unkeyableListing
 }
 
 // newToolsetLister returns a lister for one graph built for ctx. Its budget
@@ -143,6 +185,19 @@ type toolsetLister struct {
 func newToolsetLister(ctx context.Context) (l *toolsetLister, stop context.CancelFunc) {
 	waiting, stop := context.WithTimeout(ctx, toolsetWaitBudget)
 	return &toolsetLister{ctx: ctx, waiting: waiting, started: map[toolsetUse]*toolsetListing{}}, stop
+}
+
+func (l *toolsetLister) findStarted(use toolsetUse) (*toolsetListing, bool) {
+	if use.keyable() {
+		listing, ok := l.started[use]
+		return listing, ok
+	}
+	for _, entry := range l.startedUnkeyable {
+		if sameToolsetUse(entry.use, use) {
+			return entry.listing, true
+		}
+	}
+	return nil, false
 }
 
 // start begins listing the toolsets of every llmagent in the tree under root,
@@ -154,12 +209,18 @@ func (l *toolsetLister) start(root agent.Agent) {
 	}
 	if llmAgent, ok := root.(llmagentinternal.Agent); ok {
 		for _, toolset := range llmagentinternal.Reveal(llmAgent).Toolsets {
-			use := toolsetUse{agent: root, toolset: toolset}
-			if toolset == nil || !use.keyable() {
+			if toolset == nil {
 				continue
 			}
-			if _, ok := l.started[use]; !ok {
-				l.started[use] = listTools(l.ctx, use)
+			use := toolsetUse{agent: root, toolset: toolset}
+			if _, ok := l.findStarted(use); ok {
+				continue
+			}
+			listing := listTools(l.ctx, use)
+			if use.keyable() {
+				l.started[use] = listing
+			} else {
+				l.startedUnkeyable = append(l.startedUnkeyable, unkeyableListing{use: use, listing: listing})
 			}
 		}
 	}
@@ -173,10 +234,7 @@ func (l *toolsetLister) start(root agent.Agent) {
 // then.
 func (l *toolsetLister) tools(a agent.Agent, toolset tool.Toolset) ([]tool.Tool, error) {
 	use := toolsetUse{agent: a, toolset: toolset}
-	var listing *toolsetListing
-	if use.keyable() {
-		listing = l.started[use]
-	}
+	listing, _ := l.findStarted(use)
 	if listing == nil {
 		listing = listTools(l.ctx, use)
 	}

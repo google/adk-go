@@ -430,6 +430,8 @@ type graphModel struct{}
 
 func (graphModel) Name() string { return "graph-model" }
 
+func (graphModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (graphModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(func(*model.LLMResponse, error) bool) {}
 }

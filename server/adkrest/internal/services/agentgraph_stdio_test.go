@@ -18,8 +18,11 @@ import (
 	"context"
 	"io"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +31,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/auth"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -58,6 +62,8 @@ func TestSlowStdioServerHelper(t *testing.T) {
 type okModel struct{}
 
 func (okModel) Name() string { return "ok" }
+
+func (okModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (okModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -104,5 +110,81 @@ func TestAgentRunAfterGraphWithSlowStdioServer(t *testing.T) {
 	// server's tool.
 	if dot := buildGraphWithin(t, context.Background(), root, 10*time.Second); lookupEdge(t, parseGraph(t, dot), "root", "lookup") == nil {
 		t.Errorf("missing edge root -> lookup once the server answered\n%s", dot)
+	}
+}
+
+// TestAgentRunAfterGraphWithStalledServer pins that a graph built against an
+// MCP server whose first request hangs does not leave the toolset locked for
+// later agent runs or block Close once the listing budget expires.
+func TestAgentRunAfterGraphWithStalledServer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		auth auth.CredentialProvider
+	}{
+		{name: "no_auth"},
+		{name: "static_token", auth: auth.StaticToken("secret")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortenToolsetWait(t, 100*time.Millisecond)
+			srv := mcp.NewServer(&mcp.Implementation{Name: "stall", Version: "v0"}, nil)
+			mcp.AddTool(srv, &mcp.Tool{Name: "lookup"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
+				return &mcp.CallToolResult{}, struct{}{}, nil
+			})
+			h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+			stop := make(chan struct{})
+			var requests atomic.Int32
+			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					select {
+					case <-stop:
+					case <-r.Context().Done():
+					}
+					return
+				}
+				h.ServeHTTP(w, r)
+			}))
+			t.Cleanup(func() { close(stop); hs.CloseClientConnections(); hs.Close() })
+
+			ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: hs.URL, Auth: tc.auth})
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err := llmagent.New(llmagent.Config{Name: "root", Model: okModel{}, Toolsets: []tool.Toolset{ts}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := GetAgentGraph(context.Background(), root, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var runErr error
+			for _, sid := range []string{"s1", "s2"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				runErr = nil
+				for _, err := range r.Run(ctx, "user", sid, genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+					if err != nil {
+						runErr = err
+						break
+					}
+				}
+				cancel()
+			}
+			if runErr != nil {
+				t.Errorf("second run after server recovered: %v (server saw %d requests)", runErr, requests.Load())
+			}
+
+			closed := make(chan struct{})
+			go func() { _ = ts.(io.Closer).Close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Error("Close still blocked after 5s")
+			}
+		})
 	}
 }
