@@ -903,15 +903,13 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// caller exit.
 		afterRunDone := false
 		runAfterRunOnce := func() {
-			// after_run runs only when the run has not already failed, matching
-			// adk-python, which runs it in the finally only when run_error is
-			// None. A run that failed in before_run, the agent loop or a
-			// callback skips after_run and notifies on_run_error instead.
-			if pluginManager == nil || afterRunDone || invocationFailed {
+			// On a failed run, plugins that register on_run_error skip
+			// after_run and are notified through on_run_error instead.
+			if pluginManager == nil || afterRunDone {
 				return
 			}
 			afterRunDone = true
-			pluginManager.RunAfterRunCallback(ctx)
+			pluginManager.RunAfterRunCallback(ctx, invocationFailed)
 		}
 		if pluginManager != nil {
 			defer runAfterRunOnce()
@@ -1212,7 +1210,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		if earlyExitEvent != nil {
 			earlyExitIter := func(yield func(*session.Event, error) bool) {
 				defer span.End()
-				defer r.pluginManager.RunAfterRunCallback(iCtx)
+				defer r.pluginManager.RunAfterRunCallback(iCtx, false)
 				yield(earlyExitEvent, nil)
 			}
 			ownedByIterator = true
@@ -1256,12 +1254,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		}
 
 		if r.pluginManager != nil {
-			// The live path runs after_run however iteration ends, as it has;
-			// the error-notification feature does not change that. on_run_error
-			// is then notified once, after after_run, so a plugin finalizer
-			// observes the drained invocation before the notification.
+			// after_run runs however iteration ends, as on the non-live path,
+			// skipping it on failure only for plugins that register
+			// on_run_error. on_run_error is then notified once, after after_run,
+			// so a plugin finalizer observes the drained invocation first.
 			defer func() {
-				r.pluginManager.RunAfterRunCallback(iCtx)
+				r.pluginManager.RunAfterRunCallback(iCtx, firstErr != nil)
 				if firstErr != nil && !runErrorNotified {
 					runErrorNotified = true
 					r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr)

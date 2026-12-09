@@ -130,13 +130,19 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	return nil, nil
 }
 
-// RunAfterRunCallback runs the AfterRunCallback for all plugins.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
+// RunAfterRunCallback runs the AfterRunCallback for all plugins. When the run
+// failed, a plugin that registers an OnRunErrorCallback is skipped: it is told
+// about the failure through that callback instead, matching adk-python, which
+// runs after_run only when run_error is None. Plugins without one keep the
+// unconditional after_run they were written against, so failure-time cleanup
+// in existing plugins still runs.
+func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext, runFailed bool) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
-		if callback != nil {
-			callback(cctx)
+		if callback == nil || (runFailed && plugin.OnRunErrorCallback() != nil) {
+			continue
 		}
+		callback(cctx)
 	}
 }
 

@@ -180,14 +180,13 @@ func (r *Runner) runNode(
 	pluginManager := r.pluginManager
 	afterRunDone := false
 	runAfterRunOnce := func() {
-		// after_run runs only when the run has not already failed, matching
-		// adk-python (run_error is None). A failed run skips after_run and
-		// notifies on_run_error instead.
-		if pluginManager == nil || afterRunDone || invocationFailed {
+		// On a failed run, plugins that register on_run_error skip after_run
+		// and are notified through on_run_error instead.
+		if pluginManager == nil || afterRunDone {
 			return
 		}
 		afterRunDone = true
-		pluginManager.RunAfterRunCallback(ictx)
+		pluginManager.RunAfterRunCallback(ictx, invocationFailed)
 	}
 	if pluginManager != nil {
 		defer runAfterRunOnce()
