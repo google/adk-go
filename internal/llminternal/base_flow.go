@@ -530,13 +530,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	}
 	// Snapshot synchronously before starting the background goroutine so
 	// callers may reuse or mutate LiveRunConfig once RunLive returns, and
-	// reconnect handle updates never leak back into runCfg.Live. Unlike
-	// adk-python (which only copies response_modalities, session_resumption,
-	// and history_config because RunConfig.http_options can hold an
-	// unpicklable HTTP client), ADK Go deep-copies all of LiveRunConfig
-	// synchronously because RunLive spawns background goroutines before
-	// returning (making post-return aliasing a data race) and LiveRunConfig
-	// holds only plain config data.
+	// reconnect handle updates never leak back into runCfg.Live.
 	live := CloneLiveRunConfig(runCfg.Live)
 
 	sess := newLiveSessionImpl()
