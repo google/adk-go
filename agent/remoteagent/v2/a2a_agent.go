@@ -35,6 +35,7 @@ import (
 	agentinternal "google.golang.org/adk/internal/agent"
 	iremoteagent "google.golang.org/adk/internal/agent/remoteagent"
 	"google.golang.org/adk/server/adka2a/v2"
+	"google.golang.org/adk/server/fileuri"
 	"google.golang.org/adk/session"
 )
 
@@ -293,9 +294,21 @@ type A2AConfig struct {
 	AllowTransferToAgent bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-	// Implementations should generally remember to leverage adka2a.ToGenAiPart for default conversions
+	// For the parts it does not convert itself, an implementation should call
+	// [adka2a.ToGenAIPartWithPolicy] with FileURIPolicy (nil is the default
+	// policy): [adka2a.ToGenAIPart] denies every file URI unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
+
+	// FileURIPolicy decides which file URIs in the remote agent's responses
+	// reach the local agents' models and the content of the events this agent
+	// emits. Nil is the default policy, which denies them all unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
+	// [fileuri.Policy]. When A2APartConverter or Converter is set, a nil
+	// policy leaves file URIs to that converter, and a policy set here also
+	// checks every part it returns.
+	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage adka2a.ToA2APart for default conversions
@@ -322,6 +335,9 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	}
 	if cfg.ClientProvider == nil {
 		cfg.ClientProvider = NewA2AClientProvider(a2aclient.NewFactory())
+	}
+	if cfg.FileURIPolicy != nil {
+		cfg.A2APartConverter = fileURIPartConverter(cfg.A2APartConverter, cfg.FileURIPolicy)
 	}
 
 	remoteAgent := &a2aAgent{
@@ -426,6 +442,9 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 			var event *session.Event
 			if cfg.Converter != nil {
 				event, err = cfg.Converter(ctx, req, a2aEvent, a2aErr)
+				if cfg.FileURIPolicy != nil {
+					checkFileURIs(ctx, cfg.FileURIPolicy, event)
+				}
 			} else {
 				event, err = processor.convertToSessionEvent(ctx, a2aEvent, a2aErr)
 			}
