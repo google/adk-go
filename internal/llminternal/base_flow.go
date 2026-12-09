@@ -552,15 +552,29 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			sessionResumption = new(*sessionResumption)
 		}
 
+		reqConfig := nreq.Config
+		if reqConfig == nil {
+			reqConfig = &genai.GenerateContentConfig{}
+		}
+
+		// ThinkingConfig is not forwarded because shared-config agents may target
+		// live models that do not support thinking budgets.
 		liveConnectConfig := &genai.LiveConnectConfig{
 			ResponseModalities:       runCfg.Live.ResponseModalities,
 			SpeechConfig:             runCfg.Live.SpeechConfig,
-			SystemInstruction:        nreq.Config.SystemInstruction,
-			Tools:                    nreq.Config.Tools,
+			SystemInstruction:        reqConfig.SystemInstruction,
+			Tools:                    reqConfig.Tools,
 			SessionResumption:        sessionResumption,
 			InputAudioTranscription:  runCfg.Live.InputAudioTranscription,
 			OutputAudioTranscription: runCfg.Live.OutputAudioTranscription,
 			RealtimeInputConfig:      runCfg.Live.RealtimeInputConfig,
+			Temperature:              reqConfig.Temperature,
+			TopP:                     reqConfig.TopP,
+			TopK:                     reqConfig.TopK,
+			MaxOutputTokens:          reqConfig.MaxOutputTokens,
+			Seed:                     reqConfig.Seed,
+			MediaResolution:          reqConfig.MediaResolution,
+			SafetySettings:           reqConfig.SafetySettings,
 		}
 		// Leave affective dialog and proactivity unset for the models
 		// IsGemini3xLive matches. Affective dialog is not supported on them,
