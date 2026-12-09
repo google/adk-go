@@ -37,8 +37,8 @@ import (
 
 type fakeMemoryBank struct {
 	aiplatformpb.UnimplementedMemoryBankServiceServer
-	response    *aiplatformpb.RetrieveMemoriesResponse
-	lastGenReq  *aiplatformpb.GenerateMemoriesRequest
+	response   *aiplatformpb.RetrieveMemoriesResponse
+	lastGenReq *aiplatformpb.GenerateMemoriesRequest
 }
 
 func (f *fakeMemoryBank) RetrieveMemories(context.Context, *aiplatformpb.RetrieveMemoriesRequest) (*aiplatformpb.RetrieveMemoriesResponse, error) {
