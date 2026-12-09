@@ -23,6 +23,7 @@ import (
 	"iter"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -95,6 +96,8 @@ type Events interface {
 	At(i int) *Event
 }
 
+// BEGIN_GENERATED_CODE: Event
+
 // Event represents an interaction in a conversation between agents and users.
 // It is used to store the content of the conversation, as well as
 // the actions taken by the agents like function calls, etc.
@@ -144,10 +147,17 @@ type Event struct {
 	// Output is the generic data output from a workflow node.
 	Output any `json:"output,omitempty"`
 
-	// NodeInfo carries workflow-node metadata for events emitted
-	// inside a workflow. Nil for non-workflow events.
+	// NodeInfo carries the metadata of the workflow node that emitted the
+	// event. runner.Run runs a root LLM agent as a workflow node, so its
+	// events carry a NodeInfo even when the caller wrote no workflow.
+	// NodeInfo is nil on an event no workflow node emitted, such as the
+	// user's message event, an event of runner.RunLive or one built by hand.
 	NodeInfo *NodeInfo `json:"nodeInfo,omitempty"`
 }
+
+// END_GENERATED_CODE: Event
+
+// BEGIN_GENERATED_CODE: NodeInfo
 
 // NodeInfo carries the per-event metadata identifying which node in
 // a workflow activation emitted it.
@@ -172,6 +182,73 @@ type NodeInfo struct {
 	// re-emitting a duplicate. Mirrors adk-python's node_info.output_for.
 	OutputFor []string `json:"outputFor,omitempty"`
 }
+
+// END_GENERATED_CODE: NodeInfo
+
+// Name returns the node's name: the last segment of n.Path with its
+// "@<run id>" suffix removed. A segment is split at its last "@", so an
+// unsuffixed root-agent path whose agent name contains "@" is split there too.
+// It returns "" when n is nil or n.Path is empty.
+func (n *NodeInfo) Name() string {
+	if n == nil {
+		return ""
+	}
+	leaf, _, _ := splitNodePath(n.Path)
+	name, _, _ := splitRunID(leaf)
+	return name
+}
+
+// RunID returns the text after the last "@" of the last segment of n.Path.
+// It returns "" when n is nil, n.Path is empty or the last segment has no "@".
+func (n *NodeInfo) RunID() string {
+	if n == nil {
+		return ""
+	}
+	leaf, _, _ := splitNodePath(n.Path)
+	_, runID, _ := splitRunID(leaf)
+	return runID
+}
+
+// ParentRunID returns the text after the last "@" of the second-to-last
+// segment of n.Path and true when n.Path has at least two segments and that
+// segment contains an "@". Otherwise it returns "" and false, both when the
+// path has no parent segment and when the parent segment has no run id.
+func (n *NodeInfo) ParentRunID() (runID string, ok bool) {
+	if n == nil {
+		return "", false
+	}
+	_, parent, hasParent := splitNodePath(n.Path)
+	if !hasParent {
+		return "", false
+	}
+	_, runID, ok = splitRunID(parent)
+	return runID, ok
+}
+
+// splitNodePath returns the leaf and parent segments of path and whether a
+// parent segment exists. The leaf is the text after the last "/" and the
+// parent the text after the last "/" before it, so a path without "/" has no
+// parent and the empty path has an empty leaf.
+func splitNodePath(path string) (leaf, parent string, hasParent bool) {
+	i := strings.LastIndex(path, "/")
+	if i < 0 {
+		return path, "", false
+	}
+	rest := path[:i]
+	return path[i+1:], rest[strings.LastIndex(rest, "/")+1:], true
+}
+
+// splitRunID splits a segment at its last "@". Without an "@" the whole
+// segment is the name and hasRunID is false.
+func splitRunID(segment string) (name, runID string, hasRunID bool) {
+	i := strings.LastIndex(segment, "@")
+	if i < 0 {
+		return segment, "", false
+	}
+	return segment[:i], segment[i+1:], true
+}
+
+// BEGIN_GENERATED_CODE: RequestInput
 
 // RequestInput describes a single human-in-the-loop prompt emitted
 // by a workflow node. It travels on Event.RequestedInput from the
@@ -212,7 +289,20 @@ type RequestInput struct {
 	Payload any `json:"payload,omitempty"`
 }
 
+// END_GENERATED_CODE: RequestInput
+
 // IsFinalResponse returns whether the event is the final response of an agent.
+//
+// The first of these rules that applies decides:
+//   - A compaction event (Actions.Compaction set) is not final.
+//   - An event with Actions.SkipSummarization set or with LongRunningToolIDs
+//     is final.
+//   - An error event is final: ErrorCode is non-empty, Partial is false and
+//     the content holds no function call, whatever else the content holds.
+//     ErrorMessage alone does not make an error event.
+//   - Otherwise the event is final when Partial is false and its content
+//     holds no function call, no function response and does not end with a
+//     code execution result.
 //
 // Note: when multiple agents participate in one invocation, there could be
 // multiple events with IsFinalResponse() as True, for each participating agent.
@@ -227,8 +317,20 @@ func (e *Event) IsFinalResponse() bool {
 	if e.Actions.SkipSummarization || len(e.LongRunningToolIDs) > 0 {
 		return true
 	}
+	hasCalls := hasAny(e.FunctionCalls())
+	if e.ErrorCode != "" && !e.Partial && !hasCalls {
+		return true
+	}
+	return !hasCalls && !hasAny(e.FunctionResponses()) && !e.Partial && !hasTrailingCodeExecutionResult(&e.LLMResponse)
+}
 
-	return !hasFunctionCalls(&e.LLMResponse) && !hasFunctionResponses(&e.LLMResponse) && !e.LLMResponse.Partial && !hasTrailingCodeExecutionResult(&e.LLMResponse)
+// hasAny reports whether seq yields at least one value. It stops seq after the
+// first one.
+func hasAny[T any](seq iter.Seq[T]) bool {
+	for range seq {
+		return true
+	}
+	return false
 }
 
 // NewEvent creates a new event defining now as the timestamp.
@@ -245,6 +347,8 @@ func NewEvent(ctx context.Context, invocationID string) *Event {
 		Actions:      EventActions{StateDelta: make(map[string]any), ArtifactDelta: make(map[string]int64)},
 	}
 }
+
+// BEGIN_GENERATED_CODE: EventActions
 
 // EventActions represent the actions attached to an event.
 type EventActions struct {
@@ -288,6 +392,8 @@ type EventActions struct {
 	// turn gets to make about the conversation it is running in.
 	Compaction *EventCompaction `json:"compaction,omitempty"`
 }
+
+// END_GENERATED_CODE: EventActions
 
 // MarshalJSON omits StateDelta and ArtifactDelta when they are nil and writes
 // an empty object when they are allocated but empty.
@@ -333,6 +439,8 @@ func nilOrRef[M ~map[K]V, K comparable, V any](m M) *M {
 	}
 	return &m
 }
+
+// BEGIN_GENERATED_CODE: EventCompaction
 
 // EventCompaction records that a contiguous range of session [Event]s has been
 // replaced by a single piece of CompactedContent, typically a model-generated
@@ -385,6 +493,8 @@ type EventCompaction struct {
 	ExcludedEvents []EventRef `json:"excludedEvents,omitempty"`
 }
 
+// END_GENERATED_CODE: EventCompaction
+
 // clone returns a deep copy, or nil for a nil receiver.
 //
 // A stored compaction decides which events every future prompt drops, so of all
@@ -405,13 +515,14 @@ func (c *EventCompaction) clone() *EventCompaction {
 			if p == nil {
 				continue
 			}
-			part := *p
-			content.Parts[i] = &part
+			content.Parts[i] = new(*p)
 		}
 		out.CompactedContent = &content
 	}
 	return &out
 }
+
+// BEGIN_GENERATED_CODE: EventRef
 
 // EventRef identifies a stored event by fields that survive a storage round
 // trip, for a record that has to refer to an event it does not contain.
@@ -424,6 +535,8 @@ type EventRef struct {
 	InvocationID string    `json:"invocationId"`
 	Timestamp    time.Time `json:"timestamp"`
 }
+
+// END_GENERATED_CODE: EventRef
 
 // Prefixes for defining session's state scopes
 //
@@ -448,37 +561,19 @@ const (
 // ErrStateKeyNotExist is the error thrown when key does not exist.
 var ErrStateKeyNotExist = errors.New("state key does not exist")
 
-func hasFunctionCalls(resp *model.LLMResponse) bool {
-	if resp == nil || resp.Content == nil {
-		return false
-	}
-	for _, part := range resp.Content.Parts {
-		if part.FunctionCall != nil {
-			return true
-		}
-	}
-	return false
-}
-
-func hasFunctionResponses(resp *model.LLMResponse) bool {
-	if resp == nil || resp.Content == nil {
-		return false
-	}
-	for _, part := range resp.Content.Parts {
-		if part.FunctionResponse != nil {
-			return true
-		}
-	}
-	return false
-}
-
-// Returns whether the event has a trailing code execution result.
+// Returns whether the event has a trailing code execution result. Nil Parts
+// entries are skipped: the trailing part is the last non-nil one, so a stray
+// nil after a code execution result does not change the classification.
 func hasTrailingCodeExecutionResult(resp *model.LLMResponse) bool {
-	if resp == nil || resp.Content == nil || len(resp.Content.Parts) == 0 {
+	if resp == nil || resp.Content == nil {
 		return false
 	}
-	lastPart := resp.Content.Parts[len(resp.Content.Parts)-1]
-	return lastPart.CodeExecutionResult != nil
+	for _, part := range slices.Backward(resp.Content.Parts) {
+		if part != nil {
+			return part.CodeExecutionResult != nil
+		}
+	}
+	return false
 }
 
 // Bounds on a decoded numeric event timestamp, in microseconds: years 1 and

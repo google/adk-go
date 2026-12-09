@@ -40,6 +40,8 @@ type artifactAggregation struct {
 	grounding  *genai.GroundingMetadata
 	customMeta map[string]any
 	usage      *genai.GenerateContentResponseUsageMetadata
+	// longRunningToolIDs name the aggregated calls that still await an answer.
+	longRunningToolIDs []string
 }
 
 type a2aAgentRunProcessor struct {
@@ -72,14 +74,25 @@ func (p *a2aAgentRunProcessor) aggregatePartial(ctx agent.InvocationContext, a2a
 		return []*session.Event{event}
 	}
 
-	// RemoteAgent event stream finished, emit any aggregated events data we have before the final event
-	if statusUpdate, ok := a2aEvent.(*a2a.TaskStatusUpdateEvent); ok && statusUpdate.Status.State.Terminal() {
+	// RemoteAgent event stream finished, emit any aggregated events data we have before the final event.
+	// input-required also ends the stream, although a2a-go does not count it as terminal.
+	if statusUpdate, ok := a2aEvent.(*a2a.TaskStatusUpdateEvent); ok &&
+		(statusUpdate.Status.State.Terminal() || statusUpdate.Status.State == a2a.TaskStateInputRequired) {
+		// Only a task waiting for input still has calls to answer, as
+		// adka2a.ToSessionEvent decides for a task snapshot.
+		inputRequired := statusUpdate.Status.State == a2a.TaskStateInputRequired
 		var events []*session.Event
 		for _, aid := range p.aggregationOrder {
 			if agg, ok := p.aggregations[aid]; ok {
-				events = append(events, p.buildNonPartialAggregation(ctx, agg))
+				aggregated := p.buildNonPartialAggregation(ctx, agg)
+				if !inputRequired {
+					aggregated.LongRunningToolIDs = nil
+				}
+				events = append(events, aggregated)
 			}
 		}
+		p.aggregations = map[a2a.ArtifactID]*artifactAggregation{}
+		p.aggregationOrder = nil
 		return append(events, event)
 	}
 
@@ -116,7 +129,10 @@ func (p *a2aAgentRunProcessor) aggregatePartial(ctx agent.InvocationContext, a2a
 		return []*session.Event{event}
 	}
 
-	// emit partial last chunk and follow by the non-partial aggregated event
+	// emit partial last chunk and follow by the non-partial aggregated event.
+	// The task's final state is not known yet, so the aggregated event keeps
+	// its long-running tool IDs, as a single complete artifact update does in
+	// adka2a.ToSessionEvent.
 	p.removeAggregation(update.Artifact.ID)
 	return []*session.Event{event, p.buildNonPartialAggregation(ctx, aggregation)}
 }
@@ -178,6 +194,7 @@ func (p *a2aAgentRunProcessor) updateAggregation(aid a2a.ArtifactID, agg *artifa
 	if event.UsageMetadata != nil { // cumulative
 		agg.usage = event.UsageMetadata
 	}
+	agg.longRunningToolIDs = append(agg.longRunningToolIDs, event.LongRunningToolIDs...)
 
 	p.removeFromOrder(aid)
 	p.aggregationOrder = append(p.aggregationOrder, aid)
@@ -191,22 +208,19 @@ func (p *a2aAgentRunProcessor) buildNonPartialAggregation(ctx agent.InvocationCo
 	result.GroundingMetadata = agg.grounding
 	result.CitationMetadata = agg.citations
 	result.UsageMetadata = agg.usage
+	result.LongRunningToolIDs = agg.longRunningToolIDs
 	return result
 }
 
 // convertToSessionEvent converts A2A client SendStreamingMessage result to a session event. Returns nil if nothing should be emitted.
 func (p *a2aAgentRunProcessor) convertToSessionEvent(ctx agent.InvocationContext, a2aEvent a2a.Event, err error) (*session.Event, error) {
 	if err != nil {
-		event := toErrorEvent(ctx, err)
-		p.updateCustomMetadata(event, nil)
-		return event, nil
+		return nil, err
 	}
 
 	event, err := adka2a.ToSessionEventWithParts(ctx, a2aEvent, p.partConverter)
 	if err != nil {
-		event := toErrorEvent(ctx, fmt.Errorf("failed to convert a2aEvent: %w", err))
-		p.updateCustomMetadata(event, nil)
-		return event, nil
+		return nil, fmt.Errorf("failed to convert a2aEvent: %w", err)
 	}
 
 	if event != nil {

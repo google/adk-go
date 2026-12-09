@@ -26,6 +26,7 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -40,10 +41,21 @@ var (
 	listDatasetIDsDescription string
 	//go:embed descriptions/get_dataset_info.txt
 	getDatasetInfoDescription string
+	//go:embed descriptions/list_table_ids.txt
+	listTableIDsDescription string
+	//go:embed descriptions/get_table_info.txt
+	getTableInfoDescription string
+	//go:embed descriptions/get_job_info.txt
+	getJobInfoDescription string
+	//go:embed descriptions/execute_sql.txt
+	executeSQLDescription string
+	//go:embed descriptions/execute_sql_write_mode.txt
+	executeSQLWriteModeDescription string
 )
 
-// New returns a toolset with the BigQuery metadata tools: list_dataset_ids
-// and get_dataset_info.
+// New returns a toolset with the BigQuery metadata tools, list_dataset_ids,
+// get_dataset_info, list_table_ids, get_table_info and get_job_info, and
+// execute_sql, which runs queries as [Config.WriteMode] allows.
 //
 // New creates the HTTP client the tools share, so it fails when cfg is invalid
 // or, with the default credentials, when no Application Default Credentials
@@ -58,10 +70,26 @@ func New(ctx context.Context, cfg Config) (tool.Toolset, error) {
 	if err != nil {
 		return nil, err
 	}
+	maxRows := cfg.MaxQueryResultRows
+	if maxRows == 0 {
+		maxRows = defaultMaxQueryResultRows
+	}
 	b := &bigQuery{
 		client:           c,
+		location:         cfg.Location,
 		defaultProjectID: cfg.DefaultProjectID,
 		defaultDatasetID: cfg.DefaultDatasetID,
+		applicationName:  cfg.ApplicationName,
+		computeProjectID: cfg.ComputeProjectID,
+		maxRows:          maxRows,
+		maxBytesBilled:   cfg.MaximumBytesBilled,
+		labels:           maps.Clone(cfg.JobLabels),
+		writeMode:        cfg.WriteMode,
+		kmsKeyName:       cfg.KMSKeyName,
+	}
+	sqlDescription := executeSQLDescription
+	if cfg.WriteMode == WriteModeAllowed {
+		sqlDescription = executeSQLWriteModeDescription
 	}
 
 	var errs []error
@@ -70,8 +98,12 @@ func New(ctx context.Context, cfg Config) (tool.Toolset, error) {
 		return t
 	}
 	tools := []tool.Tool{
+		add(newTool(b, executeSQLName, sqlDescription, b.executeSQL)),
 		add(newTool(b, "get_dataset_info", getDatasetInfoDescription, b.getDatasetInfo)),
+		add(newTool(b, "get_job_info", getJobInfoDescription, b.getJobInfo)),
+		add(newTool(b, "get_table_info", getTableInfoDescription, b.getTableInfo)),
 		add(newTool(b, "list_dataset_ids", listDatasetIDsDescription, b.listDatasetIDs)),
+		add(newTool(b, "list_table_ids", listTableIDsDescription, b.listTableIDs)),
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
@@ -92,8 +124,18 @@ func (t *toolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
 // bigQuery is what the tools share.
 type bigQuery struct {
 	client           *client
+	location         string
 	defaultProjectID string
 	defaultDatasetID string
+
+	// What execute_sql needs from Config.
+	applicationName  string
+	computeProjectID string
+	maxRows          int
+	maxBytesBilled   int64
+	labels           map[string]string
+	writeMode        WriteMode
+	kmsKeyName       string
 }
 
 func (b *bigQuery) project(id string) string { return orDefault(id, b.defaultProjectID) }
@@ -148,6 +190,14 @@ type nullDefaultsTool struct {
 // flow calls what is registered on the request.
 func (t *nullDefaultsTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
+}
+
+var _ tooltype.Reporter = (*nullDefaultsTool)(nil)
+
+// GenAIToolType reports the tool's semantic convention type, overriding the
+// wrapped function tool because BigQuery tools call an external API.
+func (*nullDefaultsTool) GenAIToolType() tooltype.Type {
+	return tooltype.Extension
 }
 
 // Run drops null defaulted arguments and runs the wrapped tool.
