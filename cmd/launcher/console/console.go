@@ -237,7 +237,9 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 
 					var text strings.Builder
 					for _, p := range event.LLMResponse.Content.Parts {
-						text.WriteString(p.Text)
+						if p != nil {
+							text.WriteString(p.Text)
+						}
 					}
 					if text.String() != "" {
 						printedContent = true
