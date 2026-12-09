@@ -36,8 +36,8 @@ import (
 	"google.golang.org/adk/v2/tool/mcptoolset"
 )
 
-// This example demonstrates 2 ways to use MCP tools with ADK:
-// To select between two, set AGENT_MODE="local" or "github" ("local" is default).
+// This example demonstrates 3 ways to use MCP tools with ADK:
+// To select between them, set AGENT_MODE="local", "github" or "floo" ("local" is default).
 //
 // 1. in-memory MCP server:
 //   - define golang function (in this case -- GetWeather)
@@ -46,6 +46,12 @@ import (
 // 2. GitHub's remote MCP server (https://github.com/github/github-mcp-server):
 //   - create http.Client with authenticated transport. In this case it's oauth2 transport with GitHub personal access token.
 //   - use `export GITHUB_PAT=...` to set GitHub personal access token.
+//
+// 3. Floo's remote MCP server (https://getfloo.com/docs/guides/mcp):
+//   - create http.Client with authenticated transport. In this case it's oauth2 transport with a Floo API key.
+//   - use `export FLOO_KEY=...` to set the Floo API key.
+//   - the agent can then use Floo's tools to build and run production web apps:
+//     hosting, Postgres, auth, scheduled jobs and storage, managed through MCP.
 
 type Input struct {
 	City string `json:"city" jsonschema:"city name"`
@@ -85,6 +91,16 @@ func githubMCPTransport(ctx context.Context) mcp.Transport {
 	}
 }
 
+func flooMCPTransport(ctx context.Context) mcp.Transport {
+	ts := oauth2.StaticTokenSource(
+		&oauth2.Token{AccessToken: os.Getenv("FLOO_KEY")},
+	)
+	return &mcp.StreamableClientTransport{
+		Endpoint:   "https://api.getfloo.com/mcp",
+		HTTPClient: oauth2.NewClient(ctx, ts),
+	}
+}
+
 func main() {
 	// Create context that cancels on interrupt signal (Ctrl+C)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -98,9 +114,12 @@ func main() {
 	}
 
 	var transport mcp.Transport
-	if strings.ToLower(os.Getenv("AGENT_MODE")) == "github" {
+	switch strings.ToLower(os.Getenv("AGENT_MODE")) {
+	case "github":
 		transport = githubMCPTransport(ctx)
-	} else {
+	case "floo":
+		transport = flooMCPTransport(ctx)
+	default:
 		transport = localMCPTransport(ctx)
 	}
 
