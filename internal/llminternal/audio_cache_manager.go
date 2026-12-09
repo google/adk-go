@@ -17,7 +17,9 @@ package llminternal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,12 +27,13 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
-// AudioCacheManager manages audio caching and flushing for live streaming flows.
+// AudioCacheManager manages audio and visual frame caching and flushing for live streaming flows.
 type AudioCacheManager struct {
 	mu              sync.Mutex
 	inputCache      [][]byte
@@ -39,14 +42,26 @@ type AudioCacheManager struct {
 	outputStartTime time.Time
 	inputMimeType   string
 	outputMimeType  string
+	visualInput     []visualFrame
+	maxVisualFrames int
 }
 
 // NewAudioCacheManager creates a new AudioCacheManager.
 func NewAudioCacheManager() *AudioCacheManager {
 	return &AudioCacheManager{
-		inputMimeType:  "audio/pcm", // Default to audio/pcm
-		outputMimeType: "audio/pcm", // Default to audio/pcm
+		inputMimeType:   "audio/pcm",
+		outputMimeType:  "audio/pcm",
+		maxVisualFrames: defaultMaxVisualCacheFrames,
 	}
+}
+
+func newAudioCacheManagerWithMaxVisualFrames(maxFrames int) (*AudioCacheManager, error) {
+	if maxFrames < 1 {
+		return nil, errors.New("max visual cache frames must be at least 1")
+	}
+	mgr := NewAudioCacheManager()
+	mgr.maxVisualFrames = maxFrames
+	return mgr, nil
 }
 
 // CacheInput caches incoming user audio data.
@@ -81,71 +96,170 @@ func (m *AudioCacheManager) CacheOutput(ctx context.Context, data []byte, mimeTy
 	m.outputCache = append(m.outputCache, data)
 }
 
-// FlushCaches flushes audio caches to artifact services and returns created events.
-func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, flushModel bool) ([]*session.Event, error) {
+// CacheVisualFrame caches an incoming user image frame for the next turn flush.
+// Only MIME types starting with "image/" (case-sensitive) with non-empty byte
+// payloads are kept. Up to maxVisualFrames (default 600) frames are retained,
+// dropping the oldest first. The payload slice is cloned on entry.
+func (m *AudioCacheManager) CacheVisualFrame(ctx context.Context, data []byte, mimeType string) {
+	if !strings.HasPrefix(mimeType, "image/") || len(data) == 0 {
+		return
+	}
+	copied := slices.Clone(data)
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	var events []*session.Event
-
-	if flushUser && len(m.inputCache) > 0 {
-		ev, err := m.flushCache(ctx, m.inputCache, "input_audio", m.inputMimeType, m.inputStartTime)
-		if err != nil {
-			return nil, err
-		}
-		if ev != nil {
-			events = append(events, ev)
-		}
-		m.inputCache = nil
+	limit := m.maxVisualFrames
+	if limit < 1 {
+		limit = defaultMaxVisualCacheFrames
 	}
-
-	if flushModel && len(m.outputCache) > 0 {
-		ev, err := m.flushCache(ctx, m.outputCache, "output_audio", m.outputMimeType, m.outputStartTime)
-		if err != nil {
-			return nil, err
-		}
-		if ev != nil {
-			events = append(events, ev)
-		}
-		m.outputCache = nil
+	if excess := len(m.visualInput) + 1 - limit; excess > 0 {
+		copy(m.visualInput, m.visualInput[excess:])
+		clear(m.visualInput[len(m.visualInput)-excess:])
+		m.visualInput = m.visualInput[:len(m.visualInput)-excess]
 	}
-
-	return events, nil
+	m.visualInput = append(m.visualInput, visualFrame{
+		data:      copied,
+		mimeType:  mimeType,
+		timestamp: platform.Now(ctx).Round(0),
+	})
 }
 
-func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]byte, cacheType, mimeType string, startTime time.Time) (*session.Event, error) {
-	if len(cache) == 0 {
+type pendingAudioCache struct {
+	chunks    [][]byte
+	cacheType string
+	mimeType  string
+	startTime time.Time
+}
+
+func saveArtifactWithMetadata(ctx context.Context, arts agent.Artifacts, name string, part *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	if len(customMetadata) > 0 {
+		if saver, ok := arts.(agent.ArtifactMetadataSaver); ok {
+			return saver.SaveWithMetadata(ctx, name, part, customMetadata)
+		}
+	}
+	return arts.Save(ctx, name, part)
+}
+
+// FlushCaches detaches and saves the requested audio and visual caches to the
+// artifact service, returning file-data events in fixed order: user audio,
+// model audio, then user visual frames.
+//
+// When flushUser is true, both user audio and user visual frames are flushed;
+// when flushUser is false, both stay cached for a later turn completion.
+// Each requested cache is emptied before its artifact save begins, so media
+// cached while a save is in flight belongs to the next flush and failed caches
+// are dropped. Caches are flushed independently: a save failure on one cache
+// leaves the remaining caches to be detached, saved, and returned.
+//
+// If multiple caches fail, the returned error joins all failures with
+// errors.Join. When some caches succeed and others fail, FlushCaches returns
+// both the created events and the non-nil joined error. If ctx is canceled
+// before or during a flush, requested caches remain emptied, remaining saves
+// are skipped, and FlushCaches returns any events already created together with
+// the joined error (including ctx.Err()). If ctx is nil, or ctx.Session() or
+// ctx.Artifacts() returns nil, requested caches are still emptied and
+// FlushCaches returns (nil, nil).
+//
+// Preconditions: m is non-nil (constructed with NewAudioCacheManager for the
+// default audio/pcm MIME type). When ctx, ctx.Session(), and ctx.Artifacts()
+// are all present, ctx.Agent() must be non-nil.
+// Safe for concurrent use with CacheInput, CacheOutput, CacheVisualFrame, and
+// other FlushCaches calls.
+func (m *AudioCacheManager) FlushCaches(ctx agent.InvocationContext, flushUser, flushModel bool) ([]*session.Event, error) {
+	return m.flushCaches(ctx, flushUser, flushModel, flushUser)
+}
+
+func (m *AudioCacheManager) flushCaches(ctx agent.InvocationContext, flushUserAudio, flushModelAudio, flushUserVisual bool) ([]*session.Event, error) {
+	var (
+		pendingAudio  []pendingAudioCache
+		pendingVisual []visualFrame
+	)
+
+	m.mu.Lock()
+	if flushUserAudio && len(m.inputCache) > 0 {
+		pendingAudio = append(pendingAudio, pendingAudioCache{
+			chunks:    m.inputCache,
+			cacheType: "input_audio",
+			mimeType:  m.inputMimeType,
+			startTime: m.inputStartTime,
+		})
+		m.inputCache = nil
+	}
+	if flushModelAudio && len(m.outputCache) > 0 {
+		pendingAudio = append(pendingAudio, pendingAudioCache{
+			chunks:    m.outputCache,
+			cacheType: "output_audio",
+			mimeType:  m.outputMimeType,
+			startTime: m.outputStartTime,
+		})
+		m.outputCache = nil
+	}
+	if flushUserVisual && len(m.visualInput) > 0 {
+		pendingVisual = m.visualInput
+		m.visualInput = nil
+	}
+	m.mu.Unlock()
+
+	if (len(pendingAudio) == 0 && len(pendingVisual) == 0) || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
 		return nil, nil
 	}
 
-	// Combine chunks
+	var (
+		events []*session.Event
+		errs   []error
+	)
+	for _, p := range pendingAudio {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return events, errors.Join(errs...)
+		}
+		ev, err := m.flushCache(ctx, p.chunks, p.cacheType, p.mimeType, p.startTime)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if ev != nil {
+			events = append(events, ev)
+		}
+	}
+	if len(pendingVisual) > 0 {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			return events, errors.Join(errs...)
+		}
+		ev, err := m.flushVisualCache(ctx, pendingVisual)
+		if err != nil {
+			errs = append(errs, err)
+		} else if ev != nil {
+			events = append(events, ev)
+		}
+	}
+
+	return events, errors.Join(errs...)
+}
+
+func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]byte, cacheType, mimeType string, startTime time.Time) (*session.Event, error) {
+	if len(cache) == 0 || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
+		return nil, nil
+	}
+
 	var buf bytes.Buffer
 	for _, chunk := range cache {
 		buf.Write(chunk)
 	}
 	combinedData := buf.Bytes()
 
-	// Generate filename
 	timestamp := startTime.UnixMilli()
-	ext := "pcm"
-	if mimeType == "audio/mp3" {
-		ext = "mp3"
-	}
+	ext := audioFileExtension(mimeType)
 
 	filename := fmt.Sprintf("adk_live_audio_storage_%s_%d.%s", cacheType, timestamp, ext)
 
-	// Save to artifact service
 	part := genai.NewPartFromBytes(combinedData, mimeType)
 	resp, err := ctx.Artifacts().Save(ctx, filename, part)
 	if err != nil {
 		return nil, fmt.Errorf("failed to save audio artifact: %w", err)
 	}
 
-	// Create artifact reference
-	sess := ctx.Session()
-	artifactRef := fmt.Sprintf("artifact://%s/%s/%s/%s/%s#%d", sess.AppName(), sess.UserID(), sess.ID(), googlellm.LiveArtifactNamespace, filename, resp.Version)
-
-	// Create event with file data reference
 	author := ctx.Agent().Name()
 	role := "model"
 	if cacheType == "input_audio" {
@@ -153,9 +267,38 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]by
 		role = "user"
 	}
 
+	return buildLiveArtifactEvent(ctx, author, role, filename, mimeType, resp.Version, startTime), nil
+}
+
+func (m *AudioCacheManager) flushVisualCache(ctx agent.InvocationContext, frames []visualFrame) (*session.Event, error) {
+	if len(frames) == 0 || ctx == nil || ctx.Artifacts() == nil || ctx.Session() == nil {
+		return nil, nil
+	}
+
+	clamped := clampFrameTimestamps(frames)
+	archiveBytes, customMetadata, startMs, err := packVisualFrames(clamped)
+	if err != nil {
+		return nil, fmt.Errorf("failed to pack visual frames: %w", err)
+	}
+
+	filename := fmt.Sprintf("adk_live_visual_storage_input_visual_%d.zip", startMs)
+	part := genai.NewPartFromBytes(archiveBytes, visualFramesZipMIMEType)
+	resp, err := saveArtifactWithMetadata(ctx, ctx.Artifacts(), filename, part, customMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("failed to save visual frame archive: %w", err)
+	}
+
+	return buildLiveArtifactEvent(ctx, "user", "user", filename, visualFramesZipMIMEType, resp.Version, clamped[0].timestamp), nil
+}
+
+func buildLiveArtifactEvent(ctx agent.InvocationContext, author, role, filename, mimeType string, version int64, timestamp time.Time) *session.Event {
+	sess := ctx.Session()
+	artifactRef := fmt.Sprintf("artifact://%s/%s/%s/%s/%s#%d", sess.AppName(), sess.UserID(), sess.ID(), googlellm.LiveArtifactNamespace, filename, version)
+
 	ev := session.NewEvent(ctx, ctx.InvocationID())
 	ev.Author = author
-	ev.Timestamp = startTime
+	ev.Branch = ctx.Branch()
+	ev.Timestamp = timestamp
 	ev.Content = &genai.Content{
 		Role: role,
 		Parts: []*genai.Part{
@@ -167,6 +310,23 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, cache [][]by
 			},
 		},
 	}
+	return ev
+}
 
-	return ev, nil
+func audioFileExtension(mimeType string) string {
+	after, ok := strings.CutPrefix(mimeType, "audio/")
+	if !ok {
+		return "pcm"
+	}
+	if sub, _, ok := strings.Cut(after, ";"); ok {
+		after = sub
+	}
+	after = strings.TrimSpace(after)
+	if idx := strings.LastIndex(after, "/"); idx >= 0 {
+		after = strings.TrimSpace(after[idx+1:])
+	}
+	if after == "" || after == "." || after == ".." || strings.Contains(after, `\`) {
+		return "pcm"
+	}
+	return after
 }

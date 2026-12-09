@@ -161,8 +161,8 @@ func TestLiveConnectionRejectsOtherMIMETypesOn3xLive(t *testing.T) {
 
 // TestLiveConnectionSendHistoryFiltersInternalParts checks that SendHistory
 // strips the parts the live API must not be primed with - internal _adk_live
-// artifact references (written by the audio cache manager) and cached audio
-// blobs - while leaving text and ordinary file references untouched.
+// artifact references from the audio cache manager and audio parts, inline or
+// file references - while leaving text and other file references untouched.
 func TestLiveConnectionSendHistoryFiltersInternalParts(t *testing.T) {
 	testCases := []struct {
 		name string
@@ -260,24 +260,24 @@ func TestLiveConnectionSendHistoryFiltersInternalParts(t *testing.T) {
 			wantTurnComplete: true,
 		},
 		{
-			name: "DropsInlineAudioButKeepsNonLiveArtifactAudio",
+			// Audio file references are dropped like inline audio, whatever
+			// their URI scheme.
+			name: "DropsInlineAndFileAudio",
 			history: []*genai.Content{
 				{
 					Role: "user",
 					Parts: []*genai.Part{
 						{InlineData: &genai.Blob{MIMEType: "audio/pcm", Data: []byte{0x01, 0x02}}},
 						{FileData: &genai.FileData{FileURI: "artifact://app/user/session/uploaded.wav#1", MIMEType: "audio/wav"}},
+						{FileData: &genai.FileData{FileURI: "gs://bucket/call.mp3", MIMEType: "audio/mpeg"}},
 						{Text: "transcribe this"},
 					},
 				},
 			},
 			want: []*genai.Content{
 				{
-					Role: "user",
-					Parts: []*genai.Part{
-						{FileData: &genai.FileData{FileURI: "artifact://app/user/session/uploaded.wav#1", MIMEType: "audio/wav"}},
-						{Text: "transcribe this"},
-					},
+					Role:  "user",
+					Parts: []*genai.Part{{Text: "transcribe this"}},
 				},
 			},
 			wantTurnComplete: true,

@@ -24,6 +24,8 @@ import (
 	"google.golang.org/adk/v2/artifact"
 )
 
+var _ agent.ArtifactMetadataSaver = (*Artifacts)(nil)
+
 var errArtifactServiceNotSet = errors.New("parent artifact service is not set")
 
 // NewForwardingService forwards artifact operations to parent and records saves
@@ -46,6 +48,11 @@ func (s *forwardingService) Save(ctx context.Context, req *artifact.SaveRequest)
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	if len(req.CustomMetadata) > 0 {
+		if saver, ok := s.parent.(agent.ArtifactMetadataSaver); ok {
+			return saver.SaveWithMetadata(ctx, req.FileName, req.Part, req.CustomMetadata)
+		}
+	}
 	return s.parent.Save(ctx, req.FileName, req.Part)
 }
 
