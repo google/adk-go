@@ -886,9 +886,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// Notify on_run_error once, at end-of-run on the runner goroutine,
 		// whatever ends the run now that the invocation context exists —
 		// including the user-message append below, which returns before the
-		// after_run defer is registered. Registered before that defer, it runs
-		// after it (LIFO), so on the drained path after_run runs first and a
-		// failing after_run is folded into runErr before this reads it.
+		// after_run defer is registered.
 		defer func() {
 			r.notifyRunError(invocationCtx, runErr, &runErrorNotified)
 		}()
@@ -901,32 +899,22 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 
 		pluginManager := r.pluginManager
 		// after_run runs however iteration ends. On the drained path it is run
-		// explicitly below so a failure can fail the run; the defer covers an
-		// early caller exit, where the error cannot be yielded and is logged.
-		// A failing after_run is a run error, so it notifies on_run_error too.
+		// explicitly below, before compaction; the defer covers an early
+		// caller exit.
 		afterRunDone := false
-		runAfterRunOnce := func() error {
+		runAfterRunOnce := func() {
 			// after_run runs only when the run has not already failed, matching
 			// adk-python, which runs it in the finally only when run_error is
 			// None. A run that failed in before_run, the agent loop or a
-			// callback skips after_run (and already notified on_run_error).
+			// callback skips after_run and notifies on_run_error instead.
 			if pluginManager == nil || afterRunDone || invocationFailed {
-				return nil
+				return
 			}
 			afterRunDone = true
-			return pluginManager.RunAfterRunCallback(ctx)
+			pluginManager.RunAfterRunCallback(ctx)
 		}
 		if pluginManager != nil {
-			defer func() {
-				if aerr := runAfterRunOnce(); aerr != nil {
-					// Fold a failing after_run into the run error so the
-					// end-of-run defer notifies on_run_error with it.
-					if runErr == nil {
-						runErr = aerr
-					}
-					log.Printf("adk: after run callback failed after the run ended early: %v", aerr) //nolint:forbidigo // pre-slog call site
-				}
-			}()
+			defer runAfterRunOnce()
 
 			if event, err := r.runBeforeRunCallback(ctx); event != nil || err != nil {
 				yield(event, err)
@@ -994,12 +982,8 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 
 		// Run after_run on the drained path before compaction, matching
-		// adk-python's order (after_run in the finally, then compaction). A
-		// failure fails the run and notifies on_run_error through yield.
-		if aerr := runAfterRunOnce(); aerr != nil {
-			yield(nil, aerr)
-			return
-		}
+		// adk-python's order (after_run in the finally, then compaction).
+		runAfterRunOnce()
 
 		// Compact once the invocation is done and every event it produced has
 		// been persisted. Never mid-invocation: that is tail retention's job.
@@ -1228,13 +1212,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		if earlyExitEvent != nil {
 			earlyExitIter := func(yield func(*session.Event, error) bool) {
 				defer span.End()
-				// The early-exit reply is a successful run, so after_run runs; a
-				// failure in it is a run error that notifies on_run_error.
-				defer func() {
-					if aerr := r.pluginManager.RunAfterRunCallback(iCtx); aerr != nil {
-						r.pluginManager.RunOnRunErrorCallback(iCtx, aerr)
-					}
-				}()
+				defer r.pluginManager.RunAfterRunCallback(iCtx)
 				yield(earlyExitEvent, nil)
 			}
 			ownedByIterator = true
@@ -1281,17 +1259,12 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			// The live path runs after_run however iteration ends, as it has;
 			// the error-notification feature does not change that. on_run_error
 			// is then notified once, after after_run, so a plugin finalizer
-			// observes the drained invocation before the notification and a
-			// failed after_run still counts as a run error.
+			// observes the drained invocation before the notification.
 			defer func() {
-				aerr := r.pluginManager.RunAfterRunCallback(iCtx)
-				notifyErr := firstErr
-				if notifyErr == nil {
-					notifyErr = aerr
-				}
-				if notifyErr != nil && !runErrorNotified {
+				r.pluginManager.RunAfterRunCallback(iCtx)
+				if firstErr != nil && !runErrorNotified {
 					runErrorNotified = true
-					r.pluginManager.RunOnRunErrorCallback(iCtx, notifyErr)
+					r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr)
 				}
 			}()
 		}

@@ -130,38 +130,14 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	return nil, nil
 }
 
-// RunAfterRunCallback runs the AfterRunCallback for all plugins in registration
-// order. A callback has no error result, so it can only fail by panicking; such
-// a panic is recovered and returned as an error, which the runner treats as a
-// run error (notifying on_run_error and ending the run), matching adk-python's
-// after_run failure handling. Iteration stops at the first failing callback.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) (err error) {
+// RunAfterRunCallback runs the AfterRunCallback for all plugins.
+func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
-		if callback == nil {
-			continue
-		}
-		if perr := callAfterRun(callback, cctx); perr != nil {
-			return perr
+		if callback != nil {
+			callback(cctx)
 		}
 	}
-	return nil
-}
-
-// callAfterRun invokes one after-run callback, converting a panic into an error
-// so a misbehaving plugin cannot unwind the run loop.
-func callAfterRun(callback plugin.AfterRunCallback, cctx agent.InvocationContext) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			if rerr, ok := r.(error); ok {
-				err = fmt.Errorf("after run callback failed: %w", rerr)
-			} else {
-				err = fmt.Errorf("after run callback failed: %v", r)
-			}
-		}
-	}()
-	callback(cctx)
-	return nil
 }
 
 // RunOnRunErrorCallback notifies every plugin that an unhandled error ended a

@@ -245,8 +245,8 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 // order and the error is yielded to the caller unchanged, matching
 // adk-python's on_run_error_callback. It fires at most once per run, for the
 // first error that ends it, whether that error escaped the before-run,
-// user-message, event or after-run callbacks, the agent's execution, or
-// post-invocation compaction.
+// user-message or event callbacks, the agent's execution, or post-invocation
+// compaction.
 //
 // ctx is the invocation context of the failed run; err is the error that ended
 // it. A panicking callback is recovered so the remaining callbacks still run
