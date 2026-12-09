@@ -146,8 +146,11 @@ func (s *vertexAiService) AppendEvent(ctx context.Context, sess session.Session,
 		return fmt.Errorf("event is nil")
 	}
 	sessInt, ok := sess.(*localSession)
-	if !ok || sessInt == nil {
+	if !ok {
 		return fmt.Errorf("AppendEvent for Vertex AI service only supports sessions created by it, got %T", sess)
+	}
+	if sessInt == nil {
+		return fmt.Errorf("session is nil")
 	}
 	if sessInt.ID() == "" {
 		return fmt.Errorf("session_id is required, got session_id: %q", sessInt.ID())
