@@ -896,6 +896,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			yield(nil, err)
 			return
 		}
+		// Carry a user message rewritten by on_user_message to on_run_error,
+		// as after_run sees it.
+		invocationCtx = ctx
 
 		pluginManager := r.pluginManager
 		// after_run runs however iteration ends. On the drained path it is run

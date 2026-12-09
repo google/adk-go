@@ -168,6 +168,9 @@ func (r *Runner) runNode(
 		yield(nil, err)
 		return
 	}
+	// Carry a user message rewritten by on_user_message to on_run_error, as
+	// after_run sees it.
+	invocationCtx = ictx
 	if opts.yieldUserMessage && userEvent != nil {
 		if !yield(userEvent, nil) {
 			return
