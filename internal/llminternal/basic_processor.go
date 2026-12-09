@@ -86,15 +86,15 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 	}
 }
 
-type livePreprocessKey struct{ flow *Flow }
+type livePreprocessKey struct{}
 
 func withLivePreprocess(ctx agent.InvocationContext, f *Flow) agent.InvocationContext {
-	return ctx.WithContext(context.WithValue(ctx, livePreprocessKey{flow: f}, true))
+	return ctx.WithContext(context.WithValue(ctx, livePreprocessKey{}, f))
 }
 
 func isLivePreprocess(ctx context.Context, f *Flow) bool {
-	live, _ := ctx.Value(livePreprocessKey{flow: f}).(bool)
-	return live
+	liveFlow, _ := ctx.Value(livePreprocessKey{}).(*Flow)
+	return liveFlow != nil && liveFlow == f
 }
 
 // runHTTPOptionsFor returns the part of the run's HTTP options opts to merge
