@@ -13,6 +13,14 @@
 // limitations under the License.
 
 // Package parallelagent provides an agent that runs its sub-agents in parallel.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// fan-out [google.golang.org/adk/v2/workflow] edges instead (for example, wrap
+// each agent with [google.golang.org/adk/v2/workflow.NewAgentNode], fan out
+// from [google.golang.org/adk/v2/workflow.Start] with
+// [google.golang.org/adk/v2/workflow.EdgeBuilder.AddFanOut], and optionally
+// join results with [google.golang.org/adk/v2/workflow.NewJoinNode] and
+// [google.golang.org/adk/v2/workflow.EdgeBuilder.AddFanIn]).
 package parallelagent
 
 import (
@@ -32,6 +40,8 @@ import (
 )
 
 // Config defines the configuration for a ParallelAgent.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.Config] instead.
 type Config struct {
 	// Basic agent setup.
 	AgentConfig agent.Config
@@ -68,6 +78,10 @@ type Config struct {
 // inside them, counts. Neither does the context error a branch ends with when
 // it is canceled while handing over an event. Escalations from deeper agents
 // are passed through and do not stop this agent.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// fan-out [google.golang.org/adk/v2/workflow] edges and
+// [google.golang.org/adk/v2/workflow.JoinNode] instead.
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("ParallelAgent doesn't allow custom Run implementations")

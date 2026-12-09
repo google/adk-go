@@ -14,6 +14,13 @@
 
 // Package loopagent provides an agent that repeatedly runs its sub-agents for a
 // specified number of iterations or until termination condition is met.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// conditional cyclic [google.golang.org/adk/v2/workflow] edges instead (for
+// example, connect nodes back with
+// [google.golang.org/adk/v2/workflow.EdgeBuilder.AddRoute] and a
+// [google.golang.org/adk/v2/workflow.Route] that controls when the loop repeats
+// or exits).
 package loopagent
 
 import (
@@ -27,6 +34,8 @@ import (
 )
 
 // Config defines the configuration for a LoopAgent.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.Config] instead.
 type Config struct {
 	// Basic agent setup.
 	AgentConfig agent.Config
@@ -46,6 +55,9 @@ type Config struct {
 //
 // Use the LoopAgent when your workflow involves repetition or iterative
 // refinement, such as like revising code.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// conditional cyclic [google.golang.org/adk/v2/workflow] edges instead.
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("LoopAgent doesn't allow custom Run implementations")
