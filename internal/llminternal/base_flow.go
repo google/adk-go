@@ -543,7 +543,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		nreq := &model.LLMRequest{
 			Model: f.Model.Name(),
 		}
-		for ev, err := range f.preprocess(ctx, nreq) {
+		// Scope live preprocessing to this Flow's preprocess call so nested
+		// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
+		// their OutputSchema handling.
+		for ev, err := range f.preprocess(withLivePreprocess(ctx, f), nreq) {
 			if err != nil {
 				sess.pushError(err)
 				return
