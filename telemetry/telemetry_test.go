@@ -16,9 +16,19 @@ package telemetry
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -225,6 +235,60 @@ func TestTelemetryCustomLoggerProvider(t *testing.T) {
 	if len(unusedLogExporter.records) != 0 {
 		t.Fatalf("got %d logs, want 0", len(unusedLogExporter.records))
 	}
+}
+
+func TestNewErrorLeavesNothingRunning(t *testing.T) {
+	// The named exporter rejects a certificate for a plain HTTP endpoint; those
+	// built before it succeed.
+	testCases := []struct {
+		name string
+		env  string
+	}{
+		{name: "log exporter fails", env: "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+			t.Setenv(tc.env, writeTestCertificate(t))
+			before := batchProcessorGoroutines()
+
+			if _, err := New(t.Context()); err == nil {
+				t.Fatal("New() succeeded, want the exporter's error")
+			}
+			// Give an orphaned processor's goroutine time to start.
+			time.Sleep(100 * time.Millisecond)
+			if got := batchProcessorGoroutines(); got > before {
+				t.Errorf("got %d batch processor goroutines after a failed New, want at most %d", got, before)
+			}
+		})
+	}
+}
+
+// batchProcessorGoroutines counts the running goroutines of span and log
+// batch processors.
+func batchProcessorGoroutines() int {
+	buf := make([]byte, 1<<20)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	return strings.Count(stacks, "trace.(*batchSpanProcessor).processQueue") + strings.Count(stacks, "log.(*BatchProcessor).process.func")
+}
+
+// writeTestCertificate writes a self-signed PEM certificate and returns its path.
+func writeTestCertificate(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("failed to write certificate: %v", err)
+	}
+	return path
 }
 
 func extractResourceAttributes(res *resource.Resource) (projectID, serviceName, serviceVersion string) {
@@ -587,15 +651,12 @@ func TestConfigureExporters(t *testing.T) {
 			if err != nil {
 				t.Fatalf("configure() unexpected error: %v", err)
 			}
-			spanProcessors, logProcessors, err := configureExporters(ctx, cfg)
-			if err != nil {
-				t.Fatalf("configureExporters() unexpected error: %v", err)
+			shutdownBuilt(t, cfg)
+			if len(cfg.spanProcessors) != tc.wantSpanProcessors {
+				t.Errorf("got %d span processors, want %d", len(cfg.spanProcessors), tc.wantSpanProcessors)
 			}
-			if len(spanProcessors) != tc.wantSpanProcessors {
-				t.Errorf("got %d span processors, want %d", len(spanProcessors), tc.wantSpanProcessors)
-			}
-			if len(logProcessors) != tc.wantLogProcessors {
-				t.Errorf("got %d log processors, want %d", len(logProcessors), tc.wantLogProcessors)
+			if len(cfg.logProcessors) != tc.wantLogProcessors {
+				t.Errorf("got %d log processors, want %d", len(cfg.logProcessors), tc.wantLogProcessors)
 			}
 		})
 	}
@@ -671,4 +732,23 @@ func TestToolContentCaptureWithoutSetGlobalOtelProviders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// shutdownBuilt stops the goroutines of the processors the test built but
+// never registered with a provider.
+func shutdownBuilt(t *testing.T, cfg *config) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		for _, p := range cfg.spanProcessors {
+			if err := p.Shutdown(ctx); err != nil {
+				t.Errorf("span processor Shutdown() failed: %v", err)
+			}
+		}
+		for _, p := range cfg.logProcessors {
+			if err := p.Shutdown(ctx); err != nil {
+				t.Errorf("log processor Shutdown() failed: %v", err)
+			}
+		}
+	})
 }

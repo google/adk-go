@@ -26,6 +26,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/internal/converters"
+	"google.golang.org/adk/internal/fileuriinternal"
+	"google.golang.org/adk/server/fileuri"
 )
 
 var (
@@ -201,30 +203,51 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 	return a2a.NewDataPart(mapStruct), nil
 }
 
-func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter) (*genai.Content, error) {
+// convertMessage converts a caller's message, with the converter if one is
+// set. File URIs are left as converted: the result must go through
+// checkContent before it reaches a model.
+func convertMessage(ctx context.Context, msg *a2a.Message, converter A2APartConverter) (*genai.Content, error) {
+	var parts []*genai.Part
 	if converter == nil {
-		parts, err := ToGenAIParts(msg.Parts)
-		if err != nil {
+		var err error
+		if parts, err = toGenAIPartsUnchecked(msg.Parts); err != nil {
 			return nil, err
 		}
-		return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
-	}
-
-	parts := make([]*genai.Part, 0, len(msg.Parts))
-	for _, part := range msg.Parts {
-		cp, err := converter(ctx, a2a.Event(msg), part)
-		if err != nil {
-			return nil, err
+	} else {
+		parts = make([]*genai.Part, 0, len(msg.Parts))
+		for _, part := range msg.Parts {
+			cp, err := converter(ctx, a2a.Event(msg), part)
+			if err != nil {
+				return nil, err
+			}
+			if cp != nil {
+				parts = append(parts, cp)
+			}
 		}
-		if cp == nil {
-			continue
-		}
-		parts = append(parts, cp)
 	}
 	return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
 }
 
+// checkContent applies policy (nil for the default) to the parts of content,
+// which convertMessage returned, replacing them in place. With a converter,
+// only a policy set by the operator checks the converter's parts.
+func checkContent(ctx context.Context, content *genai.Content, converter A2APartConverter, policy *fileuri.Policy) {
+	if converter != nil && policy == nil {
+		return
+	}
+	for i, part := range content.Parts {
+		content.Parts[i] = policy.CheckPart(ctx, part)
+	}
+}
+
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
+//
+// File URIs go through the default [google.golang.org/adk/server/fileuri.Policy]: unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
+// with a URI becomes a placeholder text part. A denial is neither logged nor
+// recorded as a span event, because there is no context to do it in. Use
+// [ToGenAIPartWithPolicy] to convert under another policy, or to record
+// denials.
 func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	parts, err := ToGenAIParts([]*a2a.Part{part})
 	if err != nil {
@@ -233,8 +256,22 @@ func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	return parts[0], nil
 }
 
-// ToGenAIParts converts the provided A2A parts to genai equivalents.
+// ToGenAIParts converts the provided A2A parts to genai equivalents. File URIs
+// go through the default [google.golang.org/adk/server/fileuri.Policy], as in [ToGenAIPart].
 func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
+	result, err := toGenAIPartsUnchecked(parts)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range result {
+		result[i] = fileuriinternal.Filter(part, fileuriinternal.AdmitDefault, nil)
+	}
+	return result, nil
+}
+
+// toGenAIPartsUnchecked converts parts with every file URI copied as is. Its
+// result must go through a fileuri.Policy before it reaches a model.
+func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 	result := make([]*genai.Part, len(parts))
 	for i, part := range parts {
 		// Match the content type, not non-empty text: an empty text part is

@@ -90,10 +90,14 @@ func startA2AServer(agentExecutor a2asrv.AgentExecutor) *testA2AServer {
 	}
 }
 
+// newTestAgentCard returns a streaming JSON-RPC card for server.
+func newTestAgentCard(server *testA2AServer) *a2a.AgentCard {
+	return &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+}
+
 func newA2ARemoteAgent(t *testing.T, name string, server *testA2AServer) agent.Agent {
 	t.Helper()
-	card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	return utils.Must(NewA2A(A2AConfig{AgentCard: card, Name: name}))
+	return utils.Must(NewA2A(A2AConfig{AgentCard: newTestAgentCard(server), Name: name}))
 }
 
 func newInvocationContext(t *testing.T, events []*session.Event) agent.InvocationContext {
@@ -224,6 +228,7 @@ func newFinalStatusUpdate(task *a2a.Task, state a2a.TaskState, msgParts ...*a2a.
 }
 
 func TestRemoteAgent_ADK2ADK(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	testCases := []struct {
 		name                 string
 		remoteEvents         []*session.Event
@@ -287,9 +292,10 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)}},
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)}},
 			},
+			// The client's default file URI policy denies the server's URI.
 			wantResponses: []model.LLMResponse{
 				{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)},
-				{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)},
+				{Content: genai.NewContentFromText(`[File reference not loaded: name="", mime="text"]`, genai.RoleModel)},
 				{TurnComplete: true},
 			},
 		},

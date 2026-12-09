@@ -31,6 +31,7 @@ import (
 )
 
 func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	type updateFlags struct {
 		append    bool
 		lastChunk bool
@@ -284,6 +285,49 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 					&genai.Part{Text: "text1"},
 					&genai.Part{Thought: true, Text: "thinking2"},
 					&genai.Part{Text: "text2"},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "text streamed in several chunks around inline bytes",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", &a2a.Part{Content: a2a.Raw("png"), MediaType: "image/png"}),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hel"),
+				{LLMResponse: model.LLMResponse{
+					Partial: true,
+					Content: genai.NewContentFromParts([]*genai.Part{{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}}}, genai.RoleModel),
+				}},
+				newPartialEvent("lo"),
+				newEvent(
+					&genai.Part{Text: "Hel"},
+					&genai.Part{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}},
+					&genai.Part{Text: "lo"},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "text streamed in several chunks around a file part",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewFileURLPart("gs://bucket/chart.png", "image/png")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hel"),
+				// The default file URI policy turns the file part into text,
+				// which aggregates with the text around it.
+				newPartialEvent(`[File reference not loaded: name="", mime="image/png"]`),
+				newPartialEvent("lo"),
+				newEvent(
+					&genai.Part{Text: `Hel[File reference not loaded: name="", mime="image/png"]lo`},
 				),
 				newCompletedEvent(),
 			},
