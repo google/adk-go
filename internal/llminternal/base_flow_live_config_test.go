@@ -586,3 +586,124 @@ func TestRunLiveForwardsNewLiveRunConfigFields(t *testing.T) {
 		})
 	}
 }
+
+func TestRunLiveSnapshotsEnableAffectiveDialogBeforeReturn(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(enabled *bool, live *agent.LiveRunConfig)
+	}{
+		{
+			name: "caller mutates pointed-to bool after RunLive returns",
+			mutate: func(enabled *bool, _ *agent.LiveRunConfig) {
+				*enabled = false
+			},
+		},
+		{
+			name: "caller clears EnableAffectiveDialog field after RunLive returns",
+			mutate: func(_ *bool, live *agent.LiveRunConfig) {
+				live.EnableAffectiveDialog = nil
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+
+			setupCh := make(chan []byte, 1)
+			var upgrader websocket.Upgrader
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, frame, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				select {
+				case setupCh <- frame:
+				default:
+				}
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
+					return
+				}
+				blockUntilClientCloses(conn)
+			}))
+			t.Cleanup(ts.Close)
+
+			wsURL := strings.Replace(ts.URL, "http", "ws", 1)
+			client, err := genai.NewClient(t.Context(), &genai.ClientConfig{
+				Backend:     genai.BackendGeminiAPI,
+				APIKey:      "test-api-key",
+				HTTPOptions: genai.HTTPOptions{BaseURL: wsURL},
+			})
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			testAgent, err := agent.New(agent.Config{Name: "test-live-agent"})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+
+			enabled := true
+			live := &agent.LiveRunConfig{EnableAffectiveDialog: &enabled}
+
+			releasePreprocess := make(chan struct{})
+			f := &Flow{
+				Model: &namedFakeLiveModel{fakeLiveModel: fakeLiveModel{client: client}, name: "gemini-live-2.5-flash-preview"},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+					liveConfigProcessor,
+					func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							<-releasePreprocess
+						}
+					},
+				},
+			}
+
+			baseCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := icontext.NewInvocationContext(
+				runconfig.ToContext(baseCtx, &runconfig.RunConfig{
+					StreamingMode: runconfig.StreamingModeBidi,
+					Live:          live,
+				}),
+				icontext.InvocationContextParams{Agent: testAgent},
+			)
+
+			sess, _, err := f.RunLive(ctx)
+			if err != nil {
+				close(releasePreprocess)
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			tc.mutate(&enabled, live)
+			close(releasePreprocess)
+
+			var frame []byte
+			select {
+			case frame = <-setupCh:
+			case <-time.After(10 * time.Second):
+				t.Fatal("no setup frame within 10s")
+			}
+
+			var msg any
+			if err := json.Unmarshal(frame, &msg); err != nil {
+				t.Fatalf("setup frame is not JSON: %v\n%s", err, frame)
+			}
+			got := map[string]any{}
+			collectLiveSetupFields(msg, got)
+			want := map[string]any{"enableAffectiveDialog": true}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("setup fields mismatch after caller mutation (-want +got):\n%s", diff)
+			}
+
+			_ = sess.Close()
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}

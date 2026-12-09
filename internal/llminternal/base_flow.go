@@ -523,6 +523,14 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		return nil, nil, fmt.Errorf("live run config not found")
 	}
 
+	// Copy the boolean synchronously before starting the background goroutine
+	// so post-return writes through the caller's pointer do not race or alter
+	// the live setup frame.
+	var enableAffectiveDialog *bool
+	if runCfg.Live.EnableAffectiveDialog != nil {
+		enableAffectiveDialog = new(*runCfg.Live.EnableAffectiveDialog)
+	}
+
 	sess := newLiveSessionImpl()
 
 	go func() {
@@ -572,7 +580,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
 		// IsGemini3xLive and still gets both.
 		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			liveConnectConfig.EnableAffectiveDialog = runCfg.Live.EnableAffectiveDialog
+			liveConnectConfig.EnableAffectiveDialog = enableAffectiveDialog
 			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
 		}
 
