@@ -28,10 +28,14 @@ import (
 	"github.com/gorilla/mux"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/workflow"
 )
 
 // TODO: Confirm error handling and target semantic for REST API.
@@ -84,6 +88,12 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			})
 		}
 	}
+	// Validate before anything is created, so a rejected request leaves no
+	// session behind.
+	if err := validateSessionInitializationEvents(createSessionRequest.Events); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 	// Convert every event before creating anything, so an event the request
 	// cannot carry is a 400 with no session left behind, rather than a 500
 	// after the session is already stored.
@@ -115,12 +125,106 @@ func (c *SessionsAPIController) createSession(ctx context.Context, sessionID mod
 		return models.Session{}, err
 	}
 	for _, event := range events {
+		// An event sent without a timestamp arrives with the zero time. Stored
+		// as it is, it moves the session's last update back to year 1, so the
+		// session reports lastUpdateTime -62135596800 and sorts as the oldest
+		// in the list, and session/database reads it back ahead of any event
+		// that has a timestamp. adk-python's Event defaults the timestamp to
+		// the current time, and the runner stamps the events it stores the
+		// same way, so stamp the time the event is stored.
+		if event.Timestamp.IsZero() {
+			event.Timestamp = platform.Now(ctx)
+		}
 		err = c.service.AppendEvent(ctx, session.Session, event)
 		if err != nil {
 			return models.Session{}, err
 		}
 	}
 	return models.FromSession(session.Session)
+}
+
+// adkProtocolFunctionNames are the function calls ADK generates itself to drive
+// human-in-the-loop flows, as opposed to calls to a tool.
+var adkProtocolFunctionNames = []string{
+	toolconfirmation.FunctionCallName,
+	toolauth.RequestCredentialFunctionCallName,
+	workflow.WorkflowInputFunctionCallName,
+}
+
+// validateSessionInitializationEvents rejects events submitted with a new
+// session that claim to be ADK-generated: ones carrying event actions,
+// long-running tool IDs, workflow routes, an input request, or a call to or
+// response from one of [adkProtocolFunctionNames].
+//
+// Those fields are runtime output. Accepting them from a client would let it
+// write app- and user-scoped state through Actions.StateDelta, which other
+// sessions and users read, or plant the calls ADK reserves for its own
+// confirmation, credential and input requests. Ordinary messages, tool calls
+// and tool responses are allowed, so a conversation that used tools can still
+// be restored.
+//
+// This mirrors adk-python's _validate_session_initialization_events. Routes
+// and RequestedInput have no counterpart there because Python carries them
+// elsewhere — the route in EventActions, the input request in the
+// adk_request_input call — where its check already rejects them. Go keeps
+// them on the event, so they are checked explicitly.
+func validateSessionInitializationEvents(events []models.Event) error {
+	for i, event := range events {
+		var disallowed string
+		switch {
+		case len(event.LongRunningToolIDs) > 0:
+			disallowed = "long-running tool IDs"
+		case hasEventActions(event.Actions):
+			disallowed = "event actions"
+		case len(event.Routes) > 0:
+			disallowed = "workflow routes"
+		case event.RequestedInput != nil:
+			disallowed = "an input request"
+		case callsADKProtocolFunction(event.Content):
+			disallowed = "ADK protocol function calls"
+		default:
+			continue
+		}
+		return fmt.Errorf("session initialization event %d cannot include %s", i, disallowed)
+	}
+	return nil
+}
+
+// hasEventActions reports whether any field of actions is set. It checks every
+// field by reflection rather than by name, so a field added to
+// [models.EventActions] is covered without changing this function. An empty
+// map counts as unset: every event the runtime writes reads back with
+// "stateDelta": {} and "artifactDelta": {}.
+func hasEventActions(actions models.EventActions) bool {
+	for _, field := range reflect.ValueOf(actions).Fields() {
+		switch field.Kind() {
+		case reflect.Map, reflect.Slice:
+			if field.Len() > 0 {
+				return true
+			}
+		default:
+			if !field.IsZero() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// callsADKProtocolFunction reports whether content holds a function call or
+// function response named in [adkProtocolFunctionNames].
+func callsADKProtocolFunction(content *genai.Content) bool {
+	for _, call := range utils.FunctionCalls(content) {
+		if slices.Contains(adkProtocolFunctionNames, call.Name) {
+			return true
+		}
+	}
+	for _, response := range utils.FunctionResponses(content) {
+		if slices.Contains(adkProtocolFunctionNames, response.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteSessionHandler handles deleting a specific session.

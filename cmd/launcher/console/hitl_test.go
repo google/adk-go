@@ -214,6 +214,39 @@ func TestCollectPendingInterrupts_DetectionByLongRunningToolIDs(t *testing.T) {
 			},
 			want: nil,
 		},
+		{
+			// A nil entry in Content.Parts carries no function call.
+			name: "nil parts are skipped",
+			events: []*session.Event{
+				{
+					LongRunningToolIDs: []string{"n-1", "n-2"},
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Parts: []*genai.Part{
+								nil,
+								{FunctionCall: &genai.FunctionCall{ID: "n-1", Name: "ask"}},
+								nil,
+								{FunctionCall: &genai.FunctionCall{ID: "n-2", Name: "confirm"}},
+							},
+						},
+					},
+				},
+			},
+			want: []pendingInterrupt{
+				{id: "n-1", name: "ask"},
+				{id: "n-2", name: "confirm"},
+			},
+		},
+		{
+			name: "only nil parts surface nothing",
+			events: []*session.Event{
+				{
+					LongRunningToolIDs: []string{"n-1"},
+					LLMResponse:        model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{nil}}},
+				},
+			},
+			want: nil,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

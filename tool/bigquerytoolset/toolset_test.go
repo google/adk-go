@@ -39,6 +39,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -159,6 +160,9 @@ func toolByName(t *testing.T, ts tool.Toolset, name string) runnable {
 		}
 		if _, ok := tl.(toolinternal.FunctionTool); !ok {
 			t.Fatalf("tool %q (%T) is not a toolinternal.FunctionTool", name, tl)
+		}
+		if got := tooltype.Resolve(tl); got != tooltype.Extension {
+			t.Fatalf("tool %q tooltype = %q, want %q", name, got, tooltype.Extension)
 		}
 		return r
 	}
@@ -1403,5 +1407,24 @@ func TestTools_ExternalAccessTokenKeepsClientTimeout(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("Run() took %v, want the client's 50ms timeout to apply", elapsed)
+	}
+}
+
+// adk-python's BigQuery user agent names no hosting runtime, so neither does
+// this one, even though BigQuery is a Google API endpoint.
+func TestUserAgentHasNoRuntimeSuffix(t *testing.T) {
+	t.Setenv("K_SERVICE", "svc")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+	c, err := newClient(t.Context(), Config{ClientOptions: []option.ClientOption{option.WithoutAuthentication()}})
+	if err != nil {
+		t.Fatalf("newClient() error = %v", err)
+	}
+	if want := "https://bigquery.googleapis.com/bigquery/v2/"; c.endpoint != want {
+		t.Fatalf("endpoint = %q, want %q", c.endpoint, want)
+	}
+	tokens := strings.Fields(c.userAgent)
+	if len(tokens) < 2 || tokens[0] != userAgentPrefix || !strings.HasPrefix(tokens[1], "google-adk/") || strings.Contains(tokens[1], "+") {
+		t.Errorf("userAgent = %q, want %q and then a google-adk label without a suffix", c.userAgent, userAgentPrefix)
 	}
 }

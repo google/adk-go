@@ -22,6 +22,7 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -433,10 +434,12 @@ func (c *RuntimeAPIController) validateSessionExists(ctx context.Context, appNam
 	if c.autoCreateSession {
 		return nil
 	}
+	// The runner reads the events when the run starts, so this read skips them.
 	_, err := c.sessionService.Get(ctx, &session.GetRequest{
-		AppName:   appName,
-		UserID:    userID,
-		SessionID: sessionID,
+		AppName:       appName,
+		UserID:        userID,
+		SessionID:     sessionID,
+		ExcludeEvents: true,
 	})
 	if err != nil {
 		// A session the service reports missing, or one the request does not
@@ -769,7 +772,13 @@ const maxCloseReason = 123
 // because the reason must be valid UTF-8. gorilla refuses to send an over-long
 // control frame at all, so without this a long error reaches the browser as a
 // bare abnormal closure carrying no explanation.
+//
+// Bytes that are not valid UTF-8, such as an app name decoded from the query
+// string, are replaced first: a client fails the connection on a close reason
+// that is not valid UTF-8, and trimming alone would cut the reason off at the
+// first such byte.
 func truncateCloseReason(reason string) string {
+	reason = strings.ToValidUTF8(reason, "\uFFFD")
 	if len(reason) <= maxCloseReason {
 		return reason
 	}

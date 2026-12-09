@@ -91,10 +91,14 @@ func startA2AServer(agentExecutor a2asrv.AgentExecutor) *testA2AServer {
 	}
 }
 
+// newTestAgentCard returns a streaming JSON-RPC card for server.
+func newTestAgentCard(server *testA2AServer) *a2a.AgentCard {
+	return &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+}
+
 func newA2ARemoteAgent(t *testing.T, name string, server *testA2AServer) agent.Agent {
 	t.Helper()
-	card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	return utils.Must(NewA2A(A2AConfig{AgentCard: card, Name: name}))
+	return utils.Must(NewA2A(A2AConfig{AgentCard: newTestAgentCard(server), Name: name}))
 }
 
 func newInvocationContext(t *testing.T, events []*session.Event) agent.InvocationContext {
@@ -225,6 +229,7 @@ func newFinalStatusUpdate(task *a2a.Task, state a2a.TaskState, msgParts ...*a2a.
 }
 
 func TestRemoteAgent_ADK2ADK(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	testCases := []struct {
 		name                 string
 		remoteEvents         []*session.Event
@@ -288,9 +293,10 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)}},
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)}},
 			},
+			// The client's default file URI policy denies the server's URI.
 			wantResponses: []model.LLMResponse{
 				{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)},
-				{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)},
+				{Content: genai.NewContentFromText(`[File reference not loaded: name="", mime="text"]`, genai.RoleModel)},
 				{TurnComplete: true},
 			},
 		},
@@ -2342,6 +2348,23 @@ func TestValidateCardInterfaceOrigins(t *testing.T) {
 			[]string{"http://localhost:80/rpc"},
 			false,
 		},
+
+		// A Google API's mTLS host counts as its plain host, as in adk-python's
+		// _card_target_origin: a card fetched from one, possibly after the
+		// client certificate moved the fetch to the mTLS host, may name the
+		// other.
+		{"mtls interface, plain source", "https://agent.googleapis.com", []string{"https://agent.mtls.googleapis.com/rpc"}, false},
+		{"plain interface, mtls source", "https://agent.mtls.googleapis.com", []string{"https://agent.googleapis.com/rpc"}, false},
+		{"mtls twin, mixed case", "https://Agent.GoogleAPIs.com", []string{"https://agent.MTLS.googleapis.com/rpc"}, false},
+		{"mtls host of another service", "https://agent.googleapis.com", []string{"https://other.mtls.googleapis.com/rpc"}, true},
+		{"mtls twin on another port", "https://agent.googleapis.com", []string{"https://agent.mtls.googleapis.com:8443/rpc"}, true},
+		{"mtls suffix outside googleapis", "https://agent.example.com", []string{"https://agent.mtls.example.com/rpc"}, true},
+		// U+0130 lowercases to i, but net/http dials the IDNA form of the
+		// name as written, which is outside googleapis.com.
+		{"mtls twin spelled with a letter that folds to ascii", "https://agent.googleapis.com", []string{"https://agent.mtls.googleap\u0130s.com/rpc"}, true},
+		{"mtls source, interface spelled with a letter that folds to ascii", "https://agent.mtls.googleapis.com", []string{"https://agent.googleap\u0130s.com/rpc"}, true},
+		{"the same non-ascii name in another case", "https://B\u00dcCHER.example", []string{"https://b\u00fccher.example/rpc"}, false},
+		{"mtls name a multi-region host does not have", "https://agent.us.rep.googleapis.com", []string{"https://agent.us.rep.mtls.googleapis.com/rpc"}, true},
 
 		// isLoopbackHost has its own table (TestIsLoopbackHost below); this
 		// case exists to confirm the two functions integrate correctly, not

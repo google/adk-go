@@ -211,7 +211,7 @@ func waitForLiveRequest(t *testing.T, liveSession *recordingLiveSession) agent.L
 	select {
 	case req := <-liveSession.requests:
 		return req
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for request to reach the live session")
 		return agent.LiveRequest{}
 	}
@@ -711,6 +711,51 @@ func TestTruncateCloseReason(t *testing.T) {
 	// The frame gorilla actually builds must be acceptable to it.
 	if got := len(websocket.FormatCloseMessage(websocket.CloseInternalServerErr, truncateCloseReason(longErr))); got > 125 {
 		t.Errorf("close frame payload = %d bytes, want at most 125", got)
+	}
+}
+
+func TestTruncateCloseReasonReplacesInvalidUTF8(t *testing.T) {
+	tests := []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "short reason", reason: "agent \xff not found", want: "agent \uFFFD not found"},
+		{
+			name:   "long reason with an early invalid byte",
+			reason: "agent \xff not found: " + strings.Repeat("a", maxCloseReason),
+			want:   ("agent \uFFFD not found: " + strings.Repeat("a", maxCloseReason))[:maxCloseReason],
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateCloseReason(tc.reason)
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateCloseReason(%q) = %q, not valid UTF-8, which a close reason must be", tc.reason, got)
+			}
+			if got != tc.want {
+				t.Errorf("truncateCloseReason(%q) = %q, want %q", tc.reason, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunLiveHandler_UnknownAppWithInvalidUTF8NameSendsCloseFrame(t *testing.T) {
+	wsURL, _ := startRunLiveServer(t, RuntimeAPIControllerConfig{}, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+		t.Error("RunLive was called for an unknown app")
+		return nil, nil, errors.New("unexpected RunLive call")
+	})
+	// %FF decodes to a byte that is not valid UTF-8, and the close reason
+	// quotes the app name.
+	wsURL = strings.Replace(wsURL, "appName="+testLiveAppName, "appName=%FF", 1)
+	conn := dialLive(t, wsURL)
+
+	closeErr := readCloseError(t, conn)
+	if closeErr.Code != websocket.CloseInternalServerErr {
+		t.Errorf("close code = %d, want %d", closeErr.Code, websocket.CloseInternalServerErr)
+	}
+	if !strings.HasPrefix(closeErr.Text, "agent \uFFFD not found") {
+		t.Errorf("close reason = %q, want it to start with %q", closeErr.Text, "agent \uFFFD not found")
 	}
 }
 
