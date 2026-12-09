@@ -206,6 +206,33 @@ func TestRunInvocationTrace(t *testing.T) {
 	})
 }
 
+func TestRunTracingDisabled(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			value     string
+			wantSpans bool
+		}{
+			{"true", "true", false},
+			{"1", "1", false},
+			{"false", "false", true},
+			{"empty", "", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("ADK_TRACING_DISABLED", tc.value)
+				_, exp := newInvocationTraceExporter(t)
+				root := mustTraceValue(llmagent.New(llmagent.Config{Name: "root", Model: &scriptedModel{replyFmt: "done %d"}}))
+				r := mustTraceValue(New(Config{AppName: "app", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true}))
+				drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}))
+
+				if got := len(exp.GetSpans()) > 0; got != tc.wantSpans {
+					t.Errorf("ADK_TRACING_DISABLED=%q produced spans = %t, want %t", tc.value, got, tc.wantSpans)
+				}
+			})
+		}
+	})
+}
+
 func TestRunNestedWorkflowFromCallback(t *testing.T) {
 	forEachTraceSchema(t, func(t *testing.T) {
 		for _, callback := range []string{"before_runner", "after_runner", "before_agent", "after_agent"} {
