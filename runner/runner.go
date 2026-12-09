@@ -1111,7 +1111,8 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	ctx = parentmap.ToContext(ctx, r.parents)
 	ctx = runconfig.ToContext(ctx, &runconfig.RunConfig{
 		StreamingMode: runconfig.StreamingModeBidi, // Live is always bidirectional streaming
-		Live:          &cfg,
+		// Clone here too so lazy iterators (e.g., SequentialAgent.RunLive) and custom live agents stay isolated from caller mutations.
+		Live: llminternal.CloneLiveRunConfig(&cfg),
 	})
 	ctx = r.withPluginManager(ctx)
 	// Deliberately no compactionctx here: context compaction does not apply to
