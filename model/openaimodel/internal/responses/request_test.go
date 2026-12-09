@@ -2023,6 +2023,7 @@ func TestReasoningEffortsCoverEveryThinkingLevel(t *testing.T) {
 		genai.ThinkingLevelLow,
 		genai.ThinkingLevelMedium,
 		genai.ThinkingLevelHigh,
+		genai.ThinkingLevelXhigh,
 	}
 	for _, level := range levels {
 		if _, ok := shared.ReasoningEfforts[level]; !ok {

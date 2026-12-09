@@ -66,6 +66,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -136,6 +137,12 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 	// never reach it.
 	callerHeaders := cfgCopy.HTTPOptions.Headers
 	cfgCopy.HTTPOptions.Headers = version.WithTrackingHeaders(callerHeaders, nil)
+	// genai 1.78 moved the Gemini API default from v1beta to v1, which lacks
+	// context caching and speech config. As adk-python's Gemini does, stay on
+	// v1beta unless a version is configured. Vertex AI keeps the SDK default.
+	if cfgCopy.HTTPOptions.APIVersion == "" && os.Getenv("GOOGLE_GENAI_API_VERSION") == "" && usesGeminiAPI(cfgCopy.Backend) {
+		cfgCopy.HTTPOptions.APIVersion = "v1beta"
+	}
 
 	client, err := newClient(ctx, &cfgCopy)
 	if err != nil {
@@ -160,6 +167,25 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		client:  client,
 		baseURL: baseURL,
 	}, nil
+}
+
+// usesGeminiAPI reports whether genai.NewClient picks the Gemini API for a
+// config with backend b, resolving an unspecified one from the environment as
+// genai does.
+func usesGeminiAPI(b genai.Backend) bool {
+	switch b {
+	case genai.BackendGeminiAPI:
+		return true
+	case genai.BackendUnspecified:
+		for _, name := range []string{"GOOGLE_GENAI_USE_ENTERPRISE", "GOOGLE_GENAI_USE_VERTEXAI"} {
+			if v, ok := os.LookupEnv(name); ok {
+				return !strings.EqualFold(v, "true") && v != "1"
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
@@ -630,7 +656,7 @@ func mapsFromSlice(value any) []map[string]any {
 func partHasData(part map[string]any) bool {
 	for field := range part {
 		switch field {
-		case "audioTranscription", "mediaProcessing", "mediaResolution", "partMetadata", "speechMetadata", "thought", "thoughtSignature", "videoMetadata":
+		case "audioMetadata", "audioTranscription", "documentMetadata", "mediaProcessing", "mediaResolution", "partMetadata", "speechMetadata", "spreadsheetMetadata", "thought", "thoughtSignature", "videoMetadata":
 			continue
 		default:
 			return true

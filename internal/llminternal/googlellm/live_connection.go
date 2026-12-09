@@ -127,6 +127,9 @@ func withoutThoughtSignature(part *genai.Part) (*genai.Part, bool) {
 	rest.MediaResolution = nil
 	rest.MediaProcessing = ""
 	rest.SpeechMetadata = nil
+	rest.DocumentMetadata = nil
+	rest.SpreadsheetMetadata = nil
+	rest.AudioMetadata = nil
 	if reflect.ValueOf(rest).IsZero() {
 		return nil, false
 	}
