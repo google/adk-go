@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -31,19 +32,19 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-func forwardingParent(t *testing.T) (agent.Artifacts, *session.EventActions) {
+func forwardingParent(t *testing.T, backend artifact.Service) (agent.Artifacts, *session.EventActions) {
 	t.Helper()
 	actions := &session.EventActions{}
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 		Artifacts: &artifactinternal.Artifacts{
-			Service: artifact.InMemoryService(), AppName: "parent_app", UserID: "parent_user", SessionID: "parent_session",
+			Service: backend, AppName: "parent_app", UserID: "parent_user", SessionID: "parent_session",
 		},
 	})
 	return agent.NewToolContext(ctx, "call", actions, nil).Artifacts(), actions
 }
 
 func TestForwardingService(t *testing.T) {
-	parent, actions := forwardingParent(t)
+	parent, actions := forwardingParent(t, artifact.InMemoryService())
 	service := artifactinternal.NewForwardingService(parent)
 	ctx := t.Context()
 	for _, text := range []string{"first", "second"} {
@@ -114,7 +115,7 @@ func TestForwardingService(t *testing.T) {
 }
 
 func TestForwardingService_ParallelSaves(t *testing.T) {
-	parent, actions := forwardingParent(t)
+	parent, actions := forwardingParent(t, artifact.InMemoryService())
 	service := artifactinternal.NewForwardingService(parent)
 	const saves = 64
 	var wg sync.WaitGroup
@@ -132,6 +133,64 @@ func TestForwardingService_ParallelSaves(t *testing.T) {
 	wg.Wait()
 	if actions.ArtifactDelta["report.txt"] != saves-1 {
 		t.Error("parallel saves lost the latest artifact version")
+	}
+}
+
+type gatedSaveService struct {
+	artifact.Service
+	entered chan<- struct{}
+	release <-chan struct{}
+}
+
+func (s gatedSaveService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
+	s.entered <- struct{}{}
+	select {
+	case <-s.release:
+		return s.Service.Save(ctx, req)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestForwardingService_BackendSavesOverlap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	names := []string{"first.txt", "second.txt"}
+	entered := make(chan struct{}, len(names))
+	release := make(chan struct{})
+	parent, actions := forwardingParent(t, gatedSaveService{
+		Service: artifact.InMemoryService(),
+		entered: entered,
+		release: release,
+	})
+	service := artifactinternal.NewForwardingService(parent)
+
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	for _, name := range names {
+		wg.Go(func() {
+			if _, err := service.Save(ctx, &artifact.SaveRequest{
+				FileName: name, Part: genai.NewPartFromText("result"),
+			}); err != nil {
+				t.Errorf("forwarded save failed: %T", err)
+			}
+		})
+	}
+
+	// Both saves must reach the backend before either can finish.
+	for range names {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("forwarded saves did not reach the backend concurrently")
+		}
+	}
+	close(release)
+	wg.Wait()
+	for i, name := range names {
+		if version, ok := actions.ArtifactDelta[name]; !ok || version != 0 {
+			t.Errorf("save %d is missing its first version in the parent delta", i)
+		}
 	}
 }
 
