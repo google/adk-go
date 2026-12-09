@@ -207,7 +207,12 @@ type OnUserMessageCallback func(agent.InvocationContext, *genai.Content) (*genai
 // short-circuits the run.
 type BeforeRunCallback func(agent.InvocationContext) (*genai.Content, error)
 
-// AfterRunCallback is invoked after a run completes.
+// AfterRunCallback is invoked after a run completes, however it ends, for
+// cleanup and finalization. A plugin that also registers an
+// OnRunErrorCallback opts into adk-python's semantics instead: for that plugin
+// AfterRunCallback runs only when the run did not fail, and a failed run is
+// reported through OnRunErrorCallback. Caller cancellation does not count as a
+// failure. This applies to Run and RunLive alike.
 type AfterRunCallback func(agent.InvocationContext)
 
 // OnAgentErrorCallback is invoked when an error escapes an agent's run. It is
@@ -236,17 +241,27 @@ type AfterRunCallback func(agent.InvocationContext)
 // be invoked concurrently by parallel sub-agents and must be safe for
 // concurrent use. An error from a sub-agent is reported once for each ancestor
 // as it propagates, matching adk-python; callbacks that count failures should
-// dedupe with errors.Is because ancestors wrap the child's error. RunLive
-// bypasses the non-live run loop, so it does not invoke this callback.
+// dedupe with errors.Is because ancestors wrap the child's error. On RunLive,
+// the runner invokes it at most once per run, for the first error the live
+// agent returns or yields; errors raised by the runner itself, such as an
+// OnEventCallback or session append failure, are reported only to
+// OnRunErrorCallback.
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnRunErrorCallback is invoked when an unhandled error ends a runner
 // invocation. It is notification-only: callbacks are called in registration
 // order and the error is yielded to the caller unchanged, matching
-// adk-python's on_run_error_callback. It fires at most once per run, for the
-// first error that ends it, whether that error escaped the before-run,
-// user-message or event callbacks, the agent's execution, or post-invocation
-// compaction.
+// adk-python's on_run_error_callback. It fires at most once per run, after the
+// run's event stream has ended, with the first error yielded during the run,
+// whether that error escaped the before-run, user-message or event callbacks,
+// the agent's execution, a session append, or post-invocation compaction. A
+// run can yield more errors after the first (the runner keeps iterating after
+// an agent or event-callback error); only the first is reported.
+//
+// For a plugin that registers this callback, AfterRunCallback is skipped on a
+// failed run, so the two do not both fire, with one exception: compaction runs
+// after AfterRunCallback, so a compaction failure on an otherwise successful
+// run is reported here after AfterRunCallback has already run.
 //
 // ctx is the invocation context of the failed run; err is the error that ended
 // it. A run ended by the caller canceling its context, or by its deadline
