@@ -171,16 +171,18 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		}
 	}
 
-	liveCtx := context.WithoutCancel(ctx)
-	callerAPIVersionSet := cfg != nil && cfg.HTTPOptions.APIVersion != ""
-	return &geminiModel{
+	m := &geminiModel{
 		name:    modelName,
 		client:  client,
 		baseURL: baseURL,
-		buildLive: func() (*genai.Client, error) {
-			return buildLiveClient(liveCtx, client, callerAPIVersionSet)
-		},
-	}, nil
+	}
+	if cfg == nil || cfg.HTTPOptions.APIVersion == "" {
+		liveCtx := context.WithoutCancel(ctx)
+		m.buildLive = func() (*genai.Client, error) {
+			return buildLiveClient(liveCtx, client)
+		}
+	}
+	return m, nil
 }
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
@@ -698,17 +700,10 @@ func (m *geminiModel) GetGoogleLLMVariant() genai.Backend {
 }
 
 // buildLiveClient derives the genai.Client used for Live API connections from
-// base. When the caller left HTTPOptions.APIVersion empty, it applies ADK's
-// live API version ("v1alpha" on the Gemini API, "v1beta1" on Vertex AI, or the
-// version suffix carried by a *.googleapis.com BaseURL) while leaving base
-// untouched for unary GenerateContent calls. Matches adk-python's
-// Gemini._live_api_version and Gemini._live_api_client; unlike Python, unary
-// BaseURL normalization is deliberately left out of this change, and Go has a
-// single HTTPOptions.APIVersion knob that pins both clients when set.
-func buildLiveClient(ctx context.Context, base *genai.Client, callerAPIVersionSet bool) (*genai.Client, error) {
-	if callerAPIVersionSet {
-		return base, nil
-	}
+// base, applying ADK's live API version ("v1alpha" on the Gemini API, "v1beta1"
+// on Vertex AI, or the version suffix carried by a *.googleapis.com BaseURL)
+// while leaving base untouched for unary GenerateContent calls.
+func buildLiveClient(ctx context.Context, base *genai.Client) (*genai.Client, error) {
 	baseCfg := base.ClientConfig()
 	liveBaseURL, liveAPIVersion := normalizeGoogleBaseURLAndAPIVersion(baseCfg.HTTPOptions.BaseURL)
 	if liveAPIVersion == "" {
