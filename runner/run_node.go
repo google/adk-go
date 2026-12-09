@@ -186,7 +186,7 @@ func (r *Runner) runNode(
 			return
 		}
 		afterRunDone = true
-		pluginManager.RunAfterRunCallback(ictx, invocationFailed)
+		pluginManager.RunAfterRunCallback(ictx, invocationFailed && !isCallerCancellation(ictx, runErr))
 	}
 	if pluginManager != nil {
 		defer runAfterRunOnce()

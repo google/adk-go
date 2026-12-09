@@ -909,7 +909,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				return
 			}
 			afterRunDone = true
-			pluginManager.RunAfterRunCallback(ctx, invocationFailed)
+			pluginManager.RunAfterRunCallback(ctx, invocationFailed && !isCallerCancellation(ctx, runErr))
 		}
 		if pluginManager != nil {
 			defer runAfterRunOnce()
@@ -1004,11 +1004,21 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 // reported, as in adk-python. It is notification-only: the caller still
 // receives the error unchanged.
 func (r *Runner) notifyRunError(ictx agent.InvocationContext, err error, notified *bool) {
-	if err == nil || *notified || ictx == nil || r.pluginManager == nil {
+	if err == nil || *notified || ictx == nil || r.pluginManager == nil || isCallerCancellation(ictx, err) {
 		return
 	}
 	*notified = true
 	r.pluginManager.RunOnRunErrorCallback(ictx, err)
+}
+
+// isCallerCancellation reports whether err is the caller ending the run by
+// canceling ctx or letting its deadline pass, rather than a failure. Such a
+// run is not reported to on_run_error and still runs after_run, matching
+// adk-python, where asyncio.CancelledError is not a run error. The predicate is
+// the one OnAgentErrorCallback uses, so the two callbacks agree on what counts
+// as a failure.
+func isCallerCancellation(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Cause(ctx)))
 }
 
 // runBeforeRunCallback processes and persists a plugin's replacement reply.
@@ -1259,8 +1269,9 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			// on_run_error. on_run_error is then notified once, after after_run,
 			// so a plugin finalizer observes the drained invocation first.
 			defer func() {
-				r.pluginManager.RunAfterRunCallback(iCtx, firstErr != nil)
-				if firstErr != nil && !runErrorNotified {
+				runFailed := firstErr != nil && !isCallerCancellation(iCtx, firstErr)
+				r.pluginManager.RunAfterRunCallback(iCtx, runFailed)
+				if runFailed && !runErrorNotified {
 					runErrorNotified = true
 					r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr)
 				}

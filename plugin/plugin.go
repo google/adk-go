@@ -249,8 +249,11 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 // compaction.
 //
 // ctx is the invocation context of the failed run; err is the error that ended
-// it. Callbacks may be invoked concurrently by nested runs and must be safe for
-// concurrent use.
+// it. A run ended by the caller canceling its context, or by its deadline
+// passing, is not a failure: this callback is not invoked for it, and
+// AfterRunCallback runs instead, matching adk-python's handling of task
+// cancellation and the suppression OnAgentErrorCallback applies. Callbacks may
+// be invoked concurrently by nested runs and must be safe for concurrent use.
 type OnRunErrorCallback func(ctx agent.InvocationContext, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
