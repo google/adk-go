@@ -19,6 +19,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mime"
+	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -57,12 +60,13 @@ func NewAudioCacheManager() *AudioCacheManager {
 }
 
 // CacheInput appends an incoming user audio chunk to the input cache.
-// Non-empty MIME types without an "audio/" prefix are ignored. An empty
-// mimeType defaults to "audio/pcm" when starting a new cache; callers that want
-// to drop unlabeled blobs should filter before calling CacheInput. The payload
-// slice is cloned on entry. Safe for concurrent use.
+// Non-empty MIME types must be valid RFC 1521/2045 "audio/*" media types
+// without ASCII control characters; all other non-empty values are ignored. An
+// empty mimeType defaults to "audio/pcm" when starting a new cache; callers
+// that want to drop unlabeled blobs should filter before calling CacheInput.
+// The payload slice is cloned on entry. Safe for concurrent use.
 func (m *AudioCacheManager) CacheInput(ctx context.Context, data []byte, mimeType string) {
-	if mimeType != "" && !strings.HasPrefix(mimeType, "audio/") {
+	if mimeType != "" && !isValidAudioMIMEType(mimeType) {
 		return
 	}
 	copied := bytes.Clone(data)
@@ -80,12 +84,13 @@ func (m *AudioCacheManager) CacheInput(ctx context.Context, data []byte, mimeTyp
 }
 
 // CacheOutput appends an outgoing model audio chunk to the output cache.
-// Non-empty MIME types without an "audio/" prefix are ignored. An empty
-// mimeType defaults to "audio/pcm" when starting a new cache; callers that want
-// to drop unlabeled blobs should filter before calling CacheOutput. The payload
-// slice is cloned on entry. Safe for concurrent use.
+// Non-empty MIME types must be valid RFC 1521/2045 "audio/*" media types
+// without ASCII control characters; all other non-empty values are ignored. An
+// empty mimeType defaults to "audio/pcm" when starting a new cache; callers
+// that want to drop unlabeled blobs should filter before calling CacheOutput.
+// The payload slice is cloned on entry. Safe for concurrent use.
 func (m *AudioCacheManager) CacheOutput(ctx context.Context, data []byte, mimeType string) {
-	if mimeType != "" && !strings.HasPrefix(mimeType, "audio/") {
+	if mimeType != "" && !isValidAudioMIMEType(mimeType) {
 		return
 	}
 	copied := bytes.Clone(data)
@@ -214,7 +219,15 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, arts agent.A
 		return nil, fmt.Errorf("failed to save %s artifact: %w", p.cacheType, err)
 	}
 
-	artifactRef := fmt.Sprintf("artifact://%s/%s/%s/%s/%s#%d", sess.AppName(), sess.UserID(), sess.ID(), googlellm.LiveArtifactNamespace, filename, resp.Version)
+	artifactRef := fmt.Sprintf(
+		"artifact://%s/%s/%s/%s/%s#%d",
+		url.PathEscape(sess.AppName()),
+		url.PathEscape(sess.UserID()),
+		url.PathEscape(sess.ID()),
+		googlellm.LiveArtifactNamespace,
+		filename,
+		resp.Version,
+	)
 
 	ev := session.NewEvent(ctx, ctx.InvocationID())
 	ev.Author = author
@@ -238,12 +251,25 @@ func (m *AudioCacheManager) flushCache(ctx agent.InvocationContext, arts agent.A
 	return ev, nil
 }
 
+var validAudioExtRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
+
+func isASCIIControl(r rune) bool {
+	return r < 0x20 || r == 0x7f
+}
+
+func isValidAudioMIMEType(mimeType string) bool {
+	if mimeType == "" || strings.ContainsFunc(mimeType, isASCIIControl) {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(mimeType)
+	return err == nil && strings.HasPrefix(mediaType, "audio/")
+}
+
 func audioFileExtension(mimeType string) string {
-	after, ok := strings.CutPrefix(mimeType, "audio/")
-	if !ok {
+	if len(mimeType) < len("audio/") || !strings.EqualFold(mimeType[:len("audio/")], "audio/") {
 		return "pcm"
 	}
-	after, _, _ = strings.Cut(after, ";")
+	after, _, _ := strings.Cut(mimeType[len("audio/"):], ";")
 	after = strings.TrimSpace(after)
 	if !isValidAudioExtension(after) {
 		return "pcm"
@@ -252,21 +278,5 @@ func audioFileExtension(mimeType string) string {
 }
 
 func isValidAudioExtension(s string) bool {
-	if s == "" || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		if i == 0 {
-			if !isAlnum {
-				return false
-			}
-			continue
-		}
-		if !isAlnum && c != '.' && c != '_' && c != '+' && c != '-' {
-			return false
-		}
-	}
-	return true
+	return validAudioExtRE.MatchString(s) && !strings.HasSuffix(s, ".") && !strings.Contains(s, "..")
 }

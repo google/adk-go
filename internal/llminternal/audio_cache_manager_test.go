@@ -349,6 +349,7 @@ func TestAudioFileExtension(t *testing.T) {
 		{name: "audio/pcm", mimeType: "audio/pcm", want: "pcm"},
 		{name: "audio/mp3", mimeType: "audio/mp3", want: "mp3"},
 		{name: "audio/wav", mimeType: "audio/wav", want: "wav"},
+		{name: "uppercase AUDIO/WAV", mimeType: "AUDIO/WAV", want: "WAV"},
 		{name: "audio/x-wav", mimeType: "audio/x-wav", want: "x-wav"},
 		{name: "audio/vnd.wave", mimeType: "audio/vnd.wave", want: "vnd.wave"},
 		{name: "audio/mp4+aac", mimeType: "audio/mp4+aac", want: "mp4+aac"},
@@ -441,10 +442,10 @@ func TestAudioCacheManager_MimeSubtypeExtensionsAndBranch(t *testing.T) {
 			wantRole:     "user",
 		},
 		{
-			name:         "dotdot final segment falls back to pcm",
-			mimeType:     "audio/x-wav/..",
+			name:         "dotdot RFC subtype falls back to pcm filename",
+			mimeType:     "audio/..",
 			wantFileName: "adk_live_audio_storage_input_audio_1700000000000.pcm",
-			wantMIMEType: "audio/x-wav/..",
+			wantMIMEType: "audio/..",
 			wantAuthor:   "user",
 			wantRole:     "user",
 		},
@@ -1141,5 +1142,76 @@ func TestAudioCacheManager_ConcurrentFlushCachesSerialized(t *testing.T) {
 	wantOrder := []string{"turn-1", "turn-2"}
 	if !slices.Equal(art.saveOrder, wantOrder) {
 		t.Errorf("save order = %v, want %v", art.saveOrder, wantOrder)
+	}
+}
+
+func TestAudioCacheManager_RejectsInvalidMIMETypes(t *testing.T) {
+	invalid := []string{
+		"audio/",
+		"audio/pcm\nX-Injected: 1",
+		"audio/pcm;rate=16000\r\n",
+		"audio/pcm\x00",
+		"audio/x-wav/..",
+		"audio/../../etc/passwd",
+		"audio/pcm foo",
+		"audio/pcm;badparam",
+		"image/png",
+		"text/plain",
+	}
+
+	for _, mimeType := range invalid {
+		t.Run(mimeType, func(t *testing.T) {
+			mgr := NewAudioCacheManager()
+			mgr.CacheInput(t.Context(), []byte("in"), mimeType)
+			mgr.CacheOutput(t.Context(), []byte("out"), mimeType)
+
+			art := &scriptedAudioArtifacts{}
+			mockCtx := &audioMockInvocationContext{
+				artifacts:    art,
+				session:      &audioMockSession{id: "sess1", appName: "app1", userID: "user1"},
+				invocationID: "inv1",
+				agentObj:     &audioMockAgent{name: "agent1"},
+			}
+			events, err := mgr.FlushCaches(mockCtx, true, true)
+			if err != nil {
+				t.Fatalf("FlushCaches(%q) unexpected error: %v", mimeType, err)
+			}
+			if len(events) != 0 || art.saveCalls != 0 {
+				t.Errorf("invalid MIME %q was cached: events=%d, saveCalls=%d", mimeType, len(events), art.saveCalls)
+			}
+		})
+	}
+}
+
+func TestAudioCacheManager_EscapesSessionIdentifiersInArtifactURI(t *testing.T) {
+	fixedTime := time.UnixMilli(1700000000000)
+	ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return fixedTime })
+
+	mgr := NewAudioCacheManager()
+	mgr.CacheInput(ctx, []byte("audio"), "audio/pcm")
+
+	art := &audioMockArtifacts{}
+	mockCtx := &audioMockInvocationContext{
+		artifacts: art,
+		session: &audioMockSession{
+			appName: "my/app",
+			userID:  "alice#1?x=2",
+			id:      "sess/../other",
+		},
+		invocationID: "inv1",
+		agentObj:     &audioMockAgent{name: "agent1"},
+	}
+
+	events, err := mgr.FlushCaches(mockCtx, true, false)
+	if err != nil {
+		t.Fatalf("FlushCaches() unexpected error: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("len(events) = %d, want 1", len(events))
+	}
+	gotURI := events[0].Content.Parts[0].FileData.FileURI
+	wantURI := "artifact://my%2Fapp/alice%231%3Fx=2/sess%2F..%2Fother/_adk_live/adk_live_audio_storage_input_audio_1700000000000.pcm#1"
+	if gotURI != wantURI {
+		t.Errorf("FileURI = %q, want %q", gotURI, wantURI)
 	}
 }

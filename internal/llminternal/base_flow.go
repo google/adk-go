@@ -447,6 +447,8 @@ func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUse
 		return false
 	}
 	if err != nil {
+		// TODO(foxfrikses): switch to structured logging (log/slog) once ADK
+		// provides a library logger on Flow/Runner.
 		log.Printf("failed to flush live audio cache: %v", err) //nolint:forbidigo // best-effort live audio flush cannot return the error without terminating the session
 	}
 	for _, fev := range flushedEvents {
@@ -827,7 +829,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && strings.HasPrefix(blob.MIMEType, "audio/") {
+							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && isValidAudioMIMEType(blob.MIMEType) {
 								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
 							}
 							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
@@ -870,7 +872,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				case ev := <-eventCase:
 					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
 						for _, part := range ev.LLMResponse.Content.Parts {
-							if part != nil && part.InlineData != nil && strings.HasPrefix(part.InlineData.MIMEType, "audio/") {
+							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
 								sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
 							}
 						}
