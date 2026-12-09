@@ -483,6 +483,17 @@ func isResumable(err error) bool {
 		strings.Contains(errStr, "GoAway")
 }
 
+// errServerGoAway records that a reconnect was triggered by a server GoAway
+// signal so reconnect budget exhaustion reports GoAway rather than an empty
+// cause or a stale error from an earlier connection.
+var errServerGoAway = errors.New("server sent GoAway")
+
+type liveModelEvent struct {
+	ev     *session.Event
+	goAway bool
+	at     time.Time
+}
+
 // hasRealtimeInput reports whether v should be passed to SendRealtime. A nil
 // pointer of one of the types LiveRequest.RealtimeInput documents carries no
 // input, as a None field in adk-python does.
@@ -500,13 +511,13 @@ func hasRealtimeInput(v any) bool {
 	return true
 }
 
-// isEmptyLiveResponse reports whether r carries nothing worth an event, as
-// the response built from the Live API's setupComplete does. adk-python's live
-// flow skips the same responses.
+// isEmptyLiveResponse reports whether r carries nothing worth an event or
+// control signal, as the response built from the Live API's setupComplete
+// does.
 func isEmptyLiveResponse(r *model.LLMResponse) bool {
 	return r.Content == nil && r.ErrorCode == "" && !r.Interrupted && !r.TurnComplete &&
 		r.InputTranscription == nil && r.OutputTranscription == nil && r.UsageMetadata == nil &&
-		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil
+		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil && r.GoAway == nil
 }
 
 func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
@@ -677,7 +688,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				_ = liveConn.Close()
 			}
 
-			eventsChan := make(chan *session.Event)
+			eventsChan := make(chan liveModelEvent)
 			// Producers must guard sends with connCtx: once a reconnect (or any
 			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
 			// what unblocks them (issue #1152).
@@ -733,11 +744,21 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						if isEmptyLiveResponse(resp) {
 							continue
 						}
+						if resp.GoAway != nil {
+							select {
+							case eventsChan <- liveModelEvent{goAway: true, at: time.Now()}:
+							case <-connCtx.Done():
+							}
+							// Stop reading this connection immediately on GoAway
+							// so later frames or errors from the retiring socket
+							// do not race with proactive reconnection.
+							return
+						}
 						ev := session.NewEvent(ctx, ctx.InvocationID())
 						ev.Author = ctx.Agent().Name()
 						ev.LLMResponse = *resp
 						select {
-						case eventsChan <- ev:
+						case eventsChan <- liveModelEvent{ev: ev}:
 						case <-connCtx.Done():
 							return
 						}
@@ -805,7 +826,20 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					eventCase = nil
 				}
 				select {
-				case ev := <-eventCase:
+				case me := <-eventCase:
+					// Route GoAway through liveReconnectPolicy so brief server GoAway
+					// loops stay bounded while long-lived connections cycle freely.
+					if me.goAway {
+						lastErr = errServerGoAway
+						lastConnWasBrief = me.at.Sub(connectedAt) < policy.healthyUptime
+						if !lastConnWasBrief {
+							reconnectAttempts = 0
+							currentBackoff = policy.initialBackoff
+						}
+						reconnect = true
+						break
+					}
+					ev := me.ev
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {

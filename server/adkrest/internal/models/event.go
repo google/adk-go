@@ -60,6 +60,7 @@ type Event struct {
 	ModelVersion        string                                      `json:"modelVersion,omitempty"`
 	InputTranscription  *genai.Transcription                        `json:"inputTranscription,omitempty"`
 	OutputTranscription *genai.Transcription                        `json:"outputTranscription,omitempty"`
+	GoAway              *genai.LiveServerGoAway                     `json:"goAway,omitempty"`
 	Actions             EventActions                                `json:"actions"`
 	Output              any                                         `json:"output,omitempty"`
 	NodeInfo            *session.NodeInfo                           `json:"nodeInfo,omitempty"`
@@ -131,6 +132,7 @@ func ToSessionEvent(event Event) (*session.Event, error) {
 			ModelVersion:        event.ModelVersion,
 			InputTranscription:  event.InputTranscription,
 			OutputTranscription: event.OutputTranscription,
+			GoAway:              event.GoAway,
 		},
 		Actions: session.EventActions{
 			StateDelta:                 event.Actions.StateDelta,
@@ -185,6 +187,7 @@ func FromSessionEvent(event session.Event) Event {
 		ModelVersion:        event.LLMResponse.ModelVersion,
 		InputTranscription:  event.LLMResponse.InputTranscription,
 		OutputTranscription: event.LLMResponse.OutputTranscription,
+		GoAway:              event.LLMResponse.GoAway,
 		Actions: EventActions{
 			StateDelta:                 event.Actions.StateDelta,
 			ArtifactDelta:              event.Actions.ArtifactDelta,

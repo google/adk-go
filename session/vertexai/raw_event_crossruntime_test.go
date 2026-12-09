@@ -38,6 +38,7 @@ func TestRawEventWireKeysAreCamelCase(t *testing.T) {
 			Content:             genai.NewContentFromText("hi", genai.RoleModel),
 			InputTranscription:  &genai.Transcription{Text: "hello"},
 			OutputTranscription: &genai.Transcription{Text: "hi"},
+			GoAway:              &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
 		},
 		ID:                 "evt-1",
 		Timestamp:          time.Unix(1733040000, 0).UTC(),
@@ -60,7 +61,7 @@ func TestRawEventWireKeysAreCamelCase(t *testing.T) {
 	got := slices.Sorted(maps.Keys(raw.GetFields()))
 
 	want := []string{
-		"actions", "author", "branch", "content", "id", "inputTranscription",
+		"actions", "author", "branch", "content", "goAway", "id", "inputTranscription",
 		"invocationId", "isolationScope", "longRunningToolIds", "nodeInfo",
 		"output", "outputTranscription", "requestedInput", "routes", "timestamp",
 	}
