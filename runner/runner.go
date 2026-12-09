@@ -1011,6 +1011,21 @@ func (r *Runner) notifyRunError(ictx agent.InvocationContext, err error, notifie
 	r.pluginManager.RunOnRunErrorCallback(ictx, err)
 }
 
+// endFailedLiveRun finishes the plugin lifecycle of a live run that failed
+// before its event iterator was returned: after_run for plugins that do not
+// register on_run_error, then on_run_error, as the non-live path does for a
+// failure at the same point.
+func (r *Runner) endFailedLiveRun(ictx agent.InvocationContext, err error) {
+	if r.pluginManager == nil {
+		return
+	}
+	runFailed := !isCallerCancellation(ictx, err)
+	r.pluginManager.RunAfterRunCallback(ictx, runFailed)
+	if runFailed {
+		r.pluginManager.RunOnRunErrorCallback(ictx, err)
+	}
+}
+
 // isCallerCancellation reports whether err is the caller ending the run by
 // canceling ctx or letting its deadline pass, rather than a failure. Such a
 // run is not reported to on_run_error and still runs after_run, matching
@@ -1215,6 +1230,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		// Runner._exec_with_plugin as run_async (runners.py).
 		earlyExitEvent, err := r.runBeforeRunCallback(iCtx)
 		if err != nil {
+			r.endFailedLiveRun(iCtx, err)
 			return nil, nil, err
 		}
 		if earlyExitEvent != nil {
@@ -1230,6 +1246,10 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 
 	agentSess, innerIter, err := lAgent.RunLive(iCtx)
 	if err != nil {
+		if r.pluginManager != nil && !isCallerCancellation(iCtx, err) {
+			r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err)
+		}
+		r.endFailedLiveRun(iCtx, err)
 		return nil, nil, err
 	}
 
@@ -1245,22 +1265,23 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		runErrorNotified := false
 		emit := yield
 		yield = func(ev *session.Event, err error) bool {
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				// Live runs bypass the agent run loop that fires on_agent_error
-				// on the non-live path, so the runner notifies here (once),
-				// matching adk-python, whose run_live shares the agent error
-				// lifecycle. on_run_error is notified once at end-of-run instead
-				// (the after_run defer below), so a plugin's OnRunErrorCallback
-				// observes the fully drained invocation, as on the non-live path.
-				if !agentErrorNotified && r.pluginManager != nil {
-					agentErrorNotified = true
-					r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err)
-				}
+			if err != nil && firstErr == nil {
+				firstErr = err
 			}
 			return emit(ev, err)
+		}
+		// Live runs bypass the agent run loop that fires on_agent_error on the
+		// non-live path, so the runner notifies (once) for an error the live
+		// agent itself yields, matching adk-python, whose run_live shares the
+		// agent error lifecycle. Errors raised by the runner (OnEventCallback,
+		// session appends) are not the agent's and only reach on_run_error,
+		// which is notified once at end-of-run (the after_run defer below).
+		notifyAgentError := func(err error) {
+			if agentErrorNotified || r.pluginManager == nil || isCallerCancellation(iCtx, err) {
+				return
+			}
+			agentErrorNotified = true
+			r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err)
 		}
 
 		if r.pluginManager != nil {
@@ -1283,6 +1304,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 
 		for event, err := range innerIter {
 			if err != nil {
+				notifyAgentError(err)
 				if !yield(nil, err) {
 					return
 				}
