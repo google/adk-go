@@ -23,13 +23,12 @@ import (
 	"log"
 	"net/http"
 
-	"google.golang.org/adk/v2/internal/fileuriinternal"
-
 	"google.golang.org/genai"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"

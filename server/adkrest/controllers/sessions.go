@@ -25,11 +25,10 @@ import (
 	"slices"
 	"strings"
 
-	"google.golang.org/adk/v2/internal/fileuriinternal"
-
 	"github.com/gorilla/mux"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"

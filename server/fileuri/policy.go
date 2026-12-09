@@ -22,8 +22,8 @@
 // server/adka2a/v2 applies it to the caller's messages, the REST server in
 // server/adkrest to the messages and new-session events callers send it, and
 // the Agent Engine server in server/agentengine to the messages of its stream
-// methods. The A2A remote agent in
-// agent/remoteagent/v2 applies one to the replies it receives.
+// methods. The A2A remote agent in agent/remoteagent/v2 applies one to the
+// replies it receives.
 //
 // A policy checks file references as they arrive. A session stored before a
 // server applied one keeps the file references it already holds, and the
@@ -72,12 +72,12 @@ func init() {
 //
 // A denied file inside a function response is dropped from it. Denying never
 // fails the request. Each denial adds an event named "file_uri_denied" to
-// the span in the context, if there is one. On the A2A server and remote
-// agent paths, in a program that imports server/adka2a/v2, it also logs a
+// the span in the context, if there is one. In a program that imports
+// server/adka2a/v2, as the A2A server and remote agent do, it also logs a
 // warning through the a2a-go log package (the logger attached to the context,
-// or slog's default); REST and Agent Engine denials do not. Both carry the
-// URI's scheme (gs, http, https, files_api or other) and never the URI
-// itself.
+// or slog's default), except for the checks the REST and Agent Engine servers
+// make, which do not log. Both carry the URI's scheme (gs, http, https,
+// files_api or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
 // ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" (any
