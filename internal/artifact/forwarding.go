@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
@@ -36,16 +35,15 @@ func NewForwardingService(parent agent.Artifacts) artifact.Service {
 
 type forwardingService struct {
 	parent agent.Artifacts
-	// Parallel child agents share the parent's event delta, which is a plain map.
-	saveMu sync.Mutex
 }
 
 func (s *forwardingService) Save(ctx context.Context, req *artifact.SaveRequest) (*artifact.SaveResponse, error) {
 	if s.parent == nil {
 		return nil, errArtifactServiceNotSet
 	}
-	s.saveMu.Lock()
-	defer s.saveMu.Unlock()
+	// Backend saves run concurrently so parallel child agents writing different
+	// files do not serialize. The parent's tracked artifacts layer serializes
+	// its own ArtifactDelta updates.
 	return s.parent.Save(ctx, req.FileName, req.Part)
 }
 
