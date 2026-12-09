@@ -32,12 +32,21 @@ type Artifacts struct {
 }
 
 func (a *Artifacts) Save(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error) {
+	return a.SaveWithMetadata(ctx, name, data, nil)
+}
+
+// SaveWithMetadata persists a new version of name under a's session scope,
+// attaching customMetadata to the SaveRequest (nil or empty omits metadata).
+// Backing artifact.Service implementations convert metadata values to strings
+// on storage per artifact.SaveRequest.
+func (a *Artifacts) SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
 	return a.Service.Save(ctx, &artifact.SaveRequest{
-		AppName:   a.AppName,
-		UserID:    a.UserID,
-		SessionID: a.SessionID,
-		FileName:  name,
-		Part:      data,
+		AppName:        a.AppName,
+		UserID:         a.UserID,
+		SessionID:      a.SessionID,
+		FileName:       name,
+		Part:           data,
+		CustomMetadata: customMetadata,
 	})
 }
 
@@ -129,4 +138,27 @@ func unwrapVersioned(parent agent.Artifacts) (versionedArtifacts, error) {
 	}
 }
 
-var _ agent.Artifacts = (*Artifacts)(nil)
+type metadataSaver interface {
+	SaveWithMetadata(ctx context.Context, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error)
+}
+
+// SaveWithMetadata saves data under name through a, forwarding customMetadata
+// when non-empty and a implements SaveWithMetadata. It does not unwrap
+// decorators so wrappers that record saves (such as EventActions.ArtifactDelta)
+// are never bypassed.
+func SaveWithMetadata(ctx context.Context, a agent.Artifacts, name string, data *genai.Part, customMetadata map[string]any) (*artifact.SaveResponse, error) {
+	if a == nil {
+		return nil, errArtifactServiceNotSet
+	}
+	if len(customMetadata) > 0 {
+		if saver, ok := a.(metadataSaver); ok {
+			return saver.SaveWithMetadata(ctx, name, data, customMetadata)
+		}
+	}
+	return a.Save(ctx, name, data)
+}
+
+var (
+	_ agent.Artifacts = (*Artifacts)(nil)
+	_ metadataSaver   = (*Artifacts)(nil)
+)
