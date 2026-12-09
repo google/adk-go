@@ -249,9 +249,8 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 // compaction.
 //
 // ctx is the invocation context of the failed run; err is the error that ended
-// it. A panicking callback is recovered so the remaining callbacks still run
-// and the original error still propagates. Callbacks may be invoked
-// concurrently by nested runs and must be safe for concurrent use.
+// it. Callbacks may be invoked concurrently by nested runs and must be safe for
+// concurrent use.
 type OnRunErrorCallback func(ctx agent.InvocationContext, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
