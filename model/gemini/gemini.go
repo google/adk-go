@@ -114,7 +114,10 @@ type geminiModel struct {
 //
 // It uses the provided context and configuration to initialize the underlying
 // [genai.Client]. The modelName specifies which Gemini model to target
-// (e.g., "gemini-2.5-flash").
+// (e.g., "gemini-2.5-flash"). When modelName has the "projects/" prefix and
+// cfg is nil or leaves Backend as [genai.BackendUnspecified], NewModel selects
+// [genai.BackendVertexAI] instead of deferring backend selection to the
+// environment; an explicit cfg.Backend takes precedence.
 //
 // For Live API connections, when cfg is nil or cfg.HTTPOptions.APIVersion is
 // empty, the live client (derived lazily on first live use) uses "v1alpha" on
@@ -146,6 +149,9 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		if cfg.HTTPClient != nil {
 			cfgCopy.HTTPClient = new(*cfg.HTTPClient)
 		}
+	}
+	if cfgCopy.Backend == genai.BackendUnspecified && strings.HasPrefix(modelName, "projects/") {
+		cfgCopy.Backend = genai.BackendVertexAI
 	}
 	// The genai SDK builds the live WebSocket handshake from the client's
 	// headers alone, so the tracking headers GenerateContent sets per request

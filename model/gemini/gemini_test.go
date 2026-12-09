@@ -36,6 +36,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/httprr"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/internal/version/versiontest"
@@ -1461,4 +1462,286 @@ func TestGeminiModel_LabelsStrippedOnGeminiAPIAndKeptOnVertex(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestNewModel_VertexModelPathBackend(t *testing.T) {
+	const vertexPublisherModel = "projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+
+	tests := []struct {
+		name                   string
+		modelName              string
+		env                    map[string]string
+		useADC                 bool
+		cfg                    *genai.ClientConfig
+		wantBackend            genai.Backend
+		wantBaseURL            string
+		wantAPIVersion         string
+		wantCredentials        bool
+		wantAcceptsSchemaTools bool
+	}{
+		{
+			name:                   "projects_publisher_model_unspecified_backend_with_api_key",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_minimal_prefix_selects_vertex",
+			modelName:              "projects/foo",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_endpoint_unspecified_backend_with_project_location",
+			modelName: "projects/test-project/locations/us-central1/endpoints/12345",
+			cfg: &genai.ClientConfig{
+				Project:    "test-project",
+				Location:   "us-central1",
+				HTTPClient: &http.Client{},
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://us-central1-aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_overrides_vertex_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "false",
+				"GOOGLE_API_KEY":            "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_non_nil_config_overrides_vertex_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "false",
+			},
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_overrides_enterprise_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_ENTERPRISE": "false",
+				"GOOGLE_API_KEY":              "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_with_gcp_env_and_adc",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":  "test-project",
+				"GOOGLE_CLOUD_LOCATION": "us-central1",
+			},
+			useADC:                 true,
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://us-central1-aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantCredentials:        true,
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_uses_vertex_base_url_env",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_VERTEX_BASE_URL": "https://vertex-proxy.example.test/",
+				"GOOGLE_GEMINI_BASE_URL": "https://gemini-proxy.example.test/",
+				"GOOGLE_API_KEY":         "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://vertex-proxy.example.test/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_explicit_gemini_api_uses_gemini_base_url_env",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_VERTEX_BASE_URL": "https://vertex-proxy.example.test/",
+				"GOOGLE_GEMINI_BASE_URL": "https://gemini-proxy.example.test/",
+			},
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://gemini-proxy.example.test/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_model_explicit_gemini_api_backend_preserved",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:      "projects_model_explicit_gemini_api_overrides_vertex_env_true",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "true",
+			},
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			// genai.NewClient normalizes BackendEnterprise to BackendVertexAI.
+			name:                   "projects_model_explicit_enterprise_backend_preserved",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendEnterprise, APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "short_gemini_model_unspecified_backend_defaults_to_gemini_api",
+			modelName:              "gemini-2.5-flash",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:      "short_gemini_model_nil_config_honors_vertex_env_true",
+			modelName: "gemini-2.5-flash",
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "true",
+				"GOOGLE_API_KEY":            "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "empty_model_name_unspecified_backend_stays_gemini_api",
+			modelName:              "",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_without_slash_stays_gemini_api",
+			modelName:              "projects",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_wrong_case_stays_gemini_api",
+			modelName:              "Projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_leading_space_stays_gemini_api",
+			modelName:              " " + vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_non_prefix_substring_stays_gemini_api",
+			modelName:              "models/" + vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearGenaiEnv(t)
+			if tt.useADC {
+				writeServiceAccount(t)
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			var cfg *genai.ClientConfig
+			var origBackend genai.Backend
+			if tt.cfg != nil {
+				copied := *tt.cfg
+				cfg = &copied
+				origBackend = cfg.Backend
+			}
+
+			llm, err := NewModel(t.Context(), tt.modelName, cfg)
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+
+			if cfg != nil && cfg.Backend != origBackend {
+				t.Errorf("caller cfg.Backend mutated to %v, want %v", cfg.Backend, origBackend)
+			}
+
+			gotCfg := llm.(*geminiModel).Client().ClientConfig()
+			if gotCfg.Backend != tt.wantBackend {
+				t.Errorf("Client().ClientConfig().Backend = %v, want %v", gotCfg.Backend, tt.wantBackend)
+			}
+			if got := googlellm.GetGoogleLLMVariant(llm); got != tt.wantBackend {
+				t.Errorf("googlellm.GetGoogleLLMVariant(llm) = %v, want %v", got, tt.wantBackend)
+			}
+			if gotCfg.HTTPOptions.BaseURL != tt.wantBaseURL {
+				t.Errorf("Client().ClientConfig().HTTPOptions.BaseURL = %q, want %q", gotCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
+			}
+			if gotCfg.HTTPOptions.APIVersion != tt.wantAPIVersion {
+				t.Errorf("Client().ClientConfig().HTTPOptions.APIVersion = %q, want %q", gotCfg.HTTPOptions.APIVersion, tt.wantAPIVersion)
+			}
+			if tt.wantCredentials && gotCfg.Credentials == nil {
+				t.Error("Client().ClientConfig().Credentials = nil, want non-nil ADC credentials")
+			}
+			if got := llm.Capabilities().AcceptsOutputSchemaAndTools; got != tt.wantAcceptsSchemaTools {
+				t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = %t, want %t", got, tt.wantAcceptsSchemaTools)
+			}
+		})
+	}
+
+	t.Run("projects_model_nil_config_empty_env_returns_vertex_error", func(t *testing.T) {
+		clearGenaiEnv(t)
+		_, err := NewModel(t.Context(), vertexPublisherModel, nil)
+		if err == nil {
+			t.Fatal("NewModel() error = nil, want Vertex AI configuration error")
+		}
+		if !strings.Contains(err.Error(), "Vertex AI") {
+			t.Errorf("NewModel() error = %q, want error mentioning Vertex AI", err)
+		}
+	})
 }
