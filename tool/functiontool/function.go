@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/schemacache"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
@@ -155,6 +156,13 @@ func (f *functionTool[TArgs, TResults]) Name() string {
 // IsLongRunning implements tool.Tool.
 func (f *functionTool[TArgs, TResults]) IsLongRunning() bool {
 	return f.cfg.IsLongRunning
+}
+
+var _ tooltype.Reporter = (*functionTool[struct{}, struct{}])(nil)
+
+// GenAIToolType reports the tool's semantic convention type.
+func (*functionTool[TArgs, TResults]) GenAIToolType() tooltype.Type {
+	return tooltype.Function
 }
 
 // ProcessRequest packs the function tool's declaration into the LLM request.
