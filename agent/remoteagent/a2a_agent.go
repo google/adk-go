@@ -98,10 +98,11 @@ type A2AConfig struct {
 	// values affect execution.
 	AfterAgentCallbacks []agent.AfterAgentCallback
 
-	// DisallowEscalate clears Actions.Escalate on peer responses, as in
-	// v2's A2AConfig.DisallowEscalate. Defaults to false, which lets a remote
-	// peer end an enclosing LoopAgent or ParallelAgent early; set to true for
-	// untrusted peers.
+	// DisallowEscalate clears Actions.Escalate on peer responses, as in v2's
+	// A2AConfig.DisallowEscalate. Defaults to false so a peer can signal loop
+	// or branch completion. Set to true for untrusted peers so they cannot
+	// skip later LoopAgent steps, cancel ParallelAgent siblings, or propagate
+	// Escalate upstream.
 	DisallowEscalate bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.

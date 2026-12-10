@@ -74,15 +74,17 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
 // File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
 // ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
-// Peer adk_escalate metadata is copied into Actions.Escalate, which can end an enclosing LoopAgent or ParallelAgent early;
-// clear Actions.Escalate or set DisallowEscalate on remoteagent.A2AConfig for untrusted peers.
+// Peer adk_escalate metadata is copied into Actions.Escalate, which lets a peer
+// end an enclosing LoopAgent early, cancel ParallelAgent siblings, or propagate
+// Escalate upstream. Clear Actions.Escalate or set DisallowEscalate on
+// remoteagent.A2AConfig for untrusted peers.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	return ToSessionEventWithParts(ctx, event, nil)
 }
 
 // ToSessionEventWithParts converts the provided a2a event to session event with custom part converter.
 // With a nil partConverter, file URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy].
-// Peer adk_escalate metadata is copied into Actions.Escalate (see [ToSessionEvent]).
+// Peer adk_escalate metadata is copied into Actions.Escalate; see [ToSessionEvent].
 func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partConverter A2APartConverter) (*session.Event, error) {
 	if partConverter == nil {
 		partConverter = func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error) {
