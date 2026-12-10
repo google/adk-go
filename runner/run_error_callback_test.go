@@ -40,7 +40,7 @@ type runErrorRecorder struct {
 func (rec *runErrorRecorder) plugins(t *testing.T, cfg plugin.Config) []*plugin.Plugin {
 	t.Helper()
 	cfg.Name = "opt_in"
-	cfg.AfterRunCallback = func(agent.InvocationContext) { rec.optInAfterRun++ }
+	cfg.AfterRunCallback = func(agent.InvocationContext) error { rec.optInAfterRun++; return nil }
 	cfg.OnAgentErrorCallback = func(_ agent.Context, _ agent.Agent, err error) error {
 		rec.agentErrors = append(rec.agentErrors, err)
 		return nil
@@ -55,7 +55,7 @@ func (rec *runErrorRecorder) plugins(t *testing.T, cfg plugin.Config) []*plugin.
 	}
 	legacy, err := plugin.New(plugin.Config{
 		Name:             "legacy",
-		AfterRunCallback: func(agent.InvocationContext) { rec.legacyAfterRun++ },
+		AfterRunCallback: func(agent.InvocationContext) error { rec.legacyAfterRun++; return nil },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -250,14 +250,17 @@ func TestRunner_RunLive_ErrorCallbacks(t *testing.T) {
 	startErr := errors.New("live agent could not start")
 	beforeErr := errors.New("before run failed")
 	onEventErr := errors.New("on event failed")
+	afterRunErr := errors.New("after_run failed")
 
 	tests := []struct {
 		name          string
+		afterRunErr   error
 		startErr      error
 		streamErr     error
 		beforeErr     error
 		onEventErr    error
 		wantErr       error
+		wantRunErr    error // defaults to wantErr
 		wantAgentErrs int
 		wantOptIn     int
 		wantLegacy    int
@@ -268,6 +271,9 @@ func TestRunner_RunLive_ErrorCallbacks(t *testing.T) {
 		{name: "before run error", beforeErr: beforeErr, wantErr: beforeErr, wantLegacy: 1},
 		// A runner-side failure is not the agent's: on_run_error only.
 		{name: "on event error", onEventErr: onEventErr, wantErr: onEventErr, wantLegacy: 1},
+		// The stream has ended, so a failing after_run is not yielded but
+		// still reaches on_run_error.
+		{name: "after run error", afterRunErr: afterRunErr, wantRunErr: afterRunErr, wantOptIn: 1, wantLegacy: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,6 +291,14 @@ func TestRunner_RunLive_ErrorCallbacks(t *testing.T) {
 					return nil, tc.onEventErr
 				},
 			})
+			failing, err := plugin.New(plugin.Config{
+				Name:             "failing_after_run",
+				AfterRunCallback: func(agent.InvocationContext) error { return tc.afterRunErr },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			plugins = append(plugins, failing)
 			r, err := New(Config{
 				AppName: appName,
 				Agent: &mockLiveAgent{
@@ -327,15 +341,19 @@ func TestRunner_RunLive_ErrorCallbacks(t *testing.T) {
 			if len(rec.agentErrors) != tc.wantAgentErrs {
 				t.Errorf("OnAgentErrorCallback calls = %d (%v), want %d", len(rec.agentErrors), rec.agentErrors, tc.wantAgentErrs)
 			}
+			wantRunErr := tc.wantRunErr
+			if wantRunErr == nil {
+				wantRunErr = tc.wantErr
+			}
 			wantRunErrors := 0
-			if tc.wantErr != nil {
+			if wantRunErr != nil {
 				wantRunErrors = 1
 			}
 			if len(rec.runErrors) != wantRunErrors {
 				t.Fatalf("OnRunErrorCallback calls = %d (%v), want %d", len(rec.runErrors), rec.runErrors, wantRunErrors)
 			}
-			if wantRunErrors == 1 && !errors.Is(rec.runErrors[0], tc.wantErr) {
-				t.Errorf("OnRunErrorCallback error = %v, want %v", rec.runErrors[0], tc.wantErr)
+			if wantRunErrors == 1 && !errors.Is(rec.runErrors[0], wantRunErr) {
+				t.Errorf("OnRunErrorCallback error = %v, want %v", rec.runErrors[0], wantRunErr)
 			}
 			if rec.optInAfterRun != tc.wantOptIn || rec.legacyAfterRun != tc.wantLegacy {
 				t.Errorf("AfterRun calls opt-in/legacy = %d/%d, want %d/%d", rec.optInAfterRun, rec.legacyAfterRun, tc.wantOptIn, tc.wantLegacy)
@@ -402,5 +420,114 @@ func TestRunner_ErrorCallbackFailureDoesNotStopOthers(t *testing.T) {
 	}
 	if len(runErrs) != 1 || !errors.Is(runErrs[0], agentErr) {
 		t.Errorf("observer OnRunErrorCallback errors = %v, want [%v]", runErrs, agentErr)
+	}
+}
+
+func TestRunner_AfterRunCallbackError(t *testing.T) {
+	afterRunErr := errors.New("after_run failed")
+	for _, kind := range []string{"custom", "llm"} {
+		t.Run(kind, func(t *testing.T) {
+			var a agent.Agent
+			if kind == "llm" {
+				a = must(llmagent.New(llmagent.Config{Name: "assistant", Model: &scriptedModel{replyFmt: "reply %d"}}))
+			} else {
+				a = must(agent.New(agent.Config{
+					Name: "assistant",
+					Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							ev := session.NewEvent(ctx, ctx.InvocationID())
+							ev.Author = "assistant"
+							ev.Content = genai.NewContentFromText("ok", genai.RoleModel)
+							yield(ev, nil)
+						}
+					},
+				}))
+			}
+			var failingRunErrs []error
+			failing, err := plugin.New(plugin.Config{
+				Name:             "failing",
+				AfterRunCallback: func(agent.InvocationContext) error { return afterRunErr },
+				OnRunErrorCallback: func(_ agent.InvocationContext, err error) error {
+					failingRunErrs = append(failingRunErrs, err)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := &runErrorRecorder{}
+			plugins := append([]*plugin.Plugin{failing}, rec.plugins(t, plugin.Config{})...)
+			r, err := New(Config{
+				AppName: "test", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true,
+				PluginConfig: PluginConfig{Plugins: plugins},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotErrs []error
+			for _, err := range r.Run(t.Context(), "user", "session", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					gotErrs = append(gotErrs, err)
+				}
+			}
+			if len(gotErrs) != 1 || !errors.Is(gotErrs[0], afterRunErr) {
+				t.Fatalf("Run errors = %v, want one wrapping %v", gotErrs, afterRunErr)
+			}
+			// The later plugins' after_run still ran: the failure is in
+			// after_run itself, not an earlier run error.
+			if rec.optInAfterRun != 1 || rec.legacyAfterRun != 1 {
+				t.Errorf("AfterRun calls opt-in/legacy = %d/%d, want 1/1", rec.optInAfterRun, rec.legacyAfterRun)
+			}
+			if len(rec.runErrors) != 1 || !errors.Is(rec.runErrors[0], afterRunErr) {
+				t.Errorf("observer OnRunErrorCallback errors = %v, want one wrapping %v", rec.runErrors, afterRunErr)
+			}
+			if len(failingRunErrs) != 1 || !errors.Is(failingRunErrs[0], afterRunErr) {
+				t.Errorf("failing plugin OnRunErrorCallback errors = %v, want one wrapping %v", failingRunErrs, afterRunErr)
+			}
+		})
+	}
+}
+
+func TestRunner_AfterRunCallbackError_EarlyBreak(t *testing.T) {
+	afterRunErr := errors.New("after_run failed")
+	a := must(agent.New(agent.Config{
+		Name: "assistant",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for range 2 {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "assistant"
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	}))
+	failing, err := plugin.New(plugin.Config{
+		Name:             "failing",
+		AfterRunCallback: func(agent.InvocationContext) error { return afterRunErr },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &runErrorRecorder{}
+	r, err := New(Config{
+		AppName: "test", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		PluginConfig: PluginConfig{Plugins: append([]*plugin.Plugin{failing}, rec.plugins(t, plugin.Config{})...)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range r.Run(t.Context(), "user", "session", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		break
+	}
+	// The error cannot be yielded after the caller stopped, but it is still
+	// a run error.
+	if len(rec.runErrors) != 1 || !errors.Is(rec.runErrors[0], afterRunErr) {
+		t.Errorf("OnRunErrorCallback errors = %v, want one wrapping %v", rec.runErrors, afterRunErr)
 	}
 }

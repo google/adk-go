@@ -182,17 +182,29 @@ func (r *Runner) runNode(
 	// compaction; the defer covers an early caller exit.
 	pluginManager := r.pluginManager
 	afterRunDone := false
-	runAfterRunOnce := func() {
+	runAfterRunOnce := func() error {
 		// On a failed run, plugins that register on_run_error skip after_run
 		// and are notified through on_run_error instead.
 		if pluginManager == nil || afterRunDone {
-			return
+			return nil
 		}
 		afterRunDone = true
-		pluginManager.RunAfterRunCallback(ictx, invocationFailed && !isCallerCancellation(ictx, runErr))
+		return pluginManager.RunAfterRunCallback(ictx, invocationFailed && !isCallerCancellation(ictx, runErr))
 	}
 	if pluginManager != nil {
-		defer runAfterRunOnce()
+		defer func() {
+			// Reached with after_run still pending only when the run failed or
+			// the caller stopped reading, so its error cannot be yielded. It is
+			// recorded on the span and, if nothing failed before it, reported to
+			// on_run_error by the end-of-run defer, which runs after this one.
+			if aerr := runAfterRunOnce(); aerr != nil {
+				invocationFailed = true // a failed run is not compacted
+				if runErr == nil {
+					runErr = aerr
+				}
+				recordCallbackError(ictx, aerr)
+			}
+		}()
 
 		if event, err := r.runBeforeRunCallback(ictx); event != nil || err != nil {
 			yield(event, err)
@@ -271,9 +283,14 @@ func (r *Runner) runNode(
 		}
 	}
 
-	// Run after_run on the drained path before compaction, matching adk-python's
-	// order (after_run in the finally, then compaction).
-	runAfterRunOnce()
+	// Run after_run on the drained path before compaction, matching
+	// adk-python's order (after_run in the finally, then compaction). A
+	// failure is a run error: it is yielded, which also skips compaction and
+	// reports it to on_run_error.
+	if aerr := runAfterRunOnce(); aerr != nil {
+		yield(nil, aerr)
+		return
+	}
 
 	// Compact once the invocation is done and every event it produced has been
 	// persisted. Never mid-invocation: that is tail retention's job.

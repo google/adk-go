@@ -6179,7 +6179,9 @@ func TestBatchProcessor_AppendRowsRequestTraceID(t *testing.T) {
 		if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "hello")); err != nil {
 			t.Fatalf("OnUserMessageCallback() error = %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Fatalf("afterRun: %v", err)
+		}
 
 		var (
 			gotReqs []*storagepb.AppendRowsRequest

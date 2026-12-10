@@ -168,19 +168,19 @@ func (p *recordPlugin) afterTool(ctx agent.Context, t tool.Tool, args, result ma
 	return nil, nil
 }
 
-func (p *recordPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *recordPlugin) afterRun(ctx agent.InvocationContext) error {
 	if ctx.Session() == nil {
-		return
+		return nil
 	}
 
 	on, err := p.isRecordModeOn(ctx.Session().State())
 	if err != nil || !on {
-		return
+		return nil
 	}
 
 	state, err := p.getInvocationState(ctx.InvocationID())
 	if err != nil {
-		return
+		return nil
 	}
 
 	defer func() {
@@ -191,6 +191,7 @@ func (p *recordPlugin) afterRun(ctx agent.InvocationContext) {
 
 	// Serialize and save
 	p.saveRecordings(state)
+	return nil
 }
 
 func (p *recordPlugin) parseRecordConfig(sessionState session.State) (string, int, string, error) {

@@ -136,14 +136,22 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 // runs after_run only when run_error is None. Plugins without one keep the
 // unconditional after_run they were written against, so failure-time cleanup
 // in existing plugins still runs.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext, runFailed bool) {
+//
+// Every plugin's callback runs, even after one returns an error, so one
+// plugin's failure does not skip another's cleanup. The errors are returned
+// joined, each naming its plugin.
+func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext, runFailed bool) error {
+	var errs []error
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
 		if callback == nil || (runFailed && plugin.OnRunErrorCallback() != nil) {
 			continue
 		}
-		callback(cctx)
+		if err := callback(cctx); err != nil {
+			errs = append(errs, fmt.Errorf("plugin %q AfterRunCallback failed: %w", plugin.Name(), err))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // RunOnRunErrorCallback notifies every plugin that an unhandled error ended a

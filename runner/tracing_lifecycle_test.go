@@ -126,12 +126,13 @@ func TestRunLiveTraceEndsAfterCloseAndCallbacks(t *testing.T) {
 		p := mustTraceValue(plugin.New(plugin.Config{Name: "trace", BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) {
 			invocation = trace.SpanFromContext(ctx)
 			return nil, nil
-		}, AfterRunCallback: func(agent.InvocationContext) {
+		}, AfterRunCallback: func(agent.InvocationContext) error {
 			close(afterStarted)
 			select {
 			case <-releaseAfter:
 			case <-ctx.Done():
 			}
+			return nil
 		}}))
 		root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"})), runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
 			return liveSession, func(yield func(*session.Event, error) bool) {

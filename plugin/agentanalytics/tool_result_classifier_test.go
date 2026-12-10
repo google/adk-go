@@ -91,7 +91,9 @@ func runClassifiedToolCall(t *testing.T, verdict ToolResultVerdict, result map[s
 	errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 	errs.add(p.AfterToolCallback()(mCtx, submitTool, args, result, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	mu.Lock()
@@ -484,7 +486,9 @@ func TestPlugin_ToolResultClassifier_FailuresAreSkipped(t *testing.T) {
 				errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 				errs.add(p.AfterToolCallback()(mCtx, submitTool, args, tc.result, nil))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				requireRow(t, rows, tc.wantToolError)
@@ -641,7 +645,9 @@ func TestPlugin_ToolResultClassifier_Precedence(t *testing.T) {
 		// A later plugin recovered the error into a result.
 		errs.add(p.AfterToolCallback()(mCtx, submitTool, args, map[string]any{"answer": "recovered"}, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		// The TOOL_ERROR row that OnToolErrorCallback wrote is the call's only
@@ -674,7 +680,9 @@ func TestPlugin_ToolResultClassifier_Precedence(t *testing.T) {
 		errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 		errs.add(p.AfterToolCallback()(mCtx, submitTool, args, nil, errors.New("passed through")))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		row := requireToolErrorRow(t, rows)
@@ -714,7 +722,9 @@ func TestPlugin_ToolResultClassifier_Precedence(t *testing.T) {
 				errs.add(p.OnToolErrorCallback()(mCtx, deployTool, args, toolErr))
 				errs.add(p.AfterToolCallback()(mCtx, deployTool, args, nil, toolErr))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				mu.Lock()
@@ -1374,7 +1384,9 @@ func TestPlugin_ToolResultClassifier_ConcurrentCalls(t *testing.T) {
 	}
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	if got := classified.Load(); got != calls {

@@ -336,12 +336,13 @@ func (p *integrityPlugin) takeRefusal(invocationID string, event *session.Event)
 	return nil
 }
 
-func (p *integrityPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *integrityPlugin) afterRun(ctx agent.InvocationContext) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.sessions, ctx.InvocationID())
 	delete(p.ended, ctx.InvocationID())
 	maps.DeleteFunc(p.refused, func(k refusal, _ error) bool { return k.invocationID == ctx.InvocationID() })
+	return nil
 }
 
 // beforeModel stops a model call for an invocation a refusal has already

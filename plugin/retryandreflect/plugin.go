@@ -153,9 +153,9 @@ func (r *retryAndReflect) afterTool(ctx agent.Context, tool tool.Tool, args, res
 // The counts of a run that paused on an unanswered long-running call are kept:
 // the run that answers the call reuses the invocation ID and continues the
 // same retry budget, as in adk-python.
-func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) {
+func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) error {
 	if r.scope == Global {
-		return
+		return nil
 	}
 	invocationID := ictx.InvocationID()
 	r.mu.Lock()
@@ -163,12 +163,13 @@ func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) {
 	r.mu.Unlock()
 	// Most runs record no failure; skip the scan of the session events for them.
 	if !tracked || hasOpenLongRunningCall(ictx.Session(), invocationID) {
-		return
+		return nil
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.scopedFailureCounters, invocationID)
+	return nil
 }
 
 // hasOpenLongRunningCall reports whether the invocation has a long-running call

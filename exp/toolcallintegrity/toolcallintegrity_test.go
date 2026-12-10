@@ -399,7 +399,9 @@ func TestRefusalStopsFurtherModelCalls(t *testing.T) {
 	}
 
 	// Once the run ends, the invocation is forgotten.
-	p.AfterRunCallback()(ctx)
+	if err := p.AfterRunCallback()(ctx); err != nil {
+		t.Fatalf("AfterRunCallback: %v", err)
+	}
 	if _, err := p.BeforeModelCallback()(ctx, &model.LLMRequest{}); err != nil {
 		t.Errorf("BeforeModelCallback() after run = %v, want nil", err)
 	}

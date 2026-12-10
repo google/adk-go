@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"log"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
@@ -369,7 +368,6 @@ func runOnAgentErrorCallbacks(ctx InvocationContext, err error) {
 		// A failing callback must not replace the agent's error, so its own
 		// error is only recorded.
 		trace.SpanFromContext(ctx).RecordError(cerr)
-		log.Printf("adk: %v", cerr) //nolint:forbidigo // pre-slog call site
 	}
 }
 

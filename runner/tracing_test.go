@@ -134,7 +134,7 @@ func TestRunInvocationTrace(t *testing.T) {
 							return nil, nil
 						},
 						BeforeRunCallback: func(ctx agent.InvocationContext) (*genai.Content, error) { observe("before_run", ctx); return nil, nil },
-						AfterRunCallback:  func(ctx agent.InvocationContext) { observe("after_run", ctx) },
+						AfterRunCallback:  func(ctx agent.InvocationContext) error { observe("after_run", ctx); return nil },
 						OnEventCallback: func(ctx agent.InvocationContext, _ *session.Event) (*session.Event, error) {
 							observe("event", ctx)
 							return nil, nil
@@ -236,10 +236,11 @@ func TestRunNestedWorkflowFromCallback(t *testing.T) {
 						}
 						return nil, nil
 					},
-					AfterRunCallback: func(ctx agent.InvocationContext) {
+					AfterRunCallback: func(ctx agent.InvocationContext) error {
 						if strings.HasPrefix(callback, "after") {
 							runInner(ctx)
 						}
+						return nil
 					},
 				}))
 				outer := mustTraceValue(New(Config{AppName: "outer", Agent: newRoot(), SessionService: session.InMemoryService(), AutoCreateSession: true, PluginConfig: PluginConfig{Plugins: []*plugin.Plugin{p}}}))
@@ -306,10 +307,11 @@ func TestRunInvocationSpanEnds(t *testing.T) {
 							}
 							return nil, nil
 						},
-						AfterRunCallback: func(ctx agent.InvocationContext) {
+						AfterRunCallback: func(ctx agent.InvocationContext) error {
 							if !trace.SpanFromContext(ctx).IsRecording() {
 								t.Error("span ended before AfterRunCallback")
 							}
+							return nil
 						},
 					}))
 					root := mustTraceValue(agent.New(agent.Config{Name: "root", Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
@@ -429,11 +431,12 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 							}
 							return nil, nil
 						},
-						AfterRunCallback: func(ctx agent.InvocationContext) {
+						AfterRunCallback: func(ctx agent.InvocationContext) error {
 							afterRun = true
 							if !trace.SpanFromContext(ctx).IsRecording() {
 								t.Error("span ended before AfterRunCallback")
 							}
+							return nil
 						},
 					}))
 					root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"})), runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {

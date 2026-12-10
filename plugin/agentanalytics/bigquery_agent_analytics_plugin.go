@@ -1036,7 +1036,7 @@ func (p *analyticsPlugin) beforeRun(ctx agent.InvocationContext) (*genai.Content
 // error, so the plugin has to be registered before plugins that return
 // replacement events, model responses, tool results or agent content; see
 // [NewBigQueryAgentAnalyticsPluginWithClients].
-func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) error {
 	defer p.recoverCallback(EventInvocationCompleted)
 	id := identityOf(ctx)
 	target := p.traces.captureRunEndTarget(id.invocationID)
@@ -1092,6 +1092,7 @@ func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) {
 		flushed = true
 		p.flushRunEndSafe() // flush queue synchronously under ShutdownTimeout
 	}
+	return nil
 }
 
 func (p *analyticsPlugin) endInvocationSafe(ctx context.Context, id identity, target runEndTarget) {

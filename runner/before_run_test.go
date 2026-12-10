@@ -133,8 +133,9 @@ func TestRunner_BeforeRunShortCircuit(t *testing.T) {
 						}
 						return nil, nil
 					},
-					AfterRunCallback: func(agent.InvocationContext) {
+					AfterRunCallback: func(agent.InvocationContext) error {
 						afterRunCalls++
+						return nil
 					},
 				})
 				if err != nil {
