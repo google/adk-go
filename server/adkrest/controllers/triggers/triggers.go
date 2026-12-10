@@ -25,7 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net/http"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -232,9 +232,35 @@ func respondSuccess(w http.ResponseWriter) {
 	controllers.EncodeJSONResponse(resp, http.StatusOK, w)
 }
 
-// Check if an exception represents a transient rate-limit error.
+// end429 ends a 429 match: the end of the text, any character other than an
+// ASCII letter or digit, '_', '-' or '.', or a '.' that no digit follows.
+const end429 = `(?:$|[^\w.-]|\.(?:$|\D))`
+
+// rateLimitText matches a 429 only where a client writes it as a status:
+// "429 Too Many Requests", genai "Error 429,", googleapi "Error 429:" and
+// "response code 429", "(status 429)", "status_code=429", "HTTP/1.1 429",
+// a JSON error object's "code": 429, and the Google auth and metadata
+// clients' token errors. It also matches gRPC's ResourceExhausted code.
+// Token counts, sizes and ids that contain the digits do not match.
+//
+// Every alternative contains "429" or the case-sensitive "ResourceExhausted",
+// so it never retries an error that a substring check for those would not.
+// adk-python's _is_transient_error in trigger_routes.py also matches the bare
+// digits and phrases such as "rate limit" and "quota"; this does not, because
+// each retry reruns the whole agent on the same session.
+var rateLimitText = regexp.MustCompile(`(?i:\b429 \(?(?:too many requests|rate limit))` +
+	`|(?i:\bstatus(?:[ _]?code)?"?(?:[ \t]*[:=][ \t]*|[ \t]+)(?:"429"|429))` + end429 +
+	`|(?i:\bhttp(?:/\d(?:\.\d)?)?(?:[ \t]+(?:code|error))?(?:[ \t]*:[ \t]+|[ \t]+)429)` + end429 +
+	`|(?i:\bresponse code 429)` + end429 +
+	`|(?i:\berror 429[,:](?:$|\D))` +
+	`|(?i:"error"[ \t]*:[ \t]*\{[^{}]*"code"[ \t]*:[ \t]*429)` + end429 +
+	`|(?i:\b(?:cannot fetch token|compute: received):?[ \t]+429)` + end429 +
+	`|ResourceExhausted`)
+
+// isResourceExhausted reports whether err is a rate limit worth retrying. It
+// reads the full error text, which includes every wrapped error's text.
 func isResourceExhausted(err error) bool {
-	return err != nil && (strings.Contains(err.Error(), "429") || strings.Contains(err.Error(), "ResourceExhausted"))
+	return err != nil && rateLimitText.MatchString(err.Error())
 }
 
 func calculateBackoff(attempt int, base, maxDelay time.Duration) time.Duration {
