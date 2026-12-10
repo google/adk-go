@@ -2271,7 +2271,7 @@ type sseChunk struct {
 }
 
 type sseStreamLLM struct {
-	model.LLM // embedded so standalone GOWORK=off tests compile against v2.8.0
+	model.LLM // embedded so test doubles satisfy new model.LLM methods
 	mu        sync.Mutex
 	steps     [][]sseChunk
 }
