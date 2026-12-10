@@ -331,11 +331,10 @@ type A2AConfig struct {
 	// DisallowEscalate clears Actions.Escalate on converted events, including
 	// custom Converter outputs, before AfterRequestCallbacks run.
 	//
-	// Defaults to false so a remote peer can signal loop or branch completion
-	// via adk_escalate=true. Set to true for untrusted peers: otherwise a peer
-	// can end an enclosing LoopAgent early, skipping later sub-agents and
-	// iterations, cancel sibling branches of a ParallelAgent, or propagate
-	// Escalate upstream when this agent is served over A2A.
+	// Defaults to false so a remote peer can signal completion via
+	// adk_escalate=true. Set to true for untrusted peers: otherwise a peer can
+	// trigger control-flow actions in enclosing agents, such as ending loops
+	// or parallel execution early, or propagate Escalate upstream.
 	DisallowEscalate bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
