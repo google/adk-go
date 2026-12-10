@@ -28,15 +28,42 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+// invocationKey scopes stored originals to one invocation within one session,
+// so another session cannot restore or delete them even if it shares an
+// invocation ID.
+type invocationKey struct {
+	appName, userID, sessionID, invocationID string
+}
+
+func keyFromInvocation(ic agent.InvocationContext) invocationKey {
+	k := invocationKey{invocationID: ic.InvocationID()}
+	if s := ic.Session(); s != nil {
+		k.appName = s.AppName()
+		k.userID = s.UserID()
+		k.sessionID = s.ID()
+	}
+	return k
+}
+
+func keyFromContext(ctx agent.Context) invocationKey {
+	return invocationKey{
+		appName:      ctx.AppName(),
+		userID:       ctx.UserID(),
+		sessionID:    ctx.SessionID(),
+		invocationID: ctx.InvocationID(),
+	}
+}
+
 // redactor replaces every match of pattern with a placeholder before an event
 // is stored, and puts the original back into model requests made by the same
-// invocation. Originals live only in memory, keyed by invocation ID, and are
-// dropped when the invocation ends.
+// invocation. Originals live only in memory, scoped to one session and
+// invocation, and are dropped in AfterRunCallback when the run completes.
 type redactor struct {
 	pattern *regexp.Regexp
 
 	mu        sync.Mutex
-	originals map[string]map[string]string // invocation ID -> placeholder -> original
+	nextID    int
+	originals map[invocationKey]map[string]string // session+invocation -> placeholder -> original
 }
 
 func newRedactionPlugin(pattern *regexp.Regexp) (*plugin.Plugin, error) {
@@ -44,7 +71,7 @@ func newRedactionPlugin(pattern *regexp.Regexp) (*plugin.Plugin, error) {
 }
 
 func newRedactor(pattern *regexp.Regexp) *redactor {
-	return &redactor{pattern: pattern, originals: map[string]map[string]string{}}
+	return &redactor{pattern: pattern, originals: map[invocationKey]map[string]string{}}
 }
 
 func (r *redactor) plugin() (*plugin.Plugin, error) {
@@ -53,30 +80,49 @@ func (r *redactor) plugin() (*plugin.Plugin, error) {
 		// The user message is stored before the agent runs and never passes
 		// through OnEventCallback, so it needs its own hook.
 		OnUserMessageCallback: func(ic agent.InvocationContext, msg *genai.Content) (*genai.Content, error) {
-			out, changed := r.redact(ic.InvocationID(), msg)
+			out, changed := r.redact(keyFromInvocation(ic), msg)
 			if !changed {
 				return nil, nil
 			}
 			return out, nil
 		},
 		OnEventCallback: func(ic agent.InvocationContext, ev *session.Event) (*session.Event, error) {
-			out, changed := r.redact(ic.InvocationID(), ev.Content)
-			if !changed {
+			if ev.Partial {
+				// A match can straddle streamed chunks, and redacting both a
+				// partial chunk and the final aggregated event would mint two
+				// placeholders for the same value. Strip partial content so the
+				// client sees only the redacted final event.
+				if ev.Content == nil {
+					return nil, nil
+				}
+				redacted := *ev
+				redacted.Content = nil
+				return &redacted, nil
+			}
+			key := keyFromInvocation(ic)
+			content, contentChanged := r.redact(key, ev.Content)
+			stateDelta, stateChanged := r.redactMap(key, ev.Actions.StateDelta)
+			if !contentChanged && !stateChanged {
 				return nil, nil
 			}
 			// A copy, not an in-place edit: the flow runs the function calls
 			// from ev's content, so editing it would hand tools the placeholder.
 			redacted := *ev
-			redacted.Content = out
+			if contentChanged {
+				redacted.Content = content
+			}
+			if stateChanged {
+				redacted.Actions.StateDelta = stateDelta
+			}
 			return &redacted, nil
 		},
 		BeforeModelCallback: func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			r.restore(ctx.InvocationID(), req)
+			r.restore(keyFromContext(ctx), req)
 			return nil, nil
 		},
 		AfterRunCallback: func(ic agent.InvocationContext) {
 			r.mu.Lock()
-			delete(r.originals, ic.InvocationID())
+			delete(r.originals, keyFromInvocation(ic))
 			r.mu.Unlock()
 		},
 	})
@@ -84,33 +130,49 @@ func (r *redactor) plugin() (*plugin.Plugin, error) {
 
 // redact returns a copy of c with every match replaced, and reports whether
 // anything matched.
-func (r *redactor) redact(invocationID string, c *genai.Content) (*genai.Content, bool) {
+func (r *redactor) redact(key invocationKey, c *genai.Content) (*genai.Content, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	changed := false
-	out := rewriteContent(c, func(s string) string {
+	out := rewriteContent(c, r.replaceLocked(key, &changed))
+	return out, changed
+}
+
+func (r *redactor) redactMap(key invocationKey, m map[string]any) (map[string]any, bool) {
+	if len(m) == 0 {
+		return m, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	out := rewriteValue(m, r.replaceLocked(key, &changed)).(map[string]any)
+	return out, changed
+}
+
+func (r *redactor) replaceLocked(key invocationKey, changed *bool) func(string) string {
+	return func(s string) string {
 		return r.pattern.ReplaceAllStringFunc(s, func(match string) string {
-			changed = true
-			originals := r.originals[invocationID]
+			*changed = true
+			originals := r.originals[key]
 			if originals == nil {
 				originals = map[string]string{}
-				r.originals[invocationID] = originals
+				r.originals[key] = originals
 			}
-			// The invocation ID keeps a placeholder from an earlier turn from
-			// being mistaken for one of this turn's.
-			placeholder := fmt.Sprintf("[redacted:%s#%d]", invocationID, len(originals)+1)
+			// The invocation ID and monotonic counter keep a placeholder from
+			// an earlier turn or paused run from colliding with a later one.
+			r.nextID++
+			placeholder := fmt.Sprintf("[redacted:%s#%d]", key.invocationID, r.nextID)
 			originals[placeholder] = match
 			return placeholder
 		})
-	})
-	return out, changed
+	}
 }
 
 // restore puts this invocation's originals back into req. Placeholders from
 // earlier invocations stay, because their originals are gone.
-func (r *redactor) restore(invocationID string, req *model.LLMRequest) {
+func (r *redactor) restore(key invocationKey, req *model.LLMRequest) {
 	r.mu.Lock()
-	originals := r.originals[invocationID]
+	originals := r.originals[key]
 	pairs := make([]string, 0, 2*len(originals))
 	for placeholder, original := range originals {
 		pairs = append(pairs, placeholder, original)
@@ -125,8 +187,9 @@ func (r *redactor) restore(invocationID string, req *model.LLMRequest) {
 	}
 }
 
-// rewriteContent returns a copy of c with f applied to every text part and to
-// every string inside function call arguments and function responses.
+// rewriteContent returns a copy of c with f applied to text parts and to
+// strings inside function call arguments and function responses (walking
+// map[string]any, []any, []string, and *genai.FunctionCall).
 func rewriteContent(c *genai.Content, f func(string) string) *genai.Content {
 	if c == nil {
 		return nil
@@ -164,15 +227,34 @@ func rewriteValue(v any, f func(string) string) any {
 		}
 		out := make(map[string]any, len(v))
 		for k, e := range v {
-			out[k] = rewriteValue(e, f)
+			out[f(k)] = rewriteValue(e, f)
 		}
 		return out
 	case []any:
+		if v == nil {
+			return v
+		}
 		out := make([]any, len(v))
 		for i, e := range v {
 			out[i] = rewriteValue(e, f)
 		}
 		return out
+	case []string:
+		if v == nil {
+			return v
+		}
+		out := make([]string, len(v))
+		for i, e := range v {
+			out[i] = f(e)
+		}
+		return out
+	case *genai.FunctionCall:
+		if v == nil {
+			return v
+		}
+		fc := *v
+		fc.Args = rewriteValue(v.Args, f).(map[string]any)
+		return &fc
 	default:
 		return v
 	}

@@ -48,17 +48,20 @@ sequenceDiagram
 1. `OnUserMessageCallback` redacts the user's message. The runner stores the
    user message before the agent runs, and that event does not pass through
    `OnEventCallback`.
-2. `OnEventCallback` redacts every event the agent emits: text, function call
-   arguments and function responses. It returns a copy. The flow runs the function
-   calls from the event's content, so editing it in place would hand the tool
-   the placeholder.
+2. `OnEventCallback` redacts every non-partial event the agent emits: text,
+   function call arguments, function responses and `Actions.StateDelta`. It
+   returns a copy. The flow runs the function calls from the event's content, so
+   editing it in place would hand the tool the placeholder. For partial streamed
+   events (`ev.Partial`), it strips the content. That keeps a value split across
+   chunks from reaching the client before the final event is redacted.
 3. `BeforeModelCallback` swaps this invocation's placeholders back for the
    originals, so a follow-up model call within the same turn still sees them.
 4. `AfterRunCallback` drops the originals. Placeholders from earlier turns stay
    in the next turn's history as they are.
 
-Placeholders carry the invocation ID, so a placeholder from an earlier turn is
-never restored with a value from a later one.
+Placeholders carry the invocation ID and a monotonic counter, and originals are
+keyed by session and invocation, so a placeholder from an earlier turn or paused
+run is never restored with a value from a later one.
 
 ## Running the sample
 
@@ -74,9 +77,10 @@ go run ./examples/redaction console
 
 ## Example session
 
-Real output from a run against `gemini-flash-lite-latest`, with the stored
-events printed after the run. The console prints only the agent's text. Your
-wording and invocation IDs will differ.
+Example output captured from a run of the sample against
+`gemini-flash-lite-latest` (`main.go` defaults to `gemini-3.5-flash`), with the
+stored events printed after the run. The console prints only the agent's text.
+Your wording and invocation IDs will differ.
 
 ```text
 User -> My employee ID is E-1001 and my SSN is 123-45-6789. Please verify me.
@@ -100,14 +104,24 @@ model, and runs offline.
 ## Notes
 
 - **The session store is not the only place content goes.** Telemetry records
-  model inputs and outputs when message content capture is on. The
-  `agentanalytics` plugin logs events. Check each one you use.
-- **Only text is redacted.** Attachments in `InlineData` parts pass through
-  unchanged, and with `SaveInputBlobsAsArtifacts` they are written to the
-  artifact service as they arrived.
-- **Register this plugin first.** The runner stops at the first plugin whose
-  `OnEventCallback` or `OnUserMessageCallback` returns a value. A plugin placed
-  before this one that returns a value would skip the redaction.
+  model inputs and outputs (and tool arguments and results) when message content
+  capture is on. The `agentanalytics` plugin logs events and restored model
+  requests. `Runner.RunLive` bypasses `OnUserMessageCallback` and persists live
+  user messages and transcriptions directly. Check each path you enable.
+- **Only strings in content and state deltas are redacted.** Attachments in
+  `InlineData` parts pass through unchanged, and with `SaveInputBlobsAsArtifacts`
+  they are written to the artifact service as they arrived. Custom Go struct
+  types inside tool results and non-text part fields such as `ExecutableCode` or
+  `CodeExecutionResult` are not walked.
+- **Register this plugin first, and know the trade-off.** The runner stops at
+  the first plugin whose `OnEventCallback` or `OnUserMessageCallback` returns a
+  value. A plugin placed before this one that returns a value skips redaction.
+  Plugins placed after it (such as `agentanalytics`) miss redacted messages and
+  events, while their `BeforeModelCallback` still sees the restored request.
+- **Bound the in-memory vault.** `AfterRunCallback` runs only after the user
+  message is accepted into the session, so a run that fails during user-message
+  validation or session append leaves its entry behind. Real services should
+  expire entries with a TTL or size bound.
 - **A regular expression is only an example.** Swap `redact` for a call to a
   data loss prevention service, or for whatever rule your data needs.
 - **Values that should never reach the model** need a different approach: keep
