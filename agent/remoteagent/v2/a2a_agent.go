@@ -38,7 +38,9 @@ import (
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
 	"google.golang.org/adk/v2/internal/googlemtls"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adka2a/v2"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -326,10 +328,31 @@ type A2AConfig struct {
 	// converter or a custom Converter is used.
 	AllowTransferToAgent bool
 
+	// DisallowEscalate clears Actions.Escalate on converted events, including
+	// custom Converter outputs, before AfterRequestCallbacks run.
+	//
+	// Defaults to false so a remote peer can signal completion via
+	// adk_escalate=true. Set to true for untrusted peers: otherwise a peer can
+	// trigger control-flow actions in enclosing agents, such as ending loops
+	// or parallel execution early, or propagate Escalate upstream.
+	DisallowEscalate bool
+
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-	// Implementations should generally remember to leverage adka2a.ToGenAiPart for default conversions
+	// For the parts it does not convert itself, an implementation should call
+	// [adka2a.ToGenAIPartWithPolicy] with FileURIPolicy (nil is the default
+	// policy): [adka2a.ToGenAIPart] denies every file URI unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter adka2a.A2APartConverter
+
+	// FileURIPolicy decides which file URIs in the remote agent's responses
+	// reach the local agents' models and the content of the events this agent
+	// emits. Nil is the default policy, which denies them all unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
+	// [fileuri.Policy]. When A2APartConverter or Converter is set, a nil
+	// policy leaves file URIs to that converter, and a policy set here also
+	// checks every part it returns.
+	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage adka2a.ToA2APart for default conversions
@@ -457,6 +480,9 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	}
 	if cfg.Auth != nil && cfg.ClientProvider != nil {
 		return nil, fmt.Errorf("A2AConfig.Auth cannot be combined with a custom ClientProvider; wire the credential into your ClientProvider instead. When this agent runs, the context the provider receives is the ADK invocation context: compute remoteagent.CredentialScope(ctx.Session(), name) there and have the client it returns attach it with a2aclient.AttachSessionID on every call, the cleanup CancelTask included. An adka2a server cancelling an abandoned child task calls the provider with its own request context instead, which is not an agent.InvocationContext, so check the assertion. See A2AConfig.ClientProvider")
+	}
+	if cfg.FileURIPolicy != nil {
+		cfg.A2APartConverter = fileURIPartConverter(cfg.A2APartConverter, cfg.FileURIPolicy)
 	}
 	var authClient, cardClient *http.Client
 	if cfg.ClientProvider == nil {
@@ -603,6 +629,9 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 			var event *session.Event
 			if cfg.Converter != nil {
 				event, err = cfg.Converter(ctx, req, a2aEvent, a2aErr)
+				if cfg.FileURIPolicy != nil {
+					checkFileURIs(ctx, cfg.FileURIPolicy, event)
+				}
 			} else {
 				event, err = processor.convertToSessionEvent(ctx, a2aEvent, a2aErr)
 			}
@@ -614,6 +643,10 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 				if transferToAgent, ok := adka2a.TransferToAgentFromMeta(a2aEvent.Meta()); ok {
 					event.Actions.TransferToAgent = transferToAgent
 				}
+			}
+
+			if event != nil && cfg.DisallowEscalate {
+				event.Actions.Escalate = false
 			}
 
 			if cbResp, cbErr := processor.runAfterA2ARequestCallbacks(ctx, event, err); cbResp != nil || cbErr != nil {
@@ -735,6 +768,7 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 			return nil, fmt.Errorf("event part conversion failed: %w", err)
 		}
 		msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
+		msg.ID = platform.NewUUID(ctx)
 		msg.TaskID = userFnCall.taskID
 		msg.ContextID = userFnCall.contextID
 		return msg, nil
@@ -757,6 +791,7 @@ func newMessage(ctx agent.InvocationContext, cfg A2AConfig) (*a2a.Message, error
 		}
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, parts...)
+	msg.ID = platform.NewUUID(ctx)
 	msg.ContextID = contextID
 	return msg, nil
 }
