@@ -15,6 +15,7 @@
 package responses
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"github.com/openai/openai-go/v3/option"
@@ -2318,6 +2320,30 @@ func TestModel_GenerateStream_ErrorsEndTheTurn(t *testing.T) {
 	}
 }
 
+// TestModel_GenerateStream_MissingItemID pins that function call events without
+// an item_id end the turn with an error, rather than emitting the call without
+// the arguments its deltas carried.
+func TestModel_GenerateStream_MissingItemID(t *testing.T) {
+	got, err := runStream(t,
+		evCreated,
+		`{"type":"response.function_call_arguments.delta","item_id":"","delta":"{\"query\":\""}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"","delta":"cats\"}"}`,
+		`{"type":"response.function_call_arguments.done","item_id":"","arguments":""}`,
+		evCompleted,
+	)
+	if !errors.Is(err, errFunctionCallMissingItemID) {
+		t.Errorf("streaming err = %v, want %v", err, errFunctionCallMissingItemID)
+	}
+	for i, resp := range got {
+		if resp.TurnComplete {
+			t.Errorf("response %d has TurnComplete = true, want the error to end the turn", i)
+		}
+		if calls := functionCalls(resp); len(calls) != 0 {
+			t.Errorf("response %d carries %d function calls, want none", i, len(calls))
+		}
+	}
+}
+
 // TestModel_GenerateStream_FunctionCall pins that a streamed tool call closes its
 // turn the way a streamed message does.
 func TestModel_GenerateStream_FunctionCall(t *testing.T) {
@@ -2517,4 +2543,82 @@ func newTestModel(modelName string, cfg *testClientConfig) model.LLM {
 	}
 	client := openai.NewClient(opts...)
 	return New(&client, modelName)
+}
+
+// TestModel_GenerateContent_AppendsContinuationAfterModelTurn checks that a
+// request ending on a model turn goes out with a trailing user message, which
+// a LoopAgent's later iterations need, and that one ending on a user turn is
+// sent unchanged.
+func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
+	call := &genai.Content{Role: string(genai.RoleModel), Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup", Args: map[string]any{}}},
+	}}
+	tests := []struct {
+		name      string
+		contents  []*genai.Content
+		wantTypes []string
+	}{
+		{
+			name:      "ends on model text",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), genai.NewContentFromText("ok", genai.RoleModel)},
+			wantTypes: []string{"message", "message", "message"},
+		},
+		{
+			name:      "ends on function call",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call},
+			wantTypes: []string{"message", "function_call", "message"},
+		},
+		{
+			name:      "ends on user turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			wantTypes: []string{"message"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body []byte
+			server := newLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, bodyCompleted)
+			}))
+			llm := newTestModel(openai.ChatModelGPT4oMini, &testClientConfig{
+				APIKey:     "test",
+				BaseURL:    server.URL + "/v1",
+				HTTPClient: server.Client(),
+			})
+			for _, err := range llm.GenerateContent(t.Context(), &model.LLMRequest{Contents: tt.contents}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() err = %v", err)
+				}
+			}
+			var sent struct {
+				Input []struct {
+					Type    string `json:"type"`
+					Role    string `json:"role"`
+					Content any    `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Fatalf("decoding request body: %v", err)
+			}
+			var gotTypes []string
+			for _, item := range sent.Input {
+				typ := item.Type
+				if typ == "" {
+					typ = "message"
+				}
+				gotTypes = append(gotTypes, typ)
+			}
+			if diff := cmp.Diff(tt.wantTypes, gotTypes); diff != "" {
+				t.Fatalf("input item types (-want +got):\n%s", diff)
+			}
+			if len(tt.wantTypes) > 1 {
+				last := sent.Input[len(sent.Input)-1]
+				if last.Role != "user" || last.Content != converters.ContinuationPrompt {
+					t.Errorf("last input item = {role: %q, content: %v}, want the user continuation prompt", last.Role, last.Content)
+				}
+			}
+		})
+	}
 }

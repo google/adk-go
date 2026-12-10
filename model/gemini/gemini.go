@@ -38,6 +38,11 @@
 // once without it, and the next request creates a new cache.
 //
 // A request that already names a cache in its own config is sent as it is.
+// When the provider reports that a model does not support explicit context
+// caching, that refusal is remembered for the model and backend for the life
+// of the process (shared across model instances and never cleared), so later
+// requests are sent without trying to create a cache again until the process
+// restarts.
 //
 // Each request with a CacheConfig gets one handle_context_caching span, a
 // child of the generate_content span when an agent makes the call. Its
@@ -58,31 +63,81 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
+	"cloud.google.com/go/auth/credentials"
+	"cloud.google.com/go/auth/httptransport"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/clientcert"
+	"google.golang.org/adk/v2/internal/googlemtls"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/schemacache"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 )
 
+const (
+	defaultGeminiLiveAPIVersion = "v1alpha"
+	defaultVertexLiveAPIVersion = "v1beta1"
+)
+
+var googleAPIVersionSuffixPattern = regexp.MustCompile(`^/?(v[0-9][a-z0-9.-]*)/?$`)
+
 // TODO: test coverage
 type geminiModel struct {
-	client             *genai.Client
-	name               string
-	versionHeaderValue string
+	client *genai.Client
+	name   string
+	// baseURL is the client's base URL, or nil if it does not parse. Whether
+	// a request goes to a Google API endpoint, and so may name the hosting
+	// runtime in its tracking headers, is decided by it.
+	baseURL *url.URL
+
+	// buildLive derives the live-connection client from client on first
+	// Client() call. Nil on struct-literal models, which fall back to client.
+	buildLive      func() (*genai.Client, error)
+	liveClientOnce sync.Once
+	liveClient     *genai.Client
 }
 
 // NewModel returns [model.LLM], backed by the Gemini API.
 //
 // It uses the provided context and configuration to initialize the underlying
 // [genai.Client]. The modelName specifies which Gemini model to target
-// (e.g., "gemini-2.5-flash").
+// (e.g., "gemini-2.5-flash"). When modelName has the "projects/" prefix and
+// cfg is nil or leaves Backend as [genai.BackendUnspecified], NewModel selects
+// [genai.BackendVertexAI] instead of deferring backend selection to the
+// environment; an explicit cfg.Backend takes precedence.
+//
+// For Live API connections, when cfg is nil or cfg.HTTPOptions.APIVersion is
+// empty, the live client (derived lazily on first live use) uses "v1alpha" on
+// the Gemini API and "v1beta1" on Vertex AI (or the version suffix carried by
+// a *.googleapis.com BaseURL), leaving unary GenerateContent calls on the genai
+// SDK's default API version. Setting cfg.HTTPOptions.APIVersion explicitly pins
+// both live and unary calls to that version.
+//
+// On Vertex AI with credentials, from cfg or Application Default Credentials,
+// the client presents the environment's client certificate under the rule
+// [google.golang.org/adk/v2/auth/gcp.NewClient] documents. While the
+// certificate is on, requests for a *.googleapis.com host go to its
+// .mtls.googleapis.com name, which asks for the certificate, unless
+// GOOGLE_API_USE_MTLS_ENDPOINT=never. The multi-region hosts of the us and eu
+// locations have no such name and keep theirs. Any other https host that asks
+// for the certificate gets it too. Application Default Credentials also
+// exchange their tokens through this transport, so user credentials use
+// oauth2.mtls.googleapis.com unless GOOGLE_API_USE_MTLS_ENDPOINT=never. The
+// Live API is not covered: the genai SDK dials it without the client's
+// transport. With cfg.HTTPClient set, that client decides alone.
 //
 // An error is returned if the [genai.Client] fails to initialize.
 func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (model.LLM, error) {
@@ -95,15 +150,26 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 			cfgCopy.HTTPClient = new(*cfg.HTTPClient)
 		}
 	}
+	if cfgCopy.Backend == genai.BackendUnspecified && strings.HasPrefix(modelName, "projects/") {
+		cfgCopy.Backend = genai.BackendVertexAI
+	}
 	// The genai SDK builds the live WebSocket handshake from the client's
 	// headers alone, so the tracking headers GenerateContent sets per request
 	// never reach it.
-	cfgCopy.HTTPOptions.Headers = version.WithTrackingHeaders(cfgCopy.HTTPOptions.Headers)
+	callerHeaders := cfgCopy.HTTPOptions.Headers
+	cfgCopy.HTTPOptions.Headers = version.WithTrackingHeaders(callerHeaders, nil)
 
-	client, err := genai.NewClient(ctx, &cfgCopy)
+	client, err := newClient(ctx, &cfgCopy)
 	if err != nil {
 		return nil, err
 	}
+	// genai resolves the base URL from the config, its defaults and the
+	// environment, so it is known only now. Live.Connect reads the headers
+	// from this map when it dials, so writing into it reaches the handshake.
+	// The client's Interactions service copied the headers while the client
+	// was built, so its calls, which ADK does not make, name no runtime.
+	baseURL, _ := url.Parse(client.ClientConfig().HTTPOptions.BaseURL)
+	maps.Copy(cfgCopy.HTTPOptions.Headers, version.WithTrackingHeaders(callerHeaders, baseURL))
 
 	if client.ClientConfig().HTTPClient != nil {
 		client.ClientConfig().HTTPClient.Transport = &mergeHeadersInterceptor{
@@ -111,11 +177,100 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		}
 	}
 
-	return &geminiModel{
-		name:               modelName,
-		client:             client,
-		versionHeaderValue: version.TrackingHeader(),
-	}, nil
+	m := &geminiModel{
+		name:    modelName,
+		client:  client,
+		baseURL: baseURL,
+	}
+	if cfg == nil || cfg.HTTPOptions.APIVersion == "" {
+		liveCtx := context.WithoutCancel(ctx)
+		m.buildLive = func() (*genai.Client, error) {
+			return buildLiveClient(liveCtx, client)
+		}
+	}
+	return m, nil
+}
+
+const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
+
+// tokenExchangeTimeout matches cloud.google.com/go/auth's
+// internal.DefaultClient timeout so a hanging token endpoint cannot stall a
+// background token refresh. Variable for tests.
+var tokenExchangeTimeout = 30 * time.Second
+
+// newClient creates the genai client for cfg. Where the SDK would build an
+// authenticated transport of its own, it builds the same one with a base that
+// presents the client certificate.
+func newClient(ctx context.Context, cfg *genai.ClientConfig) (*genai.Client, error) {
+	if cfg.HTTPClient != nil {
+		return genai.NewClient(ctx, cfg)
+	}
+	// Given an HTTP client, the SDK resolves the backend, API key, project and
+	// location from cfg and the environment, and neither detects credentials
+	// nor builds a transport.
+	resolving := *cfg
+	resolving.HTTPClient = &http.Client{}
+	client, err := genai.NewClient(ctx, &resolving)
+	if err != nil {
+		return nil, err
+	}
+	rc := client.ClientConfig()
+	// The SDK's own test for its authenticated transport (genai v1.77.0
+	// client.go:365-384), given that the Gemini API always has a key and that
+	// without one the SDK leaves project and location both set or both empty.
+	// Elsewhere it builds a plain http.Client, as the resolving client has.
+	if rc.APIKey != "" || (rc.Credentials == nil && rc.Project == "") {
+		return client, nil
+	}
+	// A config the rule cannot use fails here, as it failed in the auth
+	// library before, rather than on every request.
+	certSource, err := clientcert.Source()
+	if err != nil {
+		return nil, fmt.Errorf("gemini: %w", err)
+	}
+	base, _ := clientcert.PlainTransport(http.DefaultTransport)
+	mtlsTransport := googlemtls.NewTransportAllHosts(base)
+	creds := rc.Credentials
+	if creds == nil {
+		detect := &credentials.DetectOptions{Scopes: []string{cloudPlatformScope}}
+		if certSource != nil {
+			// mtlsTransport presents the certificate on token exchanges and
+			// rewrites *.googleapis.com (including oauth2.googleapis.com) to
+			// .mtls.googleapis.com while respecting GOOGLE_API_USE_MTLS_ENDPOINT=never.
+			detect.Client = &http.Client{
+				Transport: mtlsTransport,
+				Timeout:   tokenExchangeTimeout,
+			}
+		}
+		creds, err = credentials.DetectDefault(detect)
+		if err != nil {
+			return nil, fmt.Errorf("failed to find default credentials: %w", err)
+		}
+	}
+	quotaProjectID, err := creds.QuotaProjectID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get quota project ID: %w", err)
+	}
+	hc, err := httptransport.NewClient(&httptransport.Options{
+		Credentials: creds,
+		// As the SDK sets it. Given no Headers, the library (v0.24.4) drops
+		// the quota project header it would add itself.
+		Headers: http.Header{"X-Goog-User-Project": []string{quotaProjectID}},
+		// The certificate is presented below, by the rule's source. Any source
+		// here stops the library's own search, which would run a certificate
+		// helper even with the rule off. BaseRoundTripper replaces the
+		// transport it would be installed in, so it is never asked.
+		ClientCertProvider: clientcert.NoCertificate,
+		BaseRoundTripper:   mtlsTransport,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP client: %w", err)
+	}
+	authed := *cfg
+	authed.HTTPClient = hc
+	// The Live API takes its bearer token from Credentials.
+	authed.Credentials = creds
+	return genai.NewClient(ctx, &authed)
 }
 
 func (m *geminiModel) Name() string {
@@ -134,7 +289,7 @@ func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 	if req.Config.HTTPOptions.Headers == nil {
 		req.Config.HTTPOptions.Headers = make(http.Header)
 	}
-	m.addHeaders(req.Config.HTTPOptions.Headers)
+	m.addHeaders(req.Config.HTTPOptions)
 
 	if req.CacheConfig != nil {
 		return m.generateWithContextCache(ctx, req, stream)
@@ -168,7 +323,7 @@ func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 // the recorded expiry.
 func (m *geminiModel) generateWithContextCache(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
-		cache := &contextCache{client: m.client, model: m.modelName(req), trackingHeader: m.versionHeaderValue}
+		cache := &contextCache{client: m.client, model: m.modelName(req), trackingHeader: m.trackingHeader}
 		spanCtx, span := telemetry.StartHandleContextCachingSpan(ctx)
 		plan := cache.prepare(spanCtx, req)
 		telemetry.TraceContextCacheAction(span, plan.req.Config.CachedContent)
@@ -236,9 +391,20 @@ func (m *geminiModel) callModel(ctx context.Context, req *model.LLMRequest, stre
 }
 
 // addHeaders sets the x-goog-api-client and user-agent headers
-func (m *geminiModel) addHeaders(headers http.Header) {
-	headers.Set("x-goog-api-client", m.versionHeaderValue)
-	headers.Set("user-agent", m.versionHeaderValue)
+func (m *geminiModel) addHeaders(opts *genai.HTTPOptions) {
+	value := m.trackingHeader(opts)
+	opts.Headers.Set("x-goog-api-client", value)
+	opts.Headers.Set("user-agent", value)
+}
+
+// trackingHeader returns the tracking labels for a request sent with opts,
+// whose BaseURL, when set, replaces the client's.
+func (m *geminiModel) trackingHeader(opts *genai.HTTPOptions) string {
+	if opts != nil && opts.BaseURL != "" {
+		baseURL, _ := url.Parse(opts.BaseURL)
+		return version.TrackingHeader(baseURL)
+	}
+	return version.TrackingHeader(m.baseURL)
 }
 
 // modelName returns the model name to use for the API call.
@@ -255,8 +421,8 @@ func (m *geminiModel) modelName(req *model.LLMRequest) string {
 // candidate. The genai SDK resumes a generation the model paused with
 // CONTINUATION and returns the responses of every request merged into one.
 func (m *geminiModel) generate(ctx context.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-	config := configPreservingEmptyTextThoughtSignatures(req.Config, m.client.ClientConfig().HTTPOptions.ExtrasRequestProvider)
-	resp, err := m.client.Models.GenerateContent(ctx, m.modelName(req), req.Contents, config)
+	config := m.requestConfig(req)
+	resp, err := m.client.Models.GenerateContent(ctx, m.modelName(req), contentsForBackend(req.Contents, m.client.ClientConfig().Backend), config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to call model: %w", err)
 	}
@@ -273,8 +439,8 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 	aggregator := llminternal.NewStreamingResponseAggregator()
 
 	return func(yield func(*model.LLMResponse, error) bool) {
-		config := configPreservingEmptyTextThoughtSignatures(req.Config, m.client.ClientConfig().HTTPOptions.ExtrasRequestProvider)
-		for resp, err := range m.client.Models.GenerateContentStream(ctx, m.modelName(req), req.Contents, config) {
+		config := m.requestConfig(req)
+		for resp, err := range m.client.Models.GenerateContentStream(ctx, m.modelName(req), contentsForBackend(req.Contents, m.client.ClientConfig().Backend), config) {
 			if err != nil {
 				yield(nil, err)
 				return
@@ -289,6 +455,82 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 			yield(closeResult, nil)
 		}
 	}
+}
+
+// requestConfig returns the copy of req.Config sent to the backend. The copy
+// sent to the Gemini Developer API has no labels, because that API's v1
+// refuses the field, while req.Config keeps them for callbacks and plugins
+// that read the request.
+func (m *geminiModel) requestConfig(req *model.LLMRequest) *genai.GenerateContentConfig {
+	clientConfig := m.client.ClientConfig()
+	config := configPreservingEmptyTextThoughtSignatures(req.Config, clientConfig.HTTPOptions.ExtrasRequestProvider)
+	config.Tools = encodeToolSchemas(config.Tools)
+	if clientConfig.Backend == genai.BackendGeminiAPI {
+		config.Labels = nil
+	}
+	return config
+}
+
+// contentsForBackend returns the contents to hand to the genai SDK. The SDK
+// rejects any part carrying PartMetadata on the Vertex AI backend: partToVertex
+// fails before the request is sent. Parts pick PartMetadata up outside this
+// model — anthropicmodel tags its empty-text thinking parts with it, and a
+// session reloaded from VertexAiSessionService restores it from raw_event — so
+// drop it there, on shallow copies, and the caller's contents keep theirs.
+// Every other backend passes the contents through unchanged, as does a Vertex
+// request whose parts carry no PartMetadata.
+func contentsForBackend(contents []*genai.Content, backend genai.Backend) []*genai.Content {
+	if backend != genai.BackendVertexAI {
+		return contents
+	}
+	needsStrip := false
+	for _, content := range contents {
+		if content == nil {
+			continue
+		}
+		for _, part := range content.Parts {
+			if part != nil && part.PartMetadata != nil {
+				needsStrip = true
+				break
+			}
+		}
+		if needsStrip {
+			break
+		}
+	}
+	if !needsStrip {
+		return contents
+	}
+	out := make([]*genai.Content, len(contents))
+	for i, content := range contents {
+		out[i] = content
+		if content == nil {
+			continue
+		}
+		affected := false
+		for _, part := range content.Parts {
+			if part != nil && part.PartMetadata != nil {
+				affected = true
+				break
+			}
+		}
+		if !affected {
+			continue
+		}
+		copied := *content
+		copied.Parts = make([]*genai.Part, len(content.Parts))
+		for j, part := range content.Parts {
+			if part == nil || part.PartMetadata == nil {
+				copied.Parts[j] = part
+				continue
+			}
+			partCopy := *part
+			partCopy.PartMetadata = nil
+			copied.Parts[j] = &partCopy
+		}
+		out[i] = &copied
+	}
+	return out
 }
 
 // configPreservingEmptyTextThoughtSignatures works around googleapis/go-genai#931.
@@ -313,6 +555,57 @@ func configPreservingEmptyTextThoughtSignatures(config *genai.GenerateContentCon
 	httpOptions.ExtrasRequestProvider = providerPreservingEmptyTextThoughtSignatures(httpOptions.ExtrasRequestProvider, fallbackProvider)
 	configCopy.HTTPOptions = httpOptions
 	return &configCopy
+}
+
+// encodeToolSchemas returns tools with each function declaration schema that
+// schemacache remembers replaced by its encoding, which genai sends as is
+// instead of encoding the schema again: genai marshals the whole request on
+// every call, and jsonschema.Schema's MarshalJSON dominates that for small
+// tools. The request's own tools are left alone, so callbacks and history
+// keep the schemas they set. Unchanged tools and declarations are shared, not
+// copied.
+func encodeToolSchemas(tools []*genai.Tool) []*genai.Tool {
+	var out []*genai.Tool
+	for i, t := range tools {
+		if t == nil {
+			continue
+		}
+		var decls []*genai.FunctionDeclaration
+		for j, d := range t.FunctionDeclarations {
+			if d == nil {
+				continue
+			}
+			params, paramsOK := schemacache.Encoded(d.ParametersJsonSchema)
+			response, responseOK := schemacache.Encoded(d.ResponseJsonSchema)
+			if !paramsOK && !responseOK {
+				continue
+			}
+			if decls == nil {
+				decls = slices.Clone(t.FunctionDeclarations)
+			}
+			encoded := *d
+			if paramsOK {
+				encoded.ParametersJsonSchema = params
+			}
+			if responseOK {
+				encoded.ResponseJsonSchema = response
+			}
+			decls[j] = &encoded
+		}
+		if decls == nil {
+			continue
+		}
+		if out == nil {
+			out = slices.Clone(tools)
+		}
+		withDecls := *t
+		withDecls.FunctionDeclarations = decls
+		out[i] = &withDecls
+	}
+	if out == nil {
+		return tools
+	}
+	return out
 }
 
 // providerPreservingEmptyTextThoughtSignatures returns an extras provider that
@@ -381,7 +674,7 @@ func (m *geminiModel) maybeAppendUserContent(req *model.LLMRequest) {
 	// Note: We omit placeholder user prompts when req.Contents is empty to match Python ADK behavior.
 	if len(req.Contents) > 0 {
 		if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-			req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
+			req.Contents = append(req.Contents, genai.NewContentFromText(converters.ContinuationPrompt, "user"))
 		}
 	}
 }
@@ -412,8 +705,111 @@ func (m *geminiModel) GetGoogleLLMVariant() genai.Backend {
 	return m.client.ClientConfig().Backend
 }
 
-func (m *geminiModel) Client() *genai.Client {
-	return m.client
+// buildLiveClient derives the genai.Client used for Live API connections from
+// base, applying ADK's live API version ("v1alpha" on the Gemini API, "v1beta1"
+// on Vertex AI, or the version suffix carried by a *.googleapis.com BaseURL)
+// while leaving base untouched for unary GenerateContent calls.
+func buildLiveClient(ctx context.Context, base *genai.Client) (*genai.Client, error) {
+	baseCfg := base.ClientConfig()
+	liveBaseURL, liveAPIVersion := normalizeGoogleBaseURLAndAPIVersion(baseCfg.HTTPOptions.BaseURL)
+	if liveAPIVersion == "" {
+		if baseCfg.Backend == genai.BackendVertexAI {
+			liveAPIVersion = defaultVertexLiveAPIVersion
+		} else {
+			liveAPIVersion = defaultGeminiLiveAPIVersion
+		}
+	}
+	if liveAPIVersion == baseCfg.HTTPOptions.APIVersion && liveBaseURL == baseCfg.HTTPOptions.BaseURL {
+		return base, nil
+	}
+	liveCfg := baseCfg
+	liveCfg.HTTPOptions.BaseURL = liveBaseURL
+	liveCfg.HTTPOptions.APIVersion = liveAPIVersion
+	if baseCfg.HTTPOptions.Headers != nil {
+		liveCfg.HTTPOptions.Headers = baseCfg.HTTPOptions.Headers.Clone()
+	}
+	// genai.NewClient fills Project and Location from GOOGLE_CLOUD_* env vars
+	// even on the Gemini API backend, and leaves caller Credentials intact when
+	// filling APIKey from the environment, then rejects those combinations when
+	// the resolved config is passed back in.
+	if liveCfg.Backend != genai.BackendVertexAI {
+		liveCfg.Project = ""
+		liveCfg.Location = ""
+		liveCfg.Credentials = nil
+	}
+	return genai.NewClient(ctx, &liveCfg)
 }
 
-var _ googlellm.GoogleLLM = &geminiModel{}
+// normalizeGoogleBaseURLAndAPIVersion extracts an API version path suffix from
+// a *.googleapis.com base URL when present and has no query or fragment,
+// returning the normalized base URL with path "/" and the extracted version.
+// Non-Google URLs, URLs with userinfo, queries, or fragments, and URLs without
+// a version path suffix are returned unchanged with an empty version.
+func normalizeGoogleBaseURLAndAPIVersion(rawURL string) (string, string) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !isGoogleAPIHost(u) {
+		return rawURL, ""
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return rawURL, ""
+	}
+	matches := googleAPIVersionSuffixPattern.FindStringSubmatch(u.Path)
+	if len(matches) != 2 {
+		return rawURL, ""
+	}
+	norm := *u
+	norm.Path = "/"
+	norm.RawPath = ""
+	return norm.String(), matches[1]
+}
+
+func isGoogleAPIHost(u *url.URL) bool {
+	if u.User != nil {
+		return false
+	}
+	const suffix = ".googleapis.com"
+	host := u.Hostname()
+	if len(host) < len(suffix) || host[0] == '.' || strings.Contains(host, "..") || !strings.EqualFold(host[len(host)-len(suffix):], suffix) {
+		return false
+	}
+	for i := range len(host) {
+		if c := host[i]; !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Client returns the model's [genai.Client] for Live API connections, deriving
+// it lazily on first call and falling back to the base client if derivation
+// fails.
+func (m *geminiModel) Client() *genai.Client {
+	if m == nil {
+		return nil
+	}
+	m.liveClientOnce.Do(func() {
+		if m.buildLive != nil {
+			if c, err := m.buildLive(); err == nil {
+				m.liveClient = c
+				return
+			}
+		}
+		m.liveClient = m.client
+	})
+	return m.liveClient
+}
+
+func (m *geminiModel) Capabilities() model.Capabilities {
+	if m == nil {
+		return model.Capabilities{}
+	}
+	return model.Capabilities{
+		AcceptsOutputSchemaAndTools: !googlellm.IsGeminiModel(m.name) ||
+			(m.GetGoogleLLMVariant() == genai.BackendVertexAI && googlellm.IsGemini2OrAbove(m.name)),
+	}
+}
+
+var (
+	_ googlellm.GoogleLLM = &geminiModel{}
+	_ model.LLM           = &geminiModel{}
+)

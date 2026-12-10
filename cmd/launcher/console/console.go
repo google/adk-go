@@ -124,11 +124,13 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 		reader := bufio.NewReader(os.Stdin)
 		for {
 			userInput, err := reader.ReadString('\n')
+			if len(userInput) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+				inputChan <- userInput
+			}
 			if err != nil {
 				readErrChan <- err
 				return
 			}
-			inputChan <- userInput
 		}
 	}()
 	// Print an initial newline to work around PTY/exec buffering issues in some environments.
@@ -237,7 +239,9 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 
 					var text strings.Builder
 					for _, p := range event.LLMResponse.Content.Parts {
-						text.WriteString(p.Text)
+						if p != nil {
+							text.WriteString(p.Text)
+						}
 					}
 					if text.String() != "" {
 						printedContent = true
