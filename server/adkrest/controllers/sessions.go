@@ -120,7 +120,7 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 	}
 	// After validation, so a denied file part replaced by placeholder text
 	// cannot hide anything else the part carried from it, and after
-	// conversion, so a refused request never reaches the policy.
+	// conversion, so a request refused by either never reaches the policy.
 	for _, event := range events {
 		event.Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
 	}

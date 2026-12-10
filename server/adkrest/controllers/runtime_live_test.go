@@ -360,6 +360,14 @@ func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("WriteJSON(file message) failed: %v", err)
 	}
+	// Audio still streaming in behind the message, which the server drains
+	// after its close frame. Loopback delivers the frame even without the
+	// drain, so this exercises the drain rather than proving it.
+	for range 64 {
+		if err := conn.WriteMessage(websocket.BinaryMessage, make([]byte, 4096)); err != nil {
+			break
+		}
+	}
 
 	liveSession := <-sessions
 	select {
@@ -368,8 +376,9 @@ func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
 		t.Fatal("the live session was not closed after the predicate panicked")
 	}
 	waitForHandlerExit(t, exits)
-	if got := readCloseError(t, conn).Code; got != websocket.CloseInternalServerErr {
-		t.Errorf("close code = %d, want %d", got, websocket.CloseInternalServerErr)
+	// The fixed reason, never the panic value, which may hold the URI.
+	if got := readCloseError(t, conn); got.Code != websocket.CloseInternalServerErr || got.Text != "internal error" {
+		t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
 	}
 	select {
 	case req := <-liveSession.requests:

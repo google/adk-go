@@ -295,7 +295,8 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	if err != nil {
 		return nil, err
 	}
-	// Last, so a request refused above never reaches the policy.
+	// Last, so a request the session lookup or getRunner refuses never reaches
+	// the policy.
 	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(ctx, &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	var opts []runner.RunOption
@@ -325,8 +326,8 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 // checkLiveContent applies the file URI policy to a /run_live message. It
 // runs on the connection's reader goroutine, which net/http does not recover,
 // so a panicking policy predicate would otherwise stop the process. ok is
-// false when the predicate panicked; the panic value is dropped unread, since
-// it may hold the URI.
+// false when the check panicked. The panic value is dropped unread, so it
+// cannot reach the close reason the caller sees.
 func (c *RuntimeAPIController) checkLiveContent(ctx context.Context, content *genai.Content) (checked *genai.Content, ok bool) {
 	defer func() {
 		if recover() != nil {
@@ -586,8 +587,11 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	stopPings, peerGone := c.applyLiveConnLimits(ws)
 	defer stopPings()
 
-	sendClose := func(code int, reason string) {
-		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)))
+	// drainAfterClose reads until the client's close reply or a 1s deadline,
+	// so frames the client already sent do not turn the socket's close into a
+	// reset that loses the close frame. Only the goroutine that reads ws may
+	// call it.
+	drainAfterClose := func() {
 		// Only the close reply matters from here. The keepalive's pong handler
 		// would push the deadline below out on every pong, so a client sending
 		// pongs could hold the connection open past the drain.
@@ -598,6 +602,10 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 				break
 			}
 		}
+	}
+	sendClose := func(code int, reason string) {
+		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)))
+		drainAfterClose()
 	}
 
 	r, _, err := c.getRunner(models.RunAgentRequest{AppName: appName, UserId: userID, SessionId: sessionID})
@@ -673,9 +681,12 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 
 				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
 				if !ok {
+					// WriteControl, not sendClose: the event loop writes to ws
+					// concurrently, and WriteControl is the write that allows it.
 					_ = ws.WriteControl(websocket.CloseMessage,
 						websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "internal error"),
 						time.Now().Add(time.Second))
+					drainAfterClose()
 					break
 				}
 				liveReq := agent.LiveRequest{
