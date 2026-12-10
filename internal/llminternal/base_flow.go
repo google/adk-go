@@ -509,6 +509,12 @@ func isEmptyLiveResponse(r *model.LLMResponse) bool {
 		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil
 }
 
+// CloneLiveRunConfig returns a copy of live with its slices and pointed-to
+// sub-configs deep-copied, or nil when live is nil.
+func CloneLiveRunConfig(live *agent.LiveRunConfig) *agent.LiveRunConfig {
+	return clone(live)
+}
+
 func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
 	clientProvider, ok := f.Model.(interface {
 		Client() *genai.Client
@@ -522,6 +528,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	if runCfg == nil || runCfg.Live == nil {
 		return nil, nil, fmt.Errorf("live run config not found")
 	}
+	// Snapshot synchronously before starting the background goroutine so
+	// callers may reuse or mutate LiveRunConfig once RunLive returns, and
+	// reconnect handle updates never leak back into runCfg.Live.
+	live := CloneLiveRunConfig(runCfg.Live)
 
 	sess := newLiveSessionImpl()
 
@@ -548,13 +558,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 		}
 
-		// The reconnect loop writes the resumption handle into this config, so
-		// it needs its own copy: the caller may reuse its LiveRunConfig.
-		sessionResumption := runCfg.Live.SessionResumption
-		if sessionResumption != nil {
-			sessionResumption = new(*sessionResumption)
-		}
-
 		reqConfig := nreq.Config
 		if reqConfig == nil {
 			reqConfig = &genai.GenerateContentConfig{}
@@ -563,14 +566,14 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// ThinkingConfig is not forwarded because shared-config agents may target
 		// live models that do not support thinking budgets.
 		liveConnectConfig := &genai.LiveConnectConfig{
-			ResponseModalities:       runCfg.Live.ResponseModalities,
-			SpeechConfig:             runCfg.Live.SpeechConfig,
+			ResponseModalities:       live.ResponseModalities,
+			SpeechConfig:             live.SpeechConfig,
 			SystemInstruction:        reqConfig.SystemInstruction,
 			Tools:                    reqConfig.Tools,
-			SessionResumption:        sessionResumption,
-			InputAudioTranscription:  runCfg.Live.InputAudioTranscription,
-			OutputAudioTranscription: runCfg.Live.OutputAudioTranscription,
-			RealtimeInputConfig:      runCfg.Live.RealtimeInputConfig,
+			SessionResumption:        live.SessionResumption,
+			InputAudioTranscription:  live.InputAudioTranscription,
+			OutputAudioTranscription: live.OutputAudioTranscription,
+			RealtimeInputConfig:      live.RealtimeInputConfig,
 			Temperature:              reqConfig.Temperature,
 			TopP:                     reqConfig.TopP,
 			TopK:                     reqConfig.TopK,
@@ -586,10 +589,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
 		// IsGemini3xLive and still gets both.
 		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			if runCfg.Live.EnableAffectiveDialog {
+			if live.EnableAffectiveDialog {
 				liveConnectConfig.EnableAffectiveDialog = new(true)
 			}
-			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
+			liveConnectConfig.Proactivity = live.Proactivity
 		}
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
@@ -740,7 +743,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
 							}
 						}
-						if runCfg.Live.SaveLiveBlob && resp.Content != nil {
+						if live.SaveLiveBlob && resp.Content != nil {
 							for _, part := range resp.Content.Parts {
 								if part.InlineData != nil {
 									sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
@@ -845,7 +848,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						currentBackoff = policy.initialBackoff
 					}
 					// Flush caches if needed
-					if runCfg.Live.SaveLiveBlob {
+					if live.SaveLiveBlob {
 						var flushUser, flushModel bool
 						if ev.LLMResponse.Interrupted {
 							flushModel = true

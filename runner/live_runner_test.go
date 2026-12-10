@@ -29,6 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
@@ -1292,4 +1293,53 @@ func TestRunner_RunLive_EventWithNilPart(t *testing.T) {
 			t.Errorf("saved events = %d, want 0", n)
 		}
 	})
+}
+
+func TestRunner_RunLive_ClonesLiveRunConfigBeforeReturning(t *testing.T) {
+	const sessionID = "testRunLiveCloneConfig"
+
+	var observedHandle string
+	var observedModality genai.Modality
+	r, _ := newRunLiveTestRunner(t, sessionID, func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			rc := runconfig.FromContext(ctx)
+			if rc == nil || rc.Live == nil {
+				t.Errorf("runconfig.FromContext(ctx).Live is nil")
+				return
+			}
+			if rc.Live.SessionResumption != nil {
+				observedHandle = rc.Live.SessionResumption.Handle
+			}
+			if len(rc.Live.ResponseModalities) > 0 {
+				observedModality = rc.Live.ResponseModalities[0]
+			}
+		}
+	})
+
+	cfg := agent.LiveRunConfig{
+		ResponseModalities: []genai.Modality{genai.ModalityAudio},
+		SessionResumption:  &genai.SessionResumptionConfig{Handle: "caller-handle"},
+	}
+	sess, eventSeq, err := r.RunLive(t.Context(), "testUser", sessionID, cfg)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Mutate caller's slices and pointers before iterating the event stream.
+	cfg.ResponseModalities[0] = genai.ModalityText
+	cfg.SessionResumption.Handle = "mutated-handle"
+
+	for _, err := range eventSeq {
+		if err != nil {
+			t.Fatalf("eventSeq error = %v", err)
+		}
+	}
+
+	if observedHandle != "caller-handle" {
+		t.Errorf("observed SessionResumption.Handle = %q, want %q", observedHandle, "caller-handle")
+	}
+	if observedModality != genai.ModalityAudio {
+		t.Errorf("observed ResponseModalities[0] = %q, want %q", observedModality, genai.ModalityAudio)
+	}
 }
