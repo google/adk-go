@@ -134,7 +134,9 @@ func TestRecordPlugin(t *testing.T) {
 		}
 
 		// 6. afterRun
-		p.AfterRunCallback()(invContext)
+		if err := p.AfterRunCallback()(invContext); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		// Verify created YAML content
 		filePath := filepath.Join(tempDir, "generated-recordings.yaml")
@@ -276,7 +278,9 @@ func TestRecordPlugin(t *testing.T) {
 		cbContext1 := &MockCallbackContext{state: mockSession.State(), invocationID: "inv-0", agentName: "test_agent"}
 		_, _ = p.BeforeModelCallback()(cbContext1, &model.LLMRequest{Model: "model-0"})
 		_, _ = p.AfterModelCallback()(cbContext1, &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "Response 0"}}}, Partial: false}, nil)
-		p.AfterRunCallback()(invContext1)
+		if err := p.AfterRunCallback()(invContext1); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		// --- Turn 1 Append ---
 		err = mockSession.State().Set("_adk_recordings_config", map[string]any{
@@ -293,7 +297,9 @@ func TestRecordPlugin(t *testing.T) {
 		cbContext2 := &MockCallbackContext{state: mockSession.State(), invocationID: "inv-1", agentName: "test_agent"}
 		_, _ = p.BeforeModelCallback()(cbContext2, &model.LLMRequest{Model: "model-1"})
 		_, _ = p.AfterModelCallback()(cbContext2, &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "Response 1"}}}, Partial: false}, nil)
-		p.AfterRunCallback()(invContext2)
+		if err := p.AfterRunCallback()(invContext2); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		// Read and verify both turns are recorded
 		filePath := filepath.Join(tempDir, "generated-recordings.yaml")
@@ -326,7 +332,9 @@ func TestRecordPlugin(t *testing.T) {
 		cbContext3 := &MockCallbackContext{state: mockSession.State(), invocationID: "inv-0-new", agentName: "test_agent"}
 		_, _ = p.BeforeModelCallback()(cbContext3, &model.LLMRequest{Model: "model-0"})
 		_, _ = p.AfterModelCallback()(cbContext3, &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "Response 0 Updated"}}}, Partial: false}, nil)
-		p.AfterRunCallback()(invContext3)
+		if err := p.AfterRunCallback()(invContext3); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		data, _ = os.ReadFile(filePath)
 		_ = yaml.Unmarshal(data, &recs)
@@ -375,7 +383,9 @@ func TestRecordPlugin(t *testing.T) {
 
 		// 1 Final non-partial response
 		_, _ = p.AfterModelCallback()(cbContext, &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "Final Chunk"}}}, Partial: false}, nil)
-		p.AfterRunCallback()(invContext)
+		if err := p.AfterRunCallback()(invContext); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		filePath := filepath.Join(tempDir, "generated-recordings.yaml")
 		data, _ := os.ReadFile(filePath)
@@ -412,7 +422,9 @@ func TestRecordPlugin(t *testing.T) {
 			t.Fatalf("beforeModel should not error on empty config, got: %v", err)
 		}
 
-		p.AfterRunCallback()(invContext)
+		if err := p.AfterRunCallback()(invContext); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		filePath := filepath.Join(tempDir, "generated-recordings.yaml")
 		if _, err := os.Stat(filePath); err == nil {

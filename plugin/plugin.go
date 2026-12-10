@@ -197,8 +197,14 @@ type OnUserMessageCallback func(agent.InvocationContext, *genai.Content) (*genai
 // short-circuits the run.
 type BeforeRunCallback func(agent.InvocationContext) (*genai.Content, error)
 
-// AfterRunCallback is invoked after a run completes.
-type AfterRunCallback func(agent.InvocationContext)
+// AfterRunCallback is invoked after a run completes, however it ends, for
+// cleanup and finalization.
+//
+// A returned error is a run error: every plugin's AfterRunCallback still runs,
+// and the errors, joined, are yielded to the caller. When the error cannot be
+// yielded, because the caller stopped reading early or a live run's stream has
+// ended, it is recorded on the invocation span.
+type AfterRunCallback func(agent.InvocationContext) error
 
 // OnAgentErrorCallback is invoked when an error escapes an agent's run. It is
 // notification-only: callbacks are called in registration order and the error
@@ -211,24 +217,25 @@ type AfterRunCallback func(agent.InvocationContext)
 // persisted. Artifact saves through ctx.Artifacts() are written to the artifact
 // service, but no ArtifactDelta records them.
 //
-// A panicking callback is recovered so the remaining callbacks still run and
-// the original error is still yielded, matching adk-python's
-// on_agent_error_callback. An error is compared against the failing agent's
-// own context: when that context is done, a cancellation or deadline error is
-// not reported, matching adk-python's handling of task cancellation — and that
-// covers a deadline a parent agent or a workflow node imposed on it, since
-// that deadline lives on the agent's own context. The context's cancellation
-// cause, or any error wrapping it, is suppressed too, because errors.Is
-// cannot tell an echo of the cancellation from an unrelated failure that
-// wraps it; a caller that cancels with a cause should use an error value it
-// owns. Errors that escape while the agent's context is still live are
-// reported. Callbacks may
-// be invoked concurrently by parallel sub-agents and must be safe for
-// concurrent use. An error from a sub-agent is reported once for each ancestor
-// as it propagates, matching adk-python; callbacks that count failures should
-// dedupe with errors.Is because ancestors wrap the child's error. RunLive
-// bypasses the non-live run loop, so it does not invoke this callback.
-type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
+// A callback reports its own failure by returning an error. That does not stop
+// the remaining callbacks or replace the agent's error, which is still yielded,
+// matching adk-python's on_agent_error_callback; the callback's error is
+// recorded on the invocation span. An error is compared against the failing
+// agent's own context: when that context is done, a cancellation or deadline
+// error is not reported, matching adk-python's handling of task cancellation —
+// and that covers a deadline a parent agent or a workflow node imposed on it,
+// since that deadline lives on the agent's own context. The context's
+// cancellation cause, or any error wrapping it, is suppressed too, because
+// errors.Is cannot tell an echo of the cancellation from an unrelated failure
+// that wraps it; a caller that cancels with a cause should use an error value
+// it owns. Errors that escape while the agent's context is still live are
+// reported. Callbacks may be invoked concurrently by parallel sub-agents and
+// must be safe for concurrent use. An error from a sub-agent is reported once
+// for each ancestor as it propagates, matching adk-python; callbacks that
+// count failures should dedupe with errors.Is because ancestors wrap the
+// child's error. RunLive bypasses the non-live run loop, so it does not invoke
+// this callback.
+type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error) error
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)

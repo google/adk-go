@@ -25,6 +25,7 @@ import (
 	"slices"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -876,10 +877,27 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 
 		pluginManager := r.pluginManager
+		// after_run runs however iteration ends. On the drained path it is run
+		// explicitly below, before compaction; the defer covers every other
+		// exit.
+		afterRunDone := false
+		runAfterRunOnce := func() error {
+			if pluginManager == nil || afterRunDone {
+				return nil
+			}
+			afterRunDone = true
+			return pluginManager.RunAfterRunCallback(ctx)
+		}
 		if pluginManager != nil {
-			// Defer the after run callbacks to perform global cleanup tasks or finalizing logs and metrics data.
-			// This does NOT emit any event.
-			defer pluginManager.RunAfterRunCallback(ctx)
+			defer func() {
+				// Reached with after_run still pending only when the run failed or
+				// the caller stopped reading, so its error cannot be yielded and
+				// is recorded on the span instead.
+				if aerr := runAfterRunOnce(); aerr != nil {
+					invocationFailed = true // a failed run is not compacted
+					recordCallbackError(ctx, aerr)
+				}
+			}()
 
 			if event, err := r.runBeforeRunCallback(ctx); event != nil || err != nil {
 				yield(event, err)
@@ -946,6 +964,14 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			}
 		}
 
+		// Run after_run on the drained path before compaction, matching
+		// adk-python's order (after_run in the finally, then compaction). A
+		// failure is a run error: it is yielded, which also skips compaction.
+		if aerr := runAfterRunOnce(); aerr != nil {
+			yield(nil, aerr)
+			return
+		}
+
 		// Compact once the invocation is done and every event it produced has
 		// been persisted. Never mid-invocation: that is tail retention's job.
 		//
@@ -957,6 +983,16 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			return
 		}
 	}
+}
+
+// recordCallbackError records an error returned by plugin callbacks that
+// cannot reach the caller: an after-run error after the event stream ended has
+// no yield to go through. It goes to the invocation span.
+func recordCallbackError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	trace.SpanFromContext(ctx).RecordError(err)
 }
 
 // runBeforeRunCallback processes and persists a plugin's replacement reply.
@@ -1159,7 +1195,11 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		if earlyExitEvent != nil {
 			earlyExitIter := func(yield func(*session.Event, error) bool) {
 				defer span.End()
-				defer r.pluginManager.RunAfterRunCallback(iCtx)
+				defer func() {
+					// The reply has been yielded, so a failing after_run is
+					// recorded on the span.
+					telemetry.RecordError(span, r.pluginManager.RunAfterRunCallback(iCtx))
+				}()
 				yield(earlyExitEvent, nil)
 			}
 			ownedByIterator = true
@@ -1189,7 +1229,14 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		}
 
 		if r.pluginManager != nil {
-			defer r.pluginManager.RunAfterRunCallback(iCtx)
+			defer func() {
+				// The event stream has ended, so a failing after_run cannot be
+				// yielded. If nothing failed before it, it becomes the run's
+				// error and is recorded on the span.
+				if aerr := r.pluginManager.RunAfterRunCallback(iCtx); aerr != nil && firstErr == nil {
+					firstErr = aerr
+				}
+			}()
 		}
 
 		var bufferedEvents []*session.Event

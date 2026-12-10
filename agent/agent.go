@@ -364,7 +364,11 @@ func runOnAgentErrorCallbacks(ctx InvocationContext, err error) {
 	if pluginManager == nil {
 		return
 	}
-	pluginManager.RunOnAgentErrorCallback(NewCallbackContext(ctx, nil), ctx.Agent(), err)
+	if cerr := pluginManager.RunOnAgentErrorCallback(NewCallbackContext(ctx, nil), ctx.Agent(), err); cerr != nil {
+		// A failing callback must not replace the agent's error, so its own
+		// error is only recorded.
+		trace.SpanFromContext(ctx).RecordError(cerr)
+	}
 }
 
 // runAfterAgentCallbacks checks if any afterAgentCallback returns non-nil content or a state modification
@@ -557,7 +561,7 @@ func pluginManagerFromContext(ctx context.Context) pluginManager {
 type pluginManager interface {
 	RunBeforeAgentCallback(cctx Context) (*genai.Content, error)
 	RunAfterAgentCallback(cctx Context) (*genai.Content, error)
-	RunOnAgentErrorCallback(cctx Context, a Agent, err error)
+	RunOnAgentErrorCallback(cctx Context, a Agent, err error) error
 }
 
 var _ InvocationContext = (*invocationContext)(nil)

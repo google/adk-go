@@ -246,7 +246,9 @@ func TestOnUserMessageCallback_AppendsToWriter(t *testing.T) {
 	if afterRunCb == nil {
 		t.Fatal("AfterRunCallback is nil")
 	}
-	afterRunCb(mCtx)
+	if err := afterRunCb(mCtx); err != nil {
+		t.Fatalf("afterRun: %v", err)
+	}
 
 	// Verify that a request was received
 	select {
@@ -277,7 +279,9 @@ func TestBeforeRunCallback_AppendsToWriter(t *testing.T) {
 	if afterRunCb == nil {
 		t.Fatal("AfterRunCallback is nil")
 	}
-	afterRunCb(mCtx)
+	if err := afterRunCb(mCtx); err != nil {
+		t.Fatalf("afterRun: %v", err)
+	}
 
 	select {
 	case req := <-requestsChan:
@@ -408,7 +412,9 @@ func TestOnEventCallback_AppendsToWriter(t *testing.T) {
 		t.Fatalf("OnEventCallback error: %v", err)
 	}
 
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	select {
 	case req := <-requestsChan:
@@ -434,7 +440,9 @@ func TestOnModelErrorCallback_AppendsToWriter(t *testing.T) {
 		t.Fatalf("OnModelErrorCallback error: %v", err)
 	}
 
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	select {
 	case req := <-requestsChan:
@@ -456,7 +464,9 @@ func TestAfterModelCallback_PartialChunksDoNotEachLogUsage(t *testing.T) {
 				t.Fatalf("AfterModelCallback error: %v", err)
 			}
 		}
-		p.AfterRunCallback()(mCtx) // logs 1 INVOCATION_END row too, then flushes
+		if err := p.AfterRunCallback()(mCtx); err != nil { // logs 1 INVOCATION_END row too, then flushes
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		for {
 			select {
 			case req := <-requestsChan:
@@ -542,7 +552,9 @@ func TestLogEvent_ExtractsTraceInfo(t *testing.T) {
 		t.Fatalf("OnUserMessageCallback error: %v", err)
 	}
 
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	select {
 	case req := <-requestsChan:
@@ -832,7 +844,9 @@ func TestCallbacks_WriteRows(t *testing.T) {
 	errs.add(p.OnEventCallback()(mCtx, ev))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
@@ -1104,7 +1118,9 @@ func TestAttributes_OptionalSections(t *testing.T) {
 			if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "hello")); err != nil {
 				t.Fatalf("OnUserMessageCallback error: %v", err)
 			}
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventUserMessageReceived)
 			// The row belongs to the invocation span. Inside an ambient
@@ -1180,7 +1196,9 @@ func TestSensitiveKeyRedaction(t *testing.T) {
 				`auth failed: api_key=sk-live Bearer sk-live https://example.com/v1?key=sk-live {"client_secret":"sk-live"}`,
 			)))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			row := onlyRowOfType(t, rows, EventToolStarting)
@@ -1228,7 +1246,9 @@ func TestSensitiveKeyRedaction_GoNamesAndStatePrefixes(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(mCtx, &fakeTool{name: "lookup"}, args))
 	errs.add(p.AfterToolCallback()(mCtx, &fakeTool{name: "lookup"}, args, result, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	startRow := onlyRowOfType(t, rows, EventToolStarting)
@@ -1270,7 +1290,9 @@ func TestCredentialsEnvelopeIsRedactedWhole(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(mCtx, &fakeTool{name: "assume_role"}, args))
 	errs.add(p.AfterToolCallback()(mCtx, &fakeTool{name: "assume_role"}, args, result, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	checkJSONAt(t, jsonObjectColumn(t, onlyRowOfType(t, rows, EventToolStarting), "content"),
@@ -1298,7 +1320,9 @@ func TestToolArgs_UnloggableValuesKeepTheRow(t *testing.T) {
 	if _, err := p.BeforeToolCallback()(mCtx, &fakeTool{name: "lookup"}, args); err != nil {
 		t.Fatalf("BeforeToolCallback error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventToolStarting)
 	checkJSONAt(t, jsonObjectColumn(t, row, "content"),
@@ -1397,7 +1421,9 @@ func TestContentFormatter(t *testing.T) {
 			if gotMsg != nil {
 				t.Errorf("OnUserMessageCallback returned %v, want nil so subsequent plugins run", gotMsg)
 			}
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			if _, ok := onlyRowOfType(t, rows, EventInvocationCompleted)["content"]; ok {
@@ -1453,7 +1479,9 @@ func TestContentFormatter_PreservesExistingErrorMessage(t *testing.T) {
 	if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "partial")}, errors.New("model failed")); err != nil {
 		t.Fatalf("AfterModelCallback error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	row := onlyRowOfType(t, collectRows(t, requests, untilInvocationEnd), EventLLMResponse)
 	if got := row["status"]; got != "ERROR" {
@@ -1504,7 +1532,9 @@ func TestEventFiltering_DenylistOverridesAllowlist(t *testing.T) {
 	errs.add(p.BeforeModelCallback()(mCtx, &model.LLMRequest{Model: "gemini-test"}))
 	errs.add(p.BeforeToolCallback()(mCtx, &fakeTool{name: "lookup"}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	// Rows arrive in order, so a logged LLM_REQUEST row would arrive first.
 	rows := collectRows(t, requests, untilEventType(EventToolStarting))
@@ -1681,7 +1711,9 @@ func TestPayloadColumns(t *testing.T) {
 			if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "hello")); err != nil {
 				t.Fatalf("OnUserMessageCallback error: %v", err)
 			}
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventUserMessageReceived)
 			for column, want := range map[string]bool{
@@ -1750,7 +1782,9 @@ func TestCustomMetadataAllowlist(t *testing.T) {
 			}
 			errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{CustomMetadata: md}, nil))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			for _, eventType := range []string{EventAgentResponse, EventLLMResponse} {
@@ -1787,7 +1821,9 @@ func TestFlushOnRunEnd(t *testing.T) {
 			if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "hello")); err != nil {
 				t.Fatalf("OnUserMessageCallback error: %v", err)
 			}
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 			if !tt.wantFlushAtEnd {
 				expectNoRequest(t, requests, 300*time.Millisecond)
 				if err := p.Close(); err != nil {
@@ -1813,7 +1849,9 @@ func TestFinalResponseToolNames(t *testing.T) {
 	errs.add(p.AfterToolCallback()(mCtx, final, answer, nil, errors.New("rejected")))
 	errs.add(p.AfterToolCallback()(mCtx, &fakeTool{name: "lookup"}, answer, map[string]any{}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	wantTypes := []string{EventToolCompleted, EventAgentResponse, EventToolError, EventToolCompleted, EventInvocationCompleted}
@@ -1847,7 +1885,9 @@ func TestToolFailure_WritesErrorRows(t *testing.T) {
 	errs.add(p.OnToolErrorCallback()(mCtx, lookupTool, args, toolErr))
 	errs.add(p.AfterToolCallback()(mCtx, lookupTool, args, nil, toolErr))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if diff := cmp.Diff([]string{EventToolStarting, EventToolError, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -1895,7 +1935,9 @@ func TestToolConfirmationRequired_CompletesCall(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(mCtx, deployTool, args))
 	errs.add(p.AfterToolCallback()(mCtx, deployTool, args, map[string]any{"cluster_id": "c-123"}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	wantTypes := []string{
@@ -1937,7 +1979,9 @@ func TestToolCallbacks_NilToolDoesNotPanic(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(call2Ctx, nil, map[string]any{"q": "2"}))
 	errs.add(p.AfterToolCallback()(call2Ctx, nil, map[string]any{"q": "2"}, map[string]any{"ok": true}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if diff := cmp.Diff([]string{EventToolStarting, EventToolError, EventToolStarting, EventToolCompleted, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -1986,7 +2030,9 @@ func TestAfterModelCallback_Status(t *testing.T) {
 		errs.add(p.AfterModelCallback()(mCtx, r.res, r.err))
 	}
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	want := map[string]map[string]any{
 		"ok":             {"status": "OK"},
@@ -2051,7 +2097,9 @@ func TestTruncation(t *testing.T) {
 			errs.add(p.OnUserMessageCallback()(mCtx, textContent("user", "hello world")))
 			errs.add(p.OnModelErrorCallback()(mCtx, &model.LLMRequest{}, errors.New("model unavailable")))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			row := onlyRowOfType(t, rows, EventUserMessageReceived)
@@ -2075,7 +2123,9 @@ func TestLogEvent_RecoversFromPanics(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(mCtx, broken, nil))
 	errs.add(p.AfterToolCallback()(mCtx, broken, nil, map[string]any{"ok": true}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if diff := cmp.Diff([]string{EventToolCompleted, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -2108,7 +2158,9 @@ func TestIdentity_AgentFallsBackToEventAuthor(t *testing.T) {
 	if _, err := p.OnEventCallback()(ctx, ev); err != nil {
 		t.Fatalf("OnEventCallback error: %v", err)
 	}
-	p.AfterRunCallback()(ctx)
+	if err := p.AfterRunCallback()(ctx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventAgentResponse)
@@ -2817,7 +2869,9 @@ func TestPayloadColumns_ProjectsTableAndArrowSchema(t *testing.T) {
 	if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "hello")); err != nil {
 		t.Fatalf("OnUserMessageCallback: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	req := <-requests
 	if diff := cmp.Diff(wantColumns, arrowWriterSchemaColumns(t, req)); diff != "" {
@@ -2868,7 +2922,9 @@ func TestStructuredContentPartsAndSanitizedTextInCallbacks(t *testing.T) {
 		LLMResponse: model.LLMResponse{Content: textContent("model", `{"api_key":"sk-secret-key","note":"hello world"}`)},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
@@ -2938,7 +2994,9 @@ func TestStructuredContentPartsAndSanitizedTextInCallbacks(t *testing.T) {
 			proseErrs.add(p.OnUserMessageCallback()(mCtx, textContent("user", prose)))
 			proseErrs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", prose)}, nil))
 			proseErrs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			proseRows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			uRow := onlyRowOfType(t, proseRows, EventUserMessageReceived)
@@ -3000,7 +3058,9 @@ func TestQuotedJSONSecretSurvives(t *testing.T) {
 	p, requests, mCtx := setupTestPlugin(t)
 	body := `{"access_token": "SECRET123"}`
 	_, _ = p.OnToolErrorCallback()(mCtx, &fakeTool{name: "exchange"}, nil, fmt.Errorf("token exchange failed: %q", body))
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventToolError)
 	if msg := fmt.Sprint(row["error_message"]); strings.Contains(msg, "SECRET123") {
@@ -3243,7 +3303,9 @@ func TestCredentialShapesNeverReachARow(t *testing.T) {
 			errs.add(p.AfterToolCallback()(mCtx, &fakeTool{name: "lookup"}, nil, map[string]any{"output": tt.text}, nil))
 			errs.add(p.OnToolErrorCallback()(mCtx, &fakeTool{name: "exchange"}, nil, errors.New(tt.text)))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			userRow := onlyRowOfType(t, rows, EventUserMessageReceived)
@@ -3671,7 +3733,9 @@ func TestValueEndingInKeyName(t *testing.T) {
 				LLMResponse: model.LLMResponse{Content: textContent("model", tt.text)},
 			}))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			wantContent := tt.want
@@ -3791,7 +3855,9 @@ func TestFileDataURICredentialsAreRedacted(t *testing.T) {
 	var errs callbackErrors
 	errs.add(p.OnUserMessageCallback()(mCtx, content))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	userRow := onlyRowOfType(t, rows, EventUserMessageReceived)
@@ -3831,7 +3897,9 @@ func TestTextWithoutCredentialsIsUnchanged(t *testing.T) {
 			errs.add(p.OnUserMessageCallback()(mCtx, textContent("user", text)))
 			errs.add(p.OnToolErrorCallback()(mCtx, &fakeTool{name: "lookup"}, nil, errors.New(text)))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			userRow := onlyRowOfType(t, rows, EventUserMessageReceived)
@@ -3859,7 +3927,9 @@ func TestTextWithoutCredentialsIsUnchanged(t *testing.T) {
 			Parts: []*genai.Part{{FileData: &genai.FileData{MIMEType: "text/html", FileURI: uri}}},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		userRow := onlyRowOfType(t, rows, EventUserMessageReceived)
@@ -3892,7 +3962,9 @@ func TestTextWithoutCredentialsIsUnchanged(t *testing.T) {
 				}); d > 3*time.Second {
 					t.Errorf("OnUserMessageCallback took %v for a %d-byte text", d, len(tc.text))
 				}
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 				userRows := rowsOfType(rows, EventUserMessageReceived)
@@ -3950,12 +4022,16 @@ func TestToolErrorDeduplication_RecoveredMissingAndScoped(t *testing.T) {
 	mCtx2.functionCallID = ""
 	errs.add(p.OnToolErrorCallback()(mCtx2, &fakeTool{name: "missing"}, args, errors.New("not found")))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx2)
+	if err := p.AfterRunCallback()(mCtx2); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	// Now a fallback-only AfterTool error on "missing" in mCtx2 must still be logged!
 	errs.add(p.AfterToolCallback()(mCtx2, &fakeTool{name: "missing"}, args, nil, errors.New("fallback after run cleanup")))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx1)
+	if err := p.AfterRunCallback()(mCtx1); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, func(rows []map[string]any) bool {
 		return len(rowsOfType(rows, EventInvocationCompleted)) >= 2
@@ -4109,7 +4185,9 @@ func TestBigQueryAgentAnalyticsPlugin_DropStats(t *testing.T) {
 	if _, err := p.OnUserMessageCallback()(mCtx, textContent("user", "secret")); err != nil {
 		t.Fatalf("OnUserMessageCallback error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	_ = collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
 	want := DropStats{
@@ -5206,7 +5284,9 @@ func TestPlugin_ToolResultIsError(t *testing.T) {
 				errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 				errs.add(p.AfterToolCallback()(mCtx, submitTool, args, tc.result, nil))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				wantTypes := []string{EventToolStarting, EventToolError, EventInvocationCompleted}
@@ -5573,7 +5653,9 @@ func TestPlugin_ToolResultIsError(t *testing.T) {
 				errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 				errs.add(p.AfterToolCallback()(mCtx, submitTool, args, tc.result, nil))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				wantTypes := []string{EventToolStarting, EventToolCompleted, EventAgentResponse, EventInvocationCompleted}
@@ -5637,7 +5719,9 @@ func TestPlugin_ToolErrorEmptyMessage(t *testing.T) {
 				errs.add(p.OnToolErrorCallback()(mCtx, tl, args, tc.err))
 				errs.add(p.AfterToolCallback()(mCtx, tl, args, nil, tc.err))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				row := onlyRowOfType(t, rows, EventToolError)
@@ -5659,7 +5743,9 @@ func TestPlugin_ToolErrorEmptyMessage(t *testing.T) {
 				errs.add(p.BeforeToolCallback()(mCtx, tl, args))
 				errs.add(p.AfterToolCallback()(mCtx, tl, args, nil, tc.err))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				row := onlyRowOfType(t, rows, EventToolError)
@@ -5692,7 +5778,9 @@ func TestPlugin_ToolErrorTypedNilPathError(t *testing.T) {
 		errs.add(p.OnToolErrorCallback()(mCtx, tl, args, pathErr))
 		errs.add(p.AfterToolCallback()(mCtx, tl, args, nil, pathErr))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		row := onlyRowOfType(t, rows, EventToolError)
@@ -5719,7 +5807,9 @@ func TestPlugin_ToolErrorTypedNilPathError(t *testing.T) {
 		errs.add(p.BeforeToolCallback()(mCtx, tl, args))
 		errs.add(p.AfterToolCallback()(mCtx, tl, args, nil, pathErr))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		row := onlyRowOfType(t, rows, EventToolError)
@@ -6483,7 +6573,9 @@ func TestPlugin_CloseOnceAndAfterRunPanic(t *testing.T) {
 			return time.Now()
 		}
 
-		ap.afterRun(mCtx)
+		if err := ap.afterRun(mCtx); err != nil {
+			t.Fatalf("afterRun: %v", err)
+		}
 
 		tm.mu.Lock()
 		_, stillLive := tm.invocations["inv-afterrun-panic"]
@@ -6703,8 +6795,12 @@ func TestPlugin_CloseOnceAndAfterRunPanic(t *testing.T) {
 		}
 
 		tm.now = func() time.Time { panic("secret-double-panic-now") }
-		ap.afterRun(activeCtx)
-		ap.afterRun(evictedCtx)
+		if err := ap.afterRun(activeCtx); err != nil {
+			t.Fatalf("afterRun: %v", err)
+		}
+		if err := ap.afterRun(evictedCtx); err != nil {
+			t.Fatalf("afterRun: %v", err)
+		}
 		tm.now = time.Now
 
 		tm.mu.Lock()
@@ -6833,7 +6929,9 @@ func TestPlugin_CloseOnceAndAfterRunPanic(t *testing.T) {
 			return time.Now()
 		}
 
-		ap.afterRun(mCtx)
+		if err := ap.afterRun(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		if !recLog.contains("agentanalytics: flushRunEnd fallback: recovered panic of type string") {
 			t.Errorf("missing flushRunEnd fallback panic log in:\n%s", recLog.String())
@@ -6941,7 +7039,9 @@ func TestPlugin_CloseOnceAndAfterRunPanic(t *testing.T) {
 		// Panic in popUnclosedAgentSpans and in endInvocationSafe's tm.endInvocation
 		// so endInvocationSafe invokes forceEndInvocation + recordPanic (panicking Logger).
 		tm.now = func() time.Time { panic("boom inside afterRun and endInvocation") }
-		ap.afterRun(mCtx)
+		if err := ap.afterRun(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		tm.now = time.Now
 
 		if !sawEndFallbackLog.Load() {
@@ -7197,7 +7297,9 @@ func TestAfterRun_TerminalClockPanicAndResumedRunSafety(t *testing.T) {
 			return baseTime.Add(time.Duration(tick.Add(1)) * 10 * time.Millisecond)
 		}
 
-		ap.afterRun(rootCtx)
+		if err := ap.afterRun(rootCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		if _, err := ap.afterAgent(lateCtx); err != nil {
 			t.Fatalf("afterAgent(late) error = %v", err)
 		}
@@ -7371,7 +7473,9 @@ func TestAfterRun_TerminalClockPanicAndResumedRunSafety(t *testing.T) {
 			}
 		}
 
-		ap.afterRun(run1Ctx)
+		if err := ap.afterRun(run1Ctx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		if resumedBeforeRetry == nil {
 			t.Fatal("resumed run was not registered in traces.invocations before endInvocationSafe retry")
@@ -7404,7 +7508,9 @@ func TestAfterRun_TerminalClockPanicAndResumedRunSafety(t *testing.T) {
 		if _, err := ap.afterAgent(resumeCtx); err != nil {
 			t.Fatalf("afterAgent(resume) error = %v", err)
 		}
-		ap.afterRun(resumeCtx)
+		if err := ap.afterRun(resumeCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		processor.Close()
 
 		var allRows []map[string]any
@@ -7505,7 +7611,9 @@ func TestAfterRun_TerminalClockPanicAndResumedRunSafety(t *testing.T) {
 		}()
 		tm.now = func() time.Time { panic("clock down during evicted afterRun") }
 
-		ap.afterRun(evictedCtx)
+		if err := ap.afterRun(evictedCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		tm.newUUID = uuid.New
 		ap.newUUID = uuid.New
@@ -7623,7 +7731,9 @@ func TestPlugin_PanicSitesNeverPassRawPanicValueToLogger(t *testing.T) {
 	if _, err := ap.beforeAgent(mCtx); err != nil {
 		t.Fatalf("beforeAgent() error = %v", err)
 	}
-	ap.afterRun(mCtx)
+	if err := ap.afterRun(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	tm.now = time.Now
 
 	calls := logger.snapshot()
@@ -8014,7 +8124,9 @@ func TestPlugin_RecoveredToolError_RetryAndReflectBeforeAnalytics(t *testing.T) 
 				errs.add(p.AfterToolCallback()(toolCtx, tl, args, ans, nil))
 				errs.add(p.AfterAgentCallback()(mCtx))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilInvocationEnd)
 				if n := len(rowsOfType(rows, EventToolCompleted)); n != 0 {
@@ -8044,7 +8156,9 @@ func TestPlugin_RecoveredToolError_RetryAndReflectBeforeAnalytics(t *testing.T) 
 		errs.add(p.AfterToolCallback()(toolCtx, tl, args, ans, nil))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		if n := len(rowsOfType(rows, EventToolCompleted)); n != 0 {
@@ -8127,7 +8241,9 @@ func TestPlugin_RecoveredToolError_ConfirmationOutcomesUnchanged(t *testing.T) {
 			errs.add(p.AfterToolCallback()(toolCtx, tl, args, nil, tc.err))
 			errs.add(p.AfterAgentCallback()(mCtx))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			if n := len(rowsOfType(rows, EventToolError)); n != 0 {
@@ -8155,7 +8271,9 @@ func TestPlugin_RecoveredToolError_ConfirmationOutcomesUnchanged(t *testing.T) {
 		errs.add(p.AfterToolCallback()(toolCtx, tl, args, nil, tool.ErrConfirmationRequired))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		want := []string{
@@ -8834,7 +8952,9 @@ func TestPlugin_RecoveredToolError_ErrorOnlyDoesNotRetainArgs(t *testing.T) {
 
 	agentErrs.add(p.AfterAgentCallback()(mCtx))
 	agentErrs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	_ = collectRows(t, requests, untilInvocationEnd)
 }
 
@@ -8879,7 +8999,9 @@ func TestPlugin_RecoveredToolError_FreshContextBetweenErrorAndAfterTool(t *testi
 			errs.add(p.AfterToolCallback()(afterCtx, tl, args, tc.afterRes, tc.afterErr))
 			errs.add(p.AfterAgentCallback()(mCtx))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			requireInvocationCompletedOK(t, rows)
@@ -9644,7 +9766,9 @@ func TestPlugin_RecoveredToolError_RetryAndReflectHonorsContentControls(t *testi
 		errs.add(p.AfterToolCallback()(toolCtx, tl, map[string]any{"q": "1"}, ans, nil))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		errRow := onlyRowOfType(t, rows, EventToolError)
@@ -9774,7 +9898,9 @@ func TestPlugin_RecoveredToolError_ReusedCallIDMissingToolThenBeforeToolShortCir
 			errs.add(p.AfterToolCallback()(callCtx, tl, map[string]any{"n": 1}, map[string]any{"recovered": true}, nil))
 			errs.add(p.AfterAgentCallback()(mCtx))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			requireInvocationCompletedOK(t, rows)
@@ -9798,7 +9924,9 @@ func TestPlugin_RecoveredToolError_ReusedCallIDMissingToolThenBeforeToolShortCir
 			errs.add(p.AfterToolCallback()(reusedCtx, tl, map[string]any{"n": 2}, map[string]any{"cached": true}, nil))
 			errs.add(p.AfterAgentCallback()(mCtx))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			requireInvocationCompletedOK(t, rows)
@@ -9834,7 +9962,9 @@ func TestPlugin_RecoveredToolError_ReusedCallIDMissingToolThenBeforeToolShortCir
 			errs.add(p.AfterToolCallback()(callCtx, tl, map[string]any{"n": 2}, map[string]any{"cached": true}, nil))
 			errs.add(p.AfterAgentCallback()(mCtx))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			requireInvocationCompletedOK(t, rows)
@@ -9871,7 +10001,9 @@ func TestPlugin_RecoveredToolError_ReusedCallIDMissingToolThenBeforeToolShortCir
 		errs.add(p.AfterToolCallback()(callCtx, tl, map[string]any{"n": 2}, map[string]any{"cached": true}, nil))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilInvocationEnd)
 		requireInvocationCompletedOK(t, rows)
@@ -9900,7 +10032,9 @@ func TestPlugin_RecoveredToolError_EmptyFunctionCallIDDirectCallbacks(t *testing
 	errs.add(p.AfterToolCallback()(ctx2, tl, map[string]any{"q": "2"}, map[string]any{"ok": true}, nil))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	requireInvocationCompletedOK(t, rows)

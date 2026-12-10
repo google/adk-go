@@ -16,11 +16,11 @@ package plugininternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -131,13 +131,22 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 }
 
 // RunAfterRunCallback runs the AfterRunCallback for all plugins.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
+//
+// Every plugin's callback runs, even after one returns an error, so one
+// plugin's failure does not skip another's cleanup. The errors are returned
+// joined, each naming its plugin.
+func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) error {
+	var errs []error
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
-		if callback != nil {
-			callback(cctx)
+		if callback == nil {
+			continue
+		}
+		if err := callback(cctx); err != nil {
+			errs = append(errs, fmt.Errorf("plugin %q AfterRunCallback failed: %w", plugin.Name(), err))
 		}
 	}
+	return errors.Join(errs...)
 }
 
 // RunOnEventCallback runs the OnEventCallback for all plugins.
@@ -193,25 +202,21 @@ func (pm *PluginManager) RunAfterAgentCallback(cctx agent.Context) (*genai.Conte
 
 // RunOnAgentErrorCallback notifies every plugin that an error escaped an
 // agent's run. Unlike the other callbacks it is best-effort notification: all
-// plugins run in registration order and none can suppress the error. A panic
-// from one callback is recovered so the remaining callbacks still run.
-func (pm *PluginManager) RunOnAgentErrorCallback(cctx agent.Context, a agent.Agent, err error) {
+// plugins run in registration order, even after one returns an error, and none
+// can suppress or replace the agent's error. The callbacks' own errors are
+// returned joined, each naming its plugin, for the caller to record.
+func (pm *PluginManager) RunOnAgentErrorCallback(cctx agent.Context, a agent.Agent, err error) error {
+	var errs []error
 	for _, plugin := range pm.plugins {
 		callback := plugin.OnAgentErrorCallback()
 		if callback == nil {
 			continue
 		}
-		func() {
-			// A panicking callback must not skip later plugins or replace the
-			// original error; adk-python isolates each plugin the same way.
-			defer func() {
-				if r := recover(); r != nil {
-					trace.SpanFromContext(cctx).RecordError(fmt.Errorf("plugin %q OnAgentErrorCallback panicked: %v", plugin.Name(), r))
-				}
-			}()
-			callback(cctx, a, err)
-		}()
+		if cerr := callback(cctx, a, err); cerr != nil {
+			errs = append(errs, fmt.Errorf("plugin %q OnAgentErrorCallback failed: %w", plugin.Name(), cerr))
+		}
 	}
+	return errors.Join(errs...)
 }
 
 // RunBeforeToolCallback runs the BeforeToolCallback for all plugins.

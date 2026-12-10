@@ -155,10 +155,28 @@ func (r *Runner) runNode(
 		}
 	}
 
-	// Plugin lifecycle: defer after_run, run before_run, honor early exit.
+	// Plugin lifecycle: after_run (however iteration ends), before_run, early
+	// exit. after_run runs explicitly on the drained path (below), before
+	// compaction; the defer covers every other exit.
 	pluginManager := r.pluginManager
+	afterRunDone := false
+	runAfterRunOnce := func() error {
+		if pluginManager == nil || afterRunDone {
+			return nil
+		}
+		afterRunDone = true
+		return pluginManager.RunAfterRunCallback(ictx)
+	}
 	if pluginManager != nil {
-		defer pluginManager.RunAfterRunCallback(ictx)
+		defer func() {
+			// Reached with after_run still pending only when the run failed or
+			// the caller stopped reading, so its error cannot be yielded and is
+			// recorded on the span instead.
+			if aerr := runAfterRunOnce(); aerr != nil {
+				invocationFailed = true // a failed run is not compacted
+				recordCallbackError(ictx, aerr)
+			}
+		}()
 
 		if event, err := r.runBeforeRunCallback(ictx); event != nil || err != nil {
 			yield(event, err)
@@ -235,6 +253,14 @@ func (r *Runner) runNode(
 		if !yield(event, nil) {
 			return
 		}
+	}
+
+	// Run after_run on the drained path before compaction, matching
+	// adk-python's order (after_run in the finally, then compaction). A
+	// failure is a run error: it is yielded, which also skips compaction.
+	if aerr := runAfterRunOnce(); aerr != nil {
+		yield(nil, aerr)
+		return
 	}
 
 	// Compact once the invocation is done and every event it produced has been

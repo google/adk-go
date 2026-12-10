@@ -171,18 +171,19 @@ func (p *replayPlugin) beforeTool(ctx agent.Context, t tool.Tool, args map[strin
 }
 
 // afterRun cleans up the invocation state.
-func (p *replayPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *replayPlugin) afterRun(ctx agent.InvocationContext) error {
 	if ctx.Session() == nil {
-		return
+		return nil
 	}
 	sessionState := ctx.Session().State()
 	on, err := p.isReplayModeOn(sessionState)
 	if err != nil || !on {
-		return
+		return nil
 	}
 	p.mu.Lock()
 	delete(p.invocationStates, ctx.InvocationID())
 	p.mu.Unlock()
+	return nil
 }
 
 // isReplayModeOn checks if replay mode is enabled in the session state and validates the configuration.

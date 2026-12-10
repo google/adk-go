@@ -1039,7 +1039,9 @@ func logRequest(t *testing.T, p *baseplugin.Plugin, requests <-chan *storagepb.A
 	if _, err := p.BeforeModelCallback()(mCtx, req); err != nil {
 		t.Fatalf("BeforeModelCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	return onlyRowOfType(t, rows, EventLLMRequest)
 }
@@ -1299,7 +1301,9 @@ func TestGCSOffloading_RowsWithoutContentUploadNothing(t *testing.T) {
 	if _, err := p.OnModelErrorCallback()(mCtx, req, errors.New("model unavailable")); err != nil {
 		t.Fatalf("OnModelErrorCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationError))
 
@@ -1421,7 +1425,9 @@ func TestGCSOffloading_CallerChangesItsMessagesWhileRowsAreWritten(t *testing.T)
 			runtime.Gosched()
 		}
 	})
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	close(stop)
 	mutator.Wait()
@@ -1476,7 +1482,9 @@ func TestGCSOffloading_ManyCallersAndFlushes(t *testing.T) {
 		})
 	}
 	callers.Wait()
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, func(rows []map[string]any) bool {
 		return len(rowsOfType(rows, EventLLMRequest)) == goroutines*perGoroutine
@@ -2459,7 +2467,9 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 		if _, err := p.BeforeModelCallback()(mCtx, req); err != nil {
 			t.Fatalf("BeforeModelCallback() error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
@@ -2508,7 +2518,9 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 		if _, err := p.AfterModelCallback()(mCtx, resp, nil); err != nil {
 			t.Fatalf("AfterModelCallback() error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		respRow := onlyRowOfType(t, rows, EventLLMResponse)
@@ -2542,7 +2554,9 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 		if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", offloadedResp)}, nil); err != nil {
 			t.Fatalf("AfterModelCallback() error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
 		row := onlyRowOfType(t, rows, EventLLMRequest)
@@ -2579,7 +2593,9 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 		if _, err := p.BeforeModelCallback()(mCtx, &model.LLMRequest{Contents: contents}); err != nil {
 			t.Fatalf("BeforeModelCallback() error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		var req *storagepb.AppendRowsRequest
 		select {
@@ -2816,7 +2832,9 @@ func TestGCSOffloading_AfterRunFlushCapsUploadDeadline(t *testing.T) {
 	}
 
 	start := time.Now()
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	elapsed := time.Since(start)
 	// Uploads during AfterRunCallback must be capped to half of ShutdownTimeout (~100ms),
 	// leaving the remaining budget for the fallback BigQuery append rather than waiting GCSUploadTimeout (900ms).
@@ -2863,7 +2881,9 @@ func TestGCSOffloading_RunEndsStopWaitingOnceStorageTimesOut(t *testing.T) {
 			t.Fatalf("BeforeModelCallback() error: %v", err)
 		}
 		start := time.Now()
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		waited[i] = time.Since(start)
 	}
 
@@ -3139,7 +3159,9 @@ func TestGCSOffloading_FailedUploadPreservesJSONPrefixInSummary(t *testing.T) {
 	if _, err := p.OnUserMessageCallback()(mCtx, msg); err != nil {
 		t.Fatalf("OnUserMessageCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	userRow := onlyRowOfType(t, rows, EventUserMessageReceived)
