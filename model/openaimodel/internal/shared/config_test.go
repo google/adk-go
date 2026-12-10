@@ -28,11 +28,10 @@ import (
 // than assumed unreachable, because a guard that only holds while callers keep
 // the right order is not a guard.
 func TestRequestTimeoutGuardsNonPositiveItself(t *testing.T) {
-	for _, d := range []time.Duration{0, -time.Second} {
-		timeout := d
+	for _, timeout := range []time.Duration{0, -time.Second} {
 		cfg := &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{Timeout: &timeout}}
 		if got := RequestTimeout(cfg); got != 0 {
-			t.Errorf("RequestTimeout(%v) = %v, want 0: a non-positive bound must not become a deadline", d, got)
+			t.Errorf("RequestTimeout(%v) = %v, want 0: a non-positive bound must not become a deadline", timeout, got)
 		}
 	}
 	// The positive case still comes through, so the guard is not simply off.
@@ -78,6 +77,36 @@ func TestRejectUnsupportedFieldsRefusesFieldsAddedLater(t *testing.T) {
 			}
 			if want := ErrUnsupportedConfigField.Error() + ": " + tc.want; !errors.Is(err, ErrUnsupportedConfigField) || err.Error() != want {
 				t.Errorf("rejectUnsupportedFields() error = %v, want %q", err, want)
+			}
+		})
+	}
+}
+
+// A refused RetryOptions points at option.WithMaxRetries in
+// ClientConfig.Options, and the hint does not change which field is reported
+// first.
+func TestRejectUntranslatableValuesPointsRetryOptionsAtOptions(t *testing.T) {
+	tests := []struct {
+		name string
+		opts *genai.HTTPOptions
+		want string
+	}{
+		{
+			name: "retry options",
+			opts: &genai.HTTPOptions{RetryOptions: &genai.HTTPRetryOptions{}},
+			want: "HTTPOptions.RetryOptions; set the retry count with option.WithMaxRetries in ClientConfig.Options",
+		},
+		{
+			name: "an earlier field first",
+			opts: &genai.HTTPOptions{BaseURL: "https://example.com", RetryOptions: &genai.HTTPRetryOptions{}},
+			want: "HTTPOptions.BaseURL",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := RejectUntranslatableValues(&genai.GenerateContentConfig{HTTPOptions: tc.opts})
+			if want := ErrUnsupportedConfigField.Error() + ": " + tc.want; !errors.Is(err, ErrUnsupportedConfigField) || err.Error() != want {
+				t.Errorf("RejectUntranslatableValues() error = %v, want %q", err, want)
 			}
 		})
 	}

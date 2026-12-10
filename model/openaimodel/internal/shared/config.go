@@ -22,6 +22,8 @@ import (
 
 	oaishared "github.com/openai/openai-go/v3/shared"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/model"
 )
 
 // RequestTimeout reports the bound the caller asked for, or zero for none; the
@@ -56,8 +58,31 @@ var IgnoredHTTPOptionFields = []string{"Headers"}
 // support: Timeout, which RequestTimeout extracts. Any other field outside
 // IgnoredHTTPOptionFields is refused, including fields genai adds after this
 // list; those it has today belong to ClientConfig (BaseURL, APIVersion), shape a
-// Gemini body (ExtraBody), or set a retry schedule openai-go already owns.
+// Gemini body (ExtraBody), or set a retry schedule openai-go already owns
+// (RetryOptions; option.WithMaxRetries in ClientConfig.Options sets its retry
+// count).
 var SupportedHTTPOptionFields = []string{"Timeout"}
+
+// RunHTTPOptions returns the fields of a run's HTTP options both endpoints
+// accept, a positive Timeout and Headers (SupportedHTTPOptionFields and
+// IgnoredHTTPOptionFields), or nil when opts sets neither. A zero Timeout,
+// which genai reads as no timeout, is left out because both endpoints refuse
+// a non-positive one. The agent flow merges only these into a request (see
+// agent.RunConfig.HTTPOptions), so an option set for every agent of a run,
+// such as RetryOptions, does not make these endpoints refuse the request.
+func RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	if opts == nil {
+		return nil
+	}
+	timeout := opts.Timeout
+	if timeout != nil && *timeout <= 0 {
+		timeout = nil
+	}
+	if timeout == nil && opts.Headers == nil {
+		return nil
+	}
+	return &genai.HTTPOptions{Timeout: timeout, Headers: opts.Headers}
+}
 
 // ReasoningEfforts maps every genai thinking level onto an OpenAI reasoning
 // effort. An explicit THINKING_LEVEL_UNSPECIFIED is distinct from unset and
@@ -183,6 +208,22 @@ var SupportedConfigFields = []string{
 	"CandidateCount",
 	// Accepted with no effect: neither API pauses a generation with CONTINUATION.
 	"AutomaticContinuation",
+	// Only the label the agent flow adds; HasUnsupportedLabels refuses the rest
+	// first. Neither API has a field to send it in.
+	"Labels",
+}
+
+// HasUnsupportedLabels reports whether labels holds a label the OpenAI
+// endpoints would have to send. Neither API has request labels, so any label
+// does, except model.AgentNameLabel, which the agent flow adds to every
+// request and which is dropped. A non-nil empty map counts as unsupported: the
+// caller asked for labels. labels is not modified.
+func HasUnsupportedLabels(labels map[string]string) bool {
+	if labels == nil {
+		return false
+	}
+	_, hasAgentName := labels[model.AgentNameLabel]
+	return !hasAgentName || len(labels) > 1
 }
 
 // SupportedThinkingConfigFields names the ThinkingConfig fields both endpoints
@@ -210,7 +251,11 @@ func rejectUnsupportedFields(prefix string, s any, supported []string) error {
 	for i := range v.NumField() {
 		field := v.Type().Field(i)
 		if field.IsExported() && !slices.Contains(supported, field.Name) && !v.Field(i).IsZero() {
-			return fmt.Errorf("%w: %s%s", ErrUnsupportedConfigField, prefix, field.Name)
+			name := prefix + field.Name
+			if name == "HTTPOptions.RetryOptions" {
+				return fmt.Errorf("%w: %s; set the retry count with option.WithMaxRetries in ClientConfig.Options", ErrUnsupportedConfigField, name)
+			}
+			return fmt.Errorf("%w: %s", ErrUnsupportedConfigField, name)
 		}
 	}
 	return nil

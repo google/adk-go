@@ -85,16 +85,19 @@ func (p *loggingPlugin) log(msg string) {
 }
 
 func (p *loggingPlugin) formatContent(content *genai.Content, maxLength int) string {
-	if content == nil || len(content.Parts) == 0 {
+	if content == nil {
 		return "None"
 	}
 
 	var parts []string
 	for _, part := range content.Parts {
+		if part == nil {
+			continue
+		}
 		if part.Text != "" {
 			text := strings.TrimSpace(part.Text)
-			if len(text) > maxLength {
-				text = text[:maxLength] + "..."
+			if cut, ok := truncate(text, maxLength); ok {
+				text = cut + "..."
 			}
 			parts = append(parts, fmt.Sprintf("text: '%s'", text))
 		} else if part.FunctionCall != nil {
@@ -107,7 +110,24 @@ func (p *loggingPlugin) formatContent(content *genai.Content, maxLength int) str
 			parts = append(parts, "other_part")
 		}
 	}
+	if len(parts) == 0 {
+		return "None"
+	}
 	return strings.Join(parts, " | ")
+}
+
+// truncate cuts s to its first maxRunes characters, as adk-python's
+// text[:max_length] does, so that a cut never splits a multi-byte UTF-8
+// character. It reports whether s was shortened.
+func truncate(s string, maxRunes int) (string, bool) {
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i], true
+		}
+		n++
+	}
+	return s, false
 }
 
 func (p *loggingPlugin) formatArgs(args map[string]any, maxLength int) string {
@@ -115,8 +135,8 @@ func (p *loggingPlugin) formatArgs(args map[string]any, maxLength int) string {
 		return "{}"
 	}
 	formatted := fmt.Sprintf("%v", args)
-	if len(formatted) > maxLength {
-		formatted = formatted[:maxLength] + "...}"
+	if cut, ok := truncate(formatted, maxLength); ok {
+		formatted = cut + "...}"
 	}
 	return formatted
 }
@@ -160,15 +180,11 @@ func (p *loggingPlugin) onEvent(ctx agent.InvocationContext, event *session.Even
 	var funcCalls []string
 	var funcResponses []string
 
-	if event.Content != nil {
-		for _, part := range event.Content.Parts {
-			if part.FunctionCall != nil {
-				funcCalls = append(funcCalls, part.FunctionCall.Name)
-			}
-			if part.FunctionResponse != nil {
-				funcResponses = append(funcResponses, part.FunctionResponse.Name)
-			}
-		}
+	for fc := range event.FunctionCalls() {
+		funcCalls = append(funcCalls, fc.Name)
+	}
+	for fr := range event.FunctionResponses() {
+		funcResponses = append(funcResponses, fr.Name)
 	}
 
 	if len(funcCalls) > 0 {
@@ -224,10 +240,12 @@ func (p *loggingPlugin) beforeModel(ctx agent.Context, req *model.LLMRequest) (*
 		// Assuming SystemInstruction is a Content object with parts
 		sysInstruction := ""
 		for _, part := range req.Config.SystemInstruction.Parts {
-			sysInstruction += part.Text
+			if part != nil {
+				sysInstruction += part.Text
+			}
 		}
-		if len(sysInstruction) > 200 {
-			sysInstruction = sysInstruction[:200] + "..."
+		if cut, ok := truncate(sysInstruction, 200); ok {
+			sysInstruction = cut + "..."
 		}
 		p.log(fmt.Sprintf("   System Instruction: '%s'", sysInstruction))
 	}
