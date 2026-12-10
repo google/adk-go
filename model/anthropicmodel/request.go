@@ -29,6 +29,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -63,6 +64,10 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools)
+	// Appended after the cache breakpoints, so the breakpoint stays on the
+	// last block of the conversation rather than on this synthetic turn,
+	// which the next request will not repeat.
+	messages = appendContinuation(messages)
 
 	outputConfig, unwrapOutput, err := buildOutputConfigParam(m.effort, req.Config)
 	if err != nil {
@@ -111,6 +116,19 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	return params, reqOpts, unwrapOutput, nil
+}
+
+// appendContinuation appends a user turn with converters.ContinuationPrompt
+// when messages end on an assistant turn. Claude rejects a conversation that
+// ends on an assistant message for models without prefill support, which a
+// LoopAgent's later iterations and sub-agent hand-offs produce. adk-python
+// appends the same turn (models/anthropic_llm.py, via
+// BaseLlm._maybe_append_user_content).
+func appendContinuation(messages []anthropic.MessageParam) []anthropic.MessageParam {
+	if len(messages) == 0 || messages[len(messages)-1].Role != anthropic.MessageParamRoleAssistant {
+		return messages
+	}
+	return append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(converters.ContinuationPrompt)))
 }
 
 func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockParam {
