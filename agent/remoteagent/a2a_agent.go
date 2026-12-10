@@ -98,6 +98,18 @@ type A2AConfig struct {
 	// values affect execution.
 	AfterAgentCallbacks []agent.AfterAgentCallback
 
+	// DisallowEscalate ignores the adk_escalate metadata flag set by the
+	// remote A2A peer on its responses, as the v2 package's
+	// A2AConfig.DisallowEscalate does.
+	//
+	// By default (false), peer-supplied adk_escalate metadata is copied into
+	// Actions.Escalate, which lets a remote peer terminate an enclosing
+	// LoopAgent early, cancel sibling branches of an enclosing ParallelAgent,
+	// or propagate Escalate to upstream A2A terminal metadata. Set this to
+	// true when connecting to a peer that should not control local workflow
+	// termination.
+	DisallowEscalate bool
+
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 	// For the parts it does not convert itself, an implementation should call
 	// the v2 package's adka2a.ToGenAIPartWithPolicy with a2av0.ToV1Part(part)
@@ -152,6 +164,7 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 		// from under them here would be a silent, breaking behavior change,
 		// not a new default for new code.
 		AllowTransferToAgent: true,
+		DisallowEscalate:     cfg.DisallowEscalate,
 		// Unlike AllowTransferToAgent, file URIs get v2's deny default here
 		// too: a peer-chosen URI read with the agent's credentials is a data
 		// exposure, which outweighs keeping this package's old behavior.

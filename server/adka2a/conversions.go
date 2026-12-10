@@ -76,6 +76,12 @@ func EventToMessage(event *session.Event) (*a2a.Message, error) {
 // ToSessionEvent converts the provided a2a event to session event authored by the agent running in the provided invocation context.
 // File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy], which denies them unless the
 // ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true". Each denial is logged and recorded on the span in ctx.
+//
+// Peer-supplied adk_escalate metadata is copied into Actions.Escalate, which can
+// exit an enclosing LoopAgent or ParallelAgent early or propagate into upstream
+// A2A metadata. Callers connecting to peers that should not control local
+// workflow termination should clear Actions.Escalate or set DisallowEscalate on
+// remoteagent.A2AConfig.
 func ToSessionEvent(ctx agent.InvocationContext, event a2a.Event) (*session.Event, error) {
 	v1Event, err := a2av0.ToV1Event(event)
 	if err != nil {
