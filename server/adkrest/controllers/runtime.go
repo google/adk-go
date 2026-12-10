@@ -587,11 +587,8 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	stopPings, peerGone := c.applyLiveConnLimits(ws)
 	defer stopPings()
 
-	// drainAfterClose reads until the client's close reply or a 1s deadline,
-	// so frames the client already sent do not turn the socket's close into a
-	// reset that loses the close frame. Only the goroutine that reads ws may
-	// call it.
-	drainAfterClose := func() {
+	sendClose := func(code int, reason string) {
+		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)))
 		// Only the close reply matters from here. The keepalive's pong handler
 		// would push the deadline below out on every pong, so a client sending
 		// pongs could hold the connection open past the drain.
@@ -602,10 +599,6 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 				break
 			}
 		}
-	}
-	sendClose := func(code int, reason string) {
-		_ = ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, truncateCloseReason(reason)))
-		drainAfterClose()
 	}
 
 	r, _, err := c.getRunner(models.RunAgentRequest{AppName: appName, UserId: userID, SessionId: sessionID})
@@ -639,8 +632,14 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	// session returns both.
 	defer context.AfterFunc(peerGone, func() { _ = liveSession.Close() })()
 
+	// checkPanicked is closed by the reader when the file URI check panics,
+	// and readerDone when the reader returns.
+	checkPanicked := make(chan struct{})
+	readerDone := make(chan struct{})
+
 	// Spawning goroutine for reading from the client over WebSocket and pushing it to Runner
 	go func() {
+		defer close(readerDone)
 		defer func() {
 			_ = liveSession.Close()
 		}()
@@ -681,12 +680,9 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 
 				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
 				if !ok {
-					// WriteControl, not sendClose: the event loop writes to ws
-					// concurrently, and WriteControl is the write that allows it.
-					_ = ws.WriteControl(websocket.CloseMessage,
-						websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "internal error"),
-						time.Now().Add(time.Second))
-					drainAfterClose()
+					// The handler sends the close once this goroutine stops
+					// reading; see below.
+					close(checkPanicked)
 					break
 				}
 				liveReq := agent.LiveRequest{
@@ -734,6 +730,16 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 		}
 	}
 
+	select {
+	case <-checkPanicked:
+		// Here rather than on the reader: sendClose writes, which only this
+		// goroutine does, and drains the client's frames, which it may do once
+		// the reader has returned. A fixed reason, so the panic never reaches
+		// the caller.
+		<-readerDone
+		sendClose(websocket.CloseInternalServerErr, "internal error")
+	default:
+	}
 	return nil
 }
 
