@@ -26,6 +26,7 @@ import (
 	"math/rand"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -232,35 +233,54 @@ func respondSuccess(w http.ResponseWriter) {
 	controllers.EncodeJSONResponse(resp, http.StatusOK, w)
 }
 
-// end429 ends a 429 match: the end of the text, any character other than an
-// ASCII letter or digit, '_', '-' or '.', or a '.' that no digit follows.
-const end429 = `(?:$|[^\w.-]|\.(?:$|\D))`
+// end429 ends a 429 match: the end of the text, an ASCII character other than
+// a letter, a digit, '_', '-', '.', ',', '%' or '/', or a '.' or ',' that no
+// digit follows. A non-ASCII character does not end it, so "429µs" is a
+// duration.
+const end429 = `(?:$|[^\w.,%/\-\x{80}-\x{10FFFF}]|[.,](?:$|\D))`
 
-// rateLimitText matches a 429 only where a client writes it as a status:
-// "429 Too Many Requests", genai "Error 429,", googleapi "Error 429:" and
-// "response code 429", "(status 429)", "status_code=429", "HTTP/1.1 429",
-// a JSON error object's "code": 429, and the Google auth and metadata
-// clients' token errors. It also matches gRPC's ResourceExhausted code.
-// Token counts, sizes and ids that contain the digits do not match.
+// exitStatus matches the label of a process exit status ("exit status 429",
+// "exited with status 429"), which isResourceExhausted removes so that the
+// status alternative does not read the exit status as an HTTP one.
+var exitStatus = regexp.MustCompile(`(?i)\bexit(?:ed)?(?: with)?[ -]status`)
+
+// rateLimitText matches a 429 only where it is written as a status: next to a
+// reason phrase ("429 Too Many Requests", "429: Quota Exceeded", "rate limited
+// (429)"), after a status or code field ("status_code=429", "httpStatus: 429",
+// "error code 429", "(code: 429)", "map[code:429"), after HTTP ("HTTP/1.1
+// 429"), in genai's "Error 429," and googleapi's "Error 429:", as a JSON error
+// object's "code", and in the Google auth and metadata clients' token errors.
+// It also matches gRPC's ResourceExhausted code.
 //
-// Every alternative contains "429" or the case-sensitive "ResourceExhausted",
-// so it never retries an error that a substring check for those would not.
 // adk-python's _is_transient_error in trigger_routes.py also matches the bare
 // digits and phrases such as "rate limit" and "quota"; this does not, because
 // each retry reruns the whole agent on the same session.
-var rateLimitText = regexp.MustCompile(`(?i:\b429 \(?(?:too many requests|rate limit))` +
-	`|(?i:\bstatus(?:[ _]?code)?"?(?:[ \t]*[:=][ \t]*|[ \t]+)(?:"429"|429))` + end429 +
-	`|(?i:\bhttp(?:/\d(?:\.\d)?)?(?:[ \t]+(?:code|error))?(?:[ \t]*:[ \t]+|[ \t]+)429)` + end429 +
-	`|(?i:\bresponse code 429)` + end429 +
-	`|(?i:\berror 429[,:](?:$|\D))` +
-	`|(?i:"error"[ \t]*:[ \t]*\{[^{}]*"code"[ \t]*:[ \t]*429)` + end429 +
-	`|(?i:\b(?:cannot fetch token|compute: received):?[ \t]+429)` + end429 +
-	`|ResourceExhausted`)
+var rateLimitText = regexp.MustCompile(
+	`(?i:(?:^|[^\w:.])429[ \t]*(?:[-:][ \t]*)?\(?(?:too[ _]many[ _]requests|rate[ _]limit|quota[ _]exceeded|slow[ _]?down|resource[ _]exhausted))` +
+		`|(?i:\bmessage:429[ \t]*(?:[-:][ \t]*)?\(?(?:too[ _]many[ _]requests|rate[ _]limit|quota[ _]exceeded|slow[ _]?down|resource[ _]exhausted))` +
+		`|(?i:\b(?:too many requests|rate[ -]limit(?:ed|ing)?(?: (?:exceeded|reached))?|quota exceeded|resource[ _]exhausted|slow ?down)[ \t]*(?:[-:,][ \t]*)?(?:\(429\)|\[429\]|429(?:$|[\r\n;,:")\]]|\.(?:$|\D))))` +
+		`|(?i:\b(?:http_?|response_?)?status(?:[ _-]?code)?"?(?:[ \t]*[:=][ \t]*|[ \t]+)(?:"429"|429))` + end429 +
+		`|(?i:(?:\b(?:error|response|http)[ _-]?code"?|(?:^|[(\[{,;][ \t]*|:[ \t]+)code)(?:[ \t]*[:=][ \t]*|[ \t]+)(?:"429"|429))` + end429 +
+		`|(?i:\bhttp(?:/\d(?:\.\d)?)?(?:[ \t]+error)?(?:[ \t]*:[ \t]+|[ \t]+)429)` + end429 +
+		`|(?i:\berror 429[,:](?:$|\D))` +
+		`|(?i:(?:"error"\s*:\s*|error while streaming:\s*)\{(?:[^{}]|\{[^{}]*\})*"code"\s*:\s*(?:"429"|429))` + end429 +
+		`|(?i:\b(?:cannot fetch token|compute: received):?[ \t]+429)` + end429 +
+		`|ResourceExhausted`)
 
 // isResourceExhausted reports whether err is a rate limit worth retrying. It
-// reads the full error text, which includes every wrapped error's text.
+// reads err.Error(), so a wrapper that replaces its cause's text hides a rate
+// limit.
 func isResourceExhausted(err error) bool {
-	return err != nil && rateLimitText.MatchString(err.Error())
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	// Every rateLimitText match contains one of these. Checking them first
+	// keeps the regexp off long error bodies that cannot match.
+	if !strings.Contains(text, "429") && !strings.Contains(text, "ResourceExhausted") {
+		return false
+	}
+	return rateLimitText.MatchString(exitStatus.ReplaceAllLiteralString(text, "#"))
 }
 
 func calculateBackoff(attempt int, base, maxDelay time.Duration) time.Duration {
