@@ -27,6 +27,9 @@ one agent.
   plugins list too, so the order of `Plugins` matters.
 - Returning `nil, nil` means "carry on". It is the only way to observe without
   changing anything.
+- **`BeforeAgentCallback` is the exception.** An error from it is reported to
+  the caller of `Run`, but the agent still runs. To block an agent, return
+  content.
 
 What a returned value does, per hook:
 
@@ -57,9 +60,12 @@ for an event is what the next turn sees.
   caller of `Run` receives.** Return a modified copy. The flow runs function
   calls from the original event's content, so editing that event in place
   changes the arguments the tool receives.
-- **`BeforeModelCallback` changes one request only.** Edits to `req.Contents`
-  are not stored. This is the place to add something the model should see now
-  but that must not be persisted.
+- **`BeforeModelCallback` changes one request only.** Adding, removing or
+  replacing contents and parts in `req.Contents` is not stored. This is the
+  place to add something the model should see now but that must not be
+  persisted. Values nested inside function call arguments and function
+  responses are shared with the stored events, so replace those maps rather
+  than editing them in place.
 - **State keys with the `temp:` prefix are not stored**, but the prefix covers
   state only. It does not keep a value out of messages, tool calls or tool
   results.
@@ -76,6 +82,10 @@ see it during the turn it was given in. Combine four hooks in one plugin:
 
 See `examples/redaction`, whose test checks each of those properties.
 
+This section describes `Runner.Run`. `Runner.RunLive` never calls
+`OnUserMessageCallback`: live user input reaches the session as transcription
+events, which pass through `OnEventCallback`.
+
 Redaction in a plugin does not reach every copy of the content. Check the ones
 your application uses:
 
@@ -90,21 +100,31 @@ your application uses:
 - **Callbacks can run concurrently.** Tool calls from one model response run in
   parallel by default, and parallel sub-agents run at the same time. Guard any
   state a callback shares, and key per-invocation data by
-  `ctx.InvocationID()`.
+  `ctx.InvocationID()`. A `Run` that answers a paused long-running call
+  reuses the paused run's invocation ID, so data keyed by it must not assume
+  one `Run` per ID.
 - **A tool error is not a run error.** A tool that returns an error reaches the
   model as an `{"error": ...}` result, and the run continues. Use
   `OnToolErrorCallback` to replace that result.
 - **A plugin placed before yours can skip it.** Because the first non-nil
   return wins, register plugins that must always run, such as redaction or
-  policy, first.
+  policy, first. The cost: when a plugin replaces a message or an event, no
+  later plugin's `OnUserMessageCallback` or `OnEventCallback` sees it at all,
+  neither the original nor the replacement. That includes `loggingplugin` and
+  `agentanalytics`.
 - **`AfterAgentCallback` does not run** when the caller stops iterating or the
-  invocation ends early. Don't use it for cleanup that must happen. Use the
-  plugin's `AfterRunCallback`.
+  invocation ends early. For cleanup, prefer the plugin's `AfterRunCallback`.
+  It runs once the user's message is stored, including when the caller stops
+  iterating or `BeforeRunCallback` ends the run. It does not run when storing
+  the message fails, for example when `OnUserMessageCallback` returns an
+  error, so don't leave state behind in `OnUserMessageCallback` that only
+  `AfterRunCallback` removes.
 
 ## Built-in plugins
 
-Under `plugin/`: `loggingplugin` (logs each stage), `retryandreflect` (retries a
-failed tool call with a reflection prompt), `functioncallmodifier` (adds
-arguments to tool declarations and moves the values the model sends for them
-into session state), and `agentanalytics` (BigQuery event logging, a separate Go
-module). Read the package doc before using one.
+Under `plugin/`: `loggingplugin` (logs each stage), `retryandreflect` (replaces
+a tool error with guidance for the model to correct its call and try again, up
+to a retry limit), `functioncallmodifier` (adds arguments to tool declarations
+and moves the values the model sends for them into session state), and
+`agentanalytics` (BigQuery event logging, a separate Go module). Read the
+package doc before using one.
