@@ -891,7 +891,9 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 		errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "ok")}, nil))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Fatalf("running AfterRunCallback failed: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if len(rows) != 6 {
