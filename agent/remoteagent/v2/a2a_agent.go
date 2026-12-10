@@ -328,6 +328,15 @@ type A2AConfig struct {
 	// converter or a custom Converter is used.
 	AllowTransferToAgent bool
 
+	// DisallowEscalate clears Actions.Escalate on converted events, including
+	// custom Converter outputs, before AfterRequestCallbacks run.
+	//
+	// Defaults to false so a remote peer can signal completion via
+	// adk_escalate=true. Set to true for untrusted peers: otherwise a peer can
+	// trigger control-flow actions in enclosing agents, such as ending loops
+	// or parallel execution early, or propagate Escalate upstream.
+	DisallowEscalate bool
+
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
 	// For the parts it does not convert itself, an implementation should call
 	// [adka2a.ToGenAIPartWithPolicy] with FileURIPolicy (nil is the default
@@ -634,6 +643,10 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 				if transferToAgent, ok := adka2a.TransferToAgentFromMeta(a2aEvent.Meta()); ok {
 					event.Actions.TransferToAgent = transferToAgent
 				}
+			}
+
+			if event != nil && cfg.DisallowEscalate {
+				event.Actions.Escalate = false
 			}
 
 			if cbResp, cbErr := processor.runAfterA2ARequestCallbacks(ctx, event, err); cbResp != nil || cbErr != nil {
