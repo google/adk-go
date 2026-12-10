@@ -226,9 +226,10 @@ type AfterRunCallback func(agent.InvocationContext)
 // persisted. Artifact saves through ctx.Artifacts() are written to the artifact
 // service, but no ArtifactDelta records them.
 //
-// A panicking callback is recovered so the remaining callbacks still run and
-// the original error is still yielded, matching adk-python's
-// on_agent_error_callback. An error is compared against the failing agent's
+// A callback reports its own failure by returning an error. That does not stop
+// the remaining callbacks or replace the agent's error, which is still yielded,
+// matching adk-python's on_agent_error_callback; the callback's error is
+// recorded on the invocation span and logged. An error is compared against the failing agent's
 // own context: when that context is done, a cancellation or deadline error is
 // not reported, matching adk-python's handling of task cancellation — and that
 // covers a deadline a parent agent or a workflow node imposed on it, since
@@ -246,7 +247,7 @@ type AfterRunCallback func(agent.InvocationContext)
 // agent returns or yields; errors raised by the runner itself, such as an
 // OnEventCallback or session append failure, are reported only to
 // OnRunErrorCallback.
-type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
+type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error) error
 
 // OnRunErrorCallback is invoked when an unhandled error ends a runner
 // invocation. It is notification-only: callbacks are called in registration
@@ -264,12 +265,15 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 // run is reported here after AfterRunCallback has already run.
 //
 // ctx is the invocation context of the failed run; err is the error that ended
-// it. A run ended by the caller canceling its context, or by its deadline
+// it. A callback reports its own failure by returning an error. That does not
+// stop the remaining callbacks or replace the run's error, which still reaches
+// the caller; the callback's error is recorded on the invocation span and
+// logged. A run ended by the caller canceling its context, or by its deadline
 // passing, is not a failure: this callback is not invoked for it, and
 // AfterRunCallback runs instead, matching adk-python's handling of task
 // cancellation and the suppression OnAgentErrorCallback applies. Callbacks may
 // be invoked concurrently by nested runs and must be safe for concurrent use.
-type OnRunErrorCallback func(ctx agent.InvocationContext, err error)
+type OnRunErrorCallback func(ctx agent.InvocationContext, err error) error
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)

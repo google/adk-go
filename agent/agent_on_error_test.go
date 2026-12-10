@@ -251,11 +251,12 @@ func TestAgentRunOnAgentErrorCallback(t *testing.T) {
 			var callbackAgent string
 			p, err := plugin.New(plugin.Config{
 				Name: "observer",
-				OnAgentErrorCallback: func(ctx agent.Context, a agent.Agent, err error) {
+				OnAgentErrorCallback: func(ctx agent.Context, a agent.Agent, err error) error {
 					calls++
 					callbackCtx = ctx
 					callbackErr = err
 					callbackAgent = a.Name()
+					return nil
 				},
 			})
 			if err != nil {
@@ -327,7 +328,7 @@ func TestAgentRunOnAgentErrorCallback(t *testing.T) {
 	}
 }
 
-func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
+func TestAgentRunOnAgentErrorCallbackFailureDoesNotStopOthers(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	telemetry.OverrideTracerForTesting(t, trace.NewTracerProvider(trace.WithSyncer(exporter)))
 
@@ -347,12 +348,13 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 	}
 	pm, err := plugininternal.NewPluginManager(plugininternal.PluginConfig{
 		Plugins: []*plugin.Plugin{
-			newPlugin("panicking", func(agent.Context, agent.Agent, error) {
+			newPlugin("failing", func(agent.Context, agent.Agent, error) error {
 				firstCalled = true
-				panic("plugin blew up")
+				return errors.New("plugin blew up")
 			}),
-			newPlugin("observer", func(agent.Context, agent.Agent, error) {
+			newPlugin("observer", func(agent.Context, agent.Agent, error) error {
 				notified = append(notified, "observer")
+				return nil
 			}),
 		},
 	})
@@ -381,7 +383,7 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 	}
 
 	if !firstCalled {
-		t.Error("panicking callback was not called")
+		t.Error("failing callback was not called")
 	}
 	if len(notified) != 1 || notified[0] != "observer" {
 		t.Errorf("notified plugins = %v, want [observer]", notified)
@@ -396,14 +398,14 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 				continue
 			}
 			for _, attr := range event.Attributes {
-				if attr.Key == "exception.message" && strings.Contains(attr.Value.AsString(), "OnAgentErrorCallback panicked") {
+				if attr.Key == "exception.message" && strings.Contains(attr.Value.AsString(), `plugin "failing" OnAgentErrorCallback failed: plugin blew up`) {
 					recorded = true
 				}
 			}
 		}
 	}
 	if !recorded {
-		t.Error("panic was not recorded on the span")
+		t.Error("callback error was not recorded on the span")
 	}
 }
 
@@ -412,8 +414,9 @@ func TestAgentRunOnAgentErrorCallbackRunsBeforeYield(t *testing.T) {
 	var order []string
 	p, err := plugin.New(plugin.Config{
 		Name: "observer",
-		OnAgentErrorCallback: func(agent.Context, agent.Agent, error) {
+		OnAgentErrorCallback: func(agent.Context, agent.Agent, error) error {
 			order = append(order, "callback")
+			return nil
 		},
 	})
 	if err != nil {
@@ -455,8 +458,9 @@ func TestAgentRunOnAgentErrorCallbackNotifiesEveryPlugin(t *testing.T) {
 	newPlugin := func(name string) *plugin.Plugin {
 		p, err := plugin.New(plugin.Config{
 			Name: name,
-			OnAgentErrorCallback: func(agent.Context, agent.Agent, error) {
+			OnAgentErrorCallback: func(agent.Context, agent.Agent, error) error {
 				notified = append(notified, name)
+				return nil
 			},
 		})
 		if err != nil {

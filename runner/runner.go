@@ -25,6 +25,7 @@ import (
 	"slices"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -1011,7 +1012,18 @@ func (r *Runner) notifyRunError(ictx agent.InvocationContext, err error, notifie
 		return
 	}
 	*notified = true
-	r.pluginManager.RunOnRunErrorCallback(ictx, err)
+	recordCallbackError(ictx, r.pluginManager.RunOnRunErrorCallback(ictx, err))
+}
+
+// recordCallbackError records an error returned by error-notification
+// callbacks. Such a callback must not replace the error it was told about, so
+// its own error goes to the invocation span and the log rather than the caller.
+func recordCallbackError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	trace.SpanFromContext(ctx).RecordError(err)
+	log.Printf("adk: %v", err) //nolint:forbidigo // pre-slog call site
 }
 
 // endFailedLiveRun finishes the plugin lifecycle of a live run that failed
@@ -1025,7 +1037,7 @@ func (r *Runner) endFailedLiveRun(ictx agent.InvocationContext, err error) {
 	runFailed := !isCallerCancellation(ictx, err)
 	r.pluginManager.RunAfterRunCallback(ictx, runFailed)
 	if runFailed {
-		r.pluginManager.RunOnRunErrorCallback(ictx, err)
+		recordCallbackError(ictx, r.pluginManager.RunOnRunErrorCallback(ictx, err))
 	}
 }
 
@@ -1250,7 +1262,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	agentSess, innerIter, err := lAgent.RunLive(iCtx)
 	if err != nil {
 		if r.pluginManager != nil && !isCallerCancellation(iCtx, err) {
-			r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err)
+			recordCallbackError(iCtx, r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err))
 		}
 		r.endFailedLiveRun(iCtx, err)
 		return nil, nil, err
@@ -1284,7 +1296,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				return
 			}
 			agentErrorNotified = true
-			r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err)
+			recordCallbackError(iCtx, r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err))
 		}
 
 		if r.pluginManager != nil {
@@ -1297,7 +1309,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				r.pluginManager.RunAfterRunCallback(iCtx, runFailed)
 				if runFailed && !runErrorNotified {
 					runErrorNotified = true
-					r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr)
+					recordCallbackError(iCtx, r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr))
 				}
 			}()
 		}

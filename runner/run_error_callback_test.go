@@ -41,11 +41,13 @@ func (rec *runErrorRecorder) plugins(t *testing.T, cfg plugin.Config) []*plugin.
 	t.Helper()
 	cfg.Name = "opt_in"
 	cfg.AfterRunCallback = func(agent.InvocationContext) { rec.optInAfterRun++ }
-	cfg.OnAgentErrorCallback = func(_ agent.Context, _ agent.Agent, err error) {
+	cfg.OnAgentErrorCallback = func(_ agent.Context, _ agent.Agent, err error) error {
 		rec.agentErrors = append(rec.agentErrors, err)
+		return nil
 	}
-	cfg.OnRunErrorCallback = func(_ agent.InvocationContext, err error) {
+	cfg.OnRunErrorCallback = func(_ agent.InvocationContext, err error) error {
 		rec.runErrors = append(rec.runErrors, err)
+		return nil
 	}
 	optIn, err := plugin.New(cfg)
 	if err != nil {
@@ -339,5 +341,66 @@ func TestRunner_RunLive_ErrorCallbacks(t *testing.T) {
 				t.Errorf("AfterRun calls opt-in/legacy = %d/%d, want %d/%d", rec.optInAfterRun, rec.legacyAfterRun, tc.wantOptIn, tc.wantLegacy)
 			}
 		})
+	}
+}
+
+func TestRunner_ErrorCallbackFailureDoesNotStopOthers(t *testing.T) {
+	agentErr := errors.New("agent failed")
+	a := must(agent.New(agent.Config{
+		Name: "assistant",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				yield(nil, agentErr)
+			}
+		},
+	}))
+	failing, err := plugin.New(plugin.Config{
+		Name: "failing",
+		OnAgentErrorCallback: func(agent.Context, agent.Agent, error) error {
+			return errors.New("on_agent_error failed")
+		},
+		OnRunErrorCallback: func(agent.InvocationContext, error) error {
+			return errors.New("on_run_error failed")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var agentErrs, runErrs []error
+	observer, err := plugin.New(plugin.Config{
+		Name: "observer",
+		OnAgentErrorCallback: func(_ agent.Context, _ agent.Agent, err error) error {
+			agentErrs = append(agentErrs, err)
+			return nil
+		},
+		OnRunErrorCallback: func(_ agent.InvocationContext, err error) error {
+			runErrs = append(runErrs, err)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := New(Config{
+		AppName: "test", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		PluginConfig: PluginConfig{Plugins: []*plugin.Plugin{failing, observer}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotErrs []error
+	for _, err := range r.Run(t.Context(), "user", "session", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			gotErrs = append(gotErrs, err)
+		}
+	}
+	if len(gotErrs) != 1 || !errors.Is(gotErrs[0], agentErr) {
+		t.Errorf("Run errors = %v, want only %v", gotErrs, agentErr)
+	}
+	if len(agentErrs) != 1 || !errors.Is(agentErrs[0], agentErr) {
+		t.Errorf("observer OnAgentErrorCallback errors = %v, want [%v]", agentErrs, agentErr)
+	}
+	if len(runErrs) != 1 || !errors.Is(runErrs[0], agentErr) {
+		t.Errorf("observer OnRunErrorCallback errors = %v, want [%v]", runErrs, agentErr)
 	}
 }
