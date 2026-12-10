@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"iter"
@@ -332,6 +333,51 @@ func TestRunLiveHandler_FileURIPolicy(t *testing.T) {
 			closeLiveClient(t, conn, liveSession)
 		})
 	}
+}
+
+// TestRunLiveHandler_FileURIPredicatePanics checks that a panicking policy
+// predicate ends only its own live connection. The check runs on the reader
+// goroutine, which net/http does not recover, so without the handler's own
+// recover the panic would end the test binary.
+func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		panic("predicate bug")
+	})
+	sessions := make(chan *recordingLiveSession, 2)
+	wsURL, exits := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: policy, MaxLiveSessions: 1},
+		func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			liveSession := newRecordingLiveSession()
+			sessions <- liveSession
+			return liveSession, func(yield func(*session.Event, error) bool) {
+				<-liveSession.closed
+			}, nil
+		})
+	conn := dialLive(t, wsURL)
+
+	if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+		Role:  genai.RoleUser,
+		Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://bucket/a.pdf", MIMEType: "application/pdf"}}},
+	}}); err != nil {
+		t.Fatalf("WriteJSON(file message) failed: %v", err)
+	}
+
+	liveSession := <-sessions
+	select {
+	case <-liveSession.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the live session was not closed after the predicate panicked")
+	}
+	waitForHandlerExit(t, exits)
+	if got := readCloseError(t, conn).Code; got != websocket.CloseInternalServerErr {
+		t.Errorf("close code = %d, want %d", got, websocket.CloseInternalServerErr)
+	}
+	select {
+	case req := <-liveSession.requests:
+		t.Errorf("a message reached the live session after the predicate panicked: %#v", req)
+	default:
+	}
+	// MaxLiveSessions is 1, so this dial succeeds only if the slot was released.
+	dialLive(t, wsURL)
 }
 
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {

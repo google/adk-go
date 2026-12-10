@@ -106,11 +106,6 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// After validation, so a denied file part replaced by placeholder text
-	// cannot hide anything else the part carried from it.
-	for i, event := range createSessionRequest.Events {
-		createSessionRequest.Events[i].Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
-	}
 	// Convert every event before creating anything, so an event the request
 	// cannot carry is a 400 with no session left behind, rather than a 500
 	// after the session is already stored.
@@ -122,6 +117,12 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			return
 		}
 		events = append(events, sessionEvent)
+	}
+	// After validation, so a denied file part replaced by placeholder text
+	// cannot hide anything else the part carried from it, and after
+	// conversion, so a refused request never reaches the policy.
+	for _, event := range events {
+		event.Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
 	}
 	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest.State, events)
 	if err != nil {

@@ -269,7 +269,6 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 			return nil
 		}
 	}
-	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	sessionEvents, err := c.runAgent(req.Context(), runAgentRequest)
 	if err != nil {
@@ -296,6 +295,8 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	if err != nil {
 		return nil, err
 	}
+	// Last, so a request refused above never reaches the policy.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(ctx, &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	var opts []runner.RunOption
 	if runAgentRequest.StateDelta != nil {
@@ -319,6 +320,20 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 		events = append(events, event)
 	}
 	return events, nil
+}
+
+// checkLiveContent applies the file URI policy to a /run_live message. It
+// runs on the connection's reader goroutine, which net/http does not recover,
+// so a panicking policy predicate would otherwise stop the process. ok is
+// false when the predicate panicked; the panic value is dropped unread, since
+// it may hold the URI.
+func (c *RuntimeAPIController) checkLiveContent(ctx context.Context, content *genai.Content) (checked *genai.Content, ok bool) {
+	defer func() {
+		if recover() != nil {
+			checked, ok = nil, false
+		}
+	}()
+	return fileuriinternal.CheckContent(ctx, content, c.fileURIPolicy.CheckPart), true
 }
 
 // RunSSEHandler executes an agent run and streams the resulting events using Server-Sent Events (SSE).
@@ -347,7 +362,6 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 			return
 		}
 	}
-	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	err = c.validateSessionExists(req.Context(), runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
 	if err != nil {
@@ -360,6 +374,9 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 		http.Error(rw, "failed to get runner: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// After the refusals above, and before the flush below, so a predicate
+	// that panics aborts the request before a 200 is committed.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	// Flush as soon as possible so the client doesn't drop connection.
 	// Add the headers after the error handling to avoid wrong content type.
@@ -654,8 +671,15 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 					break
 				}
 
+				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
+				if !ok {
+					_ = ws.WriteControl(websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "internal error"),
+						time.Now().Add(time.Second))
+					break
+				}
 				liveReq := agent.LiveRequest{
-					Content: fileuriinternal.CheckContent(req.Context(), apiReq.Content, c.fileURIPolicy.CheckPart),
+					Content: content,
 				}
 
 				if apiReq.ActivityStart != nil {

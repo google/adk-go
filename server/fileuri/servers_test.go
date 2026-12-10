@@ -33,6 +33,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,6 +456,100 @@ func TestREST_PolicyRunsAfterAuthorization(t *testing.T) {
 	})
 	if got := vertex.fetches(); len(got) != 0 {
 		t.Errorf("Vertex fetched %d file(s) for refused requests", len(got))
+	}
+}
+
+// TestREST_PolicySkipsRefusedRequests sends file parts in requests the server
+// refuses for another reason. The policy runs last, so its predicate must not
+// be asked about them. The successful requests are the control: the same
+// file part reaches the predicate once each.
+func TestREST_PolicySkipsRefusedRequests(t *testing.T) {
+	var calls atomic.Int64
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		calls.Add(1)
+		return false
+	})
+	sessions := session.InMemoryService()
+	newServer := func(a agent.Agent) *httptest.Server {
+		srv, err := adkrest.NewServer(adkrest.ServerConfig{
+			SessionService: sessions,
+			AgentLoader:    agent.NewSingleLoader(a),
+			FileURIPolicy:  policy,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(srv)
+		t.Cleanup(ts.Close)
+		return ts
+	}
+	victim, _ := newVictimAgent(t)
+	ts := newServer(victim)
+	// other serves an agent under another name, so getRunner fails for
+	// victim_app sessions even though they exist in the shared service.
+	other, err := agent.New(agent.Config{Name: "other_app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherTS := newServer(other)
+
+	send := func(url string, body any) int {
+		t.Helper()
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(url, "application/json", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	run := func(sessionID string, sse bool) map[string]any {
+		return map[string]any{"appName": "victim_app", "userId": "u", "sessionId": sessionID, "newMessage": fileMessage("x"), "streaming": sse}
+	}
+	sessionsURL := "/apps/victim_app/users/u/sessions"
+	if got := send(ts.URL+sessionsURL+"/existing", map[string]any{}); got != http.StatusOK {
+		t.Fatalf("create session: status %d", got)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		url        string
+		body       any
+		wantStatus int
+		wantCalls  int64
+	}{
+		{"run control", ts.URL + "/run", run("existing", false), http.StatusOK, 1},
+		{"run_sse control", ts.URL + "/run_sse", run("existing", true), http.StatusOK, 1},
+		{"session events control", ts.URL + sessionsURL + "/created", map[string]any{"events": []any{
+			map[string]any{"author": "user", "content": fileMessage("x")},
+		}}, http.StatusOK, 1},
+		{"run missing session", ts.URL + "/run", run("missing", false), http.StatusNotFound, 0},
+		{"run_sse missing session", ts.URL + "/run_sse", run("missing", true), http.StatusNotFound, 0},
+		{"run no runner", otherTS.URL + "/run", run("existing", false), http.StatusInternalServerError, 0},
+		{"run_sse no runner", otherTS.URL + "/run_sse", run("existing", true), http.StatusInternalServerError, 0},
+		// The first event converts, the second does not, so a check run per
+		// event during conversion would still ask about the first.
+		{"session events bad timestamp", ts.URL + sessionsURL + "/refused", map[string]any{"events": []any{
+			map[string]any{"author": "user", "content": fileMessage("x")},
+			map[string]any{"author": "user", "timestamp": 1e20, "content": map[string]any{"role": "user", "parts": []any{map[string]any{"text": "y"}}}},
+		}}, http.StatusBadRequest, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls.Store(0)
+			if got := send(tc.url, tc.body); got != tc.wantStatus {
+				t.Errorf("status %d, want %d", got, tc.wantStatus)
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("predicate called %d times, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+	if _, err := sessions.Get(t.Context(), &session.GetRequest{AppName: "victim_app", UserID: "u", SessionID: "refused"}); err == nil {
+		t.Error("a refused session-create left a session behind")
 	}
 }
 
