@@ -328,23 +328,12 @@ type A2AConfig struct {
 	// converter or a custom Converter is used.
 	AllowTransferToAgent bool
 
-	// DisallowEscalate ignores the adk_escalate metadata flag set by the
-	// remote A2A peer on its responses by clearing Actions.Escalate after
-	// conversion and before AfterRequestCallbacks run.
+	// DisallowEscalate clears Actions.Escalate on converted events (including
+	// custom Converter outputs) before AfterRequestCallbacks run.
 	//
-	// By default (false), peer-supplied adk_escalate metadata is copied into
-	// the local event's Actions.Escalate (matching adk-python and adk-js).
-	// A remote peer that returns adk_escalate=true can terminate an enclosing
-	// LoopAgent early (skipping subsequent sub-agents and remaining
-	// iterations), cancel sibling branches of an enclosing ParallelAgent, and
-	// propagate Escalate into outbound A2A terminal metadata when this agent
-	// is itself served over A2A.
-	//
-	// Set this to true when connecting to a remote A2A peer that should not
-	// control local workflow termination.
-	//
-	// This is applied uniformly after conversion, whether the default
-	// converter or a custom Converter is used.
+	// Defaults to false to match adk-python and adk-js: a remote peer sending
+	// adk_escalate=true can end an enclosing LoopAgent or ParallelAgent early
+	// and propagate Escalate upstream. Set to true for untrusted peers.
 	DisallowEscalate bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.

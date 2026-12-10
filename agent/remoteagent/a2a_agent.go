@@ -98,16 +98,10 @@ type A2AConfig struct {
 	// values affect execution.
 	AfterAgentCallbacks []agent.AfterAgentCallback
 
-	// DisallowEscalate ignores the adk_escalate metadata flag set by the
-	// remote A2A peer on its responses, as the v2 package's
-	// A2AConfig.DisallowEscalate does.
-	//
-	// By default (false), peer-supplied adk_escalate metadata is copied into
-	// Actions.Escalate, which lets a remote peer terminate an enclosing
-	// LoopAgent early, cancel sibling branches of an enclosing ParallelAgent,
-	// or propagate Escalate to upstream A2A terminal metadata. Set this to
-	// true when connecting to a peer that should not control local workflow
-	// termination.
+	// DisallowEscalate clears Actions.Escalate on peer responses, as in
+	// v2's A2AConfig.DisallowEscalate. Defaults to false, which lets a remote
+	// peer end an enclosing LoopAgent or ParallelAgent early; set to true for
+	// untrusted peers.
 	DisallowEscalate bool
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
