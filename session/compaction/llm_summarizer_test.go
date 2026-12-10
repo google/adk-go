@@ -1054,6 +1054,191 @@ func TestDefaultSummarizerDoesNotRefuseItsOwnBudget(t *testing.T) {
 	}
 }
 
+func TestLLMSummarizerTranscriptBudgetIncludesEscaping(t *testing.T) {
+	t.Parallel()
+
+	const eventCount = 110
+	const budget = 200_000
+	payload := strings.Repeat("abcd\n", 600)
+	var textEvents, mixedEvents []*session.Event
+	var mixedPrefixes []string
+	for i := range eventCount {
+		id := fmt.Sprintf("e%d", i)
+		text := textEvent(id, "inv1", i+1, payload)
+		textEvents = append(textEvents, text)
+		part := &genai.Part{Text: payload}
+		prefix := "user: abcd"
+		if i >= eventCount-2 {
+			part.Text = "é\r\nx\u2028y"
+			prefix = `user: é\nx\ny`
+		} else {
+			switch i % 5 {
+			case 1:
+				part.Thought = true
+				prefix = "user (thought): abcd"
+			case 2:
+				part = &genai.Part{FunctionCall: &genai.FunctionCall{Name: "search", Args: map[string]any{"q": payload}}}
+				prefix = "user called tool: search({q: abcd"
+			case 3:
+				part = &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "search", Response: map[string]any{"q": payload}}}
+				prefix = "Tool response from search: {q: abcd"
+			case 4:
+				part = &genai.Part{InlineData: &genai.Blob{MIMEType: payload}}
+				prefix = "user: [abcd"
+			}
+		}
+		mixedEvents = append(mixedEvents, newEvent(id, "inv1", i+1, "user", part))
+		mixedPrefixes = append(mixedPrefixes, prefix)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		events   []*session.Event
+		partCap  int
+		prefixes []string
+	}{
+		{name: "one character cap", events: textEvents, partCap: 1},
+		{name: "default caps", events: textEvents},
+		// With 98 parts the initial estimate is above the default part cap,
+		// but even that default cap renders too much after escaping.
+		{name: "estimate exceeds configured cap", events: textEvents[:98]},
+		{name: "mixed part kinds", events: mixedEvents, prefixes: mixedPrefixes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transcript := promptFor(t, LLMSummarizerConfig{
+				Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+				PromptTemplate:      ConversationHistoryPlaceholder,
+				MaxToolContentChars: tc.partCap,
+			}, tc.events)
+			size := utf8.RuneCountInString(transcript)
+			lines := strings.Split(transcript, "\n")
+			t.Logf("transcript: %d characters, %d lines", size, len(lines))
+			if want := len(tc.events); size > budget || len(lines) != want {
+				t.Fatalf("transcript has %d characters and %d lines, want at most %d characters and exactly %d lines", size, len(lines), budget, want)
+			}
+			// This data can use almost the whole budget; accepting the first
+			// small cap that fits would discard much more text than needed.
+			if tc.partCap == 0 && size < budget*95/100 {
+				t.Errorf("transcript has only %d characters; shrinking discarded more room than it needed to", size)
+			}
+			for i, line := range lines {
+				prefix := "user: a"
+				if tc.partCap == 0 {
+					prefix = `user: abcd\n`
+				}
+				if tc.prefixes != nil {
+					prefix = tc.prefixes[i]
+				}
+				if !strings.HasPrefix(line, prefix) {
+					t.Errorf("transcript line %d is missing its label or payload prefix", i+1)
+				}
+			}
+		})
+	}
+
+	t.Run("shrink respects configured cap", func(t *testing.T) {
+		t.Parallel()
+
+		// The estimate is above the configured cap. Raising the cap would
+		// drop the truncation marker and let the original value through.
+		const limit = 110
+		transcript := promptFor(t, LLMSummarizerConfig{
+			Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+			PromptTemplate:      ConversationHistoryPlaceholder,
+			MaxToolContentChars: 60,
+			MaxTranscriptChars:  limit,
+		}, []*session.Event{textEvent("e1", "inv1", 1, strings.Repeat("\n", 40)+strings.Repeat("x", 21))})
+		if size := utf8.RuneCountInString(transcript); size > limit || !strings.Contains(transcript, "[truncated ") {
+			t.Errorf("transcript has %d characters, want at most %d characters with a truncation marker", size, limit)
+		}
+	})
+}
+
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerDisappears(t *testing.T) {
+	t.Parallel()
+
+	const short = "abcdefgh"
+	const toolName = "fetch_large_search_results_for_compaction"
+	const budget = 108
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, short),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName, Args: map[string]any{"q": strings.Repeat("x", 90)}},
+		}),
+	}
+
+	// The estimated cap is 15. Its midpoint, 7, is too large, but cap 8
+	// drops the short text's marker and is the only cap that fits.
+	want := "user: " + short + "\nuser called tool: " + toolName + "({q: xxxx... [truncated 87 chars])"
+	s := &LLMSummarizer{}
+	if got := utf8.RuneCountInString(s.formatEvents(events, len(short)-1)); got <= budget {
+		t.Fatalf("fixture at cap %d renders %d characters, want more than %d", len(short)-1, got, budget)
+	}
+	if got := utf8.RuneCountInString(want); got != budget {
+		t.Fatalf("expected transcript has %d characters, want %d", got, budget)
+	}
+
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:              &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:     ConversationHistoryPlaceholder,
+		MaxTranscriptChars: budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerLosesDigit(t *testing.T) {
+	t.Parallel()
+
+	const toolName = "describe_current_results_without_arguments"
+	const budget = 94
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, "\r\n"+strings.Repeat("x", 9)),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName},
+		}),
+	}
+
+	// At caps 1 and 2, both CR and CRLF escape to the same text. Cap 2
+	// fits because its marker says "9", which is one character shorter.
+	want := `user: \n... [truncated 9 chars]` + "\nuser called tool: " + toolName + "()"
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:      ConversationHistoryPlaceholder,
+		MaxToolContentChars: 8,
+		MaxTranscriptChars:  budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLLMSummarizerPreservesTranscriptAlreadyWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	// The serialized tool value is 2,000 characters before escaping and
+	// 2,001 after. The full transcript still fits, so it needs no shrink pass.
+	const eventCount = 98
+	payload := strings.Repeat("x", 1994) + "\n"
+	var events []*session.Event
+	for i := range eventCount {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{Name: "search", Response: map[string]any{"q": payload}},
+		}))
+	}
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:          &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	line := "Tool response from search: {q: " + strings.Repeat("x", 1994) + `\n}`
+	want := strings.Repeat(line+"\n", eventCount-1) + line
+	if got != want {
+		t.Errorf("already-fitting transcript changed: got %d characters, want %d with original escaped content", utf8.RuneCountInString(got), utf8.RuneCountInString(want))
+	}
+}
+
 func TestDefaultPromptRequiresFactsBeCarriedForwardVerbatim(t *testing.T) {
 	t.Parallel()
 
