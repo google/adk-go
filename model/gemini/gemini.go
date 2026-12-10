@@ -99,7 +99,10 @@ type geminiModel struct {
 //
 // It uses the provided context and configuration to initialize the underlying
 // [genai.Client]. The modelName specifies which Gemini model to target
-// (e.g., "gemini-2.5-flash").
+// (e.g., "gemini-2.5-flash"). When modelName has the "projects/" prefix and
+// cfg is nil or leaves Backend as [genai.BackendUnspecified], NewModel selects
+// [genai.BackendVertexAI] instead of deferring backend selection to the
+// environment; an explicit cfg.Backend takes precedence.
 //
 // On Vertex AI with credentials, from cfg or Application Default Credentials,
 // the client presents the environment's client certificate under the rule
@@ -124,6 +127,9 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		if cfg.HTTPClient != nil {
 			cfgCopy.HTTPClient = new(*cfg.HTTPClient)
 		}
+	}
+	if cfgCopy.Backend == genai.BackendUnspecified && strings.HasPrefix(modelName, "projects/") {
+		cfgCopy.Backend = genai.BackendVertexAI
 	}
 	// The genai SDK builds the live WebSocket handshake from the client's
 	// headers alone, so the tracking headers GenerateContent sets per request
@@ -639,7 +645,7 @@ func (m *geminiModel) maybeAppendUserContent(req *model.LLMRequest) {
 	// Note: We omit placeholder user prompts when req.Contents is empty to match Python ADK behavior.
 	if len(req.Contents) > 0 {
 		if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-			req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
+			req.Contents = append(req.Contents, genai.NewContentFromText(converters.ContinuationPrompt, "user"))
 		}
 	}
 }

@@ -16,6 +16,7 @@ package workflow_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,9 +24,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model/openaimodel"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -162,5 +167,155 @@ func TestAgentNode_OpenAIOutputSchemaTool(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"error": {Type: genai.TypeString},
+		},
+		Required: []string{"error"},
+	}
+	for _, api := range []openaimodel.API{openaimodel.APIChatCompletions, openaimodel.APIResponses} {
+		t.Run(string(api), func(t *testing.T) {
+			const (
+				invalid = `{"error":42}`
+				valid   = `{"error":"location unknown"}`
+			)
+			for _, tc := range []struct {
+				name      string
+				args      string
+				optIn     bool
+				recover   bool
+				wantError bool
+			}{
+				{name: "invalid_arguments", args: invalid, optIn: true, wantError: true},
+				{name: "valid_error_field", args: valid, optIn: true},
+				{name: "callback_recovers", args: invalid, optIn: true, recover: true},
+				{name: "native_default", args: valid},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					calls := 0
+					client := &http.Client{Transport: schemaTransport(func(_ *http.Request) (*http.Response, error) {
+						calls++
+						if calls > 1 {
+							return nil, fmt.Errorf("unexpected extra model call")
+						}
+						args, err := json.Marshal(tc.args)
+						if err != nil {
+							return nil, err
+						}
+						reply := fmt.Sprintf(`{"id":"chat_1","object":"chat.completion","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"set_model_response","arguments":%s}}]}}]}`, args)
+						if api == openaimodel.APIResponses {
+							reply = fmt.Sprintf(`{"id":"resp_1","object":"response","status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"set_model_response","arguments":%s}]}`, args)
+						}
+						if !tc.optIn {
+							reply = fmt.Sprintf(`{"id":"chat_1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":%s}}]}`, args)
+							if api == openaimodel.APIResponses {
+								reply = fmt.Sprintf(`{"id":"resp_1","object":"response","status":"completed","output":[{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":%s}]}]}`, args)
+							}
+						}
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": {"application/json"}},
+							Body:       io.NopCloser(strings.NewReader(reply)),
+						}, nil
+					})}
+					llm, err := openaimodel.NewModel(t.Context(), "mock", &openaimodel.ClientConfig{
+						APIKey: "test", API: api, BaseURL: "https://example.invalid/v1", HTTPClient: client, UseOutputSchemaTool: tc.optIn,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					const outputKey = "weather_status"
+					cfg := llmagent.Config{Name: "weather", Model: llm, OutputSchema: schema, OutputKey: outputKey}
+					if tc.recover {
+						cfg.OnToolErrorCallbacks = []llmagent.OnToolErrorCallback{
+							func(_ agent.Context, _ tool.Tool, _ map[string]any, _ error) (map[string]any, error) {
+								return map[string]any{"error": "location unknown"}, nil
+							},
+						}
+					}
+					a, err := llmagent.New(cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					svc := session.InMemoryService()
+					const app, user, sid = "app", "u", "weather-session"
+					if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: app, UserID: user, SessionID: sid}); err != nil {
+						t.Fatal(err)
+					}
+					r, err := runner.New(runner.Config{AppName: app, Agent: a, SessionService: svc})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var runErr error
+					var sawToolResponse bool
+					var finals []string
+					input := genai.NewContentFromText("Give the weather status.", genai.RoleUser)
+					for ev, err := range r.Run(t.Context(), user, sid, input, agent.RunConfig{}) {
+						if err != nil {
+							runErr = err
+							break
+						}
+						if ev.Content == nil {
+							continue
+						}
+						for _, part := range ev.Content.Parts {
+							if fr := part.FunctionResponse; fr != nil && fr.Name == "set_model_response" {
+								sawToolResponse = true
+							}
+							if ev.IsFinalResponse() && ev.Content.Role == genai.RoleModel && part.Text != "" {
+								finals = append(finals, part.Text)
+							}
+						}
+					}
+					if calls != 1 || sawToolResponse != tc.optIn {
+						t.Errorf("model calls = %d, set_model_response event = %t; want 1, %t", calls, sawToolResponse, tc.optIn)
+					}
+					if tc.wantError {
+						if runErr == nil || !strings.Contains(runErr.Error(), "set_model_response failed") {
+							t.Error("invalid arguments did not fail the run with a structured-output error")
+						}
+						if len(finals) != 0 {
+							t.Errorf("final events = %d after invalid tool arguments, want 0", len(finals))
+						}
+						saved, err := svc.Get(t.Context(), &session.GetRequest{AppName: app, UserID: user, SessionID: sid})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if _, err := saved.Session.State().Get(outputKey); !errors.Is(err, session.ErrStateKeyNotExist) {
+							t.Error("invalid arguments persisted an OutputKey")
+						}
+						var callIDs, responseIDs []string
+						for ev := range saved.Session.Events().All() {
+							if ev.Content == nil {
+								continue
+							}
+							for _, part := range ev.Content.Parts {
+								if fc := part.FunctionCall; fc != nil && fc.Name == "set_model_response" {
+									callIDs = append(callIDs, fc.ID)
+								}
+								if fr := part.FunctionResponse; fr != nil && fr.Name == "set_model_response" {
+									responseIDs = append(responseIDs, fr.ID)
+								}
+							}
+						}
+						if len(callIDs) != 1 || len(responseIDs) != 1 || callIDs[0] == "" || callIDs[0] != responseIDs[0] {
+							t.Error("session did not retain a matched function call and failure response")
+						}
+						return
+					}
+					if runErr != nil {
+						t.Fatalf("valid output failed: %v", runErr)
+					}
+					if len(finals) != 1 || finals[0] != valid {
+						t.Error("valid output containing an error field was not emitted as the final response")
+					}
+				})
+			}
+		})
 	}
 }

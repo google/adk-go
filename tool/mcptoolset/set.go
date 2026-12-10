@@ -62,6 +62,8 @@ type MetadataProvider func(ctx agent.Context) (map[string]any, error)
 // operations to finish, and is safe to call concurrently or more than once.
 // Further MCP operations fail with [mcp.ErrConnectionClosed]; closing does not
 // affect other sessions created with Config.Client.
+// Close cancels configured ElicitationHandler callbacks before waiting; those
+// callbacks must honor cancellation. Custom clients manage their own handlers.
 // When using [tool.FilterToolset], retain the original toolset to close it.
 //
 // Usage: create MCP ToolSet with mcptoolset.New() and provide it to the
@@ -93,14 +95,39 @@ func New(cfg Config) (tool.Toolset, error) {
 	if err != nil {
 		return nil, err
 	}
+	mcpClient := cfg.Client
+	var stopElicitation func()
+	if cfg.ElicitationHandler != nil {
+		if cfg.Client != nil {
+			return nil, fmt.Errorf("mcptoolset: ElicitationHandler cannot be combined with a custom Client; set it in the client's mcp.ClientOptions instead")
+		}
+		handler, stop := cancellableElicitationHandler(cfg.ElicitationHandler)
+		stopElicitation = stop
+		mcpClient = newDefaultClient(&mcp.ClientOptions{
+			ElicitationHandler: handler,
+			// The capability inferred from ElicitationHandler alone covers only
+			// form mode; URL mode must be declared explicitly. RootsV2 preserves
+			// the default roots capability, which setting Capabilities would
+			// otherwise disable. RootsV2 explicitly advertises support for
+			// notifications when the roots list changes.
+			Capabilities: &mcp.ClientCapabilities{
+				Elicitation: &mcp.ElicitationCapabilities{
+					Form: &mcp.FormElicitationCapabilities{},
+					URL:  &mcp.URLElicitationCapabilities{},
+				},
+				RootsV2: &mcp.RootCapabilities{ListChanged: true},
+			},
+		})
+	}
 	var client sessionClient
 	if cfg.Auth != nil {
-		client = newCredentialSessions(cfg.Client, transport, cfg.Auth)
+		client = newCredentialSessions(mcpClient, transport, cfg.Auth)
 	} else {
-		client = newConnectionRefresher(cfg.Client, transport)
+		client = newConnectionRefresher(mcpClient, transport)
 	}
 	return &set{
 		mcpClient:                   client,
+		stopElicitation:             stopElicitation,
 		toolNamePrefix:              cfg.ToolNamePrefix,
 		toolFilter:                  cfg.ToolFilter,
 		requireConfirmation:         cfg.RequireConfirmation,
@@ -484,6 +511,38 @@ type Config struct {
 	// a Human-in-the-Loop (HITL) confirmation request when a tool is invoked.
 	RequireConfirmation bool
 
+	// ElicitationHandler handles MCP elicitation requests. Setting it advertises
+	// support for both form and URL modes; use a custom Client to advertise
+	// only one mode. An omitted request mode means form mode.
+	//
+	// The handler must obtain the user's response and may return accept,
+	// decline, or cancel. In URL mode, accept means consent to the interaction,
+	// not that the out-of-band interaction has completed. Retry behavior depends
+	// on the negotiated MCP version and the server. This toolset does not handle
+	// URLElicitationRequiredError (-32042) as an elicitation request or wait for
+	// completion notifications; use a custom Client for notification handling.
+	//
+	// The handler must identify which server is requesting input, offer decline
+	// and cancel options, and let users review and modify form responses. Form
+	// mode must not collect secrets or credentials that grant access or authorize
+	// transactions. For URL mode, validate the URL, show the full URL and target
+	// host, and obtain explicit consent before opening it. Prefer HTTPS outside
+	// development. Do not prefetch the URL or expose its contents
+	// or user inputs to the client or model. Third-party authorization through
+	// URL mode is separate from MCP server authorization configured with Auth;
+	// third-party credentials must not pass through the MCP client.
+	//
+	// The handler may run concurrently and must honor context cancellation.
+	// Close cancels its context before closing MCP sessions. Depending on the
+	// negotiated protocol, canceling a tool call may not cancel the handler;
+	// bound any waits with an application timeout. Its context may belong to the
+	// connection and must not be used to identify the current invocation. Use
+	// Auth with distinct per-user credentials to isolate users' MCP sessions.
+	//
+	// It can only be set when Client is nil; for a custom Client, set the handler
+	// in mcp.ClientOptions instead. Custom clients manage their own handlers.
+	ElicitationHandler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
+
 	// RequireConfirmationProvider allows for dynamic determination of whether
 	// user confirmation is needed. This field is a function called at runtime to decide if
 	// a confirmation request should be sent. The function takes the toolName and tool's input parameters as arguments.
@@ -510,6 +569,7 @@ type sessionClient interface {
 
 type set struct {
 	mcpClient                   sessionClient
+	stopElicitation             func()
 	toolNamePrefix              string
 	toolFilter                  tool.Predicate
 	requireConfirmation         bool
@@ -518,6 +578,9 @@ type set struct {
 }
 
 func (s *set) Close() error {
+	if s.stopElicitation != nil {
+		s.stopElicitation()
+	}
 	return s.mcpClient.Close()
 }
 

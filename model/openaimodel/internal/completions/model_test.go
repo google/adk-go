@@ -16,6 +16,7 @@ package completions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,10 +26,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
 )
@@ -629,4 +632,67 @@ func newTestModel(t *testing.T, server *httptest.Server) model.LLM {
 		option.WithHTTPClient(server.Client()),
 	)
 	return New(&client, "gpt-4o-mini", model.Capabilities{AcceptsOutputSchemaAndTools: true})
+}
+
+// TestModel_GenerateContent_AppendsContinuationAfterModelTurn checks that a
+// request ending on a model turn goes out with a trailing user message, which
+// a LoopAgent's later iterations need, and that one ending on a user turn is
+// sent unchanged.
+func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
+	call := &genai.Content{Role: string(genai.RoleModel), Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup", Args: map[string]any{}}},
+	}}
+	tests := []struct {
+		name      string
+		contents  []*genai.Content
+		wantRoles []string
+	}{
+		{
+			name:      "ends on model text",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), genai.NewContentFromText("ok", genai.RoleModel)},
+			wantRoles: []string{"user", "assistant", "user"},
+		},
+		{
+			name:      "ends on function call",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call},
+			wantRoles: []string{"user", "assistant", "user"},
+		},
+		{
+			name:      "ends on user turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			wantRoles: []string{"user"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rig := newTestRig(t, serveJSON(`{"id":"c1","model":"gpt-4o-mini",
+				"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}]}`))
+			for _, err := range rig.model(t).GenerateContent(t.Context(), &model.LLMRequest{Contents: tt.contents}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() err = %v", err)
+				}
+			}
+			var sent struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content any    `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal([]byte(rig.requests[0]), &sent); err != nil {
+				t.Fatalf("decoding request body: %v", err)
+			}
+			var gotRoles []string
+			for _, m := range sent.Messages {
+				gotRoles = append(gotRoles, m.Role)
+			}
+			if diff := cmp.Diff(tt.wantRoles, gotRoles); diff != "" {
+				t.Fatalf("message roles (-want +got):\n%s", diff)
+			}
+			if len(tt.wantRoles) > 1 {
+				if got := sent.Messages[len(sent.Messages)-1].Content; got != converters.ContinuationPrompt {
+					t.Errorf("last message content = %v, want the continuation prompt", got)
+				}
+			}
+		})
+	}
 }

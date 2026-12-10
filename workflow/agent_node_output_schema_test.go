@@ -812,8 +812,8 @@ func TestAgentNode_OutputSchemaToolOptIn(t *testing.T) {
 					for _, part := range req.Config.SystemInstruction.Parts {
 						instruction.WriteString(part.Text)
 					}
-					if !withTools && strings.Contains(instruction.String(), "other tools") {
-						t.Error("no-tools opt-in must not claim other tools are available")
+					if got := strings.Contains(instruction.String(), "other tools"); got != withTools {
+						t.Errorf("instruction mentions other tools = %t, want %t", got, withTools)
 					}
 				}
 				if len(llm.reqs) != 1 {

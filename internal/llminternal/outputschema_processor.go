@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -39,9 +40,18 @@ const (
 		"calling the set_model_response tool with the required structured format."
 )
 
-// outputSchemaRequestProcessor adds the set_model_response tool to handle structured output.
+var errSetModelResponseFailed = errors.New("set_model_response failed to produce structured output")
+
+// outputSchemaRequestProcessor adds the set_model_response tool to handle
+// structured output in non-live runs. Live runs skip it because the Live API
+// accepts no response schema and has no single final turn to structure,
+// matching adk-python BaseLlmFlow._preprocess_async with live=True
+// (flows/llm_flows/base_llm_flow.py:441-446).
 func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
+		if isLivePreprocess(ctx, f) {
+			return
+		}
 		llmAgent := asLLMAgent(ctx.Agent())
 		if llmAgent == nil {
 			return
@@ -52,24 +62,28 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		if schema == nil || !needOutputSchemaProcessor(state) {
 			return
 		}
-		if state.Model.Capabilities().NoNativeOutputSchema && !strings.EqualFold(string(schema.Type), string(genai.TypeObject)) {
+		mustUseTool := state.Model.Capabilities().NoNativeOutputSchema
+		if mustUseTool && !strings.EqualFold(string(schema.Type), string(genai.TypeObject)) {
 			yield(nil, fmt.Errorf("set_model_response requires an object output schema for model %q; got type %q", state.Model.Name(), schema.Type))
 			return
 		}
 
-		// Capture the other tools before adding set_model_response itself.
-		// The no-tools case must not instruct the model to use nonexistent tools.
-		hasOtherTools := (req.Config != nil && len(req.Config.Tools) > 0) || len(req.Tools) > 0
+		// toolProcessor has already resolved the configured tools into f.Tools;
+		// preprocess packs them into the request after the request processors run.
+		hasOtherTools := len(f.Tools) > 0 || len(req.Tools) > 0 ||
+			(req.Config != nil && len(req.Config.Tools) > 0)
 
 		// Add the set_model_response tool to handle structured output
-		setResponseTool := &setModelResponseTool{schema: schema}
+		setResponseTool := &setModelResponseTool{schema: schema, failRunOnError: mustUseTool}
 		if err := toolutils.PackTool(req, setResponseTool); err != nil {
 			yield(nil, fmt.Errorf("failed to pack set_model_response tool: %w", err))
 			return
 		}
 
-		// Add instruction about using the set_model_response tool.
-		if hasOtherTools {
+		// Keep the existing combo-fallback prompt for models that can use
+		// a native schema on its own. The opt-in prompt for no resolved
+		// tools only requires the final call; later processors may add tools.
+		if !mustUseTool || hasOtherTools {
 			utils.AppendInstructions(req, instructionForProcessor)
 		} else {
 			utils.AppendInstructions(req, instructionForOnlyResponseTool)
@@ -137,7 +151,8 @@ func needOutputSchemaProcessor(state *State) bool {
 
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
-	schema *genai.Schema
+	schema         *genai.Schema
+	failRunOnError bool // Only for models that cannot accept a native output schema.
 }
 
 func (t *setModelResponseTool) Name() string {
