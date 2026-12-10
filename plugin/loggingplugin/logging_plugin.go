@@ -180,15 +180,11 @@ func (p *loggingPlugin) onEvent(ctx agent.InvocationContext, event *session.Even
 	var funcCalls []string
 	var funcResponses []string
 
-	if event.Content != nil {
-		for _, part := range event.Content.Parts {
-			if part.FunctionCall != nil {
-				funcCalls = append(funcCalls, part.FunctionCall.Name)
-			}
-			if part.FunctionResponse != nil {
-				funcResponses = append(funcResponses, part.FunctionResponse.Name)
-			}
-		}
+	for fc := range event.FunctionCalls() {
+		funcCalls = append(funcCalls, fc.Name)
+	}
+	for fr := range event.FunctionResponses() {
+		funcResponses = append(funcResponses, fr.Name)
 	}
 
 	if len(funcCalls) > 0 {
@@ -244,7 +240,9 @@ func (p *loggingPlugin) beforeModel(ctx agent.Context, req *model.LLMRequest) (*
 		// Assuming SystemInstruction is a Content object with parts
 		sysInstruction := ""
 		for _, part := range req.Config.SystemInstruction.Parts {
-			sysInstruction += part.Text
+			if part != nil {
+				sysInstruction += part.Text
+			}
 		}
 		if cut, ok := truncate(sysInstruction, 200); ok {
 			sysInstruction = cut + "..."
