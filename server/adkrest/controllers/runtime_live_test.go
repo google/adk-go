@@ -389,6 +389,66 @@ func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
 	dialLive(t, wsURL)
 }
 
+// TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent sends the panicking
+// message more than a keepalive after the agent's last event, when the write
+// deadline the event loop set has passed. The close frame must still go out.
+func TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent(t *testing.T) {
+	const keepalive = 200 * time.Millisecond
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		panic("predicate bug")
+	})
+	wsURL, exits := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: policy, LiveKeepaliveTimeout: keepalive},
+		func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			liveSession := newRecordingLiveSession()
+			return liveSession, func(yield func(*session.Event, error) bool) {
+				if !yield(session.NewEvent(t.Context(), "inv"), nil) {
+					return
+				}
+				<-liveSession.closed
+			}, nil
+		})
+	conn := dialLive(t, wsURL)
+
+	// Read on a goroutine for the whole test, so the client answers the
+	// server's pings while it waits and the keepalive does not drop it.
+	frames := make(chan error, 8)
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				frames <- err
+				return
+			}
+			frames <- nil
+		}
+	}()
+	select {
+	case err := <-frames:
+		if err != nil {
+			t.Fatalf("reading the agent's event: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent's event did not arrive")
+	}
+	time.Sleep(3 * keepalive)
+
+	if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+		Role:  genai.RoleUser,
+		Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://bucket/a.pdf", MIMEType: "application/pdf"}}},
+	}}); err != nil {
+		t.Fatalf("WriteJSON(file message) failed: %v", err)
+	}
+	select {
+	case err := <-frames:
+		var closeErr *websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseInternalServerErr {
+			t.Errorf("read after the panic = %v, want close %d", err, websocket.CloseInternalServerErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no close after the predicate panicked")
+	}
+	waitForHandlerExit(t, exits)
+}
+
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {
 	liveSession := newRecordingLiveSession()
 	conn, _ := dialRunLiveHandler(t, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {

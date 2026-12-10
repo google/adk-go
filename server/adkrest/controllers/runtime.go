@@ -737,6 +737,8 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 		// the reader has returned. A fixed reason, so the panic never reaches
 		// the caller.
 		<-readerDone
+		// The loop's last deadline may have passed while the agent was quiet.
+		_ = ws.SetWriteDeadline(time.Now().Add(time.Second))
 		sendClose(websocket.CloseInternalServerErr, "internal error")
 	default:
 	}
