@@ -15,18 +15,27 @@
 package openapitoolset
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
+
+	"github.com/getkin/kin-openapi/openapi3"
 )
+
+// decodeOp decodes a JSON operation object, failing the test on error.
+func decodeOp(t *testing.T, jsonOp string) *openapi3.Operation {
+	t.Helper()
+	var op openapi3.Operation
+	if err := json.Unmarshal([]byte(jsonOp), &op); err != nil {
+		t.Fatalf("decode operation: %v", err)
+	}
+	return &op
+}
 
 // parseOp decodes a JSON operation object and parses its parameters.
 func parseOp(t *testing.T, jsonOp string, preserveNames bool) []*apiParameter {
 	t.Helper()
-	v, err := decodeJSON([]byte(jsonOp))
-	if err != nil {
-		t.Fatalf("decode operation: %v", err)
-	}
-	params, _, err := parseOperation(v.(*object), preserveNames)
+	params, _, err := parseOperation(decodeOp(t, jsonOp), preserveNames)
 	if err != nil {
 		t.Fatalf("parseOperation: %v", err)
 	}
@@ -255,11 +264,11 @@ func TestRequiredSchemeName(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			v, err := decodeJSON([]byte(tc.json))
-			if err != nil {
+			var security openapi3.SecurityRequirements
+			if err := json.Unmarshal([]byte(tc.json), &security); err != nil {
 				t.Fatal(err)
 			}
-			if got := requiredSchemeName(v); got != tc.want {
+			if got := requiredSchemeName(security); got != tc.want {
 				t.Errorf("requiredSchemeName(%s) = %q, want %q", tc.json, got, tc.want)
 			}
 		})
@@ -268,11 +277,7 @@ func TestRequiredSchemeName(t *testing.T) {
 
 func TestParseOperationFalseSchemaError(t *testing.T) {
 	op := `{"operationId": "x", "parameters": [{"name": "p", "in": "query", "schema": false}]}`
-	v, err := decodeJSON([]byte(op))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := parseOperation(v.(*object), false); err == nil {
+	if _, _, err := parseOperation(decodeOp(t, op), false); err == nil {
 		t.Fatal("parseOperation succeeded, want error for a false schema")
 	}
 }

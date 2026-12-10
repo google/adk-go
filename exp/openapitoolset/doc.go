@@ -46,9 +46,14 @@
 //
 // Where this package differs from adk-python:
 //
-//   - JSON and YAML text are read by one parser, without a format argument.
-//     YAML is read as YAML 1.2, where adk-python's yaml.safe_load reads YAML
-//     1.1, in which an unquoted on, off, yes or no is a boolean.
+//   - The spec is read with kin-openapi
+//     ([github.com/getkin/kin-openapi/openapi3]), which takes JSON or YAML
+//     text without a format argument and resolves local $ref references. A
+//     reference that points at nothing is an error, where adk-python leaves it
+//     in place. A schema that refers back to one it is nested in is cut at the
+//     repeat and becomes the empty schema.
+//   - A security requirement that names several schemes uses the first in
+//     sorted order, where adk-python takes the first in the order of the spec.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted
 //     order, where a Python dict keeps the order it was built in.
 //   - The properties of a declaration's parameter schema are a Go map, so

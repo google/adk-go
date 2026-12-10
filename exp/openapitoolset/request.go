@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -66,9 +67,7 @@ func (t *RESTAPITool) prepareRequest(args map[string]any) (*preparedRequest, err
 
 	// Fill in required parameters that were not supplied but have a default.
 	filled := make(map[string]any, len(args))
-	for k, v := range args {
-		filled[k] = v
-	}
+	maps.Copy(filled, args)
 	for _, p := range t.params {
 		if _, ok := filled[p.pyName]; ok {
 			continue
@@ -476,7 +475,7 @@ func paramString(v any) string {
 // unreserved set is encoded (so "/" becomes %2F), while "." stays literal, so
 // "." and ".." segments are rejected first.
 func encodePathParam(name, value string) (string, error) {
-	for _, segment := range strings.Split(strings.ReplaceAll(value, `\`, "/"), "/") {
+	for segment := range strings.SplitSeq(strings.ReplaceAll(value, `\`, "/"), "/") {
 		if segment == "." || segment == ".." {
 			return "", &inputValidationError{fmt.Sprintf(
 				"Path parameter %q must not contain current-directory or parent-directory segments.", name)}
@@ -490,7 +489,7 @@ func encodePathParam(name, value string) (string, error) {
 func percentEncode(s string) string {
 	const upperhex = "0123456789ABCDEF"
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
 		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
 			c == '-' || c == '.' || c == '_' || c == '~' {

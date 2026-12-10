@@ -15,8 +15,11 @@
 package openapitoolset
 
 import (
-	"errors"
 	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/getkin/kin-openapi/openapi3"
 )
 
 // apiParameter is one argument of a REST API tool: adk-python's ApiParameter
@@ -87,7 +90,7 @@ type requestBodyInfo struct {
 // the request body is sent. It is adk-python's OperationParser
 // (openapi_spec_parser/operation_parser.py). The body info is nil when the
 // operation has no request body.
-func parseOperation(op *object, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
+func parseOperation(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
 	params, err := operationParameters(op, preserveNames)
 	if err != nil {
 		return nil, nil, err
@@ -103,55 +106,36 @@ func parseOperation(op *object, preserveNames bool) ([]*apiParameter, *requestBo
 
 var parameterLocations = map[string]bool{"query": true, "header": true, "path": true, "cookie": true}
 
-func operationParameters(op *object, preserveNames bool) ([]*apiParameter, error) {
-	raw := op.get("parameters")
-	if raw == nil {
-		return nil, nil
-	}
-	list, ok := raw.([]any)
-	if !ok {
-		return nil, errors.New("parameters must be a list")
-	}
+func operationParameters(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, error) {
 	var params []*apiParameter
-	for i, item := range list {
-		p, ok := item.(*object)
-		if !ok {
-			return nil, fmt.Errorf("parameter %d must be an object", i)
-		}
+	for i, ref := range op.Parameters {
 		// A reference left unresolved is skipped rather than rejected, as in
 		// adk-python: one dangling pointer must not take down every tool.
-		if _, isRef := p.get("$ref").(string); isRef {
+		if ref == nil || ref.Value == nil {
 			continue
 		}
-		name, ok := p.get("name").(string)
-		if !ok {
+		p := ref.Value
+		if p.Name == "" {
 			return nil, fmt.Errorf("parameter %d has no name", i)
 		}
-		in, _ := p.get("in").(string)
-		if !parameterLocations[in] {
-			return nil, fmt.Errorf("parameter %q has an unsupported location", name)
+		if !parameterLocations[p.In] {
+			return nil, fmt.Errorf("parameter %q has an unsupported location", p.Name)
 		}
-		s, err := schemaObject(p.get("schema"))
+		schema, err := schemaMap(p.Schema)
 		if err != nil {
-			return nil, fmt.Errorf("parameter %q: %w", name, err)
+			return nil, fmt.Errorf("parameter %q: %w", p.Name, err)
 		}
-		schema := plainSchema(s).(map[string]any)
 		if d, _ := schema["description"].(string); d == "" {
 			// adk-python writes the parameter's description into its schema,
 			// as "" when there is none.
-			description, _ := p.get("description").(string)
-			schema["description"] = description
+			schema["description"] = p.Description
 		}
 		// OpenAPI requires every path parameter, and the URL cannot be built
 		// without one, so it is required even when the spec leaves the flag out.
-		required := in == "path" || p.get("required") == true
-		param := newAPIParameter(name, in, schema, required, preserveNames)
-		if style, ok := p.get("style").(string); ok {
-			param.style = style
-		}
-		if explode, ok := p.get("explode").(bool); ok {
-			param.explode = &explode
-		}
+		required := p.In == "path" || p.Required
+		param := newAPIParameter(p.Name, p.In, schema, required, preserveNames)
+		param.style = p.Style
+		param.explode = p.Explode
 		params = append(params, param)
 	}
 	return params, nil
@@ -160,87 +144,72 @@ func operationParameters(op *object, preserveNames bool) ([]*apiParameter, error
 // requestBodyParameters returns the arguments for the first media type of
 // the request body, plus how it is sent: an object's properties, one argument
 // "array" for an array, and one argument for anything else.
-func requestBodyParameters(op *object, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
-	raw := op.get("requestBody")
-	if raw == nil {
+func requestBodyParameters(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
+	if op.RequestBody == nil {
 		return nil, nil, nil
 	}
-	body, ok := raw.(*object)
-	if !ok {
-		return nil, nil, errors.New("requestBody must be an object")
+	if op.RequestBody.Value == nil {
+		return nil, nil, fmt.Errorf("request body contains unresolved reference %q", op.RequestBody.Ref)
 	}
-	if ref, ok := body.get("$ref").(string); ok {
-		return nil, nil, fmt.Errorf("request body contains unresolved reference %q", ref)
-	}
-	content, _ := body.get("content").(*object)
-	if content == nil || content.len() == 0 {
+	content := op.RequestBody.Value.Content
+	if len(content) == 0 {
 		return nil, nil, nil
 	}
-	mediaType := content.keys[0]
-	media, ok := content.get(mediaType).(*object)
-	if !ok {
+	mediaType := orderedKeys(content, mediaTypeOrigin)[0]
+	media := content[mediaType]
+	if media == nil {
 		return nil, nil, fmt.Errorf("request body media type %q must be an object", mediaType)
 	}
-	schema, err := schemaObject(media.get("schema"))
+	schema, err := schemaMap(media.Schema)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request body media type %q: %w", mediaType, err)
 	}
 
-	switch typ, _ := schema.get("type").(string); typ {
+	switch typ, _ := schema["type"].(string); typ {
 	case "object":
 		info := &requestBodyInfo{mediaType: mediaType, object: true}
-		props, _ := schema.get("properties").(*object)
-		if props == nil {
+		props, _ := schema["properties"].(map[string]any)
+		if len(props) == 0 {
 			return nil, info, nil
 		}
 		required := map[string]bool{}
-		if list, ok := schema.get("required").([]any); ok {
+		if list, ok := schema["required"].([]any); ok {
 			for _, r := range list {
 				if s, ok := r.(string); ok {
 					required[s] = true
 				}
 			}
 		}
-		params := make([]*apiParameter, 0, props.len())
-		for _, name := range props.keys {
-			ps, err := schemaObject(props.get(name))
-			if err != nil {
-				return nil, nil, fmt.Errorf("request body property %q: %w", name, err)
+		// The properties are taken in the order of the spec, which the
+		// converted schema, a Go map, no longer holds.
+		var names []string
+		if s := media.Schema; s != nil && s.Value != nil && len(s.Value.Properties) == len(props) {
+			names = orderedKeys(s.Value.Properties, schemaRefOrigin)
+		} else {
+			names = slices.Sorted(maps.Keys(props))
+		}
+		params := make([]*apiParameter, 0, len(names))
+		for _, name := range names {
+			ps, _ := props[name].(map[string]any)
+			if ps == nil {
+				ps = map[string]any{}
 			}
-			params = append(params, newAPIParameter(name, "body", plainSchema(ps).(map[string]any), required[name], preserveNames))
+			params = append(params, newAPIParameter(name, "body", ps, required[name], preserveNames))
 		}
 		return params, info, nil
 	case "array":
 		info := &requestBodyInfo{mediaType: mediaType, object: false}
-		return []*apiParameter{newAPIParameter("array", "body", plainSchema(schema).(map[string]any), false, false)}, info, nil
+		return []*apiParameter{newAPIParameter("array", "body", schema, false, false)}, info, nil
 	}
 	// A body without a type, such as a oneOf, gets the name "body" rather
 	// than an empty one; a scalar keeps adk-python's empty name, which also
 	// ends up as "body".
 	name := ""
-	if truthy(schema.get("oneOf")) || truthy(schema.get("anyOf")) || truthy(schema.get("allOf")) || !truthy(schema.get("type")) {
+	if truthy(schema["oneOf"]) || truthy(schema["anyOf"]) || truthy(schema["allOf"]) || !truthy(schema["type"]) {
 		name = "body"
 	}
 	info := &requestBodyInfo{mediaType: mediaType, object: false}
-	return []*apiParameter{newAPIParameter(name, "body", plainSchema(schema).(map[string]any), false, false)}, info, nil
-}
-
-// schemaObject returns the schema an OpenAPI field holds. No schema and the
-// boolean schema true accept anything, so both are the empty schema; false
-// accepts nothing, which no argument can satisfy.
-func schemaObject(v any) (*object, error) {
-	switch v := v.(type) {
-	case nil:
-		return newObject(), nil
-	case bool:
-		if v {
-			return newObject(), nil
-		}
-		return nil, errors.New("uses an unsatisfiable false schema")
-	case *object:
-		return v, nil
-	}
-	return nil, fmt.Errorf("must be an OpenAPI schema, got %T", v)
+	return []*apiParameter{newAPIParameter(name, "body", schema, false, false)}, info, nil
 }
 
 // truthy reports whether v is true in Python's sense.
@@ -254,12 +223,8 @@ func truthy(v any) bool {
 		return v != ""
 	case []any:
 		return len(v) > 0
-	case *object:
-		return v.len() > 0
-	case int:
-		return v != 0
-	case int64:
-		return v != 0
+	case map[string]any:
+		return len(v) > 0
 	case float64:
 		return v != 0
 	}
@@ -313,15 +278,18 @@ func parametersSchema(operationID string, params []*apiParameter) map[string]any
 // OpenAPI way of making authentication optional; adk-python's
 // _required_scheme_name then attaches no scheme, so the tool does not stop to
 // ask for a credential.
-func requiredSchemeName(security any) string {
-	list, ok := security.([]any)
-	if !ok || len(list) == 0 {
+//
+// A requirement that names several schemes needs all of them. kin-openapi
+// holds a requirement as a Go map, so the first of them in sorted order is
+// used, where adk-python takes the first in the order of the spec.
+func requiredSchemeName(security openapi3.SecurityRequirements) string {
+	if len(security) == 0 {
 		return ""
 	}
-	for _, req := range list {
-		if o, ok := req.(*object); !ok || o.len() == 0 {
+	for _, req := range security {
+		if len(req) == 0 {
 			return ""
 		}
 	}
-	return list[0].(*object).keys[0]
+	return slices.Sorted(maps.Keys(security[0]))[0]
 }

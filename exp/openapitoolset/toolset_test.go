@@ -15,6 +15,7 @@
 package openapitoolset
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -55,11 +56,18 @@ func TestNewFromYAML(t *testing.T) {
 }
 
 func TestNewFromSpecMap(t *testing.T) {
-	v, err := decodeDocument(loadFixture(t))
+	doc, err := loadSpec(loadFixture(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	specMap := plainSchema(v).(map[string]any)
+	b, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var specMap map[string]any
+	if err := json.Unmarshal(b, &specMap); err != nil {
+		t.Fatal(err)
+	}
 	ts, err := New(Config{SpecMap: specMap})
 	if err != nil {
 		t.Fatal(err)

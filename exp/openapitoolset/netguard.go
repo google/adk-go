@@ -47,7 +47,7 @@ func (e *errBlockedHost) Error() string { return "Blocked host: " + e.host }
 // userAgent is the User-Agent a tool sends, naming ADK, its version and the
 // tool, as adk-python's RestApiTool does.
 func userAgent(toolName string) string {
-	return fmt.Sprintf("%s (tool: %s)", version.TrackingHeader(), toolName)
+	return fmt.Sprintf("%s (tool: %s)", version.TrackingHeader(nil), toolName)
 }
 
 // defaultHTTPClient returns the client used when the caller supplies none. When
@@ -152,8 +152,7 @@ func isBlockedHostname(host string) bool {
 // any other error is reduced to its cause, which carries the dialed address but
 // not the URL's query.
 func requestErrorMessage(err error) string {
-	var blocked *errBlockedHost
-	if errors.As(err, &blocked) {
+	if blocked, ok := errors.AsType[*errBlockedHost](err); ok {
 		return blocked.Error()
 	}
 	var netErr net.Error
@@ -164,8 +163,7 @@ func requestErrorMessage(err error) string {
 		return "Request timed out."
 	}
 	// Strip the *url.Error wrapper, whose Error() prints the full request URL.
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		return fmt.Sprintf("the request could not be completed: %v", urlErr.Err)
 	}
 	return fmt.Sprintf("the request could not be completed: %v", err)

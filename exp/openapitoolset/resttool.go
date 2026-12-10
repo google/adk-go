@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/getkin/kin-openapi/openapi3"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -108,15 +109,21 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	if cfg.Name == "" {
 		return nil, errors.New("openapitoolset: RESTAPIToolConfig.Name is required")
 	}
-	op, err := objectFromMap(cfg.Operation)
-	if err != nil {
-		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
+	op := &openapi3.Operation{}
+	if cfg.Operation != nil {
+		b, err := json.Marshal(cfg.Operation)
+		if err != nil {
+			return nil, fmt.Errorf("openapitoolset: operation: %w", err)
+		}
+		if err := json.Unmarshal(b, op); err != nil {
+			return nil, fmt.Errorf("openapitoolset: operation: %w", err)
+		}
 	}
 	params, body, err := parseOperation(op, false)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
 	}
-	operationID, _ := op.get("operationId").(string)
+	operationID := op.OperationID
 	t := newRESTAPITool(truncate(cfg.Name, maxToolNameLength), cfg.Description, cfg.Endpoint, operationID, params, body, cfg.AuthScheme)
 	t.authCredential = cfg.AuthCredential
 	t.client = cfg.HTTPClient
@@ -219,8 +226,7 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 
 	prepared, err := t.prepareRequest(args)
 	if err != nil {
-		var invalid *inputValidationError
-		if errors.As(err, &invalid) {
+		if invalid, ok := errors.AsType[*inputValidationError](err); ok {
 			return t.errorResponse(invalid.Error()), nil
 		}
 		return nil, fmt.Errorf("openapitoolset: build request for tool %q: %w", t.name, err)
@@ -229,8 +235,7 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 
 	if t.blockPrivate {
 		if err := checkURL(prepared.url); err != nil {
-			var invalid *inputValidationError
-			if errors.As(err, &invalid) {
+			if invalid, ok := errors.AsType[*inputValidationError](err); ok {
 				return t.errorResponse(invalid.Error()), nil
 			}
 			return nil, fmt.Errorf("openapitoolset: validate URL for tool %q: %w", t.name, err)

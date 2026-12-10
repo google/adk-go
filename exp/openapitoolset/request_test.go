@@ -23,8 +23,6 @@ import (
 	"testing"
 )
 
-func boolPtr(b bool) *bool { return &b }
-
 // testTool builds a tool directly from parts, for request-building tests that
 // need precise control over the parameters.
 func testTool(endpoint Endpoint, params []*apiParameter, body *requestBodyInfo) *RESTAPITool {
@@ -133,17 +131,17 @@ func TestPrepareRequestQueryStyleAndExplode(t *testing.T) {
 			url.Values{"status": {"open"}, "priority": {"P1"}},
 		},
 		{
-			"object form not exploded", "object", "form", boolPtr(false),
+			"object form not exploded", "object", "form", new(false),
 			map[string]any{"status": "open", "priority": nil, "active": true},
 			url.Values{"match": {"active,true,status,open"}},
 		}, // keys sorted (Go cannot keep spec order)
 		{
-			"object form empty", "object", "form", boolPtr(false),
+			"object form empty", "object", "form", new(false),
 			map[string]any{"priority": nil},
 			url.Values{},
 		},
 		{
-			"deep object", "object", "deepObject", boolPtr(true),
+			"deep object", "object", "deepObject", new(true),
 			map[string]any{"status": "open", "priority": "P1"},
 			url.Values{"match[status]": {"open"}, "match[priority]": {"P1"}},
 		},
@@ -153,22 +151,22 @@ func TestPrepareRequestQueryStyleAndExplode(t *testing.T) {
 			url.Values{"match": {"a", "b"}},
 		},
 		{
-			"array form not exploded", "array", "form", boolPtr(false),
+			"array form not exploded", "array", "form", new(false),
 			[]any{"a", nil, "b"},
 			url.Values{"match": {"a,b"}},
 		},
-		{"array all nil", "array", "form", boolPtr(false), []any{nil}, url.Values{}},
+		{"array all nil", "array", "form", new(false), []any{nil}, url.Values{}},
 		{
-			"array space delimited", "array", "spaceDelimited", boolPtr(false),
+			"array space delimited", "array", "spaceDelimited", new(false),
 			[]any{"a", "b"},
 			url.Values{"match": {"a b"}},
 		},
 		{
-			"array pipe delimited", "array", "pipeDelimited", boolPtr(false),
+			"array pipe delimited", "array", "pipeDelimited", new(false),
 			[]any{"a", "b"},
 			url.Values{"match": {"a|b"}},
 		},
-		{"string", "string", "form", boolPtr(false), "plain", url.Values{"match": {"plain"}}},
+		{"string", "string", "form", new(false), "plain", url.Values{"match": {"plain"}}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -405,8 +403,7 @@ func TestPrepareRequestPathParamRejectsDotSegments(t *testing.T) {
 		[]*apiParameter{{originalName: "user_id", pyName: "user_id", location: "path"}}, nil)
 	for _, value := range []string{".", "..", "../../admin/v1/tenants", "foo/../bar", `..\admin`, "./x"} {
 		_, err := tool.prepareRequest(map[string]any{"user_id": value})
-		var invalid *inputValidationError
-		if !errors.As(err, &invalid) {
+		if _, ok := errors.AsType[*inputValidationError](err); !ok {
 			t.Errorf("%q: error = %v, want inputValidationError", value, err)
 		}
 	}

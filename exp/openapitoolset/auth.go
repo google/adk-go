@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
 	"strings"
 
@@ -63,9 +64,7 @@ func (t *RESTAPITool) resolveAuth(ctx context.Context) (*resolvedAuth, bool, err
 	// x-goog-user-project, are always set. adk-python applies these in
 	// _prepare_request_params from the configured credential.
 	if cred.HTTP != nil {
-		for k, v := range cred.HTTP.AdditionalHeaders {
-			out.headers[k] = v
-		}
+		maps.Copy(out.headers, cred.HTTP.AdditionalHeaders)
 	}
 
 	switch {
@@ -109,15 +108,11 @@ func applyAuth(req *preparedRequest, ra *resolvedAuth) {
 	if ra == nil {
 		return
 	}
-	for k, v := range ra.headers {
-		req.headers[k] = v
-	}
+	maps.Copy(req.headers, ra.headers)
 	for k, v := range ra.query {
 		req.query.Set(k, v)
 	}
-	for k, v := range ra.cookies {
-		req.cookies[k] = v
-	}
+	maps.Copy(req.cookies, ra.cookies)
 }
 
 // credentialToParams places an API key or an HTTP basic/bearer credential on

@@ -15,9 +15,12 @@
 package openapitoolset
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+
+	"github.com/getkin/kin-openapi/openapi3"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
@@ -95,9 +98,10 @@ type Toolset struct {
 	filter tool.Predicate
 }
 
-// New parses the spec in cfg into one tool per operation. It fails when the
-// spec is not a JSON or YAML object, uses a reference to another document, or
-// has an operation that cannot be parsed.
+// New parses the spec in cfg into one tool per operation, reading it with
+// kin-openapi's [openapi3.Loader]. It fails when the spec is not an OpenAPI
+// document in JSON or YAML, uses a reference to another document or one that
+// points at nothing, or has an operation that cannot be parsed.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,
@@ -111,7 +115,8 @@ type Toolset struct {
 // body: the properties of an object body, one argument named "array" for an
 // array body, and one named "body" for any other. A name that clashes with an
 // earlier one gets a suffix _0, _1 and so on. Local $ref references are
-// resolved first, and schema types that JSON Schema does not have, such as
+// inlined, a schema that refers back to one it is nested in is cut there, and
+// schema types that JSON Schema does not have, such as
 // "Any", are dropped.
 //
 // The tools send their requests to the first server URL in the spec.
@@ -150,28 +155,32 @@ func New(cfg Config) (*Toolset, error) {
 	return &Toolset{tools: tools, listed: listed, filter: cfg.ToolFilter}, nil
 }
 
-func (cfg *Config) loadSpec() (*object, error) {
+func (cfg *Config) loadSpec() (*openapi3.T, error) {
+	var data []byte
 	switch {
 	case len(cfg.Spec) > 0 && len(cfg.SpecMap) > 0:
 		return nil, errors.New("openapitoolset: set only one of Config.Spec and Config.SpecMap")
 	case len(cfg.SpecMap) > 0:
-		spec, err := objectFromMap(cfg.SpecMap)
+		// encoding/json writes map keys in sorted order, which is the order
+		// the tools then come in.
+		b, err := json.Marshal(cfg.SpecMap)
 		if err != nil {
 			return nil, fmt.Errorf("openapitoolset: Config.SpecMap: %w", err)
 		}
-		return spec, nil
+		data = b
 	case len(cfg.Spec) > 0:
-		v, err := decodeDocument(cfg.Spec)
-		if err != nil {
-			return nil, fmt.Errorf("openapitoolset: Config.Spec: %w", err)
-		}
-		spec, ok := v.(*object)
-		if !ok {
-			return nil, errors.New("openapitoolset: the OpenAPI spec must be an object")
-		}
-		return spec, nil
+		data = cfg.Spec
+	default:
+		return nil, errors.New("openapitoolset: set Config.Spec or Config.SpecMap")
 	}
-	return nil, errors.New("openapitoolset: set Config.Spec or Config.SpecMap")
+	doc, err := loadSpec(data)
+	if err != nil {
+		if len(cfg.SpecMap) > 0 {
+			return nil, fmt.Errorf("openapitoolset: Config.SpecMap: %w", err)
+		}
+		return nil, fmt.Errorf("openapitoolset: Config.Spec: %w", err)
+	}
+	return doc, nil
 }
 
 // disambiguateToolNames renames, in place, each tool whose name an earlier

@@ -17,20 +17,18 @@ package openapitoolset
 import (
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
-// parse decodes a JSON spec and parses it, failing the test on error.
+// parse loads a JSON spec and parses it, failing the test on error.
 func parse(t *testing.T, jsonSpec string) []*parsedOperation {
 	t.Helper()
-	v, err := decodeJSON([]byte(jsonSpec))
+	doc, err := loadSpec([]byte(jsonSpec))
 	if err != nil {
-		t.Fatalf("decode spec: %v", err)
+		t.Fatalf("loadSpec: %v", err)
 	}
-	spec, ok := v.(*object)
-	if !ok {
-		t.Fatalf("spec decoded to %T, want object", v)
-	}
-	ops, err := parseSpec(spec, false)
+	ops, err := parseSpec(doc, false)
 	if err != nil {
 		t.Fatalf("parseSpec: %v", err)
 	}
@@ -327,12 +325,8 @@ func TestParseExternalRefError(t *testing.T) {
   "info": {"title": "x", "version": "1"},
   "paths": {"/external": {"get": {"parameters": [{"name": "a", "in": "query", "schema": {"$ref": "external_file.json#/x"}}], "responses": {"200": {"description": "ok"}}}}}
 }`
-	v, err := decodeJSON([]byte(spec))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := parseSpec(v.(*object), false); err == nil {
-		t.Fatal("parseSpec succeeded, want error for external reference")
+	if _, err := loadSpec([]byte(spec)); err == nil {
+		t.Fatal("loadSpec succeeded, want error for external reference")
 	} else if !strings.Contains(err.Error(), "external") {
 		t.Errorf("error = %v, want it to mention external references", err)
 	}
@@ -537,108 +531,179 @@ func TestParseSpecNestedInvalidTypes(t *testing.T) {
 	}
 }
 
-func TestSanitizeSchemaTypes(t *testing.T) {
+func TestSanitizeType(t *testing.T) {
 	tests := []struct {
 		name string
-		in   string
-		// check receives the sanitized schema under paths./x.get.
-		check func(t *testing.T, typ any, ok bool)
+		in   any
+		// want is the type left, or nil when it is dropped.
+		want any
 	}{
-		{
-			name: "drops invalid",
-			in:   `{"type": "Any"}`,
-			check: func(t *testing.T, _ any, ok bool) {
-				if ok {
-					t.Error("type kept; want dropped")
-				}
-			},
-		},
-		{
-			name: "keeps valid",
-			in:   `{"type": "string"}`,
-			check: func(t *testing.T, typ any, ok bool) {
-				if !ok || typ != "string" {
-					t.Errorf("type = %v, %v; want string", typ, ok)
-				}
-			},
-		},
-		{
-			name: "filters list",
-			in:   `{"type": ["string", "Any", "null", "Unknown"]}`,
-			check: func(t *testing.T, typ any, ok bool) {
-				list, _ := typ.([]any)
-				if !ok || len(list) != 2 || list[0] != "string" || list[1] != "null" {
-					t.Errorf("type = %v; want [string null]", typ)
-				}
-			},
-		},
-		{
-			name: "drops all-invalid list",
-			in:   `{"type": ["Any", "Unknown"]}`,
-			check: func(t *testing.T, _ any, ok bool) {
-				if ok {
-					t.Error("type kept; want dropped")
-				}
-			},
-		},
+		{"drops invalid", "Any", nil},
+		{"keeps valid", "string", "string"},
+		{"lowercases", "Integer", "integer"},
+		{"filters list", []any{"string", "Any", "null", "Unknown"}, []any{"string", "null"}},
+		{"dedupes list", []any{"string", "String"}, []any{"string"}},
+		{"drops all-invalid list", []any{"Any", "Unknown"}, nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			v, err := decodeJSON([]byte(`{"schema": ` + tc.in + `}`))
-			if err != nil {
-				t.Fatal(err)
+			m := map[string]any{"type": tc.in}
+			sanitizeType(m)
+			got, ok := m["type"]
+			if tc.want == nil {
+				if ok {
+					t.Errorf("type = %v; want dropped", got)
+				}
+				return
 			}
-			root := v.(*object)
-			sanitizeSchemaTypes(root, false)
-			schema := root.get("schema").(*object)
-			typ, ok := schema.lookup("type")
-			tc.check(t, typ, ok)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("type mismatch (-want +got):\n%s", diff)
+			}
 		})
 	}
 }
 
-func TestSanitizeSchemaTypesLeavesSecuritySchemes(t *testing.T) {
-	// A securitySchemes entry is not below a schema/schemas key, so its
-	// apiKey "type" must survive; a sibling schema's invalid type is dropped.
-	v, err := decodeJSON([]byte(`{
+func TestParseSpecKeepsSecuritySchemeType(t *testing.T) {
+	// A security scheme's type is not a schema type, so its apiKey survives
+	// while an invalid schema type next to it is dropped.
+	spec := `{
+  "openapi": "3.1.0",
+  "info": {"title": "API", "version": "1.0.0"},
+  "security": [{"api_key": []}],
   "components": {
     "schemas": {"InvalidSchema": {"type": "Any"}},
     "securitySchemes": {"api_key": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}
-  }
-}`))
-	if err != nil {
-		t.Fatal(err)
+  },
+  "paths": {"/test": {"get": {
+    "operationId": "testGet",
+    "parameters": [{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/InvalidSchema"}}],
+    "responses": {"200": {"description": "ok"}}
+  }}}
+}`
+	op := parse(t, spec)[0]
+	if op.authScheme == nil || op.authScheme.Type != "apiKey" {
+		t.Errorf("authScheme = %+v, want type apiKey", op.authScheme)
 	}
-	root := v.(*object)
-	sanitizeSchemaTypes(root, false)
-	components := root.get("components").(*object)
-	invalid := components.get("schemas").(*object).get("InvalidSchema").(*object)
-	if _, ok := invalid.lookup("type"); ok {
-		t.Error("InvalidSchema kept its type; want dropped")
-	}
-	apiKey := components.get("securitySchemes").(*object).get("api_key").(*object)
-	if apiKey.get("type") != "apiKey" {
-		t.Errorf("securityScheme type = %v, want apiKey", apiKey.get("type"))
+	if typ, ok := op.params[0].schema["type"]; ok {
+		t.Errorf("parameter schema type = %v, want dropped", typ)
 	}
 }
 
-func TestSanitizeSchemaTypesKeepsPropertyNamedType(t *testing.T) {
+func TestParseSpecKeepsPropertyNamedType(t *testing.T) {
 	// A property literally named "type" (common in calendar-style specs) must
 	// not be treated as a type keyword.
-	v, err := decodeJSON([]byte(`{
-  "schema": {"type": "object", "properties": {"type": {"type": "string"}}}
-}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	root := v.(*object)
-	sanitizeSchemaTypes(root, false)
-	props := root.get("schema").(*object).get("properties").(*object)
-	typeProp, ok := props.lookup("type")
+	spec := `{
+  "openapi": "3.1.0",
+  "info": {"title": "API", "version": "1.0.0"},
+  "paths": {"/test": {"get": {
+    "operationId": "testGet",
+    "parameters": [{"name": "p", "in": "query", "schema": {"type": "object", "properties": {"type": {"type": "string"}}}}],
+    "responses": {"200": {"description": "ok"}}
+  }}}
+}`
+	op := parse(t, spec)[0]
+	props, _ := op.params[0].schema["properties"].(map[string]any)
+	typeProp, ok := props["type"].(map[string]any)
 	if !ok {
-		t.Fatal("property named type was dropped")
+		t.Fatalf("properties = %v, want a property named type", op.params[0].schema["properties"])
 	}
-	if typeProp.(*object).get("type") != "string" {
+	if typeProp["type"] != "string" {
 		t.Errorf("type property schema = %v, want type string", typeProp)
+	}
+}
+
+func TestParseSpecKeepsSpecOrder(t *testing.T) {
+	// kin-openapi holds paths, media types and properties in Go maps; the
+	// tools and their body arguments still come in the order of the text.
+	spec := `
+openapi: 3.0.0
+info: {title: Order, version: "1"}
+paths:
+  /zeta:
+    post:
+      operationId: zetaOp
+      requestBody:
+        content:
+          text/plain: {schema: {type: string}}
+          application/json:
+            schema:
+              type: object
+              properties:
+                second: {type: string}
+                first: {type: string}
+      responses: {"200": {description: ok}}
+  /alpha:
+    get:
+      operationId: alphaOp
+      responses: {"200": {description: ok}}
+`
+	ops := parse(t, spec)
+	var names []string
+	for _, op := range ops {
+		names = append(names, op.name)
+	}
+	if diff := cmp.Diff([]string{"zeta_op", "alpha_op"}, names); diff != "" {
+		t.Errorf("operation order mismatch (-want +got):\n%s", diff)
+	}
+	if ops[0].body == nil || ops[0].body.mediaType != "text/plain" {
+		t.Errorf("body = %+v, want the first media type, text/plain", ops[0].body)
+	}
+}
+
+func TestParseSpecKeepsBodyPropertyOrder(t *testing.T) {
+	spec := `{
+  "openapi": "3.0.0",
+  "info": {"title": "Order", "version": "1"},
+  "paths": {"/x": {"post": {
+    "operationId": "x",
+    "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
+      "zulu": {"type": "string"}, "alpha": {"type": "string"}, "mike": {"$ref": "#/components/schemas/M"}
+    }}}}},
+    "responses": {"200": {"description": "ok"}}
+  }}},
+  "components": {"schemas": {"M": {"type": "integer"}}}
+}`
+	var names []string
+	for _, p := range parse(t, spec)[0].params {
+		names = append(names, p.originalName)
+	}
+	if diff := cmp.Diff([]string{"zulu", "alpha", "mike"}, names); diff != "" {
+		t.Errorf("body argument order mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestParseSpecMissingRefError(t *testing.T) {
+	spec := `{
+  "openapi": "3.1.0",
+  "info": {"title": "x", "version": "1"},
+  "paths": {"/x": {"get": {"parameters": [{"name": "a", "in": "query", "schema": {"$ref": "#/components/schemas/Missing"}}], "responses": {"200": {"description": "ok"}}}}}
+}`
+	if _, err := loadSpec([]byte(spec)); err == nil {
+		t.Fatal("loadSpec succeeded, want error for a reference that points at nothing")
+	}
+}
+
+func TestParseSpecCircularReferenceIsCut(t *testing.T) {
+	spec := `{
+  "openapi": "3.1.0",
+  "info": {"title": "Circular", "version": "1.0.0"},
+  "paths": {"/c": {"get": {
+    "operationId": "getCircular",
+    "parameters": [{"name": "a", "in": "query", "schema": {"$ref": "#/components/schemas/A"}}],
+    "responses": {"200": {"description": "ok"}}
+  }}},
+  "components": {"schemas": {
+    "A": {"type": "object", "properties": {"b": {"$ref": "#/components/schemas/B"}}},
+    "B": {"type": "object", "properties": {"a": {"$ref": "#/components/schemas/A"}}}
+  }}
+}`
+	schema := parse(t, spec)[0].params[0].schema
+	b := schema["properties"].(map[string]any)["b"].(map[string]any)
+	if b["type"] != "object" {
+		t.Errorf("b = %v, want the inlined object schema", b)
+	}
+	a := b["properties"].(map[string]any)["a"].(map[string]any)
+	if len(a) != 0 {
+		t.Errorf("a = %v, want the empty schema where the cycle repeats", a)
 	}
 }
