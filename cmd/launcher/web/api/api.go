@@ -311,6 +311,7 @@ func (a *apiLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 		MaxPayloadSize:  config.MaxPayloadSize,
 		SSEWriteTimeout: a.config.sseWriteTimeout,
 		PluginConfig:    config.PluginConfig,
+		FileURIPolicy:   config.FileURIPolicy,
 		BindHost:        config.BindHost,
 		// Everything allowed so far: the web UI origin appended above, the
 		// operator's -allow_origins entries, and whatever the sublaunchers set
