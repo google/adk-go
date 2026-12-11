@@ -17,6 +17,7 @@ package method
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -71,6 +72,12 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 		log.Print(err.Error())
 		return err
 	}
+	// The Python Agent Engine template substitutes "default-user-id" when
+	// request_json names no user. This handler never did and rejects it
+	// instead, so that no request runs without naming its user.
+	if err := requireUserID(runReq.UserID); err != nil {
+		return err
+	}
 	if err := s.ensureBackendSession(ctx, runReq, requestedSessionID); err != nil {
 		err = fmt.Errorf("s.ensureBackendSession() failed: %w", err)
 		log.Print(err.Error())
@@ -90,7 +97,6 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 	// from this moment on we must not return error. Instead, it should be handled by using helper.EmitJSONError
 
 	for event, err := range events {
-		log.Printf("Processing event: %+v err: %+v\n", event, err)
 		if err != nil {
 			log.Printf("error in events: %v\n", err)
 			e := helper.EmitJSONError(rw, err)
@@ -103,15 +109,16 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 		if event == nil {
 			continue
 		}
-		if event.LLMResponse.Content == nil {
-			continue
-		}
 
 		err = helper.EmitJSON(rw, models.StreamingAgentRunWithEventsResponse{
 			Events:    []*session.Event{event},
 			SessionID: runReq.SessionID,
 		})
 		if err != nil {
+			if errors.Is(err, helper.ErrEventEncoding) {
+				// An error frame would end iteration in Agent Engine clients.
+				continue
+			}
 			e := fmt.Errorf("helper.EmitJSON() failed: %w", err)
 			log.Print(e.Error())
 			e = helper.EmitJSONError(rw, e)

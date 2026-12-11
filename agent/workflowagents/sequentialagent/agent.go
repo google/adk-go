@@ -25,6 +25,7 @@ import (
 	agentinternal "google.golang.org/adk/internal/agent"
 	icontext "google.golang.org/adk/internal/context"
 	"google.golang.org/adk/internal/llminternal"
+	"google.golang.org/adk/internal/utils"
 	"google.golang.org/adk/session"
 	"google.golang.org/adk/tool/functiontool"
 )
@@ -94,7 +95,7 @@ type liveRunner interface {
 func (a *sequentialAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		for _, subAgent := range ctx.Agent().SubAgents() {
-			for event, err := range subAgent.Run(ctx) {
+			for event, err := range subAgent.Run(utils.PassErrRelay(ctx, subAgent)) {
 				// A failed sub-agent ends the sequence, as in adk-python: later
 				// sub-agents would run without the output they depend on.
 				if !yield(event, err) || err != nil {
@@ -113,30 +114,42 @@ type sequentialLiveSession struct {
 
 func (s *sequentialLiveSession) Send(req agent.LiveRequest) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	closed, activeSess := s.closed, s.activeSess
+	s.mu.Unlock()
+	if closed {
 		return fmt.Errorf("session is closed")
 	}
-	if s.activeSess == nil {
+	if activeSess == nil {
 		return fmt.Errorf("no active sub-agent live session")
 	}
-	return s.activeSess.Send(req)
+	return activeSess.Send(req)
 }
 
 func (s *sequentialLiveSession) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	if s.activeSess != nil {
-		return s.activeSess.Close()
+	activeSess := s.activeSess
+	s.mu.Unlock()
+	if activeSess != nil {
+		return activeSess.Close()
 	}
 	return nil
 }
 
-func (s *sequentialLiveSession) setActiveSession(sess agent.LiveSession) {
+func (s *sequentialLiveSession) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *sequentialLiveSession) setActiveSession(sess agent.LiveSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	s.activeSess = sess
+	return true
 }
 
 func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
@@ -207,6 +220,9 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
 		for _, subAgent := range subAgents {
+			if seqSess.isClosed() {
+				return
+			}
 			liveAgent, ok := subAgent.(liveRunner)
 			if !ok {
 				if !yield(nil, fmt.Errorf("sub-agent %s does not support Live Run", subAgent.Name())) {
@@ -233,15 +249,15 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 				return
 			}
 
-			seqSess.setActiveSession(subSess)
-
-			for ev, err := range innerIter {
-				// A failed sub-agent ends the sequence, as in Run.
-				if !yield(ev, err) || err != nil {
-					if err := subSess.Close(); err != nil {
-						log.Printf("error closing sub-session: %v\n", err)
+			if seqSess.setActiveSession(subSess) {
+				for ev, err := range innerIter {
+					// A failed sub-agent ends the sequence, as in Run.
+					if !yield(ev, err) || err != nil {
+						if err := subSess.Close(); err != nil {
+							log.Printf("error closing sub-session: %v\n", err)
+						}
+						return
 					}
-					return
 				}
 			}
 			if err := subSess.Close(); err != nil {

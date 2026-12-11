@@ -78,7 +78,7 @@ func (t *preloadMemoryTool) ProcessRequest(ctx agent.ToolContext, req *model.LLM
 	}
 	var queryParts []string
 	for _, part := range userContent.Parts {
-		if part == nil || part.Text == "" {
+		if part == nil || part.Text == "" || part.Thought {
 			continue
 		}
 		queryParts = append(queryParts, part.Text)

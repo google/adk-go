@@ -16,7 +16,19 @@ package telemetry
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -28,6 +40,8 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2/google"
+
+	internal "google.golang.org/adk/internal/telemetry"
 )
 
 const (
@@ -221,6 +235,60 @@ func TestTelemetryCustomLoggerProvider(t *testing.T) {
 	if len(unusedLogExporter.records) != 0 {
 		t.Fatalf("got %d logs, want 0", len(unusedLogExporter.records))
 	}
+}
+
+func TestNewErrorLeavesNothingRunning(t *testing.T) {
+	// The named exporter rejects a certificate for a plain HTTP endpoint; those
+	// built before it succeed.
+	testCases := []struct {
+		name string
+		env  string
+	}{
+		{name: "log exporter fails", env: "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318")
+			t.Setenv(tc.env, writeTestCertificate(t))
+			before := batchProcessorGoroutines()
+
+			if _, err := New(t.Context()); err == nil {
+				t.Fatal("New() succeeded, want the exporter's error")
+			}
+			// Give an orphaned processor's goroutine time to start.
+			time.Sleep(100 * time.Millisecond)
+			if got := batchProcessorGoroutines(); got > before {
+				t.Errorf("got %d batch processor goroutines after a failed New, want at most %d", got, before)
+			}
+		})
+	}
+}
+
+// batchProcessorGoroutines counts the running goroutines of span and log
+// batch processors.
+func batchProcessorGoroutines() int {
+	buf := make([]byte, 1<<20)
+	stacks := string(buf[:runtime.Stack(buf, true)])
+	return strings.Count(stacks, "trace.(*batchSpanProcessor).processQueue") + strings.Count(stacks, "log.(*BatchProcessor).process.func")
+}
+
+// writeTestCertificate writes a self-signed PEM certificate and returns its path.
+func writeTestCertificate(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("failed to generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("failed to create certificate: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "cert.pem")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("failed to write certificate: %v", err)
+	}
+	return path
 }
 
 func extractResourceAttributes(res *resource.Resource) (projectID, serviceName, serviceVersion string) {
@@ -583,16 +651,104 @@ func TestConfigureExporters(t *testing.T) {
 			if err != nil {
 				t.Fatalf("configure() unexpected error: %v", err)
 			}
-			spanProcessors, logProcessors, err := configureExporters(ctx, cfg)
-			if err != nil {
-				t.Fatalf("configureExporters() unexpected error: %v", err)
+			shutdownBuilt(t, cfg)
+			if len(cfg.spanProcessors) != tc.wantSpanProcessors {
+				t.Errorf("got %d span processors, want %d", len(cfg.spanProcessors), tc.wantSpanProcessors)
 			}
-			if len(spanProcessors) != tc.wantSpanProcessors {
-				t.Errorf("got %d span processors, want %d", len(spanProcessors), tc.wantSpanProcessors)
-			}
-			if len(logProcessors) != tc.wantLogProcessors {
-				t.Errorf("got %d log processors, want %d", len(logProcessors), tc.wantLogProcessors)
+			if len(cfg.logProcessors) != tc.wantLogProcessors {
+				t.Errorf("got %d log processors, want %d", len(cfg.logProcessors), tc.wantLogProcessors)
 			}
 		})
 	}
+}
+
+// TestToolContentCaptureWithoutSetGlobalOtelProviders checks that the capture
+// setting reaches execute_tool spans in apps that register a TracerProvider
+// themselves and never call [Providers.SetGlobalOtelProviders]. Each case runs
+// in its own process, because the environment default is read once and ADK's
+// tracer follows only the first TracerProvider registered globally.
+func TestToolContentCaptureWithoutSetGlobalOtelProviders(t *testing.T) {
+	const (
+		caseEnv    = "ADK_TELEMETRY_TEST_CAPTURE_CASE"
+		captureEnv = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+		captured   = `{"city":"Paris"}`
+		elided     = "{}"
+	)
+	tests := map[string]struct {
+		env string
+		// callNew is false for an app that builds its TracerProvider without New.
+		callNew bool
+		opts    []Option
+		want    string
+	}{
+		"env on, own provider":         {env: "true", want: captured},
+		"env unset, own provider":      {want: elided},
+		"env on, New":                  {env: "true", callNew: true, want: captured},
+		"option on, New":               {callNew: true, opts: []Option{WithGenAICaptureMessageContent(true)}, want: captured},
+		"option off beats env on, New": {env: "true", callNew: true, opts: []Option{WithGenAICaptureMessageContent(false)}, want: elided},
+	}
+
+	if name := os.Getenv(caseEnv); name != "" {
+		tc := tests[name]
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+		if tc.callNew {
+			if _, err := New(t.Context(), append(tc.opts, WithTracerProvider(tp))...); err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+		}
+		otel.SetTracerProvider(tp)
+
+		_, span := internal.StartExecuteToolSpan(t.Context(), internal.StartExecuteToolSpanParams{
+			ToolName: "weather",
+			Args:     map[string]any{"city": "Paris"},
+		})
+		span.End()
+
+		spans := exporter.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("got %d spans, want 1", len(spans))
+		}
+		var got string
+		for _, kv := range spans[0].Attributes {
+			if kv.Key == "gcp.vertex.agent.tool_call_args" {
+				got = kv.Value.AsString()
+			}
+		}
+		if got != tc.want {
+			t.Errorf("gcp.vertex.agent.tool_call_args = %q, want %q", got, tc.want)
+		}
+		return
+	}
+
+	run := "-test.run=^" + t.Name() + "$"
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], run)
+			cmd.Env = append(os.Environ(), caseEnv+"="+name, captureEnv+"="+tc.env)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("case failed in child process: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+// shutdownBuilt stops the goroutines of the processors the test built but
+// never registered with a provider.
+func shutdownBuilt(t *testing.T, cfg *config) {
+	t.Helper()
+	t.Cleanup(func() {
+		ctx := context.WithoutCancel(t.Context())
+		for _, p := range cfg.spanProcessors {
+			if err := p.Shutdown(ctx); err != nil {
+				t.Errorf("span processor Shutdown() failed: %v", err)
+			}
+		}
+		for _, p := range cfg.logProcessors {
+			if err := p.Shutdown(ctx); err != nil {
+				t.Errorf("log processor Shutdown() failed: %v", err)
+			}
+		}
+	})
 }

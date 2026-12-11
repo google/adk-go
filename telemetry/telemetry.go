@@ -120,5 +120,8 @@ func New(ctx context.Context, opts ...Option) (*Providers, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Applied here as well as in SetGlobalOtelProviders, so the setting also
+	// holds when the providers are registered manually.
+	internal.SetGenAICaptureMessageContent(cfg.genAICaptureMessageContent)
 	return newInternal(cfg)
 }

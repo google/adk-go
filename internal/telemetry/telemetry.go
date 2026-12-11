@@ -39,6 +39,9 @@ const (
 
 	executeToolName = "execute_tool"
 	mergeToolName   = "(merged tools)"
+
+	// emptyToolContent replaces tool arguments and results when content capture is off.
+	emptyToolContent = "{}"
 )
 
 var (
@@ -153,11 +156,16 @@ type StartExecuteToolSpanParams struct {
 // StartExecuteToolSpan starts a new semconv execute_tool span.
 func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
 	toolName := params.ToolName
-	spanCtx, span := tracer.Start(ctx, fmt.Sprintf("execute_tool %s", toolName), trace.WithAttributes(
+	// Tool arguments can carry credentials, so they follow the content-capture
+	// opt-in. The placeholder keeps the key the web UI reads, as adk-python does.
+	args := emptyToolContent
+	if getGenAICaptureMessageContent() {
+		args = safeSerialize(params.Args)
+	}
+	return tracer.Start(ctx, fmt.Sprintf("execute_tool %s", toolName), trace.WithAttributes(
 		semconv.GenAIOperationNameExecuteTool,
 		semconv.GenAIToolName(toolName),
-		gcpVertexAgentToolCallArgsName.String(safeSerialize(params.Args))))
-	return spanCtx, span
+		gcpVertexAgentToolCallArgsName.String(args)))
 }
 
 type TraceToolResultParams struct {
@@ -176,8 +184,12 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 		semconv.GenAIToolDescriptionKey.String(params.Description),
 	}
 
+	capture := getGenAICaptureMessageContent()
 	toolCallID := "<not specified>"
-	toolResponse := "<not specified>"
+	toolResponse := emptyToolContent
+	if capture {
+		toolResponse = "<not specified>"
+	}
 
 	if params.ResponseEvent != nil {
 		attributes = append(attributes, gcpVertexAgentEventID.String(params.ResponseEvent.ID))
@@ -190,7 +202,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 					if functionResponse.ID != "" {
 						toolCallID = functionResponse.ID
 					}
-					if functionResponse.Response != nil {
+					if capture && functionResponse.Response != nil {
 						toolResponse = safeSerialize(functionResponse.Response)
 					}
 				}
@@ -254,8 +266,12 @@ func TraceMergedToolCallsResult(span trace.Span, fnResponseEvent *session.Event,
 		semconv.GenAIToolNameKey.String(mergeToolName),
 		semconv.GenAIToolDescriptionKey.String(mergeToolName),
 		gcpVertexAgentToolCallArgsName.String("N/A"),
-		gcpVertexAgentToolResponseName.String(safeSerialize(fnResponseEvent)),
 	}
+	toolResponse := emptyToolContent
+	if getGenAICaptureMessageContent() {
+		toolResponse = safeSerialize(fnResponseEvent)
+	}
+	attributes = append(attributes, gcpVertexAgentToolResponseName.String(toolResponse))
 	if fnResponseEvent != nil {
 		attributes = append(attributes, gcpVertexAgentEventID.String(fnResponseEvent.ID))
 	}

@@ -19,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"strings"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/adk/internal/cli/util"
 	"google.golang.org/adk/runner"
 	"google.golang.org/adk/server/adka2a/v2"
+	"google.golang.org/adk/server/fileuri"
 )
 
 // compatAPIPath is a suffix used to build an A2A invocation URL for 0.3
@@ -41,6 +43,9 @@ const apiPath = "/a2a/v1/invoke"
 // a2aConfig contains parameters for launching ADK A2A server
 type a2aConfig struct {
 	agentURL string // user-provided url which will be used in the agent card to specify url for invoking A2A
+	// fileURIPrefixes is a comma-separated list of the file URI prefixes the
+	// server admits; empty keeps the default policy.
+	fileURIPrefixes string
 }
 
 type a2aLauncher struct {
@@ -55,6 +60,9 @@ func NewLauncher() web.Sublauncher {
 	fs := flag.NewFlagSet("a2a", flag.ContinueOnError)
 
 	fs.StringVar(&config.agentURL, "a2a_agent_url", "http://localhost:8080", "A2A host URL as advertised in the public agent card. It is used by A2A clients as a connection endpoint.")
+	fs.StringVar(&config.fileURIPrefixes, "a2a_file_uri_prefixes", "", "Comma-separated file URI prefixes, such as 'gs://my-bucket/shared/', whose files A2A callers may have the model read. "+
+		"Each ends in '/'. Any caller can name any file under a prefix, so list only locations every caller may read. "+
+		"When empty, file parts with a URI reach the model as a placeholder text, unless ADK_ALLOW_ALL_FILE_URIS=true. See fileuri.Policy.")
 
 	return &a2aLauncher{
 		config: config,
@@ -83,6 +91,11 @@ func (a *a2aLauncher) Parse(args []string) ([]string, error) {
 
 // SetupSubrouters implements the web.Sublauncher interface. It adds A2A paths to the main router.
 func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Config) error {
+	fileURIPolicy, err := parseFileURIPrefixes(a.config.fileURIPrefixes)
+	if err != nil {
+		return err
+	}
+
 	publicCompatURL, err := url.JoinPath(a.config.agentURL, compatAPIPath)
 	if err != nil {
 		return err
@@ -128,6 +141,7 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 			ArtifactService: config.ArtifactService,
 			PluginConfig:    config.PluginConfig,
 		},
+		FileURIPolicy: fileURIPolicy,
 	})
 	reqHandler := a2asrv.NewHandler(executor, config.A2AOptions...)
 
@@ -135,6 +149,25 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 	router.Handle(compatAPIPath, a2av0.NewJSONRPCHandler(reqHandler))
 
 	return nil
+}
+
+// parseFileURIPrefixes turns the -a2a_file_uri_prefixes value into a policy,
+// or nil (the default policy) when the value is empty or only spaces. An
+// empty entry is an error, also in a value that is only commas, and the
+// position an error names is the entry's position in the flag value.
+func parseFileURIPrefixes(flagValue string) (*fileuri.Policy, error) {
+	if strings.TrimSpace(flagValue) == "" {
+		return nil, nil
+	}
+	prefixes := strings.Split(flagValue, ",")
+	for i, prefix := range prefixes {
+		prefixes[i] = strings.TrimSpace(prefix)
+	}
+	policy, err := fileuri.AllowPrefixes(prefixes...)
+	if err != nil {
+		return nil, fmt.Errorf("-a2a_file_uri_prefixes: %w", err)
+	}
+	return policy, nil
 }
 
 // SimpleDescription implements web.Sublauncher
