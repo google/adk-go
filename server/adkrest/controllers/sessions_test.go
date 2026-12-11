@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -1643,4 +1644,90 @@ func TestUpdateSessionEchoedRedactedCredentials(t *testing.T) {
 			t.Errorf("__session_metadata__ mismatch (-want +got):\n%s", diff)
 		}
 	})
+}
+
+// TestCreateSessionIgnoresSharedStateKeys pins that a create request's state
+// seeds only the new session's own state. "app:" state is read by every user
+// of the app and "user:" state by every session that user owns, so a client
+// writing either through a session it may create would reach sessions it may
+// not.
+func TestCreateSessionIgnoresSharedStateKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state map[string]any
+		// wantState is the new session's state as a read returns it.
+		wantState map[string]any
+	}{
+		{
+			name:      "app-scoped key is ignored",
+			state:     map[string]any{"app:prompt": "injected", "theme": "dark"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+		},
+		{
+			name:      "user-scoped key is ignored",
+			state:     map[string]any{"user:locale": "fr"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+		},
+		{
+			name:      "new shared key is not created",
+			state:     map[string]any{"app:brandnew": "x", "user:brandnew": "y"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+		},
+		{
+			// The web UI imports a session by posting an exported session's
+			// whole state, which a read merged shared state into.
+			name:      "an imported session's echoed shared state",
+			state:     map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+		},
+		{
+			name:      "session keys are seeded",
+			state:     map[string]any{"theme": "dark", "__session_metadata__": map[string]any{"displayName": "n"}},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark", "__session_metadata__": map[string]any{"displayName": "n"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := session.InMemoryService()
+			// The app's own shared state, written server-side.
+			if _, err := service.Create(t.Context(), &session.CreateRequest{
+				AppName: "app", UserID: "user",
+				State: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+			}); err != nil {
+				t.Fatalf("Create() failed: %v", err)
+			}
+			controller := controllers.NewSessionsAPIController(service)
+
+			body, err := json.Marshal(map[string]any{"state": tt.state})
+			if err != nil {
+				t.Fatalf("Marshal() failed: %v", err)
+			}
+			ctx := authn.WithCaller(t.Context(), &authn.Caller{UserID: "user"})
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			request = mux.SetURLVars(request, map[string]string{"app_name": "app", "user_id": "user", "session_id": "new"})
+			recorder := httptest.NewRecorder()
+			controller.CreateSessionHandler(recorder, request)
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body: %s", recorder.Code, http.StatusOK, recorder.Body.String())
+			}
+			var created models.Session
+			if err := json.NewDecoder(recorder.Body).Decode(&created); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if diff := cmp.Diff(tt.wantState, map[string]any(created.State)); diff != "" {
+				t.Errorf("created session state mismatch (-want +got):\n%s", diff)
+			}
+
+			// What another session of the same user reads, where a write to
+			// shared state would show.
+			other, err := service.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "user"})
+			if err != nil {
+				t.Fatalf("Create() failed: %v", err)
+			}
+			got := maps.Collect(other.Session.State().All())
+			if diff := cmp.Diff(map[string]any{"app:prompt": "set-by-app", "user:locale": "en"}, got); diff != "" {
+				t.Errorf("another session's state mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

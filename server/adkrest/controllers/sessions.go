@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -69,6 +70,9 @@ func (c *SessionsAPIController) WithFileURIPolicy(policy *fileuri.Policy) {
 }
 
 // CreateSessionHandler is an HTTP handler for the create session API.
+//
+// The request's state seeds the new session's own state. "app:" and "user:"
+// keys in it are ignored: they would write state that other sessions read.
 func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req *http.Request) {
 	params := mux.Vars(req)
 	sessionID, err := models.SessionIDFromHTTPParameters(params)
@@ -124,6 +128,19 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 	for _, event := range events {
 		event.Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
 	}
+	// A client may seed the new session's own state, but not state that
+	// other sessions read. See isSharedStateKey.
+	//
+	// Such keys are dropped rather than refused, as UpdateSessionHandler
+	// refuses them, because the web UI imports a session by posting an
+	// exported session's whole state, and a read merges app- and user-scoped
+	// state into it. A create has no stored session to tell that echo from a
+	// write, and dropping the keys leaves the shared state as stored, which
+	// the new session reads anyway. adk-python writes these keys as sent;
+	// adk-js refuses them with 400, which breaks that import.
+	maps.DeleteFunc(createSessionRequest.State, func(key string, _ any) bool {
+		return isSharedStateKey(key)
+	})
 	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest.State, events)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -370,7 +387,7 @@ func (c *SessionsAPIController) UpdateSessionHandler(rw http.ResponseWriter, req
 	// What the client echoes back is not a write, so drop that first. See
 	// dropEchoedKeys.
 	stateDelta := dropEchoedKeys(updateRequest.StateDelta, storedSession.Session.State())
-	if scoped := scopedStateKeys(stateDelta); len(scoped) > 0 {
+	if scoped := keysMatching(stateDelta, isScopedStateKey); len(scoped) > 0 {
 		http.Error(rw, fmt.Sprintf(
 			"stateDelta may only contain session-scoped keys; remove %v (the %q, %q and %q prefixes write outside this session)",
 			scoped, session.KeyPrefixApp, session.KeyPrefixUser, session.KeyPrefixTemp),
@@ -454,43 +471,52 @@ func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req 
 	EncodeJSONResponse(sessions, http.StatusOK, rw)
 }
 
-// scopedStateKeys returns the keys of delta that are not session-scoped, in a
-// stable order. See [SessionsAPIController.UpdateSessionHandler].
-func scopedStateKeys(delta map[string]any) []string {
-	var scoped []string
+// keysMatching returns the keys of delta for which match reports true, in a
+// stable order.
+func keysMatching(delta map[string]any, match func(key string) bool) []string {
+	var keys []string
 	for key := range delta {
-		if isScopedStateKey(key) {
-			scoped = append(scoped, key)
+		if match(key) {
+			keys = append(keys, key)
 		}
 	}
-	slices.Sort(scoped)
-	return scoped
+	slices.Sort(keys)
+	return keys
+}
+
+// isSharedStateKey reports whether key writes state that other sessions read:
+// "app:" into state shared by every user of the app, "user:" into state shared
+// by every session that user owns.
+func isSharedStateKey(key string) bool {
+	return strings.HasPrefix(key, session.KeyPrefixApp) ||
+		strings.HasPrefix(key, session.KeyPrefixUser)
 }
 
 // isScopedStateKey reports whether key writes outside the session that names
-// it: "app:" into state shared by every user of the app, "user:" into state
-// shared by every session that user owns, "temp:" into per-invocation state.
+// it: into shared state (see isSharedStateKey), or "temp:" into per-invocation
+// state.
 func isScopedStateKey(key string) bool {
-	return strings.HasPrefix(key, session.KeyPrefixApp) ||
-		strings.HasPrefix(key, session.KeyPrefixUser) ||
-		strings.HasPrefix(key, session.KeyPrefixTemp)
+	return isSharedStateKey(key) || strings.HasPrefix(key, session.KeyPrefixTemp)
 }
 
 // dropEchoedKeys returns delta without the keys a client sent back as a read
 // returned them: scoped keys, and keys whose value a read returns with
 // credential secrets stripped.
 //
-// The web UI's session list renames a session by posting back the whole state
-// map it read, with one metadata key changed. A read merges app- and
-// user-scoped state in and strips credential secrets, so that payload carries
-// scoped keys the user never touched and credentials without their secrets.
-// Refusing the scoped keys breaks rename for every agent that uses scoped
-// state, and writing the redacted credentials back overwrites the stored
-// secrets.
+// The web UI posts back the whole state map it read, with one key changed: its
+// session list does so to rename a session through UpdateSessionHandler, and
+// its "Update state" dialog as the next run's state delta. A read merges app-
+// and user-scoped state in and strips credential secrets, so that payload
+// carries scoped keys the user never touched and credentials without their
+// secrets. Refusing the scoped keys breaks both for every agent that uses
+// scoped state, and writing the redacted credentials back overwrites the
+// stored secrets.
 //
 // Dropping such a key leaves the session as it stands. A scoped key carrying a
-// different value is still a write outside this session, and is still
-// refused. Every other key is written as submitted, changed or not.
+// different value is still a write outside this session, and the caller
+// decides what to do with it. Every other key is written as submitted, changed
+// or not. A nil stored state, as for a session that does not exist yet, drops
+// nothing.
 func dropEchoedKeys(delta map[string]any, stored session.ReadonlyState) map[string]any {
 	read := models.RedactedState(stored)
 	kept := make(map[string]any, len(delta))
