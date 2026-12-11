@@ -115,7 +115,8 @@ func (r *Runner) runNode(
 	// Deferring makes it unconditional.
 	//
 	// On an early exit the error cannot be yielded, because yield must not be
-	// called once it has returned false, so it is logged instead.
+	// called once it has returned false, so it is logged instead. Either way a
+	// failure is reported to on_run_error (notifyCompactionError).
 	// invocationCtx is declared above.
 
 	compacted := false
@@ -124,7 +125,9 @@ func (r *Runner) runNode(
 			return nil
 		}
 		compacted = true
-		return r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+		err := r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+		r.notifyCompactionError(invocationCtx, err)
+		return err
 	}
 	defer func() {
 		if err := compactOnce(); err != nil {

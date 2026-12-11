@@ -140,7 +140,10 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 // runs after_run only when run_error is None.
 //
 // When runErr or any AfterRunCallback's error is non-nil, every plugin's
-// OnRunErrorCallback is notified, in registration order, with them joined.
+// OnRunErrorCallback is notified (see RunOnRunErrorCallback) with whichever is
+// set: since AfterRunCallbacks run only when runErr is nil, never both. A
+// failed run's error is passed as is, so a plugin can match it by identity
+// against the error OnAgentErrorCallback received.
 //
 // It returns only the AfterRunCallback errors, joined and each naming its
 // plugin: runErr has already reached the caller.
@@ -158,14 +161,24 @@ func (pm *PluginManager) RunAfterRunCallback(ictx agent.InvocationContext, runEr
 		}
 	}
 	afterRunErr := errors.Join(errs...)
-	if notifyErr := errors.Join(runErr, afterRunErr); notifyErr != nil {
-		for _, plugin := range pm.plugins {
-			if callback := plugin.OnRunErrorCallback(); callback != nil {
-				callback(ictx, notifyErr)
-			}
-		}
+	if runErr != nil {
+		pm.RunOnRunErrorCallback(ictx, runErr)
+	} else if afterRunErr != nil {
+		pm.RunOnRunErrorCallback(ictx, afterRunErr)
 	}
 	return afterRunErr
+}
+
+// RunOnRunErrorCallback notifies every plugin's OnRunErrorCallback, in
+// registration order, that err ended a run. It is notification-only: err still
+// reaches the caller. The runner calls it directly for an error raised after
+// RunAfterRunCallback, such as a post-invocation compaction failure.
+func (pm *PluginManager) RunOnRunErrorCallback(ictx agent.InvocationContext, err error) {
+	for _, plugin := range pm.plugins {
+		if callback := plugin.OnRunErrorCallback(); callback != nil {
+			callback(ictx, err)
+		}
+	}
 }
 
 // RunOnEventCallback runs the OnEventCallback for all plugins.

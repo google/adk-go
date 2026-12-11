@@ -210,6 +210,15 @@ func TestPluginManager_RunAfterRunCallback(t *testing.T) {
 			if afterRuns != wantAfterRuns {
 				t.Errorf("AfterRunCallback calls = %d, want %d", afterRuns, wantAfterRuns)
 			}
+			// A failed run's error reaches OnRunErrorCallback as is, so a plugin
+			// can match it by identity.
+			if tt.runErr != nil {
+				for i, n := range notified {
+					if len(n) == 1 && n[0] != tt.runErr {
+						t.Errorf("plugin %d OnRunErrorCallback error = %#v, want the run error itself", i, n[0])
+					}
+				}
+			}
 			if (got == nil) != (tt.wantReturned == nil) {
 				t.Fatalf("RunAfterRunCallback() = %v, want error: %v", got, tt.wantReturned != nil)
 			}

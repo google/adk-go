@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 )
 
 // runErrorRecorder records a plugin's run lifecycle callbacks: how often
@@ -515,4 +516,60 @@ func TestRunner_AfterRunCallbackError_EarlyBreak(t *testing.T) {
 	// The error cannot be yielded after the caller stopped, but it still
 	// reaches on_run_error.
 	rec.checkRunErrors(t, afterRunErr)
+}
+
+// A post-invocation compaction failure is a run error after_run cannot see: it
+// is reported to on_run_error once every after_run has run, on the drained
+// path (where the caller also receives it) and on an early exit (where it is
+// only logged). The agent path and the LlmAgent (node) path both report it.
+func TestRunner_CompactionFailureNotifiesOnRunError(t *testing.T) {
+	for _, kind := range []string{"custom", "llm"} {
+		for _, stop := range []bool{false, true} {
+			name := kind + "/drained"
+			if stop {
+				name = kind + "/early break"
+			}
+			t.Run(name, func(t *testing.T) {
+				var a agent.Agent
+				if kind == "llm" {
+					a = must(llmagent.New(llmagent.Config{Name: "assistant", Model: &scriptedModel{replyFmt: "reply %d"}}))
+				} else {
+					a = must(agent.New(agent.Config{
+						Name: "assistant",
+						Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+							return func(yield func(*session.Event, error) bool) {
+								ev := session.NewEvent(ctx, ctx.InvocationID())
+								ev.Author = "assistant"
+								ev.Content = genai.NewContentFromText("reply", genai.RoleModel)
+								yield(ev, nil)
+							}
+						},
+					}))
+				}
+				rec := &runErrorRecorder{}
+				r, err := New(Config{
+					AppName: "test", Agent: a, SessionService: session.InMemoryService(), AutoCreateSession: true,
+					Compaction:   &compaction.Config{CompactionInterval: 1, Summarizer: failingSummarizer{}},
+					PluginConfig: PluginConfig{Plugins: []*plugin.Plugin{rec.plugin(t, plugin.Config{})}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gotErr error
+				for _, err := range r.Run(t.Context(), "user", "session", genai.NewContentFromText("hello", genai.RoleUser), agent.RunConfig{}) {
+					if err != nil {
+						gotErr = err
+					}
+					if stop {
+						break
+					}
+				}
+				if !stop && !errors.Is(gotErr, compaction.ErrCompaction) {
+					t.Errorf("Run error = %v, want an ErrCompaction", gotErr)
+				}
+				rec.checkAfterRun(t, nil)
+				rec.checkRunErrors(t, compaction.ErrCompaction)
+			})
+		}
+	}
 }

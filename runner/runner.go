@@ -795,9 +795,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// happen. Deferring makes it unconditional.
 		//
 		// On an early exit the error cannot be yielded, because yield must not
-		// be called once it has returned false, so it is logged instead.
-		// invocationCtx is declared above, next to the run-error hook that also
-		// reads it.
+		// be called once it has returned false, so it is logged instead. Either
+		// way a failure is reported to on_run_error (notifyCompactionError).
+		// invocationCtx is declared above.
 
 		compacted := false
 		compactOnce := func() error {
@@ -805,7 +805,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				return nil
 			}
 			compacted = true
-			return r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+			err := r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+			r.notifyCompactionError(invocationCtx, err)
+			return err
 		}
 		defer func() {
 			if err := compactOnce(); err != nil {
@@ -1012,6 +1014,19 @@ func pluginRunError(ctx context.Context, runErr error) error {
 		return nil
 	}
 	return runErr
+}
+
+// notifyCompactionError reports a post-invocation compaction failure to every
+// plugin's on_run_error callback. Compaction runs after after_run, so the
+// failure is a run error after_run cannot see, matching adk-python, whose
+// _run_invocation_lifecycle reports it through _notify_run_error. A failure
+// caused by the caller canceling ctx is not reported, as for any other run
+// error.
+func (r *Runner) notifyCompactionError(ictx agent.InvocationContext, err error) {
+	if err == nil || ictx == nil || r.pluginManager == nil || isCallerCancellation(ictx, err) {
+		return
+	}
+	r.pluginManager.RunOnRunErrorCallback(ictx, err)
 }
 
 // recordCallbackError records an error returned by plugin callbacks that

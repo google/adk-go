@@ -255,17 +255,21 @@ type AfterRunCallback func(agent.InvocationContext) error
 // OnEventCallback or session append failure, are not reported to it.
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error) error
 
-// OnRunErrorCallback is invoked when a run failed or an AfterRunCallback
-// returned an error. It fires at most once per run, at the end of the run,
-// with err set to the run's first error or, on a run that did not fail, to the
-// AfterRunCallback errors, each naming its plugin, joined by errors.Join; use
-// errors.Is or errors.As to look for a specific one. On a failed run no
-// AfterRunCallback is invoked, so this is the place to clean up per-run state
-// then. On a run that did not fail it is invoked after every AfterRunCallback,
-// so a plugin may see both when another plugin's AfterRunCallback fails. A run
-// ended by the caller canceling its context, or by its deadline passing, is not
-// a failure. Errors that occur after AfterRunCallback, such as a
-// post-invocation compaction failure, do not invoke it.
+// OnRunErrorCallback is invoked when a run failed, an AfterRunCallback
+// returned an error, or post-invocation compaction failed. It fires at most
+// once per run, at the end of the run, with err set to:
+//   - on a failed run, the run's first error itself: the same value
+//     OnAgentErrorCallback received when the error escaped an agent;
+//   - when AfterRunCallbacks failed, their errors, each naming its plugin,
+//     joined by errors.Join (use errors.Is or errors.As to look for one);
+//   - when compaction failed, the compaction error.
+//
+// On a failed run no AfterRunCallback is invoked, so this is the place to clean
+// up per-run state then. The other two cases follow a run that did not fail,
+// after every AfterRunCallback, so a plugin then sees both callbacks.
+// Compaction is skipped when an AfterRunCallback fails, so those two are never
+// both reported. A run ended by the caller canceling its context, or by its
+// deadline passing, is not a failure.
 //
 // It is notification-only: callbacks are called in registration order and the
 // errors still reach the caller. Callbacks may be invoked concurrently by
