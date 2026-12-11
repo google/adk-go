@@ -80,18 +80,18 @@ func (n *WorkflowNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Even
 				continue
 			}
 
-			// Capture the output only from terminal nodes. childEventOutput
-			// matches the scheduler: Event.Output, or model text when
-			// MessageAsOutput is set.
+			// Capture the output only from terminal nodes, and only one a
+			// terminal node emitted itself: a dynamic child's output is
+			// not its ancestor's, and a detached child emits it after the
+			// ancestor completed. childEventOutput matches the scheduler:
+			// Event.Output, or model text when MessageAsOutput is set.
 			if out, ok := childEventOutput(ev); ok && ev.NodeInfo != nil {
-				for name := range strings.SplitSeq(ev.NodeInfo.Path, "/") {
-					if idx := strings.IndexByte(name, '@'); idx >= 0 {
-						name = name[:idx]
-					}
-					if terminals[name] {
-						terminalOutputs[name] = out
-						break
-					}
+				name := graphHistoryEvent(ev, n.subWorkflow.Name()).NodeInfo.Path
+				if idx := strings.LastIndexByte(name, '@'); idx >= 0 {
+					name = name[:idx]
+				}
+				if terminals[name] {
+					terminalOutputs[name] = out
 				}
 			} else if out, delegated := completedDelegatedOutput(ev); delegated {
 				owner := ownEventNodeName(graphHistoryEvent(ev, n.subWorkflow.Name()), nodesByName)

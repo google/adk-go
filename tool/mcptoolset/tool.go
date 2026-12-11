@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -412,4 +413,10 @@ func isTextMediaType(mediaType string) bool {
 var (
 	_ toolinternal.FunctionTool     = (*mcpTool)(nil)
 	_ toolinternal.RequestProcessor = (*mcpTool)(nil)
+	_ tooltype.Reporter             = (*mcpTool)(nil)
 )
+
+// GenAIToolType reports the tool's semantic convention type.
+func (*mcpTool) GenAIToolType() tooltype.Type {
+	return tooltype.Extension
+}

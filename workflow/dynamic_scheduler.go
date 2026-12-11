@@ -15,6 +15,7 @@
 package workflow
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -54,6 +55,19 @@ type dynamicSubScheduler struct {
 	inflightByPath map[string]*inflightRun
 	delegation     outputDelegation
 	failedPaths    map[string]struct{}
+
+	// returned is set once the body that owns this scheduler has
+	// returned or panicked, and failed when it did not return
+	// successfully. Children of a successful body still running then,
+	// or started later, are detached. A failed body's children are not:
+	// its node fails or is retried, and its context, which they run
+	// under, is canceled.
+	returned bool
+	failed   bool
+
+	// enclosing is the scheduler of the dynamic node activation this
+	// one runs within as a RunNode child, or nil. Set at construction.
+	enclosing *dynamicSubScheduler
 }
 
 // runResult is one child run's outcome, shared by every caller that
@@ -160,14 +174,17 @@ func (d *outputDelegation) output() (any, bool) {
 
 func newDynamicSubScheduler(parent agent.Context, parentPath string, emitUp func(*session.Event) error) agent.DynamicSubScheduler {
 	ancestors := []string{}
+	var enclosing *dynamicSubScheduler
 	if parent != nil {
 		ancestors = parent.OutputForAncestors()
+		enclosing, _ = parent.SubScheduler().(*dynamicSubScheduler)
 	}
 	s := &dynamicSubScheduler{
 		parentPath:         parentPath,
 		parentCtx:          parent,
 		emitUp:             emitUp,
 		outputForAncestors: ancestors,
+		enclosing:          enclosing,
 		runCountByChild:    map[string]int{},
 		resultByPath:       map[string]any{},
 		inflightByPath:     map[string]*inflightRun{},
@@ -336,6 +353,15 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		s.commitDelegation(childPath, res.out)
 		return res.out, nil
 	}
+	registered, err := s.startChild()
+	if err != nil {
+		res := runResult{err: &NodeRunError{
+			ChildName: name, ChildPath: childPath, RunID: runID,
+			Cause: fmt.Errorf("%w: %w", ErrNodeFailed, err),
+		}}
+		s.finishRun(childPath, res, false, failureInventory{})
+		return nil, res.err
+	}
 	childCtx, inventoryRecorder := withFailureInventory(childCtx, child)
 	// This caller leads: hand the outcome to every waiter, on every exit
 	// path, so overlapping callers never start a second run. completed is
@@ -345,6 +371,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 	// child had emitted before it stopped.
 	var completed bool
 	var inventory failureInventory
+	var longRunning bool // the child emitted a long-running call
 	defer func() {
 		res := runResult{out: out, err: err}
 		if err == nil && !completed {
@@ -362,9 +389,10 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			ev.NodeInfo = &session.NodeInfo{Path: childPath}
 			ev.CustomMetadata = map[string]any{workflowNodeOutcomeKey: workflowNodeFailureOutcome}
 			recordFailedChildPaths(ev.CustomMetadata, inventory)
-			failureRecorded = s.emitUp(ev) == nil
+			failureRecorded = s.forward(ev) == nil
 		}
 		s.finishRun(childPath, res, failureRecorded, inventory)
+		s.endChild(registered, childPath, res.err, longRunning)
 	}()
 
 	var (
@@ -410,6 +438,9 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		}
 		if ev.RequestedInput != nil {
 			interrupted = true
+		}
+		if len(ev.LongRunningToolIDs) > 0 {
+			longRunning = true
 		}
 		// Track LongRunningToolIDs vs FunctionResponses for
 		// WithRaiseOnWait. The check runs unconditionally so this
@@ -477,7 +508,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 				ev.NodeInfo.OutputFor = outputFor
 			}
 		}
-		if emitErr := s.emitUp(ev); emitErr != nil {
+		if emitErr := s.forward(ev); emitErr != nil {
 			rawErr = emitErr
 			return nil, &NodeRunError{
 				ChildName: name, ChildPath: childPath, RunID: runID,
@@ -518,6 +549,101 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 	s.commitDelegation(childPath, out) // no-op unless this child claimed the delegation
 	completed = true
 	return out, nil
+}
+
+// bodyReturned records that the body owning s has returned, or
+// panicked, and whether it failed. After a successful body, children
+// still running, and any started later, are detached: the workflow
+// waits for them and hears their outcome.
+func (s *dynamicSubScheduler) bodyReturned(failed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.returned = true
+	s.failed = failed
+}
+
+// startChild registers a child run that is starting with the
+// workflow's detachedRuns, so the workflow cannot finish while it runs,
+// and reports whether it did. Outside a workflow nothing is registered.
+// It refuses, with the reason, a run that must not start: one whose
+// parent activation's context has ended, as that attempt or one it runs
+// within failed, or its node finished, and one started after the body
+// returned once no workflow can take its events.
+func (s *dynamicSubScheduler) startChild() (registered bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.parentCtx.Err(); err != nil {
+		return false, err
+	}
+	registered = detachedRunsFrom(s.parentCtx).register()
+	if !registered && s.returned {
+		return false, errDetachedUndeliverable
+	}
+	return registered, nil
+}
+
+// succeeded reports whether the body owning s, and the body of every
+// dynamic node activation it runs within, has returned successfully.
+func (s *dynamicSubScheduler) succeeded() bool {
+	for ; s != nil; s = s.enclosing {
+		s.mu.Lock()
+		ok := s.returned && !s.failed
+		s.mu.Unlock()
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// forward passes an event of a child run up to the parent. Once the
+// parent body has returned, the parent's iterator is ending and its
+// emit refuses the event; the event of a detached child then goes to
+// the workflow's detachedRuns instead, which yields it while the
+// workflow runs. A failed body's children never get here: the node
+// cancels their context as it returns, so emit refuses their events
+// with that, and startChild refuses to start one after.
+func (s *dynamicSubScheduler) forward(ev *session.Event) error {
+	err := s.emitUp(ev)
+	if !errors.Is(err, errEmitAfterReturn) {
+		return err
+	}
+	return detachedRunsFrom(s.parentCtx).send(s.parentCtx, ev, s.parentCtx.Branch())
+}
+
+// endChild reports to the workflow that a registered child run
+// finished with err. Every registered run reports, so the workflow,
+// which may be waiting on its queue for this run, always wakes. Only a
+// run detached by then reports its outcome; one that was not reports
+// none, as its outcome went to the body, or the body failed and its
+// node's failure is what counts. Nor does a run whose parent
+// activation was canceled, whatever it returned: like a canceled
+// asyncio task, which adk-python skips, it did not finish, and whoever
+// canceled it reports the reason, if there is one. Nor one whose
+// parent activation's deadline passed before this body and every body
+// it runs within had returned successfully: the deadline ended an
+// attempt still running, whose node reports the failure or retries
+// past it. A deadline that passes after they all succeeded is the
+// run's own failure. A detached run that emitted a long-running call is
+// reported as interrupted even if it returned cleanly or without
+// output: adk-python counts every long-running tool ID a child emits
+// as an interrupt (NodeRunner._track_event_in_context), and nobody can
+// resume a detached child.
+func (s *dynamicSubScheduler) endChild(registered bool, childPath string, err error, longRunning bool) {
+	if !registered {
+		return
+	}
+	s.mu.Lock()
+	detached := s.returned && !s.failed
+	s.mu.Unlock()
+	ctxErr := s.parentCtx.Err()
+	switch {
+	case !detached, errors.Is(ctxErr, context.Canceled), ctxErr != nil && !s.succeeded():
+		err = nil
+	case longRunning && (err == nil || errors.Is(err, ErrNodeWaitingForOutput)):
+		err = ErrNodeInterrupted
+	}
+	detachedRunsFrom(s.parentCtx).finish(childPath, err)
 }
 
 // pause reports that a child did not finish this turn so the parent must

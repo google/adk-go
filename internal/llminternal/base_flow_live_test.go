@@ -15,7 +15,9 @@
 package llminternal
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"iter"
@@ -36,7 +38,9 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
+	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -51,6 +55,8 @@ type fakeLiveModel struct {
 }
 
 func (m *fakeLiveModel) Name() string { return "test-live-model" }
+
+func (*fakeLiveModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *fakeLiveModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {}
@@ -1374,5 +1380,892 @@ func TestRunLiveKeepsResumptionHandleOutOfCallerConfig(t *testing.T) {
 	}
 	if callerConfig.Handle != "" {
 		t.Errorf("caller's SessionResumption.Handle = %q, want it left empty", callerConfig.Handle)
+	}
+}
+
+func newLiveBlobInvocationContext(t *testing.T, saveLiveBlob bool, arts agent.Artifacts, branch string) (agent.InvocationContext, context.CancelFunc) {
+	t.Helper()
+	testAgent, err := agent.New(agent.Config{Name: "test_agent"})
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+	sessSvc := session.InMemoryService()
+	created, err := sessSvc.Create(t.Context(), &session.CreateRequest{
+		AppName:   "app1",
+		UserID:    "user1",
+		SessionID: "sess1",
+	})
+	if err != nil {
+		t.Fatalf("session.Create failed: %v", err)
+	}
+	baseCtx, cancel := context.WithCancel(t.Context())
+	ctx := icontext.NewInvocationContext(
+		runconfig.ToContext(baseCtx, &runconfig.RunConfig{
+			StreamingMode: runconfig.StreamingModeBidi,
+			Live:          &agent.LiveRunConfig{SaveLiveBlob: saveLiveBlob},
+		}),
+		icontext.InvocationContextParams{
+			Agent:     testAgent,
+			Session:   created.Session,
+			Artifacts: arts,
+			Branch:    branch,
+		},
+	)
+	return ctx, cancel
+}
+
+func classifyLiveFlushEvent(ev *session.Event) string {
+	switch {
+	case ev.LLMResponse.Interrupted && ev.LLMResponse.TurnComplete:
+		return "interrupted_and_turn_complete"
+	case ev.LLMResponse.Interrupted:
+		return "interrupted"
+	case ev.LLMResponse.TurnComplete:
+		return "turn_complete"
+	case ev.LLMResponse.Content != nil && len(ev.LLMResponse.Content.Parts) > 0 && ev.LLMResponse.Content.Parts[0].FileData != nil:
+		uri := ev.LLMResponse.Content.Parts[0].FileData.FileURI
+		switch {
+		case strings.Contains(uri, "input_audio"):
+			return "flush_user_audio"
+		case strings.Contains(uri, "output_audio"):
+			return "flush_model_audio"
+		}
+		return "flush_other"
+	case ev.LLMResponse.Content != nil:
+		return "content"
+	default:
+		return "other"
+	}
+}
+
+func pullLiveEventsUntil(t *testing.T, next func() (*session.Event, error, bool), stopAt func(*session.Event) bool) []*session.Event {
+	t.Helper()
+	var events []*session.Event
+	done := make(chan struct{})
+	var pullErr error
+	go func() {
+		defer close(done)
+		for {
+			ev, err, ok := next()
+			if !ok {
+				return
+			}
+			if err != nil {
+				pullErr = err
+				return
+			}
+			if ev != nil {
+				events = append(events, ev)
+				if stopAt(ev) {
+					return
+				}
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for live events")
+	}
+	if pullErr != nil {
+		t.Fatalf("unexpected live stream error: %v", pullErr)
+	}
+	return events
+}
+
+func TestRunLive_SaveLiveBlobFlushOrder(t *testing.T) {
+	modelAudioB64 := base64.StdEncoding.EncodeToString([]byte("model_audio"))
+	modelAudioFrame := `{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + modelAudioB64 + `"}}]}}}`
+
+	tests := []struct {
+		name               string
+		saveLiveBlob       bool
+		serverFrames       []string
+		stopTurnCompletes  int
+		wantKinds          []string
+		wantSavedArtifacts int
+		wantBranch         string
+	}{
+		{
+			name:         "turn_complete_flushes_user_and_model_before_turn_complete",
+			saveLiveBlob: true,
+			serverFrames: []string{
+				modelAudioFrame,
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			stopTurnCompletes:  1,
+			wantKinds:          []string{"content", "flush_user_audio", "flush_model_audio", "turn_complete"},
+			wantSavedArtifacts: 2,
+			wantBranch:         "root.test_agent",
+		},
+		{
+			name:         "barge_in_emits_interrupted_before_flushing_model_and_keeps_user_until_turn_complete",
+			saveLiveBlob: true,
+			serverFrames: []string{
+				modelAudioFrame,
+				`{"serverContent":{"interrupted":true}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			stopTurnCompletes:  1,
+			wantKinds:          []string{"content", "interrupted", "flush_model_audio", "flush_user_audio", "turn_complete"},
+			wantSavedArtifacts: 2,
+			wantBranch:         "root.test_agent",
+		},
+		{
+			name:         "interrupted_and_turn_complete_flushes_model_only_before_control_event",
+			saveLiveBlob: true,
+			serverFrames: []string{
+				modelAudioFrame,
+				`{"serverContent":{"interrupted":true,"turnComplete":true}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			stopTurnCompletes:  2,
+			wantKinds:          []string{"content", "flush_model_audio", "interrupted_and_turn_complete", "flush_user_audio", "turn_complete"},
+			wantSavedArtifacts: 2,
+			wantBranch:         "root.test_agent",
+		},
+		{
+			name:         "save_live_blob_false_does_not_cache_or_flush",
+			saveLiveBlob: false,
+			serverFrames: []string{
+				modelAudioFrame,
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			stopTurnCompletes:  1,
+			wantKinds:          []string{"content", "turn_complete"},
+			wantSavedArtifacts: 0,
+			wantBranch:         "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+			client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+				// Wait for the user audio realtime frame before sending model responses.
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				for _, frame := range tc.serverFrames {
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+						return
+					}
+				}
+				blockUntilClientCloses(conn)
+			})
+
+			art := &scriptedAudioArtifacts{}
+			ctx, cancel := newLiveBlobInvocationContext(t, tc.saveLiveBlob, art, tc.wantBranch)
+			defer cancel()
+
+			f := &Flow{
+				Model:             &fakeLiveModel{client: client},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+			}
+			sess, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			if err := sess.Send(agent.LiveRequest{
+				RealtimeInput: &genai.Blob{Data: []byte("user_audio"), MIMEType: "audio/pcm"},
+			}); err != nil {
+				t.Fatalf("Send failed: %v", err)
+			}
+
+			next, stop := iter.Pull2(seq)
+			defer stop()
+
+			seenTC := 0
+			events := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+				if ev.LLMResponse.TurnComplete {
+					seenTC++
+					return seenTC >= tc.stopTurnCompletes
+				}
+				return false
+			})
+
+			if !tc.saveLiveBlob {
+				impl := sess.(*liveSessionImpl)
+				impl.audioMgr.mu.Lock()
+				inLen := len(impl.audioMgr.inputCache)
+				outLen := len(impl.audioMgr.outputCache)
+				impl.audioMgr.mu.Unlock()
+				if inLen != 0 || outLen != 0 {
+					t.Errorf("with SaveLiveBlob=false, audio caches = (in=%d, out=%d), want (0, 0)", inLen, outLen)
+				}
+			}
+
+			_ = sess.Close()
+			for {
+				if _, _, ok := next(); !ok {
+					break
+				}
+			}
+
+			var gotKinds []string
+			for _, ev := range events {
+				kind := classifyLiveFlushEvent(ev)
+				gotKinds = append(gotKinds, kind)
+				if (kind == "flush_user_audio" || kind == "flush_model_audio") && ev.Branch != tc.wantBranch {
+					t.Errorf("%s event Branch = %q, want %q", kind, ev.Branch, tc.wantBranch)
+				}
+			}
+			if diff := cmp.Diff(tc.wantKinds, gotKinds); diff != "" {
+				t.Errorf("event order mismatch (-want +got):\n%s", diff)
+			}
+			if len(art.saved) != tc.wantSavedArtifacts {
+				t.Errorf("saved artifacts count = %d, want %d", len(art.saved), tc.wantSavedArtifacts)
+			}
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}
+
+func TestRunLive_SaveLiveBlobMimeFiltering(t *testing.T) {
+	imgB64 := base64.StdEncoding.EncodeToString([]byte("model_image"))
+	emptyMimeB64 := base64.StdEncoding.EncodeToString([]byte("unlabeled_model_blob"))
+	audioB64 := base64.StdEncoding.EncodeToString([]byte("model_audio"))
+
+	tests := []struct {
+		name           string
+		userBlobs      []*genai.Blob
+		serverFrames   []string
+		wantSaved      []savedAudioArtifact
+		wantFileEvents int
+		wantNameSuffix string
+	}{
+		{
+			name: "empty_mime_realtime_input_sent_to_model_but_not_cached",
+			userBlobs: []*genai.Blob{
+				{Data: []byte("input1"), MIMEType: ""},
+			},
+			serverFrames: []string{
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			wantSaved:      nil,
+			wantFileEvents: 0,
+		},
+		{
+			name: "non_audio_realtime_input_not_cached",
+			userBlobs: []*genai.Blob{
+				{Data: []byte("img_bytes"), MIMEType: "image/jpeg"},
+				{Data: []byte("vid_bytes"), MIMEType: "video/mp4"},
+			},
+			serverFrames: []string{
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			wantSaved:      nil,
+			wantFileEvents: 0,
+		},
+		{
+			name: "model_output_caches_only_audio_parts_and_drops_mime_params_from_filename",
+			serverFrames: []string{
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[` +
+					`null,` +
+					`{"inlineData":{"mimeType":"image/png","data":"` + imgB64 + `"}},` +
+					`{"inlineData":{"mimeType":"","data":"` + emptyMimeB64 + `"}},` +
+					`{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"` + audioB64 + `"}}` +
+					`]}}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			},
+			wantSaved: []savedAudioArtifact{
+				{data: []byte("model_audio"), mimeType: "audio/pcm;rate=24000"},
+			},
+			wantFileEvents: 1,
+			wantNameSuffix: ".pcm",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+			var receivedClientFrames atomic.Int32
+			client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+				for range len(tc.userBlobs) {
+					if _, _, err := conn.ReadMessage(); err != nil {
+						return
+					}
+					receivedClientFrames.Add(1)
+				}
+				for _, frame := range tc.serverFrames {
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+						return
+					}
+				}
+				blockUntilClientCloses(conn)
+			})
+
+			art := &scriptedAudioArtifacts{}
+			ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+			defer cancel()
+
+			f := &Flow{
+				Model:             &fakeLiveModel{client: client},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+			}
+			sess, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			for _, blob := range tc.userBlobs {
+				if err := sess.Send(agent.LiveRequest{RealtimeInput: blob}); err != nil {
+					t.Fatalf("Send failed: %v", err)
+				}
+			}
+
+			next, stop := iter.Pull2(seq)
+			defer stop()
+
+			events := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+				return ev.LLMResponse.TurnComplete
+			})
+			_ = sess.Close()
+			for {
+				if _, _, ok := next(); !ok {
+					break
+				}
+			}
+
+			if got := int(receivedClientFrames.Load()); got != len(tc.userBlobs) {
+				t.Errorf("server received %d client realtime frames, want %d", got, len(tc.userBlobs))
+			}
+
+			fileEvents := 0
+			for _, ev := range events {
+				if ev.LLMResponse.Content != nil {
+					for _, p := range ev.LLMResponse.Content.Parts {
+						if p != nil && p.FileData != nil {
+							fileEvents++
+						}
+					}
+				}
+			}
+			if fileEvents != tc.wantFileEvents {
+				t.Errorf("file-data event count = %d, want %d", fileEvents, tc.wantFileEvents)
+			}
+			if len(art.saved) != len(tc.wantSaved) {
+				t.Fatalf("saved artifacts count = %d, want %d (%+v)", len(art.saved), len(tc.wantSaved), art.saved)
+			}
+			for i, want := range tc.wantSaved {
+				got := art.saved[i]
+				if !bytes.Equal(got.data, want.data) {
+					t.Errorf("saved[%d].data = %q, want %q", i, got.data, want.data)
+				}
+				if got.mimeType != want.mimeType {
+					t.Errorf("saved[%d].mimeType = %q, want %q", i, got.mimeType, want.mimeType)
+				}
+				if tc.wantNameSuffix != "" && !strings.HasSuffix(got.name, tc.wantNameSuffix) {
+					t.Errorf("saved[%d].name = %q, want suffix %q", i, got.name, tc.wantNameSuffix)
+				}
+			}
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}
+
+func TestRunLive_SaveLiveBlobFailedFlushDropsCacheAndContinues(t *testing.T) {
+	firstTurnB64 := base64.StdEncoding.EncodeToString([]byte("first_turn"))
+	secondTurnB64 := base64.StdEncoding.EncodeToString([]byte("second_turn"))
+
+	t.Run("first_turn_save_failure_drops_cache_and_continues_to_second_turn", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			frames := []string{
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + firstTurnB64 + `"}}]}}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + secondTurnB64 + `"}}]}}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			}
+			for _, frame := range frames {
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+					return
+				}
+			}
+			blockUntilClientCloses(conn)
+		})
+
+		realSvc := artifact.InMemoryService()
+		realArt := &artifactinternal.Artifacts{
+			Service:   realSvc,
+			AppName:   "app1",
+			UserID:    "user1",
+			SessionID: "sess1",
+		}
+		art := &scriptedAudioArtifacts{}
+		art.saveFn = func(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error) {
+			if art.saveCalls == 1 {
+				return nil, errors.New("transient first save failure")
+			}
+			return realArt.Save(ctx, name, data)
+		}
+
+		ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+		defer cancel()
+
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		next, stop := iter.Pull2(seq)
+		defer stop()
+
+		turnCompletes := 0
+		events := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+			if ev.LLMResponse.TurnComplete {
+				turnCompletes++
+				return turnCompletes == 2
+			}
+			return false
+		})
+		_ = sess.Close()
+		for {
+			if _, _, ok := next(); !ok {
+				break
+			}
+		}
+
+		if turnCompletes != 2 {
+			t.Fatalf("turnCompletes = %d, want 2", turnCompletes)
+		}
+		if art.saveCalls != 2 {
+			t.Errorf("saveCalls = %d, want 2", art.saveCalls)
+		}
+		if len(art.saved) != 1 {
+			t.Fatalf("saved artifacts = %d, want 1 (%+v)", len(art.saved), art.saved)
+		}
+		if !bytes.Equal(art.saved[0].data, []byte("second_turn")) {
+			t.Errorf("saved[0].data = %q, want %q", art.saved[0].data, "second_turn")
+		}
+		if art.saved[0].mimeType != "audio/pcm" {
+			t.Errorf("saved[0].mimeType = %q, want audio/pcm", art.saved[0].mimeType)
+		}
+		var kinds []string
+		for _, ev := range events {
+			kinds = append(kinds, classifyLiveFlushEvent(ev))
+		}
+		wantKinds := []string{"content", "turn_complete", "content", "flush_model_audio", "turn_complete"}
+		if diff := cmp.Diff(wantKinds, kinds); diff != "" {
+			t.Errorf("event order mismatch (-want +got):\n%s", diff)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("partial_save_failure_still_emits_surviving_cache_event", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			frames := []string{
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + firstTurnB64 + `"}}]}}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			}
+			for _, frame := range frames {
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+					return
+				}
+			}
+			blockUntilClientCloses(conn)
+		})
+
+		art := &scriptedAudioArtifacts{
+			saveFn: func(_ context.Context, name string, _ *genai.Part) (*artifact.SaveResponse, error) {
+				if strings.Contains(name, "input_audio") {
+					return nil, errors.New("input save failed")
+				}
+				return &artifact.SaveResponse{Version: 1}, nil
+			},
+		}
+		ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+		defer cancel()
+
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.Send(agent.LiveRequest{
+			RealtimeInput: &genai.Blob{Data: []byte("user_audio"), MIMEType: "audio/pcm"},
+		}); err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+
+		next, stop := iter.Pull2(seq)
+		defer stop()
+
+		events := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+			return ev.LLMResponse.TurnComplete
+		})
+		_ = sess.Close()
+		for {
+			if _, _, ok := next(); !ok {
+				break
+			}
+		}
+
+		var kinds []string
+		for _, ev := range events {
+			kinds = append(kinds, classifyLiveFlushEvent(ev))
+		}
+		wantKinds := []string{"content", "flush_model_audio", "turn_complete"}
+		if diff := cmp.Diff(wantKinds, kinds); diff != "" {
+			t.Errorf("event order mismatch (-want +got):\n%s", diff)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("missing_artifact_service_does_not_panic_or_fail", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			frames := []string{
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + firstTurnB64 + `"}}]}}}`,
+				`{"serverContent":{"turnComplete":true}}`,
+			}
+			for _, frame := range frames {
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+					return
+				}
+			}
+			blockUntilClientCloses(conn)
+		})
+
+		ctx, cancel := newLiveBlobInvocationContext(t, true, nil, "")
+		defer cancel()
+
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		if err := sess.Send(agent.LiveRequest{
+			RealtimeInput: &genai.Blob{Data: []byte("user_audio"), MIMEType: "audio/pcm"},
+		}); err != nil {
+			t.Fatalf("Send failed: %v", err)
+		}
+
+		next, stop := iter.Pull2(seq)
+		defer stop()
+
+		events := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+			return ev.LLMResponse.TurnComplete
+		})
+		_ = sess.Close()
+		for {
+			if _, _, ok := next(); !ok {
+				break
+			}
+		}
+
+		var kinds []string
+		for _, ev := range events {
+			kinds = append(kinds, classifyLiveFlushEvent(ev))
+		}
+		wantKinds := []string{"content", "turn_complete"}
+		if diff := cmp.Diff(wantKinds, kinds); diff != "" {
+			t.Errorf("event order mismatch (-want +got):\n%s", diff)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+}
+
+// TestRunLive_SaveLiveBlobNoTurnBleedAcrossBargeIn pins that model output
+// audio is cached on the main event loop rather than in the reader goroutine.
+//
+// While the consumer pauses after reading turn 1's audio, the main loop blocks
+// trying to deliver the barge-in interrupted event and the reader goroutine
+// reads turn 2's audio off the socket. If CacheOutput ran in the reader
+// goroutine, turn 2's audio would land in the cache before turn 1's barge-in
+// flush runs, merging both turns into turn 1's artifact.
+func TestRunLive_SaveLiveBlobNoTurnBleedAcrossBargeIn(t *testing.T) {
+	baseline, _ := runLiveStacks()
+	turn1B64 := base64.StdEncoding.EncodeToString([]byte("turn1_audio"))
+	turn2B64 := base64.StdEncoding.EncodeToString([]byte("turn2_audio"))
+
+	allFramesSent := make(chan struct{})
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		frames := []string{
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + turn1B64 + `"}}]}}}`,
+			`{"serverContent":{"interrupted":true}}`,
+			`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + turn2B64 + `"}}]}}}`,
+			`{"serverContent":{"turnComplete":true}}`,
+		}
+		for _, frame := range frames {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+				return
+			}
+		}
+		close(allFramesSent)
+		blockUntilClientCloses(conn)
+	})
+
+	art := &scriptedAudioArtifacts{}
+	ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+	defer cancel()
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+	}
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	next, stop := iter.Pull2(seq)
+	defer stop()
+
+	// Pull turn 1's audio chunk, then pause after the server has written all
+	// frames so the reader goroutine advances to turn 2's audio while the main
+	// loop is blocked pushing the barge-in interrupted event.
+	ev1, err1, ok := next()
+	if !ok || err1 != nil || ev1 == nil {
+		t.Fatalf("first event = (%v, %v, %v), want turn 1 audio", ev1, err1, ok)
+	}
+	<-allFramesSent
+	time.Sleep(30 * time.Millisecond)
+
+	rest := pullLiveEventsUntil(t, next, func(ev *session.Event) bool {
+		return ev.LLMResponse.TurnComplete
+	})
+	_ = sess.Close()
+	for {
+		if _, _, ok := next(); !ok {
+			break
+		}
+	}
+
+	var kinds []string
+	for _, ev := range append([]*session.Event{ev1}, rest...) {
+		kinds = append(kinds, classifyLiveFlushEvent(ev))
+	}
+	wantKinds := []string{"content", "interrupted", "flush_model_audio", "content", "flush_model_audio", "turn_complete"}
+	if diff := cmp.Diff(wantKinds, kinds); diff != "" {
+		t.Errorf("event order mismatch (-want +got):\n%s", diff)
+	}
+	if len(art.saved) != 2 {
+		t.Fatalf("saved artifacts = %d, want 2 (%+v)", len(art.saved), art.saved)
+	}
+	if !bytes.Equal(art.saved[0].data, []byte("turn1_audio")) {
+		t.Errorf("turn 1 saved data = %q, want %q", art.saved[0].data, "turn1_audio")
+	}
+	if !bytes.Equal(art.saved[1].data, []byte("turn2_audio")) {
+		t.Errorf("turn 2 saved data = %q, want %q", art.saved[1].data, "turn2_audio")
+	}
+	assertNoRunLiveLeak(t, baseline)
+}
+
+func TestRunLive_SaveLiveBlobTeardownDuringFlush(t *testing.T) {
+	audioB64 := base64.StdEncoding.EncodeToString([]byte("model_audio"))
+
+	tests := []struct {
+		name              string
+		firstSaveSucceeds bool
+		teardown          func(sess agent.LiveSession, cancel context.CancelFunc)
+		wantErr           error
+		wantSaveCalls     int
+	}{
+		{
+			name:              "session_close_during_flush",
+			firstSaveSucceeds: false,
+			teardown: func(sess agent.LiveSession, _ context.CancelFunc) {
+				_ = sess.Close()
+			},
+			wantErr:       nil,
+			wantSaveCalls: 1,
+		},
+		{
+			name:              "context_cancel_during_flush",
+			firstSaveSucceeds: true,
+			teardown: func(_ agent.LiveSession, cancel context.CancelFunc) {
+				cancel()
+			},
+			wantErr:       context.Canceled,
+			wantSaveCalls: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+			client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+				// Wait for the user audio frame so both input and output caches are populated.
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				frames := []string{
+					`{"serverContent":{"modelTurn":{"role":"model","parts":[{"inlineData":{"mimeType":"audio/pcm","data":"` + audioB64 + `"}}]}}}`,
+					`{"serverContent":{"turnComplete":true}}`,
+				}
+				for _, frame := range frames {
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+						return
+					}
+				}
+				blockUntilClientCloses(conn)
+			})
+
+			saveStarted := make(chan struct{})
+			art := &scriptedAudioArtifacts{}
+			art.saveFn = func(saveCtx context.Context, _ string, _ *genai.Part) (*artifact.SaveResponse, error) {
+				if art.saveCalls == 1 {
+					close(saveStarted)
+					<-saveCtx.Done()
+					if tc.firstSaveSucceeds {
+						return &artifact.SaveResponse{Version: 1}, nil
+					}
+					return nil, saveCtx.Err()
+				}
+				return &artifact.SaveResponse{Version: 1}, nil
+			}
+
+			ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+			defer cancel()
+
+			f := &Flow{
+				Model:             &fakeLiveModel{client: client},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+			}
+			sess, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			if err := sess.Send(agent.LiveRequest{
+				RealtimeInput: &genai.Blob{Data: []byte("user_audio"), MIMEType: "audio/pcm"},
+			}); err != nil {
+				t.Fatalf("Send failed: %v", err)
+			}
+
+			next, stop := iter.Pull2(seq)
+			defer stop()
+
+			// Consume the first model audio chunk so the flow advances to turnComplete.
+			ev, evErr, ok := next()
+			if !ok || evErr != nil || ev == nil {
+				t.Fatalf("first event = (%v, %v, %v), want content event", ev, evErr, ok)
+			}
+
+			select {
+			case <-saveStarted:
+			case <-time.After(10 * time.Second):
+				t.Fatal("timed out waiting for flush Save to start")
+			}
+
+			tc.teardown(sess, cancel)
+
+			var (
+				afterTeardown []*session.Event
+				streamErr     error
+			)
+			for {
+				ev, err, ok := next()
+				if !ok {
+					break
+				}
+				if err != nil && streamErr == nil {
+					streamErr = err
+				}
+				if ev != nil {
+					afterTeardown = append(afterTeardown, ev)
+				}
+			}
+			if len(afterTeardown) != 0 {
+				t.Errorf("received %d events after teardown during flush, want 0", len(afterTeardown))
+			}
+			if tc.wantErr == nil {
+				if streamErr != nil {
+					t.Errorf("stream error = %v, want nil", streamErr)
+				}
+			} else if !errors.Is(streamErr, tc.wantErr) {
+				t.Errorf("stream error = %v, want %v", streamErr, tc.wantErr)
+			}
+			if art.saveCalls != tc.wantSaveCalls {
+				t.Errorf("saveCalls = %d, want %d (second cache save must be skipped after teardown)", art.saveCalls, tc.wantSaveCalls)
+			}
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}
+
+func TestFlushLiveAudio_PreTeardown(t *testing.T) {
+	tests := []struct {
+		name         string
+		cancelCtx    bool
+		closeSess    bool
+		wantFinalErr error
+	}{
+		{
+			name:         "pre_canceled_ctx_skips_flush_and_records_error",
+			cancelCtx:    true,
+			wantFinalErr: context.Canceled,
+		},
+		{
+			name:         "pre_closed_session_skips_flush_without_error",
+			closeSess:    true,
+			wantFinalErr: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			art := &scriptedAudioArtifacts{}
+			ctx, cancel := newLiveBlobInvocationContext(t, true, art, "")
+			defer cancel()
+
+			sess := newLiveSessionImpl()
+			sess.audioMgr.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
+
+			if tc.cancelCtx {
+				cancel()
+			}
+			if tc.closeSess {
+				_ = sess.Close()
+			}
+
+			cleanedUp := false
+			ok := flushLiveAudio(ctx, sess, false, func() { cleanedUp = true })
+			if ok {
+				t.Error("flushLiveAudio() = true, want false on pre-torn-down state")
+			}
+			if !cleanedUp {
+				t.Error("cleanup was not called")
+			}
+			if art.saveCalls != 0 {
+				t.Errorf("saveCalls = %d, want 0 (must not call Save when already torn down)", art.saveCalls)
+			}
+			finalErr := sess.takeFinalError()
+			if tc.wantFinalErr == nil {
+				if finalErr != nil {
+					t.Errorf("finalErr = %v, want nil", finalErr)
+				}
+			} else if !errors.Is(finalErr, tc.wantFinalErr) {
+				t.Errorf("finalErr = %v, want %v", finalErr, tc.wantFinalErr)
+			}
+		})
 	}
 }
