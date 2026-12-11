@@ -120,6 +120,14 @@ type nodeScanState struct {
 	// schemas maps an interrupt ID to its declared response schema,
 	// re-extracted from the pause FunctionCall args.
 	schemas map[string]*jsonschema.Schema
+	// schemaErrs records, per interrupt, that a pause event declared a
+	// response schema which could not be recovered. It is distinct from
+	// an interrupt that declared no schema at all: the declared contract
+	// is known to exist but is unreadable, so no payload for that
+	// interrupt may be accepted. Scoping the error to the interrupt
+	// keeps a stale, already-consumed pause record from blocking resumes
+	// of unrelated interrupts in the same run.
+	schemaErrs map[string]error
 	// consumed holds the answered interrupts of activations that have
 	// since completed. Their responses went to those activations and
 	// must not be handed to a later visit of the node (reached via
@@ -187,12 +195,26 @@ func (s *nodeScanState) addInterrupt(id string) {
 // run's invocation ID for the resume turn, so the pause and its reply
 // share it. Empty invocationID disables the filter (scan all history).
 // Mirrors adk-python _reconstruct_node_states' invocation_id gate.
-func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string) (*RunState, error) {
+//
+// resumeIDs optionally names the interrupts the current turn is
+// answering. Their payloads are validated against the declared
+// schemas; older, already-applied responses are reconstructed for the
+// handoff but not re-validated, so a pause record whose schema has
+// since become unreadable cannot block a later, unrelated resume. When
+// no IDs are supplied (older callers and tests), every surviving
+// response is validated, preserving the previous behavior.
+func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string, resumeIDs ...string) (*RunState, error) {
 	if sess == nil {
 		return nil, nil
 	}
 	nodesByName := buildNodesByName(w.graph)
 	events := sess.Events()
+	current := make(map[string]struct{}, len(resumeIDs))
+	for _, id := range resumeIDs {
+		if id != "" {
+			current[id] = struct{}{}
+		}
+	}
 
 	// Stage 1: scan history into a per-node view of the pause
 	// (interrupts raised, responses that resolved them, schemas).
@@ -205,7 +227,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 	workflowInput := firstUserInput(events, invocationID)
 
 	// Stage 3: turn each interrupted node's scan into a NodeState.
-	state, err := w.buildRunState(scans, nodesByName, nodeOutputs, workflowInput)
+	state, err := w.buildRunState(scans, nodesByName, nodeOutputs, workflowInput, current)
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +358,13 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				s.branch = ev.Branch
 			}
 			interruptOwner[id] = owner
-			if sc := schemaFromEvent(ev, id); sc != nil {
+			sc, err := schemaFromEvent(ev, id)
+			if err != nil {
+				if s.schemaErrs == nil {
+					s.schemaErrs = map[string]error{}
+				}
+				s.schemaErrs[id] = err
+			} else if sc != nil {
 				s.schemas[id] = sc
 			}
 		}
@@ -452,13 +480,13 @@ func graphHistoryEvent(ev *session.Event, workflowName string) *session.Event {
 
 // buildRunState maps interrupted or failed nodes' scans to NodeStates.
 // Returns (nil, nil) when there is no interrupt or failure history.
-func (w *Workflow) buildRunState(scans map[string]*nodeScanState, nodesByName map[string]Node, nodeOutputs map[string]any, workflowInput any) (*RunState, error) {
+func (w *Workflow) buildRunState(scans map[string]*nodeScanState, nodesByName map[string]Node, nodeOutputs map[string]any, workflowInput any, current map[string]struct{}) (*RunState, error) {
 	var state *RunState
 	for nodeName, scan := range scans {
 		if len(scan.interrupts) == 0 && !scan.failed {
 			continue
 		}
-		ns, err := w.inferNodeState(nodesByName[nodeName], scan, nodeOutputs, workflowInput)
+		ns, err := w.inferNodeState(nodesByName[nodeName], scan, nodeOutputs, workflowInput, current)
 		if err != nil {
 			return nil, err
 		}
@@ -501,18 +529,30 @@ func rerunsOnResume(node Node) bool {
 // interrupt ID. A superseded invalid payload never reaches here, and
 // neither does a response that a completed activation of the node
 // consumed.
-func validateResolved(scan *nodeScanState) (map[string]any, error) {
+func validateResolved(scan *nodeScanState, current map[string]struct{}) (map[string]any, error) {
 	resumed := map[string]any{}
 	for id, resp := range scan.resolved {
 		if _, done := scan.consumed[id]; done {
 			continue
 		}
-		if sc := scan.schemas[id]; sc != nil {
-			validated, err := validateResumeResponse(resp, sc)
-			if err != nil {
+		_, answering := current[id]
+		if len(current) == 0 || answering {
+			// An interrupt whose declared response schema could not be
+			// recovered is not the same as one that declared none: no
+			// allow decision can be made for its payload, so the resume
+			// is refused rather than handed to the node's successors
+			// unchecked. The check is per interrupt so a corrupt old
+			// pause record cannot block a different pending answer.
+			if err := scan.schemaErrs[id]; err != nil {
 				return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
 			}
-			resp = validated
+			if sc := scan.schemas[id]; sc != nil {
+				validated, err := validateResumeResponse(resp, sc)
+				if err != nil {
+					return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
+				}
+				resp = validated
+			}
 		}
 		resumed[id] = resp
 	}
@@ -531,11 +571,11 @@ func validateResolved(scan *nodeScanState) (map[string]any, error) {
 //   - all resolved, re-run                           -> NodePending (re-entry)
 //   - all resolved, handoff                          -> NodeCompleted
 //     with Output = the response (forwarded to successors by Resume)
-func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs map[string]any, workflowInput any) (*NodeState, error) {
+func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs map[string]any, workflowInput any, current map[string]struct{}) (*NodeState, error) {
 	unresolved := unresolvedInterrupts(scan)
 	reenter := rerunsOnResume(node)
 
-	resumed, err := validateResolved(scan)
+	resumed, err := validateResolved(scan, current)
 	if err != nil {
 		return nil, err
 	}
@@ -741,12 +781,22 @@ func frPart(p *genai.Part) *genai.FunctionResponse {
 // from the pause event (RequestedInput or the adk_request_input
 // FunctionCall args), mirroring adk-python _extract_schema_from_event.
 // The schema lives only in the events; it is not persisted.
-func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
-	if ev.RequestedInput != nil && ev.RequestedInput.InterruptID == id {
-		return ev.RequestedInput.ResponseSchema
+//
+// The FunctionCall args are a wire format shared with other ADK
+// runtimes: a record that went through a JSON session store (or was
+// written by adk-python) carries the schema as a decoded JSON value
+// rather than as *jsonschema.Schema. Re-materialize it instead of
+// dropping it. The typed RequestedInput copy is preferred only when
+// it actually carries a schema, so a record that lost one of the two
+// copies still recovers the other. A schema that is present but
+// cannot be decoded is an error, not "no schema declared": the
+// interrupt declared a contract that the caller must not bypass.
+func schemaFromEvent(ev *session.Event, id string) (*jsonschema.Schema, error) {
+	if ev.RequestedInput != nil && ev.RequestedInput.InterruptID == id && ev.RequestedInput.ResponseSchema != nil {
+		return ev.RequestedInput.ResponseSchema, nil
 	}
 	if ev.Content == nil {
-		return nil
+		return nil, nil
 	}
 	for _, p := range ev.Content.Parts {
 		if p == nil {
@@ -756,13 +806,26 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 		if fc == nil || fc.Name != WorkflowInputFunctionCallName || fc.ID != id {
 			continue
 		}
-		if raw, ok := fc.Args["responseSchema"]; ok {
-			if sc, ok := raw.(*jsonschema.Schema); ok {
-				return sc
-			}
+		raw, ok := fc.Args["responseSchema"]
+		if !ok || raw == nil {
+			continue
 		}
+		if sc, ok := raw.(*jsonschema.Schema); ok {
+			return sc, nil
+		}
+		// Re-type the decoded value back into a schema. This is the
+		// shape every cross-runtime or JSON-store session produces.
+		doc, err := json.Marshal(raw)
+		if err != nil {
+			return nil, fmt.Errorf("interrupt %q: re-encoding response schema: %w", id, err)
+		}
+		sc := new(jsonschema.Schema)
+		if err := json.Unmarshal(doc, sc); err != nil {
+			return nil, fmt.Errorf("interrupt %q: decoding response schema: %w", id, err)
+		}
+		return sc, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // unwrapResponse extracts the original value from a FunctionResponse
@@ -790,4 +853,20 @@ func unwrapResponse(data map[string]any) any {
 		return v
 	}
 	return data
+}
+
+// ResponseIDs returns the interrupt IDs answered by the FunctionResponse
+// parts of content, in order. It lets a resume turn validate only the
+// payloads it is applying instead of every response in the run history.
+func ResponseIDs(content *genai.Content) []string {
+	if content == nil {
+		return nil
+	}
+	ids := make([]string, 0, len(content.Parts))
+	for _, part := range content.Parts {
+		if response := frPart(part); response != nil && response.ID != "" {
+			ids = append(ids, response.ID)
+		}
+	}
+	return ids
 }
