@@ -599,7 +599,10 @@ func (a *llmAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter
 	wrappedIter := func(yield func(*session.Event, error) bool) {
 		for ev, err := range innerIter {
 			if err == nil {
-				a.maybeSaveOutputToState(ev)
+				if saveErr := a.maybeSaveOutputToState(ev); saveErr != nil {
+					yield(nil, saveErr)
+					return
+				}
 			}
 			if !yield(ev, err) {
 				return
@@ -614,19 +617,21 @@ func (a *llmAgent) maybeSaveOutput(ctx agent.InvocationContext, event *session.E
 	if a.SavedOutputArtifact(event) {
 		return nil
 	}
-	a.maybeSaveOutputToState(event)
+	if err := a.maybeSaveOutputToState(event); err != nil {
+		return err
+	}
 	return a.maybeSaveOutputToArtifact(ctx, event)
 }
 
 // maybeSaveOutputToState saves the model output to state if needed. skip if the event
 // was authored by some other agent (e.g. current agent transferred to another agent)
-func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
+func (a *llmAgent) maybeSaveOutputToState(event *session.Event) error {
 	if event == nil {
-		return
+		return nil
 	}
 	if event.Author != a.Name() {
 		// TODO: log "Skipping output save for agent %s: event authored by %s"
-		return
+		return nil
 	}
 	// A task agent delivers its result through finish_task, which runTask writes
 	// to OutputKey. Its text turns (a clarification question, a greeting) are
@@ -636,9 +641,16 @@ func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
 	// ParallelAgent do) or RunLive, nothing writes the finish_task output, so
 	// OutputKey stays unset. Matches adk-python's __maybe_save_output_to_state.
 	if llminternal.Reveal(a).Mode == llminternal.ModeTask {
-		return
+		return nil
 	}
 	if a.OutputKey != "" && event.IsFinalResponse() && event.Content != nil && len(event.Content.Parts) > 0 {
+		// A tool turn can be marked final (a long-running call, or a function
+		// response with SkipSummarization) and still carry text. That text is
+		// not the structured reply, so do not validate or save it. Matches the
+		// artifact and node paths.
+		if a.OutputSchema != nil && (len(utils.FunctionCalls(event.Content)) > 0 || len(utils.FunctionResponses(event.Content)) > 0) {
+			return nil
+		}
 		var sb strings.Builder
 		hasTextPart := false
 		for _, part := range event.Content.Parts {
@@ -648,18 +660,26 @@ func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
 			}
 		}
 		if !hasTextPart {
-			return
+			return nil
 		}
 		result := sb.String()
 
-		// TODO: add output schema validation and unmarshalling
 		if a.OutputSchema != nil {
 			// If the result from the final chunk is just whitespace or empty,
 			// it means this is an empty final chunk of a stream.
 			// Do not attempt to parse it as JSON.
 			if strings.TrimSpace(result) == "" {
-				return
+				return nil
 			}
+			parsed, err := utils.ValidateOutputSchema(result, a.OutputSchema)
+			if err != nil {
+				return fmt.Errorf("LlmAgent %q output validation failed", a.Name())
+			}
+			if event.Actions.StateDelta == nil {
+				event.Actions.StateDelta = make(map[string]any)
+			}
+			event.Actions.StateDelta[a.OutputKey] = parsed
+			return nil
 		}
 
 		if event.Actions.StateDelta == nil {
@@ -668,6 +688,7 @@ func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
 
 		event.Actions.StateDelta[a.OutputKey] = result
 	}
+	return nil
 }
 
 func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event *session.Event) error {
