@@ -383,8 +383,13 @@ func TestForbiddenAfterReconnect(t *testing.T) {
 		}
 		return sid != "" && sid == refused.Load()
 	})
-	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err == nil {
-		t.Fatal("Run() error = nil, want the refusal")
+	// A failed call repairs the expired session without replaying it. The
+	// following invocation reaches the replacement session's refusal.
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); !errors.Is(err, mcp.ErrSessionMissing) {
+		t.Fatalf("Run() after session expiration error = %v, want session missing", err)
+	}
+	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err == nil || !strings.Contains(err.Error(), "HTTP 403 Forbidden: denied by policy") {
+		t.Fatalf("Run() on replacement session error = %v, want the refusal", err)
 	}
 	if _, err := weather.Run(ctx, map[string]any{"city": "Paris"}); err != nil {
 		t.Errorf("Run() after refusal error = %v, want a new session", err)
