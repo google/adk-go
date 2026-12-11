@@ -119,7 +119,9 @@ type runOptions struct {
 	yieldUserMessage bool
 }
 
-// WithStateDelta sets a state delta for the run invocation.
+// WithStateDelta sets a state delta for the run invocation. It is recorded on
+// the invocation's user event. A run with no message records a non-empty delta
+// on a user event that has no content.
 func WithStateDelta(delta map[string]any) RunOption {
 	return func(o *runOptions) {
 		o.stateDelta = delta
@@ -127,8 +129,10 @@ func WithStateDelta(delta map[string]any) RunOption {
 }
 
 // WithYieldUserMessage makes Run yield the user message event (after it is
-// appended to the session) before any agent/node events. Mirrors
-// adk-python's yield_user_message. Currently honored by the node path.
+// appended to the session) before any agent/node events. For a run with no
+// message and a state delta, that is the content-less user event carrying the
+// delta. Mirrors adk-python's yield_user_message. Currently honored by the
+// node path.
 func WithYieldUserMessage() RunOption {
 	return func(o *runOptions) {
 		o.yieldUserMessage = true
@@ -1337,10 +1341,16 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 }
 
 func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session.Session, msg *genai.Content, saveInputBlobsAsArtifacts bool, pluginManager *plugininternal.PluginManager, stateDelta map[string]any) (agent.Context, *session.Event, error) {
-	if msg == nil {
+	// A run without a message still records its state delta, on a user event
+	// with no content, instead of dropping the delta. adk-python's node
+	// runner does this for the roots it runs, LlmAgent and Workflow
+	// (run_node_async). Its other path refuses a fresh run without a message;
+	// Go runs every root without one, so the delta is recorded for all of
+	// them rather than lost for some.
+	if msg == nil && len(stateDelta) == 0 {
 		return ctx, nil, nil
 	}
-	if pluginManager != nil {
+	if msg != nil && pluginManager != nil {
 		modifiedMsg, err := pluginManager.RunOnUserMessageCallback(ctx, msg)
 		if err != nil {
 			return ctx, nil, fmt.Errorf("error running on run user message callback : %w", err)
@@ -1364,7 +1374,7 @@ func (r *Runner) appendMessageToSession(ctx agent.Context, storedSession session
 	}
 
 	artifactsService := ctx.Artifacts()
-	if artifactsService != nil && saveInputBlobsAsArtifacts {
+	if msg != nil && artifactsService != nil && saveInputBlobsAsArtifacts {
 		for i, part := range msg.Parts {
 			// A nil part carries no content, so it is skipped; adk-python rejects
 			// the request instead.
