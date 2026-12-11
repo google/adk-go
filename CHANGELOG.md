@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.11.0](https://github.com/google/adk-go/compare/v1.10.0...v1.11.0) (2026-12-11)
+
+
+### Features
+
+* **remoteagent:** backport DisallowEscalate ([#2925](https://github.com/google/adk-go/issues/2925)) ([c38417e](https://github.com/google/adk-go/commit/c38417ea6ef370505929932507afeb85102c6e28))
+
+
+### Bug Fixes
+
+* **adka2a:** check file URIs in A2A parts against a FileURIPolicy ([#2903](https://github.com/google/adk-go/issues/2903)) ([317d05e](https://github.com/google/adk-go/commit/317d05e23891349950e398e3ea98ba59ccaaceb3))
+* **adkrest:** backport create-session event validation ([#1995](https://github.com/google/adk-go/issues/1995)) ([#2482](https://github.com/google/adk-go/issues/2482)) ([e93b236](https://github.com/google/adk-go/commit/e93b2363abd46d740e9013cd3609f5ae7be9ce99))
+* **agentengine:** backport content-less event streaming ([#2140](https://github.com/google/adk-go/issues/2140)) ([#2870](https://github.com/google/adk-go/issues/2870)) ([79fb504](https://github.com/google/adk-go/commit/79fb5042c08c3d9de94d25797b5f04f41076fcf9))
+* **agentengine:** require user_id on session and query methods ([#2770](https://github.com/google/adk-go/issues/2770)) ([#2872](https://github.com/google/adk-go/issues/2872)) ([7aa27f4](https://github.com/google/adk-go/commit/7aa27f481e3e7b5f8f594c4d4d494700e6496e99))
+* backport A2A server, remote agent and Apigee fixes ([#2571](https://github.com/google/adk-go/issues/2571), [#2584](https://github.com/google/adk-go/issues/2584), [#2496](https://github.com/google/adk-go/issues/2496), [#2766](https://github.com/google/adk-go/issues/2766), [#2590](https://github.com/google/adk-go/issues/2590)) ([#2873](https://github.com/google/adk-go/issues/2873)) ([2b454ee](https://github.com/google/adk-go/commit/2b454eed08728edf4c09e5661f4f21c3c7e61823))
+* backport Go 1.26.11, websocket pin and release tooling ([#2717](https://github.com/google/adk-go/issues/2717), [#2567](https://github.com/google/adk-go/issues/2567), [#2372](https://github.com/google/adk-go/issues/2372), [#2726](https://github.com/google/adk-go/issues/2726)) ([#2874](https://github.com/google/adk-go/issues/2874)) ([65eeaee](https://github.com/google/adk-go/commit/65eeaee36e99a80714af4110411aa79effe7ddc2))
+* backport runner nil-part and loggingplugin fixes ([#2322](https://github.com/google/adk-go/issues/2322), [#2342](https://github.com/google/adk-go/issues/2342)) ([#2867](https://github.com/google/adk-go/issues/2867)) ([065190f](https://github.com/google/adk-go/commit/065190f7990438c2462aedb10f028bdef7590ed5))
+* backport sequentialagent, loadartifactstool and agenttool fixes ([#1770](https://github.com/google/adk-go/issues/1770), [#2417](https://github.com/google/adk-go/issues/2417), [#2468](https://github.com/google/adk-go/issues/2468)) ([#2859](https://github.com/google/adk-go/issues/2859)) ([8bb933c](https://github.com/google/adk-go/commit/8bb933c849c3bc25fba9df90d5caa38116ea0e67))
+* **configurable:** backport MCP config hardening ([#2497](https://github.com/google/adk-go/issues/2497), [#2594](https://github.com/google/adk-go/issues/2594)) ([#2861](https://github.com/google/adk-go/issues/2861)) ([c4c82af](https://github.com/google/adk-go/commit/c4c82af79fdc83b4dabf44030780fe1fc3b05201))
+* **llminternal:** backport instruction and tool-call fixes ([#2316](https://github.com/google/adk-go/issues/2316), [#2334](https://github.com/google/adk-go/issues/2334), [#2401](https://github.com/google/adk-go/issues/2401), [#2481](https://github.com/google/adk-go/issues/2481)) ([#2863](https://github.com/google/adk-go/issues/2863)) ([348cd08](https://github.com/google/adk-go/commit/348cd08bbc23c40bd681f77af6111e2486e6bec3))
+* **llminternal:** backport live session fixes ([#2261](https://github.com/google/adk-go/issues/2261), [#2370](https://github.com/google/adk-go/issues/2370), [#2462](https://github.com/google/adk-go/issues/2462)) ([#2862](https://github.com/google/adk-go/issues/2862)) ([9ead57a](https://github.com/google/adk-go/commit/9ead57aab5289fd1a08abd2fdcd3814be098b7f2))
+* **mcptoolset:** backport 401/403 response bodies, on go-sdk v1.6.0 ([#2713](https://github.com/google/adk-go/issues/2713)) ([#2875](https://github.com/google/adk-go/issues/2875)) ([5390cbe](https://github.com/google/adk-go/commit/5390cbea388a1deaf94d961ff63dbc0500bd6e30))
+* **memory:** backport memory and preloadmemorytool fixes ([#1852](https://github.com/google/adk-go/issues/1852), [#2577](https://github.com/google/adk-go/issues/2577)) ([#2857](https://github.com/google/adk-go/issues/2857)) ([b18bf1d](https://github.com/google/adk-go/commit/b18bf1da5276963ebe63a02655164c1a2340f76d))
+* **parallelagent:** stop sibling branches when a sub-agent escalates ([#1781](https://github.com/google/adk-go/issues/1781)) ([#2858](https://github.com/google/adk-go/issues/2858)) ([f5a1002](https://github.com/google/adk-go/commit/f5a10025dd415576b8953c788ebe147bf3b83d35))
+* **server:** check caller file URIs on REST and Agent Engine ([#2924](https://github.com/google/adk-go/issues/2924)) ([06c3e7f](https://github.com/google/adk-go/commit/06c3e7f1e535b4c5dd877d10b7f7123c8f4193a9))
+* **session:** backport session service fixes ([#2305](https://github.com/google/adk-go/issues/2305), [#2394](https://github.com/google/adk-go/issues/2394), [#2514](https://github.com/google/adk-go/issues/2514)) ([#2856](https://github.com/google/adk-go/issues/2856)) ([33ead48](https://github.com/google/adk-go/commit/33ead48d373edcc342f6ba6ccb865b8038d05dcc))
+* **skilltoolset:** backport frontmatter and symlink fixes ([#2581](https://github.com/google/adk-go/issues/2581), [#1776](https://github.com/google/adk-go/issues/1776)) ([#2860](https://github.com/google/adk-go/issues/2860)) ([04e046a](https://github.com/google/adk-go/commit/04e046afdfbefd126fe2ab4c5fcc6ce11047088f))
+* **telemetry:** gate tool content on capture ([#2815](https://github.com/google/adk-go/issues/2815)) ([534558e](https://github.com/google/adk-go/commit/534558efcec065c4ef53d53760ed4a69a3d79b00))
+* **telemetry:** leave no span processor running when New fails ([#2318](https://github.com/google/adk-go/issues/2318)) ([#2868](https://github.com/google/adk-go/issues/2868)) ([e93f837](https://github.com/google/adk-go/commit/e93f83768c6c6b5604eb672fe5b73702742e144c))
+* **v1:** align Go version requirements and deployment builds ([#1927](https://github.com/google/adk-go/issues/1927)) ([9dca8d7](https://github.com/google/adk-go/commit/9dca8d7f0111589e348c50743f30b9e6269532db))
+
 ## [1.10.0](https://github.com/google/adk-go/compare/v1.9.0...v1.10.0) (2026-11-16)
 
 
