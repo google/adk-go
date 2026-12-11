@@ -35,10 +35,14 @@ import (
 	"golang.org/x/oauth2"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/anthropicmodel"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 type mockModelForTest struct {
@@ -502,6 +506,115 @@ func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("gen_ai.provider.name = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHandleFunctionCallsToolConfirmationSpan(t *testing.T) {
+	// Restore the environment before reloading telemetry (cleanups run LIFO).
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.ApplyEnv()
+
+	cfg := functiontool.Config{
+		Name:                "delete_file",
+		Description:         "Deletes a file.",
+		RequireConfirmation: true,
+	}
+	deleteFile, err := functiontool.New(cfg, func(agent.Context, map[string]any) (map[string]any, error) {
+		return map[string]any{"deleted": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+
+	streamDeleteFile, err := functiontool.NewStreaming(cfg, func(agent.Context, map[string]any) iter.Seq2[string, error] {
+		return func(yield func(string, error) bool) {
+			yield("deleted", nil)
+		}
+	})
+	if err != nil {
+		t.Fatalf("functiontool.NewStreaming() error = %v", err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		tool tool.Tool
+	}{
+		{name: "function tool", tool: deleteFile},
+		{name: "aggregated streaming tool", tool: streamDeleteFile},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				confirmation  *toolconfirmation.ToolConfirmation
+				wantStatus    codes.Code
+				wantErrorType string
+				wantEvents    int
+			}{
+				{
+					name:       "paused for confirmation is not a failure",
+					wantStatus: codes.Unset,
+					wantEvents: 0,
+				},
+				{
+					name:         "approved call runs",
+					confirmation: &toolconfirmation.ToolConfirmation{Confirmed: true},
+					wantStatus:   codes.Unset,
+				},
+				{
+					name:          "rejected call is a named failure",
+					confirmation:  &toolconfirmation.ToolConfirmation{Confirmed: false},
+					wantStatus:    codes.Error,
+					wantErrorType: "tool_confirmation_rejected",
+					wantEvents:    1,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					setupTestTracer(t)
+					fnCall := &genai.FunctionCall{ID: "call_1", Name: "delete_file", Args: map[string]any{"path": "/tmp/x"}}
+					resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: fnCall}}}}
+					invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+						InvocationID: "inv_1",
+						Agent:        &mockAgent{name: "agent_1"},
+					})
+					var confirmations map[string]*toolconfirmation.ToolConfirmation
+					if tc.confirmation != nil {
+						confirmations = map[string]*toolconfirmation.ToolConfirmation{fnCall.ID: tc.confirmation}
+					}
+
+					if _, err := (&Flow{}).handleFunctionCalls(invCtx, map[string]tool.Tool{"delete_file": tt.tool}, resp, confirmations, nil); err != nil {
+						t.Fatalf("handleFunctionCalls() error = %v", err)
+					}
+
+					var got *tracetest.SpanStub
+					spans := testExporter.GetSpans()
+					for i, sp := range spans {
+						if sp.Name == "execute_tool delete_file" {
+							got = &spans[i]
+							break
+						}
+					}
+					if got == nil {
+						t.Fatal("execute_tool delete_file span not found")
+					}
+					if got.Status.Code != tc.wantStatus {
+						t.Errorf("span status = %v, want %v", got.Status.Code, tc.wantStatus)
+					}
+					var errorType string
+					for _, kv := range got.Attributes {
+						if kv.Key == semconv.ErrorTypeKey {
+							errorType = kv.Value.AsString()
+						}
+					}
+					if errorType != tc.wantErrorType {
+						t.Errorf("error.type = %q, want %q", errorType, tc.wantErrorType)
+					}
+					if len(got.Events) != tc.wantEvents {
+						t.Errorf("span events = %d, want %d", len(got.Events), tc.wantEvents)
+					}
+				})
 			}
 		})
 	}

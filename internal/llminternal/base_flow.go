@@ -1638,6 +1638,9 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 
 			var result map[string]any
 			var curTool tool.Tool
+			// Keep the final tool error so telemetry can recognize confirmation
+			// errors even after the function response turns them into text.
+			var callErr error
 			if fnCall.Name == "stop_streaming" {
 				funcToStop, _ := fnCall.Args["function_name"].(string)
 				var status string
@@ -1658,7 +1661,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					var err error
 					result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
 					if result != nil || err != nil {
-						result = f.finishToolCall(toolCtx, missing, args, result, err)
+						result, _ = f.finishToolCall(toolCtx, missing, args, result, err)
 					} else {
 						// Nothing answered and no tool runs, so the after-tool
 						// callbacks are skipped.
@@ -1681,7 +1684,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					switch {
 					case response != nil || cbErr != nil:
 						// A callback answered the call, so the tool never runs.
-						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+						result, callErr = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
 					case liveSess != nil:
 						cancelCtx, cancel := toolCtx.WithAgentCancel()
 						cancelToolCtx := &cancelledToolContext{
@@ -1711,6 +1714,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
 							}
 							cancel()
+							callErr = cbErr
 							errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 							result = map[string]any{"error": errText}
 							break
@@ -1771,7 +1775,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						if runErr == nil {
 							streamed = map[string]any{"result": sb.String()}
 						}
-						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+						result, callErr = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
 					}
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 					err := newToolNotFoundError(fnCall.Name, toolNames)
@@ -1781,7 +1785,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, funcTool, args)
+					result, callErr = f.callTool(toolCtx, funcTool, args)
 				}
 			}
 
@@ -1853,10 +1857,12 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 					toolErr = errors.New(errStr)
 				}
 			}
+			errorType, spanErr := toolSpanError(callErr, toolErr)
 			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
 				Description:   traceTool.Description(),
 				ResponseEvent: ev,
-				Error:         toolErr,
+				Error:         spanErr,
+				ErrorType:     errorType,
 			})
 
 			fnResponseEvents[i] = ev
@@ -1949,7 +1955,7 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
@@ -1961,14 +1967,14 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
-// function response for the model.
-func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+// function response for the model together with the error that remains.
+func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
 	if err != nil {
 		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
+		return map[string]any{"error": errText}, err
 	}
-	return response
+	return response, nil
 }
 
 // finishToolCallResult is finishToolCall without the final step of turning an
@@ -2004,6 +2010,23 @@ func (f *Flow) finishToolCallResult(toolCtx agent.Context, tool tool.Tool, fArgs
 	}
 
 	return response, err
+}
+
+// toolSpanError classifies the original error without recording text that was
+// redacted from the model response. Waiting for approval leaves the span unset;
+// rejection uses a stable error.type while recording the same error as before.
+func toolSpanError(callErr, responseErr error) (string, error) {
+	if callErr == nil {
+		callErr = responseErr
+	}
+	switch {
+	case errors.Is(callErr, tool.ErrConfirmationRequired):
+		return "", nil
+	case errors.Is(callErr, tool.ErrConfirmationRejected):
+		return "tool_confirmation_rejected", responseErr
+	default:
+		return "", responseErr
+	}
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks
