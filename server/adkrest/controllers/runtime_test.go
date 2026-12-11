@@ -661,3 +661,98 @@ func TestRunHandlersSessionLookupStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestRunHandlersRejectScopedStateDelta(t *testing.T) {
+	tests := []struct {
+		name              string
+		streaming         bool
+		autoCreateSession bool
+		delta             map[string]any
+		wantStatus        int
+	}{
+		{name: "run rejects app-scoped key", delta: map[string]any{"app:shared": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run rejects user-scoped key", delta: map[string]any{"user:shared": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run rejects temp-scoped key", delta: map[string]any{"temp:scratch": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run rejects mixed scoped and session key", autoCreateSession: true, delta: map[string]any{"mine": "ok", "app:shared": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run_sse rejects app-scoped key", streaming: true, delta: map[string]any{"app:shared": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run_sse rejects user-scoped key", streaming: true, delta: map[string]any{"user:shared": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run_sse rejects temp-scoped key", streaming: true, autoCreateSession: true, delta: map[string]any{"temp:scratch": "x"}, wantStatus: http.StatusBadRequest},
+		{name: "run allows session-scoped key", delta: map[string]any{"mine": "ok"}, wantStatus: http.StatusOK},
+		{name: "run_sse allows session-scoped key", streaming: true, delta: map[string]any{"mine": "ok"}, wantStatus: http.StatusOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			fakeAgent, err := agent.New(agent.Config{
+				Name: "testApp",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					called = true
+					return testAgent([]testAgentResult{{event: makeEvent("invocation-1", "testApp", "Hello")}})(ctx)
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+			sessionService := session.InMemoryService()
+			sessionID := "existing"
+			if tt.autoCreateSession {
+				sessionID = "not-created"
+			} else if _, err := sessionService.Create(t.Context(), &session.CreateRequest{
+				AppName: "testApp", UserID: "testUser", SessionID: sessionID,
+			}); err != nil {
+				t.Fatalf("Create failed: %v", err)
+			}
+			controller := NewRuntimeAPIControllerWithConfig(RuntimeAPIControllerConfig{
+				SessionService:    sessionService,
+				AgentLoader:       agent.NewSingleLoader(fakeAgent),
+				SSETimeout:        10 * time.Second,
+				AutoCreateSession: tt.autoCreateSession,
+			})
+
+			reqBytes, err := json.Marshal(models.RunAgentRequest{
+				AppName:    "testApp",
+				UserId:     "testUser",
+				SessionId:  sessionID,
+				Streaming:  tt.streaming,
+				NewMessage: genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "Hello"}}},
+				StateDelta: &tt.delta,
+			})
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBuffer(reqBytes))
+			rr := httptest.NewRecorder()
+			if tt.streaming {
+				controller.RunSSEHandler(&recorderWithDeadline{rr}, req)
+			} else {
+				NewErrorHandler(controller.RunHandler)(rr, req)
+			}
+
+			if rr.Code != tt.wantStatus {
+				t.Fatalf("status = %d, want %d; body: %s", rr.Code, tt.wantStatus, rr.Body.String())
+			}
+			if tt.wantStatus == http.StatusBadRequest {
+				if called {
+					t.Error("agent ran despite rejected scoped stateDelta")
+				}
+				if tt.autoCreateSession {
+					if _, err := sessionService.Get(t.Context(), &session.GetRequest{
+						AppName: "testApp", UserID: "testUser", SessionID: sessionID,
+					}); !errors.Is(err, session.ErrNotFound) {
+						t.Errorf("Get() after rejected run = %v, want ErrNotFound", err)
+					}
+				}
+				return
+			}
+			got, err := sessionService.Get(t.Context(), &session.GetRequest{
+				AppName: "testApp", UserID: "testUser", SessionID: sessionID,
+			})
+			if err != nil {
+				t.Fatalf("Get() failed: %v", err)
+			}
+			if val, err := got.Session.State().Get("mine"); err != nil || val != "ok" {
+				t.Errorf("session state[mine] = %v, err=%v; want \"ok\"", val, err)
+			}
+		})
+	}
+}

@@ -100,6 +100,12 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			})
 		}
 	}
+	// Reject scoped keys before anything is created, so a rejected request
+	// leaves no session behind and cannot seed "app:" or "user:" state.
+	if err := rejectScopedStateKeys("state", createSessionRequest.State); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 	// Validate before anything is created, so a rejected request leaves no
 	// session behind.
 	if err := validateSessionInitializationEvents(createSessionRequest.Events); err != nil {
@@ -370,11 +376,8 @@ func (c *SessionsAPIController) UpdateSessionHandler(rw http.ResponseWriter, req
 	// What the client echoes back is not a write, so drop that first. See
 	// dropEchoedKeys.
 	stateDelta := dropEchoedKeys(updateRequest.StateDelta, storedSession.Session.State())
-	if scoped := scopedStateKeys(stateDelta); len(scoped) > 0 {
-		http.Error(rw, fmt.Sprintf(
-			"stateDelta may only contain session-scoped keys; remove %v (the %q, %q and %q prefixes write outside this session)",
-			scoped, session.KeyPrefixApp, session.KeyPrefixUser, session.KeyPrefixTemp),
-			http.StatusBadRequest)
+	if err := rejectScopedStateKeys("stateDelta", stateDelta); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -452,6 +455,17 @@ func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req 
 		sessions = append(sessions, respSession)
 	}
 	EncodeJSONResponse(sessions, http.StatusOK, rw)
+}
+
+// rejectScopedStateKeys returns an error if state contains any key outside the
+// session's own scope ("app:", "user:", or "temp:").
+func rejectScopedStateKeys(field string, state map[string]any) error {
+	if scoped := scopedStateKeys(state); len(scoped) > 0 {
+		return fmt.Errorf(
+			"%s may only contain session-scoped keys; remove %v (the %q, %q and %q prefixes write outside this session)",
+			field, scoped, session.KeyPrefixApp, session.KeyPrefixUser, session.KeyPrefixTemp)
+	}
+	return nil
 }
 
 // scopedStateKeys returns the keys of delta that are not session-scoped, in a

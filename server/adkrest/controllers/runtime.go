@@ -270,6 +270,12 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 		}
 	}
 
+	if runAgentRequest.StateDelta != nil {
+		if err := rejectScopedStateKeys("stateDelta", *runAgentRequest.StateDelta); err != nil {
+			return newStatusError(err, http.StatusBadRequest)
+		}
+	}
+
 	sessionEvents, err := c.runAgent(req.Context(), runAgentRequest)
 	if err != nil {
 		return err
@@ -360,6 +366,13 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 	if c.authorizer != nil {
 		if err := c.authorizer.CanActAsUser(req.Context(), runAgentRequest.UserId); err != nil {
 			authz.WriteHTTPStatusForAuthError(rw, err)
+			return
+		}
+	}
+
+	if runAgentRequest.StateDelta != nil {
+		if err := rejectScopedStateKeys("stateDelta", *runAgentRequest.StateDelta); err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
 			return
 		}
 	}
