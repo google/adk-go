@@ -39,6 +39,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -159,6 +160,9 @@ func toolByName(t *testing.T, ts tool.Toolset, name string) runnable {
 		}
 		if _, ok := tl.(toolinternal.FunctionTool); !ok {
 			t.Fatalf("tool %q (%T) is not a toolinternal.FunctionTool", name, tl)
+		}
+		if got := tooltype.Resolve(tl); got != tooltype.Extension {
+			t.Fatalf("tool %q tooltype = %q, want %q", name, got, tooltype.Extension)
 		}
 		return r
 	}

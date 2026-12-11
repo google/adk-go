@@ -31,7 +31,6 @@ import (
 	"errors"
 
 	"go.opentelemetry.io/otel"
-	logglobal "go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -77,7 +76,7 @@ func (t *Providers) SetGlobalOtelProviders() {
 		otel.SetTracerProvider(t.TracerProvider)
 	}
 	if t.LoggerProvider != nil {
-		logglobal.SetLoggerProvider(t.LoggerProvider)
+		otel.SetLoggerProvider(t.LoggerProvider)
 	}
 	if t.MeterProvider != nil {
 		otel.SetMeterProvider(t.MeterProvider)
