@@ -269,8 +269,9 @@ func requestContent(req *model.LLMRequest) []contentAttr {
 
 // responseContent is the output of a call, which callers gate on content
 // capture. The legacy schema records the final response and skips partial
-// ones. Otherwise every response is one message, as adk-python and
-// opentelemetry-instrumentation-google-genai report a stream.
+// ones. Otherwise every response of the call is a chunk of the same candidate,
+// and ADK carries a single candidate, so the chunks make up one output
+// message.
 func responseContent(r generateContentResult) []contentAttr {
 	if useLegacySchema() {
 		if r.Response == nil || r.Response.Partial {
@@ -278,26 +279,62 @@ func responseContent(r generateContentResult) []contentAttr {
 		}
 		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(r.Response, schemaFinishReason(r.Response, r.finishErr()))}}}
 	}
-	var msgs messageList
-	for _, resp := range r.responses() {
-		msgs = append(msgs, outputMessage(resp, reportedFinishReason(resp, nil)))
-	}
-	if len(msgs) == 0 {
+	msg, ok := outputMessages(r.responses())
+	if !ok {
 		return nil
 	}
-	return []contentAttr{{genAIOutputMessages, msgs}}
+	return []contentAttr{{genAIOutputMessages, messageList{msg}}}
 }
 
-// outputMessage is resp as an output message. A candidate suppressed by a
-// safety filter has a finish reason and no parts, and is the case an operator
-// most wants on the span, so the message is recorded with an empty parts list.
-// ADK carries a single candidate, so one response is one message.
+// outputMessages combines the responses of a call into one output message. A
+// candidate suppressed by a safety filter has a finish reason and no parts,
+// and is the case an operator most wants on the span, so the message is
+// recorded with an empty parts list.
+func outputMessages(responses []*model.LLMResponse) (chatMessage, bool) {
+	var parts partList
+	var finishReason string
+	found := false
+	for _, resp := range responses {
+		if resp == nil {
+			continue
+		}
+		found = true
+		if resp.Content != nil {
+			parts = appendParts(parts, semconvParts(resp.Content.Parts))
+		}
+		if reported := reportedFinishReason(resp, nil); reported != "" {
+			finishReason = reported
+		}
+	}
+	if !found {
+		return chatMessage{}, false
+	}
+	return chatMessage{Role: roleAssistant, Parts: parts, FinishReason: &finishReason}, true
+}
+
+// outputMessage is resp as an output message.
 func outputMessage(resp *model.LLMResponse, finishReason string) chatMessage {
 	parts := partList{}
 	if resp.Content != nil {
 		parts = semconvParts(resp.Content.Parts)
 	}
 	return chatMessage{Role: roleAssistant, Parts: parts, FinishReason: &finishReason}
+}
+
+// appendParts adds the parts of one chunk to the message, joining text split
+// across the chunk boundary so a word is recorded whole. Parts already in one
+// response keep their shape, and reasoning and answer text are different part
+// types, so they stay separate.
+func appendParts(dst, src partList) partList {
+	if len(dst) > 0 && len(src) > 0 {
+		if last, ok := dst[len(dst)-1].(textPart); ok {
+			if first, ok := src[0].(textPart); ok && last.Type == first.Type {
+				dst[len(dst)-1] = textPart{Type: last.Type, Content: last.Content + first.Content}
+				src = src[1:]
+			}
+		}
+	}
+	return append(dst, src...)
 }
 
 // spanContentAttributes drops attributes too large to export, reporting each
