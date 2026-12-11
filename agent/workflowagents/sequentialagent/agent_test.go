@@ -16,8 +16,10 @@ package sequentialagent_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,11 +32,16 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/exp/authflow"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 func TestNewSequentialAgent(t *testing.T) {
@@ -1104,6 +1111,391 @@ func TestSequentialAgent_FindAgentReturnsSequentialAgent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := tc.root.FindAgent(tc.targetName); got != tc.want {
 				t.Errorf("FindAgent(%q) = %T(%p), want %T(%p)", tc.targetName, got, got, tc.want, tc.want)
+			}
+		})
+	}
+}
+
+type singleCallLLM struct {
+	model.LLM
+	call  *genai.FunctionCall
+	calls int
+}
+
+func (m *singleCallLLM) Name() string { return "single-call-llm" }
+
+func (m *singleCallLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.calls++
+		if m.calls == 1 {
+			yield(&model.LLMResponse{
+				Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{FunctionCall: m.call}},
+				},
+			}, nil)
+			return
+		}
+		yield(&model.LLMResponse{
+			Content: genai.NewContentFromText("first done", genai.RoleModel),
+		}, nil)
+	}
+}
+
+type streamingStep struct {
+	resp *model.LLMResponse
+	err  error
+}
+
+type streamingLLM struct {
+	model.LLM
+	steps []streamingStep
+}
+
+func (m *streamingLLM) Name() string { return "streaming-llm" }
+
+func (m *streamingLLM) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		for _, step := range m.steps {
+			if !yield(step.resp, step.err) {
+				return
+			}
+		}
+	}
+}
+
+func TestSequentialAgentStopsOnSubAgentPause(t *testing.T) {
+	t.Run("tool confirmation pauses sequence and answer goes only to caller", func(t *testing.T) {
+		askTool, err := functiontool.New(functiontool.Config{
+			Name:                "ask_approval",
+			Description:         "requires approval",
+			RequireConfirmation: true,
+		}, func(agent.Context, struct{}) (map[string]any, error) {
+			return map[string]any{"ok": true}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstLLM := &singleCallLLM{call: &genai.FunctionCall{ID: "call-1", Name: "ask_approval", Args: map[string]any{}}}
+		first, err := llmagent.New(llmagent.Config{
+			Name:  "first",
+			Model: firstLLM,
+			Tools: []tool.Tool{askTool},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondLLM := &FakeLLM{id: 1}
+		second, err := llmagent.New(llmagent.Config{Name: "second", Model: secondLLM})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := runner.New(runner.Config{
+			AppName:           "test_app",
+			Agent:             newSequentialAgent(t, []agent.Agent{first, second}, "pipeline"),
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var confID string
+		for ev, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("Run() unexpected error: %v", err)
+			}
+			if ev != nil && ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p.FunctionCall != nil && p.FunctionCall.Name == toolconfirmation.FunctionCallName {
+						confID = p.FunctionCall.ID
+					}
+				}
+			}
+		}
+		if confID == "" {
+			t.Fatal("first turn did not emit adk_request_confirmation")
+		}
+		if firstLLM.calls != 1 {
+			t.Errorf("first agent's model called %d times, want 1", firstLLM.calls)
+		}
+		if secondLLM.callCounter != 0 {
+			t.Fatalf("second agent's model called %d times before approval, want 0", secondLLM.callCounter)
+		}
+
+		approval := &genai.Content{
+			Role: genai.RoleUser,
+			Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+				ID:       confID,
+				Name:     toolconfirmation.FunctionCallName,
+				Response: map[string]any{"confirmed": true},
+			}}},
+		}
+		for _, err := range r.Run(t.Context(), "user_id", "session_id", approval, agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("resume Run() unexpected error: %v", err)
+			}
+		}
+		if firstLLM.calls != 2 {
+			t.Errorf("first agent's model called %d times after approval, want 2", firstLLM.calls)
+		}
+		if secondLLM.callCounter != 0 {
+			t.Errorf("second agent's model called %d times after approval, want 0", secondLLM.callCounter)
+		}
+	})
+
+	t.Run("credential request stops sequence and skips after-agent callbacks", func(t *testing.T) {
+		authCfg := &toolauth.Config{
+			AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"},
+		}
+		authTool, err := functiontool.New(functiontool.Config{
+			Name:        "need_auth",
+			Description: "requests a credential",
+		}, func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			cred, err := authflow.GetAuthResponse(ctx, authCfg)
+			if err != nil {
+				return nil, err
+			}
+			if cred == nil {
+				if err := authflow.RequestCredential(ctx, authCfg); err != nil {
+					return nil, err
+				}
+				return map[string]any{"status": "pending"}, nil
+			}
+			return map[string]any{"status": "authenticated"}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		afterAgentRan := false
+		firstLLM := &singleCallLLM{call: &genai.FunctionCall{ID: "call-auth", Name: "need_auth", Args: map[string]any{}}}
+		first, err := llmagent.New(llmagent.Config{
+			Name:  "first",
+			Model: firstLLM,
+			Tools: []tool.Tool{authTool},
+			AfterAgentCallbacks: []agent.AfterAgentCallback{
+				func(agent.Context) (*genai.Content, error) {
+					afterAgentRan = true
+					return nil, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondLLM := &FakeLLM{id: 1}
+		second, err := llmagent.New(llmagent.Config{Name: "second", Model: secondLLM})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := runner.New(runner.Config{
+			AppName:           "test_app",
+			Agent:             newSequentialAgent(t, []agent.Agent{first, second}, "pipeline"),
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var credCallID string
+		var credResp map[string]any
+		for ev, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("Run() unexpected error: %v", err)
+			}
+			if ev != nil && ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p.FunctionCall != nil && p.FunctionCall.Name == toolauth.RequestCredentialFunctionCallName {
+						credCallID = p.FunctionCall.ID
+						cfgArg, _ := p.FunctionCall.Args["authConfig"].(map[string]any)
+						credResp = map[string]any{
+							"authScheme": cfgArg["authScheme"],
+							"exchangedAuthCredential": map[string]any{
+								"authType": toolauth.CredentialTypeHTTP,
+								"http": map[string]any{
+									"scheme":      "bearer",
+									"credentials": map[string]any{"token": "tok-1"},
+								},
+							},
+						}
+					}
+				}
+			}
+		}
+		if credCallID == "" {
+			t.Fatal("first turn did not emit adk_request_credential")
+		}
+		if afterAgentRan {
+			t.Error("first agent's AfterAgentCallback ran after EndInvocation")
+		}
+		if secondLLM.callCounter != 0 {
+			t.Fatalf("second agent's model called %d times before sign-in, want 0", secondLLM.callCounter)
+		}
+
+		credAnswer := &genai.Content{
+			Role: genai.RoleUser,
+			Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+				ID:       credCallID,
+				Name:     toolauth.RequestCredentialFunctionCallName,
+				Response: credResp,
+			}}},
+		}
+		for _, err := range r.Run(t.Context(), "user_id", "session_id", credAnswer, agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("resume Run() unexpected error: %v", err)
+			}
+		}
+		if !afterAgentRan {
+			t.Error("first agent's AfterAgentCallback did not run after sign-in completed first")
+		}
+		if secondLLM.callCounter != 0 {
+			t.Errorf("second agent's model called %d times after sign-in, want 0", secondLLM.callCounter)
+		}
+	})
+
+	longRunningCall := func() *genai.Content {
+		return &genai.Content{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{{
+				FunctionCall: &genai.FunctionCall{
+					ID:   "call-1",
+					Name: "wait_for_user",
+					Args: map[string]any{},
+				},
+			}},
+		}
+	}
+
+	streamingTests := []struct {
+		name              string
+		steps             []streamingStep
+		afterModel        []llmagent.AfterModelCallback
+		onModelError      []llmagent.OnModelErrorCallback
+		wantSecondCalls   int
+		wantToolCalls     int
+		wantNoPersistedLR bool
+	}{
+		{
+			name: "partial streaming long-running chunk replaced by AfterModelCallback does not pause",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{resp: &model.LLMResponse{Partial: false, Content: longRunningCall()}},
+			},
+			afterModel: []llmagent.AfterModelCallback{
+				func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+					if resp != nil && !resp.Partial {
+						return &model.LLMResponse{
+							Content: genai.NewContentFromText("replaced", genai.RoleModel),
+						}, nil
+					}
+					return nil, nil
+				},
+			},
+			wantSecondCalls:   1,
+			wantNoPersistedLR: true,
+		},
+		{
+			name: "partial streaming long-running chunk recovered by OnModelErrorCallback does not pause",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{err: errors.New("stream interrupted")},
+			},
+			onModelError: []llmagent.OnModelErrorCallback{
+				func(agent.Context, *model.LLMRequest, error) (*model.LLMResponse, error) {
+					return &model.LLMResponse{
+						Content: genai.NewContentFromText("fallback", genai.RoleModel),
+					}, nil
+				},
+			},
+			wantSecondCalls:   1,
+			wantNoPersistedLR: true,
+		},
+		{
+			name: "streaming long-running call without replacement still pauses",
+			steps: []streamingStep{
+				{resp: &model.LLMResponse{Partial: true, Content: longRunningCall()}},
+				{resp: &model.LLMResponse{Partial: false, Content: longRunningCall()}},
+			},
+			wantSecondCalls: 0,
+			wantToolCalls:   1,
+		},
+	}
+
+	for _, tc := range streamingTests {
+		t.Run(tc.name, func(t *testing.T) {
+			toolCalls := 0
+			waitTool, err := functiontool.New(functiontool.Config{
+				Name:          "wait_for_user",
+				Description:   "long-running tool",
+				IsLongRunning: true,
+			}, func(agent.Context, struct{}) (map[string]any, error) {
+				toolCalls++
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, err := llmagent.New(llmagent.Config{
+				Name:                  "first",
+				Model:                 &streamingLLM{steps: tc.steps},
+				Tools:                 []tool.Tool{waitTool},
+				AfterModelCallbacks:   tc.afterModel,
+				OnModelErrorCallbacks: tc.onModelError,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondLLM := &FakeLLM{id: 1}
+			second, err := llmagent.New(llmagent.Config{Name: "second", Model: secondLLM})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sessSvc := session.InMemoryService()
+			r, err := runner.New(runner.Config{
+				AppName:           "test_app",
+				Agent:             newSequentialAgent(t, []agent.Agent{first, second}, "pipeline"),
+				SessionService:    sessSvc,
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			sawPartialLongRunning := false
+			for ev, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{
+				StreamingMode: agent.StreamingModeSSE,
+			}) {
+				if err != nil {
+					t.Fatalf("Run() unexpected error: %v", err)
+				}
+				if ev != nil && ev.Partial && slices.Contains(ev.LongRunningToolIDs, "call-1") {
+					sawPartialLongRunning = true
+				}
+			}
+			if !sawPartialLongRunning {
+				t.Fatal("expected streaming partial event with LongRunningToolIDs")
+			}
+			if toolCalls != tc.wantToolCalls {
+				t.Errorf("wait_for_user tool called %d times, want %d", toolCalls, tc.wantToolCalls)
+			}
+			if secondLLM.callCounter != tc.wantSecondCalls {
+				t.Errorf("second agent's model called %d times, want %d", secondLLM.callCounter, tc.wantSecondCalls)
+			}
+			if tc.wantNoPersistedLR {
+				gotSess, err := sessSvc.Get(t.Context(), &session.GetRequest{
+					AppName:   "test_app",
+					UserID:    "user_id",
+					SessionID: "session_id",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for ev := range gotSess.Session.Events().All() {
+					if len(ev.LongRunningToolIDs) > 0 {
+						t.Errorf("persisted session event has unexpected LongRunningToolIDs: %v", ev.LongRunningToolIDs)
+					}
+				}
 			}
 		})
 	}
