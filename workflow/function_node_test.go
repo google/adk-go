@@ -735,8 +735,9 @@ func TestFunctionNode_ValidatesInputOnAssertionHitPath(t *testing.T) {
 			t.Errorf("valid input rejected: %v", err)
 		}
 		err = runOnce(t, node, Input{Name: "too-long"})
-		if err == nil || !strings.Contains(err.Error(), "validation failed for input") {
-			t.Errorf("over-length input: err = %v, want validation failure", err)
+		wantErr := fmt.Sprintf("validation failed for input %T", Input{})
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("over-length input: err = %v, want error containing %q", err, wantErr)
 		}
 	})
 
@@ -749,8 +750,9 @@ func TestFunctionNode_ValidatesInputOnAssertionHitPath(t *testing.T) {
 			t.Errorf("valid input rejected: %v", err)
 		}
 		err = runOnce(t, node, Input{Name: "too-long"})
-		if err == nil || !strings.Contains(err.Error(), "validation failed for input") {
-			t.Errorf("over-length input: err = %v, want validation failure", err)
+		wantErr := fmt.Sprintf("validation failed for input %T", Input{})
+		if err == nil || !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("over-length input: err = %v, want error containing %q", err, wantErr)
 		}
 	})
 }
@@ -834,5 +836,56 @@ func TestFunctionNode_NonContentOutputGoesToOutput(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, ev.Output); diff != "" {
 		t.Errorf("event.Output mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestFunctionNode_ReportsExpectedInputTypeOnConversionError(t *testing.T) {
+	tests := []struct {
+		name string
+		node *FunctionNode
+	}{
+		{
+			name: "plain",
+			node: NewFunctionNode[int, string](
+				"plain",
+				func(_ agent.Context, input int) (string, error) {
+					return "", nil
+				},
+				defaultNodeConfig,
+			),
+		},
+		{
+			name: "emitting",
+			node: NewEmittingFunctionNode[int, string](
+				"emitting",
+				func(_ agent.Context, input int, _ func(*session.Event) error) (string, error) {
+					return "", nil
+				},
+				defaultNodeConfig,
+			),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := agent.NewContext(newMockCtx(t))
+
+			var gotErr error
+			for _, err := range tc.node.Run(ctx, "not-an-int") {
+				if err != nil {
+					gotErr = err
+					break
+				}
+			}
+
+			if gotErr == nil {
+				t.Fatal("expected input conversion error, got nil")
+			}
+
+			if !strings.Contains(gotErr.Error(), "expected int") {
+				t.Errorf("error = %v, want error containing %q",
+					gotErr, "expected int")
+			}
+		})
 	}
 }
