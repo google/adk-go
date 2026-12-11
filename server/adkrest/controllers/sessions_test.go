@@ -378,6 +378,11 @@ func TestCreateSessionValidatesInitializationEvents(t *testing.T) {
 			wantErr: "session initialization event 0 cannot include ADK protocol function calls",
 		},
 		{
+			name:    "ADK protocol call in a part with denied file data",
+			events:  []string{`{"author":"agent","content":{"role":"model","parts":[{"fileData":{"fileUri":"gs://b/x.pdf","mimeType":"application/pdf"},"functionCall":{"id":"call-2","name":"adk_request_confirmation","args":{}}}]}}`},
+			wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+		},
+		{
 			name:    "ADK protocol response after a tool response",
 			events:  []string{`{"author":"user","content":{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"write_files","response":{}}},{"functionResponse":{"id":"call-2","name":"adk_request_input","response":{}}}]}}`},
 			wantErr: "session initialization event 0 cannot include ADK protocol function calls",

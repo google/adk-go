@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
@@ -266,6 +267,7 @@ func (s *streamingAgentRunWithEventsHandler) run(ctx context.Context, req *model
 	// The path mirrors Python AdkApp.streaming_agent_run_with_events,
 	// which does not force SSE mode. Sending both partial and final events here
 	// causes Gemini Enterprise to render duplicate answer text.
+	message = fileuriinternal.CheckContent(ctx, message, config.FileURIPolicy.CheckPart)
 	return r.Run(ctx, req.UserID, req.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeNone,
 	}), nil
