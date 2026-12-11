@@ -297,7 +297,7 @@ func Test_inMemoryService_SearchMemory_TokenizationNFCAndScriptSplitting(t *test
 			want:  1,
 		},
 		{name: "Devanagari prefix", text: "\u0939\u093f\u0928\u094d\u0926\u0940", query: "\u0939", want: 1},
-		{name: "uncomposed combining mark separates words", text: "q\u0301", query: "q", want: 1},
+		{name: "uncomposed combining mark stays in the word", text: "q\u0301", query: "q", want: 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := memory.InMemoryService()
@@ -329,6 +329,25 @@ func Test_inMemoryService_SearchMemory_MixedScriptQuery(t *testing.T) {
 		// Stored text with İ.
 		{name: "dotted capital I leaves no partial word in event", text: "We flew to İstanbul.", query: "stanbul", want: 0},
 		{name: "dotted capital I leaves no i in event", text: "We flew to İstanbul.", query: "i", want: 0},
+		// From adk-python 50d22fcc5: combining marks are part of a word.
+		{name: "Thai vowel and tone marks", text: "ข้าวผัดอร่อยมาก", query: "ข้าว", want: 1},
+		{name: "Thai word sharing only bare letters", text: "ข่าว", query: "ข้าว", want: 0},
+		{name: "other Thai text", text: "ขอบคุณครับ", query: "ข้าว", want: 0},
+		{name: "Devanagari vowel signs", text: "मुझे हिंदी पसंद है", query: "हिंदी", want: 1},
+		{name: "other Devanagari text", text: "मैं हैदराबाद में रहता हूँ", query: "हिंदी", want: 0},
+		{name: "variation selector is not a word", text: "I love cats \u2764\uFE0F", query: "Dogs \u2764\uFE0F", want: 0},
+		{name: "Bengali vowel signs", text: "আমি ভাত খাই", query: "ভাত", want: 1},
+		{name: "other Bengali text", text: "ভালো আছি", query: "ভাত", want: 0},
+		{name: "Tamil vowel signs and virama", text: "தமிழ் எனக்கு பிடிக்கும்", query: "தமிழ்", want: 1},
+		{name: "other Tamil text", text: "நான் சாதம் சாப்பிடுகிறேன்", query: "தமிழ்", want: 0},
+		{name: "Latin word in Thai text", text: "ฉันใช้Pythonเขียนโปรแกรม", query: "Python", want: 1},
+		{name: "Thai word after a Latin word", text: "ฉันใช้Pythonเขียนโปรแกรม", query: "เขียน", want: 1},
+		{name: "other Thai word with a Latin word", text: "ฉันใช้Pythonเขียนโปรแกรม", query: "ข้าว", want: 0},
+		{name: "keycap emoji", text: "Room 1\uFE0F\u20E3 is free", query: "1\uFE0F\u20E3", want: 1},
+		{name: "digit is not a keycap emoji", text: "Room 1 is free", query: "1\uFE0F\u20E3", want: 0},
+		{name: "other digit is not a keycap emoji", text: "Room 2 is busy", query: "1\uFE0F\u20E3", want: 0},
+		{name: "Latin word with uncomposed marks", text: "ọ̀rọ̀ Yorùbá", query: "ọ̀rọ̀", want: 1},
+		{name: "other Latin word with marks", text: "ọmọ Yorùbá", query: "ọ̀rọ̀", want: 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := memory.InMemoryService()

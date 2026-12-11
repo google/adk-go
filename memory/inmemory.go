@@ -332,12 +332,27 @@ func extractWordsLower(text string) map[string]struct{} {
 	return res
 }
 
-// tokens returns the \w+ tokens of the NFC form of text, in their original
-// case.
+// tokens returns the words of the NFC form of text, in their original case:
+// runs of letters, numbers, underscores and combining marks, as adk-python's
+// extract_word_tokens does. Marks such as Thai tone marks and Devanagari
+// vowel signs are part of a word, but a mark with no letter before it is
+// dropped: the emoji variation selector U+FE0F would otherwise match any
+// emoji.
 func tokens(text string) iter.Seq[string] {
-	return strings.FieldsFuncSeq(norm.NFC.String(text), func(r rune) bool {
-		return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '_'
-	})
+	return func(yield func(string) bool) {
+		for word := range strings.FieldsFuncSeq(norm.NFC.String(text), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsNumber(r) && r != '_' && !isMark(r)
+		}) {
+			if word = strings.TrimLeftFunc(word, isMark); word != "" && !yield(word) {
+				return
+			}
+		}
+	}
+}
+
+// isMark reports whether r is a combining mark.
+func isMark(r rune) bool {
+	return r > unicode.MaxASCII && unicode.IsMark(r)
 }
 
 // extractSearchableWords returns the words a query or an event is matched on,
@@ -345,7 +360,7 @@ func tokens(text string) iter.Seq[string] {
 // extractWordsLower plus, for each token with non-ASCII characters, its runs
 // of Latin and of non-Latin characters. Japanese and Chinese are written
 // without spaces, so in 私はPythonを使う the run python becomes a word of its
-// own.
+// own. A combining mark stays in the run of the character before it.
 //
 // A token is split before it is lowercased. Lowercasing turns İ into i and
 // U+0307, which is not Latin, so splitting afterwards would make words of
@@ -360,6 +375,9 @@ func extractSearchableWords(text string) map[string]struct{} {
 		}
 		start, runLatin := 0, false
 		for i, r := range word {
+			if isMark(r) {
+				continue
+			}
 			latin := isLatin(r)
 			if i > 0 && latin != runLatin {
 				words[lower.String(word[start:i])] = struct{}{}
