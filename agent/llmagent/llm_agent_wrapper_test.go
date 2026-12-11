@@ -2233,6 +2233,22 @@ func TestLlmAgent_OutputArtifact_SetModelResponseWorkaroundRejected(t *testing.T
 	}
 }
 
+func TestOutputArtifact_RejectsModelWithoutNativeSchemaAndNoTools(t *testing.T) {
+	_, err := llmagent.New(llmagent.Config{
+		Name: "writer",
+		Model: &namedVariantLLM{
+			scriptedLLM: &scriptedLLM{},
+			name:        "custom",
+			caps:        model.Capabilities{NoNativeOutputSchema: true},
+		},
+		OutputSchema:   &genai.Schema{Type: genai.TypeObject},
+		OutputArtifact: "design.md",
+	})
+	if err == nil || !strings.Contains(err.Error(), "needs set_model_response for structured output, which OutputArtifact does not support") {
+		t.Errorf("llmagent.New() error = %v, want an OutputArtifact/OutputSchema conflict", err)
+	}
+}
+
 func runSequentialWithOptionalLive(t *testing.T, doLive bool, turn *model.LLMResponse) (*namedVariantLLM, int, error) {
 	t.Helper()
 

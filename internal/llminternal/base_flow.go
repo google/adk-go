@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -1093,9 +1094,9 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 			// Handle function calls.
 
-			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
-			if err != nil {
-				yield(nil, err)
+			ev, callErr := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
+			if callErr != nil && (ev == nil || !errors.Is(callErr, errSetModelResponseFailed)) {
+				yield(nil, callErr)
 				return
 			}
 			if ev == nil {
@@ -1116,6 +1117,15 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 				if !yield(toolConfirmationEvent, nil) {
 					return
 				}
+			}
+
+			// The validation error is already in the tool response. End this
+			// step without making it final, so the model can correct its call.
+			if callErr != nil {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+				}
+				return
 			}
 
 			// If the model response is structured, yield it as a final model response event.
@@ -1662,6 +1672,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	}
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
+	var requiredOutputFailed atomic.Bool
 
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
@@ -1687,6 +1698,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 
 			var result map[string]any
 			var curTool tool.Tool
+			var successfulOutputTool bool
 			if fnCall.Name == "stop_streaming" {
 				funcToStop, _ := fnCall.Args["function_name"].(string)
 				var status string
@@ -1830,7 +1842,14 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, funcTool, args)
+					var callErr error
+					result, callErr = f.callTool(toolCtx, funcTool, args)
+					if outputTool, ok := funcTool.(*setModelResponseTool); ok && outputTool.requireValidOutput {
+						successfulOutputTool = callErr == nil
+						if !successfulOutputTool {
+							requiredOutputFailed.Store(true)
+						}
+					}
 				}
 			}
 
@@ -1894,8 +1913,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 				traceTool = &fakeTool{name: fnCall.Name}
 			}
 			var toolErr error
-			resultErr := result["error"]
-			if resultErr != nil {
+			if resultErr := result["error"]; resultErr != nil && !successfulOutputTool {
 				if err, ok := resultErr.(error); ok {
 					toolErr = err
 				} else if errStr, ok := resultErr.(string); ok {
@@ -1913,10 +1931,10 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	}
 	platform.RunTasks(ctx, tasks)
 	mergedEvent, err = mergeParallelFunctionResponseEvents(fnResponseEvents)
-	if err != nil {
-		return mergedEvent, err
+	if err == nil && requiredOutputFailed.Load() {
+		err = errSetModelResponseFailed
 	}
-	return mergedEvent, nil
+	return mergedEvent, err
 }
 
 func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any, err error) (map[string]any, error) {
@@ -1998,14 +2016,17 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+// callTool returns the response seen by the model and the Go error, if any,
+// that remains after tool callbacks. A successful response may have an "error" key.
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
 			return tool.Run(toolCtx, fArgs)
 		})
 	}
-	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
+	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
+	return toolResponseMap(tool.Name(), response, err), err
 }
 
 // finishToolCall passes the error of a tool call to the on-tool-error
@@ -2013,8 +2034,12 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 // function response for the model.
 func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
 	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
+	return toolResponseMap(tool.Name(), response, err)
+}
+
+func toolResponseMap(name string, response map[string]any, err error) map[string]any {
 	if err != nil {
-		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
+		errText, _ := toolinternal.ModelErrorText(name, err)
 		return map[string]any{"error": errText}
 	}
 	return response

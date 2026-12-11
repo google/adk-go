@@ -103,6 +103,31 @@ func TestOutputSchemaRequestProcessor(t *testing.T) {
 		}
 	})
 
+	t.Run("LegacyComboFallbackWithEmptyToolset", func(t *testing.T) {
+		baseAgent := utils.Must(agent.New(agent.Config{Name: "LegacyComboAgent"}))
+		ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Agent: &mockLLMAgent{
+				Agent: baseAgent,
+				s: &State{
+					Model:        &mockLLM{name: "gemini-2.5-flash"},
+					OutputSchema: schema,
+					Toolsets:     []tool.Toolset{&mockToolset{name: "empty"}},
+				},
+			},
+		})
+		req := &model.LLMRequest{}
+		flow := &Flow{}
+		for _, err := range toolProcessor(ctx, req, flow) {
+			t.Fatalf("toolProcessor yielded: %v", err)
+		}
+		for _, err := range outputSchemaRequestProcessor(ctx, req, flow) {
+			t.Fatalf("outputSchemaRequestProcessor yielded: %v", err)
+		}
+		if req.Config == nil || !strings.Contains(strings.Join(utils.TextParts(req.Config.SystemInstruction), " "), "other tools") {
+			t.Error("legacy combo fallback should keep its other-tools instruction")
+		}
+	})
+
 	t.Run("NoOpWhenNoTools", func(t *testing.T) {
 		baseAgent := utils.Must(agent.New(agent.Config{Name: "SchemaAgentNoTools"}))
 		mockAgent := &mockLLMAgent{
@@ -185,6 +210,92 @@ func TestOutputSchemaRequestProcessor(t *testing.T) {
 			t.Error("set_model_response tool should NOT be added when native support is available")
 		}
 	})
+}
+
+func TestOutputSchemaRequestProcessors_Capabilities(t *testing.T) {
+	// A lowercase object schema is accepted by ADK as well as the wire format.
+	schema := &genai.Schema{Type: genai.Type("object")}
+	tests := []struct {
+		name      string
+		caps      model.Capabilities
+		withTools bool
+		mode      Mode
+		wantTool  bool
+	}{
+		{name: "zero_value_with_no_tools"},
+		{name: "zero_value_with_tools", withTools: true, wantTool: true},
+		{name: "native_combo_with_no_tools", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true}},
+		{name: "native_combo_with_tools", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true}, withTools: true},
+		{name: "no_native_with_no_tools", caps: model.Capabilities{NoNativeOutputSchema: true}, wantTool: true},
+		{name: "no_native_with_tools", caps: model.Capabilities{NoNativeOutputSchema: true}, withTools: true, wantTool: true},
+		{name: "no_native_overrides_combo_with_no_tools", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true, NoNativeOutputSchema: true}, wantTool: true},
+		{name: "no_native_overrides_combo_with_tools", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true, NoNativeOutputSchema: true}, withTools: true, wantTool: true},
+		{name: "task_still_uses_finish_task", caps: model.Capabilities{NoNativeOutputSchema: true}, mode: ModeTask},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state := &State{
+				Mode:         tt.mode,
+				Model:        &mockLLM{name: "custom", caps: tt.caps},
+				OutputSchema: schema,
+			}
+			if tt.withTools {
+				state.Tools = []tool.Tool{&mockTool{name: "lookup"}}
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent: &mockLLMAgent{Agent: utils.Must(agent.New(agent.Config{Name: "SchemaAgent"})), s: state},
+			})
+			req := &model.LLMRequest{}
+			f := &Flow{}
+			for _, err := range basicRequestProcessor(ctx, req, f) {
+				t.Fatalf("basicRequestProcessor unexpectedly yielded: %v", err)
+			}
+			for _, err := range outputSchemaRequestProcessor(ctx, req, f) {
+				t.Fatalf("outputSchemaRequestProcessor unexpectedly yielded: %v", err)
+			}
+			if _, got := req.Tools["set_model_response"]; got != tt.wantTool {
+				t.Errorf("set_model_response present = %v, want %v", got, tt.wantTool)
+			}
+			wantNative := !tt.wantTool && tt.mode != ModeTask
+			if got := req.Config.ResponseSchema != nil; got != wantNative {
+				t.Errorf("native response schema present = %v, want %v", got, wantNative)
+			}
+			wantMIME := ""
+			if wantNative {
+				wantMIME = "application/json"
+			}
+			if got := req.Config.ResponseMIMEType; got != wantMIME {
+				t.Errorf("ResponseMIMEType = %q, want %q", got, wantMIME)
+			}
+		})
+	}
+}
+
+func TestOutputSchemaRequestProcessor_NoNativeRejectsNonObject(t *testing.T) {
+	for _, schemaType := range []genai.Type{genai.TypeArray, genai.TypeString} {
+		t.Run(string(schemaType), func(t *testing.T) {
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent: &mockLLMAgent{
+					Agent: utils.Must(agent.New(agent.Config{Name: "SchemaAgent"})),
+					s: &State{
+						Model:        &mockLLM{name: "custom", caps: model.Capabilities{NoNativeOutputSchema: true}},
+						OutputSchema: &genai.Schema{Type: schemaType},
+					},
+				},
+			})
+			req := &model.LLMRequest{}
+			var gotErr error
+			for _, err := range outputSchemaRequestProcessor(ctx, req, &Flow{}) {
+				gotErr = err
+			}
+			if gotErr == nil || !strings.Contains(gotErr.Error(), "requires an object output schema") {
+				t.Errorf("outputSchemaRequestProcessor error = %v, want an object-schema error", gotErr)
+			}
+			if _, ok := req.Tools["set_model_response"]; ok {
+				t.Error("set_model_response was packed with an unsupported schema")
+			}
+		})
+	}
 }
 
 func TestOutputSchemaRequestProcessor_LiveAndNonLive(t *testing.T) {

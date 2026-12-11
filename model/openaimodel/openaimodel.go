@@ -58,6 +58,22 @@ type ClientConfig struct {
 	// [APIResponses], so a configuration written before this field existed
 	// keeps the endpoint it already used.
 	API API
+
+	// UseOutputSchemaTool makes agents send their OutputSchema (including a
+	// typed workflow node's output schema) as a set_model_response function
+	// tool instead of a native response format. Enable it for endpoints that
+	// support function calling but cannot use native structured output. The
+	// zero value keeps native output.
+	//
+	// The fallback requires an object-shaped schema and does not support
+	// OutputArtifact. ADK does not request strict argument validation from
+	// either API. Instead, set_model_response validates the arguments after
+	// the model replies. If validation fails and no tool callback recovers,
+	// the model receives the error as a tool response and can retry within
+	// the normal invocation limits.
+	// Task-mode agents continue to use finish_task. Direct GenerateContent
+	// calls and schemas explicitly set in GenerateContentConfig are unchanged.
+	UseOutputSchemaTool bool
 }
 
 // FinishMessageKey is the [model.LLMResponse.CustomMetadata] key under which a
@@ -99,17 +115,23 @@ func NewModel(_ context.Context, modelName string, cfg *ClientConfig) (model.LLM
 	// option may change the base URL without a way to inspect it.
 	_, envBaseURL := os.LookupEnv("OPENAI_BASE_URL")
 	openAIEndpoint := cfg.BaseURL == "" && !envBaseURL && len(cfg.Options) == 0
+	caps := model.Capabilities{
+		AcceptsOutputSchemaAndTools: !cfg.UseOutputSchemaTool,
+		NoNativeOutputSchema:        cfg.UseOutputSchemaTool,
+	}
 	switch cfg.API {
 	case "", APIResponses:
+		m := responses.New(&client, modelName, caps)
 		if openAIEndpoint {
-			return responses.OpenAIModel{Model: responses.New(&client, modelName)}, nil
+			return responses.OpenAIModel{Model: m}, nil
 		}
-		return responses.New(&client, modelName), nil
+		return m, nil
 	case APIChatCompletions:
+		m := completions.New(&client, modelName, caps)
 		if openAIEndpoint {
-			return completions.OpenAIModel{Model: completions.New(&client, modelName)}, nil
+			return completions.OpenAIModel{Model: m}, nil
 		}
-		return completions.New(&client, modelName), nil
+		return m, nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedAPI, cfg.API)
 	}

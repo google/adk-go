@@ -138,6 +138,9 @@ func New(cfg Config) (agent.Agent, error) {
 		return nil, err
 	}
 	if a.OutputArtifact != "" && llminternal.NeedsOutputSchemaProcessor(&a.State) {
+		if cfg.Model.Capabilities().NoNativeOutputSchema {
+			return nil, fmt.Errorf("agent %q cannot combine OutputArtifact %q with OutputSchema: model %q needs set_model_response for structured output, which OutputArtifact does not support; remove OutputSchema or OutputArtifact, or use a model that supports native structured output", cfg.Name, cfg.OutputArtifact, cfg.Model.Name())
+		}
 		return nil, fmt.Errorf("agent %q cannot combine OutputArtifact %q with OutputSchema: model %q cannot use OutputSchema together with %s without the set_model_response tool, which OutputArtifact does not support; remove OutputSchema or OutputArtifact, or use a model that supports OutputSchema with tools, such as Gemini 2.0 or later on Vertex AI", cfg.Name, cfg.OutputArtifact, cfg.Model.Name(), describeTools(&a.State))
 	}
 

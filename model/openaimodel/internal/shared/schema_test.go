@@ -61,6 +61,41 @@ func TestSchemaToMap(t *testing.T) {
 	}
 }
 
+func TestNormalizeToolSchemaPreservesLiteralData(t *testing.T) {
+	maxItems := int64(9007199254740993)
+	schema := &genai.Schema{
+		Type:    genai.TypeObject,
+		Example: map[string]any{"type": "OBJECT"},
+		Properties: map[string]*genai.Schema{
+			"items": {
+				Type:     genai.TypeArray,
+				MaxItems: &maxItems,
+				Items:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}},
+				Default:  []any{map[string]any{"type": "STRING"}},
+			},
+		},
+	}
+	got, err := NormalizeToolSchema(schema)
+	if err != nil {
+		t.Fatalf("NormalizeToolSchema() error = %v", err)
+	}
+	want := map[string]any{
+		"type":    "object",
+		"example": map[string]any{"type": "OBJECT"},
+		"properties": map[string]any{
+			"items": map[string]any{
+				"type":     "array",
+				"maxItems": json.RawMessage("9007199254740993"),
+				"items":    map[string]any{"anyOf": []any{map[string]any{"type": "string"}}},
+				"default":  []any{map[string]any{"type": "STRING"}},
+			},
+		},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("NormalizeToolSchema() = %#v, want %#v", got, want)
+	}
+}
+
 func TestNormalizeSchema(t *testing.T) {
 	tests := []struct {
 		name    string

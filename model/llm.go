@@ -34,10 +34,8 @@ type LLM interface {
 
 // Capabilities holds the resolved capabilities of an [LLM] instance.
 //
-// Each field reports whether the model supports a specific optional feature.
-// The zero value (Capabilities{}) indicates that none of the optional
-// capabilities are supported. Capabilities is a value type and is safe for
-// concurrent use.
+// The zero value preserves the default behavior: native output schemas can be
+// used on their own. Capabilities is a value type and is safe for concurrent use.
 type Capabilities struct {
 	// AcceptsOutputSchemaAndTools reports whether the model accepts a native
 	// output schema (GenerateContentConfig.ResponseSchema) together with tools
@@ -47,8 +45,16 @@ type Capabilities struct {
 	// toolsets), ADK omits ResponseSchema and ResponseMIMEType from the
 	// request config and instead instructs the model to return its structured
 	// answer through a synthetic function tool. When an agent has no tools,
-	// ADK still sends the output schema natively.
+	// ADK still sends the output schema natively, unless NoNativeOutputSchema
+	// is true.
 	AcceptsOutputSchemaAndTools bool
+
+	// NoNativeOutputSchema reports that the model cannot accept a native
+	// output schema, with or without tools. Agents with an output schema use
+	// set_model_response instead, regardless of AcceptsOutputSchemaAndTools.
+	// The fallback requires an object output schema. Task-mode agents
+	// continue to use finish_task.
+	NoNativeOutputSchema bool
 }
 
 // RunHTTPOptionsFilter is implemented by an LLM that cannot send every field
