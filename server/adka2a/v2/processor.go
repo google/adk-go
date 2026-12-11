@@ -18,10 +18,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/log"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -48,6 +50,9 @@ type eventProcessor struct {
 
 	// failedCause records the raw error cause of a failure.
 	failedCause error
+
+	// failedDetailsRedacted controls whether to warn when the stored failure becomes final.
+	failedDetailsRedacted bool
 
 	// inputRequiredProcessor is used to postpone sending input-required in response to long-running function tool calls.
 	// inputRequiredProcessor.event will be sent as the final Task status update if failedEvent is nil.
@@ -94,26 +99,30 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 		return nil, fmt.Errorf("input required processing failed: %w", err)
 	}
 
-	parts, err := p.convertParts(ctx, event)
+	resp := &event.LLMResponse
+	failed := resp.ErrorCode != "" || resp.ErrorMessage != ""
+	redact := failed && p.shouldRedactRemoteFailure(event)
+	var redactedText string
+	if redact {
+		redactedText = resp.ErrorMessage
+		redactRemoteFailureMeta(eventMeta, event.CustomMetadata)
+	}
+
+	parts, err := p.convertParts(ctx, event, redactedText)
 	if err != nil {
 		return nil, err
 	}
 
-	resp := event.LLMResponse
-	if resp.ErrorCode != "" || resp.ErrorMessage != "" {
+	if failed && p.failedEvent == nil {
 		// TODO(yarolegovich): consider merging responses if multiple errors can be produced during an invocation
-		if p.failedEvent == nil {
-			// terminal event might add additional keys to its metadata when it's dispatched and these changes should
-			// not be reflected in this event's metadata
-			terminalEventMeta := maps.Clone(eventMeta)
-			err := errorFromResponse(&resp)
-			p.failedCause = err
-			// Matches adk-python (from_adk_event.py:127-132), which still relays
-			// model error responses (event.error_message) to the peer while redacting
-			// uncaught runner exceptions.
-			p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
-			p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
-		}
+		// Clone metadata so dispatching the terminal event cannot modify the artifact metadata.
+		terminalEventMeta := maps.Clone(eventMeta)
+		p.failedCause = errorFromResponse(resp)
+		p.failedDetailsRedacted = redact
+		// Match adk-python's local model error handling (from_adk_event.py:127-132).
+		// Relayed failures honor the exposure setting because peer error text crosses a trust boundary.
+		p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, p.failedCause, terminalEventMeta, !redact)
+		p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
 	}
 
 	if len(parts) == 0 {
@@ -157,10 +166,30 @@ func (p *eventProcessor) makeTaskFailedEvent(ctx context.Context, cause error, e
 		if eventMeta, err := toEventMeta(p.meta, event); err != nil {
 			log.Warn(ctx, "failed to convert event metadata for task failed event", "cause", err)
 		} else {
+			if (event.ErrorCode != "" || event.ErrorMessage != "") && p.shouldRedactRemoteFailure(event) {
+				redactRemoteFailureMeta(eventMeta, event.CustomMetadata)
+			}
 			meta = eventMeta
 		}
 	}
 	return toTaskFailedUpdateEvent(p.reqCtx, cause, meta, p.exposeErrorDetails)
+}
+
+func (p *eventProcessor) shouldRedactRemoteFailure(event *session.Event) bool {
+	if p.exposeErrorDetails {
+		return false
+	}
+	taskID, _ := GetA2ATaskInfo(event)
+	_, hasResponse := event.CustomMetadata[ToADKMetaKey("response")]
+	return taskID != "" || hasResponse
+}
+
+func redactRemoteFailureMeta(meta, customMeta map[string]any) {
+	// RemoteAgent stores the original peer response for local use.
+	customMeta = maps.Clone(customMeta)
+	delete(customMeta, ToADKMetaKey("response"))
+	meta[metadataCustomMetaKey] = customMeta
+	delete(meta, metadataErrorCodeKey)
 }
 
 func (p *eventProcessor) updateTerminalActions(event *session.Event) {
@@ -170,11 +199,17 @@ func (p *eventProcessor) updateTerminalActions(event *session.Event) {
 	}
 }
 
-func (p *eventProcessor) convertParts(ctx context.Context, event *session.Event) ([]*a2a.Part, error) {
+func (p *eventProcessor) convertParts(ctx context.Context, event *session.Event, redactedText string) ([]*a2a.Part, error) {
 	if event.Content == nil || len(event.Content.Parts) == 0 {
 		return nil, nil
 	}
 	parts := event.Content.Parts
+	if redactedText != "" {
+		// An unmarked peer status part can also be present in event content.
+		parts = slices.DeleteFunc(slices.Clone(parts), func(part *genai.Part) bool {
+			return part.Text == redactedText
+		})
+	}
 	if p.partConverter == nil {
 		return ToA2AParts(parts, event.LongRunningToolIDs)
 	}
