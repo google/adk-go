@@ -31,8 +31,9 @@ type ExecutorContext interface {
 
 	// SessionID is ID of the session. It is passed as contextID in A2A request.
 	SessionID() string
-	// UserID is ID of the user who made the request. The information is either extracted from [a2asrv.CallContext]
-	// or derived from session ID for unauthenticated requests.
+	// UserID is ID of the user who made the request. It is the name of the authenticated user on the
+	// [a2asrv.CallContext], or "A2A_USER_" followed by the context ID when the caller is not authenticated,
+	// even if the unauthenticated user carries a name.
 	UserID() string
 	// AgentName is the name of the root agent.
 	AgentName() string
