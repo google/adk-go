@@ -783,7 +783,7 @@ func RepairAfterAppend(stored *session.Event, known map[string]struct{}, latest 
 		if ev == nil || hasCompaction(ev) {
 			continue
 		}
-		if !inRange(ev, rng) || excludes(rng, ev) {
+		if !inRange(ev, rng) {
 			continue
 		}
 		k := refKey(ev)
