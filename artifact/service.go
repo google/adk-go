@@ -71,8 +71,10 @@ type SaveRequest struct {
 	// Below are optional fields.
 
 	// CustomMetadata contains caller-defined metadata persisted with the artifact.
-	// Service implementations must convert each value to its string representation
-	// when saving it and return the value as a string.
+	// String values are preserved by every backend; non-string values depend on
+	// the backend (JSON-backed services preserve native JSON types, while other
+	// backends such as the in-memory and Cloud Storage services convert values to
+	// strings).
 	CustomMetadata map[string]any
 
 	// Deprecated: Save ignores Version. Every Save creates a new version and
@@ -98,10 +100,13 @@ func (req *SaveRequest) Validate() error {
 }
 
 // validate is the shared request validation, with allowRef tolerating an
-// artifact reference part. Every Service calls Validate() (allowRef false),
-// which rejects a part that is neither text nor inline data; this is a shared
-// contract that backends such as GCS rely on. Only the in-memory service
-// understands references, so it is the sole caller that sets allowRef.
+// artifact reference part. Backends that forbid nested filenames and always
+// require SessionID (such as the in-memory and GCS services) call Validate()
+// (allowRef false), rejecting a part that is neither text nor inline data.
+// Only the in-memory service understands references, so it is the sole caller
+// that sets allowRef. Backends with different naming rules (such as
+// artifact/fileartifact) enforce the same part requirement in their own
+// validation.
 func (req *SaveRequest) validate(allowRef bool) error {
 	// Define the fields to check in the desired order
 	fieldsToCheck := []requiredField{
@@ -304,8 +309,11 @@ type ArtifactVersion struct {
 	// is not necessarily a download endpoint or an authenticated HTTP URL.
 	CanonicalURI string
 
-	// Implementations must return a non-nil map containing only string values.
-	// It is empty when no custom metadata was saved.
+	// CustomMetadata holds caller-defined metadata saved with the version.
+	// Implementations must return a non-nil map (empty when none was saved).
+	// Value types depend on the backend: JSON-backed services preserve native
+	// JSON types, while other backends such as the in-memory and Cloud Storage
+	// services convert values to strings.
 	CustomMetadata map[string]any
 
 	// CreateTime is when this artifact version was created.
