@@ -77,7 +77,8 @@ func (d *operationDetails) noteLLMRequest(req *model.LLMRequest) {
 	d.request = content
 	if onSpan {
 		// ponytail: span attributes cannot be removed, so an edit that drops a
-		// message key, or grows it past the size limit, leaves the earlier value.
+		// message key, or grows it past what trimToFit can cut to the size limit,
+		// leaves the earlier value.
 		d.span.SetAttributes(spanContentAttributes(content)...)
 	}
 	if onEvent {
@@ -126,10 +127,10 @@ func partEqual(x, y contentValue) bool {
 		return ok && xv == yv
 	case toolCallPart:
 		yv, ok := y.(toolCallPart)
-		return ok && xv.Type == yv.Type && xv.ID == yv.ID && xv.Name == yv.Name && rawJSONEqual(xv.Arguments, yv.Arguments)
+		return ok && xv.Type == yv.Type && xv.ID == yv.ID && xv.Name == yv.Name && xv.Truncated == yv.Truncated && rawJSONEqual(xv.Arguments, yv.Arguments)
 	case toolResponsePart:
 		yv, ok := y.(toolResponsePart)
-		return ok && xv.Type == yv.Type && xv.ID == yv.ID && xv.Name == yv.Name && rawJSONEqual(xv.Response, yv.Response)
+		return ok && xv.Type == yv.Type && xv.ID == yv.ID && xv.Name == yv.Name && xv.Truncated == yv.Truncated && rawJSONEqual(xv.Response, yv.Response)
 	}
 	return reflect.DeepEqual(x, y)
 }
