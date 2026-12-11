@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/url"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -49,6 +50,7 @@ type connectionRefresher struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	dropping  sync.WaitGroup // sessions closing after drop
 }
 
 // refreshableErrors is a list of errors that should trigger a connection refresh.
@@ -86,6 +88,7 @@ func (c *connectionRefresher) Close() error {
 		if session != nil {
 			c.closeErr = session.Close()
 		}
+		c.dropping.Wait()
 	})
 	return c.closeErr
 }
@@ -137,7 +140,10 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 
 // withRetry executes fn with the current session, and if it fails, attempts to refresh
 // the connection and retry once. Returns the result, whether a reconnection occurred, and any error.
-func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (T, bool, error) {
+func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (_ T, _ bool, err error) {
+	// Every error of a call leaves through here, so a refused request's URL is
+	// stripped once, whichever step failed.
+	defer func() { err = stripStatusURL(err) }()
 	var zero T
 
 	session, err := c.getSession(ctx)
@@ -147,14 +153,25 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 
 	result, err := fn(session)
 	if err != nil {
-		if !shouldRefreshConnection(err) {
+		if _, ok := errors.AsType[*statusError](err); ok {
+			// The SDK keeps the session after a transport error. Drop it so
+			// the next call reconnects, as it would after an HTTP error status.
+			c.drop(ctx, session)
+			return zero, false, err
+		}
+		if !shouldRefreshConnection(c.transport, err) {
 			return zero, false, err
 		}
 		session, refreshErr := c.refreshConnection(ctx)
 		if refreshErr != nil {
-			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, refreshErr)
+			// refreshErr is formatted, not wrapped, so the exit above cannot
+			// reach into it.
+			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, stripStatusURL(refreshErr))
 		}
 		result, err = fn(session)
+		if _, ok := errors.AsType[*statusError](err); ok {
+			c.drop(ctx, session)
+		}
 		return result, true, err
 	}
 	return result, false, err
@@ -162,7 +179,17 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 
 // shouldRefreshConnection returns true if the error indicates we should
 // attempt to refresh the MCP connection.
-func shouldRefreshConnection(err error) bool {
+func shouldRefreshConnection(transport mcp.Transport, err error) bool {
+	// An error that passed through http.Client means the request may have
+	// reached the server, so a resend could run a tool twice. Before v1.6.0
+	// go-sdk formatted these errors to text on the streamable transport only,
+	// so 1.x never retried them there. The SSE transport always returned them
+	// as is and keeps retrying.
+	if _, ok := transport.(*mcp.StreamableClientTransport); ok {
+		if _, ok := errors.AsType[*url.Error](err); ok {
+			return false
+		}
+	}
 	for _, target := range refreshableErrors {
 		if errors.Is(err, target) {
 			return true
@@ -191,6 +218,20 @@ func (c *connectionRefresher) getSession(ctx context.Context) (*mcp.ClientSessio
 
 	c.session = session
 	return c.session, nil
+}
+
+// drop forgets session if it is still the current one, and closes it in the
+// background: Close waits for other calls on the session and sends a request
+// to the server.
+func (c *connectionRefresher) drop(ctx context.Context, session *mcp.ClientSession) {
+	if c.mu.Acquire(ctx, 1) != nil {
+		return
+	}
+	defer c.mu.Release(1)
+	if c.session == session {
+		c.session = nil
+		c.dropping.Go(func() { _ = session.Close() })
+	}
 }
 
 func (c *connectionRefresher) refreshConnection(ctx context.Context) (*mcp.ClientSession, error) {
