@@ -84,10 +84,20 @@ func (r *Runner) runNode(
 	defer r.settleContextCaches(ctx, storedSession)
 
 	invocationFailed := false
+	// runErr holds the first error that ended the run; once the event stream
+	// has ended it decides between after_run and on_run_error. See the
+	// matching comment in run.
+	var runErr error
+	// Assigned once the invocation context exists, below; the compaction hook
+	// reads whatever it holds by the time it runs.
+	var invocationCtx agent.InvocationContext
 	emit := yield
 	yield = func(ev *session.Event, err error) bool {
 		if err != nil {
 			invocationFailed = true
+			if runErr == nil {
+				runErr = err
+			}
 		}
 		return emit(ev, err)
 	}
@@ -105,10 +115,9 @@ func (r *Runner) runNode(
 	// Deferring makes it unconditional.
 	//
 	// On an early exit the error cannot be yielded, because yield must not be
-	// called once it has returned false, so it is logged instead.
-	// Assigned once the invocation context exists, below. The compaction hook
-	// runs from a defer, so it reads whatever this holds by then.
-	var invocationCtx agent.InvocationContext
+	// called once it has returned false, so it is logged instead. Either way a
+	// failure is reported to on_run_error (notifyCompactionError).
+	// invocationCtx is declared above.
 
 	compacted := false
 	compactOnce := func() error {
@@ -116,7 +125,9 @@ func (r *Runner) runNode(
 			return nil
 		}
 		compacted = true
-		return r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+		err := r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+		r.notifyCompactionError(invocationCtx, err)
+		return err
 	}
 	defer func() {
 		if err := compactOnce(); err != nil {
@@ -142,6 +153,33 @@ func (r *Runner) runNode(
 	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
 	invocationCtx = ictx
 
+	// Plugin lifecycle: it ends however iteration ends, once the invocation
+	// context exists, including when the user-message append below fails:
+	// after_run for a run that did not fail, on_run_error for one that did or
+	// whose after_run failed. On the drained path it is run explicitly below,
+	// before compaction; the defer covers every other exit. It reads ictx when
+	// it runs, so it sees a user message rewritten by on_user_message.
+	pluginManager := r.pluginManager
+	afterRunDone := false
+	runAfterRunOnce := func() error {
+		if pluginManager == nil || afterRunDone {
+			return nil
+		}
+		afterRunDone = true
+		return pluginManager.RunAfterRunCallback(ictx, pluginRunError(ictx, runErr))
+	}
+	if pluginManager != nil {
+		defer func() {
+			// Reached with after_run still pending only when the run failed or
+			// the caller stopped reading, so its error cannot be yielded. It is
+			// recorded on the span.
+			if aerr := runAfterRunOnce(); aerr != nil {
+				invocationFailed = true // a failed run is not compacted
+				recordCallbackError(ictx, aerr)
+			}
+		}()
+	}
+
 	// Append the user message to history (also runs the on_user_message
 	// plugin callback), same as the agent path.
 	ictx, userEvent, err := r.appendMessageToSession(ictx, storedSession, msg, cfg.SaveInputBlobsAsArtifacts, r.pluginManager, opts.stateDelta)
@@ -149,17 +187,15 @@ func (r *Runner) runNode(
 		yield(nil, err)
 		return
 	}
+	// Carry a user message rewritten by on_user_message to compaction.
+	invocationCtx = ictx
 	if opts.yieldUserMessage && userEvent != nil {
 		if !yield(userEvent, nil) {
 			return
 		}
 	}
 
-	// Plugin lifecycle: defer after_run, run before_run, honor early exit.
-	pluginManager := r.pluginManager
 	if pluginManager != nil {
-		defer pluginManager.RunAfterRunCallback(ictx)
-
 		if event, err := r.runBeforeRunCallback(ictx); event != nil || err != nil {
 			yield(event, err)
 			return
@@ -235,6 +271,14 @@ func (r *Runner) runNode(
 		if !yield(event, nil) {
 			return
 		}
+	}
+
+	// Run after_run on the drained path before compaction, matching
+	// adk-python's order (after_run in the finally, then compaction). A
+	// failure is a run error: it is yielded, which also skips compaction.
+	if aerr := runAfterRunOnce(); aerr != nil {
+		yield(nil, aerr)
+		return
 	}
 
 	// Compact once the invocation is done and every event it produced has been

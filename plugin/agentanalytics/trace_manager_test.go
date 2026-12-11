@@ -185,7 +185,9 @@ func TestTraceManager_ConcurrentSiblingToolsRace(t *testing.T) {
 	})
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	agentStart := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
@@ -245,7 +247,9 @@ func TestTraceManager_OnToolErrorThenAfterTool_NoDoublePop(t *testing.T) {
 	errs.add(p.AfterToolCallback()(toolCtx, lookupTool, args, nil, toolErr))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	want := []string{EventAgentStarting, EventToolStarting, EventToolError, EventAgentCompleted, EventInvocationCompleted}
@@ -302,7 +306,9 @@ func TestTraceManager_AmbientOTelTraceIDInherited(t *testing.T) {
 	}))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	invocation := placeOf(onlyRowOfType(t, rows, EventInvocationStarting))
@@ -377,7 +383,9 @@ func TestTraceManager_StreamingTTFTAndSingleMarshaledLatency(t *testing.T) {
 	errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Partial: true, Content: textContent("model", "lo")}, nil))
 	errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "Hello"), TurnComplete: true}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if diff := cmp.Diff([]string{EventLLMRequest, EventLLMResponse, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -552,7 +560,9 @@ func TestTraceManager_UnknownToolErrorKeepsAgentSpan(t *testing.T) {
 	errs.add(p.OnToolErrorCallback()(withFunctionCall(mCtx, "call-1"), &fakeTool{name: "missing"}, nil, errors.New("tool not found")))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	want := []string{EventAgentStarting, EventToolError, EventAgentCompleted, EventInvocationCompleted}
@@ -584,7 +594,9 @@ func TestTraceManager_ModelCallSpans(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		errs.add(p.AfterModelCallback()(mCtx, response, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		latency := mustLatency(t, onlyRowOfType(t, rows, EventLLMResponse))
@@ -600,7 +612,9 @@ func TestTraceManager_ModelCallSpans(t *testing.T) {
 		errs.add(p.BeforeModelCallback()(mCtx, request))
 		errs.add(p.OnModelErrorCallback()(mCtx, request, errors.New("model unavailable")))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationError))
 		llmError := onlyRowOfType(t, rows, EventLLMError)
@@ -621,7 +635,9 @@ func TestTraceManager_ModelCallSpans(t *testing.T) {
 		errs.add(p.OnModelErrorCallback()(mCtx, request, errors.New("model unavailable")))
 		errs.add(p.AfterModelCallback()(mCtx, response, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		req, llmErr, res := onlyRowOfType(t, rows, EventLLMRequest), onlyRowOfType(t, rows, EventLLMError), onlyRowOfType(t, rows, EventLLMResponse)
@@ -646,7 +662,9 @@ func TestTraceManager_ModelCallSpans(t *testing.T) {
 		errs.add(p.BeforeModelCallback()(mCtx, request))
 		errs.add(p.AfterModelCallback()(mCtx, response, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		reqs := rowsOfType(rows, EventLLMRequest)
@@ -669,7 +687,9 @@ func TestTraceManager_AfterAgentWithoutBeforeAgent(t *testing.T) {
 	errs.add(p.OnUserMessageCallback()(mCtx, textContent("user", "hello")))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	want := []string{EventUserMessageReceived, EventAgentCompleted, EventInvocationCompleted}
@@ -700,8 +720,12 @@ func TestTraceManager_InvocationsHaveTracesOfTheirOwn(t *testing.T) {
 	errs.add(p.OnUserMessageCallback()(mCtx, textContent("user", "hello")))
 	errs.add(p.OnUserMessageCallback()(&other, textContent("user", "hi")))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
-	p.AfterRunCallback()(&other)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
+	if err := p.AfterRunCallback()(&other); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, func(rows []map[string]any) bool {
 		return len(rowsOfType(rows, EventInvocationCompleted)) == 2
@@ -732,7 +756,9 @@ func TestTraceManager_LatencyColumnDenied(t *testing.T) {
 	errs.add(p.BeforeAgentCallback()(mCtx))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	for _, row := range rows {
@@ -1370,7 +1396,9 @@ func TestTraceManager_RecoveredToolErrorEmitsOnlyToolError(t *testing.T) {
 	errs.add(p.AfterToolCallback()(toolCtx, final, args, recoveredResult, nil))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	want := []string{
@@ -1419,7 +1447,9 @@ func TestTraceManager_FinalResponseToolRow(t *testing.T) {
 	errs.add(p.AfterToolCallback()(mCtx, final, answer, map[string]any{}, nil))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	agentStart := placeOf(onlyRowOfType(t, rows, EventAgentStarting))
@@ -1781,7 +1811,9 @@ func TestAgentStarting_LooksUpAgentInRunnerTree(t *testing.T) {
 		errs.add(p.AfterAgentCallback()(contextOf(agentName, nil)))
 	}
 	errs.check(t)
-	p.AfterRunCallback()(runnerCtx)
+	if err := p.AfterRunCallback()(runnerCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	starts := rowsOfType(rows, EventAgentStarting)
@@ -2031,7 +2063,9 @@ func TestTraceManager_SameFunctionCallIDAcrossConcurrentSubAgents(t *testing.T) 
 	errs.add(p.AfterAgentCallback()(bCtx))
 	errs.add(p.AfterAgentCallback()(parCtx))
 	errs.check(t)
-	p.AfterRunCallback()(parCtx)
+	if err := p.AfterRunCallback()(parCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	agentSpanByAgent := map[string]string{}
@@ -2113,7 +2147,9 @@ func TestTraceManager_SameAgentConcurrentNodePaths(t *testing.T) {
 	errs.add(p.AfterAgentCallback()(w2Ctx))
 	errs.add(p.AfterAgentCallback()(rootCtx))
 	errs.check(t)
-	p.AfterRunCallback()(rootCtx)
+	if err := p.AfterRunCallback()(rootCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	agentStarts := rowsOfType(rows, EventAgentStarting)
@@ -2370,7 +2406,9 @@ func TestToolFailure_ShortCircuitedOnToolErrorStillLogsError(t *testing.T) {
 	errs.add(p.AfterToolCallback()(toolCtx, lookup, args, nil, errors.New("tool boom")))
 	errs.add(p.AfterAgentCallback()(mCtx))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	want := []string{
@@ -3909,7 +3947,9 @@ func TestOnEvent_ResponseOrPartialEventKeepsAuthorFromFailing(t *testing.T) {
 			errs.add(p.BeforeAgentCallback()(mCtx))
 			errs.add(p.OnEventCallback()(mCtx, &event))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilInvocationEnd)
 			if tt.wantCompleted {
@@ -6811,7 +6851,9 @@ func TestLogEvent_EventFiltersPreserveSpansLatencyAndInvocationCleanup(t *testin
 		errs.add(p.AfterModelCallback()(ctx, &model.LLMResponse{Content: textContent("model", "done")}, nil))
 		errs.add(p.AfterAgentCallback()(ctx))
 		errs.check(t)
-		p.AfterRunCallback()(ctx)
+		if err := p.AfterRunCallback()(ctx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if diff := cmp.Diff([]string{EventLLMResponse, EventAgentCompleted, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -6842,7 +6884,9 @@ func TestLogEvent_EventFiltersPreserveSpansLatencyAndInvocationCleanup(t *testin
 		errs.add(p.BeforeAgentCallback()(ctx))
 		errs.add(p.AfterAgentCallback()(ctx))
 		errs.check(t)
-		p.AfterRunCallback()(ctx)
+		if err := p.AfterRunCallback()(ctx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventAgentCompleted))
 		if slices.Contains(eventTypes(rows), EventInvocationCompleted) {
@@ -6943,7 +6987,9 @@ func TestTraceManager_AdoptFirstAgentOTelSpanWhenCallerHasNoSpan(t *testing.T) {
 		ev.Actions.StateDelta = map[string]any{"k": "v"}
 		errs.add(p.OnEventCallback()(mCtx, ev))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		userPlace := placeOf(onlyRowOfType(t, rows, EventUserMessageReceived))
@@ -11140,7 +11186,9 @@ func TestOnEvent_ProgressEventIsNoResponse(t *testing.T) {
 	stateOnly.Author = mCtx.agentName
 	errs.add(p.OnEventCallback()(mCtx, stateOnly))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	if n := len(rowsOfType(rows, EventInvocationCompleted)); n != 0 {
@@ -11184,7 +11232,9 @@ func TestAfterTool_FailedToolRunEndsWithAgentError(t *testing.T) {
 	answer.Content = textContent("model", "done")
 	errs.add(p.OnEventCallback()(coord, answer))
 	errs.check(t)
-	p.AfterRunCallback()(coord)
+	if err := p.AfterRunCallback()(coord); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	requireCompletedWithHandledAgentError(t, collectRows(t, requests, untilInvocationEnd), "helper", "helper model failed")
 }
@@ -11219,7 +11269,9 @@ func TestOnToolError_FailedToolRunEndsWithAgentError(t *testing.T) {
 	answer.Content = textContent("model", "done")
 	errs.add(p.OnEventCallback()(coord, answer))
 	errs.check(t)
-	p.AfterRunCallback()(coord)
+	if err := p.AfterRunCallback()(coord); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	requireCompletedWithHandledAgentError(t, collectRows(t, requests, untilInvocationEnd), "helper", "helper model failed")
 }
@@ -19113,7 +19165,9 @@ func TestTraceManager_ToolSpanAcrossAfterRun(t *testing.T) {
 		errs.check(t)
 
 		// Consumer stops reading in RunLive: AfterRun runs while tool is in flight.
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		errs.add(p.AfterToolCallback()(toolCtx, lookup, map[string]any{"q": "go"}, map[string]any{"ok": true}, nil))
 		errs.check(t)
@@ -19150,7 +19204,9 @@ func TestTraceManager_ToolSpanAcrossAfterRun(t *testing.T) {
 		errs.add(p.OnEventCallback()(mCtx, ev))
 		errs.check(t)
 
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		errs.add(p.OnToolErrorCallback()(toolCtx, lookup, nil, boom))
 		errs.add(p.AfterToolCallback()(toolCtx, lookup, nil, nil, boom))
@@ -19181,7 +19237,9 @@ func TestTraceManager_ToolSpanAcrossAfterRun(t *testing.T) {
 		// model call of an agent that a tool of RunLive runs can end after
 		// AfterRun. AfterRun reports the open call; only the late row matters
 		// here.
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "final")}, nil))
 		errs.check(t)
@@ -19213,7 +19271,9 @@ func TestTraceManager_ToolSpanAcrossAfterRun(t *testing.T) {
 		errs.add(p.OnEventCallback()(mCtx, ev))
 		errs.check(t)
 
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		errs.add(p.AfterToolCallback()(toolCtx, lookup, nil, nil, boom))
 		errs.check(t)
 
@@ -19747,6 +19807,7 @@ func newTraceOnlyPlugin(t *testing.T, tm *traceManager) *baseplugin.Plugin {
 		OnUserMessageCallback: ap.onUserMessage,
 		BeforeRunCallback:     ap.beforeRun,
 		AfterRunCallback:      ap.afterRun,
+		OnRunErrorCallback:    ap.onRunError,
 		OnEventCallback:       ap.onEvent,
 		BeforeAgentCallback:   ap.beforeAgent,
 		AfterAgentCallback:    ap.afterAgent,
@@ -20501,7 +20562,9 @@ func TestOnEvent_FinishTaskOfAgentWithoutSpanWritesNoAgentCompleted(t *testing.T
 	}
 	errs.add(p.OnEventCallback()(mCtx, ev))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	if n := len(rowsOfType(rows, EventAgentCompleted)); n != 0 {
@@ -20787,6 +20850,7 @@ func TestRepro_FailedModelCallsPinCompletedCache(t *testing.T) {
 		OnUserMessageCallback: ap.onUserMessage,
 		BeforeRunCallback:     ap.beforeRun,
 		AfterRunCallback:      ap.afterRun,
+		OnRunErrorCallback:    ap.onRunError,
 		OnEventCallback:       ap.onEvent,
 		BeforeAgentCallback:   ap.beforeAgent,
 		AfterAgentCallback:    ap.afterAgent,
@@ -20859,6 +20923,7 @@ func newTraceOnlyToolPlugin(t *testing.T, tm *traceManager) *baseplugin.Plugin {
 		OnUserMessageCallback: ap.onUserMessage,
 		BeforeRunCallback:     ap.beforeRun,
 		AfterRunCallback:      ap.afterRun,
+		OnRunErrorCallback:    ap.onRunError,
 		OnEventCallback:       ap.onEvent,
 		BeforeAgentCallback:   ap.beforeAgent,
 		AfterAgentCallback:    ap.afterAgent,
@@ -21955,6 +22020,7 @@ func newQueuedRowsPlugin(t *testing.T, tm *traceManager) (*baseplugin.Plugin, fu
 		OnUserMessageCallback: ap.onUserMessage,
 		BeforeRunCallback:     ap.beforeRun,
 		AfterRunCallback:      ap.afterRun,
+		OnRunErrorCallback:    ap.onRunError,
 		OnEventCallback:       ap.onEvent,
 		BeforeAgentCallback:   ap.beforeAgent,
 		AfterAgentCallback:    ap.afterAgent,
@@ -31128,7 +31194,9 @@ func TestActivationKey_OverlappingPublicCallbacksWithForwardingICDelta(t *testin
 	errs.add(p.AfterAgentCallback()(cb1))
 	errs.add(p.AfterAgentCallback()(cb2))
 	errs.check(t)
-	p.AfterRunCallback()(baseIC)
+	if err := p.AfterRunCallback()(baseIC); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilInvocationEnd)
 	onlyRowOfType(t, rows, EventInvocationCompleted)

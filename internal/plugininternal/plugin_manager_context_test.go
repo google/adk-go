@@ -16,8 +16,10 @@ package plugininternal
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/plugin"
 )
@@ -152,4 +154,96 @@ func TestPluginManager_Plugins(t *testing.T) {
 			t.Fatalf("mutating returned slice affected manager: got %v", again)
 		}
 	})
+}
+
+func TestPluginManager_RunAfterRunCallback(t *testing.T) {
+	runErr := errors.New("run failed")
+	errA := errors.New("a failed")
+	errB := errors.New("b failed")
+
+	tests := []struct {
+		name         string
+		runErr       error
+		errs         []error // returned by each plugin's AfterRunCallback
+		wantAfterRun bool
+		wantReturned []error // errors the returned error must wrap; nil for nil
+		wantNotified []error // errors OnRunErrorCallback's error must wrap; nil for no call
+	}{
+		{name: "success", errs: []error{nil, nil}, wantAfterRun: true},
+		{name: "failed run skips after run", runErr: runErr, errs: []error{errA, errB}, wantNotified: []error{runErr}},
+		{name: "one plugin fails", errs: []error{errA, nil}, wantAfterRun: true, wantReturned: []error{errA}, wantNotified: []error{errA}},
+		{name: "every plugin fails", errs: []error{errA, errB}, wantAfterRun: true, wantReturned: []error{errA, errB}, wantNotified: []error{errA, errB}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			afterRuns := 0
+			var notified [][]error // OnRunErrorCallback errors, per plugin
+			var plugins []*plugin.Plugin
+			for i, retErr := range tt.errs {
+				notified = append(notified, nil)
+				p, err := plugin.New(plugin.Config{
+					Name: string(rune('a' + i)),
+					AfterRunCallback: func(agent.InvocationContext) error {
+						afterRuns++
+						return retErr
+					},
+					OnRunErrorCallback: func(_ agent.InvocationContext, err error) {
+						notified[i] = append(notified[i], err)
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				plugins = append(plugins, p)
+			}
+			pm, err := NewPluginManager(PluginConfig{Plugins: plugins})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := pm.RunAfterRunCallback(nil, tt.runErr)
+
+			wantAfterRuns := 0
+			if tt.wantAfterRun {
+				wantAfterRuns = len(tt.errs)
+			}
+			if afterRuns != wantAfterRuns {
+				t.Errorf("AfterRunCallback calls = %d, want %d", afterRuns, wantAfterRuns)
+			}
+			// A failed run's error reaches OnRunErrorCallback as is, so a plugin
+			// can match it by identity.
+			if tt.runErr != nil {
+				for i, n := range notified {
+					if len(n) == 1 && n[0] != tt.runErr {
+						t.Errorf("plugin %d OnRunErrorCallback error = %#v, want the run error itself", i, n[0])
+					}
+				}
+			}
+			if (got == nil) != (tt.wantReturned == nil) {
+				t.Fatalf("RunAfterRunCallback() = %v, want error: %v", got, tt.wantReturned != nil)
+			}
+			for _, want := range tt.wantReturned {
+				if !errors.Is(got, want) {
+					t.Errorf("RunAfterRunCallback() = %v, want it to wrap %v", got, want)
+				}
+			}
+			for i, n := range notified {
+				if tt.wantNotified == nil {
+					if len(n) != 0 {
+						t.Errorf("plugin %d OnRunErrorCallback calls = %v, want none", i, n)
+					}
+					continue
+				}
+				if len(n) != 1 {
+					t.Errorf("plugin %d OnRunErrorCallback calls = %v, want 1", i, n)
+					continue
+				}
+				for _, want := range tt.wantNotified {
+					if !errors.Is(n[0], want) {
+						t.Errorf("plugin %d OnRunErrorCallback error = %v, want it to wrap %v", i, n[0], want)
+					}
+				}
+			}
+		})
+	}
 }

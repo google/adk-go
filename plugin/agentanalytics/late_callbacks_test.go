@@ -37,7 +37,7 @@ func TestRunner_AfterRunEventKeepsInvocationSpan(t *testing.T) {
 	emitted := false
 	observer, err := baseplugin.New(baseplugin.Config{
 		Name: "derived_context",
-		AfterRunCallback: func(ctx agent.InvocationContext) {
+		AfterRunCallback: func(ctx agent.InvocationContext) error {
 			ev := session.NewEvent(ctx, ctx.InvocationID())
 			ev.Author = "derived"
 			ev.LLMResponse = model.LLMResponse{Content: textContent("model", "derived context"), TurnComplete: true}
@@ -45,6 +45,7 @@ func TestRunner_AfterRunEventKeepsInvocationSpan(t *testing.T) {
 				t.Error(err)
 			}
 			emitted = true
+			return nil
 		},
 	})
 	if err != nil {

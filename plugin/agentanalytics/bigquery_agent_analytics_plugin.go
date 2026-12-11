@@ -614,6 +614,7 @@ func newBigQueryAgentAnalyticsPluginWithTraces(
 		OnUserMessageCallback: p.onUserMessage,
 		BeforeRunCallback:     p.beforeRun,
 		AfterRunCallback:      p.afterRun,
+		OnRunErrorCallback:    p.onRunError,
 		OnEventCallback:       p.onEvent,
 
 		BeforeAgentCallback: p.beforeAgent,
@@ -1036,7 +1037,27 @@ func (p *analyticsPlugin) beforeRun(ctx agent.InvocationContext) (*genai.Content
 // error, so the plugin has to be registered before plugins that return
 // replacement events, model responses, tool results or agent content; see
 // [NewBigQueryAgentAnalyticsPluginWithClients].
-func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *analyticsPlugin) afterRun(ctx agent.InvocationContext) error {
+	p.endRun(ctx)
+	return nil
+}
+
+// onRunError ends the invocation of a failed run, as afterRun does for a run
+// that did not fail: ADK runs only one of the two for a failed run. The
+// invocation's outcome comes from what its callbacks observed, as for
+// afterRun, not from the error ADK hands over. ADK also calls it after every
+// AfterRun when another plugin's AfterRun failed; afterRun has then already
+// ended the invocation, which is left as it was.
+func (p *analyticsPlugin) onRunError(ctx agent.InvocationContext, _ error) {
+	if p.traces.endedByAfterRun(identityOf(ctx).invocationID) {
+		return
+	}
+	p.endRun(ctx)
+}
+
+// endRun ends the invocation of a run, logging INVOCATION_ERROR when its spans
+// recorded an error or ctx is done, and INVOCATION_COMPLETED otherwise.
+func (p *analyticsPlugin) endRun(ctx agent.InvocationContext) {
 	defer p.recoverCallback(EventInvocationCompleted)
 	id := identityOf(ctx)
 	target := p.traces.captureRunEndTarget(id.invocationID)

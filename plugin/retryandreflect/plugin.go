@@ -119,6 +119,7 @@ func New(opts ...PluginOption) (*plugin.Plugin, error) {
 		AfterToolCallback:   r.afterTool,
 		OnToolErrorCallback: r.onToolError,
 		AfterRunCallback:    r.afterRun,
+		OnRunErrorCallback:  r.onRunError,
 	})
 }
 
@@ -153,9 +154,9 @@ func (r *retryAndReflect) afterTool(ctx agent.Context, tool tool.Tool, args, res
 // The counts of a run that paused on an unanswered long-running call are kept:
 // the run that answers the call reuses the invocation ID and continues the
 // same retry budget, as in adk-python.
-func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) {
+func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) error {
 	if r.scope == Global {
-		return
+		return nil
 	}
 	invocationID := ictx.InvocationID()
 	r.mu.Lock()
@@ -163,12 +164,19 @@ func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) {
 	r.mu.Unlock()
 	// Most runs record no failure; skip the scan of the session events for them.
 	if !tracked || hasOpenLongRunningCall(ictx.Session(), invocationID) {
-		return
+		return nil
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.scopedFailureCounters, invocationID)
+	return nil
+}
+
+// onRunError drops the failure counts of a failed run, as afterRun does for a
+// run that did not fail: ADK runs only one of the two for a failed run.
+func (r *retryAndReflect) onRunError(ictx agent.InvocationContext, _ error) {
+	_ = r.afterRun(ictx) // afterRun never fails.
 }
 
 // hasOpenLongRunningCall reports whether the invocation has a long-running call

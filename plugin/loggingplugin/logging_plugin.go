@@ -55,6 +55,7 @@ func New(name string) (*plugin.Plugin, error) {
 		BeforeRunCallback:     p.beforeRun,
 		OnEventCallback:       p.onEvent,
 		AfterRunCallback:      p.afterRun,
+		OnRunErrorCallback:    p.onRunError,
 		BeforeAgentCallback:   p.beforeAgent,
 		AfterAgentCallback:    p.afterAgent,
 		BeforeModelCallback:   p.beforeModel,
@@ -200,7 +201,7 @@ func (p *loggingPlugin) onEvent(ctx agent.InvocationContext, event *session.Even
 	return nil, nil
 }
 
-func (p *loggingPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *loggingPlugin) afterRun(ctx agent.InvocationContext) error {
 	p.log("✅ INVOCATION COMPLETED")
 	p.log(fmt.Sprintf("   Invocation ID: %s", ctx.InvocationID()))
 	agentName := "Unknown"
@@ -208,6 +209,13 @@ func (p *loggingPlugin) afterRun(ctx agent.InvocationContext) {
 		agentName = ctx.Agent().Name()
 	}
 	p.log(fmt.Sprintf("   Final Agent: %s", agentName))
+	return nil
+}
+
+func (p *loggingPlugin) onRunError(ctx agent.InvocationContext, err error) {
+	p.log("❌ INVOCATION FAILED")
+	p.log(fmt.Sprintf("   Invocation ID: %s", ctx.InvocationID()))
+	p.log(fmt.Sprintf("   Error: %v", err))
 }
 
 func (p *loggingPlugin) beforeAgent(ctx agent.Context) (*genai.Content, error) {

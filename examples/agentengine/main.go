@@ -171,16 +171,16 @@ func main() {
 			}
 			return nil, nil
 		},
-		AfterRunCallback: func(ic agent.InvocationContext) {
+		AfterRunCallback: func(ic agent.InvocationContext) error {
 			m := ic.Memory()
 			if m == nil {
 				log.Printf("ic.Memory() is nil\n")
-				return
+				return nil
 			}
-			err := m.AddSessionToMemory(ic, ic.Session())
-			if err != nil {
-				log.Printf("ic.Memory().AddSessionToMemory failed: %v\n", err)
+			if err := m.AddSessionToMemory(ic, ic.Session()); err != nil {
+				return fmt.Errorf("ic.Memory().AddSessionToMemory failed: %w", err)
 			}
+			return nil
 		},
 	})
 	if err != nil {

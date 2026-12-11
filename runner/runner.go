@@ -25,6 +25,7 @@ import (
 	"slices"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -672,10 +673,21 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// prompt. Observing it here, rather than at each error site, means no
 		// path can forget to.
 		invocationFailed := false
+		// runErr holds the first error that ended the run. Once the event
+		// stream has ended it decides between after_run and on_run_error (see
+		// runAfterRunOnce below).
+		var runErr error
+		// Assigned once the invocation context exists, below. The after_run
+		// and compaction hooks run from closures and defers, so they read
+		// whatever this holds by the time they run.
+		var invocationCtx agent.InvocationContext
 		emit := yield
 		yield = func(ev *session.Event, err error) bool {
 			if err != nil {
 				invocationFailed = true
+				if runErr == nil {
+					runErr = err
+				}
 			}
 			return emit(ev, err)
 		}
@@ -783,10 +795,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// happen. Deferring makes it unconditional.
 		//
 		// On an early exit the error cannot be yielded, because yield must not
-		// be called once it has returned false, so it is logged instead.
-		// Assigned once the invocation context exists, below. The compaction
-		// hook runs from a defer, so it reads whatever this holds by then.
-		var invocationCtx agent.InvocationContext
+		// be called once it has returned false, so it is logged instead. Either
+		// way a failure is reported to on_run_error (notifyCompactionError).
+		// invocationCtx is declared above.
 
 		compacted := false
 		compactOnce := func() error {
@@ -794,7 +805,9 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 				return nil
 			}
 			compacted = true
-			return r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+			err := r.compactAfterInvocation(ctx, storedSession, invocationCtx)
+			r.notifyCompactionError(invocationCtx, err)
+			return err
 		}
 		defer func() {
 			if err := compactOnce(); err != nil {
@@ -869,18 +882,44 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		})
 		invocationCtx = ic
 		ctx := agent.NewContext(ic)
+
+		pluginManager := r.pluginManager
+		// The plugin run lifecycle ends however iteration ends, once the
+		// invocation context exists, including when the user-message append
+		// below fails: after_run for a run that did not fail, on_run_error for
+		// one that did or whose after_run failed. On the drained path it is
+		// run explicitly below, before compaction; the defer covers every
+		// other exit. It reads ctx when it runs, so it sees a user message
+		// rewritten by on_user_message.
+		afterRunDone := false
+		runAfterRunOnce := func() error {
+			if pluginManager == nil || afterRunDone {
+				return nil
+			}
+			afterRunDone = true
+			return pluginManager.RunAfterRunCallback(ctx, pluginRunError(ctx, runErr))
+		}
+		if pluginManager != nil {
+			defer func() {
+				// Reached with after_run still pending only when the run failed or
+				// the caller stopped reading, so its error cannot be yielded. It is
+				// recorded on the span.
+				if aerr := runAfterRunOnce(); aerr != nil {
+					invocationFailed = true // a failed run is not compacted
+					recordCallbackError(ctx, aerr)
+				}
+			}()
+		}
+
 		ctx, _, err = r.appendMessageToSession(ctx, storedSession, msg, cfg.SaveInputBlobsAsArtifacts, r.pluginManager, options.stateDelta)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
+		// Carry a user message rewritten by on_user_message to compaction.
+		invocationCtx = ctx
 
-		pluginManager := r.pluginManager
 		if pluginManager != nil {
-			// Defer the after run callbacks to perform global cleanup tasks or finalizing logs and metrics data.
-			// This does NOT emit any event.
-			defer pluginManager.RunAfterRunCallback(ctx)
-
 			if event, err := r.runBeforeRunCallback(ctx); event != nil || err != nil {
 				yield(event, err)
 				return
@@ -946,6 +985,14 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			}
 		}
 
+		// Run after_run on the drained path before compaction, matching
+		// adk-python's order (after_run in the finally, then compaction). A
+		// failure is a run error: it is yielded, which also skips compaction.
+		if aerr := runAfterRunOnce(); aerr != nil {
+			yield(nil, aerr)
+			return
+		}
+
 		// Compact once the invocation is done and every event it produced has
 		// been persisted. Never mid-invocation: that is tail retention's job.
 		//
@@ -957,6 +1004,62 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			return
 		}
 	}
+}
+
+// pluginRunError returns the run error the plugin lifecycle sees: runErr, or
+// nil when runErr is the caller canceling ctx or its deadline passing, which is
+// not a failure and still runs after_run.
+func pluginRunError(ctx context.Context, runErr error) error {
+	if runErr == nil || isCallerCancellation(ctx, runErr) {
+		return nil
+	}
+	return runErr
+}
+
+// notifyCompactionError reports a post-invocation compaction failure to every
+// plugin's on_run_error callback. Compaction runs after after_run, so the
+// failure is a run error after_run cannot see, matching adk-python, whose
+// _run_invocation_lifecycle reports it through _notify_run_error. A failure
+// caused by the caller canceling ctx is not reported, as for any other run
+// error.
+func (r *Runner) notifyCompactionError(ictx agent.InvocationContext, err error) {
+	if err == nil || ictx == nil || r.pluginManager == nil || isCallerCancellation(ictx, err) {
+		return
+	}
+	r.pluginManager.RunOnRunErrorCallback(ictx, err)
+}
+
+// recordCallbackError records an error returned by plugin callbacks that
+// cannot reach the caller: an error-notification callback must not replace
+// the error it was told about, and an after-run error after the event stream
+// ended has no yield to go through. It goes to the invocation span.
+func recordCallbackError(ctx context.Context, err error) {
+	if err == nil {
+		return
+	}
+	trace.SpanFromContext(ctx).RecordError(err)
+}
+
+// endFailedLiveRun finishes the plugin lifecycle of a live run that failed
+// with err before its event iterator was returned: on_run_error, or after_run
+// when err is a caller cancellation, as the non-live path does for a failure at
+// the same point. The caller receives err, so an after_run error is recorded
+// on the span.
+func (r *Runner) endFailedLiveRun(ictx agent.InvocationContext, err error) {
+	if r.pluginManager == nil {
+		return
+	}
+	recordCallbackError(ictx, r.pluginManager.RunAfterRunCallback(ictx, pluginRunError(ictx, err)))
+}
+
+// isCallerCancellation reports whether err is the caller ending the run by
+// canceling ctx or letting its deadline pass, rather than a failure. after_run
+// receives a nil run error for such a run, matching adk-python, where
+// asyncio.CancelledError is not a run error. The predicate is the one
+// OnAgentErrorCallback uses, so the two callbacks agree on what counts as a
+// failure.
+func isCallerCancellation(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Cause(ctx)))
 }
 
 // runBeforeRunCallback processes and persists a plugin's replacement reply.
@@ -1154,12 +1257,19 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		// Runner._exec_with_plugin as run_async (runners.py).
 		earlyExitEvent, err := r.runBeforeRunCallback(iCtx)
 		if err != nil {
+			r.endFailedLiveRun(iCtx, err)
 			return nil, nil, err
 		}
 		if earlyExitEvent != nil {
 			earlyExitIter := func(yield func(*session.Event, error) bool) {
 				defer span.End()
-				defer r.pluginManager.RunAfterRunCallback(iCtx)
+				defer func() {
+					// The reply has been yielded, so a failing after_run is
+					// recorded on the span.
+					if aerr := r.pluginManager.RunAfterRunCallback(iCtx, nil); aerr != nil {
+						telemetry.RecordError(span, aerr)
+					}
+				}()
 				yield(earlyExitEvent, nil)
 			}
 			ownedByIterator = true
@@ -1169,6 +1279,10 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 
 	agentSess, innerIter, err := lAgent.RunLive(iCtx)
 	if err != nil {
+		if r.pluginManager != nil && !isCallerCancellation(iCtx, err) {
+			recordCallbackError(iCtx, r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err))
+		}
+		r.endFailedLiveRun(iCtx, err)
 		return nil, nil, err
 	}
 
@@ -1180,6 +1294,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			telemetry.RecordError(span, firstErr)
 			span.End()
 		}()
+		agentErrorNotified := false
 		emit := yield
 		yield = func(ev *session.Event, err error) bool {
 			if err != nil && firstErr == nil {
@@ -1187,9 +1302,34 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			}
 			return emit(ev, err)
 		}
+		// Live runs bypass the agent run loop that fires on_agent_error on the
+		// non-live path, so the runner notifies (once) for an error the live
+		// agent itself yields, matching adk-python, whose run_live shares the
+		// agent error lifecycle. Errors raised by the runner (OnEventCallback,
+		// session appends) are not the agent's; they reach plugins only through
+		// on_run_error.
+		notifyAgentError := func(err error) {
+			if agentErrorNotified || r.pluginManager == nil || isCallerCancellation(iCtx, err) {
+				return
+			}
+			agentErrorNotified = true
+			recordCallbackError(iCtx, r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err))
+		}
 
 		if r.pluginManager != nil {
-			defer r.pluginManager.RunAfterRunCallback(iCtx)
+			// The plugin run lifecycle ends however iteration ends, as on the
+			// non-live path.
+			defer func() {
+				// The event stream has ended, so a failing after_run cannot be
+				// yielded; it is recorded on the span.
+				if aerr := r.pluginManager.RunAfterRunCallback(iCtx, pluginRunError(iCtx, firstErr)); aerr != nil {
+					if firstErr == nil {
+						firstErr = aerr
+					} else {
+						telemetry.RecordError(span, aerr)
+					}
+				}
+			}()
 		}
 
 		var bufferedEvents []*session.Event
@@ -1197,6 +1337,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 
 		for event, err := range innerIter {
 			if err != nil {
+				notifyAgentError(err)
 				if !yield(nil, err) {
 					return
 				}
