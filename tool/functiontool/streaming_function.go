@@ -134,8 +134,70 @@ func (f *streamingFunctionTool[TArgs]) Declaration() *genai.FunctionDeclaration 
 	return decl
 }
 
+// PrepareStream validates args and runs the confirmation gate synchronously
+// against ctx, returning a starter that invokes the streaming handler with
+// the background execution context if the call is allowed to proceed.
+func (f *streamingFunctionTool[TArgs]) PrepareStream(ctx agent.Context, args any) (func(agent.Context) iter.Seq2[string, error], error) {
+	m, ok := args.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected args type, got: %T", args)
+	}
+	input, err := typeutil.ConvertToWithJSONSchema[map[string]any, TArgs](m, f.inputSchema)
+	if err != nil {
+		return nil, err
+	}
+
+	if confirmation := ctx.ToolConfirmation(); confirmation != nil {
+		if !confirmation.Confirmed {
+			return nil, fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected)
+		}
+	} else {
+		requireConfirmation := f.requireConfirmation
+
+		if f.requireConfirmationProvider != nil {
+			requireConfirmation = f.requireConfirmationProvider(input)
+		}
+
+		if requireConfirmation {
+			err := ctx.RequestConfirmation(
+				fmt.Sprintf("Please approve or reject the tool call %s() by responding with a FunctionResponse with an expected ToolConfirmation payload.",
+					f.Name()), nil)
+			if err != nil {
+				return nil, err
+			}
+			ctx.Actions().SkipSummarization = true
+			return nil, fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired)
+		}
+	}
+
+	return func(runCtx agent.Context) iter.Seq2[string, error] {
+		return runStreamWithPanicRecovery(f.Name(), func(yield func(string, error) bool) {
+			for res, err := range f.handler(runCtx, input) {
+				if !yield(res, err) {
+					return
+				}
+			}
+		})
+	}, nil
+}
+
 // RunStream executes the tool with the provided context and yields events.
 func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) iter.Seq2[string, error] {
+	return runStreamWithPanicRecovery(f.Name(), func(yield func(string, error) bool) {
+		start, err := f.PrepareStream(ctx, args)
+		if err != nil {
+			yield("", err)
+			return
+		}
+		for res, err := range start(ctx) {
+			if !yield(res, err) {
+				return
+			}
+		}
+	})
+}
+
+func runStreamWithPanicRecovery(toolName string, run func(yield func(string, error) bool)) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
 		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
 		canYield := true
@@ -150,51 +212,9 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 				if !canYield {
 					panic(r)
 				}
-				yield("", toolinternal.NewPanicError(f.Name(), r, debug.Stack()))
+				yield("", toolinternal.NewPanicError(toolName, r, debug.Stack()))
 			}
 		}()
-
-		m, ok := args.(map[string]any)
-		if !ok {
-			yield("", fmt.Errorf("unexpected args type, got: %T", args))
-			return
-		}
-		input, err := typeutil.ConvertToWithJSONSchema[map[string]any, TArgs](m, f.inputSchema)
-		if err != nil {
-			yield("", err)
-			return
-		}
-
-		if confirmation := ctx.ToolConfirmation(); confirmation != nil {
-			if !confirmation.Confirmed {
-				yield("", fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected))
-				return
-			}
-		} else {
-			requireConfirmation := f.requireConfirmation
-
-			if f.requireConfirmationProvider != nil {
-				requireConfirmation = f.requireConfirmationProvider(input)
-			}
-
-			if requireConfirmation {
-				err := ctx.RequestConfirmation(
-					fmt.Sprintf("Please approve or reject the tool call %s() by responding with a FunctionResponse with an expected ToolConfirmation payload.",
-						f.Name()), nil)
-				if err != nil {
-					yield("", err)
-					return
-				}
-				ctx.Actions().SkipSummarization = true
-				yield("", fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired))
-				return
-			}
-		}
-
-		for res, err := range f.handler(ctx, input) {
-			if !yield(res, err) {
-				return
-			}
-		}
+		run(yield)
 	}
 }

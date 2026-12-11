@@ -39,6 +39,18 @@ type StreamingFunctionTool interface {
 	RunStream(ctx agent.Context, args any) iter.Seq2[string, error]
 }
 
+// StreamingToolPreparer is implemented by streaming tools that perform
+// synchronous pre-flight checks (such as argument validation and
+// human-in-the-loop confirmation) before a live session registers and starts
+// the background stream.
+//
+// PrepareStream evaluates those checks against ctx and returns either a
+// starter that launches the underlying stream with the background execution
+// context, or an error when the call must not start.
+type StreamingToolPreparer interface {
+	PrepareStream(ctx agent.Context, args any) (func(agent.Context) iter.Seq2[string, error], error)
+}
+
 type RequestProcessor interface {
 	ProcessRequest(ctx agent.Context, req *model.LLMRequest) error
 }
