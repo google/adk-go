@@ -1,5 +1,92 @@
 # Changelog
 
+## [2.10.0](https://github.com/google/adk-go/compare/v2.9.0...v2.10.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **llminternal:** For callers running live sessions with SaveLiveBlob enabled: 1. Flushed audio file-data events are now yielded before the TurnComplete    control event instead of after it (barge-in Interrupted without TurnComplete    still precedes its model-audio flush; combined Interrupted+TurnComplete    flushes model audio only before the control event). 2. Input and output blobs with an empty MIME type are no longer cached or    saved as audio/pcm artifacts in Flow.RunLive; only blobs whose MIME type    starts with "audio/" are cached. 3. Artifact save failures during live audio flushes no longer push an error or    terminate the live run; the failed cache is dropped, the failure is logged,    any surviving cache event is still yielded, and the session continues unless    torn down. 4. Saved audio artifact filenames now use the validated audio/* MIME subtype as    their extension (e.g. .wav, .ogg) instead of defaulting non-MP3 audio to    .pcm.
+* **server:** check caller file URIs on REST and Agent Engine ([#2915](https://github.com/google/adk-go/issues/2915))
+* **agent:** agent.LiveRunConfig.EnableAffectiveDialog changed type from bool to *bool to match genai.LiveConnectConfig and distinguish unset (nil) from explicit false. Update callers setting EnableAffectiveDialog: true to EnableAffectiveDialog: new(true) (or a *bool pointer), and omit it (nil) to keep the previous unset behavior or pass new(false) to send an explicit false.
+* **model/gemini:** Live API WebSocket connections created by gemini.NewModel on the Gemini Developer API backend without an explicit ClientConfig.HTTPOptions.APIVersion now connect to v1alpha instead of the genai SDK default v1beta (and *.googleapis.com/<version> BaseURL suffixes are extracted into APIVersion for the live client). Callers type-asserting Client() *genai.Client on the returned model.LLM also receive this live client on the Gemini API. Unary GenerateContent calls remain on v1beta. Set ClientConfig.HTTPOptions.APIVersion = "v1beta" explicitly to retain the previous Gemini API live endpoint (which also pins unary calls to v1beta).
+* **gemini:** Callers passing a "projects/" model name to gemini.NewModel with a nil config or genai.BackendUnspecified now select genai.BackendVertexAI even when GOOGLE_GENAI_USE_VERTEXAI or GOOGLE_GENAI_USE_ENTERPRISE is unset or false. This changes default APIVersion (v1beta -> v1beta1), env base URL (GOOGLE_GEMINI_BASE_URL -> GOOGLE_VERTEX_BASE_URL), request Labels (preserved instead of stripped), PartMetadata (stripped), file upload DisplayName (preserved), context cache scope ("gemini" -> "vertex"), model Capabilities, live reconnect SessionResumption.Transparent (true), and telemetry provider ("gcp.vertex_ai"); mixed-env shells with both GOOGLE_API_KEY and GOOGLE_CLOUD_PROJECT set but without ADC now fail NewModel with an ADC error because genai prefers project/location over the env API key on Vertex AI. Callers that intentionally route "projects/" names through the Gemini Developer API (or a custom proxy expecting the Gemini Developer API wire format or configured via GOOGLE_GEMINI_BASE_URL) must set cfg.Backend = genai.BackendGeminiAPI explicitly.
+* **llminternal:** Live LlmAgents that configure GenerateContentConfig sampling fields (Temperature, TopP, TopK, MaxOutputTokens, Seed, MediaResolution) or SafetySettings now have those settings forwarded into genai.LiveConnectConfig and take effect in RunLive instead of being ignored. Existing live agents with those fields set will send different setup payloads on the wire, and SafetySettings entries with Method set now fail Live.Connect on the Gemini Developer API.
+* **adka2a:** check file URIs in A2A parts against a FileURIPolicy ([#2901](https://github.com/google/adk-go/issues/2901))
+* **exampletool:** vertexai.NewProvider now takes variadic ...option.ClientOption as a third parameter, changing its function type from func(context.Context, *ProviderConfig) (exampletool.Provider, error) to func(context.Context, *ProviderConfig, ...option.ClientOption) (exampletool.Provider, error).
+* **adka2a:** take the ADK user ID only from an authenticated A2A caller ([#2766](https://github.com/google/adk-go/issues/2766))
+
+### Features
+
+* **adkgo:** add --secret flag to deploy agentengine ([#2040](https://github.com/google/adk-go/issues/2040)) ([3f58616](https://github.com/google/adk-go/commit/3f586165f76b55d81448fd954d7b72e113c9de6d))
+* **agent:** add LiveRunConfig fields and make EnableAffectiveDialog *bool ([#2891](https://github.com/google/adk-go/issues/2891)) ([022e251](https://github.com/google/adk-go/commit/022e251ba92d096e2d20e2b69e604a514c07d9e4))
+* **exampletool:** accept client options in vertexai.NewProvider ([#2744](https://github.com/google/adk-go/issues/2744)) ([42cbb4f](https://github.com/google/adk-go/commit/42cbb4f26b040844c179cec2d9e6c3fd0fa0508d))
+* **mcptoolset:** add elicitation handlers to Config ([#2534](https://github.com/google/adk-go/issues/2534)) ([0e63aaa](https://github.com/google/adk-go/commit/0e63aaaf44a301766bec36e720892ecffd72c2a5))
+* **model/gemini:** default Live API client to v1alpha on Gemini API and v1beta1 on Vertex AI ([#2885](https://github.com/google/adk-go/issues/2885)) ([ec41a57](https://github.com/google/adk-go/commit/ec41a57532238e48569aa01ac63accc287b2738b))
+* **plugins/context filter plugin:** adds new plugin for context filtering ([#2745](https://github.com/google/adk-go/issues/2745)) ([bc27004](https://github.com/google/adk-go/commit/bc27004a4bf1126be80de2e2177855a36a83949f))
+* **remoteagent:** add DisallowEscalate option to ignore peer escalate metadata ([#2910](https://github.com/google/adk-go/issues/2910)) ([7fcd1d5](https://github.com/google/adk-go/commit/7fcd1d5492454ee6bdf5886d4d26861fad7b3218))
+* **telemetry:** add internal tooltype classification for built-in tools ([#2795](https://github.com/google/adk-go/issues/2795)) ([138d7dc](https://github.com/google/adk-go/commit/138d7dc2c12aa53bc69cd1886e4c7779c029aea0))
+* **telemetry:** record client inference metrics ([#2314](https://github.com/google/adk-go/issues/2314)) ([1780627](https://github.com/google/adk-go/commit/1780627f23b715a75cc47c0bb661d54b6bf0fedc))
+* **telemetry:** report cache writes on the inference span and add token accounting ([#2698](https://github.com/google/adk-go/issues/2698)) ([51d57ab](https://github.com/google/adk-go/commit/51d57ab694fedbef0a86ef81ab40de91d373db46))
+* **telemetry:** resolve gen_ai.provider.name from the model ([#2761](https://github.com/google/adk-go/issues/2761)) ([b046b62](https://github.com/google/adk-go/commit/b046b629f1994cafd63fd5067c953c7f47773ed9))
+* **tool/bigquerytoolset:** add write mode and KMS key ([#2449](https://github.com/google/adk-go/issues/2449)) ([fd82b3d](https://github.com/google/adk-go/commit/fd82b3d88a2479c042d7d505ca0c4676ab098f0a))
+
+
+### Bug Fixes
+
+* **adka2a:** check file URIs in A2A parts against a FileURIPolicy ([#2901](https://github.com/google/adk-go/issues/2901)) ([0759cf3](https://github.com/google/adk-go/commit/0759cf309ff654fa6425f046e5ab6041b9c210d8))
+* **adka2a:** collect long-running calls only from complete events ([#2584](https://github.com/google/adk-go/issues/2584)) ([6efbcf2](https://github.com/google/adk-go/commit/6efbcf27df716ee7cdea4100ae7ffc6e55ba21c9)), closes [#2583](https://github.com/google/adk-go/issues/2583)
+* **adka2a:** take the ADK user ID only from an authenticated A2A caller ([#2766](https://github.com/google/adk-go/issues/2766)) ([df7f02d](https://github.com/google/adk-go/commit/df7f02ddbb91a79305d1b8b2e08b9dab04bdd476)), closes [#2765](https://github.com/google/adk-go/issues/2765)
+* **adkrest:** keep client state out of app- and user-scoped state ([#2820](https://github.com/google/adk-go/issues/2820)) ([a412439](https://github.com/google/adk-go/commit/a412439bdfcd755dc03dd97a62464b3efa879c14)), closes [#2819](https://github.com/google/adk-go/issues/2819)
+* **adkrest:** replace invalid UTF-8 in run_live close reasons ([#2808](https://github.com/google/adk-go/issues/2808)) ([8ab0455](https://github.com/google/adk-go/commit/8ab0455418fcdcf16653f924921ddf9d0a4c3b89)), closes [#2807](https://github.com/google/adk-go/issues/2807)
+* **adkrest:** stamp a timestamp on create-session events sent without one ([#2387](https://github.com/google/adk-go/issues/2387)) ([736713e](https://github.com/google/adk-go/commit/736713ee1bd80d8846e04a9e848b865e53e0a920)), closes [#2386](https://github.com/google/adk-go/issues/2386)
+* **agentengine:** require user_id on session and query methods ([#2770](https://github.com/google/adk-go/issues/2770)) ([bd5c6e6](https://github.com/google/adk-go/commit/bd5c6e6f3f351c0cc51acc07f0fbe6141957e4cd))
+* **anthropicmodel:** keep only latest thinking when merging assistant turns ([#1997](https://github.com/google/adk-go/issues/1997)) ([33587c7](https://github.com/google/adk-go/commit/33587c74970ec76cbb7a3fc696e8d77f351891b9))
+* **anthropicmodel:** replay empty-text thinking blocks as thinking, not redacted_thinking ([#2488](https://github.com/google/adk-go/issues/2488)) ([179139b](https://github.com/google/adk-go/commit/179139bd9ba8fe66284aa2542dcd547a5b70c83a))
+* **apigee:** report the proxy's Google backend ([#2590](https://github.com/google/adk-go/issues/2590)) ([9113a92](https://github.com/google/adk-go/commit/9113a92d67e90caefdf0f854e07dbb0077e9d3ce))
+* **compaction:** stop the tool-content cap truncating the rolling summary ([#1434](https://github.com/google/adk-go/issues/1434)) ([16a226f](https://github.com/google/adk-go/commit/16a226f93c263d9e29f6238e4c1f6873f1e929ab))
+* **configurable:** omit raw values from MCP config errors ([#2594](https://github.com/google/adk-go/issues/2594)) ([f01c9ff](https://github.com/google/adk-go/commit/f01c9ffdaf7e4cffef158a9c185c07eb6606d610))
+* **deps:** bump Go to 1.26.11 and agentanalytics x/net to v0.62.0 ([#2717](https://github.com/google/adk-go/issues/2717)) ([b15b94b](https://github.com/google/adk-go/commit/b15b94b7a6cbab5fdb47e215fdf6f889efbac0c7)), closes [#2716](https://github.com/google/adk-go/issues/2716)
+* **gemini:** default projects/ model names to Vertex AI ([#2887](https://github.com/google/adk-go/issues/2887)) ([a72a9dc](https://github.com/google/adk-go/commit/a72a9dc6367a3e070b69e36d54f4e08f0ee84b00))
+* **launcher/console:** deliver final prompt when stdin ends without newline ([#2198](https://github.com/google/adk-go/issues/2198)) ([4e58335](https://github.com/google/adk-go/commit/4e583350d811b203e6c05e0e9d97196243dd1c4f))
+* **llminternal,runner:** deep-clone LiveRunConfig before starting RunLive ([#2890](https://github.com/google/adk-go/issues/2890)) ([a7cae28](https://github.com/google/adk-go/commit/a7cae28c01732c8364bfb32bd6bf155460df3ec7))
+* **llminternal:** close a streamed function call on its end chunk ([#2462](https://github.com/google/adk-go/issues/2462)) ([f28d6cf](https://github.com/google/adk-go/commit/f28d6cff60f436297043782471b14ccc07aa93eb))
+* **llminternal:** copy time.Time by value when cloning a config ([#2586](https://github.com/google/adk-go/issues/2586)) ([dee1a0d](https://github.com/google/adk-go/commit/dee1a0dc0e64b247d026f248b191cd02028b5100))
+* **llminternal:** forward GenerateContentConfig sampling and safety settings to LiveConnectConfig ([#2892](https://github.com/google/adk-go/issues/2892)) ([395f39c](https://github.com/google/adk-go/commit/395f39c6a219217591f77cd2e0fdb247ced9c1da))
+* **llminternal:** harden live audio cache and align flush order with adk-python ([#2888](https://github.com/google/adk-go/issues/2888)) ([72aa35b](https://github.com/google/adk-go/commit/72aa35b47a106a93d87d9c67dcbcf413e5cf03c9))
+* **llminternal:** run the tool callbacks for streaming tools ([#2485](https://github.com/google/adk-go/issues/2485)) ([95086b3](https://github.com/google/adk-go/commit/95086b3656383f5a22b03f47e2c2eef103ef5558))
+* **llminternal:** skip OutputSchema in live runs ([#2886](https://github.com/google/adk-go/issues/2886)) ([b24e7d5](https://github.com/google/adk-go/commit/b24e7d567dd45980e91660276fc12f4fbdafda02))
+* **mcptoolset:** show the body of a 401 or 403 response to the model ([#2713](https://github.com/google/adk-go/issues/2713)) ([ba8e3db](https://github.com/google/adk-go/commit/ba8e3db31a9cf81f69c8d8969671a528423eefd9))
+* **model/anthropicmodel:** mark failed tool calls as is_error in tool_result ([#2441](https://github.com/google/adk-go/issues/2441)) ([027a3f5](https://github.com/google/adk-go/commit/027a3f53973af8e695985677902662580e952a2a))
+* **openaimodel:** point the RetryOptions error at option.WithMaxRetries ([#2453](https://github.com/google/adk-go/issues/2453)) ([23dc066](https://github.com/google/adk-go/commit/23dc06614b2c3f1e0ca0c0be7b0200a4936fe2e1)), closes [#2397](https://github.com/google/adk-go/issues/2397)
+* **plugin/functioncallmodifier:** add arguments to ParametersJsonSchema declarations ([#2439](https://github.com/google/adk-go/issues/2439)) ([02e26aa](https://github.com/google/adk-go/commit/02e26aa07541437622045cc8c088c00e66ca6acd))
+* **remoteagent:** use configured UUID provider for A2A message ID ([#2496](https://github.com/google/adk-go/issues/2496)) ([5e164dd](https://github.com/google/adk-go/commit/5e164dd7a7243e3beb06c0954b31bc4267fa1dfa)), closes [#2027](https://github.com/google/adk-go/issues/2027)
+* **server:** check caller file URIs on REST and Agent Engine ([#2915](https://github.com/google/adk-go/issues/2915)) ([594af66](https://github.com/google/adk-go/commit/594af665e4aae3b57ea387b003a42fb68c9d1887))
+* **session/vertexai:** validate session before AppendEvent RPC ([#2881](https://github.com/google/adk-go/issues/2881)) ([1ddb4c3](https://github.com/google/adk-go/commit/1ddb4c3cc698f40aa0860d39cb63dce6fd86c53d))
+* **session:** apply After before NumRecentEvents in in-memory Get ([#2514](https://github.com/google/adk-go/issues/2514)) ([a65fcd6](https://github.com/google/adk-go/commit/a65fcd67fbf8e909c0a2abb036ca72363c98583f))
+* **session:** tolerate concurrent schema creation during migration ([#2565](https://github.com/google/adk-go/issues/2565)) ([f84db98](https://github.com/google/adk-go/commit/f84db98a31d05f9828c71cdf44a530e53f586e0b))
+* **skilltoolset:** accept SKILL.md frontmatter keys outside the spec set ([#1958](https://github.com/google/adk-go/issues/1958)) ([4262c2f](https://github.com/google/adk-go/commit/4262c2f00fc2eb0d24877fa1c532b30294c5e412))
+* **skilltoolset:** reject symlinks in skill resource paths ([#1776](https://github.com/google/adk-go/issues/1776)) ([657024a](https://github.com/google/adk-go/commit/657024af08f9d43928ebdfce22352e08ce0a620c))
+* skip nil parts in the console launcher and logging plugin ([#2782](https://github.com/google/adk-go/issues/2782)) ([5b0ecee](https://github.com/google/adk-go/commit/5b0ecee34c9504147941a6c3d22380459c4c7f45))
+* **sqlitememory:** normalize Python content during search ([#2593](https://github.com/google/adk-go/issues/2593)) ([8aa22e4](https://github.com/google/adk-go/commit/8aa22e4e638e260b15fa49acd3bf75db10e98312))
+* **toolsearch:** keep search from ending the turn ([#1946](https://github.com/google/adk-go/issues/1946)) ([db3673f](https://github.com/google/adk-go/commit/db3673f308dd834a51b5b7b204585686c3045a63)), closes [#1945](https://github.com/google/adk-go/issues/1945)
+* **triggers:** drop a throttled attempt's events from the retry result ([#2780](https://github.com/google/adk-go/issues/2780)) ([c2e2205](https://github.com/google/adk-go/commit/c2e22052976445aad15ed823fceba1f57776d3f3))
+* use the stable OpenTelemetry logger provider API ([#2712](https://github.com/google/adk-go/issues/2712)) ([6b5d14f](https://github.com/google/adk-go/commit/6b5d14f8ae3b67ea092c7ccd244cef447d874eae)), closes [#2711](https://github.com/google/adk-go/issues/2711)
+* **workflow:** keep tool panic text out of run errors ([#2187](https://github.com/google/adk-go/issues/2187)) ([f526ae7](https://github.com/google/adk-go/commit/f526ae7f189ad134f570a603ea1c22ca2a3c840e))
+* **workflow:** normalize dependentRequired property order in canonical schema JSON ([#2731](https://github.com/google/adk-go/issues/2731)) ([ca97c13](https://github.com/google/adk-go/commit/ca97c1394ebc11ea10d4ed7c8a2faf0bb9cd14ac))
+* **workflow:** rerun a resumed node with the input that triggered it ([#2329](https://github.com/google/adk-go/issues/2329)) ([25764b7](https://github.com/google/adk-go/commit/25764b7ef853ea9e5560425acd6b96bc68a3d636))
+* **workflow:** serialize activations of the same node ([#2491](https://github.com/google/adk-go/issues/2491)) ([e787c3f](https://github.com/google/adk-go/commit/e787c3f2fbead8c0b47c18838d90b7cc5354add9))
+* **workflow:** wait for detached dynamic children, as adk-python does ([#2493](https://github.com/google/adk-go/issues/2493)) ([6442b20](https://github.com/google/adk-go/commit/6442b200514c3a418a22450af409bdd7746b0a41))
+
+
+### Performance Improvements
+
+* **compaction:** scan only later records for subsumption ([#2506](https://github.com/google/adk-go/issues/2506)) ([5f4f02a](https://github.com/google/adk-go/commit/5f4f02ae0855282722e1e255caf4cc138486f077))
+
+
+### Documentation
+
+* update pull request template with checkable description fields ([#2845](https://github.com/google/adk-go/issues/2845)) ([595fac7](https://github.com/google/adk-go/commit/595fac7b9e82ed1d43adb64181fe776a6c746a79))
+
 ## [2.9.0](https://github.com/google/adk-go/compare/v2.8.0...v2.9.0) (2026-11-30)
 
 
