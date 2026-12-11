@@ -34,4 +34,6 @@
 //     of models in order, moving on when one fails with a retriable status
 //   - [google.golang.org/adk/v2/exp/vertexairagtool]: a tool that grounds responses
 //     on a Vertex AI RAG corpus
+//   - [google.golang.org/adk/v2/exp/openapitoolset]: tools for the operations
+//     of an OpenAPI spec
 package exp
