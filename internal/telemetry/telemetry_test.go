@@ -784,6 +784,34 @@ func TestSchemaURL(t *testing.T) {
 	}
 }
 
+func TestTracingDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  int
+	}{
+		{"true disables", "true", 0},
+		{"1 disables", "1", 0},
+		{"false keeps tracing", "false", 2},
+		{"empty keeps tracing", "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ADK_TRACING_DISABLED", tc.value)
+			spans := setupTestTracer(t)
+
+			_, span := StartTrace(t.Context(), "disabled")
+			span.End()
+			_, toolSpan := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "tool"})
+			TraceToolResult(toolSpan, TraceToolResultParams{Description: "description", Error: errors.New("sensitive")})
+			toolSpan.End()
+
+			if got := len(spans.GetSpans()); got != tc.want {
+				t.Errorf("got %d spans, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTraceGenerateContentResult_ResponseModel(t *testing.T) {
 	tests := []struct {
 		name       string
