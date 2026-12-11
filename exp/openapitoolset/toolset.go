@@ -68,9 +68,9 @@ type Config struct {
 	// HTTPClient sends every tool's request. When nil, each tool uses a client
 	// with bounded timeouts (a short connect timeout and a generous overall
 	// one). Supply one to set a proxy, a custom TLS config, or any other
-	// transport option. A supplied client is used as given, so BlockPrivateNetworks
-	// then applies only the lexical scheme and hostname checks, not the dial-time
-	// IP guard; the client is responsible for its own egress policy. Redirects
+	// transport option. A supplied client is used as given, so the private
+	// network check then applies only the lexical scheme and hostname checks,
+	// not the dial-time IP guard; the client is responsible for its own egress policy. Redirects
 	// are never followed, whatever the client's CheckRedirect: a 3xx response
 	// is reported to the model as an error status.
 	HTTPClient *http.Client
@@ -80,13 +80,15 @@ type Config struct {
 	// metadata such as a correlation ID.
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
 
-	// BlockPrivateNetworks refuses requests whose target is a loopback,
-	// private, link-local (including the cloud metadata endpoint) or
-	// "*.internal" / "*.local" address, and non-HTTP schemes. It is off by
-	// default. With the default client the check runs against the address
-	// actually dialed, so it also covers a hostname that resolves to such an
-	// address; with a supplied HTTPClient only the lexical checks apply.
-	BlockPrivateNetworks bool
+	// AllowPrivateNetworkAccess lets tools send requests to loopback, private,
+	// link-local (including the cloud metadata endpoint) and "*.internal" /
+	// "*.local" targets. By default such requests are refused, as in
+	// adk-python (allow_private_network_access=False), as are non-HTTP
+	// schemes. With the default client the check runs against the
+	// address actually dialed, so it also covers a hostname that resolves to
+	// such an address; with a supplied HTTPClient only the lexical checks
+	// apply.
+	AllowPrivateNetworkAccess bool
 }
 
 // Toolset is a [tool.Toolset] with one [RESTAPITool] for each operation of an
@@ -142,7 +144,7 @@ func New(cfg Config) (*Toolset, error) {
 		t.authCredential = cfg.AuthCredential
 		t.client = cfg.HTTPClient
 		t.headerProvider = cfg.HeaderProvider
-		t.blockPrivate = cfg.BlockPrivateNetworks
+		t.blockPrivate = !cfg.AllowPrivateNetworkAccess
 		tools[i] = t
 	}
 	disambiguateToolNames(tools)

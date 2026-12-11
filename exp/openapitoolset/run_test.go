@@ -47,9 +47,10 @@ func newServerTool(t *testing.T, handler http.HandlerFunc, operation map[string]
 		op = map[string]any{"operationId": "test_op", "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
 	}
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:      "test_tool",
-		Endpoint:  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
-		Operation: op,
+		Name:                      "test_tool",
+		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
+		AllowPrivateNetworkAccess: true,
+		Operation:                 op,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,8 +110,9 @@ func TestRunDotSegmentPathParamFailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_tool",
-		Endpoint: Endpoint{BaseURL: srv.URL, Path: "/files/{name}", Method: "get"},
+		Name:                      "test_tool",
+		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/files/{name}", Method: "get"},
+		AllowPrivateNetworkAccess: true,
 		Operation: map[string]any{
 			"operationId": "test_op",
 			"parameters":  []any{map[string]any{"name": "name", "in": "path", "required": true, "schema": map[string]any{"type": "string"}}},
@@ -135,9 +137,10 @@ func TestRunTimeout(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:       "test_tool",
-		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
-		HTTPClient: &http.Client{Timeout: 20 * time.Millisecond},
+		Name:                      "test_tool",
+		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
+		AllowPrivateNetworkAccess: true,
+		HTTPClient:                &http.Client{Timeout: 20 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -218,8 +221,9 @@ func TestRunSendsBodyAndQuery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "create_items",
-		Endpoint: Endpoint{BaseURL: srv.URL, Path: "/items", Method: "post"},
+		Name:                      "create_items",
+		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/items", Method: "post"},
+		AllowPrivateNetworkAccess: true,
 		Operation: map[string]any{
 			"operationId": "create_items",
 			"requestBody": map[string]any{"content": map[string]any{"application/json": map[string]any{

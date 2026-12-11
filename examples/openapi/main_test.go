@@ -53,7 +53,7 @@ func runAgent(t *testing.T, prompt string, responses ...*genai.Content) (*backen
 	t.Cleanup(srv.Close)
 
 	m := &testutil.MockModel{Responses: responses}
-	a, err := newAgent(m, srv.URL, srv.URL, demoAPIKey)
+	a, err := newAgent(m, srv.URL, srv.URL, true, demoAPIKey)
 	if err != nil {
 		t.Fatalf("newAgent() error = %v", err)
 	}
@@ -336,7 +336,7 @@ func TestPetStoreRejectsWrongKey(t *testing.T) {
 		call("petstore_get_pet_by_id", map[string]any{"pet_id": 1}),
 		text("I could not reach the pet store."),
 	}}
-	a, err := newAgent(m, srv.URL, srv.URL, demoAPIKey)
+	a, err := newAgent(m, srv.URL, srv.URL, true, demoAPIKey)
 	if err != nil {
 		t.Fatalf("newAgent() error = %v", err)
 	}
@@ -422,7 +422,7 @@ func TestRandomDogLive(t *testing.T) {
 		call("randomdog_get_random_dog", map[string]any{"include": []any{"mp4"}}),
 		text("Here is a dog video."),
 	}}
-	a, err := newAgent(m, srv.URL, randomDogURL, demoAPIKey)
+	a, err := newAgent(m, srv.URL, randomDogURL, false, demoAPIKey)
 	if err != nil {
 		t.Fatalf("newAgent() error = %v", err)
 	}

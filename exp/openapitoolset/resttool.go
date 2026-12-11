@@ -70,9 +70,10 @@ type RESTAPIToolConfig struct {
 	HTTPClient *http.Client
 	// HeaderProvider adds headers to each request. See [Config.HeaderProvider].
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
-	// BlockPrivateNetworks refuses requests to private, loopback, link-local
-	// and similar targets. See [Config.BlockPrivateNetworks].
-	BlockPrivateNetworks bool
+	// AllowPrivateNetworkAccess lets the tool send requests to private,
+	// loopback, link-local and similar targets, which are refused by default.
+	// See [Config.AllowPrivateNetworkAccess].
+	AllowPrivateNetworkAccess bool
 }
 
 // RESTAPITool is a tool for one operation of a REST API. Its declaration
@@ -128,7 +129,7 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	t.authCredential = cfg.AuthCredential
 	t.client = cfg.HTTPClient
 	t.headerProvider = cfg.HeaderProvider
-	t.blockPrivate = cfg.BlockPrivateNetworks
+	t.blockPrivate = !cfg.AllowPrivateNetworkAccess
 	return t, nil
 }
 

@@ -27,7 +27,7 @@ import (
 	"google.golang.org/adk/v2/tool/toolauth"
 )
 
-func TestBlockPrivateNetworksLexical(t *testing.T) {
+func TestBlocksPrivateNetworksLexical(t *testing.T) {
 	tests := []struct {
 		name    string
 		baseURL string
@@ -44,9 +44,8 @@ func TestBlockPrivateNetworksLexical(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tool, err := NewRESTAPITool(RESTAPIToolConfig{
-				Name:                 "test_tool",
-				Endpoint:             Endpoint{BaseURL: tc.baseURL, Path: "/api", Method: "get"},
-				BlockPrivateNetworks: true,
+				Name:     "test_tool",
+				Endpoint: Endpoint{BaseURL: tc.baseURL, Path: "/api", Method: "get"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -60,7 +59,7 @@ func TestBlockPrivateNetworksLexical(t *testing.T) {
 	}
 }
 
-func TestBlockPrivateNetworksDialGuard(t *testing.T) {
+func TestBlocksPrivateNetworksDialGuard(t *testing.T) {
 	// A hostname that resolves to a loopback address is blocked at dial time,
 	// even though the lexical check passes it. The default guarded client's
 	// dialer sees the resolved IP.
@@ -74,9 +73,8 @@ func TestBlockPrivateNetworksDialGuard(t *testing.T) {
 	}
 	// "localtest.me" resolves to 127.0.0.1 but is not a lexically blocked name.
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:                 "test_tool",
-		Endpoint:             Endpoint{BaseURL: "http://localtest.me:" + port, Path: "/api", Method: "get"},
-		BlockPrivateNetworks: true,
+		Name:     "test_tool",
+		Endpoint: Endpoint{BaseURL: "http://localtest.me:" + port, Path: "/api", Method: "get"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -91,23 +89,52 @@ func TestBlockPrivateNetworksDialGuard(t *testing.T) {
 	}
 }
 
-func TestAllowsPrivateByDefault(t *testing.T) {
-	// Without BlockPrivateNetworks, a request to the loopback test server (the
-	// u2483 echo scenario) succeeds.
+func TestPrivateNetworkAccess(t *testing.T) {
+	// A zero-value config refuses the loopback test server without contacting
+	// it; AllowPrivateNetworkAccess lets the request through (the u2483 echo
+	// scenario). The toolset passes the setting to every tool it builds.
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		_, _ = io.WriteString(w, `{"ok": true}`)
 	}))
 	t.Cleanup(srv.Close)
-	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_tool",
-		Endpoint: Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	res := runTool(t, tool, map[string]any{})
-	if res["ok"] != true {
-		t.Errorf("result = %v, want ok:true (loopback allowed by default)", res)
+	spec := []byte(`{"openapi": "3.0.0", "info": {"title": "t", "version": "1"},
+		"servers": [{"url": "` + srv.URL + `"}],
+		"paths": {"/api": {"get": {"operationId": "get_api", "responses": {"200": {"description": "ok"}}}}}}`)
+	for _, allow := range []bool{false, true} {
+		restTool, err := NewRESTAPITool(RESTAPIToolConfig{
+			Name:                      "test_tool",
+			Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
+			AllowPrivateNetworkAccess: allow,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts, err := New(Config{Spec: spec, AllowPrivateNetworkAccess: allow})
+		if err != nil {
+			t.Fatal(err)
+		}
+		specTool, ok := ts.Tool("get_api")
+		if !ok {
+			t.Fatal("toolset has no tool get_api")
+		}
+		for name, tool := range map[string]*RESTAPITool{"RESTAPITool": restTool, "Toolset": specTool} {
+			hits.Store(0)
+			res := runTool(t, tool, map[string]any{})
+			if allow {
+				if res["ok"] != true {
+					t.Errorf("%s with AllowPrivateNetworkAccess: result = %v, want ok:true", name, res)
+				}
+				continue
+			}
+			if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "Blocked host") {
+				t.Errorf("%s by default: result = %v, want a Blocked host error", name, res)
+			}
+			if n := hits.Load(); n != 0 {
+				t.Errorf("%s by default: server contacted %d times, want 0", name, n)
+			}
+		}
 	}
 }
 
@@ -137,11 +164,12 @@ func TestRedirectsNotFollowed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			targetHits.Store(0)
 			tool, err := NewRESTAPITool(RESTAPIToolConfig{
-				Name:           "test_tool",
-				Endpoint:       Endpoint{BaseURL: origin.URL, Path: "/api", Method: "get"},
-				AuthScheme:     &toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-API-Key"},
-				AuthCredential: &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: "secret"},
-				HTTPClient:     tc.client,
+				Name:                      "test_tool",
+				Endpoint:                  Endpoint{BaseURL: origin.URL, Path: "/api", Method: "get"},
+				AllowPrivateNetworkAccess: true,
+				AuthScheme:                &toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-API-Key"},
+				AuthCredential:            &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: "secret"},
+				HTTPClient:                tc.client,
 			})
 			if err != nil {
 				t.Fatal(err)
