@@ -17,6 +17,7 @@ package plugininternal
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -25,6 +26,8 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
+	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -96,12 +99,47 @@ func (pm *PluginManager) Plugins() []*plugin.Plugin {
 	return slices.Clone(pm.plugins)
 }
 
+// callPlugin runs one plugin callback, turning a panic into an error that names
+// the plugin and the callback. A plugin is third-party code, and a panic in one
+// otherwise unwinds whichever goroutine is draining Runner.Run: the caller
+// reads `for ev, err := range r.Run(...)`, so the loop body never runs and err
+// is never set. adk-python likewise lets no plugin exception escape as itself,
+// re-raising it as a RuntimeError that carries both names (_run_callbacks in
+// plugins/plugin_manager.py).
+//
+// Recovery used to depend on the root agent rather than on the callback. An
+// llmagent root reaches its agent through the workflow scheduler, which turns a
+// panic into an error, so BeforeAgent and the model callbacks already failed
+// cleanly there; under a sequentialagent, parallelagent, loopagent or plain
+// agent.New root, Runner calls Run directly and the same panic escaped. Doing
+// it here covers every root.
+//
+// The error is a *PanicError so that ModelErrorText redacts it wherever it
+// becomes a function response. Its text carries the panic value and the
+// goroutine stack, and agenttool starts its sub-runner with the parent's
+// plugins, so a callback that panics for a sub-agent arrives in the parent's
+// flow as that call's error.
+//
+// The tool callbacks are left alone: recoverToolPanic already turns their
+// panics into a *PanicError naming the tool, and the flow and
+// plugin/retryandreflect read that one.
+func callPlugin[T any](pluginName, callback string, step func() (T, error)) (result T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = toolinternal.NewPluginPanicError(pluginName, callback, r, debug.Stack())
+		}
+	}()
+	return step()
+}
+
 // RunOnUserMessageCallback runs the OnUserMessageCallback for all plugins.
 func (pm *PluginManager) RunOnUserMessageCallback(cctx agent.InvocationContext, userMessage *genai.Content) (*genai.Content, error) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.OnUserMessageCallback()
 		if callback != nil {
-			newContent, err := callback(cctx, userMessage)
+			newContent, err := callPlugin(plugin.Name(), "OnUserMessageCallback", func() (*genai.Content, error) {
+				return callback(cctx, userMessage)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -118,7 +156,9 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	for _, plugin := range pm.plugins {
 		callback := plugin.BeforeRunCallback()
 		if callback != nil {
-			newContent, err := callback(cctx)
+			newContent, err := callPlugin(plugin.Name(), "BeforeRunCallback", func() (*genai.Content, error) {
+				return callback(cctx)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -130,13 +170,35 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	return nil, nil
 }
 
-// RunAfterRunCallback runs the AfterRunCallback for all plugins.
+// RunAfterRunCallback runs the AfterRunCallback for all plugins. It returns
+// nothing, so there is no channel to report a failure on; a panic is recorded
+// on the span instead and the remaining plugins still run, as for
+// OnAgentErrorCallback.
+//
+// This diverges from adk-python, which runs after_run_callback through
+// _run_callbacks: there a plugin exception becomes a RuntimeError that fails
+// the run and stops the plugins behind it. Go cannot do the first half without
+// giving this method an error return that none of its four call sites, all
+// defers, could act on, and suppressing the failure while still skipping the
+// later plugins would lose the notification for no gain.
+//
+// The span is only written when content capture is on, because the message
+// carries the panic value and the stack.
 func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
-		if callback != nil {
-			callback(cctx)
+		if callback == nil {
+			continue
 		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					telemetry.RecordPanic(trace.SpanFromContext(cctx),
+						toolinternal.NewPluginPanicError(plugin.Name(), "AfterRunCallback", r, debug.Stack()))
+				}
+			}()
+			callback(cctx)
+		}()
 	}
 }
 
@@ -145,7 +207,9 @@ func (pm *PluginManager) RunOnEventCallback(cctx agent.InvocationContext, event 
 	for _, plugin := range pm.plugins {
 		callback := plugin.OnEventCallback()
 		if callback != nil {
-			newEvent, err := callback(cctx, event)
+			newEvent, err := callPlugin(plugin.Name(), "OnEventCallback", func() (*session.Event, error) {
+				return callback(cctx, event)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -162,7 +226,9 @@ func (pm *PluginManager) RunBeforeAgentCallback(cctx agent.Context) (*genai.Cont
 	for _, plugin := range pm.plugins {
 		callback := plugin.BeforeAgentCallback()
 		if callback != nil {
-			newContent, err := callback(cctx)
+			newContent, err := callPlugin(plugin.Name(), "BeforeAgentCallback", func() (*genai.Content, error) {
+				return callback(cctx)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -179,7 +245,9 @@ func (pm *PluginManager) RunAfterAgentCallback(cctx agent.Context) (*genai.Conte
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterAgentCallback()
 		if callback != nil {
-			newContent, err := callback(cctx)
+			newContent, err := callPlugin(plugin.Name(), "AfterAgentCallback", func() (*genai.Content, error) {
+				return callback(cctx)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -270,7 +338,9 @@ func (pm *PluginManager) RunBeforeModelCallback(cctx agent.Context, llmRequest *
 	for _, plugin := range pm.plugins {
 		callback := plugin.BeforeModelCallback()
 		if callback != nil {
-			newResponse, err := callback(cctx, llmRequest)
+			newResponse, err := callPlugin(plugin.Name(), "BeforeModelCallback", func() (*model.LLMResponse, error) {
+				return callback(cctx, llmRequest)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -287,7 +357,9 @@ func (pm *PluginManager) RunAfterModelCallback(cctx agent.Context, llmResponse *
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterModelCallback()
 		if callback != nil {
-			newResponse, err := callback(cctx, llmResponse, llmResponseError)
+			newResponse, err := callPlugin(plugin.Name(), "AfterModelCallback", func() (*model.LLMResponse, error) {
+				return callback(cctx, llmResponse, llmResponseError)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -304,7 +376,9 @@ func (pm *PluginManager) RunOnModelErrorCallback(cctx agent.Context, llmRequest 
 	for _, plugin := range pm.plugins {
 		callback := plugin.OnModelErrorCallback()
 		if callback != nil {
-			newResponse, err := callback(cctx, llmRequest, llmResponseError)
+			newResponse, err := callPlugin(plugin.Name(), "OnModelErrorCallback", func() (*model.LLMResponse, error) {
+				return callback(cctx, llmRequest, llmResponseError)
+			})
 			if err != nil {
 				return nil, err
 			}

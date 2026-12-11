@@ -87,6 +87,25 @@ func New(cfg Config) (*Plugin, error) {
 
 // Plugin holds a set of lifecycle callbacks that observe and intercept an agent
 // run. Create one with [New].
+//
+// A panicking callback does not unwind the caller of the run.
+//
+// For the run, agent and model callbacks, a panic fails the run: it becomes an
+// error naming the plugin and the callback, the run yields that error, and the
+// plugins registered behind the one that panicked do not run. The panic value
+// and the stack stay out of what the model and the session see.
+//
+// The three tool callbacks differ, because the flow recovers them itself. A
+// panic there fails only that tool call, which the model receives as a generic
+// error message, and the run carries on; that error names the tool and the
+// callback rather than the plugin. adk-python names the plugin for these as
+// well, and Go has not followed it there.
+//
+// AfterRunCallback returns nothing and runs from a defer, so a panic there is
+// recorded on the span, when content capture on spans is enabled, and the
+// remaining plugins still run. OnAgentErrorCallback is notification-only and
+// also lets the remaining plugins run, but it records on the span whatever the
+// content-capture setting is; see its own documentation.
 type Plugin struct {
 	name string
 
