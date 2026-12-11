@@ -312,16 +312,14 @@ func TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult(t *tes
 		name   string
 		branch string
 		unseen func(*session.Event)
-		call   string
 	}{
-		{name: "other branch", branch: "root.after", unseen: func(ev *session.Event) { ev.Branch = "root.wf" }, call: "ping"},
-		{name: "other isolation scope", branch: "root.after", unseen: func(ev *session.Event) { ev.IsolationScope = "other" }, call: "ping"},
-		{name: "tool sub-branch of an unbranched agent", unseen: func(ev *session.Event) { ev.Branch = "helper@b1" }, call: "ping"},
-		{name: "excluded call", branch: "root.after", unseen: func(*session.Event) {}, call: toolconfirmation.FunctionCallName},
+		{name: "other branch", branch: "root.after", unseen: func(ev *session.Event) { ev.Branch = "root.wf" }},
+		{name: "other isolation scope", branch: "root.after", unseen: func(ev *session.Event) { ev.IsolationScope = "other" }},
+		{name: "tool sub-branch of an unbranched agent", unseen: func(ev *session.Event) { ev.Branch = "helper@b1" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			own := callEvent("ping")
-			unseen := callEvent(tc.call)
+			unseen := callEvent("ping")
 			tc.unseen(unseen)
 			response := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
 				{FunctionResponse: &genai.FunctionResponse{ID: "b1", Name: "ping"}},
@@ -341,5 +339,63 @@ func TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult(t *tes
 				t.Errorf("contents mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestBuildContentsCurrentTurnContextOnly_ConfirmationHoldsTurnOpen checks
+// that a confirmation sent after a later user turn still reaches back to the
+// call it confirms.
+func TestBuildContentsCurrentTurnContextOnly_ConfirmationHoldsTurnOpen(t *testing.T) {
+	const agentName = "worker"
+	turn1 := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 1", "user")}}
+	call := &session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "delete_call_1", Name: "delete"}},
+	}}}}
+	confirm := &session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "confirm_1", Name: toolconfirmation.FunctionCallName}},
+	}}}}
+	turn2 := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 2", "user")}}
+	reply := &session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 2 reply", "model")}}
+	confirmed := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "confirm_1", Name: toolconfirmation.FunctionCallName}},
+	}}}}
+	result := &session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "delete_call_1", Name: "delete"}},
+	}}}}
+	events := []*session.Event{turn1, call, confirm, turn2, reply, confirmed, result}
+
+	got, err := buildContentsCurrentTurnContextOnly(agentName, "", "", events, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*genai.Content{turn1.Content, call.Content, result.Content}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestBuildContentsCurrentTurnContextOnly_RolelessCallDoesNotCloseResult
+// checks that a call in content without a role, which the agent does not
+// see, does not answer a trailing result.
+func TestBuildContentsCurrentTurnContextOnly_RolelessCallDoesNotCloseResult(t *testing.T) {
+	user := func(text string) *session.Event {
+		return &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, "user")}}
+	}
+	reply := &session.Event{Author: "after", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Turn 1 reply", "model")}}
+	roleless := &session.Event{Author: "after", LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "ping"}},
+	}}}}
+	response := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "ping"}},
+	}}}}
+	events := []*session.Event{user("Turn 1 private input"), reply, roleless, user("Turn 2 current input"), response}
+
+	got, err := buildContentsCurrentTurnContextOnly("after", "", "", events, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []*genai.Content{genai.NewContentFromText("Turn 2 current input", "user")}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
