@@ -454,10 +454,16 @@ type BeforeModelCallback func(ctx agent.Context, llmRequest *model.LLMRequest) (
 // AfterModelCallback that is called after receiving a response from the model.
 //
 // If it returns non-nil LLMResponse or error, the actual model response/error
-// is replaced with the returned response/error. A replacement keeps the
-// Partial, TurnComplete and UsageMetadata of the response it replaces unless
-// it sets them itself; since Partial and TurnComplete are bools, setting them
-// to false has no effect.
+// is replaced with the returned response/error. Of the model response's
+// fields, only CacheMetadata is carried over when the replacement leaves it
+// unset. Copy Partial, TurnComplete, and UsageMetadata from llmResponse unless
+// you mean to change them. In SSE mode, a replacement for a streamed chunk
+// that leaves Partial false becomes a complete event that the runner saves, and
+// any function call in it runs immediately. A tool response without an agent
+// transfer then ends the model call; otherwise later chunks can repeat the
+// call. Context caching needs UsageMetadata to create a cache. adk-python fills
+// these fields in when a replacement leaves them unset; Go cannot tell an unset
+// bool from false, so the callback sets them.
 type AfterModelCallback func(ctx agent.Context, llmResponse *model.LLMResponse, llmResponseError error) (*model.LLMResponse, error)
 
 // OnModelErrorCallback that is called when receiving an error response from the llm model.
