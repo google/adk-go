@@ -45,6 +45,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/loopagent"
 	"google.golang.org/adk/v2/internal/httprr"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/version/versiontest"
@@ -4955,5 +4956,139 @@ func TestRunLabels_DropsAll(t *testing.T) {
 	}
 	if got := filter.RunLabels(map[string]string{"cost_center": "x"}); got != nil {
 		t.Errorf("RunLabels() = %v, want nil", got)
+	}
+}
+
+// TestGenerateContent_AppendsContinuationAfterModelTurn checks that a request
+// ending on a model turn goes out with a trailing user message, since Claude
+// rejects a conversation ending on an assistant message for models without
+// prefill support, and that the prompt-cache breakpoint stays on the last real
+// block rather than on that synthetic turn.
+func TestGenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
+	const prompt = "Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed."
+	tests := []struct {
+		name      string
+		contents  []*genai.Content
+		wantRoles []string
+	}{
+		{
+			name:      "ends on model turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), genai.NewContentFromText("ok", genai.RoleModel)},
+			wantRoles: []string{"user", "assistant", "user"},
+		},
+		{
+			name:      "ends on user turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			wantRoles: []string{"user"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body struct {
+				Messages []struct {
+					Role    string           `json:"role"`
+					Content []map[string]any `json:"content"`
+				} `json:"messages"`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, _ := io.ReadAll(r.Body)
+				_ = json.Unmarshal(data, &body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":5,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:      "test-key",
+				BaseURL:     srv.URL,
+				PromptCache: &anthropicmodel.PromptCacheConfig{},
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{Contents: tt.contents}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+
+			var gotRoles []string
+			for _, msg := range body.Messages {
+				gotRoles = append(gotRoles, msg.Role)
+			}
+			if diff := cmp.Diff(tt.wantRoles, gotRoles); diff != "" {
+				t.Fatalf("message roles (-want +got):\n%s", diff)
+			}
+			if len(req.Contents) != len(tt.contents) {
+				t.Errorf("req.Contents has %d entries after the call, want %d: the caller's request must not change", len(req.Contents), len(tt.contents))
+			}
+			if len(tt.wantRoles) == 1 {
+				return
+			}
+			last := body.Messages[len(body.Messages)-1].Content
+			if len(last) != 1 || last[0]["text"] != prompt {
+				t.Errorf("last message content = %v, want the continuation prompt", last)
+			}
+			if _, ok := last[0]["cache_control"]; ok {
+				t.Errorf("continuation turn carries cache_control, want it on the last real block")
+			}
+			if _, ok := body.Messages[1].Content[0]["cache_control"]; !ok {
+				t.Errorf("assistant block has no cache_control, want the breakpoint on the last real block")
+			}
+		})
+	}
+}
+
+// TestLoopAgent_SecondIterationEndsOnUserTurn runs a two-iteration LoopAgent
+// on Claude. The second iteration's history ends on the first iteration's
+// model reply, so without the continuation turn the request ends on an
+// assistant message, which the server rejects as Claude does.
+func TestLoopAgent_SecondIterationEndsOnUserTurn(t *testing.T) {
+	var lastRoles [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		var body struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		_ = json.Unmarshal(data, &body)
+		var roles []string
+		for _, m := range body.Messages {
+			roles = append(roles, m.Role)
+		}
+		lastRoles = append(lastRoles, roles)
+		w.Header().Set("Content-Type", "application/json")
+		if len(roles) > 0 && roles[len(roles)-1] == "assistant" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"This model does not support assistant message prefill. The conversation must end with a user message."}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-6", anthropicmodel.ClientConfig{APIKey: "test-key", BaseURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	a, err := llmagent.New(llmagent.Config{Name: "worker", Model: m})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	loop, err := loopagent.New(loopagent.Config{
+		AgentConfig:   agent.Config{Name: "loop", SubAgents: []agent.Agent{a}},
+		MaxIterations: 2,
+	})
+	if err != nil {
+		t.Fatalf("loopagent.New() error = %v", err)
+	}
+
+	if _, err := testutil.CollectEvents(testutil.NewTestAgentRunner(t, loop).Run(t, "s1", "hi")); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	want := [][]string{{"user"}, {"user", "assistant", "user"}}
+	if diff := cmp.Diff(want, lastRoles); diff != "" {
+		t.Errorf("message roles per request (-want +got):\n%s", diff)
 	}
 }
