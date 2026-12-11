@@ -62,6 +62,7 @@ func TestCompletedContentSupersedes(t *testing.T) {
 		aggregate []*genai.Part
 		completed []*genai.Part
 		want      bool
+		exactOnly bool
 	}{
 		{
 			name:      "reasoning containing the answer is not visible output",
@@ -83,6 +84,89 @@ func TestCompletedContentSupersedes(t *testing.T) {
 			name:      "shorter text does not replace the answer",
 			aggregate: []*genai.Part{{Text: "hello"}},
 			completed: []*genai.Part{{Text: "hel"}},
+		},
+		{
+			name:      "completed text adds a space before a part boundary",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo "}, {Text: "bar baz"}},
+			want:      true,
+		},
+		{
+			name:      "completed text adds a space after a part boundary",
+			aggregate: []*genai.Part{{Text: " foobar "}},
+			completed: []*genai.Part{{Text: " foo"}, {Text: " bar "}},
+			want:      true,
+		},
+		{
+			name:      "completed boundary spaces can occupy their own part",
+			aggregate: []*genai.Part{{Text: " foobar "}},
+			completed: []*genai.Part{nil, {}, {Text: " foo"}, {Text: " "}, {Text: "thought", Thought: true}, {Text: " bar "}, {}},
+			want:      true,
+		},
+		{
+			name:      "empty parts do not interrupt a text boundary",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo"}, {}, {Text: " bar."}},
+			want:      true,
+		},
+		{
+			name:      "completed text keeps a space at another boundary",
+			aggregate: []*genai.Part{{Text: "foo barbaz"}},
+			completed: []*genai.Part{{Text: "foo "}, {Text: "bar "}, {Text: "baz"}},
+			want:      true,
+		},
+		{
+			name:      "completed text adds to a space already streamed",
+			aggregate: []*genai.Part{{Text: "foo bar"}},
+			completed: []*genai.Part{{Text: "foo "}, {Text: " bar"}},
+			want:      true,
+		},
+		{
+			name:      "boundary match can follow a preamble",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo first, then foo "}, {Text: "bar."}},
+			want:      true,
+		},
+		{
+			name:      "boundary match cannot erase spaces inside a part",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "fo o "}, {Text: "bar."}},
+		},
+		{
+			name:      "boundary match cannot change visible text",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "fox "}, {Text: "bar."}},
+		},
+		{
+			name:      "boundary match cannot shorten a streamed space run",
+			aggregate: []*genai.Part{{Text: "foo  bar"}},
+			completed: []*genai.Part{{Text: "foo "}, {Text: "bar."}},
+		},
+		{
+			name:      "exact comparison does not accept a new boundary space",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo "}, {Text: "bar baz"}},
+			exactOnly: true,
+		},
+		{
+			name:      "boundary comparison still requires matching tool calls",
+			aggregate: []*genai.Part{{Text: "foobar"}, call("call_1", "SF")},
+			completed: []*genai.Part{{Text: "foo "}, {Text: "bar baz"}, call("call_1", "NY")},
+		},
+		{
+			name:      "completed text changes whitespace within a part",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo bar baz"}},
+		},
+		{
+			name:      "completed text removes streamed whitespace",
+			aggregate: []*genai.Part{{Text: "foo bar"}},
+			completed: []*genai.Part{{Text: "foobar baz"}},
+		},
+		{
+			name:      "completed text adds a newline between parts",
+			aggregate: []*genai.Part{{Text: "foobar"}},
+			completed: []*genai.Part{{Text: "foo\n"}, {Text: "bar baz"}},
 		},
 		{
 			name:      "same name with different arguments is a different call",
@@ -122,7 +206,7 @@ func TestCompletedContentSupersedes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			aggregate := &genai.Content{Role: genai.RoleModel, Parts: tc.aggregate}
 			completed := &genai.Content{Role: genai.RoleModel, Parts: tc.completed}
-			if got := CompletedContentSupersedes(aggregate, completed); got != tc.want {
+			if got := CompletedContentSupersedes(aggregate, completed, !tc.exactOnly); got != tc.want {
 				t.Errorf("CompletedContentSupersedes() = %v, want %v", got, tc.want)
 			}
 		})

@@ -1904,6 +1904,29 @@ func TestModel_GenerateStream_TerminalOnlyMessageContent(t *testing.T) {
 	}
 }
 
+func TestModel_GenerateStream_CompletedTextAddsPartBoundarySpace(t *testing.T) {
+	const body = `{"id":"resp_1","model":"stream-model","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"foo "},{"type":"output_text","text":"bar baz"}]}]}`
+	streamed, err := runStream(t, evCreated,
+		`{"type":"response.output_text.delta","delta":"foo"}`,
+		`{"type":"response.output_text.delta","delta":"bar"}`,
+		`{"type":"response.completed","response":`+body+"}",
+	)
+	if err != nil {
+		t.Fatalf("streaming returned error of type %T", err)
+	}
+	final := assertTurnShape(t, streamed)
+	blocking, err := runBlocking(t, body)
+	if err != nil {
+		t.Fatalf("blocking returned error of type %T", err)
+	}
+	if len(blocking) != 1 {
+		t.Fatalf("blocking emitted %d responses, want 1", len(blocking))
+	}
+	if got, want := allText(final.Content), allText(blocking[0].Content); got != want {
+		t.Errorf("final stream text differs from blocking text (length %d, want %d)", len(got), len(want))
+	}
+}
+
 // Streamed reasoning still reaches callers even when the completed response
 // omits it from the final content, matching the blocking representation.
 func TestModel_GenerateStream_CompletedMessageOmitsStreamedReasoning(t *testing.T) {

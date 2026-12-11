@@ -164,7 +164,7 @@ func (m *Model) generateStream(ctx context.Context, params openai.ChatCompletion
 			// aggregate whenever it retains everything already streamed, and
 			// otherwise the streamed text stands with the snapshot's calls added.
 			content := genaiResp.Candidates[0].Content
-			if shared.CompletedContentSupersedes(final.Content, content) {
+			if shared.CompletedContentSupersedes(final.Content, content, false) {
 				final.Content = content
 			} else {
 				kept, _, _ := shared.PartsWithoutCalls(final.Content)

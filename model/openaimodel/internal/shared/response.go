@@ -123,11 +123,12 @@ func PartsWithoutCalls(content *genai.Content) ([]*genai.Part, []*genai.Function
 // CompletedContentSupersedes reports whether a terminal snapshot can safely
 // replace content assembled from stream deltas. Reasoning alone is not a usable
 // replacement, and the snapshot must retain all visible text and function calls
-// that callers already received from the stream.
+// that callers already received from the stream. When allowBoundarySpaces is
+// true, the snapshot may add ASCII spaces at text part boundaries.
 // When replacement is allowed, reasoning follows the completed response to match
 // the blocking path. Streamed thoughts absent from that snapshot are not added
 // back; they have already been delivered as partial responses.
-func CompletedContentSupersedes(aggregate, completed *genai.Content) bool {
+func CompletedContentSupersedes(aggregate, completed *genai.Content, allowBoundarySpaces bool) bool {
 	if completed == nil {
 		return false
 	}
@@ -159,7 +160,12 @@ func CompletedContentSupersedes(aggregate, completed *genai.Content) bool {
 			usable = true
 		}
 	}
-	if !usable || !strings.Contains(completedText.String(), aggregateText.String()) {
+	if !usable {
+		return false
+	}
+	streamed, snapshot := aggregateText.String(), completedText.String()
+	if !strings.Contains(snapshot, streamed) &&
+		(!allowBoundarySpaces || !containsTextWithBoundarySpaces(snapshot, streamed, completed.Parts)) {
 		return false
 	}
 
@@ -178,6 +184,61 @@ func CompletedContentSupersedes(aggregate, completed *genai.Content) bool {
 		}
 	}
 	return true
+}
+
+// containsTextWithBoundarySpaces looks for the original streamed bytes in the
+// snapshot. Runs of ASCII spaces spanning a part boundary can be longer in the
+// snapshot, but spaces already present in the stream still have to match.
+func containsTextWithBoundarySpaces(snapshot, streamed string, parts []*genai.Part) bool {
+	type spaceRun struct{ start, end int }
+	var runs []spaceRun
+	var offset int
+	var previous string
+	for _, part := range parts {
+		if part == nil || part.Thought || part.Text == "" {
+			continue
+		}
+		if previous != "" {
+			start := offset - (len(previous) - len(strings.TrimRight(previous, " ")))
+			end := offset + (len(part.Text) - len(strings.TrimLeft(part.Text, " ")))
+			if start < end {
+				runs = append(runs, spaceRun{start, end})
+			}
+		}
+		previous = part.Text
+		offset += len(part.Text)
+	}
+
+	// An empty stream would have passed the exact comparison already.
+	for start := 0; len(runs) > 0 && start <= len(snapshot)-len(streamed); start++ {
+		match := strings.IndexByte(snapshot[start:len(snapshot)-len(streamed)+1], streamed[0])
+		if match < 0 {
+			break
+		}
+		start += match
+		for len(runs) > 0 && runs[0].end <= start {
+			runs = runs[1:]
+		}
+		pos, rest := start, streamed
+		for _, run := range runs {
+			// A space-only part can make neighboring runs overlap.
+			spaceStart := max(pos, run.start)
+			prefix := snapshot[pos:spaceStart]
+			tail, ok := strings.CutPrefix(rest, prefix)
+			if !ok {
+				break
+			}
+			// The run is contiguous, so keep as many of its spaces as the
+			// stream needs, up to the number available.
+			spaces := len(tail) - len(strings.TrimLeft(tail, " "))
+			rest = tail[min(spaces, run.end-spaceStart):]
+			pos = run.end
+		}
+		if strings.HasPrefix(snapshot[pos:], rest) {
+			return true
+		}
+	}
+	return false
 }
 
 // AnswerText is the response's text as a caller reads it, thoughts excluded:
