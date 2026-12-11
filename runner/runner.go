@@ -1030,7 +1030,7 @@ func (r *Runner) notifyRunError(ictx agent.InvocationContext, err error, notifie
 		return
 	}
 	*notified = true
-	recordCallbackError(ictx, r.pluginManager.RunOnRunErrorCallback(ictx, err))
+	r.pluginManager.RunOnRunErrorCallback(ictx, err)
 }
 
 // recordCallbackError records an error returned by plugin callbacks that
@@ -1056,7 +1056,7 @@ func (r *Runner) endFailedLiveRun(ictx agent.InvocationContext, err error) {
 	// The run has already failed with err, which the caller receives.
 	recordCallbackError(ictx, r.pluginManager.RunAfterRunCallback(ictx, runFailed))
 	if runFailed {
-		recordCallbackError(ictx, r.pluginManager.RunOnRunErrorCallback(ictx, err))
+		r.pluginManager.RunOnRunErrorCallback(ictx, err)
 	}
 }
 
@@ -1276,7 +1276,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 					// recorded on the span and reported to on_run_error.
 					if aerr := r.pluginManager.RunAfterRunCallback(iCtx, false); aerr != nil {
 						telemetry.RecordError(span, aerr)
-						recordCallbackError(iCtx, r.pluginManager.RunOnRunErrorCallback(iCtx, aerr))
+						r.pluginManager.RunOnRunErrorCallback(iCtx, aerr)
 					}
 				}()
 				yield(earlyExitEvent, nil)
@@ -1344,7 +1344,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				}
 				if runFailed && !runErrorNotified {
 					runErrorNotified = true
-					recordCallbackError(iCtx, r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr))
+					r.pluginManager.RunOnRunErrorCallback(iCtx, firstErr)
 				}
 			}()
 		}

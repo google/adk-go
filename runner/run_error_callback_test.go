@@ -45,9 +45,8 @@ func (rec *runErrorRecorder) plugins(t *testing.T, cfg plugin.Config) []*plugin.
 		rec.agentErrors = append(rec.agentErrors, err)
 		return nil
 	}
-	cfg.OnRunErrorCallback = func(_ agent.InvocationContext, err error) error {
+	cfg.OnRunErrorCallback = func(_ agent.InvocationContext, err error) {
 		rec.runErrors = append(rec.runErrors, err)
-		return nil
 	}
 	optIn, err := plugin.New(cfg)
 	if err != nil {
@@ -377,9 +376,6 @@ func TestRunner_ErrorCallbackFailureDoesNotStopOthers(t *testing.T) {
 		OnAgentErrorCallback: func(agent.Context, agent.Agent, error) error {
 			return errors.New("on_agent_error failed")
 		},
-		OnRunErrorCallback: func(agent.InvocationContext, error) error {
-			return errors.New("on_run_error failed")
-		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -391,9 +387,8 @@ func TestRunner_ErrorCallbackFailureDoesNotStopOthers(t *testing.T) {
 			agentErrs = append(agentErrs, err)
 			return nil
 		},
-		OnRunErrorCallback: func(_ agent.InvocationContext, err error) error {
+		OnRunErrorCallback: func(_ agent.InvocationContext, err error) {
 			runErrs = append(runErrs, err)
-			return nil
 		},
 	})
 	if err != nil {
@@ -447,9 +442,8 @@ func TestRunner_AfterRunCallbackError(t *testing.T) {
 			failing, err := plugin.New(plugin.Config{
 				Name:             "failing",
 				AfterRunCallback: func(agent.InvocationContext) error { return afterRunErr },
-				OnRunErrorCallback: func(_ agent.InvocationContext, err error) error {
+				OnRunErrorCallback: func(_ agent.InvocationContext, err error) {
 					failingRunErrs = append(failingRunErrs, err)
-					return nil
 				},
 			})
 			if err != nil {

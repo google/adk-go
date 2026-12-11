@@ -155,23 +155,15 @@ func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext, runFa
 }
 
 // RunOnRunErrorCallback notifies every plugin that an unhandled error ended a
-// runner invocation. Unlike the other callbacks it is best-effort
-// notification: all plugins run in registration order, even after one returns
-// an error, and none can suppress or replace the run's error. The callbacks'
-// own errors are returned joined, each naming its plugin, for the caller to
-// record.
-func (pm *PluginManager) RunOnRunErrorCallback(ictx agent.InvocationContext, err error) error {
-	var errs []error
+// runner invocation. Unlike the other callbacks it is notification-only: all
+// plugins run in registration order, and none can suppress or replace the
+// run's error.
+func (pm *PluginManager) RunOnRunErrorCallback(ictx agent.InvocationContext, err error) {
 	for _, plugin := range pm.plugins {
-		callback := plugin.OnRunErrorCallback()
-		if callback == nil {
-			continue
-		}
-		if cerr := callback(ictx, err); cerr != nil {
-			errs = append(errs, fmt.Errorf("plugin %q OnRunErrorCallback failed: %w", plugin.Name(), cerr))
+		if callback := plugin.OnRunErrorCallback(); callback != nil {
+			callback(ictx, err)
 		}
 	}
-	return errors.Join(errs...)
 }
 
 // RunOnEventCallback runs the OnEventCallback for all plugins.
