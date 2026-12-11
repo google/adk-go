@@ -27,7 +27,8 @@ type config struct {
 	oTelToCloud bool
 
 	// genAICaptureMessageContent enables/disables logging of message content. The default value is taken from OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT env variable.
-	// If set to true, the message content will be logged in message body. Otherwise it will be elided.
+	// If set to true, the message content will be logged in message body, and tool call arguments and results
+	// will be recorded on execute_tool spans. Otherwise message content is elided and tool content is recorded as "{}".
 	genAICaptureMessageContent bool
 
 	// gcpResourceProject is used as the gcp.project.id resource attribute.

@@ -17,7 +17,9 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -30,16 +32,34 @@ import (
 	"google.golang.org/adk/model"
 )
 
-// genAICaptureMessageContent is true if message content should be elided. False by default.
-var genAICaptureMessageContent atomic.Bool
+const captureMessageContentEnvVar = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 
-// SetGenAICaptureMessageContent sets whether message content should be elided.
+var (
+	// genAICaptureMessageContent is true if message and tool content should be captured.
+	genAICaptureMessageContent atomic.Bool
+	// captureDefaultOnce takes the default from the environment on the first read,
+	// so the env var also holds for apps that register their own OTel providers
+	// and never call SetGenAICaptureMessageContent.
+	captureDefaultOnce sync.Once
+)
+
+// CaptureMessageContentFromEnv reports whether the environment turns content capture on.
+func CaptureMessageContentFromEnv() bool {
+	return strings.TrimSpace(os.Getenv(captureMessageContentEnvVar)) == "true"
+}
+
+// SetGenAICaptureMessageContent sets whether message and tool content should be
+// captured. It overrides the environment default.
 func SetGenAICaptureMessageContent(capture bool) {
+	captureDefaultOnce.Do(func() {})
 	genAICaptureMessageContent.Store(capture)
 }
 
-// getGenAICaptureMessageContent returns whether message content should be elided.
+// getGenAICaptureMessageContent returns whether message and tool content should be captured.
 func getGenAICaptureMessageContent() bool {
+	captureDefaultOnce.Do(func() {
+		genAICaptureMessageContent.Store(CaptureMessageContentFromEnv())
+	})
 	return genAICaptureMessageContent.Load()
 }
 

@@ -29,6 +29,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+
+	internal "google.golang.org/adk/internal/telemetry"
 )
 
 func configure(ctx context.Context, opts ...Option) (*config, error) {
@@ -79,7 +81,7 @@ func configure(ctx context.Context, opts ...Option) (*config, error) {
 
 func configFromOpts(opts ...Option) (*config, error) {
 	cfg := &config{
-		genAICaptureMessageContent: strings.TrimSpace(os.Getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")) == "true",
+		genAICaptureMessageContent: internal.CaptureMessageContentFromEnv(),
 	}
 
 	for _, opt := range opts {

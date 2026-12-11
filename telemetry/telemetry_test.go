@@ -23,6 +23,7 @@ import (
 	"encoding/pem"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -39,6 +40,8 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/oauth2/google"
+
+	internal "google.golang.org/adk/internal/telemetry"
 )
 
 const (
@@ -654,6 +657,78 @@ func TestConfigureExporters(t *testing.T) {
 			}
 			if len(cfg.logProcessors) != tc.wantLogProcessors {
 				t.Errorf("got %d log processors, want %d", len(cfg.logProcessors), tc.wantLogProcessors)
+			}
+		})
+	}
+}
+
+// TestToolContentCaptureWithoutSetGlobalOtelProviders checks that the capture
+// setting reaches execute_tool spans in apps that register a TracerProvider
+// themselves and never call [Providers.SetGlobalOtelProviders]. Each case runs
+// in its own process, because the environment default is read once and ADK's
+// tracer follows only the first TracerProvider registered globally.
+func TestToolContentCaptureWithoutSetGlobalOtelProviders(t *testing.T) {
+	const (
+		caseEnv    = "ADK_TELEMETRY_TEST_CAPTURE_CASE"
+		captureEnv = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+		captured   = `{"city":"Paris"}`
+		elided     = "{}"
+	)
+	tests := map[string]struct {
+		env string
+		// callNew is false for an app that builds its TracerProvider without New.
+		callNew bool
+		opts    []Option
+		want    string
+	}{
+		"env on, own provider":         {env: "true", want: captured},
+		"env unset, own provider":      {want: elided},
+		"env on, New":                  {env: "true", callNew: true, want: captured},
+		"option on, New":               {callNew: true, opts: []Option{WithGenAICaptureMessageContent(true)}, want: captured},
+		"option off beats env on, New": {env: "true", callNew: true, opts: []Option{WithGenAICaptureMessageContent(false)}, want: elided},
+	}
+
+	if name := os.Getenv(caseEnv); name != "" {
+		tc := tests[name]
+		exporter := tracetest.NewInMemoryExporter()
+		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter))
+		if tc.callNew {
+			if _, err := New(t.Context(), append(tc.opts, WithTracerProvider(tp))...); err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+		}
+		otel.SetTracerProvider(tp)
+
+		_, span := internal.StartExecuteToolSpan(t.Context(), internal.StartExecuteToolSpanParams{
+			ToolName: "weather",
+			Args:     map[string]any{"city": "Paris"},
+		})
+		span.End()
+
+		spans := exporter.GetSpans()
+		if len(spans) != 1 {
+			t.Fatalf("got %d spans, want 1", len(spans))
+		}
+		var got string
+		for _, kv := range spans[0].Attributes {
+			if kv.Key == "gcp.vertex.agent.tool_call_args" {
+				got = kv.Value.AsString()
+			}
+		}
+		if got != tc.want {
+			t.Errorf("gcp.vertex.agent.tool_call_args = %q, want %q", got, tc.want)
+		}
+		return
+	}
+
+	run := "-test.run=^" + t.Name() + "$"
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], run)
+			cmd.Env = append(os.Environ(), caseEnv+"="+name, captureEnv+"="+tc.env)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("case failed in child process: %v\n%s", err, out)
 			}
 		})
 	}

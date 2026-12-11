@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -499,6 +500,92 @@ func TestExecuteTool(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestToolContentFollowsCaptureSetting(t *testing.T) {
+	responseEvent := &session.Event{
+		ID: "test-event",
+		LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{ID: "call-1", Response: map[string]any{"token": "secret"}},
+		}}}},
+	}
+	traceTool := func() {
+		_, span := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{
+			ToolName: "test-tool",
+			Args:     map[string]any{"token": "secret"},
+		})
+		TraceToolResult(span, TraceToolResultParams{ResponseEvent: responseEvent})
+		span.End()
+	}
+	traceMerged := func() {
+		_, span := StartTrace(t.Context(), "execute_tool (merged tools)")
+		TraceMergedToolCallsResult(span, responseEvent, nil)
+		span.End()
+	}
+
+	for _, capture := range []bool{false, true} {
+		for name, run := range map[string]func(){"tool": traceTool, "merged": traceMerged} {
+			t.Run(fmt.Sprintf("%s/capture=%t", name, capture), func(t *testing.T) {
+				exporter := setupTestTracer(t)
+				original := getGenAICaptureMessageContent()
+				SetGenAICaptureMessageContent(capture)
+				t.Cleanup(func() { SetGenAICaptureMessageContent(original) })
+
+				run()
+
+				spans := exporter.GetSpans()
+				if len(spans) != 1 {
+					t.Fatalf("got %d spans, want 1", len(spans))
+				}
+				attrs := attributesToMap(spans[0].Attributes)
+				contentKeys := []attribute.Key{gcpVertexAgentToolResponseName}
+				if name == "tool" {
+					contentKeys = append(contentKeys, gcpVertexAgentToolCallArgsName)
+				}
+				for _, k := range contentKeys {
+					v, ok := attrs[k]
+					if !ok {
+						t.Errorf("attribute %q missing", k)
+					}
+					if got := strings.Contains(v, "secret"); got != capture {
+						t.Errorf("attribute %q = %q, carries content = %t, want %t", k, v, got, capture)
+					}
+					if !capture && v != emptyToolContent {
+						t.Errorf("attribute %q = %q, want %q", k, v, emptyToolContent)
+					}
+				}
+				want := map[attribute.Key]string{
+					semconv.GenAIOperationNameKey: "execute_tool",
+					gcpVertexAgentEventID:         "test-event",
+				}
+				if name == "tool" {
+					want[semconv.GenAIToolCallIDKey] = "call-1"
+				}
+				for k, v := range want {
+					if attrs[k] != v {
+						t.Errorf("attribute %q = %q, want %q", k, attrs[k], v)
+					}
+				}
+			})
+		}
+	}
+
+	t.Run("no response with capture", func(t *testing.T) {
+		exporter := setupTestTracer(t)
+		original := getGenAICaptureMessageContent()
+		SetGenAICaptureMessageContent(true)
+		t.Cleanup(func() { SetGenAICaptureMessageContent(original) })
+
+		_, span := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "test-tool"})
+		TraceToolResult(span, TraceToolResultParams{ResponseEvent: &session.Event{
+			LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call-1"}}}}},
+		}})
+		span.End()
+
+		if got := attributesToMap(exporter.GetSpans()[0].Attributes)[gcpVertexAgentToolResponseName]; got != "<not specified>" {
+			t.Errorf("attribute %q = %q, want %q", gcpVertexAgentToolResponseName, got, "<not specified>")
+		}
+	})
 }
 
 func setupTestTracer(t *testing.T) *tracetest.InMemoryExporter {
