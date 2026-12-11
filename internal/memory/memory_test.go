@@ -15,6 +15,7 @@
 package memory_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	imemory "google.golang.org/adk/v2/internal/memory"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/model"
@@ -255,5 +257,72 @@ func TestMemory_Search_Isolation(t *testing.T) {
 		t.Errorf("memory2.SearchMemory returned %d items, want 1", len(got2.Memories))
 	} else if diff := cmp.Diff(content2, got2.Memories[0].Content); diff != "" {
 		t.Errorf("memory2.SearchMemory returned diff (-want +got):\n%s", diff)
+	}
+}
+
+type searchOnlyService struct{}
+
+func (searchOnlyService) AddSessionToMemory(context.Context, session.Session) error { return nil }
+
+func (searchOnlyService) SearchMemory(context.Context, *memory.SearchRequest) (*memory.SearchResponse, error) {
+	return &memory.SearchResponse{}, nil
+}
+
+type customAgentMemory struct{}
+
+func (customAgentMemory) AddSessionToMemory(context.Context, session.Session) error { return nil }
+
+func (customAgentMemory) SearchMemory(context.Context, string) (*memory.SearchResponse, error) {
+	return &memory.SearchResponse{}, nil
+}
+
+func TestServiceFrom(t *testing.T) {
+	svc := memory.InMemoryService()
+	var typedNil *imemory.Memory
+
+	tests := []struct {
+		name string
+		in   agent.Memory
+		want memory.Service
+	}{
+		{
+			name: "backing_service",
+			in:   &imemory.Memory{Service: svc},
+			want: svc,
+		},
+		{
+			name: "zero_size_service",
+			in:   &imemory.Memory{Service: searchOnlyService{}},
+			want: searchOnlyService{},
+		},
+		{
+			name: "nil_interface",
+			in:   nil,
+			want: nil,
+		},
+		{
+			name: "typed_nil_memory",
+			in:   typedNil,
+			want: nil,
+		},
+		{
+			name: "nil_service_field",
+			in:   &imemory.Memory{},
+			want: nil,
+		},
+		{
+			name: "custom_agent_memory",
+			in:   customAgentMemory{},
+			want: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := imemory.ServiceFrom(tc.in)
+			if got != tc.want {
+				t.Errorf("ServiceFrom(%T) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }

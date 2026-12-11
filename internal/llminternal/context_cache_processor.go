@@ -33,9 +33,17 @@ func WithContextCacheConfig(ctx context.Context, cfg *model.ContextCacheConfig) 
 	return context.WithValue(ctx, contextCacheConfigKey{}, cfg)
 }
 
-// contextCacheConfigFromContext returns the config [WithContextCacheConfig]
-// put on ctx, or nil when caching is off.
-func contextCacheConfigFromContext(ctx context.Context) *model.ContextCacheConfig {
+// ContextCacheConfigFromContext returns the context cache configuration
+// attached to ctx by [WithContextCacheConfig], or nil when ctx is nil or
+// context caching is disabled on ctx.
+//
+// The returned pointer is shared with the runner that installed it and must
+// not be mutated; callers that modify any field must clone it first with
+// [CloneContextCacheConfig]. Safe for concurrent use.
+func ContextCacheConfigFromContext(ctx context.Context) *model.ContextCacheConfig {
+	if ctx == nil {
+		return nil
+	}
 	cfg, _ := ctx.Value(contextCacheConfigKey{}).(*model.ContextCacheConfig)
 	return cfg
 }
@@ -49,7 +57,7 @@ func contextCacheConfigFromContext(ctx context.Context) *model.ContextCacheConfi
 // (flows/llm_flows/context/_cache.py), and yields no events.
 func ContextCacheRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		cfg := contextCacheConfigFromContext(ctx)
+		cfg := ContextCacheConfigFromContext(ctx)
 		if cfg == nil {
 			return
 		}

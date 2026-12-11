@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
@@ -1914,5 +1915,132 @@ func TestBeforeRunPluginCannotPlantACompactionRecord(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRunnerNestedCompactionMarkAndSkipPostInvocation(t *testing.T) {
+	t.Parallel()
+
+	roots := []struct {
+		name      string
+		buildRoot func(t *testing.T, inner agent.Agent) agent.Agent
+	}{
+		{
+			name:      "llm_agent_run_node",
+			buildRoot: func(_ *testing.T, inner agent.Agent) agent.Agent { return inner },
+		},
+		{
+			name: "sequential_agent_run",
+			buildRoot: func(t *testing.T, inner agent.Agent) agent.Agent {
+				t.Helper()
+				seq, err := sequentialagent.New(sequentialagent.Config{
+					AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{inner}},
+				})
+				if err != nil {
+					t.Fatalf("sequentialagent.New() error = %v", err)
+				}
+				return seq
+			},
+		},
+	}
+
+	for _, tc := range roots {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			postSum := &recordingSummarizer{summary: "SHOULD NOT RUN"}
+			var sawClearedMark bool
+			var sawNestedCfg *compaction.Config
+			var sawSkipPost bool
+			var sawTimeout time.Duration
+
+			inner, err := llmagent.New(llmagent.Config{
+				Name:  "worker",
+				Model: &scriptedModel{replyFmt: "done %d"},
+				BeforeAgentCallbacks: []agent.BeforeAgentCallback{
+					func(ctx agent.Context) (*genai.Content, error) {
+						_, _, stillMarked := compactionctx.TakeNestedCompaction(ctx)
+						sawClearedMark = !stillMarked
+						rt := compactionctx.FromContext(ctx)
+						sawNestedCfg = rt.Config()
+						sawSkipPost = rt.SkipPostInvocation()
+						sawTimeout = rt.DefaultSummarizerTimeout()
+						return nil, nil
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+
+			svc := session.InMemoryService()
+			r, err := New(Config{
+				AppName:           "nested_app",
+				Agent:             tc.buildRoot(t, inner),
+				SessionService:    svc,
+				AutoCreateSession: true,
+				Compaction:        &compaction.Config{CompactionInterval: 1, Summarizer: postSum},
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			nestedCfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1}
+			runCtx := compactionctx.WithNestedCompaction(t.Context(), nestedCfg)
+			drain(t, r.Run(runCtx, "u", "s", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}))
+
+			if !sawClearedMark {
+				t.Error("nested compaction mark was not cleared before agent execution")
+			}
+			if sawNestedCfg != nestedCfg {
+				t.Errorf("runtime Config() = %v, want %v", sawNestedCfg, nestedCfg)
+			}
+			if !sawSkipPost {
+				t.Error("runtime SkipPostInvocation() = false, want true")
+			}
+			if sawTimeout <= 0 {
+				t.Errorf("runtime DefaultSummarizerTimeout() = %v, want > 0", sawTimeout)
+			}
+			if got := postSum.calls(); got != 0 {
+				t.Errorf("post-invocation summarizer calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRunnerCompactionDefaultSummarizerProvenance(t *testing.T) {
+	t.Parallel()
+
+	m := &scriptedModel{replyFmt: "ok %d"}
+	a, err := llmagent.New(llmagent.Config{Name: "root", Model: m})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+
+	explicitSum := &recordingSummarizer{summary: "EXPLICIT"}
+	rDefault, err := New(Config{
+		AppName:        "app",
+		Agent:          a,
+		SessionService: session.InMemoryService(),
+		Compaction:     &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1},
+	})
+	if err != nil {
+		t.Fatalf("New(default) error = %v", err)
+	}
+	if got := rDefault.compactionRuntime().NestedConfig(); got == nil || got.Summarizer != nil {
+		t.Errorf("default-summarizer runner NestedConfig() = %+v, want non-nil with Summarizer == nil", got)
+	}
+
+	rExplicit, err := New(Config{
+		AppName:        "app",
+		Agent:          a,
+		SessionService: session.InMemoryService(),
+		Compaction:     &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: explicitSum},
+	})
+	if err != nil {
+		t.Fatalf("New(explicit) error = %v", err)
+	}
+	if got := rExplicit.compactionRuntime().NestedConfig(); got == nil || got.Summarizer != explicitSum {
+		t.Errorf("explicit-summarizer runner NestedConfig() = %+v, want Summarizer == explicitSum", got)
 	}
 }

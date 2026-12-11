@@ -108,9 +108,12 @@ func (t *SingleTurnTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest
 	return toolutils.PackTool(req, t)
 }
 
-// InputSchema returns the input schema of an LLM agent, or of the first
-// sub-agent of any other agent, and nil when there is none.
+// InputSchema returns the input schema of an LLM agent, else of the first
+// sub-agent of any other agent, or nil when cur is nil or there is none.
 func InputSchema(cur agent.Agent) *genai.Schema {
+	if cur == nil {
+		return nil
+	}
 	llmAgent, ok := cur.(llminternal.Agent)
 	if ok && llmAgent != nil {
 		return llminternal.Reveal(llmAgent).InputSchema
@@ -123,16 +126,32 @@ func InputSchema(cur agent.Agent) *genai.Schema {
 	return nil
 }
 
-func getOutputSchema(cur agent.Agent) *genai.Schema {
+// OutputLLMAgent returns cur when it is an LLM agent, else recursively the
+// last sub-agent's LLM agent for any other agent, or nil when cur is nil or
+// there is none.
+func OutputLLMAgent(cur agent.Agent) llminternal.Agent {
+	if cur == nil {
+		return nil
+	}
 	llmAgent, ok := cur.(llminternal.Agent)
 	if ok && llmAgent != nil {
-		return llminternal.Reveal(llmAgent).OutputSchema
+		return llmAgent
 	}
 
 	if len(cur.SubAgents()) > 0 {
-		return getOutputSchema(cur.SubAgents()[len(cur.SubAgents())-1])
+		return OutputLLMAgent(cur.SubAgents()[len(cur.SubAgents())-1])
 	}
 
+	return nil
+}
+
+// OutputSchema returns the output schema of an LLM agent, else recursively of
+// the last sub-agent of any other agent, or nil when cur is nil or there is
+// none.
+func OutputSchema(cur agent.Agent) *genai.Schema {
+	if llmAgent := OutputLLMAgent(cur); llmAgent != nil {
+		return llminternal.Reveal(llmAgent).OutputSchema
+	}
 	return nil
 }
 
