@@ -253,10 +253,11 @@ func (completionItem) isQueueItem() {}
 
 // retryItem signals that a node should be retried after a delay.
 type retryItem struct {
-	node        Node
-	input       any
-	triggeredBy string
-	branch      string
+	node         Node
+	input        any
+	triggeredBy  string
+	branch       string
+	resumeInputs map[string]any
 }
 
 func (retryItem) isQueueItem() {}
@@ -489,12 +490,19 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 }
 
 // scheduleRetry schedules a retry for node n after the given delay.
-// branch is preserved across attempts so retries do not silently
-// move the node to a different branch.
-func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string, delay time.Duration) {
+// branch and resumeInputs are preserved across attempts so retries do not
+// silently move the node to a different branch or lose HITL responses
+// delivered by Workflow.Resume.
+func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any, delay time.Duration) {
 	timer := time.AfterFunc(delay, func() {
 		select {
-		case s.eventQueue <- retryItem{node: n, input: input, triggeredBy: triggeredBy, branch: branch}:
+		case s.eventQueue <- retryItem{
+			node:         n,
+			input:        input,
+			triggeredBy:  triggeredBy,
+			branch:       branch,
+			resumeInputs: resumeInputs,
+		}:
 		case <-s.parentCtx.Done():
 		}
 	})
@@ -725,7 +733,13 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 			if !draining {
 				// A retry continues the activation that failed, so it
 				// goes ahead of any activation deferred behind it.
-				s.dispatch(pendingActivation{node: it.node, input: it.input, triggeredBy: it.triggeredBy, branch: it.branch})
+				s.dispatch(pendingActivation{
+					node:         it.node,
+					input:        it.input,
+					triggeredBy:  it.triggeredBy,
+					branch:       it.branch,
+					resumeInputs: it.resumeInputs,
+				})
 			}
 		}
 	}
@@ -1053,7 +1067,7 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 				if ShouldRetry(cfg.RetryConfig, it.err, ns.Attempt) {
 					delay := CalculateDelay(cfg.RetryConfig, ns.Attempt)
 					ns.Status = NodePending
-					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, delay)
+					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, maps.Clone(ns.ResumedInputs), delay)
 					// Return nil to continue the scheduler loop. Successors will
 					// be scheduled only when a retry attempt eventually succeeds
 					// and reaches the bottom of this function.
