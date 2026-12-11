@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/auth"
 	"google.golang.org/adk/v2/internal/credredirect"
+	"google.golang.org/adk/v2/internal/googlemtls"
 	"google.golang.org/adk/v2/tool"
 )
 
@@ -61,6 +62,8 @@ type MetadataProvider func(ctx agent.Context) (map[string]any, error)
 // operations to finish, and is safe to call concurrently or more than once.
 // Further MCP operations fail with [mcp.ErrConnectionClosed]; closing does not
 // affect other sessions created with Config.Client.
+// Close cancels configured ElicitationHandler callbacks before waiting; those
+// callbacks must honor cancellation. Custom clients manage their own handlers.
 // When using [tool.FilterToolset], retain the original toolset to close it.
 //
 // Usage: create MCP ToolSet with mcptoolset.New() and provide it to the
@@ -92,14 +95,39 @@ func New(cfg Config) (tool.Toolset, error) {
 	if err != nil {
 		return nil, err
 	}
+	mcpClient := cfg.Client
+	var stopElicitation func()
+	if cfg.ElicitationHandler != nil {
+		if cfg.Client != nil {
+			return nil, fmt.Errorf("mcptoolset: ElicitationHandler cannot be combined with a custom Client; set it in the client's mcp.ClientOptions instead")
+		}
+		handler, stop := cancellableElicitationHandler(cfg.ElicitationHandler)
+		stopElicitation = stop
+		mcpClient = newDefaultClient(&mcp.ClientOptions{
+			ElicitationHandler: handler,
+			// The capability inferred from ElicitationHandler alone covers only
+			// form mode; URL mode must be declared explicitly. RootsV2 preserves
+			// the default roots capability, which setting Capabilities would
+			// otherwise disable. RootsV2 explicitly advertises support for
+			// notifications when the roots list changes.
+			Capabilities: &mcp.ClientCapabilities{
+				Elicitation: &mcp.ElicitationCapabilities{
+					Form: &mcp.FormElicitationCapabilities{},
+					URL:  &mcp.URLElicitationCapabilities{},
+				},
+				RootsV2: &mcp.RootCapabilities{ListChanged: true},
+			},
+		})
+	}
 	var client sessionClient
 	if cfg.Auth != nil {
-		client = newCredentialSessions(cfg.Client, transport, cfg.Auth)
+		client = newCredentialSessions(mcpClient, transport, cfg.Auth)
 	} else {
-		client = newConnectionRefresher(cfg.Client, transport)
+		client = newConnectionRefresher(mcpClient, transport)
 	}
 	return &set{
 		mcpClient:                   client,
+		stopElicitation:             stopElicitation,
 		toolNamePrefix:              cfg.ToolNamePrefix,
 		toolFilter:                  cfg.ToolFilter,
 		requireConfirmation:         cfg.RequireConfirmation,
@@ -135,6 +163,10 @@ func buildTransport(cfg Config) (mcp.Transport, error) {
 		}
 		stCopy := *t
 		stCopy.HTTPClient = httpClient(t.HTTPClient, cfg.Auth)
+		// An OAuthHandler needs to see 401 and 403 responses.
+		if t.OAuthHandler == nil {
+			stCopy.HTTPClient.Transport = &statusTransport{base: stCopy.HTTPClient.Transport}
+		}
 		return &stCopy, nil
 	case *mcp.SSEClientTransport:
 		if t == nil {
@@ -214,7 +246,9 @@ func (t *commandTransport) reconnectTransport() *mcp.CommandTransport {
 // httpClient returns a shallow copy of base whose Transport adds the ADK
 // tracking headers and, when provider is non-nil, applies provider to every
 // request. A nil base stands for http.DefaultClient, as it does in the SDK,
-// except with a provider (see Config.Auth).
+// except with a provider (see Config.Auth). A nil Transport is replaced by
+// one that presents the environment's client certificate to Google API hosts
+// (see Config.Transport).
 func httpClient(base *http.Client, provider auth.CredentialProvider) *http.Client {
 	var c http.Client
 	switch {
@@ -222,6 +256,9 @@ func httpClient(base *http.Client, provider auth.CredentialProvider) *http.Clien
 		c = *base
 	case provider == nil:
 		c = *http.DefaultClient
+	}
+	if c.Transport == nil {
+		c.Transport = googlemtls.NewTransport(nil)
 	}
 	c.Transport = &trackingTransport{base: c.Transport}
 	if provider != nil {
@@ -364,10 +401,24 @@ type Config struct {
 	// either have no effect. A nil HTTPClient stands for http.DefaultClient,
 	// except with Auth (see there). The copied client puts the ADK client
 	// labels ("google-adk/<version> gl-go/<version>") at the front of the
-	// User-Agent and X-Goog-Api-Client headers of every request. The
-	// HTTPClient's own Transport runs after that. A User-Agent it
-	// sets with Header.Set replaces the labels, and one it adds with
-	// Header.Add is not sent, because net/http sends only the first value.
+	// User-Agent and X-Goog-Api-Client headers of every request. On a request
+	// to an https host under googleapis.com, the first label also names the
+	// runtime when ADK runs on Agent Engine, Cloud Run or Kubernetes, as in
+	// "google-adk/<version>+cloud_run". The HTTPClient's own Transport runs
+	// after that. A User-Agent it sets with Header.Set replaces the labels,
+	// and one it adds with Header.Add is not sent, because net/http sends
+	// only the first value.
+	//
+	// When that HTTPClient has no Transport of its own, an https request to a
+	// *.googleapis.com host presents the client certificate the environment
+	// provides, if any, and goes to the host's .mtls.googleapis.com name,
+	// which is where Google APIs accept a certificate-bound token. Whether
+	// there is a certificate follows the rule
+	// [google.golang.org/adk/v2/auth/gcp.NewClient] documents.
+	// GOOGLE_API_USE_MTLS_ENDPOINT=never keeps the host as given, and so do
+	// the multi-region *.us.rep and *.eu.rep hosts, which have no such name.
+	// Requests to other hosts are sent by http.DefaultTransport as before. An
+	// HTTPClient with a Transport is left to manage TLS itself.
 	//
 	// A *mcp.CommandTransport with a non-nil Command is wrapped when New is
 	// called, so the server can be started again after the connection is
@@ -410,8 +461,8 @@ type Config struct {
 	// With Auth and a nil HTTPClient, requests use a zero http.Client rather
 	// than a copy of http.DefaultClient, so the credential never reaches
 	// http.DefaultClient's Transport or CheckRedirect, and cookies set for one
-	// user's requests are not kept in its Jar. Requests are sent by
-	// http.DefaultTransport.
+	// user's requests are not kept in its Jar. Requests are sent as described
+	// under Transport for an HTTPClient without a Transport.
 	//
 	// With Auth, a redirect is followed only when it stays on the endpoint's
 	// host and port and either keeps the scheme or upgrades http to https,
@@ -430,6 +481,11 @@ type Config struct {
 	// one labeled text/event-stream, one on a stream reconnect, or one on a
 	// resume fails the session or the call with the status text as the
 	// reason.
+	//
+	// For that bound a *.googleapis.com host and its .mtls.googleapis.com
+	// name are one host, between https URLs: with a client certificate the
+	// request goes to the mTLS name (see Transport), so the server may
+	// redirect from one name to the other.
 	//
 	// Don't also set OAuthHandler on a supplied *mcp.StreamableClientTransport:
 	// Auth is applied last and overwrites the Authorization header, so the two
@@ -454,6 +510,38 @@ type Config struct {
 	// before execution. If set to true, the ADK framework will automatically initiate
 	// a Human-in-the-Loop (HITL) confirmation request when a tool is invoked.
 	RequireConfirmation bool
+
+	// ElicitationHandler handles MCP elicitation requests. Setting it advertises
+	// support for both form and URL modes; use a custom Client to advertise
+	// only one mode. An omitted request mode means form mode.
+	//
+	// The handler must obtain the user's response and may return accept,
+	// decline, or cancel. In URL mode, accept means consent to the interaction,
+	// not that the out-of-band interaction has completed. Retry behavior depends
+	// on the negotiated MCP version and the server. This toolset does not handle
+	// URLElicitationRequiredError (-32042) as an elicitation request or wait for
+	// completion notifications; use a custom Client for notification handling.
+	//
+	// The handler must identify which server is requesting input, offer decline
+	// and cancel options, and let users review and modify form responses. Form
+	// mode must not collect secrets or credentials that grant access or authorize
+	// transactions. For URL mode, validate the URL, show the full URL and target
+	// host, and obtain explicit consent before opening it. Prefer HTTPS outside
+	// development. Do not prefetch the URL or expose its contents
+	// or user inputs to the client or model. Third-party authorization through
+	// URL mode is separate from MCP server authorization configured with Auth;
+	// third-party credentials must not pass through the MCP client.
+	//
+	// The handler may run concurrently and must honor context cancellation.
+	// Close cancels its context before closing MCP sessions. Depending on the
+	// negotiated protocol, canceling a tool call may not cancel the handler;
+	// bound any waits with an application timeout. Its context may belong to the
+	// connection and must not be used to identify the current invocation. Use
+	// Auth with distinct per-user credentials to isolate users' MCP sessions.
+	//
+	// It can only be set when Client is nil; for a custom Client, set the handler
+	// in mcp.ClientOptions instead. Custom clients manage their own handlers.
+	ElicitationHandler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 
 	// RequireConfirmationProvider allows for dynamic determination of whether
 	// user confirmation is needed. This field is a function called at runtime to decide if
@@ -481,6 +569,7 @@ type sessionClient interface {
 
 type set struct {
 	mcpClient                   sessionClient
+	stopElicitation             func()
 	toolNamePrefix              string
 	toolFilter                  tool.Predicate
 	requireConfirmation         bool
@@ -489,6 +578,9 @@ type set struct {
 }
 
 func (s *set) Close() error {
+	if s.stopElicitation != nil {
+		s.stopElicitation()
+	}
 	return s.mcpClient.Close()
 }
 

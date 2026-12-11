@@ -25,9 +25,11 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"go.opentelemetry.io/otel/codes"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
@@ -96,76 +98,82 @@ func getRunLiveTestEvents(t *testing.T, sessionService session.Service, sessionI
 }
 
 func TestRunner_RunLive_NilEventYieldedTerminatesRun(t *testing.T) {
-	ctx := context.Background()
-	appName, userID, sessionID := "testApp", "testUser", "testSessionNilFlood"
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		ctx := t.Context()
+		appName, userID, sessionID := "testApp", "testUser", "testSessionNilFlood"
 
-	sessionService := session.InMemoryService()
-	_, err := sessionService.Create(ctx, &session.CreateRequest{
-		AppName:   appName,
-		UserID:    userID,
-		SessionID: sessionID,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+		sessionService := session.InMemoryService()
+		_, err := sessionService.Create(ctx, &session.CreateRequest{
+			AppName:   appName,
+			UserID:    userID,
+			SessionID: sessionID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	testAgent := must(agent.New(agent.Config{Name: "nil_flood"}))
-	mockLive := &mockLiveAgent{
-		Agent: testAgent,
-		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
-			return &dummyLiveSession{}, func(yield func(*session.Event, error) bool) {
-				for {
-					if !yield(nil, nil) {
-						return
+		testAgent := must(agent.New(agent.Config{Name: "nil_flood"}))
+		mockLive := &mockLiveAgent{
+			Agent: testAgent,
+			runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return &dummyLiveSession{}, func(yield func(*session.Event, error) bool) {
+					for {
+						if !yield(nil, nil) {
+							return
+						}
 					}
-				}
-			}, nil
-		},
-	}
+				}, nil
+			},
+		}
 
-	r, err := New(Config{
-		AppName:        appName,
-		Agent:          mockLive,
-		SessionService: sessionService,
+		r, err := New(Config{
+			AppName:        appName,
+			Agent:          mockLive,
+			SessionService: sessionService,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, iter, err := r.RunLive(ctx, userID, sessionID, agent.LiveRunConfig{})
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+
+		type result struct {
+			err        error
+			iterations int
+		}
+		done := make(chan result, 1)
+		go func() {
+			got := result{}
+			for _, err := range iter {
+				got.err = err
+				got.iterations++
+				break
+			}
+			done <- got
+		}()
+
+		select {
+		case got := <-done:
+			if got.iterations != 1 {
+				t.Fatalf("RunLive() iterations = %d, want 1", got.iterations)
+			}
+			if got.err == nil {
+				t.Fatal("RunLive() yielded no error for a nil event")
+			}
+			if !strings.Contains(got.err.Error(), "nil_flood") {
+				t.Fatalf("RunLive() error = %v, want the agent name", got.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("RunLive() did not terminate after a nil event")
+		}
+		if got := invocationSpan(t, exp).Status.Code; got != codes.Error {
+			t.Errorf("invocation span status = %v, want Error", got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, iter, err := r.RunLive(ctx, userID, sessionID, agent.LiveRunConfig{})
-	if err != nil {
-		t.Fatalf("RunLive failed: %v", err)
-	}
-
-	type result struct {
-		err        error
-		iterations int
-	}
-	done := make(chan result, 1)
-	go func() {
-		got := result{}
-		for _, err := range iter {
-			got.err = err
-			got.iterations++
-			break
-		}
-		done <- got
-	}()
-
-	select {
-	case got := <-done:
-		if got.iterations != 1 {
-			t.Fatalf("RunLive() iterations = %d, want 1", got.iterations)
-		}
-		if got.err == nil {
-			t.Fatal("RunLive() yielded no error for a nil event")
-		}
-		if !strings.Contains(got.err.Error(), "nil_flood") {
-			t.Fatalf("RunLive() error = %v, want the agent name", got.err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("RunLive() did not terminate after a nil event")
-	}
 }
 
 // TestRunner_RunLive_StampsEventsYieldedWithoutTimestamp checks that RunLive
@@ -1285,4 +1293,53 @@ func TestRunner_RunLive_EventWithNilPart(t *testing.T) {
 			t.Errorf("saved events = %d, want 0", n)
 		}
 	})
+}
+
+func TestRunner_RunLive_ClonesLiveRunConfigBeforeReturning(t *testing.T) {
+	const sessionID = "testRunLiveCloneConfig"
+
+	var observedHandle string
+	var observedModality genai.Modality
+	r, _ := newRunLiveTestRunner(t, sessionID, func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			rc := runconfig.FromContext(ctx)
+			if rc == nil || rc.Live == nil {
+				t.Errorf("runconfig.FromContext(ctx).Live is nil")
+				return
+			}
+			if rc.Live.SessionResumption != nil {
+				observedHandle = rc.Live.SessionResumption.Handle
+			}
+			if len(rc.Live.ResponseModalities) > 0 {
+				observedModality = rc.Live.ResponseModalities[0]
+			}
+		}
+	})
+
+	cfg := agent.LiveRunConfig{
+		ResponseModalities: []genai.Modality{genai.ModalityAudio},
+		SessionResumption:  &genai.SessionResumptionConfig{Handle: "caller-handle"},
+	}
+	sess, eventSeq, err := r.RunLive(t.Context(), "testUser", sessionID, cfg)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Mutate caller's slices and pointers before iterating the event stream.
+	cfg.ResponseModalities[0] = genai.ModalityText
+	cfg.SessionResumption.Handle = "mutated-handle"
+
+	for _, err := range eventSeq {
+		if err != nil {
+			t.Fatalf("eventSeq error = %v", err)
+		}
+	}
+
+	if observedHandle != "caller-handle" {
+		t.Errorf("observed SessionResumption.Handle = %q, want %q", observedHandle, "caller-handle")
+	}
+	if observedModality != genai.ModalityAudio {
+		t.Errorf("observed ResponseModalities[0] = %q, want %q", observedModality, genai.ModalityAudio)
+	}
 }
