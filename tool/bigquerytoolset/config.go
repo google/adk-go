@@ -144,6 +144,13 @@ const (
 	// WriteModeAllowed runs any statement, including DDL, DML and scripts
 	// that create, change or delete tables and models.
 	WriteModeAllowed WriteMode = "allowed"
+	// WriteModeProtected runs SELECT statements, and statements that write
+	// only to the temporary tables and models of a BigQuery session, such as
+	// CREATE TEMP TABLE. Each ADK session gets its own BigQuery session in
+	// each project, which the toolset remembers for the 1024 ADK sessions it
+	// served last. A dry run in the BigQuery session finds where a statement
+	// writes, and one that writes anywhere else, or a script, is refused.
+	WriteModeProtected WriteMode = "protected"
 )
 
 // kmsKeyNamePattern is the form of a Cloud KMS key resource name.
@@ -176,9 +183,9 @@ func (c Config) validate() error {
 		return fmt.Errorf("bigquerytoolset: Config.MaximumBytesBilled must be at least %d, the least BigQuery bills for a query", minMaximumBytesBilled)
 	}
 	switch c.WriteMode {
-	case "", WriteModeBlocked, WriteModeAllowed:
+	case "", WriteModeBlocked, WriteModeAllowed, WriteModeProtected:
 	default:
-		return fmt.Errorf("bigquerytoolset: Config.WriteMode %q is not %q or %q", c.WriteMode, WriteModeBlocked, WriteModeAllowed)
+		return fmt.Errorf("bigquerytoolset: Config.WriteMode %q is not %q, %q or %q", c.WriteMode, WriteModeBlocked, WriteModeAllowed, WriteModeProtected)
 	}
 	if c.KMSKeyName != "" && !kmsKeyNamePattern.MatchString(c.KMSKeyName) {
 		return fmt.Errorf("bigquerytoolset: Config.KMSKeyName %q is not a Cloud KMS key resource name of the form projects/{project}/locations/{location}/keyRings/{key_ring}/cryptoKeys/{key}", c.KMSKeyName)
