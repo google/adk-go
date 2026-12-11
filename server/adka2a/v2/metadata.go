@@ -67,10 +67,8 @@ func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.E
 	// unauthenticated user is a claim the caller made, not one the server
 	// checked, so such a request runs as the anonymous user for its context, as
 	// adk-python and adk-js do.
-	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		if u := callCtx.User; u != nil && u.Authenticated && u.Name != "" {
-			userID = u.Name
-		}
+	if name, ok := authenticatedCaller(ctx); ok {
+		userID = name
 	}
 
 	meta := map[string]any{
@@ -86,6 +84,23 @@ func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.E
 		eventMeta: meta,
 		reqCtx:    reqCtx,
 	}
+}
+
+// authenticatedCaller returns the name of the user the A2A server
+// authenticated for the request on ctx. ok is false when the server
+// authenticated nobody, including a user marked authenticated without a name.
+// The ADK user ID and [ExecutorConfig.RejectUnauthenticatedToolConfirmations]
+// both use it, so they never disagree about whether a request is
+// authenticated.
+func authenticatedCaller(ctx context.Context) (name string, ok bool) {
+	callCtx, found := a2asrv.CallContextFrom(ctx)
+	if !found {
+		return "", false
+	}
+	if u := callCtx.User; u != nil && u.Authenticated && u.Name != "" {
+		return u.Name, true
+	}
+	return "", false
 }
 
 func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
