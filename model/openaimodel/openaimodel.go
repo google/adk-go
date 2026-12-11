@@ -68,8 +68,9 @@ type ClientConfig struct {
 	// The fallback requires an object-shaped schema and does not support
 	// OutputArtifact. ADK does not request strict argument validation from
 	// either API. Instead, set_model_response validates the arguments after
-	// the model replies. If the tool fails and no tool callback recovers,
-	// the run returns an error instead of a final structured result.
+	// the model replies. If validation fails and no tool callback recovers,
+	// the model receives the error as a tool response and can retry within
+	// the normal invocation limits.
 	// Task-mode agents continue to use finish_task. Direct GenerateContent
 	// calls and schemas explicitly set in GenerateContentConfig are unchanged.
 	UseOutputSchemaTool bool

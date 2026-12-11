@@ -15,6 +15,7 @@
 package workflow_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,10 +25,16 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/openaimodel"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -185,31 +192,45 @@ func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
 				valid   = `{"error":"location unknown"}`
 			)
 			for _, tc := range []struct {
-				name      string
-				args      string
-				optIn     bool
-				recover   bool
-				wantError bool
+				name     string
+				args     string
+				optIn    bool
+				recover  bool
+				retry    bool
+				maxCalls int
+				cancel   bool
 			}{
-				{name: "invalid_arguments", args: invalid, optIn: true, wantError: true},
+				{name: "invalid_arguments_retry", args: invalid, optIn: true, retry: true},
+				{name: "retry_respects_call_limit", args: invalid, optIn: true, maxCalls: 1},
+				{name: "canceled_after_invalid_arguments", args: invalid, optIn: true, cancel: true},
 				{name: "valid_error_field", args: valid, optIn: true},
 				{name: "callback_recovers", args: invalid, optIn: true, recover: true},
 				{name: "native_default", args: valid},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
+					spans := tracetest.NewInMemoryExporter()
+					telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(
+						sdktrace.WithSyncer(spans), sdktrace.WithSampler(sdktrace.AlwaysSample()),
+					))
+
 					calls := 0
-					client := &http.Client{Transport: schemaTransport(func(_ *http.Request) (*http.Response, error) {
+					client := &http.Client{Transport: schemaTransport(func(req *http.Request) (*http.Response, error) {
 						calls++
-						if calls > 1 {
-							return nil, fmt.Errorf("unexpected extra model call")
+						argsJSON, callID := tc.args, "call_1"
+						if calls != 1 {
+							if !tc.retry || calls != 2 {
+								return nil, fmt.Errorf("unexpected extra model call")
+							}
+							checkOutputSchemaRetryRequest(t, api, req, callID)
+							argsJSON, callID = valid, "call_2"
 						}
-						args, err := json.Marshal(tc.args)
+						args, err := json.Marshal(argsJSON)
 						if err != nil {
 							return nil, err
 						}
-						reply := fmt.Sprintf(`{"id":"chat_1","object":"chat.completion","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"set_model_response","arguments":%s}}]}}]}`, args)
+						reply := fmt.Sprintf(`{"id":"chat_1","object":"chat.completion","choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":%q,"type":"function","function":{"name":"set_model_response","arguments":%s}}]}}]}`, callID, args)
 						if api == openaimodel.APIResponses {
-							reply = fmt.Sprintf(`{"id":"resp_1","object":"response","status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":"call_1","name":"set_model_response","arguments":%s}]}`, args)
+							reply = fmt.Sprintf(`{"id":"resp_1","object":"response","status":"completed","output":[{"id":"fc_1","type":"function_call","call_id":%q,"name":"set_model_response","arguments":%s}]}`, callID, args)
 						}
 						if !tc.optIn {
 							reply = fmt.Sprintf(`{"id":"chat_1","object":"chat.completion","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":%s}}]}`, args)
@@ -231,6 +252,13 @@ func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
 					}
 					const outputKey = "weather_status"
 					cfg := llmagent.Config{Name: "weather", Model: llm, OutputSchema: schema, OutputKey: outputKey}
+					var beforeModelCalls int
+					cfg.BeforeModelCallbacks = []llmagent.BeforeModelCallback{
+						func(agent.Context, *model.LLMRequest) (*model.LLMResponse, error) {
+							beforeModelCalls++
+							return nil, nil
+						},
+					}
 					if tc.recover {
 						cfg.OnToolErrorCallbacks = []llmagent.OnToolErrorCallback{
 							func(_ agent.Context, _ tool.Tool, _ map[string]any, _ error) (map[string]any, error) {
@@ -247,15 +275,28 @@ func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
 					if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: app, UserID: user, SessionID: sid}); err != nil {
 						t.Fatal(err)
 					}
-					r, err := runner.New(runner.Config{AppName: app, Agent: a, SessionService: svc})
+					root := a
+					if tc.cancel {
+						// Run through a sequential parent so the workflow scheduler
+						// doesn't stop the flow before its own cancellation check.
+						root, err = sequentialagent.New(sequentialagent.Config{
+							AgentConfig: agent.Config{Name: "sequence", SubAgents: []agent.Agent{a}},
+						})
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					r, err := runner.New(runner.Config{AppName: app, Agent: root, SessionService: svc})
 					if err != nil {
 						t.Fatal(err)
 					}
+					runCtx, cancel := context.WithCancel(t.Context())
+					defer cancel()
 					var runErr error
-					var sawToolResponse bool
+					var toolResponses int
 					var finals []string
 					input := genai.NewContentFromText("Give the weather status.", genai.RoleUser)
-					for ev, err := range r.Run(t.Context(), user, sid, input, agent.RunConfig{}) {
+					for ev, err := range r.Run(runCtx, user, sid, input, agent.RunConfig{MaxLLMCalls: tc.maxCalls}) {
 						if err != nil {
 							runErr = err
 							break
@@ -265,19 +306,57 @@ func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
 						}
 						for _, part := range ev.Content.Parts {
 							if fr := part.FunctionResponse; fr != nil && fr.Name == "set_model_response" {
-								sawToolResponse = true
+								toolResponses++
+								if tc.cancel {
+									cancel()
+								}
+								if ev.IsFinalResponse() {
+									t.Error("set_model_response tool event was marked final")
+								}
 							}
 							if ev.IsFinalResponse() && ev.Content.Role == genai.RoleModel && part.Text != "" {
 								finals = append(finals, part.Text)
 							}
 						}
 					}
-					if calls != 1 || sawToolResponse != tc.optIn {
-						t.Errorf("model calls = %d, set_model_response event = %t; want 1, %t", calls, sawToolResponse, tc.optIn)
+					wantCalls, wantToolResponses := 1, 0
+					var wantStatuses []codes.Code
+					if tc.optIn {
+						wantToolResponses = 1
+						wantStatuses = []codes.Code{codes.Unset}
 					}
-					if tc.wantError {
-						if runErr == nil || !strings.Contains(runErr.Error(), "set_model_response failed") {
-							t.Error("invalid arguments did not fail the run with a structured-output error")
+					if tc.retry || tc.maxCalls > 0 || tc.cancel {
+						wantStatuses[0] = codes.Error
+					}
+					if tc.retry {
+						wantCalls, wantToolResponses = 2, 2
+						wantStatuses = append(wantStatuses, codes.Unset)
+					}
+					if calls != wantCalls || toolResponses != wantToolResponses {
+						t.Errorf("model calls = %d, tool responses = %d; want %d, %d", calls, toolResponses, wantCalls, wantToolResponses)
+					}
+					var statuses []codes.Code
+					for _, span := range spans.GetSpans() {
+						if span.Name == "execute_tool set_model_response" {
+							statuses = append(statuses, span.Status.Code)
+						}
+					}
+					if diff := cmp.Diff(wantStatuses, statuses); diff != "" {
+						t.Errorf("set_model_response span statuses mismatch (-want +got):\n%s", diff)
+					}
+					var wantRunErr error
+					switch {
+					case tc.cancel:
+						wantRunErr = context.Canceled
+						if beforeModelCalls != 1 {
+							t.Errorf("before-model callback ran %d times after cancellation, want 1 total", beforeModelCalls)
+						}
+					case tc.maxCalls > 0:
+						wantRunErr = agent.ErrLLMCallsLimitExceeded
+					}
+					if wantRunErr != nil {
+						if !errors.Is(runErr, wantRunErr) {
+							t.Errorf("run error = %v, want %v", runErr, wantRunErr)
 						}
 						if len(finals) != 0 {
 							t.Errorf("final events = %d after invalid tool arguments, want 0", len(finals))
@@ -314,8 +393,47 @@ func TestStandaloneOpenAIOutputSchemaTool_Validation(t *testing.T) {
 					if len(finals) != 1 || finals[0] != valid {
 						t.Error("valid output containing an error field was not emitted as the final response")
 					}
+					saved, err := svc.Get(t.Context(), &session.GetRequest{AppName: app, UserID: user, SessionID: sid})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got, err := saved.Session.State().Get(outputKey); err != nil || got != valid {
+						t.Errorf("saved output = %v, %v; want %q", got, err, valid)
+					}
 				})
 			}
 		})
 	}
+}
+
+func checkOutputSchemaRetryRequest(t *testing.T, api openaimodel.API, req *http.Request, callID string) {
+	t.Helper()
+	// Only decode the message history; the rest of the request has non-array fields.
+	var data map[string]json.RawMessage
+	if err := json.NewDecoder(req.Body).Decode(&data); err != nil {
+		t.Fatal(err)
+	}
+	historyKey, kindKey, kind, idKey, payloadKey := "messages", "role", "tool", "tool_call_id", "content"
+	if api == openaimodel.APIResponses {
+		historyKey, kindKey, kind, idKey, payloadKey = "input", "type", "function_call_output", "call_id", "output"
+	}
+	var history []map[string]any
+	if err := json.Unmarshal(data[historyKey], &history); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range history {
+		if item[kindKey] != kind || item[idKey] != callID {
+			continue
+		}
+		payload, _ := item[payloadKey].(string)
+		var result map[string]string
+		if err := json.Unmarshal([]byte(payload), &result); err != nil {
+			t.Fatalf("retry request has invalid function response: %v", err)
+		}
+		if !strings.Contains(result["error"], "invalid output schema") {
+			t.Errorf("retry request did not carry the schema validation error: %v", result)
+		}
+		return
+	}
+	t.Errorf("retry request missed the function response for %s", callID)
 }

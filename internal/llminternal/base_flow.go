@@ -1119,10 +1119,12 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 				}
 			}
 
-			// Keep the tool response in history, but never present a failed required
-			// output tool as final output or silently spend another model call retrying it.
+			// The validation error is already in the tool response. End this
+			// step without making it final, so the model can correct its call.
 			if callErr != nil {
-				yield(nil, callErr)
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+				}
 				return
 			}
 
@@ -1842,7 +1844,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 				} else {
 					var callErr error
 					result, callErr = f.callTool(toolCtx, funcTool, args)
-					if outputTool, ok := funcTool.(*setModelResponseTool); ok && outputTool.failRunOnError {
+					if outputTool, ok := funcTool.(*setModelResponseTool); ok && outputTool.requireValidOutput {
 						successfulOutputTool = callErr == nil
 						if !successfulOutputTool {
 							requiredOutputFailed.Store(true)

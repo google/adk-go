@@ -74,7 +74,7 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 			(req.Config != nil && len(req.Config.Tools) > 0)
 
 		// Add the set_model_response tool to handle structured output
-		setResponseTool := &setModelResponseTool{schema: schema, failRunOnError: mustUseTool}
+		setResponseTool := &setModelResponseTool{schema: schema, requireValidOutput: mustUseTool}
 		if err := toolutils.PackTool(req, setResponseTool); err != nil {
 			yield(nil, fmt.Errorf("failed to pack set_model_response tool: %w", err))
 			return
@@ -151,8 +151,8 @@ func needOutputSchemaProcessor(state *State) bool {
 
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
-	schema         *genai.Schema
-	failRunOnError bool // Only for models that cannot accept a native output schema.
+	schema             *genai.Schema
+	requireValidOutput bool // Only for models that cannot accept a native output schema.
 }
 
 func (t *setModelResponseTool) Name() string {
