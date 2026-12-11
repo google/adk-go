@@ -151,11 +151,15 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	// before the suffix are recorded first, so a response in the suffix pairs
 	// the same way it does when the whole session is built.
 	callAuthors := make(map[string]string)
+	// The ids of the visible calls before the suffix, so a response in the
+	// suffix to one of them is not taken for an orphan.
+	callsBefore := make(map[string]struct{})
 	if len(events) > 0 {
-		if start := slices.Index(allEvents, events[0]); start > 0 {
+		if start := suffixStart(allEvents, events[0]); start > 0 {
 			for _, ev := range allEvents[:start] {
 				if visible(ev) {
 					recordCallAuthors(callAuthors, ev)
+					addCallIDs(callsBefore, ev)
 				}
 			}
 		}
@@ -238,7 +242,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	}
 	filtered = processedEvents
 
-	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, allEvents)
+	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, callsBefore)
 
 	//  src/google/adk/flows/llm_flows/contents.py
 	// 	 - _rearrange_events_for_async_function_response
@@ -301,16 +305,43 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 	return utils.EventBelongsToBranch(invocationBranch, event.Branch)
 }
 
-// dropOrphanedFunctionResponses also identifies surviving events whose orphaned
-// responses were removed, so later rearrangement preserves their remaining content.
-func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
-	callIDs := make(map[string]struct{})
-	for _, event := range allEvents {
-		for _, call := range utils.FunctionCalls(utils.Content(event)) {
-			if call.ID != "" {
-				callIDs[call.ID] = struct{}{}
-			}
+// suffixStart returns the index of first in allEvents, or -1. It matches the
+// pointer first, since a session may hold two events with one ID. A session
+// service may also return fresh event structs on each read, so an event with
+// an ID that is not found by pointer is then matched by ID.
+func suffixStart(allEvents []*session.Event, first *session.Event) int {
+	if first == nil {
+		return -1
+	}
+	if i := slices.Index(allEvents, first); i >= 0 || first.ID == "" {
+		return i
+	}
+	return slices.IndexFunc(allEvents, func(ev *session.Event) bool {
+		return ev != nil && ev.ID == first.ID
+	})
+}
+
+// addCallIDs adds the ids of the function calls in event to ids.
+func addCallIDs(ids map[string]struct{}, event *session.Event) {
+	for _, call := range utils.FunctionCalls(utils.Content(event)) {
+		if call.ID != "" {
+			ids[call.ID] = struct{}{}
 		}
+	}
+}
+
+// dropOrphanedFunctionResponses removes function responses that no earlier
+// call in events, or in callsBefore, answers. Only calls the agent sees count:
+// a response to a call on another branch or in another isolation scope has
+// nothing to pair with in the request, so it is dropped wherever it sits, as
+// in adk-python's drop_orphaned_function_responses.
+//
+// It also identifies surviving events whose orphaned responses were removed,
+// so later rearrangement preserves their remaining content.
+func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[string]struct{}) ([]*session.Event, map[*session.Event]bool) {
+	callIDs := maps.Clone(callsBefore)
+	if callIDs == nil {
+		callIDs = make(map[string]struct{})
 	}
 
 	isOrphan := func(part *genai.Part) bool {
@@ -332,6 +363,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 		}
 
 		if !slices.ContainsFunc(content.Parts, isOrphan) {
+			addCallIDs(callIDs, event)
 			result = append(result, event)
 			continue
 		}
@@ -351,6 +383,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 			parts = append(parts, part)
 		}
 		cloned.LLMResponse.Content.Parts = parts
+		addCallIDs(callIDs, cloned)
 		if len(cloned.LLMResponse.Content.Parts) > 0 {
 			result = append(result, cloned)
 			orphanRemnants[cloned] = true
@@ -777,14 +810,36 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 //	In multi-agent scenarios, the "current turn" for an agent starts from an
 //	actual user or from another agent.
 func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
-	// The IDs of every call in the session, an empty one included. Full-history
-	// mode pairs a result and a call that both lack an ID, so none mode tracks
-	// them too; skipping them, as adk-python does, would leave such a result
-	// with no call once a user turn sits between them.
+	// The IDs of every call in the session, which isToolSubBranchEvent needs.
 	callIDs := make(map[string]struct{})
 	for _, event := range events {
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
 			callIDs[call.ID] = struct{}{}
+		}
+	}
+	// seesCalls reports whether the agent sees the calls in event: it is on the
+	// agent's branch, not on a tool sub-branch below it, in its isolation
+	// scope, and not empty. Confirmation and credential requests count even
+	// though they are left out of the contents, so that their responses hold
+	// the turn open back to the tool call they resume.
+	seesCalls := func(event *session.Event) bool {
+		return eventBelongsToBranch(branch, event) &&
+			!isToolSubBranchEvent(branch, event, agentName, callIDs) &&
+			event.IsolationScope == isolationScope &&
+			!isEmptyEvent(event)
+	}
+	// The IDs of the calls the agent sees, an empty one included. Full-history
+	// mode pairs a result and a call that both lack an ID, so none mode tracks
+	// them too; skipping them, as adk-python does, would leave such a result
+	// with no call once a user turn sits between them. A result to a call the
+	// agent does not see is dropped from the contents, so it must not hold the
+	// turn open past the user input before it.
+	visibleCallIDs := make(map[string]struct{})
+	for _, event := range events {
+		if seesCalls(event) {
+			for _, call := range utils.FunctionCalls(utils.Content(event)) {
+				visibleCallIDs[call.ID] = struct{}{}
+			}
 		}
 	}
 	// Find the latest event that starts the current turn and process from there.
@@ -795,13 +850,15 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 	// posted-back result before its _should_include_event_in_context check and,
 	// for single-turn agents, collects call IDs from branch-filtered events.
 	// Here a result counts only once it passes the branch and isolation-scope
-	// checks below, and call IDs come from every event.
+	// checks below, and only calls the agent sees count, for every agent.
 	unanswered := make(map[string]struct{})
 	// The latest hand-over skipped as a turn start below, if any.
 	handover := -1
 	for i, event := range slices.Backward(events) {
-		for _, call := range utils.FunctionCalls(utils.Content(event)) {
-			delete(unanswered, call.ID)
+		if seesCalls(event) {
+			for _, call := range utils.FunctionCalls(utils.Content(event)) {
+				delete(unanswered, call.ID)
+			}
 		}
 		// Events from a sibling branch are not part of this agent's
 		// current turn. In parallel delegations, a sibling may append its
@@ -824,7 +881,7 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		}
 		if isSubmittedToolResult(event) {
 			for _, response := range utils.FunctionResponses(utils.Content(event)) {
-				if _, ok := callIDs[response.ID]; ok {
+				if _, ok := visibleCallIDs[response.ID]; ok {
 					unanswered[response.ID] = struct{}{}
 				}
 			}
