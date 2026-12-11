@@ -36,7 +36,7 @@ type LiveRequest struct {
 
 // LiveRunConfig contains options for configuring a live session.
 //
-// The zero value leaves all optional live-connection sub-configs unset. ADK
+// The zero value leaves all optional live-connection fields unset. ADK
 // deep-copies LiveRunConfig and its slices and pointed-to sub-configs
 // synchronously before RunLive returns, so callers may reuse and mutate a
 // LiveRunConfig afterward without data races or aliasing server-issued updates
@@ -48,9 +48,30 @@ type LiveRunConfig struct {
 	InputAudioTranscription  *genai.AudioTranscriptionConfig
 	OutputAudioTranscription *genai.AudioTranscriptionConfig
 	RealtimeInputConfig      *genai.RealtimeInputConfig
-	EnableAffectiveDialog    bool
-	Proactivity              *genai.ProactivityConfig
-	SessionResumption        *genai.SessionResumptionConfig
-	SaveLiveBlob             bool
-	MaxLLMCalls              int
+
+	// EnableAffectiveDialog enables emotion detection and affective response
+	// adaptation on models that support it. Nil leaves the option unset in the
+	// live setup request; set to new(true) or new(false) to send an explicit
+	// value. Ignored (left unset) for Gemini 3.x Live models other than Live
+	// Translate.
+	EnableAffectiveDialog *bool
+
+	Proactivity       *genai.ProactivityConfig
+	SessionResumption *genai.SessionResumptionConfig
+
+	// ContextWindowCompression configures server-side context window
+	// compression (such as trigger tokens and sliding-window target tokens)
+	// for long-running live sessions. Nil leaves compression unset.
+	ContextWindowCompression *genai.ContextWindowCompressionConfig
+
+	// AvatarConfig configures prebuilt or customized avatar output. Pair with
+	// [genai.ModalityVideo] in ResponseModalities for video avatar output.
+	AvatarConfig *genai.AvatarConfig
+
+	// TranslationConfig configures real-time speech-to-speech translation on
+	// translation-capable live models such as gemini-3.5-live-translate-preview.
+	TranslationConfig *genai.TranslationConfig
+
+	SaveLiveBlob bool
+	MaxLLMCalls  int
 }
