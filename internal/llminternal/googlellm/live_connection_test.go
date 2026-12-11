@@ -16,6 +16,7 @@ package googlellm_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -503,8 +504,9 @@ func TestLiveConnectionSendHistoryAllFiltered(t *testing.T) {
 }
 
 // connectFakeLiveServing returns a LiveConnection on a fake Live API server
-// that sends messages, in order, right after the setup exchange. The
-// setupComplete response has already been received.
+// that sends messages, in order, right after the setup exchange, then sends a
+// normal WebSocket close frame. The setupComplete response has already been
+// received.
 func connectFakeLiveServing(t *testing.T, messages ...string) *googlellm.LiveConnection {
 	t.Helper()
 	var upgrader websocket.Upgrader
@@ -525,8 +527,11 @@ func connectFakeLiveServing(t *testing.T, messages ...string) *googlellm.LiveCon
 				return
 			}
 		}
-		// Keep the socket open until the client goes away.
-		_, _, _ = conn.ReadMessage()
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(time.Second),
+		)
 	}))
 	t.Cleanup(ts.Close)
 
@@ -638,5 +643,126 @@ func TestLiveConnectionRecvKeepsUsageOnBufferedTurnComplete(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("Recv sequence mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLiveConnectionRecvGoAwayAndCoOccurrence(t *testing.T) {
+	tests := []struct {
+		name     string
+		messages []string
+		want     []*model.LLMResponse
+	}{
+		{
+			name:     "standalone goAway with timeLeft",
+			messages: []string{`{"goAway":{"timeLeft":"5s"}}`},
+			want: []*model.LLMResponse{
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: 5 * time.Second}},
+			},
+		},
+		{
+			name:     "standalone empty goAway",
+			messages: []string{`{"goAway":{}}`},
+			want: []*model.LLMResponse{
+				{GoAway: &genai.LiveServerGoAway{}},
+			},
+		},
+		{
+			name: "co-occurring sessionResumptionUpdate and goAway",
+			messages: []string{
+				`{"sessionResumptionUpdate":{"newHandle":"h-1","resumable":true},"goAway":{"timeLeft":"3s"}}`,
+			},
+			want: []*model.LLMResponse{
+				{SessionResumptionHandle: "h-1"},
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: 3 * time.Second}},
+			},
+		},
+		{
+			name: "co-occurring serverContent with flushed transcription and goAway",
+			messages: []string{
+				`{"serverContent":{"outputTranscription":{"text":"hello"}}}`,
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"ok"}]},"turnComplete":true},"goAway":{"timeLeft":"1s"}}`,
+			},
+			want: []*model.LLMResponse{
+				{OutputTranscription: &genai.Transcription{Text: "hello"}, Partial: true},
+				{OutputTranscription: &genai.Transcription{Text: "hello", Finished: true}},
+				{
+					Content:      &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "ok"}}},
+					TurnComplete: true,
+				},
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: time.Second}},
+			},
+		},
+		{
+			name: "co-occurring usageMetadata and goAway",
+			messages: []string{
+				`{` + liveUsageJSON + `,"goAway":{"timeLeft":"2s"}}`,
+			},
+			want: []*model.LLMResponse{
+				{UsageMetadata: wantLiveUsage},
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second}},
+			},
+		},
+		{
+			name: "co-occurring serverContent sessionResumptionUpdate and usageMetadata",
+			messages: []string{
+				`{"serverContent":{"modelTurn":{"role":"model","parts":[{"text":"hi"}]}},"sessionResumptionUpdate":{"newHandle":"h-u","resumable":true},` + liveUsageJSON + `}`,
+			},
+			want: []*model.LLMResponse{
+				{
+					Content:       &genai.Content{Role: "model", Parts: []*genai.Part{{Text: "hi"}}},
+					UsageMetadata: wantLiveUsage,
+				},
+				{SessionResumptionHandle: "h-u"},
+			},
+		},
+		{
+			name: "co-occurring sessionResumptionUpdate usageMetadata and goAway",
+			messages: []string{
+				`{"sessionResumptionUpdate":{"newHandle":"h-g","resumable":true},` + liveUsageJSON + `,"goAway":{"timeLeft":"2s"}}`,
+			},
+			want: []*model.LLMResponse{
+				{
+					SessionResumptionHandle: "h-g",
+					UsageMetadata:           wantLiveUsage,
+				},
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second}},
+			},
+		},
+		{
+			name: "co-occurring toolCall and goAway",
+			messages: []string{
+				`{"toolCall":{"functionCalls":[{"id":"c1","name":"ping","args":{}}]},"goAway":{"timeLeft":"2s"}}`,
+			},
+			want: []*model.LLMResponse{
+				{
+					Content: &genai.Content{
+						Role:  "model",
+						Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "ping", Args: map[string]any{}}}},
+					},
+				},
+				{GoAway: &genai.LiveServerGoAway{TimeLeft: 2 * time.Second}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := connectFakeLiveServing(t, tc.messages...)
+			var got []*model.LLMResponse
+			for range len(tc.want) {
+				resp, err := conn.Recv(t.Context())
+				if err != nil {
+					t.Fatalf("Recv failed: %v", err)
+				}
+				got = append(got, resp)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Recv sequence mismatch (-want +got):\n%s", diff)
+			}
+			extra, err := conn.Recv(t.Context())
+			if closeErr, ok := errors.AsType[*websocket.CloseError](err); !ok || closeErr.Code != websocket.CloseNormalClosure {
+				t.Errorf("trailing Recv = (%+v, %v), want websocket close 1000", extra, err)
+			}
+		})
 	}
 }

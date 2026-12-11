@@ -708,3 +708,53 @@ func TestMarshalEventDropsNilParts(t *testing.T) {
 		t.Errorf("parts[1] = %s, want the function call with empty args object", got.Content.Parts[1])
 	}
 }
+
+// TestEventRoundTripPreservesGoAway verifies that GoAway survives
+// FromSessionEvent -> JSON -> ToSessionEvent and is omitted on the wire when nil.
+func TestEventRoundTripPreservesGoAway(t *testing.T) {
+	t.Parallel()
+
+	ev := session.Event{
+		ID:     "live-1",
+		Author: "agent",
+		LLMResponse: model.LLMResponse{
+			GoAway: &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
+		},
+	}
+
+	rawJSON, err := json.Marshal(models.FromSessionEvent(ev))
+	if err != nil {
+		t.Fatalf("json.Marshal(FromSessionEvent) failed: %v", err)
+	}
+	var wire map[string]any
+	if err := json.Unmarshal(rawJSON, &wire); err != nil {
+		t.Fatalf("json.Unmarshal(wire) failed: %v", err)
+	}
+	if _, ok := wire["goAway"]; !ok {
+		t.Errorf("wire JSON missing goAway key: %s", rawJSON)
+	}
+
+	var decoded models.Event
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(models.Event) failed: %v", err)
+	}
+	back, err := models.ToSessionEvent(decoded)
+	if err != nil {
+		t.Fatalf("ToSessionEvent() failed: %v", err)
+	}
+	if diff := cmp.Diff(ev.GoAway, back.GoAway); diff != "" {
+		t.Errorf("GoAway mismatch (-want +got):\n%s", diff)
+	}
+
+	emptyJSON, err := json.Marshal(models.FromSessionEvent(session.Event{ID: "plain", Author: "agent"}))
+	if err != nil {
+		t.Fatalf("json.Marshal(empty) failed: %v", err)
+	}
+	var emptyWire map[string]any
+	if err := json.Unmarshal(emptyJSON, &emptyWire); err != nil {
+		t.Fatalf("json.Unmarshal(emptyWire) failed: %v", err)
+	}
+	if _, ok := emptyWire["goAway"]; ok {
+		t.Errorf("empty event unexpectedly included goAway: %s", emptyJSON)
+	}
+}

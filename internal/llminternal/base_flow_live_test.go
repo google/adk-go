@@ -848,6 +848,7 @@ func TestIsEmptyLiveResponse(t *testing.T) {
 		{"content", &model.LLMResponse{Content: &genai.Content{Role: "model"}}, false},
 		{"error code", &model.LLMResponse{ErrorCode: "RESOURCE_EXHAUSTED"}, false},
 		{"grounding metadata", &model.LLMResponse{GroundingMetadata: &genai.GroundingMetadata{}}, false},
+		{"go away", &model.LLMResponse{GoAway: &genai.LiveServerGoAway{}}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1377,4 +1378,483 @@ func TestRunLiveKeepsResumptionHandleOutOfCallerConfig(t *testing.T) {
 	if callerConfig.Handle != "" {
 		t.Errorf("caller's SessionResumption.Handle = %q, want it left empty", callerConfig.Handle)
 	}
+}
+
+func writeCloseFrame(conn *websocket.Conn, code int, reason string) {
+	_ = conn.WriteControl(
+		websocket.CloseMessage,
+		websocket.FormatCloseMessage(code, reason),
+		time.Now().Add(time.Second),
+	)
+}
+
+func decodeSetupResumptionHandle(t *testing.T, frame []byte) string {
+	t.Helper()
+	var msg struct {
+		Setup struct {
+			SessionResumption struct {
+				Handle string `json:"handle"`
+			} `json:"sessionResumption"`
+		} `json:"setup"`
+	}
+	if err := json.Unmarshal(frame, &msg); err != nil {
+		t.Fatalf("decoding setup frame %q: %v", frame, err)
+	}
+	return msg.Setup.SessionResumption.Handle
+}
+
+func contextWithTestTimeout(ctx agent.InvocationContext, d time.Duration) (agent.InvocationContext, context.CancelFunc) {
+	tctx, cancel := context.WithTimeout(ctx, d)
+	return ctx.WithContext(tctx), cancel
+}
+
+func TestRunLiveGoAway(t *testing.T) {
+	t.Run("stops reading open connection immediately and reconnects without yielding GoAway", func(t *testing.T) {
+		t.Parallel()
+		var setupMu sync.Mutex
+		var setups [][]byte
+		client, connCount, _ := startLiveServerWithSetup(t, func(_ int, frame []byte) {
+			setupMu.Lock()
+			setups = append(setups, slices.Clone(frame))
+			setupMu.Unlock()
+		}, func(connNum int, conn *websocket.Conn) {
+			if connNum == 1 {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"5s"}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+				writeCloseFrame(conn, websocket.CloseProtocolError, "should not be read")
+				blockUntilClientCloses(conn)
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentThanks))
+			writeCloseFrame(conn, websocket.CloseProtocolError, "done")
+		})
+
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx, timeoutCancel := contextWithTestTimeout(ctx, 5*time.Second)
+		defer timeoutCancel()
+		runconfig.FromContext(ctx).Live.SessionResumption = &genai.SessionResumptionConfig{Handle: "old-h"}
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		var gotTexts []string
+		var gotErr error
+		for ev, evErr := range seq {
+			if evErr != nil {
+				gotErr = evErr
+				continue
+			}
+			if ev.GoAway != nil {
+				t.Errorf("unexpected GoAway event yielded: %+v", ev.GoAway)
+			}
+			if ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p != nil && p.Text != "" {
+						gotTexts = append(gotTexts, p.Text)
+					}
+				}
+			}
+		}
+
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "done") {
+			t.Errorf("got error %v, want conn 2 terminal error", gotErr)
+		}
+		if got := connCount.Load(); got != 2 {
+			t.Fatalf("connection count = %d, want 2", got)
+		}
+		if diff := cmp.Diff([]string{"thanks"}, gotTexts); diff != "" {
+			t.Errorf("texts mismatch (-want +got):\n%s", diff)
+		}
+		setupMu.Lock()
+		gotHandle := decodeSetupResumptionHandle(t, setups[1])
+		setupMu.Unlock()
+		if gotHandle != "old-h" {
+			t.Errorf("conn 2 handle = %q, want %q", gotHandle, "old-h")
+		}
+	})
+
+	t.Run("reconnects without handle and yields no GoAway event", func(t *testing.T) {
+		t.Parallel()
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			if connNum == 1 {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{}}`))
+				blockUntilClientCloses(conn)
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+			writeCloseFrame(conn, websocket.CloseProtocolError, "done")
+		})
+
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx, timeoutCancel := contextWithTestTimeout(ctx, 5*time.Second)
+		defer timeoutCancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		var gotTexts []string
+		var gotErr error
+		for ev, evErr := range seq {
+			if evErr != nil {
+				gotErr = evErr
+				continue
+			}
+			if ev.GoAway != nil {
+				t.Errorf("unexpected GoAway event yielded: %+v", ev.GoAway)
+			}
+			if ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p != nil && p.Text != "" {
+						gotTexts = append(gotTexts, p.Text)
+					}
+				}
+			}
+		}
+
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "done") {
+			t.Errorf("got error %v, want conn 2 terminal error", gotErr)
+		}
+		if got := connCount.Load(); got != 2 {
+			t.Errorf("connection count = %d, want 2", got)
+		}
+		if diff := cmp.Diff([]string{"pong"}, gotTexts); diff != "" {
+			t.Errorf("texts mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("co-occurring resumption handle and GoAway uses new handle on reconnect", func(t *testing.T) {
+		t.Parallel()
+		var setupMu sync.Mutex
+		var setups [][]byte
+		client, connCount, _ := startLiveServerWithSetup(t, func(_ int, frame []byte) {
+			setupMu.Lock()
+			setups = append(setups, slices.Clone(frame))
+			setupMu.Unlock()
+		}, func(connNum int, conn *websocket.Conn) {
+			if connNum == 1 {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"sessionResumptionUpdate":{"newHandle":"fresh-h","resumable":true},"goAway":{"timeLeft":"2s"}}`))
+				blockUntilClientCloses(conn)
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentThanks))
+			writeCloseFrame(conn, websocket.CloseProtocolError, "done")
+		})
+
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx, timeoutCancel := contextWithTestTimeout(ctx, 5*time.Second)
+		defer timeoutCancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		var gotHandles []string
+		var gotTexts []string
+		var gotErr error
+		for ev, evErr := range seq {
+			if evErr != nil {
+				gotErr = evErr
+				continue
+			}
+			if ev.GoAway != nil {
+				t.Errorf("unexpected GoAway event yielded: %+v", ev.GoAway)
+			}
+			if ev.SessionResumptionHandle != "" {
+				gotHandles = append(gotHandles, ev.SessionResumptionHandle)
+			}
+			if ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p != nil && p.Text != "" {
+						gotTexts = append(gotTexts, p.Text)
+					}
+				}
+			}
+		}
+
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "done") {
+			t.Errorf("got error %v, want conn 2 terminal error containing %q", gotErr, "done")
+		}
+		if got := connCount.Load(); got != 2 {
+			t.Fatalf("connection count = %d, want 2", got)
+		}
+		if diff := cmp.Diff([]string{"fresh-h"}, gotHandles); diff != "" {
+			t.Errorf("resumption handle events mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"thanks"}, gotTexts); diff != "" {
+			t.Errorf("texts mismatch (-want +got):\n%s", diff)
+		}
+		setupMu.Lock()
+		gotHandle := decodeSetupResumptionHandle(t, setups[1])
+		setupMu.Unlock()
+		if gotHandle != "fresh-h" {
+			t.Errorf("conn 2 handle = %q, want %q", gotHandle, "fresh-h")
+		}
+	})
+
+	t.Run("reader stops immediately on GoAway and ignores trailing resumption handle", func(t *testing.T) {
+		t.Parallel()
+		var setupMu sync.Mutex
+		var setups [][]byte
+		client, connCount, _ := startLiveServerWithSetup(t, func(_ int, frame []byte) {
+			setupMu.Lock()
+			setups = append(setups, slices.Clone(frame))
+			setupMu.Unlock()
+		}, func(connNum int, conn *websocket.Conn) {
+			if connNum == 1 {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"sessionResumptionUpdate":{"newHandle":"old-h","resumable":true}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"sessionResumptionUpdate":{"newHandle":"late-h","resumable":true}}`))
+				blockUntilClientCloses(conn)
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentThanks))
+			writeCloseFrame(conn, websocket.CloseProtocolError, "done")
+		})
+
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx, timeoutCancel := contextWithTestTimeout(ctx, 5*time.Second)
+		defer timeoutCancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		var gotHandles []string
+		var gotErr error
+		for ev, evErr := range seq {
+			if evErr != nil {
+				gotErr = evErr
+				continue
+			}
+			if ev.SessionResumptionHandle != "" {
+				gotHandles = append(gotHandles, ev.SessionResumptionHandle)
+			}
+		}
+
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "done") {
+			t.Errorf("got error %v, want conn 2 terminal error containing %q", gotErr, "done")
+		}
+		if got := connCount.Load(); got != 2 {
+			t.Fatalf("connection count = %d, want 2", got)
+		}
+		if diff := cmp.Diff([]string{"old-h"}, gotHandles); diff != "" {
+			t.Errorf("resumption handle events mismatch (-want +got):\n%s", diff)
+		}
+		setupMu.Lock()
+		gotHandle := decodeSetupResumptionHandle(t, setups[1])
+		setupMu.Unlock()
+		if gotHandle != "old-h" {
+			t.Errorf("conn 2 handle = %q, want %q (must ignore post-GoAway handle)", gotHandle, "old-h")
+		}
+	})
+
+	t.Run("brief GoAway after content charges short-lived ceiling", func(t *testing.T) {
+		t.Parallel()
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"1s"}}`))
+			blockUntilClientCloses(conn)
+		})
+		f := newReconnectFlow(client, testLiveReconnectPolicy(4, 6))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		events, lastErr := drainLive(t, seq)
+		if !errors.Is(lastErr, errLiveReconnectExhausted) {
+			t.Errorf("got error %v, want errLiveReconnectExhausted", lastErr)
+		}
+		if !errors.Is(lastErr, errServerGoAway) {
+			t.Errorf("got error %v, want errServerGoAway", lastErr)
+		}
+		if lastErr == nil || !strings.Contains(lastErr.Error(), "short-lived connections") {
+			t.Errorf("err %v does not name the short-lived-connection bound", lastErr)
+		}
+		if got, want := connCount.Load(), int32(7); got != want {
+			t.Errorf("connection count = %d, want %d", got, want)
+		}
+		if events == 0 {
+			t.Error("caller received no content events, so the consecutive reset path was never taken")
+		}
+	})
+
+	t.Run("brief GoAway ceiling ignores consumer latency", func(t *testing.T) {
+		t.Parallel()
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"serverContent":{"turnComplete":true}}`))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"1s"}}`))
+			blockUntilClientCloses(conn)
+		})
+		// maxAttempts well above maxTotal so the short-lived ceiling is what fires.
+		p := testLiveReconnectPolicy(100, 3)
+		p.healthyUptime = 20 * time.Millisecond
+		f := newReconnectFlow(client, p)
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		var wg sync.WaitGroup
+		var streamErr error
+		wg.Go(func() {
+			for _, evErr := range seq {
+				if evErr != nil {
+					streamErr = evErr
+				}
+				// Far slower than healthyUptime: must not be credited as uptime.
+				time.Sleep(10 * p.healthyUptime)
+			}
+		})
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(drainTimeout):
+			t.Fatalf("still reconnecting after %v (%d dials): consumer latency credited as connection uptime",
+				drainTimeout, connCount.Load())
+		}
+		if !errors.Is(streamErr, errLiveReconnectExhausted) {
+			t.Errorf("got error %v, want errLiveReconnectExhausted", streamErr)
+		}
+		if !errors.Is(streamErr, errServerGoAway) {
+			t.Errorf("got error %v, want errServerGoAway", streamErr)
+		}
+		if streamErr == nil || !strings.Contains(streamErr.Error(), "short-lived connections") {
+			t.Errorf("session ended with %v, want short-lived-connection ceiling to fire", streamErr)
+		}
+	})
+
+	t.Run("repeated brief GoAway is bounded by reconnect policy", func(t *testing.T) {
+		t.Parallel()
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"1s"}}`))
+			blockUntilClientCloses(conn)
+		})
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		_, lastErr := drainLive(t, seq)
+		if !errors.Is(lastErr, errLiveReconnectExhausted) {
+			t.Errorf("got error %v, want errLiveReconnectExhausted", lastErr)
+		}
+		if !errors.Is(lastErr, errServerGoAway) {
+			t.Errorf("got error %v, want errServerGoAway", lastErr)
+		}
+		if got, want := connCount.Load(), int32(4); got != want {
+			t.Errorf("connection count = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("brief GoAway exhaustion after resumable drop reports GoAway not stale conn1 error", func(t *testing.T) {
+		t.Parallel()
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			if connNum == 1 {
+				writeCloseFrame(conn, websocket.ClosePolicyViolation, "conn1-stale-error")
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"1s"}}`))
+			blockUntilClientCloses(conn)
+		})
+		f := newReconnectFlow(client, testLiveReconnectPolicy(3, 10))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx, timeoutCancel := contextWithTestTimeout(ctx, 5*time.Second)
+		defer timeoutCancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		_, lastErr := drainLive(t, seq)
+		if !errors.Is(lastErr, errLiveReconnectExhausted) {
+			t.Errorf("got error %v, want errLiveReconnectExhausted", lastErr)
+		}
+		if !errors.Is(lastErr, errServerGoAway) {
+			t.Errorf("got error %v, want errServerGoAway", lastErr)
+		}
+		if strings.Contains(lastErr.Error(), "conn1-stale-error") {
+			t.Errorf("got error %v, must not leak stale conn 1 error", lastErr)
+		}
+		if _, ok := errors.AsType[*websocket.CloseError](lastErr); ok {
+			t.Errorf("got error %v, must not wrap conn 1 *websocket.CloseError", lastErr)
+		}
+		if got, want := connCount.Load(), int32(4); got != want {
+			t.Errorf("connection count = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("long-lived GoAway after healthyUptime spares maxAttempts and maxTotal", func(t *testing.T) {
+		t.Parallel()
+		const connLifetime = 60 * time.Millisecond
+		client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+			time.Sleep(connLifetime)
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"goAway":{"timeLeft":"5s"}}`))
+			blockUntilClientCloses(conn)
+		})
+		p := testLiveReconnectPolicy(2, 1)
+		p.healthyUptime = connLifetime / 4
+		f := newReconnectFlow(client, p)
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		drained := startDrain(seq)
+		deadline := time.Now().Add(5 * time.Second)
+		for connCount.Load() < 4 && time.Now().Before(deadline) {
+			select {
+			case r := <-drained:
+				t.Fatalf("session ended early after %d connections with err=%v", connCount.Load(), r.err)
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		_ = sess.Close()
+		_, streamErr := awaitDrain(t, drained)
+
+		if streamErr != nil {
+			t.Errorf("long-lived GoAway session failed with %v, want nil", streamErr)
+		}
+		if got := connCount.Load(); got < 4 {
+			t.Errorf("connection count = %d, want at least 4", got)
+		}
+	})
 }

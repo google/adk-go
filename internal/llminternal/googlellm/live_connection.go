@@ -230,6 +230,7 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 	if len(c.bufferedResponses) > 0 {
 		resp := c.bufferedResponses[0]
+		c.bufferedResponses[0] = nil
 		c.bufferedResponses = c.bufferedResponses[1:]
 		return resp, nil
 	}
@@ -243,87 +244,103 @@ func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 		return nil, nil
 	}
 
-	resp := &model.LLMResponse{}
+	var usage *genai.GenerateContentResponseUsageMetadata
 	if msg.UsageMetadata != nil {
-		resp.UsageMetadata = liveUsageMetadata(msg.UsageMetadata)
+		usage = liveUsageMetadata(msg.UsageMetadata)
 	}
 
-	if msg.SessionResumptionUpdate != nil {
-		resp.SessionResumptionHandle = msg.SessionResumptionUpdate.NewHandle
-		return resp, nil
-	}
+	var responses []*model.LLMResponse
 
-	if msg.ServerContent != nil {
-		content := msg.ServerContent
-		if content.ModelTurn != nil {
-			resp.Content = content.ModelTurn
-		}
-		resp.TurnComplete = content.TurnComplete
-		resp.Interrupted = content.Interrupted
+	if msg.ServerContent != nil || msg.ToolCall != nil {
+		resp := &model.LLMResponse{UsageMetadata: usage}
+		usage = nil
 
-		if content.InputTranscription != nil {
-			resp.InputTranscription = content.InputTranscription
-			c.inputTranscriptionText += content.InputTranscription.Text
-			resp.Partial = true // Mark chunks as partial so they are not saved to session
-		}
-		if content.OutputTranscription != nil {
-			resp.OutputTranscription = content.OutputTranscription
-			c.outputTranscriptionText += content.OutputTranscription.Text
-			resp.Partial = true // Mark chunks as partial so they are not saved to session
-		}
+		if msg.ServerContent != nil {
+			content := msg.ServerContent
+			if content.ModelTurn != nil {
+				resp.Content = content.ModelTurn
+			}
+			resp.TurnComplete = content.TurnComplete
+			resp.Interrupted = content.Interrupted
 
-		// Handle transcription finalization on completion signals
-		if content.TurnComplete || content.Interrupted {
-			if c.inputTranscriptionText != "" || c.outputTranscriptionText != "" {
+			if content.InputTranscription != nil {
+				resp.InputTranscription = content.InputTranscription
+				c.inputTranscriptionText += content.InputTranscription.Text
+				resp.Partial = true // Mark chunks as partial so they are not saved to session
+			}
+			if content.OutputTranscription != nil {
+				resp.OutputTranscription = content.OutputTranscription
+				c.outputTranscriptionText += content.OutputTranscription.Text
+				resp.Partial = true // Mark chunks as partial so they are not saved to session
+			}
+
+			// Handle transcription finalization on completion signals
+			if content.TurnComplete || content.Interrupted {
 				if c.inputTranscriptionText != "" {
-					inputResp := &model.LLMResponse{
+					responses = append(responses, &model.LLMResponse{
 						Partial: false,
 						InputTranscription: &genai.Transcription{
 							Text:     c.inputTranscriptionText,
 							Finished: true,
 						},
-					}
+					})
 					c.inputTranscriptionText = ""
-					c.bufferedResponses = append(c.bufferedResponses, inputResp)
 				}
 				if c.outputTranscriptionText != "" {
-					outputResp := &model.LLMResponse{
+					responses = append(responses, &model.LLMResponse{
 						Partial: false,
 						OutputTranscription: &genai.Transcription{
 							Text:     c.outputTranscriptionText,
 							Finished: true,
 						},
-					}
+					})
 					c.outputTranscriptionText = ""
-					c.bufferedResponses = append(c.bufferedResponses, outputResp)
 				}
-
-				// Append the current response (which has TurnComplete or Interrupted) to the buffer
-				// so it is delivered AFTER the transcriptions
-				c.bufferedResponses = append(c.bufferedResponses, resp)
-
-				// Return the first one from buffer
-				first := c.bufferedResponses[0]
-				c.bufferedResponses = c.bufferedResponses[1:]
-				return first, nil
 			}
 		}
-	}
 
-	if msg.ToolCall != nil {
-		if resp.Content == nil {
-			resp.Content = &genai.Content{Role: "model"}
-		}
-		for _, call := range msg.ToolCall.FunctionCalls {
-			if call != nil {
-				resp.Content.Parts = append(resp.Content.Parts, &genai.Part{
-					FunctionCall: call,
-				})
+		if msg.ToolCall != nil {
+			if resp.Content == nil {
+				resp.Content = &genai.Content{Role: "model"}
+			}
+			for _, call := range msg.ToolCall.FunctionCalls {
+				if call != nil {
+					resp.Content.Parts = append(resp.Content.Parts, &genai.Part{
+						FunctionCall: call,
+					})
+				}
 			}
 		}
+
+		responses = append(responses, resp)
 	}
 
-	return resp, nil
+	if msg.SessionResumptionUpdate != nil {
+		responses = append(responses, &model.LLMResponse{
+			SessionResumptionHandle: msg.SessionResumptionUpdate.NewHandle,
+			UsageMetadata:           usage,
+		})
+		usage = nil
+	}
+
+	if usage != nil {
+		responses = append(responses, &model.LLMResponse{UsageMetadata: usage})
+	}
+
+	// Append GoAway last: RunLive stops reading immediately on GoAway, so any
+	// co-occurring content, resumption handle, or usage metadata from the same
+	// server frame must be delivered first.
+	if msg.GoAway != nil {
+		responses = append(responses, &model.LLMResponse{GoAway: msg.GoAway})
+	}
+
+	if len(responses) == 0 {
+		return &model.LLMResponse{}, nil
+	}
+	if len(responses) > 1 {
+		c.bufferedResponses = append(c.bufferedResponses, responses[1:]...)
+	}
+	return responses[0], nil
 }
 
 // liveUsageMetadata converts the Live API token usage to the usage type that

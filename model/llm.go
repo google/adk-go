@@ -138,12 +138,16 @@ type LLMResponse struct {
 	TurnComplete bool `json:"turnComplete,omitempty"`
 	// Flag indicating that LLM was interrupted when generating the content.
 	// Usually it is due to user interruption during a bidi streaming.
-	Interrupted             bool               `json:"interrupted,omitempty"`
-	SessionResumptionHandle string             `json:"sessionResumptionHandle,omitempty"`
-	ErrorCode               string             `json:"errorCode,omitempty"`
-	ErrorMessage            string             `json:"errorMessage,omitempty"`
-	FinishReason            genai.FinishReason `json:"finishReason,omitempty"`
-	AvgLogprobs             float64            `json:"avgLogprobs,omitempty"`
+	Interrupted             bool   `json:"interrupted,omitempty"`
+	SessionResumptionHandle string `json:"sessionResumptionHandle,omitempty"`
+	// GoAway is the server warning that the live connection will soon close.
+	// Live flows intercept it to reconnect proactively and do not yield it as
+	// a session event. Callers must treat the pointed-to struct as immutable.
+	GoAway       *genai.LiveServerGoAway `json:"goAway,omitempty"`
+	ErrorCode    string                  `json:"errorCode,omitempty"`
+	ErrorMessage string                  `json:"errorMessage,omitempty"`
+	FinishReason genai.FinishReason      `json:"finishReason,omitempty"`
+	AvgLogprobs  float64                 `json:"avgLogprobs,omitempty"`
 	// CacheMetadata is the context cache state of the request that produced
 	// this response, set when the request had a CacheConfig. Only complete
 	// responses carry it, not partial streaming chunks.

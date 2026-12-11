@@ -15,9 +15,12 @@
 package model_test
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/converters"
@@ -342,6 +345,53 @@ func TestCreateResponse(t *testing.T) {
 
 			if got.ModelVersion != tc.want.ModelVersion {
 				t.Errorf("ModelVersion mismatch: want %q, got %q", tc.want.ModelVersion, got.ModelVersion)
+			}
+		})
+	}
+}
+
+func TestLLMResponseGoAwayJSONTags(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      model.LLMResponse
+		wantObj map[string]any
+	}{
+		{
+			name:    "empty omits goAway",
+			in:      model.LLMResponse{},
+			wantObj: map[string]any{},
+		},
+		{
+			name: "goAway set",
+			in: model.LLMResponse{
+				GoAway: &genai.LiveServerGoAway{TimeLeft: 5 * time.Second},
+			},
+			wantObj: map[string]any{
+				"goAway": map[string]any{"timeLeft": "5s"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.in)
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err != nil {
+				t.Fatalf("json.Unmarshal map failed: %v", err)
+			}
+			if diff := cmp.Diff(tc.wantObj, obj); diff != "" {
+				t.Errorf("JSON map mismatch (-want +got):\n%s", diff)
+			}
+
+			var roundTripped model.LLMResponse
+			if err := json.Unmarshal(raw, &roundTripped); err != nil {
+				t.Fatalf("json.Unmarshal LLMResponse failed: %v", err)
+			}
+			if diff := cmp.Diff(tc.in, roundTripped); diff != "" {
+				t.Errorf("round-tripped LLMResponse mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
