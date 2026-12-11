@@ -61,15 +61,7 @@ func collectPendingInterrupts(events []*session.Event) []pendingInterrupt {
 		for _, id := range ev.LongRunningToolIDs {
 			lr[id] = struct{}{}
 		}
-		c := ev.Content
-		if c == nil {
-			continue
-		}
-		for _, p := range c.Parts {
-			fc := p.FunctionCall
-			if fc == nil {
-				continue
-			}
+		for fc := range ev.FunctionCalls() {
 			if _, isInterrupt := lr[fc.ID]; !isInterrupt {
 				continue
 			}
@@ -209,7 +201,7 @@ func toolConfirmationResponseFromUserInput(line string) map[string]any {
 }
 
 // renderGenericInterruptPrompt is the fallback for HITL kinds the
-// launcher does not specifically recognise. Prints the kind name
+// launcher does not specifically recognize. Prints the kind name
 // and the raw args so the operator can compose a sensible
 // response by hand.
 func renderGenericInterruptPrompt(name string, args map[string]any) {

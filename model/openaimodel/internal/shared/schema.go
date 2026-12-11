@@ -18,11 +18,37 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"regexp"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
 )
+
+// DefaultResponseFormatName is the structured-output format name both
+// endpoints send when the caller's schema has no title OpenAI would accept.
+const DefaultResponseFormatName = "adk_response"
+
+// responseFormatNamePattern is the rule openai-go documents on the format name
+// of both endpoints: "Must be a-z, A-Z, 0-9, or contain underscores and
+// dashes, with a maximum length of 64."
+var responseFormatNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// ResponseFormatName returns the structured-output format name for a schema:
+// its title when OpenAI accepts it as a name, and DefaultResponseFormatName
+// otherwise. genai puts no constraint on Title, so a title such as
+// "Weather Report" would otherwise fail every request. The title still reaches
+// the model unchanged in the schema body, which the API does not restrict.
+//
+// adk-python's LiteLLM path copies the title straight into the name
+// (models/lite_llm.py, _to_litellm_response_format) and fails the same way.
+func ResponseFormatName(schema *genai.Schema) string {
+	if schema != nil && responseFormatNamePattern.MatchString(schema.Title) {
+		return schema.Title
+	}
+	return DefaultResponseFormatName
+}
 
 // NormalizeSchema round-trips a JSON schema of any Go shape into a map,
 // keeping its numbers as written.
@@ -77,10 +103,43 @@ func preserveSchemaNumbers(val any) any {
 // deliberately. Its _enforce_strict_openai_schema rewrites an object only when
 // the schema already carries a properties key, which leaves one without to fail
 // the same request.
+//
+// When the root schema itself is a $ref into $defs (for example recursive model
+// schemas produced by JSON schema generators), the referenced definition is
+// inlined at the root instead of stripping $defs alongside $ref, because OpenAI
+// rejects a root $ref and $defs still need to remain available for nested refs.
 func EnforceStrictOpenAISchema(val any) {
 	schema, ok := val.(map[string]any)
 	if !ok {
 		return
+	}
+
+	// Inline a $ref pointing into sibling $defs (for example recursive schemas
+	// whose root is {"$ref": "#/$defs/...", "$defs": {...}}), keeping root
+	// keys and stopping on cyclic or unresolvable references.
+	if defsMap, ok := schema["$defs"].(map[string]any); ok {
+		seen := map[string]bool{}
+		for {
+			refStr, ok := schema["$ref"].(string)
+			if !ok {
+				break
+			}
+			name, ok := strings.CutPrefix(refStr, "#/$defs/")
+			if !ok || seen[name] {
+				break
+			}
+			target, ok := defsMap[name].(map[string]any)
+			if !ok {
+				break
+			}
+			seen[name] = true
+			delete(schema, "$ref")
+			for k, v := range target {
+				if _, exists := schema[k]; !exists {
+					schema[k] = cloneSchemaValue(v)
+				}
+			}
+		}
 	}
 
 	if _, hasRef := schema["$ref"]; hasRef {
@@ -102,12 +161,11 @@ func EnforceStrictOpenAISchema(val any) {
 			schema["properties"] = propsMap
 		}
 		schema["additionalProperties"] = false
-		req := make([]string, 0, len(propsMap))
-		for k := range propsMap {
-			req = append(req, k)
-		}
-		sort.Strings(req)
-		schema["required"] = req
+		// Strict mode rejects "required": null, so an empty propsMap must
+		// still yield a non-nil slice.
+		required := slices.AppendSeq(make([]string, 0, len(propsMap)), maps.Keys(propsMap))
+		slices.Sort(required)
+		schema["required"] = required
 	}
 
 	if defsVal, ok := schema["$defs"]; ok {
@@ -136,6 +194,31 @@ func EnforceStrictOpenAISchema(val any) {
 		if _, isMap := itemsVal.(map[string]any); isMap {
 			EnforceStrictOpenAISchema(itemsVal)
 		}
+	}
+}
+
+func cloneSchemaValue(val any) any {
+	switch v := val.(type) {
+	case map[string]any:
+		cloned := make(map[string]any, len(v))
+		for k, child := range v {
+			cloned[k] = cloneSchemaValue(child)
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(v))
+		for i, child := range v {
+			cloned[i] = cloneSchemaValue(child)
+		}
+		return cloned
+	case []string:
+		return slices.Clone(v)
+	case json.RawMessage:
+		return slices.Clone(v)
+	case []byte:
+		return slices.Clone(v)
+	default:
+		return v
 	}
 }
 

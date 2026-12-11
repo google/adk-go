@@ -15,6 +15,7 @@
 package responses
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -40,7 +41,7 @@ func convertResponse(resp *oairesponses.Response) (*genai.GenerateContentRespons
 	}
 	return &genai.GenerateContentResponse{
 		Candidates:    []*genai.Candidate{candidate},
-		ModelVersion:  string(resp.Model),
+		ModelVersion:  resp.Model,
 		ResponseID:    resp.ID,
 		UsageMetadata: convertUsage(resp.Usage),
 	}, nil
@@ -66,11 +67,11 @@ func reportsFailure(resp *oairesponses.Response) bool {
 }
 
 // failedResponseError renders a failure as an error quoting the server: the
-// message as the text, the response ID and error code as a labelled
+// message as the text, the response ID and error code as a labeled
 // parenthetical. The ID is there because the response is discarded with the
 // failure, so nothing else is left to quote back to the provider.
 //
-// The ID and code are labelled and quoted because they are server-chosen: bare,
+// The ID and code are labeled and quoted because they are server-chosen: bare,
 // an ID containing ", code " renders exactly as an ID and a code would, and
 // quoting is what makes the field boundary the server's to state rather than to
 // forge. Neither is elided when the message appears to repeat it — saying a code
@@ -269,7 +270,7 @@ func truncated(resp *oairesponses.Response, incompleteEvent bool) bool {
 		// A finished turn carries incomplete_details as null.
 		return resp.JSON.IncompleteDetails.Valid()
 	default:
-		// failed, cancelled, incomplete, in_progress and queued all describe an
+		// failed, cancelled, incomplete, in_progress and queued all describe an //nolint:misspell
 		// unfinished turn. Enumerating the finished states instead keeps a
 		// status added later from defaulting to a clean stop.
 		return true
@@ -303,19 +304,53 @@ func finishMessage(resp *oairesponses.Response, incompleteEvent bool) string {
 	return ""
 }
 
+// convertUsage splits inclusive Responses output into disjoint genai candidate
+// and thought counts. Unlike adk-python's OpenAIResponsesLlm, it removes the
+// overlap so telemetry can sum the two without counting reasoning twice. It
+// returns nil when any count is invalid (see [shared.InvalidUsage]): usage the
+// server could not have measured is reported as unknown rather than as numbers
+// every reader would trust.
 func convertUsage(usage oairesponses.ResponseUsage) *genai.GenerateContentResponseUsageMetadata {
+	if name, _ := shared.InvalidUsage(usageCounts(usage)...); name != "" {
+		return nil
+	}
+	// InvalidUsage has bounded every count to [0, math.MaxInt32].
+	output := int32(usage.OutputTokens)
+	thoughts := min(int32(usage.OutputTokensDetails.ReasoningTokens), output)
+	candidates := output - thoughts
+
 	return &genai.GenerateContentResponseUsageMetadata{
-		PromptTokenCount:        shared.SafeInt32(usage.InputTokens),
-		CandidatesTokenCount:    shared.SafeInt32(usage.OutputTokens),
-		TotalTokenCount:         shared.SafeInt32(usage.TotalTokens),
-		CachedContentTokenCount: shared.SafeInt32(usage.InputTokensDetails.CachedTokens),
+		PromptTokenCount:        int32(usage.InputTokens),
+		CandidatesTokenCount:    candidates,
+		TotalTokenCount:         int32(usage.TotalTokens),
+		CachedContentTokenCount: int32(usage.InputTokensDetails.CachedTokens),
 		PromptTokensDetails: []*genai.ModalityTokenCount{
-			{Modality: genai.MediaModalityText, TokenCount: shared.SafeInt32(usage.InputTokens)},
+			{Modality: genai.MediaModalityText, TokenCount: int32(usage.InputTokens)},
 		},
 		CandidatesTokensDetails: []*genai.ModalityTokenCount{
-			{Modality: genai.MediaModalityText, TokenCount: shared.SafeInt32(usage.OutputTokens)},
+			{Modality: genai.MediaModalityText, TokenCount: candidates},
 		},
-		ThoughtsTokenCount: shared.SafeInt32(usage.OutputTokensDetails.ReasoningTokens),
+		ThoughtsTokenCount: thoughts,
+	}
+}
+
+// usageCounts lists the counts convertUsage reports, under their Responses API
+// names.
+func usageCounts(usage oairesponses.ResponseUsage) []shared.UsageCount {
+	return []shared.UsageCount{
+		{Name: "input_tokens", Value: usage.InputTokens},
+		{Name: "output_tokens", Value: usage.OutputTokens},
+		{Name: "total_tokens", Value: usage.TotalTokens},
+		{Name: "input_tokens_details.cached_tokens", Value: usage.InputTokensDetails.CachedTokens},
+		{Name: "output_tokens_details.reasoning_tokens", Value: usage.OutputTokensDetails.ReasoningTokens},
+	}
+}
+
+// traceInvalidUsage records on the span in ctx why convertUsage dropped usage,
+// when it did.
+func traceInvalidUsage(ctx context.Context, usage oairesponses.ResponseUsage) {
+	if name, reason := shared.InvalidUsage(usageCounts(usage)...); name != "" {
+		shared.TraceInvalidUsage(ctx, name, reason)
 	}
 }
 

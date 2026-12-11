@@ -17,7 +17,10 @@ package llminternal
 import (
 	"context"
 	"errors"
+	"io"
 	"iter"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -30,10 +33,13 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/oauth2"
 	"google.golang.org/genai"
 
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/model/anthropicmodel"
 )
 
 type mockModelForTest struct {
@@ -44,6 +50,8 @@ type mockModelForTest struct {
 func (m *mockModelForTest) Name() string {
 	return m.name
 }
+
+func (*mockModelForTest) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *mockModelForTest) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	if m.generateContent != nil {
@@ -71,29 +79,29 @@ func TestGenerateContentTracing(t *testing.T) {
 		name: "test-model",
 		generateContent: func(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 			return func(yield func(*model.LLMResponse, error) bool) {
-				// Yield partial response.
+				// A chunk from a model with no aggregator: Partial unset, no
+				// finish reason yet.
 				if !yield(&model.LLMResponse{
 					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
 						PromptTokenCount:     1,
 						CandidatesTokenCount: 2,
 					},
-					Partial: true,
 				}, nil) {
 					return
 				}
 				// Verify span NOT ended.
 				gotSpans := testExporter.GetSpans()
 				if len(gotSpans) != 0 {
-					t.Errorf("expected 0 spans after partial response, got %d", len(gotSpans))
+					t.Errorf("expected 0 spans after a chunk with no finish reason, got %d", len(gotSpans))
 				}
 
-				// Yield final response.
+				// The chunk that reports why generation stopped.
 				if !yield(&model.LLMResponse{
 					UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
 						PromptTokenCount:     10,
 						CandidatesTokenCount: 20,
 					},
-					Partial: false,
+					FinishReason: genai.FinishReasonStop,
 				}, nil) {
 					return
 				}
@@ -124,7 +132,10 @@ func TestGenerateContentTracing(t *testing.T) {
 
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 
-	for range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
+	for _, err := range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
+		if err != nil {
+			t.Fatalf("generateContent() error = %v", err)
+		}
 	}
 
 	// Verify that there is only single span.
@@ -187,7 +198,10 @@ func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
 
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 
-	for range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
+	for _, err := range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
+		if err != nil {
+			t.Fatalf("generateContent() error = %v", err)
+		}
 	}
 
 	// Verify that there is only single span.
@@ -247,7 +261,7 @@ func TestGenerateContentTracingError(t *testing.T) {
 
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 
-	for range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
+	for range generateContent(ctx, modelMock, &model.LLMRequest{}, true) { //nolint:errcheck // the model yields an error by design; the span above records it
 	}
 
 	// Verify that there is only single span.
@@ -300,6 +314,9 @@ func (e *inMemoryLogExporter) Shutdown(ctx context.Context) error   { return nil
 func (e *inMemoryLogExporter) ForceFlush(ctx context.Context) error { return nil }
 
 func TestLoggingSpanIDPropagation(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.ApplyEnv()
 	setupTestTracer(t)
 	logExporter := setupLoggerProvider(t)
 
@@ -347,17 +364,15 @@ func TestLoggingSpanIDPropagation(t *testing.T) {
 	}
 
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
-	for range generateContent(ctx, modelMock, req, true) {
+	for _, err := range generateContent(ctx, modelMock, req, true) {
+		if err != nil {
+			t.Fatalf("generateContent() error = %v", err)
+		}
 	}
 
-	if len(logExporter.records) != 3 {
-		t.Fatalf("expected 3 log records, got %d", len(logExporter.records))
-	}
-
-	wantEvents := []string{
-		"gen_ai.system.message",
-		"gen_ai.user.message",
-		"gen_ai.choice",
+	wantEvents := []string{"gen_ai.client.inference.operation.details"}
+	if len(logExporter.records) != len(wantEvents) {
+		t.Fatalf("expected %d log records, got %d", len(wantEvents), len(logExporter.records))
 	}
 
 	for i, record := range logExporter.records {
@@ -386,4 +401,109 @@ func setupLoggerProvider(t *testing.T) *inMemoryLogExporter {
 		testLogExporter.records = nil
 	})
 	return testLogExporter
+}
+
+// The Gemini model appends to the request while handling it. The span and the
+// event both describe the request as the model left it.
+func TestInferenceEventDescribesTheRequestTheSpanDoes(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT")
+	telemetry.ApplyEnv()
+	spanExporter := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter)))
+	logExporter := &inMemoryLogExporter{}
+	telemetry.OverrideLoggerForTesting(t, sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(logExporter))))
+
+	modelMock := &mockModelForTest{
+		name: "test-model",
+		generateContent: func(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+			req.Contents = append(req.Contents, genai.NewContentFromText("appended by the model", genai.RoleUser))
+			return func(yield func(*model.LLMResponse, error) bool) {
+				yield(&model.LLMResponse{Content: genai.NewContentFromText("Response", genai.RoleModel)}, nil)
+			}
+		},
+	}
+	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("Hello", genai.RoleUser)}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	for _, err := range generateContent(ctx, modelMock, req, false) {
+		if err != nil {
+			t.Fatalf("generateContent() error = %v", err)
+		}
+	}
+
+	var spanMessages int
+	for _, kv := range spanExporter.GetSpans()[0].Attributes {
+		if kv.Key == "gen_ai.input.messages" {
+			spanMessages = len(kv.Value.AsSlice())
+		}
+	}
+	if spanMessages != 2 {
+		t.Errorf("span gen_ai.input.messages holds %d messages, want 2", spanMessages)
+	}
+	if len(logExporter.records) != 1 {
+		t.Fatalf("expected 1 log record, got %d", len(logExporter.records))
+	}
+	var eventMessages int
+	logExporter.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		if kv.Key == "gen_ai.input.messages" {
+			eventMessages = len(kv.Value.AsSlice())
+		}
+		return true
+	})
+	if eventMessages != 2 {
+		t.Errorf("event gen_ai.input.messages holds %d messages, want 2", eventMessages)
+	}
+}
+
+type staticToken struct{}
+
+func (staticToken) Token() (*oauth2.Token, error) { return &oauth2.Token{AccessToken: "t"}, nil }
+
+// The provider follows the platform serving Claude, not its name.
+func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.ApplyEnv()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	t.Cleanup(server.Close)
+	for _, tc := range []struct {
+		cfg  anthropicmodel.ClientConfig
+		want string
+	}{
+		{anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendAnthropic, APIKey: "k", BaseURL: server.URL}, "anthropic"},
+		{anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendVertex, Project: "p", Location: "us-east5", BaseURL: server.URL, TokenSource: staticToken{}}, "gcp.vertex_ai"},
+	} {
+		t.Run(string(tc.cfg.Backend), func(t *testing.T) {
+			spans := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5", tc.cfg)
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+			for _, err := range generateContent(ctx, m, &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)}}, false) {
+				if err != nil {
+					t.Fatalf("generateContent() error = %v", err)
+				}
+			}
+			var got string
+			for _, sp := range spans.GetSpans() {
+				if sp.Name != "generate_content claude-sonnet-4-5" {
+					continue
+				}
+				for _, kv := range sp.Attributes {
+					if kv.Key == "gen_ai.provider.name" {
+						got = kv.Value.AsString()
+					}
+				}
+			}
+			if got != tc.want {
+				t.Errorf("gen_ai.provider.name = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

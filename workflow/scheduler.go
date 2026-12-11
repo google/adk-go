@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -31,7 +33,7 @@ import (
 
 // defaultEventQueueCapacity bounds the buffered channel between
 // node-runner goroutines and the consumer. A small fixed capacity
-// keeps backpressure tight without serialising producers.
+// keeps backpressure tight without serializing producers.
 const defaultEventQueueCapacity = 16
 
 var (
@@ -92,7 +94,8 @@ type scheduler struct {
 	eventQueue chan queueItem
 	wg         sync.WaitGroup
 
-	parentCtx agent.Context
+	parentCtx    agent.Context
+	workflowName string
 
 	// maxConcurrency caps len(runsByName); 0 disables the cap.
 	// When at the cap, scheduleResumedNode enqueues into
@@ -106,11 +109,20 @@ type scheduler struct {
 	// in arrival order as in-flight nodes complete. Owned by the
 	// consumer goroutine.
 	pendingQueue []pendingActivation
+
+	// deferred holds, per node name, activations that arrived while
+	// that node was busy (see isBusy), in arrival order. Activations
+	// of one node never overlap: runsByName and runCancels hold one
+	// entry per name, so a second concurrent activation would
+	// overwrite the first. Each completion releases the next one.
+	// Mirrors adk-python's per-node trigger_buffer. Owned by the
+	// consumer goroutine.
+	deferred map[string][]pendingActivation
 }
 
-// pendingActivation is a deferred scheduleResumedNode call kept on
+// pendingActivation is a deferred scheduleResumedNode call, kept on
 // the consumer-owned pendingQueue while the concurrency cap is
-// saturated. Drained by tryDispatchPending on each completion.
+// saturated, or on deferred while its node is busy.
 type pendingActivation struct {
 	node         Node
 	input        any
@@ -138,6 +150,17 @@ type nodeRun struct {
 	// the node's events. A non-empty set at completion parks the node
 	// in NodeWaiting. Mirrors adk-python's Context._interrupt_ids.
 	interruptIDs map[string]struct{}
+
+	// usedResponses is set at completion when the activation held user
+	// responses from a resume. completionEvent records that completion
+	// so rehydration stops offering the responses to later visits.
+	usedResponses bool
+
+	// end is the node's state as this activation left it, saved before
+	// its successors are scheduled. A successor can be the node itself:
+	// starting or queueing it resets the node's NodeState before
+	// completionEvent reads it.
+	end *NodeState
 }
 
 // recordErr stores err as the accumulator's first error. Subsequent
@@ -221,8 +244,9 @@ func (eventItem) isQueueItem() {}
 // consumer via errors.Is (currently: context.Canceled,
 // context.DeadlineExceeded, anything else → NodeFailed).
 type completionItem struct {
-	nodeName string
-	err      error
+	nodeName  string
+	err       error
+	inventory failureInventory
 }
 
 func (completionItem) isQueueItem() {}
@@ -237,7 +261,7 @@ type retryItem struct {
 
 func (retryItem) isQueueItem() {}
 
-// newScheduler returns an initialised scheduler ready for the
+// newScheduler returns an initialized scheduler ready for the
 // consumer to drive. The caller is responsible for seeding the
 // initial trigger (typically Start with the user input).
 //
@@ -255,6 +279,7 @@ func newScheduler(parent agent.Context, g *graph, maxConcurrency int) *scheduler
 		runsByName:     map[string]*nodeRun{},
 		runCancels:     map[string]context.CancelFunc{},
 		retryTimers:    map[string]*time.Timer{},
+		deferred:       map[string][]pendingActivation{},
 		eventQueue:     make(chan queueItem, defaultEventQueueCapacity),
 		parentCtx:      parent,
 		maxConcurrency: maxConcurrency,
@@ -322,7 +347,13 @@ func (s *scheduler) tryDispatchPending() {
 // nodes can read the user-supplied response payload via
 // ctx.ResumedInput(interruptID). resumeInputs is keyed by
 // InterruptID; nil disables re-entry semantics and yields the same
-// behaviour as scheduleNode.
+// behavior as scheduleNode.
+//
+// When n is busy (see isBusy), or earlier activations of n are
+// still deferred, the activation is deferred behind them without
+// touching n's NodeState; releaseDeferred dispatches it once n is
+// idle. Two activations of one node therefore never overlap, and
+// they start in the order they were scheduled.
 //
 // When the engine's max-concurrency cap is reached, the
 // activation is enqueued onto pendingQueue and the node enters
@@ -331,30 +362,81 @@ func (s *scheduler) tryDispatchPending() {
 //
 // scheduleResumedNode runs only on the consumer goroutine.
 func (s *scheduler) scheduleResumedNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any) {
-	if s.atConcurrencyLimit() {
-		name := n.Name()
-		ns := s.state.EnsureNode(name)
-		ns.Status = NodePending
-		ns.Input = input
-		ns.TriggeredBy = triggeredBy
-		ns.Branch = branch
-		s.pendingQueue = append(s.pendingQueue, pendingActivation{
-			node:         n,
-			input:        input,
-			triggeredBy:  triggeredBy,
-			branch:       branch,
-			resumeInputs: resumeInputs,
-		})
+	act := pendingActivation{
+		node:         n,
+		input:        input,
+		triggeredBy:  triggeredBy,
+		branch:       branch,
+		resumeInputs: resumeInputs,
+	}
+	if name := n.Name(); s.isBusy(name) || len(s.deferred[name]) > 0 {
+		s.deferred[name] = append(s.deferred[name], act)
 		return
 	}
-	s.startNode(n, input, triggeredBy, branch, resumeInputs)
+	s.dispatch(act)
+}
+
+// dispatch starts act, or enqueues it onto pendingQueue when the
+// concurrency cap is reached. It does not check isBusy: callers
+// either have, or are continuing the node's current activation (a
+// retry).
+func (s *scheduler) dispatch(act pendingActivation) {
+	if s.atConcurrencyLimit() {
+		ns := s.state.EnsureNode(act.node.Name())
+		ns.Status = NodePending
+		ns.Input = act.input
+		ns.TriggeredBy = act.triggeredBy
+		ns.Branch = act.branch
+		s.pendingQueue = append(s.pendingQueue, act)
+		return
+	}
+	s.startNode(act.node, act.input, act.triggeredBy, act.branch, act.resumeInputs)
+}
+
+// isBusy reports whether an activation of the named node is in
+// flight: running, waiting for a retry, or queued behind the
+// concurrency cap. Mirrors the RUNNING check in adk-python's
+// Workflow._schedule_ready_nodes, which retries inside the node
+// runner, so a node waiting for a retry there is still RUNNING.
+//
+// adk-python also holds back a node that is WAITING on an interrupt,
+// and gets the held trigger back on resume, when it replays the
+// workflow from the start. Go resumes from RunState without replay,
+// so a held activation would be lost; a paused node takes its next
+// activation instead, and that activation's own interrupt reaches
+// RunState.
+func (s *scheduler) isBusy(name string) bool {
+	if _, ok := s.runsByName[name]; ok {
+		return true
+	}
+	if _, ok := s.retryTimers[name]; ok {
+		return true
+	}
+	return slices.ContainsFunc(s.pendingQueue, func(a pendingActivation) bool {
+		return a.node.Name() == name
+	})
+}
+
+// releaseDeferred dispatches the oldest activation deferred for the
+// named node, if the node is no longer busy.
+func (s *scheduler) releaseDeferred(name string) {
+	queue := s.deferred[name]
+	if len(queue) == 0 || s.isBusy(name) {
+		return
+	}
+	if len(queue) == 1 {
+		delete(s.deferred, name)
+	} else {
+		s.deferred[name] = queue[1:]
+	}
+	s.dispatch(queue[0])
 }
 
 // startNode is the unguarded core of scheduleResumedNode: it
 // creates the per-node context, registers bookkeeping, and
-// launches the runner goroutine. Always honours the call; the
-// concurrency-cap check is done by scheduleResumedNode (the
-// public entry point) before reaching here.
+// launches the runner goroutine. Always honors the call; the
+// busy and concurrency-cap checks are done by scheduleResumedNode
+// and dispatch before reaching here.
 func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any) {
 	name := n.Name()
 
@@ -394,6 +476,7 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 
 	ns := s.state.EnsureNode(name)
 	ns.Status = NodeRunning
+	ns.Output = nil
 	ns.Input = input
 	ns.TriggeredBy = triggeredBy
 	ns.Branch = branch
@@ -410,12 +493,10 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 // move the node to a different branch.
 func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string, delay time.Duration) {
 	timer := time.AfterFunc(delay, func() {
-		go func() {
-			select {
-			case s.eventQueue <- retryItem{node: n, input: input, triggeredBy: triggeredBy, branch: branch}:
-			case <-s.parentCtx.Done():
-			}
-		}()
+		select {
+		case s.eventQueue <- retryItem{node: n, input: input, triggeredBy: triggeredBy, branch: branch}:
+		case <-s.parentCtx.Done():
+		}
 	})
 	s.retryTimers[n.Name()] = timer
 }
@@ -426,7 +507,7 @@ func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string,
 // reported as a completion error so the consumer never deadlocks
 // waiting for a vanished goroutine.
 //
-// Event sends select on ctx.Done(): if the scheduler has cancelled
+// Event sends select on ctx.Done(): if the scheduler has canceled
 // this node, an in-progress send to a full eventQueue does not
 // deadlock — the goroutine drops the pending event and proceeds to
 // completion. The completion send is unconditional because the
@@ -450,7 +531,15 @@ func runNode(
 	completion := completionItem{nodeName: name}
 	defer func() {
 		if r := recover(); r != nil {
-			completion.err = fmt.Errorf("node %q panicked: %v", name, r)
+			// The panic value can carry anything the node held, and the run
+			// error can reach REST clients and models: send a generic error
+			// out, and leave the value and the stack to recordPanic, which
+			// records them on a span only when content capture allows it.
+			completion.err = fmt.Errorf("node %q panicked", name)
+			span.recordPanic(completion.err, fmt.Errorf("node %q panicked: %v\nstack: %s", name, r, debug.Stack()))
+			completion.inventory = failureInventory{}
+			out <- completion
+			return
 		}
 		span.recordError(completion.err, nil)
 		out <- completion
@@ -461,10 +550,12 @@ func runNode(
 		completion.err = fmt.Errorf("%w for node %q: %w", ErrInputValidation, name, err)
 		return
 	}
+	ctx, inventoryRecorder := withFailureInventory(ctx, n)
 
 	for ev, err := range n.Run(ctx, validated) {
 		if err != nil {
 			completion.err = err
+			completion.inventory = inventoryRecorder.snapshot()
 			return
 		}
 		// Block on non-partial events until the consumer has persisted
@@ -490,7 +581,7 @@ func runNode(
 		}
 	}
 	// If the node's iter returned cleanly but the context was
-	// cancelled or its deadline elapsed, surface that as the
+	// canceled or its deadline elapsed, surface that as the
 	// completion error: the node likely returned because it observed
 	// ctx.Done(), and the consumer needs to classify it.
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -515,7 +606,7 @@ func (s *scheduler) echoesCancellation(err error) bool {
 		errors.Is(err, context.Cause(s.parentCtx))
 }
 
-// cancelAll cancels every running task. Idempotent: cancelled
+// cancelAll cancels every running task. Idempotent: canceled
 // goroutines may still push events that already left the producer
 // before observing ctx.Done(); the consumer continues draining
 // until runsByName is empty.
@@ -523,7 +614,8 @@ func (s *scheduler) echoesCancellation(err error) bool {
 // Also drops the pendingQueue so queued (NodePending) activations
 // do not start after cancellation. Their NodeState is left as
 // NodePending — the surrounding RunState snapshot preserves the
-// fact that they were ready-but-not-yet-started.
+// fact that they were ready-but-not-yet-started. Deferred
+// activations are not released while the run drains.
 //
 // cancelAll runs only on the consumer goroutine.
 func (s *scheduler) cancelAll() {
@@ -540,7 +632,9 @@ func (s *scheduler) cancelAll() {
 // run is the single-consumer loop. It drains the eventQueue, applies
 // state-side effects, yields events to the caller, and schedules
 // successor nodes when a node completes. Returns when all running
-// tasks have signalled completion.
+// tasks have signaled completion.
+// Start with draining=true only after canceling tasks for a caller that
+// has already stopped consuming. In that mode yield is never called.
 //
 // On non-nil yield-return-false (caller broke from the range loop)
 // or on a non-retryable node error, run cancels all in-flight
@@ -550,11 +644,11 @@ func (s *scheduler) cancelAll() {
 // run runs on the caller's goroutine (the goroutine that called
 // Workflow.Run); it is the only mutator of state.Nodes and the
 // node-side accumulators.
-func (s *scheduler) run(yield func(*session.Event, error) bool) {
-	var pendingErr error  // first non-nil node error; surfaced after drain
-	var cancelErr error   // cause of an external cancellation; surfaced only when no node reported an error
-	draining := false     // true once cancelAll has run; remaining queue items are drained without yielding or scheduling new successors
-	consumerGone := false // true once the caller broke the range loop; no further yield is allowed
+func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
+	var pendingErr error // first non-nil node error; surfaced after drain
+	var pendingInventory failureInventory
+	var cancelErr error      // cause of an external cancellation; surfaced only when no node reported an error
+	consumerGone := draining // no further yield is allowed after consumer exit, including initial cleanup
 
 	doneChan := s.parentCtx.Done()
 
@@ -600,23 +694,38 @@ func (s *scheduler) run(yield func(*session.Event, error) bool) {
 				close(it.processed)
 			}
 		case completionItem:
+			nr := s.runsByName[it.nodeName]
 			err := s.handleCompletion(it, !draining)
+			if !consumerGone {
+				if ev := s.completionEvent(it.nodeName, nr, it.inventory); ev != nil && !yield(ev, nil) {
+					consumerGone = true
+					draining = true
+					s.cancelAll()
+				}
+			}
 			if err != nil && pendingErr == nil {
 				pendingErr = err
+				if it.err != nil {
+					pendingInventory = it.inventory.clone()
+				}
 				if !draining {
 					draining = true
 					s.cancelAll()
 				}
 			}
 			// A slot just freed up; promote any queued
-			// activations to running.
+			// activations to running, then release the node's next
+			// deferred activation if it is now idle.
 			if !draining {
 				s.tryDispatchPending()
+				s.releaseDeferred(it.nodeName)
 			}
 		case retryItem:
 			delete(s.retryTimers, it.node.Name())
 			if !draining {
-				s.scheduleNode(it.node, it.input, it.triggeredBy, it.branch)
+				// A retry continues the activation that failed, so it
+				// goes ahead of any activation deferred behind it.
+				s.dispatch(pendingActivation{node: it.node, input: it.input, triggeredBy: it.triggeredBy, branch: it.branch})
 			}
 		}
 	}
@@ -634,17 +743,74 @@ func (s *scheduler) run(yield func(*session.Event, error) bool) {
 		runErr = cancelErr
 	}
 	if runErr != nil && !consumerGone {
+		// A WorkflowNode forwards this error unchanged. Bridge its recovery
+		// evidence to the enclosing activation without wrapping that error.
+		publishFailureInventory(s.parentCtx, s.graph, pendingInventory)
 		yield(nil, runErr)
 		return
 	}
 
-	// Skip finalize when draining (cancelled, consumer gone, or a node
+	// Skip finalize when draining (canceled, consumer gone, or a node
 	// errored): the run did not complete normally.
 	if !draining {
 		if err := s.finalize(); err != nil {
 			yield(nil, err)
 		}
 	}
+}
+
+// Output events alone cannot distinguish success from a partial result
+// followed by failure, or record successful completion with no output.
+// Keep those outcomes in history without persisting the node's error text.
+//
+// A completion with output is recorded only for an activation that used
+// resume responses. Nothing else reads such a record, and one per node
+// would add an event to every step of every run.
+func (s *scheduler) completionEvent(name string, nr *nodeRun, inventory failureInventory) *session.Event {
+	if name == Start.Name() || s.graph.isRootWrapper || nr == nil {
+		return nil
+	}
+	ns := s.state.Nodes[name]
+	if nr.end != nil {
+		ns = nr.end
+	}
+	if ns == nil {
+		return nil
+	}
+	var outcome string
+	completedKey := workflowNodeCompletedKey
+	switch ns.Status {
+	case NodeFailed, NodePending:
+		outcome = workflowNodeFailureOutcome
+	case NodeCancelled:
+		outcome = workflowNodeCancelledOutcome
+	case NodeCompleted:
+		if ns.Output != nil {
+			if !nr.usedResponses {
+				return nil
+			}
+			completedKey = workflowNodeResumeCompletedKey
+		}
+	default:
+		return nil
+	}
+	ev := session.NewEvent(s.parentCtx, s.parentCtx.InvocationID())
+	ev.Branch = ns.Branch
+	path := nr.nodePath
+	if path == "" {
+		path = name
+	}
+	ev.NodeInfo = &session.NodeInfo{Path: path}
+	ev.CustomMetadata = map[string]any{workflowBasePathPrefix + s.workflowName: s.parentCtx.Path()}
+	if outcome != "" {
+		// A failed attempt can still recover through retries or a parent
+		// fallback. ErrorCode would terminate AgentTool/A2A consumers.
+		ev.CustomMetadata[workflowNodeOutcomeKey] = outcome
+		recordFailedChildPaths(ev.CustomMetadata, inventory)
+	} else {
+		ev.CustomMetadata[completedKey] = true
+	}
+	return ev
 }
 
 // finalize errors if more than one terminal node (no outgoing edges,
@@ -721,6 +887,14 @@ func (s *scheduler) handleEvent(it eventItem) {
 	if it.ev == nil {
 		return
 	}
+	if !s.graph.isRootWrapper {
+		metadata := maps.Clone(it.ev.CustomMetadata)
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		metadata[workflowBasePathPrefix+s.workflowName] = s.parentCtx.Path()
+		it.ev.CustomMetadata = metadata
+	}
 	// Stamp the activation's branch onto events that left
 	// Event.Branch empty; nodes that set a non-empty Event.Branch
 	// keep it.
@@ -762,6 +936,21 @@ func (s *scheduler) handleEvent(it eventItem) {
 		it.ev.NodeInfo.Path = expectedPath
 		path = expectedPath
 	}
+	if value, delegated := completedDelegatedOutput(it.ev); delegated {
+		if value == nil {
+			return
+		}
+		// The dynamic body completed with a delegated (possibly cached)
+		// result. It is now safe to use it as this activation's output.
+		validated, err := validateAndStampOutput(s.nodesByName[it.nodeName], value, it.ev)
+		if err != nil {
+			nr.recordErr(err)
+			return
+		}
+		it.ev.CustomMetadata[workflowDelegatedOutputKey] = validated
+		nr.setOutput(validated, it.nodeName)
+		return
+	}
 	if it.ev.Routes != nil {
 		nr.setRoutingEvent(it.ev, it.nodeName)
 	}
@@ -788,7 +977,7 @@ func (s *scheduler) handleEvent(it eventItem) {
 	}
 }
 
-// handleCompletion finalises a node's run: transitions its lifecycle
+// handleCompletion finalizes a node's run: transitions its lifecycle
 // status, removes the live task, and (if scheduleNewWork is true)
 // schedules retries or successors. When the consumer is draining (caller
 // stopped or a node failed), pass scheduleNewWork=false so the workflow
@@ -832,14 +1021,14 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 	//
 	// run surfaces the cancellation cause on its own, so a node that has
 	// nothing of its own to report returns nil here. One that failed for
-	// its own reason keeps that error, which says more than "cancelled".
+	// its own reason keeps that error, which says more than "canceled".
 	if s.parentCtx.Err() != nil {
 		if it.err != nil && !s.echoesCancellation(it.err) {
 			ns.Status = NodeFailed
 			return it.err
 		}
 		// Matches adk-python, which marks every task it reaps during
-		// shutdown CANCELLED regardless of who cancelled it
+		// shutdown CANCELLED regardless of who canceled it //nolint:misspell
 		// (_workflow.py _cleanup_all_tasks, run from a finally).
 		ns.Status = NodeCancelled
 		return nil
@@ -907,7 +1096,14 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 	// Release the accumulated re-entry response history; the node
 	// has finished and a future activation (if any, e.g. via
 	// loop-back routing) starts a fresh lifecycle.
+	if nr != nil {
+		nr.usedResponses = len(ns.ResumedInputs) > 0
+	}
 	ns.ResumedInputs = nil
+	if nr != nil {
+		end := *ns
+		nr.end = &end
+	}
 
 	if !scheduleNewWork {
 		return nil

@@ -46,6 +46,9 @@ type fakeSessions struct {
 	// appends counts AppendEvent RPCs, so a test can tell a backend error
 	// apart from a local short-circuit that never reached the server.
 	appends atomic.Int32
+	// listEvents counts ListEvents RPCs, so a test can tell whether Get read
+	// the session's events.
+	listEvents atomic.Int32
 }
 
 func (f *fakeSessions) GetSession(_ context.Context, req *aiplatformpb.GetSessionRequest) (*aiplatformpb.Session, error) {
@@ -62,6 +65,7 @@ func (f *fakeSessions) GetSession(_ context.Context, req *aiplatformpb.GetSessio
 }
 
 func (f *fakeSessions) ListEvents(_ context.Context, req *aiplatformpb.ListEventsRequest) (*aiplatformpb.ListEventsResponse, error) {
+	f.listEvents.Add(1)
 	// Get fetches the session and its events concurrently, so this has to agree
 	// with GetSession about which sessions exist. Leaving it unimplemented lets
 	// a gRPC Unimplemented error win the race and mask the real not-found.
@@ -124,14 +128,14 @@ func newFakeService(t *testing.T) (session.Service, *fakeSessions) {
 	return s, fake
 }
 
-// A delete requested by a non-owner must be rejected and must not reach the
-// backend's DeleteSession.
-func TestDelete_wrongUser_deniedAndNotDeleted(t *testing.T) {
+// A delete requested by a non-owner must not reach the backend's DeleteSession.
+// It is a no-op, the same as deleting a missing session, which is also what the
+// in-memory and database services do.
+func TestDelete_wrongUser_isNoOp(t *testing.T) {
 	s, fake := newFakeService(t)
 
-	err := s.Delete(t.Context(), &session.DeleteRequest{AppName: "123", UserID: "user2", SessionID: "owned"})
-	if err == nil || !strings.Contains(err.Error(), "does not belong to user") {
-		t.Errorf("cross-user Delete: got %v, want an ownership error", err)
+	if err := s.Delete(t.Context(), &session.DeleteRequest{AppName: "123", UserID: "user2", SessionID: "owned"}); err != nil {
+		t.Errorf("cross-user Delete: got %v, want nil", err)
 	}
 	if got := fake.deletes.Load(); got != 0 {
 		t.Errorf("DeleteSession RPCs = %d, want 0", got)

@@ -15,6 +15,7 @@
 package responses
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 
 	"github.com/openai/openai-go/v3/option"
@@ -1193,11 +1195,11 @@ func TestModel_GenerateStream_TerminalToolCallsAreAuthoritative(t *testing.T) {
 	})
 
 	t.Run("the event's calls keep the place the turn's calls held", func(t *testing.T) {
-		// Replacing must not reorder: appending would move the call past text
-		// it preceded, where blocking reports it first for the same body.
+		// The snapshot omits streamed text, so it cannot mask adoption's
+		// ordering by replacing the whole turn afterward.
 		const evCallThenText = `{"type":"response.completed","response":{"id":"resp_1","model":"stream-model",` +
 			`"status":"completed","output":[` + callSF + `,` +
-			`{"type":"message","content":[{"type":"output_text","text":"hello"}]}]}}`
+			`{"type":"message","content":[{"type":"output_text","text":"terminal"}]}]}}`
 		got, err := runStream(t, evCreated, evAddedNameOnly, evArgsDoneSF, evDelta1, evDelta2, evCallThenText)
 		if err != nil {
 			t.Fatalf("streaming err = %v", err)
@@ -2110,6 +2112,105 @@ func TestModel_GenerateStream_CompletedTextAfterEmptyFunctionArgs(t *testing.T) 
 	}
 }
 
+// When the terminal call restates its ID and arguments, an item-ID fallback
+// must not prevent recovery of text present only in the completed response.
+func TestModel_GenerateStream_CompletedTextAfterCallIDFallback(t *testing.T) {
+	const (
+		addedWithoutCallID = `{"type":"response.output_item.added","item":{"id":"item_1","type":"function_call","name":"ping"}}`
+		argsDone           = `{"type":"response.function_call_arguments.done","item_id":"item_1","arguments":"{}"}`
+		terminalCall       = `{"id":"item_1","type":"function_call","call_id":"call_1","name":"ping","arguments":"{}"}`
+	)
+	tests := []struct {
+		name         string
+		streamedText string
+		terminalText string
+		incomplete   bool
+		wantText     string
+	}{
+		{name: "terminal-only text", terminalText: "pong", wantText: "pong"},
+		{name: "terminal extends streamed text", streamedText: "po", terminalText: "pong", wantText: "pong"},
+		{name: "terminal omits streamed text", streamedText: "checking", terminalText: "pong", wantText: "checking"},
+		{name: "incomplete terminal keeps streamed text", streamedText: "po", terminalText: "pong", incomplete: true, wantText: "po"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			status, eventType := "completed", "response.completed"
+			if tc.incomplete {
+				status, eventType = "incomplete", "response.incomplete"
+			}
+			body := fmt.Sprintf(`{"id":"resp_1","model":"stream-model","status":%q,"output":[%s,{"type":"message","role":"assistant","content":[{"type":"output_text","text":%q}]}]}`, status, terminalCall, tc.terminalText)
+			events := []string{evCreated, addedWithoutCallID, argsDone}
+			if tc.streamedText != "" {
+				events = append(events, fmt.Sprintf(`{"type":"response.output_text.delta","delta":%q}`, tc.streamedText))
+			}
+			events = append(events, fmt.Sprintf(`{"type":%q,"response":%s}`, eventType, body))
+			got, err := runStream(t, events...)
+			if err != nil {
+				t.Fatalf("streaming failed with error type %T", err)
+			}
+			final := assertTurnShape(t, got)
+			if text := allText(final.Content); text != tc.wantText {
+				t.Errorf("final text mismatch: got %d bytes, want %d", len(text), len(tc.wantText))
+			}
+			wantCalls := []*genai.FunctionCall{{Name: "ping", ID: "call_1", Args: map[string]any{}}}
+			calls := functionCalls(final)
+			if len(calls) != len(wantCalls) {
+				t.Fatalf("final call count = %d, want %d", len(calls), len(wantCalls))
+			}
+			if call := calls[0]; !cmp.Equal(wantCalls[0], call) {
+				t.Errorf("final call mismatch: name matches=%t, ID matches=%t, arguments match=%t",
+					call.Name == wantCalls[0].Name, call.ID == wantCalls[0].ID, cmp.Equal(call.Args, wantCalls[0].Args))
+			}
+			var partialText string
+			for _, response := range got {
+				if response.Partial {
+					partialText += allText(response.Content)
+				}
+			}
+			if partialText != tc.streamedText {
+				t.Errorf("partial text mismatch: got %d bytes, want %d", len(partialText), len(tc.streamedText))
+			}
+		})
+	}
+}
+
+func TestModel_GenerateStream_CompletedContentSupersedesBeforeCallAdoption(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		callID string
+	}{
+		{name: "distinct call ID", callID: `,"call_id":"call_1"`},
+		{name: "omitted call ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"id":"resp_1","model":"stream-model","status":"completed","output":[` +
+				`{"type":"function_call","name":"get_weather"` + tc.callID + `},` +
+				`{"type":"function_call","name":"get_weather","call_id":"call_2","arguments":"{\"city\":\"NY\"}"}]}`
+			got, err := runStream(t, evCreated,
+				`{"type":"response.output_item.added","item":{"id":"item_2","type":"function_call","call_id":"call_2","name":"get_weather"}}`,
+				`{"type":"response.function_call_arguments.done","item_id":"item_2","arguments":"{\"city\":\"NY\"}"}`,
+				`{"type":"response.completed","response":`+body+`}`)
+			if err != nil {
+				t.Fatalf("streaming failed with error type %T", err)
+			}
+			blocked, err := runBlocking(t, body)
+			if err != nil {
+				t.Fatalf("blocking failed with error type %T", err)
+			}
+			calls := functionCalls(assertTurnShape(t, got))
+			if len(calls) != 2 {
+				t.Fatalf("final call count = %d, want 2", len(calls))
+			}
+			if len(calls[0].Args) != 0 {
+				t.Errorf("first call has %d arguments, want 0", len(calls[0].Args))
+			}
+			if !cmp.Equal(functionCalls(blocked[len(blocked)-1]), calls) {
+				t.Error("streaming calls differ from blocking")
+			}
+		})
+	}
+}
+
 func TestModel_GenerateStream_UnusableCompletedContent(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -2216,6 +2317,30 @@ func TestModel_GenerateStream_ErrorsEndTheTurn(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestModel_GenerateStream_MissingItemID pins that function call events without
+// an item_id end the turn with an error, rather than emitting the call without
+// the arguments its deltas carried.
+func TestModel_GenerateStream_MissingItemID(t *testing.T) {
+	got, err := runStream(t,
+		evCreated,
+		`{"type":"response.function_call_arguments.delta","item_id":"","delta":"{\"query\":\""}`,
+		`{"type":"response.function_call_arguments.delta","item_id":"","delta":"cats\"}"}`,
+		`{"type":"response.function_call_arguments.done","item_id":"","arguments":""}`,
+		evCompleted,
+	)
+	if !errors.Is(err, errFunctionCallMissingItemID) {
+		t.Errorf("streaming err = %v, want %v", err, errFunctionCallMissingItemID)
+	}
+	for i, resp := range got {
+		if resp.TurnComplete {
+			t.Errorf("response %d has TurnComplete = true, want the error to end the turn", i)
+		}
+		if calls := functionCalls(resp); len(calls) != 0 {
+			t.Errorf("response %d carries %d function calls, want none", i, len(calls))
+		}
 	}
 }
 
@@ -2418,4 +2543,82 @@ func newTestModel(modelName string, cfg *testClientConfig) model.LLM {
 	}
 	client := openai.NewClient(opts...)
 	return New(&client, modelName)
+}
+
+// TestModel_GenerateContent_AppendsContinuationAfterModelTurn checks that a
+// request ending on a model turn goes out with a trailing user message, which
+// a LoopAgent's later iterations need, and that one ending on a user turn is
+// sent unchanged.
+func TestModel_GenerateContent_AppendsContinuationAfterModelTurn(t *testing.T) {
+	call := &genai.Content{Role: string(genai.RoleModel), Parts: []*genai.Part{
+		{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup", Args: map[string]any{}}},
+	}}
+	tests := []struct {
+		name      string
+		contents  []*genai.Content
+		wantTypes []string
+	}{
+		{
+			name:      "ends on model text",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), genai.NewContentFromText("ok", genai.RoleModel)},
+			wantTypes: []string{"message", "message", "message"},
+		},
+		{
+			name:      "ends on function call",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call},
+			wantTypes: []string{"message", "function_call", "message"},
+		},
+		{
+			name:      "ends on user turn",
+			contents:  []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			wantTypes: []string{"message"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body []byte
+			server := newLoopbackServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprint(w, bodyCompleted)
+			}))
+			llm := newTestModel(openai.ChatModelGPT4oMini, &testClientConfig{
+				APIKey:     "test",
+				BaseURL:    server.URL + "/v1",
+				HTTPClient: server.Client(),
+			})
+			for _, err := range llm.GenerateContent(t.Context(), &model.LLMRequest{Contents: tt.contents}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() err = %v", err)
+				}
+			}
+			var sent struct {
+				Input []struct {
+					Type    string `json:"type"`
+					Role    string `json:"role"`
+					Content any    `json:"content"`
+				} `json:"input"`
+			}
+			if err := json.Unmarshal(body, &sent); err != nil {
+				t.Fatalf("decoding request body: %v", err)
+			}
+			var gotTypes []string
+			for _, item := range sent.Input {
+				typ := item.Type
+				if typ == "" {
+					typ = "message"
+				}
+				gotTypes = append(gotTypes, typ)
+			}
+			if diff := cmp.Diff(tt.wantTypes, gotTypes); diff != "" {
+				t.Fatalf("input item types (-want +got):\n%s", diff)
+			}
+			if len(tt.wantTypes) > 1 {
+				last := sent.Input[len(sent.Input)-1]
+				if last.Role != "user" || last.Content != converters.ContinuationPrompt {
+					t.Errorf("last input item = {role: %q, content: %v}, want the user continuation prompt", last.Role, last.Content)
+				}
+			}
+		})
+	}
 }

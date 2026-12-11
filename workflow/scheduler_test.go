@@ -19,18 +19,24 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -84,7 +90,7 @@ func TestScheduler_MessageAsOutput_FeedsSuccessor(t *testing.T) {
 }
 
 // TestScheduler_FanOutConcurrency verifies that three nodes
-// downstream of START are mid-Run simultaneously, not serialised by
+// downstream of START are mid-Run simultaneously, not serialized by
 // the legacy BFS. Each node blocks on its release channel until the
 // test signals.
 func TestScheduler_FanOutConcurrency(t *testing.T) {
@@ -158,7 +164,7 @@ func TestScheduler_FailedSiblingsCancelled(t *testing.T) {
 
 	failErr := errors.New("B failed intentionally")
 
-	// A and C block until their context is cancelled. B errors
+	// A and C block until their context is canceled. B errors
 	// immediately. After B's failure, A and C should observe ctx.Done.
 	a := newCancelObservingNode("A")
 	b := newErroringNode("B", failErr)
@@ -264,7 +270,7 @@ func TestScheduler_ExternalCancellationFailsRun(t *testing.T) {
 // TestScheduler_ExternalCancellationDuringPendingRetry covers the ordering
 // in which no completion is left to classify: the node's activation has
 // already been handled and rescheduled as a retry, so the only thing
-// keeping the loop alive is the retry timer. Cancelling here makes
+// keeping the loop alive is the retry timer. Canceling here makes
 // cancelAll stop that timer and empty retryTimers, ending the loop without
 // another trip through handleCompletion. The cancellation has to be
 // recorded when it is observed, or the run reports success with the graph
@@ -275,7 +281,7 @@ func TestScheduler_ExternalCancellationDuringPendingRetry(t *testing.T) {
 	mockCtx = mockCtx.WithContext(ctx).(*MockInvocationContext)
 
 	// The delay only has to outlast the test: the retry must still be
-	// pending when the context is cancelled, and must never fire.
+	// pending when the context is canceled, and must never fire.
 	n := newRetryTestNode("flaky", 100, NodeConfig{
 		RetryConfig: &RetryConfig{
 			MaxAttempts:   5,
@@ -322,7 +328,7 @@ func TestScheduler_ExternalCancellationDuringPendingRetry(t *testing.T) {
 // that failed for its own reason keeps that error even though the
 // invocation context is dead. Reporting a bare context.Canceled here would
 // hide the reason the run stopped, which matters most when the caller
-// cancelled *because* something went wrong.
+// canceled *because* something went wrong.
 func TestScheduler_ExternalCancellationPrefersNodeError(t *testing.T) {
 	mockCtx := newSeededMockCtx(t)
 	ctx, cancel := context.WithCancel(mockCtx.Context)
@@ -364,12 +370,12 @@ func TestScheduler_ExternalCancellationPrefersNodeError(t *testing.T) {
 }
 
 // TestScheduler_ExternalCancellationMarksNodeCancelled pins the lifecycle
-// status of an externally cancelled node. adk-python marks every task it
-// reaps during shutdown CANCELLED whether the engine or the caller
-// cancelled it (_workflow.py _cleanup_all_tasks, run from a finally), and
+// status of an externally canceled node. adk-python marks every task it
+// reaps during shutdown CANCELLED whether the engine or the caller //nolint:misspell
+// canceled it (_workflow.py _cleanup_all_tasks, run from a finally), and
 // leaving the node at NodeRunning here would instead claim it still has a
 // task in flight.
-// Both flavours of a dying context are covered: on a deadline runNode
+// Both flavors of a dying context are covered: on a deadline runNode
 // reports context.DeadlineExceeded, which must still read as the context
 // dying rather than as a failure the node decided on by itself.
 func TestScheduler_ExternalCancellationMarksNodeCancelled(t *testing.T) {
@@ -415,7 +421,7 @@ func TestScheduler_ExternalCancellationMarksNodeCancelled(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				s.run(func(*session.Event, error) bool { return true })
+				s.run(func(*session.Event, error) bool { return true }, false)
 				s.wg.Wait()
 			}()
 
@@ -506,7 +512,10 @@ func TestScheduler_CallerBreakStopsScheduling(t *testing.T) {
 	})
 
 	// Caller breaks immediately after the first event.
-	for range w.Run(mockCtx) {
+	for _, err := range w.Run(mockCtx) {
+		if err != nil {
+			t.Fatalf("run failed: %v", err)
+		}
 		break
 	}
 
@@ -622,7 +631,7 @@ func outputsOf(events []*session.Event) []string {
 		}
 		out = append(out, fmt.Sprint(ev.Output))
 	}
-	sort.Strings(out)
+	slices.Sort(out)
 	return out
 }
 
@@ -738,9 +747,9 @@ func waitForCalls(t *testing.T, n *retryTestNode, want int32) {
 	}
 }
 
-// cancelObservingNode blocks until its context is cancelled, then
+// cancelObservingNode blocks until its context is canceled, then
 // records that fact via cancelObserved. Used to verify sibling
-// cancellation and timeout behaviour.
+// cancellation and timeout behavior.
 type cancelObservingNode struct {
 	BaseNode
 	started        chan struct{}
@@ -844,11 +853,16 @@ func TestScheduler_RetryNode(t *testing.T) {
 		t.Errorf("node calls = %d, want 3", got)
 	}
 
-	if len(events) != 1 {
-		t.Fatalf("expected 1 event, got %d", len(events))
+	if len(events) != 3 {
+		t.Fatalf("expected 2 failure records and 1 result, got %d events", len(events))
 	}
 
-	out := fmt.Sprint(events[0].Output)
+	for _, ev := range events[:2] {
+		if ev.CustomMetadata[workflowNodeOutcomeKey] != workflowNodeFailureOutcome || ev.ErrorCode != "" || ev.Output != nil || ev.ErrorMessage != "" {
+			t.Fatal("retry failure record has an unexpected outcome, output or error text")
+		}
+	}
+	out := fmt.Sprint(events[2].Output)
 	if out != "seed:retryNode" {
 		t.Errorf("output = %q, want %q", out, "seed:retryNode")
 	}
@@ -949,7 +963,7 @@ func TestScheduler_RetryInChain(t *testing.T) {
 }
 
 // TestScheduler_RetryCancelled verifies that a node waiting for retry
-// does not run if the workflow is cancelled.
+// does not run if the workflow is canceled.
 func TestScheduler_RetryCancelled(t *testing.T) {
 	mockCtx := newSeededMockCtx(t)
 	ctx, cancel := context.WithCancel(mockCtx.Context)
@@ -1174,7 +1188,7 @@ func TestScheduler_ValidateOutput_NoOutputSkipsValidation(t *testing.T) {
 	if got, want := len(events), 4; got != want {
 		t.Fatalf("event count = %d, want %d", got, want)
 	}
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if events[i].Output != nil {
 			t.Errorf("event %d Output = %v, want nil (progress)", i, events[i].Output)
 		}
@@ -1310,7 +1324,7 @@ type progressThenSchemaOutputNode struct {
 
 func (n *progressThenSchemaOutputNode) Run(ctx agent.Context, _ any) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		for i := 0; i < n.progress; i++ {
+		for range n.progress {
 			if !yield(session.NewEvent(ctx, ctx.InvocationID()), nil) {
 				return
 			}
@@ -1447,4 +1461,131 @@ func TestScheduler_Finalize_SingleTerminalOutput(t *testing.T) {
 			t.Fatalf("finalize: unexpected error %v", err)
 		}
 	})
+}
+
+// A node's own panic must not put the panic value into the completion error
+// the run reports (#2153). The node's invoke_node span — or, for a node that
+// emits its own span, whose invoke_node stand-in is a no-op that would
+// discard the record, a short dedicated node_panic span — is marked failed
+// with that generic error under every configuration. The panic value and the
+// stack are recorded there only when content capture on spans is enabled,
+// because the value may be user data. The dedicated span must be exported
+// even when the context carries no span at all (a direct Run with a plain
+// context, or a root the legacy telemetry schema opens no invoke_workflow
+// span for), and the record must not flip the status of any other span: a
+// retry can still complete the run after a panicked attempt.
+func TestScheduler_RunNodePanicDetailOnSpanOnly(t *testing.T) {
+	tests := []struct {
+		name          string
+		config        NodeConfig
+		withEnclosing bool
+		wantSpan      string
+	}{
+		{"plain node records on its invoke_node span", defaultNodeConfig, true, "invoke_node boom"},
+		{"EmitsOwnSpan node records on a dedicated node_panic span", NodeConfig{EmitsOwnSpan: true}, true, "node_panic"},
+		{"EmitsOwnSpan node with no span on the context still records", NodeConfig{EmitsOwnSpan: true}, false, "node_panic"},
+	}
+	for _, capture := range []string{"", "EVENT_ONLY", "SPAN_ONLY"} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("capture=%q/%s", capture, tc.name), func(t *testing.T) {
+				setSpanContentCapture(t, capture)
+				spanExp := tracetest.NewInMemoryExporter()
+				tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+				telemetry.OverrideTracerForTesting(t, tp)
+
+				node := NewFunctionNode("boom", func(agent.Context, map[string]any) (map[string]any, error) {
+					panic("secret-user-data-123")
+				}, tc.config)
+
+				// With the default schema a workflow root puts an
+				// invoke_workflow span on the context; recreate it to pin that
+				// the record must not mark it failed. The legacy schema and a
+				// direct Run leave the context span-less — the third case.
+				ctx := agent.NewContext(newMockCtx(t))
+				var enclosing trace.Span
+				if tc.withEnclosing {
+					var spanCtx context.Context
+					spanCtx, enclosing = tp.Tracer("test").Start(ctx, "invoke_workflow")
+					ctx = ctx.WithAgentContext(spanCtx)
+				}
+
+				out := make(chan queueItem, 1)
+				var wg sync.WaitGroup
+				wg.Add(1)
+				runNode(out, &wg, "boom", node, ctx, map[string]any{})
+				wg.Wait()
+				if enclosing != nil {
+					enclosing.End()
+				}
+
+				completion, ok := (<-out).(completionItem)
+				if !ok {
+					t.Fatal("expected a completionItem")
+				}
+				if completion.err == nil {
+					t.Fatal("expected the panicking node to fail its completion")
+				}
+				const wantErr = `node "boom" panicked`
+				if completion.err.Error() != wantErr {
+					t.Errorf("completion error = %.200q, want %q", completion.err.Error(), wantErr)
+				}
+
+				found := false
+				for _, s := range spanExp.GetSpans() {
+					if s.Name != tc.wantSpan {
+						if s.Status.Code == codes.Error {
+							t.Errorf("span %q has status Error; the panic record owns only %q", s.Name, tc.wantSpan)
+						}
+						continue
+					}
+					found = true
+					if s.Status.Code != codes.Error || s.Status.Description != wantErr {
+						t.Errorf("span %q status = %v %.200q, want Error %q", s.Name, s.Status.Code, s.Status.Description, wantErr)
+					}
+				}
+				if !found {
+					t.Fatalf("no exported span named %q", tc.wantSpan)
+				}
+				checkPanicDetailOnSpans(t, spanExp.GetSpans(), "secret-user-data-123", capture == "SPAN_ONLY")
+			})
+		}
+	}
+}
+
+// setSpanContentCapture sets OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+// to mode for the test, and restores the telemetry package's view of it after.
+func setSpanContentCapture(t *testing.T, mode string) {
+	t.Helper()
+	// Runs after t.Setenv restores the environment.
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", mode)
+	telemetry.ApplyEnv()
+}
+
+// checkPanicDetailOnSpans checks that a panic's value (secret) and goroutine
+// stack are on the exported spans exactly when want is true: in span events,
+// and never in a span status, whose description is exported under every
+// configuration.
+func checkPanicDetailOnSpans(t *testing.T, spans tracetest.SpanStubs, secret string, want bool) {
+	t.Helper()
+	valueOnSpan, stackOnSpan := false, false
+	for _, s := range spans {
+		if strings.Contains(s.Status.Description, secret) || strings.Contains(s.Status.Description, "goroutine") {
+			t.Errorf("span %q status description carries the panic detail: %.200q", s.Name, s.Status.Description)
+		}
+		for _, ev := range s.Events {
+			for _, at := range ev.Attributes {
+				v := at.Value.Emit()
+				if strings.Contains(v, secret) {
+					valueOnSpan = true
+				}
+				if strings.Contains(v, "goroutine") {
+					stackOnSpan = true
+				}
+			}
+		}
+	}
+	if valueOnSpan != want || stackOnSpan != want {
+		t.Errorf("panic value on an exported span = %v, stack = %v; want both %v", valueOnSpan, stackOnSpan, want)
+	}
 }

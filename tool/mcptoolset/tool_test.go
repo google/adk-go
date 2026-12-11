@@ -22,6 +22,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 )
 
 type fixedResultMCPClient struct {
@@ -575,8 +576,9 @@ func TestMCPToolRunContent(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			tool := &mcpTool{
-				name:      "test_tool",
-				mcpClient: &fixedResultMCPClient{result: test.result},
+				name:         "test_tool",
+				originalName: "test_tool",
+				mcpClient:    &fixedResultMCPClient{result: test.result},
 			}
 			got, err := tool.Run(&agent.ContextMock{}, map[string]any{})
 			if test.wantErr != "" {
@@ -714,5 +716,15 @@ func TestHasMIMECharsetParameter(t *testing.T) {
 				t.Errorf("hasMIMECharsetParameter(%q) = %v, want %v", test.mimeType, got, test.want)
 			}
 		})
+	}
+}
+
+func TestMCPToolGenAIToolType(t *testing.T) {
+	tl, err := convertTool(&mcp.Tool{Name: "search"}, &fixedResultMCPClient{}, false, nil, nil)
+	if err != nil {
+		t.Fatalf("convertTool() error = %v", err)
+	}
+	if got := tooltype.Resolve(tl); got != tooltype.Extension {
+		t.Errorf("tooltype.Resolve(mcpTool) = %q, want %q", got, tooltype.Extension)
 	}
 }

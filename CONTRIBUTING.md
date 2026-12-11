@@ -6,6 +6,7 @@ We'd love to accept your patches and contributions to this project.
 -   [Branches](#branches)
     -   [Backporting to `v1`](#backporting-to-v1)
 -   [Multi-Module Development](#multi-module-development)
+-   [Experimental features](#experimental-features)
 -   [Before you begin](#before-you-begin)
     -   [Sign our Contributor License Agreement](#sign-our-contributor-license-agreement)
     -   [Review our community guidelines](#review-our-community-guidelines)
@@ -13,6 +14,7 @@ We'd love to accept your patches and contributions to this project.
 -   [Contribution workflow](#contribution-workflow)
     -   [Finding Issues to Work On](#finding-issues-to-work-on)
     -   [Requirement for PRs](#requirement-for-prs)
+    -   [Pull request description](#pull-request-description)
     -   [Checks to run before you open a PR](#checks-to-run-before-you-open-a-pr)
     -   [Large or Complex Changes](#large-or-complex-changes)
     -   [Testing Requirements](#testing-requirements)
@@ -95,9 +97,13 @@ A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
 parsed out of a title — or while a backport pull request for it is open. Close
 that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A branch
-left behind by a run that died does not suppress anything: the next run replays
-it.
+queued again, which is how you regenerate a backport that went stale. A
+`backport/v1/pr-<n>` branch with no open pull request — its pull request was
+closed, a run died before opening one, or someone finishing a conflict by hand
+has not opened it yet — is skipped with a warning rather than failing the run.
+Open its pull request if the branch holds a finished backport, delete the
+branch to have the PR replayed, or drop `v1-needed` from the original if it
+does not need a backport after all.
 
 Backport PRs get the usual CI, because `go.yml` runs on every pull request
 whatever its base branch, and `apidiff.yml` lists `v1` among the base branches
@@ -158,6 +164,45 @@ leaves the PR queued so a later `v1` change can still let it land on its own.
 - **Version Coupling**: Each submodule's `go.mod` will specify the minimum version of `google.golang.org/adk/v2` it depends on. Submodules can be released independently of the core module and each other.
 - **go.work Impact**: `go.work` is for local development only and does not affect how modules are versioned, tagged, or fetched by consumers.
 
+## Experimental features
+
+A feature whose API or behavior is not settled yet lives under `exp/`, in a
+package of its own, such as `exp/appinfo`. Anything there may change or be
+removed in a later version without notice, and [`exp/doc.go`](exp/doc.go) tells
+users so.
+
+Use `exp/` when a feature has to ship before its design is final: it serves an
+outside contract that is still being agreed, or its API needs real use before
+anyone can commit to it. A feature ready for the compatibility promise goes
+straight into the stable packages, and a helper only ADK itself uses goes in
+`internal/`.
+
+A package under `exp/`:
+
+-   **Is part of the root module.** `exp/<feature>` is a package of
+    `google.golang.org/adk/v2`, not a separate module. It is released with
+    everything else and can use the module's `internal/` packages.
+-   **Adds what it needs elsewhere as stable API.** An accessor the feature
+    needs in a stable package is ordinary API there, under the normal
+    compatibility rules, and it stays when the experiment goes. Add only what is
+    useful on its own.
+-   **Has no `Experimental` or `X` in its names.** The import path already says
+    it. Name things as they will be named once stable, so that graduating is a
+    move rather than a rename.
+-   **Is listed in `exp/doc.go`**, and its own package doc says it is
+    experimental.
+
+`apidiff` checks `exp/` like every other package, so an incompatible change
+there still fails it. Label the PR `breaking-change`: under `exp/` the break is
+allowed, and the label records it rather than asking for an exception. Title it
+`feat(exp): …` or `fix(exp): …` so it reaches the release notes, which are how
+users of the feature find out. Do not mark it with `!` or a `BREAKING CHANGE:`
+footer, because release-please reads either as a new major version.
+
+A feature that proves itself moves out of `exp/` into the stable packages, and
+the compatibility rules apply to it from then on. One that does not may be
+removed.
+
 ## Before you begin
 
 ### Sign our Contributor License Agreement
@@ -206,15 +251,26 @@ information on using pull requests.
 -   All PRs, other than small documentation or typo fixes, must have an Issue
     associated. If a relevant issue doesn't exist, please create one first, then
     reference it from the PR description with `Closes: #<number>` or
-    `Related: #<number>`. Describe the problem and the solution in the PR
-    description as well, following the structure of our issue templates.
+    `Related: #<number>`. Fill in the pull request template as described under
+    [Pull request description](#pull-request-description). For
+    the release notes to link the issue a PR fixes, the merged commit message
+    must also end with a line such as `Fixes #<number>`. On a single-commit PR,
+    end your commit message with it. On a PR with several commits, the
+    maintainer who merges moves it to the end of the squash message.
 -   Small, focused PRs. Keep changes minimal—one concern per PR.
+-   Library code must not write diagnostics to stdout, stderr, the standard
+    `log` package's logger or `slog`'s default logger, and `golangci-lint`
+    rejects it. See
+    [Logging and error messages](AGENTS.md#logging-and-error-messages) in
+    `AGENTS.md` for the levels to use and what to do instead.
 -   Use [Conventional Commits](https://www.conventionalcommits.org/) — `feat:`,
     `fix:`, `docs:` and so on, optionally scoped as `fix(runner):` — in the PR
     title, and in the commit subject too on a single-commit PR, where that is
     what lands instead. Release tooling reads the landed subject to pick the
     next version and build the release notes, and silently skips anything with
-    no recognized type.
+    no recognized type. The `Require conventional subject` check flags a title
+    or subject that release tooling would skip. It accepts the types listed in
+    `.github/release-please-config.json`, plus `revert`.
 -   If the change alters behavior for anyone already on the current release, say
     so in the description: what differs, and who is affected. This includes bug
     fixes, since a fix that alters an observable result is still a behavior
@@ -225,6 +281,50 @@ information on using pull requests.
     will test. This will save time for PR review. See `Testing Requirements`
     section for more details.
 
+### Pull request description
+
+Write the pull request description for a reviewer who knows ADK but has not
+seen this part of the code. Put plain words first, and introduce Go type,
+function, and file names in Solution, Behavior change, Testing Plan, and
+Additional context, where a reviewer looks for them.
+
+-   **Usage example:** While Problem explains the general gap, Usage example
+    tells one concrete user scenario as a short story in plain words (no code):
+    who is building what, what they do, what happens today, and what changes
+    with this PR.
+-   **Is it core?:** Answer yes when the change reaches every user of a main
+    ADK flow — such as agent execution, the runner loop, sessions, or the
+    default Gemini model backend — without opting in. Answer no when it only
+    touches an optional package, tool, plugin, or opt-in setting.
+-   **Breaks code at compile time?:** Answer yes if Go code that builds on the
+    current release could stop building after this change (for example, changing
+    a signature, removing an exported symbol, or adding a method on an embedded
+    type that can trigger an ambiguous selector). State what stops building and
+    why.
+-   **Changes behavior at runtime?:** Answer yes if existing code still builds
+    but can produce different results, errors, or side effects, and point to
+    Behavior change. Bug fixes that alter an observable result count as yes.
+-   **Depends on what?:** Name any other ADK components, features, or unmerged
+    pull requests this change relies on so reviewers can see what must already
+    be in place and what it touches. Write "Nothing" if it stands on its own.
+-   **Prompt:** If you used a coding agent, paste the initial prompt you wrote
+    for it inside a fenced `text` code block (using a fence longer than any
+    backtick fence inside the prompt, and with any secrets or private data
+    removed) so reviewers can see the original intent without triggering
+    GitHub mentions or auto-links. Delete this section if you did not use a
+    coding agent or do not have the prompt.
+-   **Behavior change:** For each change, state what an existing user sees
+    today, what they see after upgrading, and the test that shows it. Write
+    "Nothing" with one sentence on why if existing users see no difference.
+-   **With your source change reverted and your tests kept, which test fails?:**
+    Name the test and what it reports. For a new feature, a test that fails to
+    compile without the new API is valid. For a behavior-preserving refactor,
+    state that existing tests stay green.
+-   **Other places with the same problem:** Under Additional context, list
+    other places in the codebase that share the same bug or pattern and say
+    whether this PR fixes them. Write "None" and state what you searched for
+    when no other instances exist, or "N/A" for standalone new features.
+
 ### Checks to run before you open a PR
 
 Run the same checks CI runs, in every module. The repository is multi-module, so
@@ -234,7 +334,7 @@ First install the `golangci-lint` version CI pins. A newer release reports
 findings CI does not, which reads as a failure you did not cause:
 
 ```bash
-go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.3.1
+go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 ```
 
 Then set up the Go workspace and run every module:

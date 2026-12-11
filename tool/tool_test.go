@@ -25,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/memory"
@@ -165,11 +166,15 @@ func (c *testContext) FunctionCallID() string { return "test-function-call-id" }
 func (c *testContext) SearchMemory(context.Context, string) (*memory.SearchResponse, error) {
 	return nil, nil
 }
-func (c *testContext) AgentName() string                                       { return "test-agent" }
-func (c *testContext) InvocationID() string                                    { return "test-invocation-id" }
-func (c *testContext) AppName() string                                         { return "test-app" }
-func (c *testContext) Branch() string                                          { return "test-branch" }
-func (c *testContext) SessionID() string                                       { return "test-session-id" }
+
+func (c *testContext) AgentName() string { return "test-agent" }
+
+func (c *testContext) InvocationID() string { return "test-invocation-id" }
+func (c *testContext) AppName() string      { return "test-app" }
+func (c *testContext) Branch() string       { return "test-branch" }
+
+func (c *testContext) SessionID() string { return "test-session-id" }
+
 func (c *testContext) UserID() string                                          { return "test-user-id" }
 func (m *testContext) WithContext(ctx context.Context) agent.InvocationContext { return m }
 
@@ -728,6 +733,68 @@ func TestWithConfirmation_StreamingProcessRequest_Packing(t *testing.T) {
 			}
 			if !ctx.requestConfirmationCalled {
 				t.Errorf("requestConfirmationCalled = false, want true")
+			}
+		})
+	}
+}
+
+type typedStreamingTool struct {
+	*dualTool
+	typ tooltype.Type
+}
+
+func (t *typedStreamingTool) GenAIToolType() tooltype.Type {
+	return t.typ
+}
+
+func TestConfirmationWrappersPreserveGenAIToolType(t *testing.T) {
+	type args struct{}
+	fnTool, err := functiontool.New(functiontool.Config{Name: "fn", Description: "fn"}, func(agent.Context, args) (string, error) {
+		return "ok", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamTool, err := functiontool.NewStreaming(functiontool.Config{Name: "stream_fn", Description: "stream"}, func(agent.Context, args) iter.Seq2[string, error] {
+		return func(func(string, error) bool) {}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subAgent, err := agent.New(agent.Config{Name: "sub_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		tool tool.Tool
+		want tooltype.Type
+	}{
+		{name: "functiontool", tool: fnTool, want: tooltype.Function},
+		{name: "datastore", tool: loadartifactstool.New(), want: tooltype.Datastore},
+		{name: "non-reporting agenttool", tool: agenttool.New(subAgent, nil), want: ""},
+		{name: "streaming functiontool", tool: streamTool, want: tooltype.Function},
+		{name: "streaming extension", tool: &typedStreamingTool{dualTool: &dualTool{}, typ: tooltype.Extension}, want: tooltype.Extension},
+		{name: "streaming non-reporting", tool: &dualTool{}, want: ""},
+	}
+	tools := make([]tool.Tool, len(cases))
+	for i, tc := range cases {
+		tools[i] = tc.tool
+	}
+
+	wrapped := tool.WithConfirmation(&testToolset{tools: tools}, true, nil)
+	gotTools, err := wrapped.Tools(&testContext{Context: t.Context()})
+	if err != nil {
+		t.Fatalf("Tools() error = %v", err)
+	}
+	if len(gotTools) != len(cases) {
+		t.Fatalf("len(Tools()) = %d, want %d", len(gotTools), len(cases))
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tooltype.Resolve(gotTools[i]); got != tc.want {
+				t.Errorf("tooltype.Resolve(%q) = %q, want %q", gotTools[i].Name(), got, tc.want)
 			}
 		})
 	}

@@ -15,6 +15,8 @@
 package remoteagent
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -31,6 +33,7 @@ import (
 )
 
 func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	type updateFlags struct {
 		append    bool
 		lastChunk bool
@@ -65,6 +68,17 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 			e.Content = genai.NewContentFromParts(parts, genai.RoleModel)
 		}
 		return e
+	}
+	newThoughtUpdate := func(text string) *a2a.TaskArtifactUpdateEvent {
+		p := a2a.NewTextPart(text)
+		p.SetMeta(adka2a.ToA2AMetaKey("thought"), true)
+		return a2a.NewArtifactUpdateEvent(task, "a1", p)
+	}
+	newPartialThoughtEvent := func(text string) *session.Event {
+		return &session.Event{LLMResponse: model.LLMResponse{
+			Partial: true,
+			Content: &genai.Content{Parts: []*genai.Part{{Thought: true, Text: text}}, Role: genai.RoleModel},
+		}}
 	}
 	withADKPartial := func(event *a2a.TaskArtifactUpdateEvent, partial bool) *a2a.TaskArtifactUpdateEvent {
 		event.Metadata = map[string]any{adka2a.ToA2AMetaKey("partial"): partial}
@@ -288,11 +302,137 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 				newCompletedEvent(),
 			},
 		},
+		{
+			name: "thought and text each streamed in several chunks",
+			events: []a2a.Event{
+				newThoughtUpdate("think"),
+				newThoughtUpdate("ing"),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialThoughtEvent("think"),
+				newPartialThoughtEvent("ing"),
+				newPartialEvent("Hel"),
+				newPartialEvent("lo"),
+				newEvent(
+					&genai.Part{Thought: true, Text: "thinking"},
+					&genai.Part{Text: "Hello"},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "text streamed in several chunks around inline bytes",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", &a2a.Part{Content: a2a.Raw("png"), MediaType: "image/png"}),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hel"),
+				{LLMResponse: model.LLMResponse{
+					Partial: true,
+					Content: genai.NewContentFromParts([]*genai.Part{{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}}}, genai.RoleModel),
+				}},
+				newPartialEvent("lo"),
+				newEvent(
+					&genai.Part{Text: "Hel"},
+					&genai.Part{InlineData: &genai.Blob{Data: []byte("png"), MIMEType: "image/png"}},
+					&genai.Part{Text: "lo"},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "text streamed in several chunks around a file part",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hel")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("lo")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewFileURLPart("gs://bucket/chart.png", "image/png")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("wor")),
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("ld")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hel"),
+				newPartialEvent("lo"),
+				// The default file URI policy turns the file part into text,
+				// which aggregates with the text around it.
+				newPartialEvent(`[File reference not loaded: name="", mime="image/png"]`),
+				newPartialEvent("wor"),
+				newPartialEvent("ld"),
+				newEvent(
+					&genai.Part{Text: `Hello[File reference not loaded: name="", mime="image/png"]world`},
+				),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "long-running calls streamed in chunks of a task waiting for input stay long-running",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c2")),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c2")}, LongRunningToolIDs: []string{"c2"}},
+				{LLMResponse: model.LLMResponse{Content: callContent("c1", "c2")}, LongRunningToolIDs: []string{"c1", "c2"}},
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "long-running calls streamed in chunks of a completed task await no answer",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				newEvent(callContent("c1").Parts...),
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "long-running calls closed by their last chunk stay long-running",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c1")),
+				func() a2a.Event {
+					ev := a2a.NewArtifactUpdateEvent(task, "a1", newLongRunningCallPart(t, "c2"))
+					ev.Append, ev.LastChunk = true, true
+					return ev
+				}(),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+			},
+			wantEvents: []*session.Event{
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c1")}, LongRunningToolIDs: []string{"c1"}},
+				{LLMResponse: model.LLMResponse{Partial: true, Content: callContent("c2")}, LongRunningToolIDs: []string{"c2"}},
+				{LLMResponse: model.LLMResponse{Content: callContent("c1", "c2")}, LongRunningToolIDs: []string{"c1", "c2"}},
+				newCompletedEvent(),
+			},
+		},
+		{
+			name: "chunks flushed by a final status are not flushed again",
+			events: []a2a.Event{
+				a2a.NewArtifactUpdateEvent(task, "a1", a2a.NewTextPart("Hello")),
+				newFinalStatusUpdate(task, a2a.TaskStateInputRequired),
+				newFinalStatusUpdate(task, a2a.TaskStateCompleted),
+			},
+			wantEvents: []*session.Event{
+				newPartialEvent("Hello"),
+				newEvent(&genai.Part{Text: "Hello"}),
+				newCompletedEvent(),
+				newCompletedEvent(),
+			},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			agnt := utils.Must(agent.New(agent.Config{}))
+			agnt := utils.Must(agent.New(agent.Config{Name: "test"}))
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 				Agent: agnt,
 			})
@@ -301,7 +441,6 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 			var gotEvents []*session.Event
 
 			for _, event := range tc.events {
-
 				adkEvent, err := adka2a.ToSessionEvent(ctx, event)
 				if err != nil {
 					t.Fatalf("ToSessionEvent failed: %v", err)
@@ -325,4 +464,72 @@ func TestA2AAgentRunProcessor_aggregatePartial(t *testing.T) {
 			}
 		})
 	}
+}
+
+// streamedTextEvents returns n partial events of one text part each, the shape
+// a remote agent's streamed reply arrives in.
+func streamedTextEvents(n int) []*session.Event {
+	events := make([]*session.Event, n)
+	for i := range events {
+		events[i] = &session.Event{LLMResponse: model.LLMResponse{
+			Partial: true,
+			Content: genai.NewContentFromText(strings.Repeat("x", 200), genai.RoleModel),
+		}}
+	}
+	return events
+}
+
+func TestA2AAgentRunProcessor_updateAggregationDoesNotRecopyText(t *testing.T) {
+	const chunks = 1000
+	events := streamedTextEvents(chunks)
+	allocs := testing.AllocsPerRun(10, func() {
+		p := newRunProcessor(A2AConfig{}, nil)
+		agg := &artifactAggregation{}
+		for _, ev := range events {
+			p.updateAggregation("a1", agg, ev)
+		}
+	})
+	// Appending through a builder grows its buffer a logarithmic number of
+	// times. Recopying the text on every chunk allocates at least once per
+	// chunk.
+	if allocs >= chunks/10 {
+		t.Errorf("aggregating %d chunks made %.0f allocations, want fewer than %d", chunks, allocs, chunks/10)
+	}
+}
+
+func BenchmarkA2AAgentRunProcessor_updateAggregation(b *testing.B) {
+	for _, chunks := range []int{15, 90, 500} {
+		events := streamedTextEvents(chunks)
+		b.Run(fmt.Sprintf("chunks=%d", chunks), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				p := newRunProcessor(A2AConfig{}, nil)
+				agg := &artifactAggregation{}
+				for _, ev := range events {
+					p.updateAggregation("a1", agg, ev)
+				}
+			}
+		})
+	}
+}
+
+// newLongRunningCallPart returns the A2A part an ADK peer sends for a
+// long-running call with the given ID.
+func newLongRunningCallPart(t *testing.T, id string) *a2a.Part {
+	t.Helper()
+	part := &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}}
+	converted, err := adka2a.ToA2APart(part, []string{id})
+	if err != nil {
+		t.Fatalf("ToA2APart() error = %v", err)
+	}
+	return converted
+}
+
+// callContent returns the model content holding one call per ID.
+func callContent(ids ...string) *genai.Content {
+	content := &genai.Content{Role: genai.RoleModel}
+	for _, id := range ids {
+		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}})
+	}
+	return content
 }

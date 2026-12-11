@@ -170,7 +170,7 @@ func (p *replayPlugin) beforeTool(ctx agent.Context, t tool.Tool, args map[strin
 		if ft, ok := tool.As[toolinternal.FunctionTool](t); ok {
 			_, err := ft.Run(ctx, args)
 			if err != nil {
-				fmt.Println("Error calling tool:", err)
+				fmt.Println("Error calling tool:", err) //nolint:forbidigo // pre-slog call site
 			}
 		}
 	}
