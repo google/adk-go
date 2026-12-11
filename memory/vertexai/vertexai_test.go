@@ -22,6 +22,7 @@ import (
 
 	aiplatform "cloud.google.com/go/aiplatform/apiv1beta1"
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
 	"google.golang.org/api/option"
 	"google.golang.org/genai"
 	"google.golang.org/grpc"
@@ -30,15 +31,23 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"google.golang.org/adk/v2/memory"
+	"google.golang.org/adk/v2/session"
+	vertexaiutil "google.golang.org/adk/v2/util/vertexai"
 )
 
 type fakeMemoryBank struct {
 	aiplatformpb.UnimplementedMemoryBankServiceServer
-	response *aiplatformpb.RetrieveMemoriesResponse
+	response   *aiplatformpb.RetrieveMemoriesResponse
+	lastGenReq *aiplatformpb.GenerateMemoriesRequest
 }
 
 func (f *fakeMemoryBank) RetrieveMemories(context.Context, *aiplatformpb.RetrieveMemoriesRequest) (*aiplatformpb.RetrieveMemoriesResponse, error) {
 	return f.response, nil
+}
+
+func (f *fakeMemoryBank) GenerateMemories(_ context.Context, req *aiplatformpb.GenerateMemoriesRequest) (*longrunningpb.Operation, error) {
+	f.lastGenReq = req
+	return &longrunningpb.Operation{Name: "projects/p/locations/us-central1/operations/1", Done: true}, nil
 }
 
 func TestSearchMemoryEntryMetadata(t *testing.T) {
@@ -101,6 +110,155 @@ func TestSearchMemoryEntryMetadata(t *testing.T) {
 			}
 			if c := entry.Content; c == nil || c.Role != genai.RoleUser || len(c.Parts) != 1 || c.Parts[0] == nil || c.Parts[0].Text != tt.fact {
 				t.Error("Content should contain the retrieved fact in one user-role text part")
+			}
+		})
+	}
+}
+
+func newTestMemoryService(t *testing.T, bank *fakeMemoryBank, stateKey string) memory.Service {
+	t.Helper()
+	listener := bufconn.Listen(1 << 20)
+	server := grpc.NewServer()
+	aiplatformpb.RegisterMemoryBankServiceServer(server, bank)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	client, err := aiplatform.NewMemoryBankClient(t.Context(), option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatalf("aiplatform.NewMemoryBankClient: %v", err)
+	}
+	return &vertexAIService{
+		client: &vertexAIClient{
+			client: client,
+			agentEngineData: &vertexaiutil.AgentEngineData{
+				ProjectID:       "p",
+				Location:        "us-central1",
+				ReasoningEngine: "123",
+			},
+			parent: "projects/p/locations/us-central1/reasoningEngines/123",
+		},
+		stateKeySessionLastUpdateTime: stateKey,
+	}
+}
+
+func TestNilGuards(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NewService nil config returns error", func(t *testing.T) {
+		t.Parallel()
+		if _, err := NewService(t.Context(), nil); err == nil {
+			t.Fatal("NewService(nil) error = nil, want error")
+		}
+	})
+
+	t.Run("AddSessionToMemory nil session returns error", func(t *testing.T) {
+		t.Parallel()
+		svc := newTestMemoryService(t, &fakeMemoryBank{}, "")
+		if err := svc.AddSessionToMemory(t.Context(), nil); err == nil {
+			t.Fatal("AddSessionToMemory(nil) error = nil, want error")
+		}
+	})
+
+	t.Run("SearchMemory nil request returns error", func(t *testing.T) {
+		t.Parallel()
+		svc := newTestMemoryService(t, &fakeMemoryBank{}, "")
+		if _, err := svc.SearchMemory(t.Context(), nil); err == nil {
+			t.Fatal("SearchMemory(nil) error = nil, want error")
+		}
+	})
+
+	t.Run("SearchMemory skips nil retrieved memory entries", func(t *testing.T) {
+		t.Parallel()
+		bank := &fakeMemoryBank{
+			response: &aiplatformpb.RetrieveMemoriesResponse{
+				RetrievedMemories: []*aiplatformpb.RetrieveMemoriesResponse_RetrievedMemory{
+					nil,
+					{Memory: nil},
+					{Memory: &aiplatformpb.Memory{Fact: "valid fact"}},
+				},
+			},
+		}
+		svc := newTestMemoryService(t, bank, "")
+		got, err := svc.SearchMemory(t.Context(), &memory.SearchRequest{AppName: "app", UserID: "user", Query: "q"})
+		if err != nil {
+			t.Fatalf("SearchMemory() error = %v", err)
+		}
+		if len(got.Memories) != 1 || got.Memories[0].Content.Parts[0].Text != "valid fact" {
+			t.Fatalf("SearchMemory() = %+v, want 1 memory with 'valid fact'", got.Memories)
+		}
+	})
+}
+
+func TestAddSessionToMemory_LastUpdateTimeTypes(t *testing.T) {
+	t.Parallel()
+
+	wantTime := time.Date(2026, 3, 4, 5, 6, 7, 123456789, time.UTC)
+	const stateKey = "last_update"
+
+	tests := []struct {
+		name      string
+		val       any
+		wantErr   bool
+		wantStart time.Time
+	}{
+		{
+			name:      "time.Time value",
+			val:       wantTime,
+			wantStart: wantTime,
+		},
+		{
+			name:      "RFC3339Nano string from persisted session state",
+			val:       wantTime.Format(time.RFC3339Nano),
+			wantStart: wantTime,
+		},
+		{
+			name:    "invalid timestamp string returns error",
+			val:     "not-a-timestamp",
+			wantErr: true,
+		},
+		{
+			name:    "unsupported type returns error",
+			val:     12345,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bank := &fakeMemoryBank{}
+			svc := newTestMemoryService(t, bank, stateKey)
+			inMem := session.InMemoryService()
+			created, err := inMem.Create(t.Context(), &session.CreateRequest{
+				AppName: "app",
+				UserID:  "user1",
+				State:   map[string]any{stateKey: tc.val},
+			})
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+
+			err = svc.AddSessionToMemory(t.Context(), created.Session)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("AddSessionToMemory() error = nil, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("AddSessionToMemory() error = %v", err)
+			}
+			gotStart := bank.lastGenReq.GetVertexSessionSource().GetStartTime().AsTime()
+			if !gotStart.Equal(tc.wantStart) {
+				t.Errorf("StartTime = %v, want %v", gotStart, tc.wantStart)
 			}
 		})
 	}
