@@ -832,3 +832,78 @@ func artifactContainsText(tau *legacyA2A.TaskArtifactUpdateEvent, substr string)
 	}
 	return false
 }
+
+func TestCompat_DisallowEscalate(t *testing.T) {
+	tests := []struct {
+		name             string
+		disallowEscalate bool
+		wantEscalate     bool
+	}{
+		{
+			name:             "default allows escalate",
+			disallowEscalate: false,
+			wantEscalate:     true,
+		},
+		{
+			name:             "DisallowEscalate clears escalate",
+			disallowEscalate: true,
+			wantEscalate:     false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := v2a2a.NewMessage(v2a2a.MessageRoleAgent, v2a2a.NewTextPart("done"))
+			msg.Metadata = map[string]any{adka2a.ToA2AMetaKey("escalate"): true}
+			server := httptest.NewServer(a2av0.NewJSONRPCHandler(v2asrv.NewHandler(&mockV2Executor{
+				events: []v2a2a.Event{msg},
+			})))
+			defer server.Close()
+
+			remoteAgent, err := NewA2A(A2AConfig{
+				Name: "legacy-remote",
+				AgentCard: &legacyA2A.AgentCard{
+					URL:                server.URL,
+					PreferredTransport: legacyA2A.TransportProtocolJSONRPC,
+					Capabilities:       legacyA2A.AgentCapabilities{Streaming: true},
+				},
+				DisallowEscalate: tc.disallowEscalate,
+			})
+			if err != nil {
+				t.Fatalf("NewA2A() error = %v", err)
+			}
+
+			sessSvc := session.InMemoryService()
+			sessResp, err := sessSvc.Create(t.Context(), &session.CreateRequest{AppName: t.Name(), UserID: "user"})
+			if err != nil {
+				t.Fatalf("sessSvc.Create() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:        t.Name(),
+				Agent:          remoteAgent,
+				SessionService: sessSvc,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			gotEscalate := false
+			eventCount := 0
+			for ev, err := range r.Run(t.Context(), "user", sessResp.Session.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+				if err != nil {
+					t.Fatalf("runner.Run() error = %v", err)
+				}
+				eventCount++
+				if ev.Actions.Escalate {
+					gotEscalate = true
+				}
+			}
+			if eventCount == 0 {
+				t.Fatal("runner.Run() yielded no events")
+			}
+			if gotEscalate != tc.wantEscalate {
+				t.Errorf("Actions.Escalate = %v, want %v", gotEscalate, tc.wantEscalate)
+			}
+		})
+	}
+}
