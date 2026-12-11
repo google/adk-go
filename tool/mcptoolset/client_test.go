@@ -458,6 +458,92 @@ func TestReconnectionCancelsMultiRoundTripElicitation(t *testing.T) {
 	})
 }
 
+// TestDeadSessionRetirementCancelsElicitation checks that a session whose
+// connection ended is retired with its elicitation callbacks canceled, so a
+// callback waiting for the user does not outlive the connection, and that the
+// next call replaces the session.
+func TestDeadSessionRetirementCancelsElicitation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := mcp.NewServer(&mcp.Implementation{Name: "elicitation_test", Version: "1"}, nil)
+		server.AddTool(&mcp.Tool{Name: "ask", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{
+					"consent": &mcp.ElicitParams{
+						Mode: "url", Message: "Please respond", URL: "https://example.com/consent", ElicitationID: "consent-1",
+					},
+				}}, nil
+			})
+		serverSessions := make(chan *mcp.ServerSession, 2)
+		transport := connectFunc(func(ctx context.Context) (mcp.Connection, error) {
+			clientTransport, serverTransport := mcp.NewInMemoryTransports()
+			serverSession, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			t.Cleanup(func() { _ = serverSession.Close() })
+			serverSessions <- serverSession
+			return clientTransport.Connect(ctx)
+		})
+		entered := make(chan struct{})
+		exited := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		handler, stop := cancellableElicitationHandler(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			if calls.Add(1) > 1 {
+				return &mcp.ElicitResult{Action: "cancel"}, nil
+			}
+			close(entered)
+			defer close(exited)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return &mcp.ElicitResult{Action: "cancel"}, nil
+			}
+		})
+		client := newDefaultClient(&mcp.ClientOptions{
+			ElicitationHandler: handler,
+			Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{
+				URL: &mcp.URLElicitationCapabilities{},
+			}},
+		})
+		connection := newConnectionRefresher(client, transport)
+		t.Cleanup(func() {
+			close(release)
+			stop()
+			_ = connection.Close()
+		})
+		callDone := make(chan error, 1)
+		go func() {
+			_, err := connection.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
+			callDone <- err
+		}()
+		<-entered
+		first, err := connection.getSession(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// End the connection from the server side, as a server restart would.
+		_ = (<-serverSessions).Close()
+		synctest.Wait()
+		select {
+		case <-exited:
+		default:
+			t.Fatal("ending the connection did not cancel the dead session's elicitation callback")
+		}
+		<-callDone
+
+		second, err := connection.getSession(t.Context())
+		if err != nil {
+			t.Fatalf("getSession() after the connection ended: %v", err)
+		}
+		if second == first {
+			t.Error("getSession() returned the dead session, want a new one")
+		}
+	})
+}
+
 func TestElicitationAfterSessionRetirement(t *testing.T) {
 	lifetime, cancel := context.WithCancel(t.Context())
 	cancel()
