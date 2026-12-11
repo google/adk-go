@@ -19,8 +19,11 @@
 // a caller, or by a remote agent the agent talks to, would otherwise let that
 // party have the model read anything the agent can read. A server applies a
 // [Policy] to the file references it accepts from callers: the A2A server in
-// server/adka2a/v2 applies it to the caller's messages. The A2A remote agent
-// in agent/remoteagent/v2 applies one to the replies it receives.
+// server/adka2a/v2 applies it to the caller's messages, the REST server in
+// server/adkrest to the messages and new-session events callers send it, and
+// the Agent Engine server in server/agentengine to the messages of its stream
+// methods. The A2A remote agent in agent/remoteagent/v2 applies one to the
+// replies it receives.
 //
 // A policy checks file references as they arrive. A session stored before a
 // server applied one keeps the file references it already holds, and the
@@ -72,8 +75,9 @@ func init() {
 // the span in the context, if there is one. In a program that imports
 // server/adka2a/v2, as the A2A server and remote agent do, it also logs a
 // warning through the a2a-go log package (the logger attached to the context,
-// or slog's default). Both carry the URI's scheme (gs, http, https, files_api
-// or other) and never the URI itself.
+// or slog's default), except for the checks the REST and Agent Engine servers
+// make, which do not log. Both carry the URI's scheme (gs, http, https,
+// files_api or other) and never the URI itself.
 //
 // A nil *Policy is the default. It denies every URI, unless the
 // ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true" (any
@@ -175,7 +179,11 @@ func AllowAll() *Policy {
 // context after the executor's BeforeExecuteCallback, which carries the
 // a2asrv call context and so the caller. A custom A2APartConverter runs before
 // the callback, so a call to ToGenAIPartWithPolicy inside it passes the
-// request's context without the values the callback adds. allow can read
+// request's context without the values the callback adds. On the REST server,
+// it is the request's context: with an Authenticator it carries the
+// authenticated caller, and without one a caller with an empty UserID. The
+// Agent Engine server sets no caller. So a predicate keyed on the caller must
+// deny when the caller is missing or its UserID is empty. allow can read
 // state the application updates, which lets the allowed set change while the
 // agent runs. allow may be called more than once for the same file, for
 // example when a custom converter calls ToGenAIPartWithPolicy and the

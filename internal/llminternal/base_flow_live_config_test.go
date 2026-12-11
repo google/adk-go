@@ -48,14 +48,12 @@ type namedFakeLiveModel struct {
 
 func (m *namedFakeLiveModel) Name() string { return m.name }
 
-// liveSetupFields runs RunLive for modelName with live, captures the setup
-// frame the client sends to a fake Live server, and returns every
-// realtimeInputConfig, proactivity and enableAffectiveDialog value in it,
-// wherever the backend nests them. If requestModel is set, a request
-// processor writes it to the request's Model before the live config is built.
-func liveSetupFields(t *testing.T, modelName, requestModel string, live *agent.LiveRunConfig) map[string]any {
+// captureLiveSetupFrame starts a fake Live WebSocket server, runs f.RunLive
+// with the specified backend, modelName, optional requestModel rewrite, and
+// live config, and returns the raw JSON setup frame sent by the client.
+func captureLiveSetupFrame(t *testing.T, backend genai.Backend, modelName, requestModel string, live *agent.LiveRunConfig) []byte {
 	t.Helper()
-	setup := make(chan []byte, 1)
+	setupCh := make(chan []byte, 1)
 	var upgrader websocket.Upgrader
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -68,7 +66,7 @@ func liveSetupFields(t *testing.T, modelName, requestModel string, live *agent.L
 			return
 		}
 		select {
-		case setup <- frame:
+		case setupCh <- frame:
 		default:
 		}
 		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
@@ -77,11 +75,28 @@ func liveSetupFields(t *testing.T, modelName, requestModel string, live *agent.L
 		blockUntilClientCloses(conn)
 	}))
 	t.Cleanup(ts.Close)
-	client, err := genai.NewClient(t.Context(), &genai.ClientConfig{
-		Backend:     genai.BackendGeminiAPI,
-		APIKey:      "test-api-key",
-		HTTPOptions: genai.HTTPOptions{BaseURL: strings.Replace(ts.URL, "http", "ws", 1)},
-	})
+
+	wsURL := strings.Replace(ts.URL, "http", "ws", 1)
+	var clientCfg *genai.ClientConfig
+	if backend == genai.BackendVertexAI {
+		clientCfg = &genai.ClientConfig{
+			Backend:    genai.BackendVertexAI,
+			Project:    "test-project",
+			Location:   "us-central1",
+			HTTPClient: &http.Client{},
+			HTTPOptions: genai.HTTPOptions{
+				BaseURL:    wsURL,
+				APIVersion: "v1beta1",
+			},
+		}
+	} else {
+		clientCfg = &genai.ClientConfig{
+			Backend:     genai.BackendGeminiAPI,
+			APIKey:      "test-api-key",
+			HTTPOptions: genai.HTTPOptions{BaseURL: wsURL},
+		}
+	}
+	client, err := genai.NewClient(t.Context(), clientCfg)
 	if err != nil {
 		t.Fatalf("NewClient failed: %v", err)
 	}
@@ -116,12 +131,23 @@ func liveSetupFields(t *testing.T, modelName, requestModel string, live *agent.L
 	}
 	defer func() { _ = sess.Close() }()
 
-	var frame []byte
 	select {
-	case frame = <-setup:
+	case frame := <-setupCh:
+		return frame
 	case <-time.After(10 * time.Second):
 		t.Fatal("no setup frame within 10s")
+		return nil
 	}
+}
+
+// liveSetupFields runs RunLive for modelName with live, captures the setup
+// frame the client sends to a fake Live server, and returns every
+// realtimeInputConfig, proactivity and enableAffectiveDialog value in it,
+// wherever the backend nests them. If requestModel is set, a request
+// processor writes it to the request's Model before the live config is built.
+func liveSetupFields(t *testing.T, modelName, requestModel string, live *agent.LiveRunConfig) map[string]any {
+	t.Helper()
+	frame := captureLiveSetupFrame(t, genai.BackendGeminiAPI, modelName, requestModel, live)
 	var msg any
 	if err := json.Unmarshal(frame, &msg); err != nil {
 		t.Fatalf("setup frame is not JSON: %v\n%s", err, frame)
@@ -162,7 +188,7 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 					SilenceDurationMs:      new(int32(300)),
 				},
 			},
-			EnableAffectiveDialog: true,
+			EnableAffectiveDialog: new(true),
 			Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true)},
 		}
 	}
@@ -244,7 +270,7 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 		{
 			name:  "affective dialog only",
 			model: "gemini-live-2.5-flash-preview",
-			live:  &agent.LiveRunConfig{EnableAffectiveDialog: true},
+			live:  &agent.LiveRunConfig{EnableAffectiveDialog: new(true)},
 			want:  map[string]any{"enableAffectiveDialog": true},
 		},
 		{
@@ -269,6 +295,417 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("setup fields mismatch (-want +got):\n%s", diff)
 			}
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}
+
+// runLiveSetupCapture captures the live setup frame for backend, modelName, and
+// live, returning the flattened optional fields (merging setup.generationConfig
+// into top-level setup keys, excluding model, systemInstruction, and tools).
+func runLiveSetupCapture(t *testing.T, backend genai.Backend, modelName string, live *agent.LiveRunConfig) map[string]any {
+	t.Helper()
+	return flattenSetupFrame(t, captureLiveSetupFrame(t, backend, modelName, "", live))
+}
+
+func flattenSetupFrame(t *testing.T, frame []byte) map[string]any {
+	t.Helper()
+	var raw map[string]any
+	if err := json.Unmarshal(frame, &raw); err != nil {
+		t.Fatalf("setup frame is not JSON: %v\n%s", err, frame)
+	}
+	setup, ok := raw["setup"].(map[string]any)
+	if !ok {
+		t.Fatalf("setup frame missing setup object: %s", frame)
+	}
+	merged := make(map[string]any)
+	if gc, ok := setup["generationConfig"].(map[string]any); ok {
+		maps.Copy(merged, gc)
+	}
+	for k, v := range setup {
+		if k == "model" || k == "generationConfig" || k == "systemInstruction" || k == "tools" {
+			continue
+		}
+		merged[k] = v
+	}
+	return merged
+}
+
+func TestRunLiveAffectiveDialogTriStateAndGemini3xFiltering(t *testing.T) {
+	states := []struct {
+		name    string
+		enable  *bool
+		wantVal any
+		wantSet bool
+	}{
+		{name: "unset_nil", enable: nil, wantSet: false},
+		{name: "explicit_false", enable: new(false), wantVal: false, wantSet: true},
+		{name: "explicit_true", enable: new(true), wantVal: true, wantSet: true},
+	}
+	models := []struct {
+		name      string
+		modelName string
+		filtered  bool
+	}{
+		{name: "gemini_2_5_live", modelName: "gemini-live-2.5-flash-preview", filtered: false},
+		{name: "gemini_3_5_live_translate", modelName: "gemini-3.5-live-translate-preview", filtered: false},
+		{name: "gemini_3_1_flash_live", modelName: "gemini-3.1-flash-live-preview", filtered: true},
+	}
+
+	for _, mc := range models {
+		for _, sc := range states {
+			t.Run(mc.name+"/"+sc.name, func(t *testing.T) {
+				baseline, _ := runLiveStacks()
+				got := runLiveSetupCapture(
+					t,
+					genai.BackendGeminiAPI,
+					mc.modelName,
+					&agent.LiveRunConfig{
+						EnableAffectiveDialog: sc.enable,
+						Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true)},
+					},
+				)
+				want := map[string]any{}
+				if !mc.filtered {
+					want["proactivity"] = map[string]any{"proactiveAudio": true}
+					if sc.wantSet {
+						want["enableAffectiveDialog"] = sc.wantVal
+					}
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("setup fields mismatch (-want +got):\n%s", diff)
+				}
+				assertNoRunLiveLeak(t, baseline)
+			})
+		}
+	}
+}
+
+func TestRunLiveForwardsNewLiveRunConfigFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		backend genai.Backend
+		model   string
+		live    *agent.LiveRunConfig
+		want    map[string]any
+	}{
+		{
+			name:    "zero value leaves all optional fields absent",
+			backend: genai.BackendVertexAI,
+			live:    &agent.LiveRunConfig{},
+			want:    map[string]any{},
+		},
+		{
+			name:    "context window compression with sliding window",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+					TriggerTokens: new(int64(1000)),
+					SlidingWindow: &genai.SlidingWindow{TargetTokens: new(int64(500))},
+				},
+			},
+			want: map[string]any{
+				"contextWindowCompression": map[string]any{
+					"triggerTokens": "1000",
+					"slidingWindow": map[string]any{"targetTokens": "500"},
+				},
+			},
+		},
+		{
+			name:    "context window compression with nil sliding window",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+					TriggerTokens: new(int64(2048)),
+				},
+			},
+			want: map[string]any{
+				"contextWindowCompression": map[string]any{
+					"triggerTokens": "2048",
+				},
+			},
+		},
+		{
+			name:    "avatar config with prebuilt avatar name",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				ResponseModalities: []genai.Modality{genai.ModalityVideo},
+				AvatarConfig:       &genai.AvatarConfig{AvatarName: "Kai"},
+			},
+			want: map[string]any{
+				"responseModalities": []any{"VIDEO"},
+				"avatarConfig":       map[string]any{"avatarName": "Kai"},
+			},
+		},
+		{
+			name:    "avatar config with customized avatar bytes",
+			backend: genai.BackendVertexAI,
+			live: &agent.LiveRunConfig{
+				AvatarConfig: &genai.AvatarConfig{
+					CustomizedAvatar: &genai.CustomizedAvatar{
+						ImageMIMEType: "image/png",
+						ImageData:     []byte{1, 2, 3},
+					},
+					AudioBitrateBps: new(int32(64000)),
+				},
+			},
+			want: map[string]any{
+				"avatarConfig": map[string]any{
+					"customizedAvatar": map[string]any{
+						"imageMimeType": "image/png",
+						"imageData":     "AQID",
+					},
+					"audioBitrateBps": float64(64000),
+				},
+			},
+		},
+		{
+			name:    "translation config with echo true",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "pl",
+					EchoTargetLanguage: new(true),
+				},
+			},
+			want: map[string]any{
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "pl",
+					"echoTargetLanguage": true,
+				},
+			},
+		},
+		{
+			name:    "translation config with explicit echo false",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "de",
+					EchoTargetLanguage: new(false),
+				},
+			},
+			want: map[string]any{
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "de",
+					"echoTargetLanguage": false,
+				},
+			},
+		},
+		{
+			name:    "translation config with nil echo omits echoTargetLanguage",
+			backend: genai.BackendGeminiAPI,
+			live: &agent.LiveRunConfig{
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "de",
+				},
+			},
+			want: map[string]any{
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "de",
+				},
+			},
+		},
+		{
+			name:    "gemini 3.1 flash live preserves compression, avatar, and translation",
+			backend: genai.BackendGeminiAPI,
+			model:   "gemini-3.1-flash-live-preview",
+			live: &agent.LiveRunConfig{
+				EnableAffectiveDialog: new(false),
+				ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+					TriggerTokens: new(int64(4096)),
+				},
+				AvatarConfig: &genai.AvatarConfig{AvatarName: "Kai"},
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "es",
+					EchoTargetLanguage: new(true),
+				},
+			},
+			want: map[string]any{
+				"contextWindowCompression": map[string]any{"triggerTokens": "4096"},
+				"avatarConfig":             map[string]any{"avatarName": "Kai"},
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "es",
+					"echoTargetLanguage": true,
+				},
+			},
+		},
+		{
+			name:    "gemini 3.5 live translate preserves translation config",
+			backend: genai.BackendGeminiAPI,
+			model:   "gemini-3.5-live-translate-preview",
+			live: &agent.LiveRunConfig{
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "fr",
+					EchoTargetLanguage: new(false),
+				},
+			},
+			want: map[string]any{
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "fr",
+					"echoTargetLanguage": false,
+				},
+			},
+		},
+		{
+			name:    "vertex AI forwards compression, translation, and explicit affective dialog false",
+			backend: genai.BackendVertexAI,
+			live: &agent.LiveRunConfig{
+				EnableAffectiveDialog: new(false),
+				ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+					TriggerTokens: new(int64(1000)),
+					SlidingWindow: &genai.SlidingWindow{TargetTokens: new(int64(500))},
+				},
+				TranslationConfig: &genai.TranslationConfig{
+					TargetLanguageCode: "pl",
+					EchoTargetLanguage: new(true),
+				},
+			},
+			want: map[string]any{
+				"enableAffectiveDialog": false,
+				"contextWindowCompression": map[string]any{
+					"triggerTokens": "1000",
+					"slidingWindow": map[string]any{"targetTokens": "500"},
+				},
+				"translationConfig": map[string]any{
+					"targetLanguageCode": "pl",
+					"echoTargetLanguage": true,
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+			modelName := tc.model
+			if modelName == "" {
+				modelName = "gemini-live-2.5-flash-preview"
+			}
+			got := runLiveSetupCapture(t, tc.backend, modelName, tc.live)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("setup fields mismatch (-want +got):\n%s", diff)
+			}
+			assertNoRunLiveLeak(t, baseline)
+		})
+	}
+}
+
+func TestRunLiveSnapshotsEnableAffectiveDialogBeforeReturn(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(enabled *bool, live *agent.LiveRunConfig)
+	}{
+		{
+			name: "caller mutates pointed-to bool after RunLive returns",
+			mutate: func(enabled *bool, _ *agent.LiveRunConfig) {
+				*enabled = false
+			},
+		},
+		{
+			name: "caller clears EnableAffectiveDialog field after RunLive returns",
+			mutate: func(_ *bool, live *agent.LiveRunConfig) {
+				live.EnableAffectiveDialog = nil
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline, _ := runLiveStacks()
+
+			setupCh := make(chan []byte, 1)
+			var upgrader websocket.Upgrader
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				_, frame, err := conn.ReadMessage()
+				if err != nil {
+					return
+				}
+				select {
+				case setupCh <- frame:
+				default:
+				}
+				if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
+					return
+				}
+				blockUntilClientCloses(conn)
+			}))
+			t.Cleanup(ts.Close)
+
+			wsURL := strings.Replace(ts.URL, "http", "ws", 1)
+			client, err := genai.NewClient(t.Context(), &genai.ClientConfig{
+				Backend:     genai.BackendGeminiAPI,
+				APIKey:      "test-api-key",
+				HTTPOptions: genai.HTTPOptions{BaseURL: wsURL},
+			})
+			if err != nil {
+				t.Fatalf("NewClient failed: %v", err)
+			}
+
+			testAgent, err := agent.New(agent.Config{Name: "test-live-agent"})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+
+			enabled := true
+			live := &agent.LiveRunConfig{EnableAffectiveDialog: &enabled}
+
+			releasePreprocess := make(chan struct{})
+			f := &Flow{
+				Model: &namedFakeLiveModel{fakeLiveModel: fakeLiveModel{client: client}, name: "gemini-live-2.5-flash-preview"},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+					liveConfigProcessor,
+					func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							<-releasePreprocess
+						}
+					},
+				},
+			}
+
+			baseCtx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx := icontext.NewInvocationContext(
+				runconfig.ToContext(baseCtx, &runconfig.RunConfig{
+					StreamingMode: runconfig.StreamingModeBidi,
+					Live:          live,
+				}),
+				icontext.InvocationContextParams{Agent: testAgent},
+			)
+
+			sess, _, err := f.RunLive(ctx)
+			if err != nil {
+				close(releasePreprocess)
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			defer func() { _ = sess.Close() }()
+
+			tc.mutate(&enabled, live)
+			close(releasePreprocess)
+
+			var frame []byte
+			select {
+			case frame = <-setupCh:
+			case <-time.After(10 * time.Second):
+				t.Fatal("no setup frame within 10s")
+			}
+
+			var msg any
+			if err := json.Unmarshal(frame, &msg); err != nil {
+				t.Fatalf("setup frame is not JSON: %v\n%s", err, frame)
+			}
+			got := map[string]any{}
+			collectLiveSetupFields(msg, got)
+			want := map[string]any{"enableAffectiveDialog": true}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("setup fields mismatch after caller mutation (-want +got):\n%s", diff)
+			}
+
+			_ = sess.Close()
 			assertNoRunLiveLeak(t, baseline)
 		})
 	}
@@ -365,29 +802,6 @@ func captureLiveSetup(
 	}
 
 	return flattenSetupFrame(t, frame)
-}
-
-func flattenSetupFrame(t *testing.T, frame []byte) map[string]any {
-	t.Helper()
-	var raw map[string]any
-	if err := json.Unmarshal(frame, &raw); err != nil {
-		t.Fatalf("setup frame is not JSON: %v\n%s", err, frame)
-	}
-	setup, ok := raw["setup"].(map[string]any)
-	if !ok {
-		t.Fatalf("setup frame missing setup object: %s", frame)
-	}
-	merged := make(map[string]any)
-	if gc, ok := setup["generationConfig"].(map[string]any); ok {
-		maps.Copy(merged, gc)
-	}
-	for k, v := range setup {
-		if k == "model" || k == "generationConfig" || k == "systemInstruction" || k == "tools" {
-			continue
-		}
-		merged[k] = v
-	}
-	return merged
 }
 
 func TestRunLiveForwardsGenerateContentConfig(t *testing.T) {
@@ -759,7 +1173,7 @@ func TestRunLiveClonesLiveRunConfigSynchronously(t *testing.T) {
 		RealtimeInputConfig: &genai.RealtimeInputConfig{
 			AutomaticActivityDetection: &genai.AutomaticActivityDetection{Disabled: true},
 		},
-		EnableAffectiveDialog: true,
+		EnableAffectiveDialog: new(true),
 		Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true)},
 		SessionResumption:     &genai.SessionResumptionConfig{Handle: "caller-handle"},
 	}
@@ -801,7 +1215,7 @@ func TestRunLiveClonesLiveRunConfigSynchronously(t *testing.T) {
 	live.InputAudioTranscription.LanguageCodes[0] = "mutated"
 	live.OutputAudioTranscription.LanguageCodes[0] = "mutated"
 	live.RealtimeInputConfig.AutomaticActivityDetection.Disabled = false
-	live.EnableAffectiveDialog = false
+	*live.EnableAffectiveDialog = false
 	*live.Proactivity.ProactiveAudio = false
 	live.SessionResumption.Handle = "mutated-handle"
 	close(gate)

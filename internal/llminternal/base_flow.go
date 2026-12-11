@@ -625,6 +625,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			InputAudioTranscription:  live.InputAudioTranscription,
 			OutputAudioTranscription: live.OutputAudioTranscription,
 			RealtimeInputConfig:      live.RealtimeInputConfig,
+			ContextWindowCompression: live.ContextWindowCompression,
+			AvatarConfig:             live.AvatarConfig,
+			TranslationConfig:        live.TranslationConfig,
 			Temperature:              reqConfig.Temperature,
 			TopP:                     reqConfig.TopP,
 			TopK:                     reqConfig.TopK,
@@ -640,9 +643,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
 		// IsGemini3xLive and still gets both.
 		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			if live.EnableAffectiveDialog {
-				liveConnectConfig.EnableAffectiveDialog = new(true)
-			}
+			liveConnectConfig.EnableAffectiveDialog = live.EnableAffectiveDialog
 			liveConnectConfig.Proactivity = live.Proactivity
 		}
 

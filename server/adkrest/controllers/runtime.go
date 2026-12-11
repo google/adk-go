@@ -31,10 +31,12 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -53,6 +55,7 @@ type RuntimeAPIController struct {
 	pluginConfig      runner.PluginConfig
 	autoCreateSession bool
 	authorizer        authz.Authorizer
+	fileURIPolicy     *fileuri.Policy
 
 	checkOrigin func(*http.Request) bool
 
@@ -164,9 +167,19 @@ type RuntimeAPIControllerConfig struct {
 	//
 	// optional; zero or negative means no cap
 	MaxLiveSessions int
+
+	// FileURIPolicy decides which file URIs in the messages of /run, /run_sse
+	// and /run_live reach the model. A denied file part reaches it as a text
+	// placeholder. See [fileuri.Policy].
+	//
+	// optional; nil denies every file URI, unless the ADK_ALLOW_ALL_FILE_URIS
+	// environment variable is "1" or "true"
+	FileURIPolicy *fileuri.Policy
 }
 
-// NewRuntimeAPIController creates the controller for the Runtime API.
+// NewRuntimeAPIController creates the controller for the Runtime API. It sets
+// no file URI policy, so file URIs in messages are denied unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 //
 // Deprecated: use [NewRuntimeAPIControllerWithConfig], which does not have to
 // grow a parameter every time the controller gains a setting. This one is kept
@@ -239,6 +252,7 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 		liveSlots:              liveSlots,
 		eventsCompactionConfig: cfg.Compaction,
 		authorizer:             authorizer,
+		fileURIPolicy:          cfg.FileURIPolicy,
 	}
 }
 
@@ -281,6 +295,9 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	if err != nil {
 		return nil, err
 	}
+	// Last, so a request the session lookup or getRunner refuses never reaches
+	// the policy.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(ctx, &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	var opts []runner.RunOption
 	if runAgentRequest.StateDelta != nil {
@@ -304,6 +321,20 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 		events = append(events, event)
 	}
 	return events, nil
+}
+
+// checkLiveContent applies the file URI policy to a /run_live message. It
+// runs on the connection's reader goroutine, which net/http does not recover,
+// so a panicking policy predicate would otherwise stop the process. ok is
+// false when the check panicked. The panic value is dropped unread, so it
+// cannot reach the close reason the caller sees.
+func (c *RuntimeAPIController) checkLiveContent(ctx context.Context, content *genai.Content) (checked *genai.Content, ok bool) {
+	defer func() {
+		if recover() != nil {
+			checked, ok = nil, false
+		}
+	}()
+	return fileuriinternal.CheckContent(ctx, content, c.fileURIPolicy.CheckPart), true
 }
 
 // RunSSEHandler executes an agent run and streams the resulting events using Server-Sent Events (SSE).
@@ -344,6 +375,9 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 		http.Error(rw, "failed to get runner: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// After the refusals above, and before the flush below, so a predicate
+	// that panics aborts the request before a 200 is committed.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	// Flush as soon as possible so the client doesn't drop connection.
 	// Add the headers after the error handling to avoid wrong content type.
@@ -598,8 +632,14 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	// session returns both.
 	defer context.AfterFunc(peerGone, func() { _ = liveSession.Close() })()
 
+	// checkPanicked is closed by the reader when the file URI check panics,
+	// and readerDone when the reader returns.
+	checkPanicked := make(chan struct{})
+	readerDone := make(chan struct{})
+
 	// Spawning goroutine for reading from the client over WebSocket and pushing it to Runner
 	go func() {
+		defer close(readerDone)
 		defer func() {
 			_ = liveSession.Close()
 		}()
@@ -638,8 +678,15 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 					break
 				}
 
+				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
+				if !ok {
+					// The handler sends the close once this goroutine stops
+					// reading; see below.
+					close(checkPanicked)
+					break
+				}
 				liveReq := agent.LiveRequest{
-					Content: apiReq.Content,
+					Content: content,
 				}
 
 				if apiReq.ActivityStart != nil {
@@ -683,6 +730,18 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 		}
 	}
 
+	select {
+	case <-checkPanicked:
+		// Here rather than on the reader: sendClose writes, which only this
+		// goroutine does, and drains the client's frames, which it may do once
+		// the reader has returned. A fixed reason, so the panic never reaches
+		// the caller.
+		<-readerDone
+		// The loop's last deadline may have passed while the agent was quiet.
+		_ = ws.SetWriteDeadline(time.Now().Add(time.Second))
+		sendClose(websocket.CloseInternalServerErr, "internal error")
+	default:
+	}
 	return nil
 }
 
