@@ -1124,3 +1124,218 @@ func TestInstrumentGenerateContent_FirstChunkFromSpanStart(t *testing.T) {
 		t.Errorf("time_to_first_chunk = %+v, want one point of at least the hour since the span started", p)
 	}
 }
+
+type customSpanErr struct{}
+
+func (customSpanErr) Error() string { return "custom span failure" }
+
+func TestInstrumentAgent_SpanLifecycle(t *testing.T) {
+	t.Run("error, cancel, early stop, and panic handling", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			agentType       agentinternal.Type
+			run             func(context.Context, func(*session.Event, error) bool)
+			stopAfterFirst  bool
+			callerPanics    bool
+			panics          bool
+			wantYieldedErrs []error
+			wantStatus      codes.Code
+			wantDesc        string
+			wantErrType     string
+		}{
+			{
+				name:      "first error wins even if followed by event",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(nil, customSpanErr{}) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				wantYieldedErrs: []error{customSpanErr{}, nil},
+				wantStatus:      codes.Error,
+				wantDesc:        "custom span failure",
+				wantErrType:     "google.golang.org/adk/v2/internal/telemetry.customSpanErr",
+			},
+			{
+				name:      "cancel followed by real error records real error and relays both",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(nil, context.Canceled) {
+						yield(nil, customSpanErr{})
+					}
+				},
+				wantYieldedErrs: []error{context.Canceled, customSpanErr{}},
+				wantStatus:      codes.Error,
+				wantDesc:        "custom span failure",
+				wantErrType:     "google.golang.org/adk/v2/internal/telemetry.customSpanErr",
+			},
+			{
+				name:      "cancel alone leaves span unset and relays cancellation",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					yield(nil, fmt.Errorf("aborted: %w", context.Canceled))
+				},
+				wantYieldedErrs: []error{context.Canceled},
+				wantStatus:      codes.Unset,
+			},
+			{
+				name:      "early consumer break is not an error",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(&session.Event{}, nil) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				stopAfterFirst:  true,
+				wantYieldedErrs: []error{nil},
+				wantStatus:      codes.Unset,
+			},
+			{
+				name:      "agent panic records agent panic sentinel",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(context.Context, func(*session.Event, error) bool) {
+					panic("agent exploded")
+				},
+				panics:      true,
+				wantStatus:  codes.Error,
+				wantDesc:    errAgentPanicked.Error(),
+				wantErrType: "*errors.errorString",
+			},
+			{
+				name:      "workflow panic records workflow panic sentinel",
+				agentType: agentinternal.TypeWorkflowAgent,
+				run: func(context.Context, func(*session.Event, error) bool) {
+					panic("workflow exploded")
+				},
+				panics:      true,
+				wantStatus:  codes.Error,
+				wantDesc:    errWorkflowPanicked.Error(),
+				wantErrType: "*errors.errorString",
+			},
+			{
+				name:      "caller panic leaves span unset and propagates",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(&session.Event{}, nil) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				callerPanics:    true,
+				panics:          true,
+				wantYieldedErrs: []error{nil},
+				wantStatus:      codes.Unset,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+				exporter := setupTestTracer(t)
+
+				a := &fakeAgent{State: agentinternal.State{AgentType: tc.agentType}, name: "worker"}
+				ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+				var recovered any
+				var gotYielded []error
+				func() {
+					defer func() { recovered = recover() }()
+					for _, err := range InstrumentAgent(t.Context(), ictx, a, tc.run) {
+						gotYielded = append(gotYielded, err)
+						if tc.callerPanics {
+							panic("caller exploded")
+						}
+						if tc.stopAfterFirst {
+							break
+						}
+					}
+				}()
+				if (recovered != nil) != tc.panics {
+					t.Fatalf("panicked = %v, want %v", recovered != nil, tc.panics)
+				}
+				if len(gotYielded) != len(tc.wantYieldedErrs) {
+					t.Fatalf("yielded %d items (%v), want %d", len(gotYielded), gotYielded, len(tc.wantYieldedErrs))
+				}
+				for i, wantErr := range tc.wantYieldedErrs {
+					if !errors.Is(gotYielded[i], wantErr) {
+						t.Errorf("yielded[%d] = %v, want errors.Is(_, %v)", i, gotYielded[i], wantErr)
+					}
+				}
+
+				spans := exporter.GetSpans()
+				if len(spans) != 1 {
+					t.Fatalf("got %d spans, want 1", len(spans))
+				}
+				if spans[0].Status.Code != tc.wantStatus {
+					t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, tc.wantStatus)
+				}
+				if spans[0].Status.Description != tc.wantDesc {
+					t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, tc.wantDesc)
+				}
+				if gotErrType := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; gotErrType != tc.wantErrType {
+					t.Errorf("error.type = %q, want %q", gotErrType, tc.wantErrType)
+				}
+			})
+		}
+	})
+
+	t.Run("SetAgentRequestModel scopes to active agent and respects schema", func(t *testing.T) {
+		SetAgentRequestModel(t.Context(), "ignored")
+
+		t.Run("nested agents and workflows keep distinct models", func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+			exporter := setupTestTracer(t)
+
+			parent := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "parent"}
+			child := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "child"}
+			wf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "nested_wf"}
+			ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+
+			for _, err := range InstrumentAgent(t.Context(), ictx, parent, func(ctx context.Context, _ func(*session.Event, error) bool) {
+				SetAgentRequestModel(ctx, "parent-model")
+				SetAgentRequestModel(ctx, "")
+				for _, err := range InstrumentAgent(ctx, ictx, child, func(childCtx context.Context, _ func(*session.Event, error) bool) {
+					SetAgentRequestModel(childCtx, "child-model")
+				}) {
+					if err != nil {
+						t.Fatalf("child error: %v", err)
+					}
+				}
+				for _, err := range InstrumentAgent(ctx, ictx, wf, func(wfCtx context.Context, _ func(*session.Event, error) bool) {
+					// Workflow clears enclosing agent scope, so this must not overwrite parent.
+					SetAgentRequestModel(wfCtx, "wf-ignored-model")
+				}) {
+					if err != nil {
+						t.Fatalf("workflow error: %v", err)
+					}
+				}
+			}) {
+				if err != nil {
+					t.Fatalf("parent error: %v", err)
+				}
+			}
+
+			got := map[string]string{}
+			for _, sp := range exporter.GetSpans() {
+				got[sp.Name] = attributesToMap(sp.Attributes)[semconv.GenAIRequestModelKey]
+			}
+			if got["invoke_agent parent"] != "parent-model" || got["invoke_agent child"] != "child-model" || got["invoke_workflow nested_wf"] != "" {
+				t.Errorf("span gen_ai.request.model = %v, want parent=parent-model child=child-model nested_wf=\"\"", got)
+			}
+		})
+
+		t.Run("legacy schema omits span attribute", func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_36"})
+			exporter := setupTestTracer(t)
+
+			a := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "legacy"}
+			ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+			for _, err := range InstrumentAgent(t.Context(), ictx, a, func(ctx context.Context, _ func(*session.Event, error) bool) {
+				SetAgentRequestModel(ctx, "gemini-2.5-flash")
+			}) {
+				if err != nil {
+					t.Fatalf("InstrumentAgent error: %v", err)
+				}
+			}
+			if _, ok := attributesToMap(exporter.GetSpans()[0].Attributes)[semconv.GenAIRequestModelKey]; ok {
+				t.Errorf("legacy invoke_agent span unexpectedly set gen_ai.request.model")
+			}
+		})
+	})
+}

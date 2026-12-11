@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"iter"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -476,5 +477,78 @@ func TestAgentCallbacks_ArtifactOnlyDeltaEmitsEvent(t *testing.T) {
 				t.Errorf("agent Run called %d times, want 1", custom.callCounter)
 			}
 		})
+	}
+}
+
+// TestAgentRun_BeforeAgentCallbackStackShape pins the stack contract relied on
+// by plugin/agentanalytics's attemptSiteOfTrace: (*agent).Run appears once on
+// the stack with runBeforeAgentCallbacks directly above it and at most one
+// internal/telemetry wrapper frame below it.
+func TestAgentRun_BeforeAgentCallbackStackShape(t *testing.T) {
+	t.Parallel()
+	var stackTrace string
+	testAgent, err := New(Config{
+		Name: "stack_check",
+		BeforeAgentCallbacks: []BeforeAgentCallback{
+			func(Context) (*genai.Content, error) {
+				buf := make([]byte, 8<<10)
+				n := runtime.Stack(buf, false)
+				stackTrace = string(buf[:n])
+				return nil, nil
+			},
+		},
+		Run: func(InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(func(*session.Event, error) bool) {}
+		},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	ctx := &invocationContext{
+		Context: t.Context(),
+		agent:   testAgent,
+		session: &mockSession{sessionID: "test-session"},
+	}
+	for _, err := range testAgent.Run(ctx) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	}
+
+	var frames []string
+	_, body, _ := strings.Cut(stackTrace, "\n")
+	for line := range strings.SplitSeq(body, "\n") {
+		if line == "" || line[0] == '\t' || strings.HasPrefix(line, "created by ") {
+			continue
+		}
+		if paren := strings.LastIndexByte(line, '('); paren > 0 {
+			frames = append(frames, line[:paren])
+		}
+	}
+
+	const (
+		agentRunPrefix  = "google.golang.org/adk/v2/agent.(*agent).Run"
+		beforeCallbacks = "google.golang.org/adk/v2/agent.runBeforeAgentCallbacks"
+		telemetryPrefix = "google.golang.org/adk/v2/internal/telemetry."
+	)
+	var runIndices []int
+	telemetryFrames := 0
+	for i, name := range frames {
+		if rest, ok := strings.CutPrefix(name, agentRunPrefix); ok && (rest == "" || rest[0] == '.' || rest[0] == '-') {
+			runIndices = append(runIndices, i)
+		}
+		if strings.HasPrefix(name, telemetryPrefix) {
+			telemetryFrames++
+		}
+	}
+	if len(runIndices) != 1 {
+		t.Fatalf("(*agent).Run frames = %d (indices %v), want 1\nstack:\n%s", len(runIndices), runIndices, stackTrace)
+	}
+	runIdx := runIndices[0]
+	if runIdx == 0 || frames[runIdx-1] != beforeCallbacks {
+		t.Fatalf("frame above (*agent).Run = %q, want %q\nstack:\n%s", frames[max(0, runIdx-1)], beforeCallbacks, stackTrace)
+	}
+	if telemetryFrames > 1 {
+		t.Fatalf("internal/telemetry frames = %d, want <= 1\nstack:\n%s", telemetryFrames, stackTrace)
 	}
 }

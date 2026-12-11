@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"iter"
 
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/artifact"
@@ -172,16 +171,7 @@ func (a *agent) SubAgents() []Agent {
 }
 
 func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
-	return func(yield func(*session.Event, error) bool) {
-		spanCtx, span := telemetry.StartNodeSpan(ctx, ctx, telemetry.OperationAgent{Agent: a})
-		yield, endSpan := telemetry.WrapYield(span, yield, func(span trace.Span, event *session.Event, err error) {
-			telemetry.TraceAgentResult(span, telemetry.TraceAgentResultParams{
-				ResponseEvent: event,
-				Error:         err,
-			})
-		})
-		defer endSpan()
-
+	return telemetry.InstrumentAgent(ctx, ctx, a, func(spanCtx context.Context, yield func(*session.Event, error) bool) {
 		var aa Agent = a
 		var newCtx context.Context = ctx.WithContext(spanCtx)
 
@@ -240,7 +230,7 @@ func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
 		if event != nil || err != nil {
 			yield(event, err)
 		}
-	}
+	})
 }
 
 func (a *agent) internal() *agent {

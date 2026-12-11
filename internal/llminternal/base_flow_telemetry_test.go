@@ -17,10 +17,12 @@ package llminternal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -35,10 +37,21 @@ import (
 	"golang.org/x/oauth2"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/artifact"
+	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	imemory "google.golang.org/adk/v2/internal/memory"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/toolinternal"
+	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/anthropicmodel"
+	"google.golang.org/adk/v2/platform"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/loadartifactstool"
+	"google.golang.org/adk/v2/tool/loadmemorytool"
 )
 
 type mockModelForTest struct {
@@ -504,5 +517,288 @@ func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
 				t.Errorf("gen_ai.provider.name = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+type testToolCustomErr struct{}
+
+func (testToolCustomErr) Error() string { return "custom tool failure" }
+
+type deferringTool struct{}
+
+func (deferringTool) Name() string        { return "defer_tool" }
+func (deferringTool) Description() string { return "defers" }
+func (deferringTool) IsLongRunning() bool { return false }
+func (deferringTool) DefersResponse() bool {
+	return true
+}
+
+func (deferringTool) Declaration() *genai.FunctionDeclaration {
+	return &genai.FunctionDeclaration{Name: "defer_tool"}
+}
+func (deferringTool) Run(agent.Context, any) (map[string]any, error) { return nil, nil }
+
+var (
+	_ toolinternal.FunctionTool     = deferringTool{}
+	_ toolinternal.ResponseDeferrer = deferringTool{}
+)
+
+func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "false")
+	telemetry.ApplyEnv()
+
+	type emptyArgs struct{}
+	mustFuncTool := func(t *testing.T, name string, fn func(agent.Context, emptyArgs) (string, error)) tool.Tool {
+		t.Helper()
+		tl, err := functiontool.New(functiontool.Config{Name: name, Description: name}, fn)
+		if err != nil {
+			t.Fatalf("functiontool.New(%s): %v", name, err)
+		}
+		return tl
+	}
+
+	tests := []struct {
+		name             string
+		tools            map[string]tool.Tool
+		calls            []*genai.FunctionCall
+		wantSpanCount    int
+		wantToolType     string
+		wantErrorType    string
+		wantSpanCode     codes.Code
+		forbidInSpanText string
+	}{
+		{
+			name: "function tool custom error preserves Go error type",
+			tools: map[string]tool.Tool{
+				"fail": mustFuncTool(t, "fail", func(agent.Context, emptyArgs) (string, error) {
+					return "", testToolCustomErr{}
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "fail"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "google.golang.org/adk/v2/internal/llminternal.testToolCustomErr",
+			wantSpanCode:  codes.Error,
+		},
+		{
+			name: "function tool APIError reports status code",
+			tools: map[string]tool.Tool{
+				"api": mustFuncTool(t, "api", func(agent.Context, emptyArgs) (string, error) {
+					return "", genai.APIError{Code: 429}
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "api"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "429",
+			wantSpanCode:  codes.Error,
+		},
+		{
+			name: "canceled tool is not recorded as error",
+			tools: map[string]tool.Tool{
+				"cancel": mustFuncTool(t, "cancel", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("stopped: %w", context.Canceled)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "cancel"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "",
+			wantSpanCode:  codes.Unset,
+		},
+		{
+			name: "recovered panic records redacted error type without leaking value",
+			tools: map[string]tool.Tool{
+				"boom": mustFuncTool(t, "boom", func(agent.Context, emptyArgs) (string, error) {
+					panic("SECRET_USER_DATA_CANARY")
+				}),
+			},
+			calls:            []*genai.FunctionCall{{ID: "1", Name: "boom"}},
+			wantSpanCount:    1,
+			wantToolType:     "function",
+			wantErrorType:    "*toolinternal.PanicError",
+			wantSpanCode:     codes.Error,
+			forbidInSpanText: "SECRET_USER_DATA_CANARY",
+		},
+		{
+			name:          "missing tool records lookup error",
+			tools:         map[string]tool.Tool{},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "missing"}},
+			wantSpanCount: 1,
+			wantToolType:  "",
+			wantErrorType: "*errors.errorString",
+			wantSpanCode:  codes.Error,
+		},
+		{
+			name: "confirmation required pause is not recorded as error",
+			tools: map[string]tool.Tool{
+				"confirm_tool": mustFuncTool(t, "confirm_tool", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("tool confirm_tool %w", tool.ErrConfirmationRequired)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "",
+			wantSpanCode:  codes.Unset,
+		},
+		{
+			name: "deferred response tool leaves span unset",
+			tools: map[string]tool.Tool{
+				"defer_tool": deferringTool{},
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "defer_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "",
+			wantErrorType: "",
+			wantSpanCode:  codes.Unset,
+		},
+		{
+			name: "datastore tools report datastore tool type",
+			tools: map[string]tool.Tool{
+				"load_memory":    loadmemorytool.New(),
+				"load_artifacts": loadartifactstool.New(),
+			},
+			calls: []*genai.FunctionCall{
+				{ID: "1", Name: "load_memory", Args: map[string]any{"query": "q"}},
+				{ID: "2", Name: "load_artifacts", Args: map[string]any{"artifact_names": []any{}}},
+			},
+			wantSpanCount: 2,
+			wantToolType:  "datastore",
+			wantErrorType: "",
+			wantSpanCode:  codes.Unset,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spanExp := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+
+			ag, err := agent.New(agent.Config{Name: "tool_agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				InvocationID: "inv1",
+				Agent:        ag,
+				Memory:       &imemory.Memory{Service: memory.InMemoryService(), AppName: "app", UserID: "u1", SessionID: "s1"},
+				Artifacts:    &artifactinternal.Artifacts{Service: artifact.InMemoryService(), AppName: "app", UserID: "u1", SessionID: "s1"},
+			})
+			parts := make([]*genai.Part, len(tc.calls))
+			for i, fc := range tc.calls {
+				parts[i] = &genai.Part{FunctionCall: fc}
+			}
+			resp := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}
+
+			_, err = (&Flow{}).handleFunctionCalls(invCtx, tc.tools, resp, nil, nil)
+			if err != nil {
+				t.Fatalf("handleFunctionCalls() error = %v", err)
+			}
+
+			var toolSpans int
+			for _, sp := range spanExp.GetSpans() {
+				if sp.Name == "execute_tool (merged)" {
+					continue
+				}
+				toolSpans++
+				attrs := map[attribute.Key]string{}
+				for _, kv := range sp.Attributes {
+					attrs[kv.Key] = kv.Value.Emit()
+				}
+				if attrs[semconv.GenAIAgentNameKey] != "tool_agent" {
+					t.Errorf("span %q gen_ai.agent.name = %q, want tool_agent", sp.Name, attrs[semconv.GenAIAgentNameKey])
+				}
+				if attrs[semconv.GenAIToolTypeKey] != tc.wantToolType {
+					t.Errorf("span %q gen_ai.tool.type = %q, want %q", sp.Name, attrs[semconv.GenAIToolTypeKey], tc.wantToolType)
+				}
+				if attrs[semconv.ErrorTypeKey] != tc.wantErrorType {
+					t.Errorf("span %q error.type = %q, want %q", sp.Name, attrs[semconv.ErrorTypeKey], tc.wantErrorType)
+				}
+				if sp.Status.Code != tc.wantSpanCode {
+					t.Errorf("span %q status = %v, want %v", sp.Name, sp.Status.Code, tc.wantSpanCode)
+				}
+				if tc.forbidInSpanText != "" {
+					if strings.Contains(sp.Status.Description, tc.forbidInSpanText) {
+						t.Errorf("span status description leaked panic payload: %q", sp.Status.Description)
+					}
+					for _, ev := range sp.Events {
+						for _, kv := range ev.Attributes {
+							if strings.Contains(kv.Value.Emit(), tc.forbidInSpanText) {
+								t.Errorf("span event leaked panic payload in %s", kv.Key)
+							}
+						}
+					}
+				}
+			}
+			if toolSpans != tc.wantSpanCount {
+				t.Errorf("tool span count = %d, want %d", toolSpans, tc.wantSpanCount)
+			}
+		})
+	}
+}
+
+type panickingMetadataTool struct{}
+
+func (panickingMetadataTool) Name() string        { return "panicking_meta" }
+func (panickingMetadataTool) Description() string { panic("SECRET_UNRECOVERED_PANIC") }
+func (panickingMetadataTool) IsLongRunning() bool { return false }
+func (panickingMetadataTool) Declaration() *genai.FunctionDeclaration {
+	return &genai.FunctionDeclaration{Name: "panicking_meta"}
+}
+
+func (panickingMetadataTool) Run(agent.Context, any) (map[string]any, error) {
+	return map[string]any{"ok": true}, nil
+}
+
+func TestHandleFunctionCalls_UnrecoveredPanicRecordsToolSpanError(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.ApplyEnv()
+
+	spanExp := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+
+	ag, err := agent.New(agent.Config{Name: "tool_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncCtx := platform.WithTaskRunner(t.Context(), func(ctx context.Context, tasks []func(context.Context)) {
+		for _, fn := range tasks {
+			fn(ctx)
+		}
+	})
+	invCtx := icontext.NewInvocationContext(syncCtx, icontext.InvocationContextParams{
+		InvocationID: "inv1",
+		Agent:        ag,
+	})
+	resp := &model.LLMResponse{Content: &genai.Content{
+		Role:  genai.RoleModel,
+		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "1", Name: "panicking_meta"}}},
+	}}
+
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		_, _ = (&Flow{}).handleFunctionCalls(invCtx, map[string]tool.Tool{"panicking_meta": panickingMetadataTool{}}, resp, nil, nil)
+	}()
+	if recovered == nil {
+		t.Fatal("expected unrecovered panic from Description()")
+	}
+
+	spans := spanExp.GetSpans()
+	if len(spans) != 1 || spans[0].Status.Code != codes.Error || strings.Contains(spans[0].Status.Description, "SECRET_UNRECOVERED_PANIC") {
+		t.Errorf("unexpected span after unrecovered panic: %+v", spans)
+	}
+	var gotErrType string
+	for _, kv := range spans[0].Attributes {
+		if kv.Key == semconv.ErrorTypeKey {
+			gotErrType = kv.Value.Emit()
+		}
+	}
+	if gotErrType != "*errors.errorString" {
+		t.Errorf("span error.type = %q, want *errors.errorString", gotErrType)
 	}
 }

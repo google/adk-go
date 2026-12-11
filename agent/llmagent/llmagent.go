@@ -30,6 +30,7 @@ import (
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/model"
@@ -532,6 +533,9 @@ type llmAgent struct {
 type agentState = agentinternal.State
 
 func (a *llmAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+	if a.model != nil {
+		telemetry.SetAgentRequestModel(ctx, a.model.Name())
+	}
 	var ag agent.Agent = a
 	ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Agent: &ag})
 
