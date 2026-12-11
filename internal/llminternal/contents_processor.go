@@ -822,12 +822,14 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 	}
 	// seesCalls reports whether the agent sees the calls in event: it is on the
 	// agent's branch, not on a tool sub-branch below it, in its isolation
-	// scope, and not excluded.
+	// scope, and not empty. Confirmation and credential requests count even
+	// though they are left out of the contents, so that their responses hold
+	// the turn open back to the tool call they resume.
 	seesCalls := func(event *session.Event) bool {
 		return eventBelongsToBranch(branch, event) &&
 			!isToolSubBranchEvent(branch, event, agentName, callIDs) &&
 			event.IsolationScope == isolationScope &&
-			!shouldExcludeEvent(event)
+			!isEmptyEvent(event)
 	}
 	// The IDs of the calls the agent sees, an empty one included. Full-history
 	// mode pairs a result and a call that both lack an ID, so none mode tracks
