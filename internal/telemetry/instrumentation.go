@@ -62,37 +62,45 @@ func SetInvocationSessionID(ctx context.Context, sessionID string) {
 // recording the first non-canceled error or an unrecovered panic and ending
 // span when iteration finishes.
 func WrapInvocationIter(span trace.Span, seq iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
-	return wrapInvocationIter(span, errWorkflowPanicked, seq)
+	return func(yield func(*session.Event, error) bool) {
+		t := invocationTracker{span: span, panicErr: errWorkflowPanicked}
+		defer t.end()
+		seq(t.wrapYield(yield))
+		t.completed = true
+	}
 }
 
-func wrapInvocationIter(span trace.Span, panicErr error, seq iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
-	return func(yield func(*session.Event, error) bool) {
-		var firstErr error
-		completed := false
-		inYield := false
-		defer func() {
-			// A panic or runtime.Goexit skips setting completed. Only one
-			// raised by the invocation counts as a failed run, not one
-			// raised by the caller while handling an event.
-			if !completed && !inYield && firstErr == nil {
-				firstErr = panicErr
-			}
-			RecordError(span, firstErr)
-			span.End()
-		}()
-		for ev, err := range seq {
-			if nonCanceled := notCanceledError(err); nonCanceled != nil && firstErr == nil {
-				firstErr = nonCanceled
-			}
-			inYield = true
-			more := yield(ev, err)
-			inYield = false
-			if !more {
-				break
+type invocationTracker struct {
+	span      trace.Span
+	panicErr  error
+	firstErr  error
+	completed bool
+	inYield   bool
+}
+
+func (t *invocationTracker) wrapYield(yield func(*session.Event, error) bool) func(*session.Event, error) bool {
+	return func(ev *session.Event, err error) bool {
+		if err != nil && t.firstErr == nil {
+			if nonCanceled := notCanceledError(err); nonCanceled != nil {
+				t.firstErr = nonCanceled
 			}
 		}
-		completed = true
+		t.inYield = true
+		more := yield(ev, err)
+		t.inYield = false
+		return more
 	}
+}
+
+func (t *invocationTracker) end() {
+	// A panic or runtime.Goexit skips setting completed. Only one raised by
+	// the invocation counts as a failed run, not one raised by the caller
+	// while handling an event.
+	if !t.completed && !t.inYield && t.firstErr == nil {
+		t.firstErr = t.panicErr
+	}
+	RecordError(t.span, t.firstErr)
+	t.span.End()
 }
 
 // InstrumentInvocation keeps the runner's span open through event iteration,
@@ -100,14 +108,19 @@ func wrapInvocationIter(span trace.Span, panicErr error, seq iter.Seq2[*session.
 func InstrumentInvocation(ctx context.Context, root AgentLike, sessionID string, run func(context.Context) iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		ctx, span := StartInvocationSpan(ctx, root, sessionID)
-		wrapInvocationIter(span, errWorkflowPanicked, func(y func(*session.Event, error) bool) {
-			run(ctx)(y)
-		})(yield)
+		WrapInvocationIter(span, run(ctx))(yield)
 	}
 }
 
 // InstrumentAgent wraps an agent (or workflow agent) invocation in its span,
 // recording the first non-canceled error or an unrecovered panic.
+//
+// Inlining InstrumentAgent into (*agent).Run causes Go 1.26 to prefix the
+// returned closure's stack frame with agent.(*agent).Run., which breaks
+// plugin/agentanalytics's stack inspection (attemptSiteOfTrace expects a single
+// (*agent).Run frame). Keep this uninlined while targeting Go < 1.27.
+//
+//go:noinline
 func InstrumentAgent(ctx context.Context, ictx InvocationContext, a AgentLike, run func(spanCtx context.Context, yield func(*session.Event, error) bool)) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		panicErr := errAgentPanicked
@@ -115,9 +128,10 @@ func InstrumentAgent(ctx context.Context, ictx InvocationContext, a AgentLike, r
 			panicErr = errWorkflowPanicked
 		}
 		spanCtx, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
-		wrapInvocationIter(span, panicErr, func(y func(*session.Event, error) bool) {
-			run(spanCtx, y)
-		})(yield)
+		t := invocationTracker{span: span, panicErr: panicErr}
+		defer t.end()
+		run(spanCtx, t.wrapYield(yield))
+		t.completed = true
 	}
 }
 
