@@ -409,6 +409,57 @@ func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 	}
 }
 
+// flushLiveAudio flushes the live session's audio caches and pushes any
+// created file-data events. It cancels in-flight artifact saves if ctx cancels
+// or sess closes, logs non-teardown flush errors without terminating the
+// session (matching adk-python's best-effort flush), and records ctx.Err() as
+// the terminal error when ctx cancels.
+func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUser bool, cleanup func()) bool {
+	if tornDown(ctx, sess) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			sess.setFinalError(ctxErr)
+		}
+		cleanup()
+		return false
+	}
+
+	flushGoCtx, cancelFlush := context.WithCancel(ctx)
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-sess.done:
+			cancelFlush()
+		case <-stopWatch:
+		}
+	}()
+	flushedEvents, err := sess.audioMgr.FlushCaches(ctx.WithContext(flushGoCtx), flushUser, true)
+	close(stopWatch)
+	<-watchDone
+	cancelFlush()
+
+	if tornDown(ctx, sess) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			sess.setFinalError(ctxErr)
+		}
+		cleanup()
+		return false
+	}
+	if err != nil {
+		// TODO(foxfrikses): switch to structured logging (log/slog) once ADK
+		// provides a library logger on Flow/Runner.
+		log.Printf("failed to flush live audio cache: %v", err) //nolint:forbidigo // best-effort live audio flush cannot return the error without terminating the session
+	}
+	for _, fev := range flushedEvents {
+		if !sess.pushEvent(fev) {
+			cleanup()
+			return false
+		}
+	}
+	return true
+}
+
 // waitBeforeReconnect paces a reconnect, reporting whether it should go ahead.
 // Teardown during the wait cuts it short, so Close stays prompt.
 //
@@ -744,13 +795,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
 							}
 						}
-						if live.SaveLiveBlob && resp.Content != nil {
-							for _, part := range resp.Content.Parts {
-								if part.InlineData != nil {
-									sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
-								}
-							}
-						}
 						if isEmptyLiveResponse(resp) {
 							continue
 						}
@@ -786,7 +830,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok {
+							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && isValidAudioMIMEType(blob.MIMEType) {
 								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
 							}
 							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
@@ -827,6 +871,13 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
+						for _, part := range ev.LLMResponse.Content.Parts {
+							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
+								sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
+							}
+						}
+					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
 					if len(fnCalls) > 0 {
@@ -836,42 +887,40 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						}
 						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
 					}
+					// Snapshot fields read after sess.pushEvent(ev); downstream
+					// consumers (e.g. runner OnEvent plugins) may mutate *ev in place.
+					hasContent := ev.LLMResponse.Content != nil
+					interrupted := ev.LLMResponse.Interrupted
+					turnComplete := ev.LLMResponse.TurnComplete
+					shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
+					// On a barge-in (interrupted without turnComplete), deliver interrupted
+					// before saving model audio so callers can stop playback immediately;
+					// otherwise save before turnComplete so callers stopping at turnComplete
+					// still receive the flushed audio events (matching adk-python's
+					// live/_live_llm_flow.py postprocess_live_flow).
+					isBargeIn := interrupted && !turnComplete
+					flushUser := turnComplete && !interrupted
+					if shouldFlush && !isBargeIn {
+						if !flushLiveAudio(ctx, sess, flushUser, cleanup) {
+							return
+						}
+					}
 					if !sess.pushEvent(ev) {
 						cleanup()
 						return
+					}
+					if shouldFlush && isBargeIn {
+						if !flushLiveAudio(ctx, sess, false, cleanup) {
+							return
+						}
 					}
 					// Content proves this connection is serving, so the
 					// consecutive budget starts over; shortLivedReconnects does
 					// not, which is what bounds a backend that serves one frame
 					// per connection and then hangs up.
-					if ev != nil && ev.LLMResponse.Content != nil {
+					if hasContent {
 						reconnectAttempts = 0
 						currentBackoff = policy.initialBackoff
-					}
-					// Flush caches if needed
-					if live.SaveLiveBlob {
-						var flushUser, flushModel bool
-						if ev.LLMResponse.Interrupted {
-							flushModel = true
-						}
-						if ev.LLMResponse.TurnComplete {
-							flushUser = true
-							flushModel = true
-						}
-						if flushUser || flushModel {
-							flushedEvents, err := sess.audioMgr.FlushCaches(ctx, flushUser, flushModel)
-							if err != nil {
-								sess.pushError(err)
-								cleanup()
-								return
-							}
-							for _, fev := range flushedEvents {
-								if !sess.pushEvent(fev) {
-									cleanup()
-									return
-								}
-							}
-						}
 					}
 					if len(fnCalls) > 0 {
 						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
