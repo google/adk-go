@@ -354,6 +354,11 @@ type Config struct {
 	// set_model_response tool so the model can still invoke other tools
 	// (function tools, RAG, agent transfer, etc.) while producing structured
 	// output. See internal/llminternal/outputschema_processor.go for details.
+	//
+	// Live runs (RunLive) ignore OutputSchema: no response schema,
+	// set_model_response tool, or structured-output instruction is added to
+	// the live setup request. To capture structured data during a live
+	// session, give the agent an explicit tool.
 	OutputSchema *genai.Schema
 
 	// Callbacks are executed in the order they are provided.

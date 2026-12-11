@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/cmd/launcher"
 	weblauncher "google.golang.org/adk/v2/cmd/launcher/web"
 	"google.golang.org/adk/v2/server/adkrest"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -504,6 +505,63 @@ func TestSetupSubroutersServesRealRESTAPI(t *testing.T) {
 				t.Errorf("Allow = %q, want %q", got, "GET, HEAD")
 			}
 		})
+	}
+}
+
+// TestSetupSubroutersPassesFileURIPolicy checks that the REST server the
+// launcher mounts applies the launcher's FileURIPolicy rather than the default,
+// which would deny the URI below.
+func TestSetupSubroutersPassesFileURIPolicy(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
+	agnt, err := agent.New(agent.Config{
+		Name: "FileAgent",
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				reply := "no file"
+				if c := ic.UserContent(); c != nil && slices.ContainsFunc(c.Parts, func(p *genai.Part) bool { return p.FileData != nil }) {
+					reply = "file admitted"
+				}
+				event := session.NewEvent(ic, ic.InvocationID())
+				event.Content = genai.NewContentFromText(reply, genai.RoleModel)
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	policy, err := fileuri.AllowPrefixes("gs://shared-bucket/")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	l := NewLauncher()
+	if _, err := l.Parse([]string{"-path_prefix", "/api"}); err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	router := mux.NewRouter().StrictSlash(true)
+	if err := l.SetupSubrouters(router, &launcher.Config{
+		AgentLoader:    agent.NewSingleLoader(agnt),
+		SessionService: session.InMemoryService(),
+		FileURIPolicy:  policy,
+	}); err != nil {
+		t.Fatalf("SetupSubrouters() error = %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/apps/FileAgent/users/u/sessions/s", strings.NewReader("{}")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create session: status = %d (body %q)", rec.Code, rec.Body.String())
+	}
+	body := `{"appName":"FileAgent","userId":"u","sessionId":"s","newMessage":{"role":"user","parts":[` +
+		`{"fileData":{"fileUri":"gs://shared-bucket/a.pdf","mimeType":"application/pdf"}}]}}`
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/run", strings.NewReader(body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("run: status = %d (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "file admitted") {
+		t.Errorf("run response = %q, want the file part admitted by the launcher's policy", rec.Body.String())
 	}
 }
 

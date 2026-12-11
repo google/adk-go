@@ -673,6 +673,7 @@ func TestGenerateContentProviderName(t *testing.T) {
 	} {
 		t.Run(tc.schema+"/"+tc.provider, func(t *testing.T) {
 			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schema})
+			reader := setupTestMeter(t)
 			spans := setupTestTracer(t)
 			logs := &inMemoryExporter{}
 			OverrideLoggerForTesting(t, sdklog.NewLoggerProvider(sdklog.WithProcessor(sdklog.NewSimpleProcessor(logs))))
@@ -717,6 +718,9 @@ func TestGenerateContentProviderName(t *testing.T) {
 			}
 			if events != tc.wantEvents {
 				t.Errorf("got %d %s events, want %d", events, inferenceOperationDetailsEventName, tc.wantEvents)
+			}
+			if got := collectMetrics(t, reader)["gen_ai.client.inference.duration"][0].Attrs[genAIProviderName]; got != tc.provider {
+				t.Errorf("metric gen_ai.provider.name = %q, want %q", got, tc.provider)
 			}
 		})
 	}
