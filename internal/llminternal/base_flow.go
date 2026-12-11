@@ -1740,6 +1740,16 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 								default:
 								}
 								if err != nil {
+									// This goroutine outlives the call that
+									// started it, so the tool's span has
+									// usually ended by the time the stream
+									// fails, and a span that has ended records
+									// nothing. RecordPanicSpan opens a span for
+									// the panic instead, which is what it is
+									// for.
+									if panicErr, ok := err.(*toolinternal.PanicError); ok {
+										telemetry.RecordPanicSpan(cancelToolCtx, panicErr.Redacted(), panicErr)
+									}
 									fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
 									return
 								}
@@ -1767,6 +1777,13 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 							}
 							sb.WriteString(chunk)
 						}
+						// The stream reports a panic as an error rather than
+						// raising it, whether it was recovered in the tool or
+						// in recoverStreamPanic, so neither reaches
+						// recoverToolPanic. The live branch above reads the
+						// same stream and records its own, on a span of its
+						// own.
+						recordRecoveredToolPanic(toolCtx, runErr)
 						var streamed map[string]any
 						if runErr == nil {
 							streamed = map[string]any{"result": sb.String()}
@@ -1894,9 +1911,16 @@ func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool, fA
 // from a tool callback already becomes the call's function response.
 //
 // The error is also recorded on the tool's span when content capture on spans
-// is enabled, because callbacks are optional. A panic recovered inside a tool
-// built with functiontool, or inside recoverStreamPanic, does not reach this
-// function and is not recorded here.
+// is enabled, because callbacks are optional.
+//
+// A tool that recovers its own panic returns it instead of raising it, so it
+// never reaches the deferred recovery below: every tool built with functiontool
+// does this. Running the tool therefore also records a *toolinternal.PanicError
+// the step returned. Workflow's tool node reads the same error at the same
+// point (ToolNode.runTool), though it files it on a node_panic span of its own
+// rather than on the ambient one. Only the step that runs the tool records,
+// because a callback step hands back the error the call already failed with,
+// and recording that again would report one panic twice.
 func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step func() (map[string]any, error)) (result map[string]any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -1911,7 +1935,33 @@ func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step fun
 			result, err = nil, panicErr
 		}
 	}()
-	return step()
+	result, err = step()
+	if callback == "" {
+		recordRecoveredToolPanic(toolCtx, err)
+	}
+	return result, err
+}
+
+// recordRecoveredToolPanic records on the tool's span a panic that the tool
+// recovered itself and returned as a *toolinternal.PanicError, so that the
+// panic value and the stack reach an operator. Without it they are lost: the
+// function response the model reads is a generic message by design
+// (toolinternal.ModelErrorText), the tool's span error is rebuilt from that
+// message, and the tool callbacks that are handed the error itself are
+// optional. err may be nil or any other error, which it ignores.
+//
+// err has to be a *PanicError itself rather than merely wrap one, so this does
+// not use errors.AsType. An error that wraps one comes from a run further down,
+// a sub-agent's tool reached through agenttool, which recorded that panic where
+// it happened. Recording it again here would file a second report for one
+// panic, on the span of a different tool, and with the value and the stack
+// already redacted out of it.
+func recordRecoveredToolPanic(toolCtx agent.Context, err error) {
+	panicErr, ok := err.(*toolinternal.PanicError)
+	if !ok {
+		return
+	}
+	telemetry.RecordPanic(trace.SpanFromContext(toolCtx), panicErr)
 }
 
 // recoverStreamPanic returns the stream of streamTool with a panic in it turned
