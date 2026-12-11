@@ -435,3 +435,33 @@ func TestDroppedToolCallIsNotResent(t *testing.T) {
 		t.Errorf("Run() after the dropped call error = %v, want the same session to keep working", err)
 	}
 }
+
+func TestDroppedSSEListToolsReconnects(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "get_weather", Description: "returns weather in the given city"}, weatherFunc)
+	h := mcp.NewSSEHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	var listCalls atomic.Int32
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isPOST(r) && isListTools(r) && listCalls.Add(1) == 1 {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("Hijack() failed: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hs.Close)
+
+	// go-sdk v1.4.1 already returned this error unformatted over SSE, so 1.x
+	// reconnected and retried it. weatherTool fails the test if Tools fails.
+	weatherTool(t, mcptoolset.Config{Transport: &mcp.SSEClientTransport{Endpoint: hs.URL}})
+}
+
+func isListTools(r *http.Request) bool {
+	body, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return bytes.Contains(body, []byte(`"tools/list"`))
+}

@@ -159,7 +159,7 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 			c.drop(ctx, session)
 			return zero, false, err
 		}
-		if !shouldRefreshConnection(err) {
+		if !shouldRefreshConnection(c.transport, err) {
 			return zero, false, err
 		}
 		session, refreshErr := c.refreshConnection(ctx)
@@ -179,12 +179,16 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 
 // shouldRefreshConnection returns true if the error indicates we should
 // attempt to refresh the MCP connection.
-func shouldRefreshConnection(err error) bool {
+func shouldRefreshConnection(transport mcp.Transport, err error) bool {
 	// An error that passed through http.Client means the request may have
-	// reached the server, so a resend could run a tool twice. go-sdk before
-	// v1.6.0 formatted these errors to text, so 1.x never retried them.
-	if _, ok := errors.AsType[*url.Error](err); ok {
-		return false
+	// reached the server, so a resend could run a tool twice. Before v1.6.0
+	// go-sdk formatted these errors to text on the streamable transport only,
+	// so 1.x never retried them there. The SSE transport always returned them
+	// as is and keeps retrying.
+	if _, ok := transport.(*mcp.StreamableClientTransport); ok {
+		if _, ok := errors.AsType[*url.Error](err); ok {
+			return false
+		}
 	}
 	for _, target := range refreshableErrors {
 		if errors.Is(err, target) {
