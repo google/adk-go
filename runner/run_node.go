@@ -84,14 +84,12 @@ func (r *Runner) runNode(
 	defer r.settleContextCaches(ctx, storedSession)
 
 	invocationFailed := false
-	runErrorNotified := false
-	// runErr holds the first error that ended the run; on_run_error is notified
-	// with it once at end-of-run (the after_run defer below), not here at the
-	// first streamed error, so a plugin's OnRunErrorCallback observes the fully
-	// drained invocation. See the matching comment in run.
+	// runErr holds the first error that ended the run; once the event stream
+	// has ended it decides between after_run and on_run_error. See the
+	// matching comment in run.
 	var runErr error
-	// Assigned once the invocation context exists, below; the on_run_error and
-	// compaction hooks read whatever it holds by the time they run.
+	// Assigned once the invocation context exists, below; the compaction hook
+	// reads whatever it holds by the time it runs.
 	var invocationCtx agent.InvocationContext
 	emit := yield
 	yield = func(ev *session.Event, err error) bool {
@@ -118,7 +116,7 @@ func (r *Runner) runNode(
 	//
 	// On an early exit the error cannot be yielded, because yield must not be
 	// called once it has returned false, so it is logged instead.
-	// invocationCtx is declared above, next to the run-error hook that reads it.
+	// invocationCtx is declared above.
 
 	compacted := false
 	compactOnce := func() error {
@@ -152,14 +150,32 @@ func (r *Runner) runNode(
 	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
 	invocationCtx = ictx
 
-	// Notify on_run_error once, at end-of-run on the runner goroutine, whatever
-	// ends the run now that the invocation context exists — including the
-	// user-message append below, which runs the on_user_message callback and
-	// returns before the after_run defer is registered. See run for the fuller
-	// rationale.
-	defer func() {
-		r.notifyRunError(invocationCtx, runErr, &runErrorNotified)
-	}()
+	// Plugin lifecycle: it ends however iteration ends, once the invocation
+	// context exists, including when the user-message append below fails:
+	// after_run for a run that did not fail, on_run_error for one that did or
+	// whose after_run failed. On the drained path it is run explicitly below,
+	// before compaction; the defer covers every other exit. It reads ictx when
+	// it runs, so it sees a user message rewritten by on_user_message.
+	pluginManager := r.pluginManager
+	afterRunDone := false
+	runAfterRunOnce := func() error {
+		if pluginManager == nil || afterRunDone {
+			return nil
+		}
+		afterRunDone = true
+		return pluginManager.RunAfterRunCallback(ictx, pluginRunError(ictx, runErr))
+	}
+	if pluginManager != nil {
+		defer func() {
+			// Reached with after_run still pending only when the run failed or
+			// the caller stopped reading, so its error cannot be yielded. It is
+			// recorded on the span.
+			if aerr := runAfterRunOnce(); aerr != nil {
+				invocationFailed = true // a failed run is not compacted
+				recordCallbackError(ictx, aerr)
+			}
+		}()
+	}
 
 	// Append the user message to history (also runs the on_user_message
 	// plugin callback), same as the agent path.
@@ -168,8 +184,7 @@ func (r *Runner) runNode(
 		yield(nil, err)
 		return
 	}
-	// Carry a user message rewritten by on_user_message to on_run_error, as
-	// after_run sees it.
+	// Carry a user message rewritten by on_user_message to compaction.
 	invocationCtx = ictx
 	if opts.yieldUserMessage && userEvent != nil {
 		if !yield(userEvent, nil) {
@@ -177,35 +192,7 @@ func (r *Runner) runNode(
 		}
 	}
 
-	// Plugin lifecycle: after_run (however iteration ends), before_run, early
-	// exit. after_run runs explicitly on the drained path (below), before
-	// compaction; the defer covers an early caller exit.
-	pluginManager := r.pluginManager
-	afterRunDone := false
-	runAfterRunOnce := func() error {
-		// On a failed run, plugins that register on_run_error skip after_run
-		// and are notified through on_run_error instead.
-		if pluginManager == nil || afterRunDone {
-			return nil
-		}
-		afterRunDone = true
-		return pluginManager.RunAfterRunCallback(ictx, invocationFailed && !isCallerCancellation(ictx, runErr))
-	}
 	if pluginManager != nil {
-		defer func() {
-			// Reached with after_run still pending only when the run failed or
-			// the caller stopped reading, so its error cannot be yielded. It is
-			// recorded on the span and, if nothing failed before it, reported to
-			// on_run_error by the end-of-run defer, which runs after this one.
-			if aerr := runAfterRunOnce(); aerr != nil {
-				invocationFailed = true // a failed run is not compacted
-				if runErr == nil {
-					runErr = aerr
-				}
-				recordCallbackError(ictx, aerr)
-			}
-		}()
-
 		if event, err := r.runBeforeRunCallback(ictx); event != nil || err != nil {
 			yield(event, err)
 			return
@@ -285,8 +272,7 @@ func (r *Runner) runNode(
 
 	// Run after_run on the drained path before compaction, matching
 	// adk-python's order (after_run in the finally, then compaction). A
-	// failure is a run error: it is yielded, which also skips compaction and
-	// reports it to on_run_error.
+	// failure is a run error: it is yielded, which also skips compaction.
 	if aerr := runAfterRunOnce(); aerr != nil {
 		yield(nil, aerr)
 		return

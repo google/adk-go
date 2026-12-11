@@ -49,6 +49,7 @@ func New(allowedBaseDir string) (*plugin.Plugin, error) {
 		Name:                "record_plugin",
 		BeforeRunCallback:   p.beforeRun,
 		AfterRunCallback:    p.afterRun,
+		OnRunErrorCallback:  p.onRunError,
 		BeforeModelCallback: p.beforeModel,
 		AfterModelCallback:  p.afterModel,
 		BeforeToolCallback:  p.beforeTool,
@@ -192,6 +193,12 @@ func (p *recordPlugin) afterRun(ctx agent.InvocationContext) error {
 	// Serialize and save
 	p.saveRecordings(state)
 	return nil
+}
+
+// onRunError saves the recordings of a failed run, as afterRun does for a run
+// that did not fail: ADK runs only one of the two for a failed run.
+func (p *recordPlugin) onRunError(ctx agent.InvocationContext, _ error) {
+	_ = p.afterRun(ctx) // afterRun never fails.
 }
 
 func (p *recordPlugin) parseRecordConfig(sessionState session.State) (string, int, string, error) {

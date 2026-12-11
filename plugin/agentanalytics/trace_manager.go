@@ -4023,6 +4023,26 @@ func (inv *invocationTrace) noteUUIDProviderLocked(id identity, custom, run bool
 	}
 }
 
+// endedByAfterRun reports whether the run of invID has already ended: its
+// identity is completed and no live or evicted run with that ID is tracked.
+// A run that reuses the ID of a completed one, such as a HITL resume, is live.
+//
+// endedByAfterRun acquires tm.mu, so callers must not hold tm.mu.
+func (tm *traceManager) endedByAfterRun(invID string) bool {
+	if tm == nil || invID == "" {
+		return false
+	}
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if tm.invocations[invID] != nil {
+		return false
+	}
+	if _, evicted := tm.evicted[invID]; evicted {
+		return false
+	}
+	return tm.completed[invID] != nil
+}
+
 // isTrackedInvocation reports whether invID is currently tracked in
 // tm.invocations, tm.completed, or tm.evicted.
 //

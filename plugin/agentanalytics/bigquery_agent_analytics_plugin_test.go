@@ -10438,3 +10438,43 @@ func TestPlugin_RecoveredToolError_FinishTaskAfterToolErrorOrConfirmationGuards(
 		})
 	}
 }
+
+// ADK skips AfterRunCallback on a failed run and calls OnRunErrorCallback
+// instead, which ends the invocation from what the callbacks observed, as
+// AfterRunCallback does. When OnRunErrorCallback follows AfterRunCallback,
+// because another plugin's AfterRunCallback failed, the invocation has
+// already ended and nothing more is logged.
+func TestOnRunErrorCallback(t *testing.T) {
+	t.Run("failed run", func(t *testing.T) {
+		p, requests, mCtx := setupTestPlugin(t)
+		var errs callbackErrors
+		errs.add(p.BeforeRunCallback()(mCtx))
+		errs.add(p.BeforeAgentCallback()(mCtx))
+		errs.check(t)
+		p.OnRunErrorCallback()(mCtx, errors.New("agent failed"))
+
+		// The agent span left open marks the invocation as failed.
+		rows := collectRows(t, requests, untilEventType(EventInvocationError))
+		if n := len(rowsOfType(rows, EventInvocationCompleted)); n != 0 {
+			t.Errorf("got %d INVOCATION_COMPLETED rows, want 0", n)
+		}
+	})
+	t.Run("after a completed run", func(t *testing.T) {
+		p, tm, requests, mCtx := setupTestPluginWithTraces(t)
+		var errs callbackErrors
+		errs.add(p.BeforeRunCallback()(mCtx))
+		errs.check(t)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
+		if !tm.endedByAfterRun(mCtx.InvocationID()) {
+			t.Fatal("endedByAfterRun = false after AfterRunCallback, want true")
+		}
+		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
+		p.OnRunErrorCallback()(mCtx, errors.New("other plugin's after_run failed"))
+		expectNoRequest(t, requests, 200*time.Millisecond)
+		if n := len(rowsOfType(rows, EventInvocationError)); n != 0 {
+			t.Errorf("got %d INVOCATION_ERROR rows, want 0; event types: %v", n, eventTypes(rows))
+		}
+	})
+}

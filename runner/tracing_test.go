@@ -507,8 +507,10 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 						if streamErr != (outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error" || outcome == "cancel") {
 							t.Error("unexpected stream error outcome")
 						}
-						if !afterRun {
-							t.Error("AfterRunCallback was not called")
+						// A failed run skips after_run; a canceled one is not a
+						// failure.
+						if wantAfterRun := !streamErr || outcome == "cancel"; afterRun != wantAfterRun {
+							t.Errorf("AfterRunCallback called = %t, want %t", afterRun, wantAfterRun)
 						}
 						if err := live.Close(); err != nil {
 							t.Fatal(err)

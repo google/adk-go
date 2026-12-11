@@ -130,40 +130,42 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 	return nil, nil
 }
 
-// RunAfterRunCallback runs the AfterRunCallback for all plugins. When the run
-// failed, a plugin that registers an OnRunErrorCallback is skipped: it is told
-// about the failure through that callback instead, matching adk-python, which
-// runs after_run only when run_error is None. Plugins without one keep the
-// unconditional after_run they were written against, so failure-time cleanup
-// in existing plugins still runs.
+// RunAfterRunCallback ends the plugin lifecycle of a run. runErr is the error
+// that ended the run, or nil for a run that succeeded or that the caller
+// canceled.
 //
-// Every plugin's callback runs, even after one returns an error, so one
-// plugin's failure does not skip another's cleanup. The errors are returned
-// joined, each naming its plugin.
-func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext, runFailed bool) error {
+// When runErr is nil, every plugin's AfterRunCallback runs, even after one
+// returns an error, so one plugin's failure does not skip another's cleanup.
+// When runErr is non-nil, no AfterRunCallback runs, matching adk-python, which
+// runs after_run only when run_error is None.
+//
+// When runErr or any AfterRunCallback's error is non-nil, every plugin's
+// OnRunErrorCallback is notified, in registration order, with them joined.
+//
+// It returns only the AfterRunCallback errors, joined and each naming its
+// plugin: runErr has already reached the caller.
+func (pm *PluginManager) RunAfterRunCallback(ictx agent.InvocationContext, runErr error) error {
 	var errs []error
-	for _, plugin := range pm.plugins {
-		callback := plugin.AfterRunCallback()
-		if callback == nil || (runFailed && plugin.OnRunErrorCallback() != nil) {
-			continue
-		}
-		if err := callback(cctx); err != nil {
-			errs = append(errs, fmt.Errorf("plugin %q AfterRunCallback failed: %w", plugin.Name(), err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// RunOnRunErrorCallback notifies every plugin that an unhandled error ended a
-// runner invocation. Unlike the other callbacks it is notification-only: all
-// plugins run in registration order, and none can suppress or replace the
-// run's error.
-func (pm *PluginManager) RunOnRunErrorCallback(ictx agent.InvocationContext, err error) {
-	for _, plugin := range pm.plugins {
-		if callback := plugin.OnRunErrorCallback(); callback != nil {
-			callback(ictx, err)
+	if runErr == nil {
+		for _, plugin := range pm.plugins {
+			callback := plugin.AfterRunCallback()
+			if callback == nil {
+				continue
+			}
+			if err := callback(ictx); err != nil {
+				errs = append(errs, fmt.Errorf("plugin %q AfterRunCallback failed: %w", plugin.Name(), err))
+			}
 		}
 	}
+	afterRunErr := errors.Join(errs...)
+	if notifyErr := errors.Join(runErr, afterRunErr); notifyErr != nil {
+		for _, plugin := range pm.plugins {
+			if callback := plugin.OnRunErrorCallback(); callback != nil {
+				callback(ictx, notifyErr)
+			}
+		}
+	}
+	return afterRunErr
 }
 
 // RunOnEventCallback runs the OnEventCallback for all plugins.

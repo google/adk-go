@@ -377,6 +377,15 @@ func TestBeforeToolAllowsCallWithoutSession(t *testing.T) {
 // another model call. ctx.EndInvocation() cannot do this: the flow runs on a
 // copy of the context it never reaches.
 func TestRefusalStopsFurtherModelCalls(t *testing.T) {
+	// Once the run ends, the invocation is forgotten: through AfterRunCallback
+	// for a run that did not fail, and OnRunErrorCallback for one that did,
+	// since ADK then skips AfterRunCallback.
+	for _, end := range []string{"after run", "on run error"} {
+		t.Run(end, func(t *testing.T) { testRefusalStopsFurtherModelCalls(t, end) })
+	}
+}
+
+func testRefusalStopsFurtherModelCalls(t *testing.T, end string) {
 	p := newPlugin(t, toolcallintegrity.Config{})
 	svc, sess := newSession(t)
 	appendStamped(t, p, svc, sess, callEvent(&genai.FunctionCall{ID: "fc-1", Name: "transfer", Args: map[string]any{"amount": 10}}))
@@ -398,9 +407,12 @@ func TestRefusalStopsFurtherModelCalls(t *testing.T) {
 		wantIntegrityError(t, err, "arguments")
 	}
 
-	// Once the run ends, the invocation is forgotten.
-	if err := p.AfterRunCallback()(ctx); err != nil {
-		t.Fatalf("AfterRunCallback: %v", err)
+	if end == "after run" {
+		if err := p.AfterRunCallback()(ctx); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
+	} else {
+		p.OnRunErrorCallback()(ctx, err)
 	}
 	if _, err := p.BeforeModelCallback()(ctx, &model.LLMRequest{}); err != nil {
 		t.Errorf("BeforeModelCallback() after run = %v, want nil", err)

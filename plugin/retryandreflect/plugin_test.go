@@ -514,8 +514,8 @@ func TestRetryAndReflect_AfterRunDropsInvocationCounts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
-	if p.AfterRunCallback() == nil {
-		t.Fatal("expected New to register an AfterRunCallback")
+	if p.AfterRunCallback() == nil || p.OnRunErrorCallback() == nil {
+		t.Fatal("expected New to register an AfterRunCallback and an OnRunErrorCallback")
 	}
 
 	r := &retryAndReflect{
@@ -537,6 +537,23 @@ func TestRetryAndReflect_AfterRunDropsInvocationCounts(t *testing.T) {
 	}
 	if count := r.scopedFailureCounters["inv2"]["test-tool"]; count != 1 {
 		t.Errorf("expected the counts of invocation inv2 to be kept, got count %d", count)
+	}
+}
+
+func TestRetryAndReflect_OnRunErrorDropsInvocationCounts(t *testing.T) {
+	r := &retryAndReflect{
+		maxRetries:            3,
+		scope:                 Invocation,
+		scopedFailureCounters: make(map[string]map[string]int),
+	}
+	tl := &mockTool{name: "test-tool"}
+	_, _ = r.onToolError(&mockContext{invocationID: "inv1"}, tl, nil, errors.New("some error"))
+
+	// ADK skips AfterRunCallback on a failed run.
+	r.onRunError(newRunContext(t, "inv1"), errors.New("run failed"))
+
+	if _, ok := r.scopedFailureCounters["inv1"]; ok {
+		t.Errorf("expected the counts of the failed invocation inv1 to be dropped")
 	}
 }
 

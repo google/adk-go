@@ -119,6 +119,7 @@ func New(opts ...PluginOption) (*plugin.Plugin, error) {
 		AfterToolCallback:   r.afterTool,
 		OnToolErrorCallback: r.onToolError,
 		AfterRunCallback:    r.afterRun,
+		OnRunErrorCallback:  r.onRunError,
 	})
 }
 
@@ -170,6 +171,12 @@ func (r *retryAndReflect) afterRun(ictx agent.InvocationContext) error {
 	defer r.mu.Unlock()
 	delete(r.scopedFailureCounters, invocationID)
 	return nil
+}
+
+// onRunError drops the failure counts of a failed run, as afterRun does for a
+// run that did not fail: ADK runs only one of the two for a failed run.
+func (r *retryAndReflect) onRunError(ictx agent.InvocationContext, _ error) {
+	_ = r.afterRun(ictx) // afterRun never fails.
 }
 
 // hasOpenLongRunningCall reports whether the invocation has a long-running call

@@ -207,18 +207,20 @@ type OnUserMessageCallback func(agent.InvocationContext, *genai.Content) (*genai
 // short-circuits the run.
 type BeforeRunCallback func(agent.InvocationContext) (*genai.Content, error)
 
-// AfterRunCallback is invoked after a run completes, however it ends, for
-// cleanup and finalization. A plugin that also registers an
-// OnRunErrorCallback opts into adk-python's semantics instead: for that plugin
-// AfterRunCallback runs only when the run did not fail, and a failed run is
-// reported through OnRunErrorCallback. Caller cancellation does not count as a
-// failure. This applies to Run and RunLive alike.
+// AfterRunCallback is invoked once after a run that did not fail, for
+// finalization. On a failed run no plugin's AfterRunCallback is invoked and
+// OnRunErrorCallback is invoked instead, matching adk-python, which runs
+// after_run only when the run raised no error; a plugin that cleans up per-run
+// state must do so in both. A run ended by the caller canceling its context,
+// or by its deadline passing, is not a failure, so AfterRunCallback is invoked
+// for it, matching the suppression OnAgentErrorCallback applies. This applies
+// to Run and RunLive alike.
 //
-// A returned error is a run error: every plugin's AfterRunCallback still runs,
-// and the errors, joined, are yielded to the caller and reported to
-// OnRunErrorCallback. When the error cannot be yielded, because the caller
-// stopped reading early or a live run's stream has ended, it is recorded on
-// the invocation span and still reported to OnRunErrorCallback.
+// A returned error is a run error. Every plugin's AfterRunCallback still runs,
+// the errors, joined, are yielded to the caller, and they are reported to
+// OnRunErrorCallback. When they cannot be yielded, because the caller stopped
+// reading early or a live run's stream has ended, they are recorded on the
+// invocation span.
 type AfterRunCallback func(agent.InvocationContext) error
 
 // OnAgentErrorCallback is invoked when an error escapes an agent's run. It is
@@ -250,32 +252,24 @@ type AfterRunCallback func(agent.InvocationContext) error
 // dedupe with errors.Is because ancestors wrap the child's error. On RunLive,
 // the runner invokes it at most once per run, for the first error the live
 // agent returns or yields; errors raised by the runner itself, such as an
-// OnEventCallback or session append failure, are reported only to
-// OnRunErrorCallback.
+// OnEventCallback or session append failure, are not reported to it.
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error) error
 
-// OnRunErrorCallback is invoked when an unhandled error ends a runner
-// invocation. It is notification-only: callbacks are called in registration
-// order and the error is yielded to the caller unchanged, matching
-// adk-python's on_run_error_callback. It fires at most once per run, after the
-// run's event stream has ended, with the first error yielded during the run,
-// whether that error escaped the before-run, user-message, event or after-run
-// callbacks, the agent's execution, a session append, or post-invocation
-// compaction. A run can yield more errors after the first (the runner keeps
-// iterating after an agent or event-callback error); only the first is
-// reported.
+// OnRunErrorCallback is invoked when a run failed or an AfterRunCallback
+// returned an error. It fires at most once per run, at the end of the run,
+// with err set to the run's first error or, on a run that did not fail, to the
+// AfterRunCallback errors, each naming its plugin, joined by errors.Join; use
+// errors.Is or errors.As to look for a specific one. On a failed run no
+// AfterRunCallback is invoked, so this is the place to clean up per-run state
+// then. On a run that did not fail it is invoked after every AfterRunCallback,
+// so a plugin may see both when another plugin's AfterRunCallback fails. A run
+// ended by the caller canceling its context, or by its deadline passing, is not
+// a failure. Errors that occur after AfterRunCallback, such as a
+// post-invocation compaction failure, do not invoke it.
 //
-// For a plugin that registers this callback, AfterRunCallback is skipped on a
-// failed run, so the two do not both fire, except when the failure comes after
-// AfterRunCallback has run: an AfterRunCallback error (including another
-// plugin's) and a post-invocation compaction failure.
-//
-// ctx is the invocation context of the failed run; err is the error that ended
-// it, which still reaches the caller. A run ended by the caller canceling its context, or by its deadline passing, is
-// not a failure: this callback is not invoked for it, and
-// AfterRunCallback runs instead, matching adk-python's handling of task
-// cancellation and the suppression OnAgentErrorCallback applies. Callbacks may
-// be invoked concurrently by nested runs and must be safe for concurrent use.
+// It is notification-only: callbacks are called in registration order and the
+// errors still reach the caller. Callbacks may be invoked concurrently by
+// nested runs and must be safe for concurrent use.
 type OnRunErrorCallback func(ctx agent.InvocationContext, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.

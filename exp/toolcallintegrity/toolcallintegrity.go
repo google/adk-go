@@ -174,6 +174,7 @@ func New(cfg Config) (*plugin.Plugin, error) {
 		OnEventCallback:     p.onEvent,
 		BeforeRunCallback:   p.beforeRun,
 		AfterRunCallback:    p.afterRun,
+		OnRunErrorCallback:  p.onRunError,
 		BeforeModelCallback: p.beforeModel,
 		BeforeToolCallback:  p.beforeTool,
 	})
@@ -343,6 +344,12 @@ func (p *integrityPlugin) afterRun(ctx agent.InvocationContext) error {
 	delete(p.ended, ctx.InvocationID())
 	maps.DeleteFunc(p.refused, func(k refusal, _ error) bool { return k.invocationID == ctx.InvocationID() })
 	return nil
+}
+
+// onRunError drops the state of a failed run, as afterRun does for a run that
+// did not fail: ADK runs only one of the two for a failed run.
+func (p *integrityPlugin) onRunError(ctx agent.InvocationContext, _ error) {
+	_ = p.afterRun(ctx) // afterRun never fails.
 }
 
 // beforeModel stops a model call for an invocation a refusal has already
