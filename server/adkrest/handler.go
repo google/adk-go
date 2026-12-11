@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/server/adkrest/controllers"
 	"google.golang.org/adk/server/adkrest/internal/routers"
 	"google.golang.org/adk/server/adkrest/internal/services"
+	"google.golang.org/adk/server/fileuri"
 	"google.golang.org/adk/session"
 )
 
@@ -59,9 +60,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	router.HandleFunc("/health", healthHandler).Methods(http.MethodGet, http.MethodHead)
 	// TODO: Allow taking a prefix to allow customizing the path
 	// where the ADK REST API will be served.
+	sessionsController := controllers.NewSessionsAPIController(cfg.SessionService)
+	sessionsController.WithFileURIPolicy(cfg.FileURIPolicy)
+	runtimeController := controllers.NewRuntimeAPIController(cfg.SessionService, cfg.MemoryService, cfg.AgentLoader, cfg.ArtifactService, cfg.SSEWriteTimeout, cfg.PluginConfig, false)
+	runtimeController.WithFileURIPolicy(cfg.FileURIPolicy)
 	setupRouter(router,
-		routers.NewSessionsAPIRouter(controllers.NewSessionsAPIController(cfg.SessionService)),
-		routers.NewRuntimeAPIRouter(controllers.NewRuntimeAPIController(cfg.SessionService, cfg.MemoryService, cfg.AgentLoader, cfg.ArtifactService, cfg.SSEWriteTimeout, cfg.PluginConfig, false)),
+		routers.NewSessionsAPIRouter(sessionsController),
+		routers.NewRuntimeAPIRouter(runtimeController),
 		routers.NewAppsAPIRouter(controllers.NewAppsAPIController(cfg.AgentLoader)),
 		routers.NewDebugAPIRouter(controllers.NewDebugAPIController(cfg.SessionService, cfg.AgentLoader, debugTelemetry)),
 		routers.NewArtifactsAPIRouter(controllers.NewArtifactsAPIController(cfg.ArtifactService)),
@@ -130,6 +135,22 @@ type ServerConfig struct {
 	// origin check after this one, so a cross-origin page gets 403 there even
 	// when its origin is listed or the entry is "*".
 	AllowedOrigins []string
+
+	// FileURIPolicy decides which file URIs in a caller's message reach the
+	// model: the messages of /run, /run_sse and /run_live, and the events of a
+	// session created with POST .../sessions. A model backend fetches a file
+	// URI with the agent's own credentials, so a URI the caller chose could
+	// otherwise have the model read anything the agent can read. A denied file
+	// part reaches the model as a text placeholder. See
+	// [fileuri.Policy].
+	//
+	// When nil, every file URI is denied, unless the ADK_ALLOW_ALL_FILE_URIS
+	// environment variable is "1" or "true". Use [fileuri.AllowPrefixes]
+	// for a frontend that sends links to files every caller may read. A denial
+	// still answers 200 and is not logged; it adds an event to the request's
+	// span only when HTTP tracing middleware started one, so the placeholder
+	// text stored in the session is often its only trace.
+	FileURIPolicy *fileuri.Policy
 
 	// BindHost is the address the caller will bind this server to.
 	//

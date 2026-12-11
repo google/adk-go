@@ -29,9 +29,11 @@ import (
 	"github.com/gorilla/mux"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/internal/fileuriinternal"
 	"google.golang.org/adk/internal/utils"
 	"google.golang.org/adk/platform"
 	"google.golang.org/adk/server/adkrest/internal/models"
+	"google.golang.org/adk/server/fileuri"
 	"google.golang.org/adk/session"
 	"google.golang.org/adk/tool/toolconfirmation"
 )
@@ -40,12 +42,23 @@ import (
 
 // SessionsAPIController is the controller for the Sessions API.
 type SessionsAPIController struct {
-	service session.Service
+	service       session.Service
+	fileURIPolicy *fileuri.Policy
 }
 
 // NewSessionsAPIController creates a new SessionsAPIController.
 func NewSessionsAPIController(service session.Service) *SessionsAPIController {
 	return &SessionsAPIController{service: service}
+}
+
+// WithFileURIPolicy sets the policy that decides which file URIs in the events
+// of a new session are stored, and so reach the model on a later run. A denied
+// file part is stored as a text placeholder. A nil policy, the default, denies
+// every file URI, unless the ADK_ALLOW_ALL_FILE_URIS environment variable is
+// "1" or "true". See [fileuri.Policy]. Call it before the controller serves requests;
+// to change what is admitted while serving, use a [fileuri.Predicate].
+func (c *SessionsAPIController) WithFileURIPolicy(policy *fileuri.Policy) {
+	c.fileURIPolicy = policy
 }
 
 // CreateSesssionHTTP is a HTTP handler for the create session API.
@@ -81,6 +94,12 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			return
 		}
 		events = append(events, sessionEvent)
+	}
+	// After validation, so a denied file part replaced by placeholder text
+	// cannot hide anything else the part carried from it, and after
+	// conversion, so a request refused by either never reaches the policy.
+	for _, event := range events {
+		event.Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
 	}
 	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest.State, events)
 	if err != nil {
