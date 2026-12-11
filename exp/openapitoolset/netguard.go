@@ -50,6 +50,19 @@ func userAgent(toolName string) string {
 	return fmt.Sprintf("%s (tool: %s)", version.TrackingHeader(nil), toolName)
 }
 
+// withoutRedirects returns a shallow copy of c that does not follow redirects:
+// a 3xx response is returned as it is, and the tool reports it as an error
+// status. adk-python sends with follow_redirects=False for the same reasons: a
+// redirect would carry credential headers (an API key header,
+// AdditionalHeaders, HeaderProvider headers) to another origin, and its target
+// would not pass the URL checks. The copy shares c's transport, so connection
+// reuse and the dial-time guard are unchanged, and c itself is not modified.
+func withoutRedirects(c *http.Client) *http.Client {
+	cc := *c
+	cc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &cc
+}
+
 // defaultHTTPClient returns the client used when the caller supplies none. When
 // blockPrivate is set, its dialer refuses any connection to a non-global IP, so
 // the check runs against the address actually dialed and also covers a hostname

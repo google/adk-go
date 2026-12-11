@@ -70,7 +70,9 @@ type Config struct {
 	// one). Supply one to set a proxy, a custom TLS config, or any other
 	// transport option. A supplied client is used as given, so BlockPrivateNetworks
 	// then applies only the lexical scheme and hostname checks, not the dial-time
-	// IP guard; the client is responsible for its own egress policy.
+	// IP guard; the client is responsible for its own egress policy. Redirects
+	// are never followed, whatever the client's CheckRedirect: a 3xx response
+	// is reported to the model as an error status.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are

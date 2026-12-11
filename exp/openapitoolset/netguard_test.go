@@ -21,7 +21,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 func TestBlockPrivateNetworksLexical(t *testing.T) {
@@ -105,6 +108,55 @@ func TestAllowsPrivateByDefault(t *testing.T) {
 	res := runTool(t, tool, map[string]any{})
 	if res["ok"] != true {
 		t.Errorf("result = %v, want ok:true (loopback allowed by default)", res)
+	}
+}
+
+func TestRedirectsNotFollowed(t *testing.T) {
+	// A 3xx is reported as an error status, and the redirect target, which
+	// would receive the API key header, is never contacted. This holds for the
+	// default client and for a supplied client that follows redirects.
+	var targetHits atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = io.WriteString(w, `{"leaked": true}`)
+	}))
+	t.Cleanup(target.Close)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/stolen", http.StatusFound)
+	}))
+	t.Cleanup(origin.Close)
+
+	following := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{"default client", nil},
+		{"client that follows redirects", following},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetHits.Store(0)
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				Name:           "test_tool",
+				Endpoint:       Endpoint{BaseURL: origin.URL, Path: "/api", Method: "get"},
+				AuthScheme:     &toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-API-Key"},
+				AuthCredential: &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: "secret"},
+				HTTPClient:     tc.client,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := runTool(t, tool, map[string]any{})
+			if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "Status Code: 302") {
+				t.Errorf("result = %v, want an error naming Status Code: 302", res)
+			}
+			if n := targetHits.Load(); n != 0 {
+				t.Errorf("redirect target contacted %d times, want 0", n)
+			}
+		})
+	}
+	if following.CheckRedirect(nil, nil) != nil {
+		t.Error("the supplied client's CheckRedirect was modified")
 	}
 }
 

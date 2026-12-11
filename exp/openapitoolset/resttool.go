@@ -254,7 +254,7 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 	if client == nil {
 		client = defaultHTTPClient(t.blockPrivate)
 	}
-	resp, err := client.Do(req)
+	resp, err := withoutRedirects(client).Do(req)
 	if err != nil {
 		return t.errorResponse(requestErrorMessage(err)), nil
 	}
