@@ -36,10 +36,7 @@ var ErrConfirmationRequired = errors.New("requires confirmation, please approve 
 // ErrConfirmationRejected indicated that the tool call confirmation rejected.
 var ErrConfirmationRejected = errors.New("call is rejected")
 
-// Tool describes a tool available to an agent. An LLM agent uses
-// [RequestProcessor] to prepare model requests and calls [FunctionTool] or
-// [StreamingFunctionTool] for local execution. It may call the same tool
-// concurrently.
+// Tool defines the interface for a callable tool.
 type Tool interface {
 	// Name returns the name of the tool.
 	Name() string
