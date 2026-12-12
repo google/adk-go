@@ -23,6 +23,30 @@ import (
 	"google.golang.org/adk/v2/internal/schemautil"
 )
 
+func TestLowercaseTypes(t *testing.T) {
+	union := []any{"STRING", "NULL"}
+	literal := []any{"SMS", "EMAIL"}
+	branch := map[string]any{
+		"type":    union,
+		"default": map[string]any{"type": literal},
+	}
+	schema := map[string]any{
+		"$defs": map[string]any{
+			"default": map[string]any{
+				"items": map[string]any{"anyOf": []any{branch}},
+			},
+		},
+	}
+
+	schemautil.LowercaseTypes(schema)
+	if !cmp.Equal(branch["type"], []any{"string", "null"}) {
+		t.Error("nested type union was not normalized")
+	}
+	if !cmp.Equal(literal, []any{"SMS", "EMAIL"}) {
+		t.Error("normalization changed the array in a default value")
+	}
+}
+
 func TestGeminiToJSONSchema(t *testing.T) {
 	tests := []struct {
 		name    string
