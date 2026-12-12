@@ -229,7 +229,8 @@ most of this repo does, or `TODO(#1234)` when an issue tracks it. A bare
 
 - **Add a tool:** wrap a Go function with
   `functiontool.New[Args, Results](cfg, handler)` (Args/Results are structs), or
-  implement the `tool.Tool` interface for full control.
+  implement `tool.FunctionTool` or `tool.StreamingFunctionTool` for full control.
+  Implement `tool.RequestProcessor` to register a custom tool with an LLM agent.
 - **Add a toolset:** implement `tool.Toolset`; its `Tools(ctx)` may return
   different tools per invocation.
 - **Add an agent type:** follow the `agent/workflowagents/*` packages; construct

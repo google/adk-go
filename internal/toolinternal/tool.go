@@ -12,56 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package tool defines internal-only interfaces and logic for tools.
+// Package toolinternal defines internal tool logic and compatibility types.
 package toolinternal
 
 import (
 	"errors"
 	"fmt"
-	"iter"
 
-	"google.golang.org/genai"
-
-	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 )
 
+// FunctionTool retains its type identity because loadmemorytool.New returns it.
 type FunctionTool interface {
-	tool.Tool
-	Declaration() *genai.FunctionDeclaration
-	Run(ctx agent.Context, args any) (result map[string]any, err error)
+	tool.FunctionTool
 }
 
-type StreamingFunctionTool interface {
-	tool.Tool
-	Declaration() *genai.FunctionDeclaration
-	RunStream(ctx agent.Context, args any) iter.Seq2[string, error]
-}
-
-type RequestProcessor interface {
-	ProcessRequest(ctx agent.Context, req *model.LLMRequest) error
-}
-
-// ResponseDeferrer allows to skip generation of the FR by the tool.
-// Used in the cases when FR is generated externally (e.g. TaskAgentTool)
-type ResponseDeferrer interface {
-	DefersResponse() bool
-}
-
-// SkipSummarizationResultDisplayer is implemented by tools whose result
-// should still be shown to the user as text when SkipSummarization causes
-// the agent loop to end on their function response event.
-//
-// SkipSummarization is set for two opposite reasons: agenttool sets it
-// because the sub-agent already produced the final answer, which is meant to
-// be seen; other tools (UI/widget tools, pending-confirmation flows) set it
-// to suppress an internal acknowledgement that was never meant to be shown.
-// Only tools that implement this interface, with DisplayResultOnSkipSummarization
-// returning true, get their result surfaced as a visible text part.
-type SkipSummarizationResultDisplayer interface {
-	DisplayResultOnSkipSummarization() bool
-}
+type (
+	StreamingFunctionTool            = tool.StreamingFunctionTool
+	RequestProcessor                 = tool.RequestProcessor
+	ResponseDeferrer                 = tool.ResponseDeferrer
+	SkipSummarizationResultDisplayer = tool.SkipSummarizationResultDisplayer
+)
 
 // PanicError is a panic recovered from a tool's handler, or from a callback
 // that ran for a call of the tool. Its message includes the panic value and the
