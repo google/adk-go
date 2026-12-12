@@ -15,196 +15,126 @@
 package tool_test
 
 import (
-	"errors"
-	"fmt"
 	"iter"
 	"testing"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
-type transparentTool struct{ tool.Tool }
-
-func (t transparentTool) Unwrap() tool.Tool { return t.Tool }
-
-// This capability is deliberately unknown to the framework, like a capability
-// added after a third-party wrapper was written.
-type futureCapability interface {
-	Enabled() bool
-}
-
-type futureTool struct {
-	tool.Tool
-	values []string
-}
-
-func (futureTool) Enabled() bool { return true }
-
-type disabledTool struct{ transparentTool }
-
-func (disabledTool) Enabled() bool { return false }
-
-func TestAs(t *testing.T) {
-	base := &publicCapabilityTool{}
-	future := futureTool{Tool: base, values: []string{}}
-	disabled := disabledTool{transparentTool{future}}
-	for _, tc := range []struct {
-		name    string
-		tool    tool.Tool
-		found   bool
-		enabled bool
-	}{
-		{name: "nil"},
-		{name: "missing capability", tool: base},
-		{name: "non-comparable tool", tool: future, found: true, enabled: true},
-		{name: "wrapped capability", tool: transparentTool{future}, found: true, enabled: true},
-		{name: "nested wrappers", tool: transparentTool{transparentTool{future}}, found: true, enabled: true},
-		{name: "wrapped missing capability", tool: transparentTool{base}},
-		{name: "nil inner tool", tool: transparentTool{}},
-		{name: "outer override", tool: disabled, found: true},
-		{name: "nested override", tool: transparentTool{disabled}, found: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := tool.As[futureCapability](tc.tool)
-			if ok != tc.found {
-				t.Fatalf("As() found = %t, want %t", ok, tc.found)
-			}
-			if !ok {
-				if got != nil {
-					t.Fatal("As() returned a nonzero value for an absent capability")
-				}
-				return
-			}
-			if got.Enabled() != tc.enabled {
-				t.Fatal("As() resolved the wrong capability implementation")
-			}
-		})
-	}
-}
-
-type runOnlyTool struct{ transparentTool }
-
-func (runOnlyTool) Run(agent.Context, any) (map[string]any, error) {
-	return nil, errors.New("incomplete function capability")
-}
-
-func TestAsRequiresCompleteCapability(t *testing.T) {
-	base := &publicCapabilityTool{}
-	wrapped := runOnlyTool{transparentTool{base}}
-	got, ok := tool.As[tool.FunctionTool](wrapped)
-	if !ok || got != base {
-		t.Fatal("As() did not resolve the inner complete FunctionTool")
-	}
-}
-
-type publicCapabilityTool struct{}
-
+// The execution-only types satisfy the callable contracts independently of
+// the request processors that register them with an LLM agent.
 var (
-	_ tool.FunctionTool                     = (*publicCapabilityTool)(nil)
-	_ tool.StreamingFunctionTool            = (*publicCapabilityTool)(nil)
-	_ tool.RequestProcessor                 = (*publicCapabilityTool)(nil)
-	_ tool.ResponseDeferrer                 = (*publicCapabilityTool)(nil)
-	_ tool.SkipSummarizationResultDisplayer = (*publicCapabilityTool)(nil)
-	_ tool.Wrapper                          = transparentTool{}
+	_ tool.FunctionTool          = echoFunction{}
+	_ tool.StreamingFunctionTool = echoStream{}
+	_ tool.RequestProcessor      = registeredEchoFunction{}
+	_ tool.RequestProcessor      = registeredEchoStream{}
 )
 
-func (*publicCapabilityTool) Name() string        { return "custom" }
-func (*publicCapabilityTool) Description() string { return "A custom tool." }
-func (*publicCapabilityTool) IsLongRunning() bool { return false }
-func (t *publicCapabilityTool) Declaration() *genai.FunctionDeclaration {
-	return &genai.FunctionDeclaration{Name: t.Name()}
-}
-func (*publicCapabilityTool) Run(agent.Context, any) (map[string]any, error) { return nil, nil }
-func (*publicCapabilityTool) RunStream(agent.Context, any) iter.Seq2[string, error] {
-	return func(func(string, error) bool) {}
-}
-func (*publicCapabilityTool) ProcessRequest(agent.Context, *model.LLMRequest) error { return nil }
-func (*publicCapabilityTool) DefersResponse() bool                                  { return true }
-func (*publicCapabilityTool) DisplayResultOnSkipSummarization() bool                { return true }
+type echoTool struct{}
 
-// A retry decorator overrides one complete capability and uses Unwrap to
-// preserve every other capability on its inner tool.
-type retryTool struct {
-	tool.FunctionTool
-}
-
-var (
-	_ tool.FunctionTool = (*retryTool)(nil)
-	_ tool.Wrapper      = (*retryTool)(nil)
-)
-
-func (t *retryTool) Unwrap() tool.Tool { return t.FunctionTool }
-
-func (t *retryTool) Run(ctx agent.Context, args any) (map[string]any, error) {
-	result, err := t.FunctionTool.Run(ctx, args)
-	if err != nil {
-		return t.FunctionTool.Run(ctx, args)
+func (echoTool) Name() string        { return "echo" }
+func (echoTool) Description() string { return "Echo text." }
+func (echoTool) IsLongRunning() bool { return false }
+func (t echoTool) Declaration() *genai.FunctionDeclaration {
+	return &genai.FunctionDeclaration{
+		Name:        t.Name(),
+		Description: t.Description(),
+		Parameters: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{"text": {Type: genai.TypeString}},
+			Required:   []string{"text"},
+		},
 	}
-	return result, nil
 }
 
-type flakyTool struct {
-	attempts int
+type echoFunction struct{ echoTool }
+
+func (echoFunction) Run(_ agent.Context, args any) (map[string]any, error) {
+	return map[string]any{"result": args.(map[string]any)["text"]}, nil
 }
 
-func (*flakyTool) Name() string        { return "flaky" }
-func (*flakyTool) Description() string { return "A tool with a temporary failure." }
-func (*flakyTool) IsLongRunning() bool { return false }
-func (t *flakyTool) Declaration() *genai.FunctionDeclaration {
-	return &genai.FunctionDeclaration{Name: t.Name()}
+type echoStream struct{ echoTool }
+
+func (echoStream) RunStream(_ agent.Context, args any) iter.Seq2[string, error] {
+	text := args.(map[string]any)["text"].(string)
+	return func(yield func(string, error) bool) {
+		if yield("Echo: ", nil) {
+			yield(text, nil)
+		}
+	}
 }
 
-func (t *flakyTool) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
+type registeredEchoFunction struct{ echoFunction }
+
+func (t registeredEchoFunction) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
 	return toolutils.PackTool(req, t)
 }
-func (*flakyTool) DefersResponse() bool { return true }
 
-func (t *flakyTool) Run(agent.Context, any) (map[string]any, error) {
-	t.attempts++
-	if t.attempts == 1 {
-		return nil, errors.New("temporary failure")
-	}
-	return map[string]any{"attempts": t.attempts}, nil
+type registeredEchoStream struct{ echoStream }
+
+func (t registeredEchoStream) ProcessRequest(_ agent.Context, req *model.LLMRequest) error {
+	return toolutils.PackTool(req, t)
 }
 
-func ExampleAs() {
-	var wrapped tool.Tool = &retryTool{FunctionTool: &flakyTool{}}
-	callable, ok := tool.As[tool.FunctionTool](wrapped)
-	if !ok {
-		return
-	}
-	result, err := callable.Run(nil, nil)
-	if err != nil {
-		return
-	}
-	fmt.Println("Attempts:", result["attempts"])
-	_, preserved := tool.As[tool.ResponseDeferrer](wrapped)
-	fmt.Println("Deferred response capability:", preserved)
-	// Output:
-	// Attempts: 2
-	// Deferred response capability: true
-}
+func TestCustomCallableTools(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tool tool.Tool
+		want string
+	}{
+		{name: "function", tool: registeredEchoFunction{}, want: "hello"},
+		{name: "streaming", tool: registeredEchoStream{}, want: "Echo: hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := &testutil.MockModel{Responses: []*genai.Content{
+				genai.NewContentFromFunctionCall(tc.tool.Name(), map[string]any{"text": "hello"}, genai.RoleModel),
+				genai.NewContentFromText("Done.", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{
+				Name:  "echo_agent",
+				Model: model,
+				Tools: []tool.Tool{tc.tool},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() failed: %v", err)
+			}
 
-// Exposing execution methods alone does not satisfy the public tool contracts.
-type executionOnlyTool struct{ tool.Tool }
-
-func (*executionOnlyTool) Declaration() *genai.FunctionDeclaration        { return nil }
-func (*executionOnlyTool) Run(agent.Context, any) (map[string]any, error) { return nil, nil }
-func (*executionOnlyTool) RunStream(agent.Context, any) iter.Seq2[string, error] {
-	return func(func(string, error) bool) {}
-}
-
-func TestCallableContractsRequireRequestProcessor(t *testing.T) {
-	var executionOnly tool.Tool = &executionOnlyTool{Tool: &publicCapabilityTool{}}
-	if _, ok := executionOnly.(tool.FunctionTool); ok {
-		t.Error("FunctionTool accepted a tool without ProcessRequest")
-	}
-	if _, ok := executionOnly.(tool.StreamingFunctionTool); ok {
-		t.Error("StreamingFunctionTool accepted a tool without ProcessRequest")
+			var responses int
+			r := testutil.NewTestAgentRunner(t, a)
+			for event, err := range r.Run(t, "echo_session", "Echo hello.") {
+				if err != nil {
+					t.Fatalf("agent run failed: %v", err)
+				}
+				if event.Content == nil {
+					continue
+				}
+				for _, part := range event.Content.Parts {
+					if resp := part.FunctionResponse; resp != nil {
+						responses++
+						if resp.Name != tc.tool.Name() || resp.Response["result"] != tc.want {
+							t.Error("agent returned the wrong function response")
+						}
+					}
+				}
+			}
+			if responses != 1 {
+				t.Errorf("agent produced %d function responses, want one", responses)
+			}
+			if len(model.Requests) != 2 {
+				t.Fatalf("agent made %d model requests, want two", len(model.Requests))
+			}
+			config := model.Requests[0].Config
+			if config == nil || len(config.Tools) != 1 || len(config.Tools[0].FunctionDeclarations) != 1 ||
+				config.Tools[0].FunctionDeclarations[0].Name != tc.tool.Name() {
+				t.Error("first model request should advertise the custom tool")
+			}
+		})
 	}
 }

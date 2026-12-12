@@ -1191,20 +1191,14 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 // TODO: check need/feasibility of running this concurrently.
 func toolPreprocess(ctx agent.InvocationContext, req *model.LLMRequest, tools []tool.Tool) error {
 	for _, t := range tools {
+		requestProcessor, ok := t.(toolinternal.RequestProcessor)
+		if !ok {
+			return fmt.Errorf("tool %q does not implement RequestProcessor() method", t.Name())
+		}
 		// TODO: how to prevent mutation on this?
 		toolCtx := agent.NewToolContext(ctx, "", &session.EventActions{}, nil)
-		if requestProcessor, ok := tool.As[tool.RequestProcessor](t); ok {
-			_, existedBefore := req.Tools[t.Name()]
-			if err := requestProcessor.ProcessRequest(toolCtx, req); err != nil {
-				return err
-			}
-			// A processor may register an inner tool. Keep the outer decorator
-			// on the call path without repeating declaration packing.
-			if _, wrapped := t.(tool.Wrapper); wrapped && !existedBefore && req.Tools[t.Name()] != nil {
-				req.Tools[t.Name()] = t
-			}
-		} else {
-			return fmt.Errorf("tool %q does not implement RequestProcessor() method", t.Name())
+		if err := requestProcessor.ProcessRequest(toolCtx, req); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -1216,7 +1210,7 @@ func toolsetPreprocess(ctx agent.InvocationContext, req *model.LLMRequest) error
 		return nil
 	}
 	for _, toolset := range Reveal(llmAgent).Toolsets {
-		processor, ok := toolset.(tool.RequestProcessor)
+		processor, ok := toolset.(toolinternal.RequestProcessor)
 		if !ok {
 			continue // Not all toolsets implement RequestProcessor.
 		}
@@ -1727,16 +1721,16 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 							result = map[string]any{"error": errText}
 						}
 					}
-				} else if streamTool, ok := tool.As[toolinternal.StreamingFunctionTool](curTool); ok {
+				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
 					// A streaming tool goes through the same callback pipeline as
 					// a plain function tool, in live mode and outside it, as it
 					// does in adk-python. A callback that answers the call or
 					// fails it keeps the stream from starting.
-					response, cbErr := f.runBeforeToolCallbacks(toolCtx, curTool, args)
+					response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
 					switch {
 					case response != nil || cbErr != nil:
 						// A callback answered the call, so the tool never runs.
-						result = f.finishToolCall(toolCtx, curTool, args, response, cbErr)
+						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
 					case liveSess != nil:
 						cancelCtx, cancel := toolCtx.WithAgentCancel()
 						cancelToolCtx := &cancelledToolContext{
@@ -1760,7 +1754,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						// placeholder the model gets, and one that fails the call
 						// stops the stream before it starts.
 						pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
-						response, cbErr := f.finishToolCallResult(toolCtx, curTool, args, pending, nil)
+						response, cbErr := f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
 						if cbErr != nil {
 							if liveImpl != nil {
 								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
@@ -1826,15 +1820,22 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						if runErr == nil {
 							streamed = map[string]any{"result": sb.String()}
 						}
-						result = f.finishToolCall(toolCtx, curTool, args, streamed, runErr)
+						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+					}
+				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
+					err := newToolNotFoundError(fnCall.Name, toolNames)
+					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
+					if err != nil {
+						errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+						result = map[string]any{"error": errText}
 					}
 				} else {
-					result = f.callTool(toolCtx, curTool, args)
+					result = f.callTool(toolCtx, funcTool, args)
 				}
 			}
 
 			if result == nil {
-				if d, ok := tool.As[tool.ResponseDeferrer](curTool); ok && d.DefersResponse() {
+				if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
 					return
 				}
 				if curTool != nil && curTool.IsLongRunning() {
@@ -1866,7 +1867,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 			// acknowledgement - and those must not have their result leaked into
 			// a visible text part.
 			if actions := toolCtx.Actions(); actions.SkipSummarization {
-				if displayer, ok := tool.As[tool.SkipSummarizationResultDisplayer](curTool); ok && displayer.DisplayResultOnSkipSummarization() {
+				if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
 					if text, ok := displayableToolResultText(result); ok {
 						parts = append(parts, &genai.Part{Text: text})
 					}
@@ -1997,24 +1998,14 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, t tool.Tool, fArgs map[string]any) map[string]any {
-	fn, ok := tool.As[toolinternal.FunctionTool](t)
-	if !ok {
-		err := fmt.Errorf("tool %q does not implement tool.FunctionTool or tool.StreamingFunctionTool", t.Name())
-		result, err := f.runOnToolErrorCallbacks(toolCtx, t, fArgs, err)
-		if err != nil {
-			errText, _ := toolinternal.ModelErrorText(t.Name(), err)
-			return map[string]any{"error": errText}
-		}
-		return result
-	}
-	response, err := f.runBeforeToolCallbacks(toolCtx, t, fArgs)
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
-		response, err = recoverToolPanic(toolCtx, t.Name(), "", func() (map[string]any, error) {
-			return fn.Run(toolCtx, fArgs)
+		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
+			return tool.Run(toolCtx, fArgs)
 		})
 	}
-	return f.finishToolCall(toolCtx, t, fArgs, response, err)
+	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
 // finishToolCall passes the error of a tool call to the on-tool-error

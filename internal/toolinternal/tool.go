@@ -12,47 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package toolinternal retains compatibility interfaces for tool capabilities.
-// Dispatch must use tool.As to preserve capabilities through wrapper chains,
-// including when introducing new capabilities.
+// Package toolinternal defines internal tool logic and compatibility types.
 package toolinternal
 
 import (
 	"errors"
 	"fmt"
-	"iter"
 
-	"google.golang.org/genai"
-
-	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
 )
 
-// Keep the original method set and defined type: loadmemorytool.New exposes it
-// in its return type, and request processors may register execution-only adapters.
+// FunctionTool retains its type identity because loadmemorytool.New returns it.
 type FunctionTool interface {
-	tool.Tool
-	Declaration() *genai.FunctionDeclaration
-	Run(ctx agent.Context, args any) (map[string]any, error)
+	tool.FunctionTool
 }
 
-type StreamingFunctionTool interface {
-	tool.Tool
-	Declaration() *genai.FunctionDeclaration
-	RunStream(ctx agent.Context, args any) iter.Seq2[string, error]
-}
-
-type RequestProcessor interface {
-	tool.RequestProcessor
-}
-
-type ResponseDeferrer interface {
-	tool.ResponseDeferrer
-}
-
-type SkipSummarizationResultDisplayer interface {
-	tool.SkipSummarizationResultDisplayer
-}
+type (
+	StreamingFunctionTool            = tool.StreamingFunctionTool
+	RequestProcessor                 = tool.RequestProcessor
+	ResponseDeferrer                 = tool.ResponseDeferrer
+	SkipSummarizationResultDisplayer = tool.SkipSummarizationResultDisplayer
+)
 
 // PanicError is a panic recovered from a tool's handler, or from a callback
 // that ran for a call of the tool. Its message includes the panic value and the

@@ -156,18 +156,10 @@ func (p *replayPlugin) beforeTool(ctx agent.Context, t tool.Tool, args map[strin
 	if err != nil {
 		return nil, err
 	}
-	base := t
-	for {
-		wrapper, ok := base.(tool.Wrapper)
-		if !ok {
-			break
-		}
-		base = wrapper.Unwrap()
-	}
-	typeName := fmt.Sprintf("%T", base)
+	typeName := fmt.Sprintf("%T", t)
 	if !strings.HasSuffix(typeName, "agentTool") {
 		// TODO: support replay requests and responses from AgentTool.
-		if ft, ok := tool.As[toolinternal.FunctionTool](t); ok {
+		if ft, ok := t.(toolinternal.FunctionTool); ok {
 			_, err := ft.Run(ctx, args)
 			if err != nil {
 				fmt.Println("Error calling tool:", err) //nolint:forbidigo // pre-slog call site
