@@ -24,6 +24,8 @@ import (
 	"strings"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 // DefaultResponseFormatName is the structured-output format name both
@@ -236,33 +238,6 @@ func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if err := json.Unmarshal(bytes, &result); err != nil {
 		return nil, fmt.Errorf("openai: unmarshal schema: %w", err)
 	}
-	lowercaseSchemaTypes(result)
+	schemautil.LowercaseTypes(result)
 	return result, nil
-}
-
-// lowercaseSchemaTypes rewrites genai's upper-case type names, at every depth
-// of a decoded schema, to the lower case JSON Schema uses.
-func lowercaseSchemaTypes(val any) {
-	switch v := val.(type) {
-	case map[string]any:
-		if t, ok := v["type"]; ok {
-			switch tVal := t.(type) {
-			case string:
-				v["type"] = strings.ToLower(tVal)
-			case []any:
-				for i, item := range tVal {
-					if str, ok := item.(string); ok {
-						tVal[i] = strings.ToLower(str)
-					}
-				}
-			}
-		}
-		for _, child := range v {
-			lowercaseSchemaTypes(child)
-		}
-	case []any:
-		for _, child := range v {
-			lowercaseSchemaTypes(child)
-		}
-	}
 }
