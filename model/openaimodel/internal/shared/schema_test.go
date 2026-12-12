@@ -41,6 +41,21 @@ func TestSchemaToMap(t *testing.T) {
 			want:   map[string]any{"type": "string"}, // Marshals as "STRING" if using standard json, but we lower it
 		},
 		{
+			name: "literal type fields",
+			schema: &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"type": {Type: genai.TypeString}},
+				Default:    map[string]any{"type": "HTTP"},
+				Example:    map[string]any{"type": "HTTPS"},
+			},
+			want: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"type": map[string]any{"type": "string"}},
+				"default":    map[string]any{"type": "HTTP"},
+				"example":    map[string]any{"type": "HTTPS"},
+			},
+		},
+		{
 			name:    "invalid type",
 			schema:  &genai.Schema{Example: make(chan int)},
 			wantErr: true,
@@ -52,10 +67,9 @@ func TestSchemaToMap(t *testing.T) {
 			got, err := SchemaToMap(tc.schema)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("SchemaToMap() error = %v, wantErr %v", err, tc.wantErr)
-			} else {
-				if got["type"] != tc.want["type"] {
-					t.Fatalf("unexpected map: %+v, want %+v", got, tc.want)
-				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Error("SchemaToMap returned an unexpected schema")
 			}
 		})
 	}

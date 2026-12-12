@@ -21,6 +21,8 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 func validateThinkingConfig(tc *genai.ThinkingConfig) error {
@@ -112,17 +114,17 @@ func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, 
 	if err := json.Unmarshal(data, &schemaMap); err != nil || len(schemaMap) == 0 {
 		return nil, false, fmt.Errorf("%w: %s must be a non-empty JSON schema", ErrInvalidConfig, fieldName)
 	}
-	lowercaseSchemaTypes(schemaMap)
+	schemautil.LowercaseTypes(schemaMap)
 	if _, hasType := schemaMap["type"]; !hasType {
 		if _, hasProps := schemaMap["properties"]; hasProps {
 			schemaMap["type"] = "object"
 		}
 	}
-	normalizeOutputSchemaObjects(schemaMap)
+	schemautil.Walk(schemaMap, normalizeOutputSchemaObject)
 	if rootType, _ := schemaMap["type"].(string); rootType == "object" {
 		return schemaMap, false, nil
 	}
-	rewriteWrappedSchemaRefs(schemaMap)
+	schemautil.Walk(schemaMap, rewriteWrappedSchemaRef)
 	wrapped := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -140,48 +142,28 @@ func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, 
 	return wrapped, true, nil
 }
 
-func rewriteWrappedSchemaRefs(node any) {
-	switch v := node.(type) {
-	case map[string]any:
-		if ref, ok := v["$ref"].(string); ok {
-			switch {
-			case ref == "#":
-				v["$ref"] = "#/properties/" + wrappedOutputSchemaKey
-			case ref == "#/$defs" || strings.HasPrefix(ref, "#/$defs/") ||
-				ref == "#/definitions" || strings.HasPrefix(ref, "#/definitions/"):
-				// $defs and definitions are hoisted to the wrapper root.
-			case strings.HasPrefix(ref, "#/"):
-				v["$ref"] = "#/properties/" + wrappedOutputSchemaKey + ref[1:]
-			}
-		}
-		for _, child := range v {
-			rewriteWrappedSchemaRefs(child)
-		}
-	case []any:
-		for _, elem := range v {
-			rewriteWrappedSchemaRefs(elem)
-		}
+func rewriteWrappedSchemaRef(schema map[string]any) {
+	ref, _ := schema["$ref"].(string)
+	switch {
+	case ref == "#":
+		schema["$ref"] = "#/properties/" + wrappedOutputSchemaKey
+	case ref == "#/$defs" || strings.HasPrefix(ref, "#/$defs/") ||
+		ref == "#/definitions" || strings.HasPrefix(ref, "#/definitions/"):
+		// $defs and definitions are hoisted to the wrapper root.
+	case strings.HasPrefix(ref, "#/"):
+		schema["$ref"] = "#/properties/" + wrappedOutputSchemaKey + ref[1:]
 	}
 }
 
-func normalizeOutputSchemaObjects(node any) {
-	switch v := node.(type) {
-	case map[string]any:
-		if t, _ := v["type"].(string); t == "object" {
-			if _, ok := v["properties"]; !ok {
-				v["properties"] = map[string]any{}
-			}
-			if _, ok := v["additionalProperties"]; !ok {
-				v["additionalProperties"] = false
-			}
-		}
-		for _, child := range v {
-			normalizeOutputSchemaObjects(child)
-		}
-	case []any:
-		for _, elem := range v {
-			normalizeOutputSchemaObjects(elem)
-		}
+func normalizeOutputSchemaObject(schema map[string]any) {
+	if schema["type"] != "object" {
+		return
+	}
+	if _, ok := schema["properties"]; !ok {
+		schema["properties"] = map[string]any{}
+	}
+	if _, ok := schema["additionalProperties"]; !ok {
+		schema["additionalProperties"] = false
 	}
 }
 
