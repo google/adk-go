@@ -833,7 +833,7 @@ func TestNewModel_APIVersion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := llm.(*geminiModel).Client().ClientConfig().HTTPOptions.APIVersion; got != tt.want {
+			if got := llm.(*geminiModel).client.ClientConfig().HTTPOptions.APIVersion; got != tt.want {
 				t.Errorf("APIVersion = %q, want %q", got, tt.want)
 			}
 			if tt.cfg != nil && tt.cfg.HTTPOptions.APIVersion != wantCallerVersion {

@@ -76,6 +76,9 @@ var partFieldIsOutput = map[string]bool{
 	"VideoMetadata":       false, // qualifies media in another field
 	"MediaResolution":     false, // qualifies media in another field
 	"MediaProcessing":     false, // qualifies media in another field
+	"DocumentMetadata":    false, // qualifies media in another field
+	"SpreadsheetMetadata": false, // qualifies media in another field
+	"AudioMetadata":       false, // qualifies media in another field
 	"SpeechMetadata":      false, // qualifies Text
 	"PartMetadata":        false, // caller bookkeeping
 }

@@ -477,8 +477,9 @@ func TestLiveClient_PreservesHTTPOptionsAndDoesNotMutateCallerConfig(t *testing.
 	if got := h.headers.Values("User-Agent"); len(got) != 1 || got[0] != adk {
 		t.Errorf("handshake User-Agent = %q, want [%q]", got, adk)
 	}
-	if got := h.headers.Values("X-Goog-Api-Client"); len(got) != 1 || got[0] != adk+" my-app/1.0" {
-		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q]", got, adk+" my-app/1.0")
+	// genai adds its own label as a second value since 1.79.
+	if got := h.headers.Values("X-Goog-Api-Client"); len(got) != 2 || got[0] != adk+" my-app/1.0" || !strings.HasPrefix(got[1], "google-genai-sdk/") {
+		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q] followed by the genai SDK label", got, adk+" my-app/1.0")
 	}
 	if got := h.headers.Values("X-Key"); len(got) != 1 || got[0] != "k" {
 		t.Errorf("handshake X-Key = %q, want [\"k\"]", got)
