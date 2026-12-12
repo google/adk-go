@@ -25,10 +25,9 @@ import (
 
 func TestLowercaseTypes(t *testing.T) {
 	union := []any{"STRING", "NULL"}
-	literal := []any{"SMS", "EMAIL"}
 	branch := map[string]any{
 		"type":    union,
-		"default": map[string]any{"type": literal},
+		"default": map[string]any{"type": union},
 	}
 	schema := map[string]any{
 		"$defs": map[string]any{
@@ -42,8 +41,40 @@ func TestLowercaseTypes(t *testing.T) {
 	if !cmp.Equal(branch["type"], []any{"string", "null"}) {
 		t.Error("nested type union was not normalized")
 	}
-	if !cmp.Equal(literal, []any{"SMS", "EMAIL"}) {
+	if !cmp.Equal(branch["default"], map[string]any{"type": []any{"STRING", "NULL"}}) {
 		t.Error("normalization changed the array in a default value")
+	}
+}
+
+func TestLowercaseTypesSchemaList(t *testing.T) {
+	schemas := []any{
+		map[string]any{"type": []any{"STRING", nil}},
+		map[string]any{"any_of": []any{map[string]any{"type": "BOOLEAN"}}},
+	}
+	schemautil.LowercaseTypes(schemas)
+	want := []any{
+		map[string]any{"type": []any{"string", nil}},
+		map[string]any{"any_of": []any{map[string]any{"type": "boolean"}}},
+	}
+	if !cmp.Equal(schemas, want) {
+		t.Error("type names in a list of schemas were not normalized")
+	}
+}
+
+func TestLowercaseTypesSkipsUnrecognizedLocations(t *testing.T) {
+	newSchema := func() map[string]any {
+		return map[string]any{
+			"dependencies":  map[string]any{"address": map[string]any{"type": "OBJECT"}},
+			"contentSchema": map[string]any{"type": "STRING"},
+			// These keywords only contain schemas when their values are lists.
+			"anyOf":       map[string]any{"type": "NUMBER"},
+			"prefixItems": map[string]any{"type": "BOOLEAN"},
+		}
+	}
+	schema := newSchema()
+	schemautil.LowercaseTypes(schema)
+	if !cmp.Equal(schema, newSchema()) {
+		t.Error("normalized types outside the locations recognized by adk-python")
 	}
 }
 
