@@ -92,8 +92,18 @@ func New(cfg Config) (*Plugin, error) {
 //
 // For the run, agent and model callbacks, a panic fails the run: it becomes an
 // error naming the plugin and the callback, the run yields that error, and the
-// plugins registered behind the one that panicked do not run. The panic value
-// and the stack stay out of what the model and the session see.
+// plugins registered behind the one that panicked do not run. That error
+// carries nothing else: the panic value and the goroutine stack are recorded
+// on the span, and only when content capture on spans is enabled. A run error
+// is read verbatim by the model and by REST /run and SSE /run_sse clients, so
+// nothing a plugin panicked with travels in it.
+//
+// OnEventCallback is the exception, in the event loops of Run and RunLive:
+// there an error drops that event, is yielded, and the run carries on with the
+// next one, so a panic costs the event rather than the run. The runner calls
+// it on two further paths where that does not hold — delivering a
+// BeforeRunCallback reply, where a panic ends the run, and rewriting a context
+// compaction summary, where it fails the compaction.
 //
 // The three tool callbacks differ, because the flow recovers them itself. A
 // panic there fails only that tool call, which the model receives as a generic
@@ -101,11 +111,13 @@ func New(cfg Config) (*Plugin, error) {
 // callback rather than the plugin. adk-python names the plugin for these as
 // well, and Go has not followed it there.
 //
-// AfterRunCallback returns nothing and runs from a defer, so a panic there is
-// recorded on the span, when content capture on spans is enabled, and the
-// remaining plugins still run. OnAgentErrorCallback is notification-only and
-// also lets the remaining plugins run, but it records on the span whatever the
-// content-capture setting is; see its own documentation.
+// AfterRunCallback returns nothing and runs from a defer, so the span is the
+// only place a panic there can surface: the redacted message is recorded
+// whatever the content-capture setting is, which also marks the invocation's
+// span failed, the panic value and the stack only when capture is enabled, and
+// the remaining plugins still run. OnAgentErrorCallback is notification-only
+// and also lets the remaining plugins run; a panic there is recorded on the
+// span with the panic value in it, whatever the content-capture setting is.
 type Plugin struct {
 	name string
 

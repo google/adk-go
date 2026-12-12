@@ -63,10 +63,12 @@ type SkipSummarizationResultDisplayer interface {
 	DisplayResultOnSkipSummarization() bool
 }
 
-// PanicError is a panic recovered from a tool's handler, or from a callback
-// that ran for a call of the tool. Its message includes the panic value and the
+// PanicError is a panic recovered from a tool's handler, from a callback that
+// ran for a call of the tool, or from a plugin's lifecycle callback, which has
+// no tool behind it at all. Its message includes the panic value and the
 // stack, so callbacks and plugins can record them, but the flow must not show
-// it to the model.
+// it to the model, and neither must an error that leaves the process: use
+// Redacted for those.
 type PanicError struct {
 	msg string
 	// redacted is msg without the panic value and the stack.
@@ -102,7 +104,7 @@ func newPanicError(redacted string, value any, stack []byte) *PanicError {
 // the error reaches the parent's flow as a tool error, and ModelErrorText has
 // to recognize it there.
 func NewPluginPanicError(pluginName, callback string, value any, stack []byte) *PanicError {
-	return &PanicError{msg: fmt.Sprintf("plugin %q panicked in %s: %v\nstack: %s", pluginName, callback, value, stack)}
+	return newPanicError(fmt.Sprintf("plugin %q panicked in %s", pluginName, callback), value, stack)
 }
 
 func (e *PanicError) Error() string { return e.msg }

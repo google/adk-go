@@ -34,8 +34,10 @@ import (
 
 // agenttool starts its sub-runner with the parent's plugins, so a plugin
 // callback that panics while the sub-agent runs comes back to the parent as
-// that tool call's error. Nothing the run records may carry the panic value or
-// the stack: the model, the session and REST clients all read these events.
+// that tool call's error. What this pins is that the error stays a *PanicError
+// across that hop, so ModelErrorText still replaces it with the generic text:
+// the model, the session and REST clients all read these events. Redaction of
+// the error's own message is pinned in plugininternal, not here.
 // Everywhere else a plugin panic stops at the run, so without this the path
 // that turns one into a function response is not exercised.
 func TestAgentTool_PluginPanicInSubAgentStaysOutOfTheResponse(t *testing.T) {

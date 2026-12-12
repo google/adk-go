@@ -151,11 +151,103 @@ func TestRun_PluginCallbackPanicArrivesAsAnError(t *testing.T) {
 			if runErr == nil {
 				t.Fatalf("a panicking %s produced no error from Run", tc.callback)
 			}
-			for _, want := range []string{`plugin "panicker"`, tc.callback, panicValue} {
+			for _, want := range []string{`plugin "panicker"`, tc.callback} {
 				if !strings.Contains(runErr.Error(), want) {
 					t.Errorf("the error does not mention %q:\n%v", want, runErr)
 				}
 			}
+			// The run error reaches REST /run and SSE /run_sse clients, and the
+			// model, as its own text. The panic value and the goroutine stack
+			// belong on the span, not in it.
+			for _, leaked := range []string{panicValue, "goroutine "} {
+				if strings.Contains(runErr.Error(), leaked) {
+					t.Errorf("the error carries %q, want it redacted:\n%v", leaked, runErr)
+				}
+			}
 		})
+	}
+}
+
+// A panicking OnEventCallback costs the event, not the run. This is the one
+// run-level callback whose error the runner does not treat as fatal: it drops
+// the event, yields the error and goes round again, so an agent that produces
+// several events reports one failure each and the later ones are still
+// attempted. Without this, runner.go's `continue` could become a `return` and
+// every other test here would stay green, since they all assert only that an
+// error arrives.
+func TestRun_PanickingOnEventCallbackDoesNotEndTheRun(t *testing.T) {
+	t.Parallel()
+
+	const events = 3
+	ctx := t.Context()
+
+	var produced int
+	testAgent, err := agent.New(agent.Config{
+		Name: "plugin_panic_multi_event_agent",
+		Run: func(ictx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for range events {
+					produced++
+					ev := session.NewEvent(ictx, ictx.InvocationID())
+					ev.LLMResponse.Content = genai.NewContentFromText("answer", genai.RoleModel)
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	p, err := plugin.New(plugin.Config{
+		Name: "panicker",
+		OnEventCallback: func(agent.InvocationContext, *session.Event) (*session.Event, error) {
+			panic("plugin-boom")
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v", err)
+	}
+
+	svc := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:        "app",
+		Agent:          testAgent,
+		SessionService: svc,
+		PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+	if _, err := svc.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
+		t.Fatalf("session Create() error = %v", err)
+	}
+
+	msg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{genai.NewPartFromText("hi")}}
+
+	var errs, delivered int
+	for ev, err := range r.Run(ctx, "u", "s", msg, agent.RunConfig{}) {
+		if err != nil {
+			errs++
+			continue
+		}
+		if ev != nil {
+			delivered++
+		}
+	}
+
+	// One failure per event, and the agent was drained: the run did not stop
+	// at the first panic.
+	if errs != events {
+		t.Errorf("the run yielded %d errors, want one per event (%d)", errs, events)
+	}
+	if produced != events {
+		t.Errorf("the agent produced %d events, want %d: the run stopped early", produced, events)
+	}
+	// Every event was dropped in favor of its error, so none reached the caller.
+	if delivered != 0 {
+		t.Errorf("the run delivered %d events, want 0: a dropped event reached the caller", delivered)
 	}
 }
