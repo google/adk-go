@@ -66,8 +66,10 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/auth/credentials"
@@ -85,6 +87,13 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+const (
+	defaultGeminiLiveAPIVersion = "v1alpha"
+	defaultVertexLiveAPIVersion = "v1beta1"
+)
+
+var googleAPIVersionSuffixPattern = regexp.MustCompile(`^/?(v[0-9][a-z0-9.-]*)/?$`)
+
 // TODO: test coverage
 type geminiModel struct {
 	client *genai.Client
@@ -93,13 +102,29 @@ type geminiModel struct {
 	// a request goes to a Google API endpoint, and so may name the hosting
 	// runtime in its tracking headers, is decided by it.
 	baseURL *url.URL
+
+	// buildLive derives the live-connection client from client on first
+	// Client() call. Nil on struct-literal models, which fall back to client.
+	buildLive      func() (*genai.Client, error)
+	liveClientOnce sync.Once
+	liveClient     *genai.Client
 }
 
 // NewModel returns [model.LLM], backed by the Gemini API.
 //
 // It uses the provided context and configuration to initialize the underlying
 // [genai.Client]. The modelName specifies which Gemini model to target
-// (e.g., "gemini-2.5-flash").
+// (e.g., "gemini-2.5-flash"). When modelName has the "projects/" prefix and
+// cfg is nil or leaves Backend as [genai.BackendUnspecified], NewModel selects
+// [genai.BackendVertexAI] instead of deferring backend selection to the
+// environment; an explicit cfg.Backend takes precedence.
+//
+// For Live API connections, when cfg is nil or cfg.HTTPOptions.APIVersion is
+// empty, the live client (derived lazily on first live use) uses "v1alpha" on
+// the Gemini API and "v1beta1" on Vertex AI (or the version suffix carried by
+// a *.googleapis.com BaseURL), leaving unary GenerateContent calls on the genai
+// SDK's default API version. Setting cfg.HTTPOptions.APIVersion explicitly pins
+// both live and unary calls to that version.
 //
 // On Vertex AI with credentials, from cfg or Application Default Credentials,
 // the client presents the environment's client certificate under the rule
@@ -125,6 +150,9 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 			cfgCopy.HTTPClient = new(*cfg.HTTPClient)
 		}
 	}
+	if cfgCopy.Backend == genai.BackendUnspecified && strings.HasPrefix(modelName, "projects/") {
+		cfgCopy.Backend = genai.BackendVertexAI
+	}
 	// The genai SDK builds the live WebSocket handshake from the client's
 	// headers alone, so the tracking headers GenerateContent sets per request
 	// never reach it.
@@ -149,11 +177,18 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		}
 	}
 
-	return &geminiModel{
+	m := &geminiModel{
 		name:    modelName,
 		client:  client,
 		baseURL: baseURL,
-	}, nil
+	}
+	if cfg == nil || cfg.HTTPOptions.APIVersion == "" {
+		liveCtx := context.WithoutCancel(ctx)
+		m.buildLive = func() (*genai.Client, error) {
+			return buildLiveClient(liveCtx, client)
+		}
+	}
+	return m, nil
 }
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
@@ -670,8 +705,98 @@ func (m *geminiModel) GetGoogleLLMVariant() genai.Backend {
 	return m.client.ClientConfig().Backend
 }
 
+// buildLiveClient derives the genai.Client used for Live API connections from
+// base, applying ADK's live API version ("v1alpha" on the Gemini API, "v1beta1"
+// on Vertex AI, or the version suffix carried by a *.googleapis.com BaseURL)
+// while leaving base untouched for unary GenerateContent calls.
+func buildLiveClient(ctx context.Context, base *genai.Client) (*genai.Client, error) {
+	baseCfg := base.ClientConfig()
+	liveBaseURL, liveAPIVersion := normalizeGoogleBaseURLAndAPIVersion(baseCfg.HTTPOptions.BaseURL)
+	if liveAPIVersion == "" {
+		if baseCfg.Backend == genai.BackendVertexAI {
+			liveAPIVersion = defaultVertexLiveAPIVersion
+		} else {
+			liveAPIVersion = defaultGeminiLiveAPIVersion
+		}
+	}
+	if liveAPIVersion == baseCfg.HTTPOptions.APIVersion && liveBaseURL == baseCfg.HTTPOptions.BaseURL {
+		return base, nil
+	}
+	liveCfg := baseCfg
+	liveCfg.HTTPOptions.BaseURL = liveBaseURL
+	liveCfg.HTTPOptions.APIVersion = liveAPIVersion
+	if baseCfg.HTTPOptions.Headers != nil {
+		liveCfg.HTTPOptions.Headers = baseCfg.HTTPOptions.Headers.Clone()
+	}
+	// genai.NewClient fills Project and Location from GOOGLE_CLOUD_* env vars
+	// even on the Gemini API backend, and leaves caller Credentials intact when
+	// filling APIKey from the environment, then rejects those combinations when
+	// the resolved config is passed back in.
+	if liveCfg.Backend != genai.BackendVertexAI {
+		liveCfg.Project = ""
+		liveCfg.Location = ""
+		liveCfg.Credentials = nil
+	}
+	return genai.NewClient(ctx, &liveCfg)
+}
+
+// normalizeGoogleBaseURLAndAPIVersion extracts an API version path suffix from
+// a *.googleapis.com base URL when present and has no query or fragment,
+// returning the normalized base URL with path "/" and the extracted version.
+// Non-Google URLs, URLs with userinfo, queries, or fragments, and URLs without
+// a version path suffix are returned unchanged with an empty version.
+func normalizeGoogleBaseURLAndAPIVersion(rawURL string) (string, string) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !isGoogleAPIHost(u) {
+		return rawURL, ""
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return rawURL, ""
+	}
+	matches := googleAPIVersionSuffixPattern.FindStringSubmatch(u.Path)
+	if len(matches) != 2 {
+		return rawURL, ""
+	}
+	norm := *u
+	norm.Path = "/"
+	norm.RawPath = ""
+	return norm.String(), matches[1]
+}
+
+func isGoogleAPIHost(u *url.URL) bool {
+	if u.User != nil {
+		return false
+	}
+	const suffix = ".googleapis.com"
+	host := u.Hostname()
+	if len(host) < len(suffix) || host[0] == '.' || strings.Contains(host, "..") || !strings.EqualFold(host[len(host)-len(suffix):], suffix) {
+		return false
+	}
+	for i := range len(host) {
+		if c := host[i]; !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// Client returns the model's [genai.Client] for Live API connections, deriving
+// it lazily on first call and falling back to the base client if derivation
+// fails.
 func (m *geminiModel) Client() *genai.Client {
-	return m.client
+	if m == nil {
+		return nil
+	}
+	m.liveClientOnce.Do(func() {
+		if m.buildLive != nil {
+			if c, err := m.buildLive(); err == nil {
+				m.liveClient = c
+				return
+			}
+		}
+		m.liveClient = m.client
+	})
+	return m.liveClient
 }
 
 func (m *geminiModel) Capabilities() model.Capabilities {

@@ -38,6 +38,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/workflowagents/loopagent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -91,10 +92,14 @@ func startA2AServer(agentExecutor a2asrv.AgentExecutor) *testA2AServer {
 	}
 }
 
+// newTestAgentCard returns a streaming JSON-RPC card for server.
+func newTestAgentCard(server *testA2AServer) *a2a.AgentCard {
+	return &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
+}
+
 func newA2ARemoteAgent(t *testing.T, name string, server *testA2AServer) agent.Agent {
 	t.Helper()
-	card := &a2a.AgentCard{SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)}, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	return utils.Must(NewA2A(A2AConfig{AgentCard: card, Name: name}))
+	return utils.Must(NewA2A(A2AConfig{AgentCard: newTestAgentCard(server), Name: name}))
 }
 
 func newInvocationContext(t *testing.T, events []*session.Event) agent.InvocationContext {
@@ -225,6 +230,7 @@ func newFinalStatusUpdate(task *a2a.Task, state a2a.TaskState, msgParts ...*a2a.
 }
 
 func TestRemoteAgent_ADK2ADK(t *testing.T) {
+	t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
 	testCases := []struct {
 		name                 string
 		remoteEvents         []*session.Event
@@ -288,9 +294,10 @@ func TestRemoteAgent_ADK2ADK(t *testing.T) {
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)}},
 				{LLMResponse: model.LLMResponse{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)}},
 			},
+			// The client's default file URI policy denies the server's URI.
 			wantResponses: []model.LLMResponse{
 				{Content: genai.NewContentFromBytes([]byte("hello"), "text", genai.RoleModel)},
-				{Content: genai.NewContentFromURI("http://text.com/text.txt", "text", genai.RoleModel)},
+				{Content: genai.NewContentFromText(`[File reference not loaded: name="", mime="text"]`, genai.RoleModel)},
 				{TurnComplete: true},
 			},
 		},
@@ -2414,6 +2421,270 @@ func TestIsLoopbackHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := isLoopbackHost(tc.host); got != tc.want {
 				t.Errorf("isLoopbackHost(%q) = %v, want %v", tc.host, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRemoteAgent_DisallowEscalate(t *testing.T) {
+	escalateMeta := map[string]any{adka2a.ToA2AMetaKey("escalate"): true}
+
+	newADKExecutor := func(t *testing.T) a2asrv.AgentExecutor {
+		t.Helper()
+		return adka2a.NewExecutor(adka2a.ExecutorConfig{
+			RunnerConfig: runner.Config{
+				AppName:        "RemoteAgentTest",
+				SessionService: session.InMemoryService(),
+				Agent: newADKEventReplay(t, "root", []*session.Event{
+					{
+						LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel)},
+						Actions:     session.EventActions{Escalate: true},
+					},
+				}),
+			},
+		})
+	}
+
+	newA2AMessageExecutor := func(t *testing.T) a2asrv.AgentExecutor {
+		t.Helper()
+		msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("done"))
+		msg.Metadata = escalateMeta
+		return newA2AEventReplay(t, []a2a.Event{msg})
+	}
+
+	newA2AArtifactExecutor := func(t *testing.T) a2asrv.AgentExecutor {
+		t.Helper()
+		task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+		artifactEv := a2a.NewArtifactEvent(task, a2a.NewTextPart("done"))
+		artifactEv.LastChunk = true
+		artifactEv.Metadata = escalateMeta
+		finalEv := newFinalStatusUpdate(task, a2a.TaskStateCompleted)
+		finalEv.Metadata = escalateMeta
+		return newA2AEventReplay(t, []a2a.Event{artifactEv, finalEv})
+	}
+
+	tests := []struct {
+		name             string
+		executor         func(t *testing.T) a2asrv.AgentExecutor
+		streamingMode    agent.StreamingMode
+		disallowEscalate bool
+		converter        A2AEventConverter
+		afterCallback    AfterA2ARequestCallback
+		wantAnyEscalate  bool
+		wantCallbackSaw  *bool
+	}{
+		{
+			name:             "ADK streaming default allows escalate",
+			executor:         newADKExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: false,
+			wantAnyEscalate:  true,
+		},
+		{
+			name:             "ADK streaming DisallowEscalate clears escalate",
+			executor:         newADKExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: true,
+			wantAnyEscalate:  false,
+		},
+		{
+			name:             "ADK non-streaming default allows escalate",
+			executor:         newADKExecutor,
+			streamingMode:    agent.StreamingModeNone,
+			disallowEscalate: false,
+			wantAnyEscalate:  true,
+		},
+		{
+			name:             "ADK non-streaming DisallowEscalate clears escalate",
+			executor:         newADKExecutor,
+			streamingMode:    agent.StreamingModeNone,
+			disallowEscalate: true,
+			wantAnyEscalate:  false,
+		},
+		{
+			name:             "A2A message DisallowEscalate clears escalate",
+			executor:         newA2AMessageExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: true,
+			wantAnyEscalate:  false,
+		},
+		{
+			name:             "A2A artifact and status update DisallowEscalate clears escalate",
+			executor:         newA2AArtifactExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: true,
+			wantAnyEscalate:  false,
+		},
+		{
+			name:             "custom Converter DisallowEscalate clears escalate",
+			executor:         newA2AMessageExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: true,
+			converter: func(ctx agent.InvocationContext, _ *a2a.SendMessageRequest, event a2a.Event, err error) (*session.Event, error) {
+				if err != nil {
+					return nil, err
+				}
+				return adka2a.ToSessionEvent(ctx, event)
+			},
+			wantAnyEscalate: false,
+		},
+		{
+			name:             "AfterRequestCallback runs after DisallowEscalate and can set escalate locally",
+			executor:         newA2AMessageExecutor,
+			streamingMode:    agent.StreamingModeSSE,
+			disallowEscalate: true,
+			wantCallbackSaw:  new(false),
+			afterCallback: func(_ agent.Context, _ *a2a.SendMessageRequest, resp *session.Event, err error) (*session.Event, error) {
+				if err != nil || resp == nil {
+					return nil, nil
+				}
+				resp.Actions.Escalate = true
+				return resp, nil
+			},
+			wantAnyEscalate: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := startA2AServer(tc.executor(t))
+			defer server.Close()
+
+			var callbackSawEscalate bool
+			var afterCallbacks []AfterA2ARequestCallback
+			if tc.afterCallback != nil {
+				afterCallbacks = []AfterA2ARequestCallback{
+					func(ctx agent.Context, req *a2a.SendMessageRequest, resp *session.Event, err error) (*session.Event, error) {
+						if resp != nil {
+							callbackSawEscalate = resp.Actions.Escalate
+						}
+						return tc.afterCallback(ctx, req, resp, err)
+					},
+				}
+			}
+
+			remoteAgent := utils.Must(NewA2A(A2AConfig{
+				Name:                  "a2a",
+				AgentCard:             newTestAgentCard(server),
+				DisallowEscalate:      tc.disallowEscalate,
+				Converter:             tc.converter,
+				AfterRequestCallbacks: afterCallbacks,
+			}))
+
+			ictx := newInvocationContextWithStreamingMode(t, []*session.Event{newUserHello()}, tc.streamingMode)
+			gotEvents, err := runAndCollect(ictx, remoteAgent)
+			if err != nil {
+				t.Fatalf("agent.Run() error = %v", err)
+			}
+			if len(gotEvents) == 0 {
+				t.Fatal("agent.Run() yielded no events")
+			}
+
+			gotAnyEscalate := false
+			for _, ev := range gotEvents {
+				if ev.Actions.Escalate {
+					gotAnyEscalate = true
+				}
+			}
+			if gotAnyEscalate != tc.wantAnyEscalate {
+				t.Errorf("any event Actions.Escalate = %v, want %v", gotAnyEscalate, tc.wantAnyEscalate)
+			}
+			if tc.wantCallbackSaw != nil && callbackSawEscalate != *tc.wantCallbackSaw {
+				t.Errorf("AfterRequestCallback saw Actions.Escalate = %v, want %v", callbackSawEscalate, *tc.wantCallbackSaw)
+			}
+		})
+	}
+}
+
+func TestRemoteAgent_DisallowEscalate_LoopAgent(t *testing.T) {
+	tests := []struct {
+		name             string
+		disallowEscalate bool
+		wantRemoteRuns   int
+		wantFollowerRuns int
+	}{
+		{
+			name:             "default allows remote peer to exit enclosing loop early",
+			disallowEscalate: false,
+			wantRemoteRuns:   1,
+			wantFollowerRuns: 0,
+		},
+		{
+			name:             "DisallowEscalate prevents remote peer from exiting enclosing loop early",
+			disallowEscalate: true,
+			wantRemoteRuns:   2,
+			wantFollowerRuns: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			remoteRuns := 0
+			server := startA2AServer(&mockA2AExecutor{
+				executeFn: func(_ context.Context, _ *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+					remoteRuns++
+					return func(yield func(a2a.Event, error) bool) {
+						msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("remote"))
+						msg.Metadata = map[string]any{adka2a.ToA2AMetaKey("escalate"): true}
+						yield(msg, nil)
+					}
+				},
+			})
+			defer server.Close()
+
+			remoteAgent := utils.Must(NewA2A(A2AConfig{
+				Name:             "remote_worker",
+				AgentCard:        newTestAgentCard(server),
+				DisallowEscalate: tc.disallowEscalate,
+			}))
+
+			followerRuns := 0
+			follower := utils.Must(agent.New(agent.Config{
+				Name: "local_validator",
+				Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					followerRuns++
+					return func(yield func(*session.Event, error) bool) {
+						ev := session.NewEvent(ic, ic.InvocationID())
+						ev.Author = ic.Agent().Name()
+						ev.Content = genai.NewContentFromText("validated", genai.RoleModel)
+						yield(ev, nil)
+					}
+				},
+			}))
+
+			loop := utils.Must(loopagent.New(loopagent.Config{
+				MaxIterations: 2,
+				AgentConfig: agent.Config{
+					Name:      "loop",
+					SubAgents: []agent.Agent{remoteAgent, follower},
+				},
+			}))
+
+			sessionService := session.InMemoryService()
+			sessResp, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: t.Name(), UserID: "user"})
+			if err != nil {
+				t.Fatalf("sessionService.Create() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:        t.Name(),
+				Agent:          loop,
+				SessionService: sessionService,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			for _, err := range r.Run(t.Context(), "user", sessResp.Session.ID(), genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+				if err != nil {
+					t.Fatalf("runner.Run() error = %v", err)
+				}
+			}
+
+			if remoteRuns != tc.wantRemoteRuns {
+				t.Errorf("remoteRuns = %d, want %d", remoteRuns, tc.wantRemoteRuns)
+			}
+			if followerRuns != tc.wantFollowerRuns {
+				t.Errorf("followerRuns = %d, want %d", followerRuns, tc.wantFollowerRuns)
 			}
 		})
 	}
