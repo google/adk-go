@@ -17,6 +17,7 @@ package toolinternal_test
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"google.golang.org/genai"
@@ -128,6 +129,47 @@ func TestModelErrorText(t *testing.T) {
 			}
 			if panicked != tc.wantPanicked {
 				t.Errorf("ModelErrorText() panicked = %t, want %t", panicked, tc.wantPanicked)
+			}
+		})
+	}
+}
+
+// Redacted keeps what identifies the panic and drops the panic value and the
+// stack, so a redacted panic can travel in an error chain that leaves the
+// process and still be recognized as a panic.
+func TestPanicErrorRedacted(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		err  *toolinternal.PanicError
+		want string
+	}{
+		{
+			name: "tool panic",
+			err:  toolinternal.NewPanicError("testTool", "secret-user-data-123", []byte("goroutine 28 [running]:\n")),
+			want: `panic in tool "testTool"`,
+		},
+		{
+			name: "callback panic",
+			err:  toolinternal.NewCallbackPanicError("BeforeTool", "testTool", "secret-user-data-123", []byte("goroutine 28 [running]:\n")),
+			want: `panic in BeforeTool callback of tool "testTool"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			redacted := tc.err.Redacted()
+			if got := redacted.Error(); got != tc.want {
+				t.Errorf("Redacted().Error() = %q, want %q", got, tc.want)
+			}
+			if got := redacted.Redacted().Error(); got != tc.want {
+				t.Errorf("Redacted().Redacted().Error() = %q, want %q", got, tc.want)
+			}
+			if !strings.Contains(tc.err.Error(), "secret-user-data-123") {
+				t.Errorf("Redacted() changed the original error: %q", tc.err.Error())
+			}
+			if _, panicked := toolinternal.ModelErrorText("testTool", fmt.Errorf("wrapped: %w", redacted)); !panicked {
+				t.Error("ModelErrorText() does not recognize a redacted panic")
 			}
 		})
 	}
