@@ -24,6 +24,8 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 var validToolUseIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -287,7 +289,7 @@ func buildToolInputSchema(decl *genai.FunctionDeclaration) (anthropic.ToolInputS
 		return anthropic.ToolInputSchemaParam{}, fmt.Errorf("%w: tool schema for %q must be a JSON object", ErrInvalidConfig, decl.Name)
 	}
 
-	lowercaseSchemaTypes(schemaMap)
+	schemautil.LowercaseTypes(schemaMap)
 
 	var out anthropic.ToolInputSchemaParam
 	if props, ok := schemaMap["properties"]; ok && props != nil {
