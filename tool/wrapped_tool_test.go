@@ -202,6 +202,10 @@ type callOnceLLM struct{ n int }
 
 func (f *callOnceLLM) Name() string { return "fake" }
 
+func (*callOnceLLM) Capabilities() model.Capabilities {
+	return model.Capabilities{}
+}
+
 func (f *callOnceLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	f.n++
 	first := f.n == 1
