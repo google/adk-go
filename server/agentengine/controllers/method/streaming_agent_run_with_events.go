@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
@@ -71,6 +72,12 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 	if err != nil {
 		err = fmt.Errorf("decodeStreamingAgentRunWithEventsRequest() failed: %w", err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
+		return err
+	}
+	// The Python Agent Engine template substitutes "default-user-id" when
+	// request_json names no user. This handler never did and rejects it
+	// instead, so that no request runs without naming its user.
+	if err := requireUserID(runReq.UserID); err != nil {
 		return err
 	}
 	if err := s.ensureBackendSession(ctx, runReq, requestedSessionID); err != nil {
@@ -170,10 +177,12 @@ func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Co
 		return fmt.Errorf("session service is required for backend session handling")
 	}
 
+	// The runner reads the events when the run starts, so this read skips them.
 	getResp, err := s.config.SessionService.Get(ctx, &session.GetRequest{
-		AppName:   s.agentEngineID,
-		UserID:    req.UserID,
-		SessionID: requestedSessionID,
+		AppName:       s.agentEngineID,
+		UserID:        req.UserID,
+		SessionID:     requestedSessionID,
+		ExcludeEvents: true,
 	})
 	if err == nil && getResp.Session != nil {
 		req.SessionID = getResp.Session.ID()
@@ -258,6 +267,7 @@ func (s *streamingAgentRunWithEventsHandler) run(ctx context.Context, req *model
 	// The path mirrors Python AdkApp.streaming_agent_run_with_events,
 	// which does not force SSE mode. Sending both partial and final events here
 	// causes Gemini Enterprise to render duplicate answer text.
+	message = fileuriinternal.CheckContent(ctx, message, config.FileURIPolicy.CheckPart)
 	return r.Run(ctx, req.UserID, req.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeNone,
 	}), nil

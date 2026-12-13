@@ -14,6 +14,7 @@ We'd love to accept your patches and contributions to this project.
 -   [Contribution workflow](#contribution-workflow)
     -   [Finding Issues to Work On](#finding-issues-to-work-on)
     -   [Requirement for PRs](#requirement-for-prs)
+    -   [Pull request description](#pull-request-description)
     -   [Checks to run before you open a PR](#checks-to-run-before-you-open-a-pr)
     -   [Large or Complex Changes](#large-or-complex-changes)
     -   [Testing Requirements](#testing-requirements)
@@ -96,9 +97,13 @@ A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
 parsed out of a title — or while a backport pull request for it is open. Close
 that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A branch
-left behind by a run that died does not suppress anything: the next run replays
-it.
+queued again, which is how you regenerate a backport that went stale. A
+`backport/v1/pr-<n>` branch with no open pull request — its pull request was
+closed, a run died before opening one, or someone finishing a conflict by hand
+has not opened it yet — is skipped with a warning rather than failing the run.
+Open its pull request if the branch holds a finished backport, delete the
+branch to have the PR replayed, or drop `v1-needed` from the original if it
+does not need a backport after all.
 
 Backport PRs get the usual CI, because `go.yml` runs on every pull request
 whatever its base branch, and `apidiff.yml` lists `v1` among the base branches
@@ -246,8 +251,8 @@ information on using pull requests.
 -   All PRs, other than small documentation or typo fixes, must have an Issue
     associated. If a relevant issue doesn't exist, please create one first, then
     reference it from the PR description with `Closes: #<number>` or
-    `Related: #<number>`. Describe the problem and the solution in the PR
-    description as well, following the structure of our issue templates. For
+    `Related: #<number>`. Fill in the pull request template as described under
+    [Pull request description](#pull-request-description). For
     the release notes to link the issue a PR fixes, the merged commit message
     must also end with a line such as `Fixes #<number>`. On a single-commit PR,
     end your commit message with it. On a PR with several commits, the
@@ -275,6 +280,50 @@ information on using pull requests.
 -   Please include a `testing plan` section in your PR to talk about how you
     will test. This will save time for PR review. See `Testing Requirements`
     section for more details.
+
+### Pull request description
+
+Write the pull request description for a reviewer who knows ADK but has not
+seen this part of the code. Put plain words first, and introduce Go type,
+function, and file names in Solution, Behavior change, Testing Plan, and
+Additional context, where a reviewer looks for them.
+
+-   **Usage example:** While Problem explains the general gap, Usage example
+    tells one concrete user scenario as a short story in plain words (no code):
+    who is building what, what they do, what happens today, and what changes
+    with this PR.
+-   **Is it core?:** Answer yes when the change reaches every user of a main
+    ADK flow — such as agent execution, the runner loop, sessions, or the
+    default Gemini model backend — without opting in. Answer no when it only
+    touches an optional package, tool, plugin, or opt-in setting.
+-   **Breaks code at compile time?:** Answer yes if Go code that builds on the
+    current release could stop building after this change (for example, changing
+    a signature, removing an exported symbol, or adding a method on an embedded
+    type that can trigger an ambiguous selector). State what stops building and
+    why.
+-   **Changes behavior at runtime?:** Answer yes if existing code still builds
+    but can produce different results, errors, or side effects, and point to
+    Behavior change. Bug fixes that alter an observable result count as yes.
+-   **Depends on what?:** Name any other ADK components, features, or unmerged
+    pull requests this change relies on so reviewers can see what must already
+    be in place and what it touches. Write "Nothing" if it stands on its own.
+-   **Prompt:** If you used a coding agent, paste the initial prompt you wrote
+    for it inside a fenced `text` code block (using a fence longer than any
+    backtick fence inside the prompt, and with any secrets or private data
+    removed) so reviewers can see the original intent without triggering
+    GitHub mentions or auto-links. Delete this section if you did not use a
+    coding agent or do not have the prompt.
+-   **Behavior change:** For each change, state what an existing user sees
+    today, what they see after upgrading, and the test that shows it. Write
+    "Nothing" with one sentence on why if existing users see no difference.
+-   **With your source change reverted and your tests kept, which test fails?:**
+    Name the test and what it reports. For a new feature, a test that fails to
+    compile without the new API is valid. For a behavior-preserving refactor,
+    state that existing tests stay green.
+-   **Other places with the same problem:** Under Additional context, list
+    other places in the codebase that share the same bug or pattern and say
+    whether this PR fixes them. Write "None" and state what you searched for
+    when no other instances exist, or "N/A" for standalone new features.
 
 ### Checks to run before you open a PR
 

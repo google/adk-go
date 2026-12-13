@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -44,18 +45,12 @@ func (m *mockTool) Run(ctx agent.Context, args any) (map[string]any, error) { re
 
 type mockLLM struct {
 	model.LLM
-	name    string
-	variant *genai.Backend
+	name string
+	caps model.Capabilities
 }
 
-func (m *mockLLM) Name() string { return m.name }
-
-func (m *mockLLM) GetGoogleLLMVariant() genai.Backend {
-	if m.variant != nil {
-		return *m.variant
-	}
-	return genai.BackendGeminiAPI
-}
+func (m *mockLLM) Name() string                     { return m.name }
+func (m *mockLLM) Capabilities() model.Capabilities { return m.caps }
 
 func TestOutputSchemaRequestProcessor(t *testing.T) {
 	schema := &genai.Schema{
@@ -161,10 +156,9 @@ func TestOutputSchemaRequestProcessor(t *testing.T) {
 	})
 
 	t.Run("NoOpWhenNativeSupportAvailable", func(t *testing.T) {
-		// Native support = Vertex AI + Gemini 2.5+
 		llm := &mockLLM{
-			name:    "gemini-2.5-flash",
-			variant: func() *genai.Backend { return new(genai.BackendVertexAI) }(),
+			name: "gemini-2.5-flash",
+			caps: model.Capabilities{AcceptsOutputSchemaAndTools: true},
 		}
 
 		baseAgent := utils.Must(agent.New(agent.Config{Name: "VertexGemini2Agent"}))
@@ -191,6 +185,118 @@ func TestOutputSchemaRequestProcessor(t *testing.T) {
 			t.Error("set_model_response tool should NOT be added when native support is available")
 		}
 	})
+}
+
+func TestOutputSchemaRequestProcessor_LiveAndNonLive(t *testing.T) {
+	t.Parallel()
+
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"city":                {Type: genai.TypeString},
+			"temperature_celsius": {Type: genai.TypeNumber},
+		},
+		Required: []string{"city", "temperature_celsius"},
+	}
+
+	tests := []struct {
+		name              string
+		markLiveFlow      bool
+		markDifferentFlow bool
+		runCfg            *runconfig.RunConfig
+		agentRunCfg       *agent.RunConfig
+		wantSetModelResp  bool
+	}{
+		{
+			name:             "live_skips_set_model_response",
+			markLiveFlow:     true,
+			wantSetModelResp: false,
+		},
+		{
+			name:              "other_flow_on_live_ctx_injects_set_model_response",
+			markDifferentFlow: true,
+			wantSetModelResp:  true,
+		},
+		{
+			name: "live_runconfig_without_live_preprocess_injects_set_model_response",
+			runCfg: &runconfig.RunConfig{
+				StreamingMode: runconfig.StreamingModeBidi,
+				Live:          &agent.LiveRunConfig{},
+			},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_sse_injects_set_model_response",
+			runCfg:           &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeSSE},
+			agentRunCfg:      &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_none_injects_set_model_response",
+			runCfg:           &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeNone},
+			agentRunCfg:      &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			wantSetModelResp: true,
+		},
+		{
+			name:             "non_live_no_runconfig_injects_set_model_response",
+			wantSetModelResp: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			baseAgent := utils.Must(agent.New(agent.Config{Name: "weather_agent"}))
+			mockAgent := &mockLLMAgent{
+				Agent: baseAgent,
+				s: &State{
+					Model:        &mockLLM{name: "gemini-2.5-flash"},
+					OutputSchema: schema,
+					Tools:        []tool.Tool{&mockTool{name: "get_weather"}},
+				},
+			}
+
+			baseCtx := t.Context()
+			if tc.runCfg != nil {
+				baseCtx = runconfig.ToContext(baseCtx, tc.runCfg)
+			}
+			ctx := icontext.NewInvocationContext(baseCtx, icontext.InvocationContextParams{
+				Agent:     mockAgent,
+				RunConfig: tc.agentRunCfg,
+			})
+			f := &Flow{}
+			if tc.markLiveFlow {
+				ctx = withLivePreprocess(ctx, f)
+			} else if tc.markDifferentFlow {
+				ctx = withLivePreprocess(ctx, &Flow{})
+			}
+			req := &model.LLMRequest{}
+			for ev, err := range outputSchemaRequestProcessor(ctx, req, f) {
+				if ev != nil || err != nil {
+					t.Fatalf("outputSchemaRequestProcessor yielded (%v, %v)", ev, err)
+				}
+			}
+
+			_, hasTool := req.Tools["set_model_response"]
+			if hasTool != tc.wantSetModelResp {
+				t.Errorf("req.Tools has set_model_response = %t, want %t", hasTool, tc.wantSetModelResp)
+			}
+
+			hasInstruction := false
+			if req.Config != nil && req.Config.SystemInstruction != nil {
+				for _, s := range utils.TextParts(req.Config.SystemInstruction) {
+					if strings.Contains(s, "set_model_response") {
+						hasInstruction = true
+						break
+					}
+				}
+			}
+			if hasInstruction != tc.wantSetModelResp {
+				t.Errorf("SystemInstruction mentions set_model_response = %t, want %t", hasInstruction, tc.wantSetModelResp)
+			}
+		})
+	}
 }
 
 func TestCreateFinalModelResponseEvent(t *testing.T) {
