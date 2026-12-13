@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/llminternal/converters"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -70,6 +71,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stre
 	if err != nil {
 		return shared.SingleErrorSequence(err)
 	}
+	params.Input.OfInputItemList = appendContinuation(params.Input.OfInputItemList)
 	timeout := shared.RequestTimeout(req.Config)
 	if stream {
 		return m.generateStream(ctx, params, timeout)
@@ -595,4 +597,16 @@ func attachMetadata(resp *model.LLMResponse, openaiResp *oairesponses.Response) 
 // New returns a Model talking to the Responses API as modelName.
 func New(client *openai.Client, modelName string) *Model {
 	return &Model{client: client, name: modelName}
+}
+
+// OpenAIModel is a [Model] served by OpenAI's own endpoint.
+type OpenAIModel struct {
+	*Model
+}
+
+var _ genaiprovider.Reporter = OpenAIModel{}
+
+// GenAIProvider returns openai.
+func (OpenAIModel) GenAIProvider() genaiprovider.Name {
+	return "openai"
 }

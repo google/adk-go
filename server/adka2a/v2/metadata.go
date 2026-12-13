@@ -17,6 +17,7 @@ package adka2a
 import (
 	"context"
 	"maps"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -62,10 +63,14 @@ type invocationMeta struct {
 func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.ExecutorContext) invocationMeta {
 	userID, sessionID := "A2A_USER_"+reqCtx.ContextID, reqCtx.ContextID
 
-	// a2a sdk attaches authn info to the call context, use it when provided
+	// The user ID scopes the session, user-prefixed state, artifacts and memory,
+	// so it comes only from a caller the server authenticated. A name on an
+	// unauthenticated user is a claim the caller made, not one the server
+	// checked, so such a request runs as the anonymous user for its context, as
+	// adk-python and adk-js do.
 	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		if callCtx.User != nil && callCtx.User.Name != "" {
-			userID = callCtx.User.Name
+		if u := callCtx.User; u != nil && u.Authenticated && u.Name != "" {
+			userID = u.Name
 		}
 	}
 
@@ -84,7 +89,7 @@ func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.E
 	}
 }
 
-func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
+func baseEventMeta(meta invocationMeta, event *session.Event) map[string]any {
 	result := make(map[string]any)
 	maps.Copy(result, meta.eventMeta)
 
@@ -98,6 +103,11 @@ func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, err
 		}
 	}
 
+	return result
+}
+
+func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
+	result := baseEventMeta(meta, event)
 	if err := addMeta(result, metadataCitationKey, event.CitationMetadata); err != nil {
 		return nil, err
 	}
@@ -139,6 +149,8 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && len(au.Artifact.Metadata) > 0 {
 		if meta == nil {
 			meta = make(map[string]any)
+		} else {
+			meta = maps.Clone(meta)
 		}
 		maps.Copy(meta, au.Artifact.Metadata)
 	}
@@ -155,12 +167,17 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 
 	event.CustomMetadata = ToCustomMetadata(taskInfo.TaskID, taskInfo.ContextID)
 	if um, ok := meta[metadataCustomMetaKey].(map[string]any); ok {
-		if event.CustomMetadata == nil {
-			event.CustomMetadata = make(map[string]any)
+		for k, v := range um {
+			// The A2A adapter assigns task IDs and other a2a:* metadata
+			// locally. BeforeRun origin is also local to the runner.
+			if strings.HasPrefix(k, ToADKMetaKey("")) || k == plugininternal.BeforeRunReplyKey {
+				continue
+			}
+			if event.CustomMetadata == nil {
+				event.CustomMetadata = make(map[string]any)
+			}
+			event.CustomMetadata[k] = v
 		}
-		maps.Copy(event.CustomMetadata, um)
-		// BeforeRun origin is local to the runner that created the event.
-		delete(event.CustomMetadata, plugininternal.BeforeRunReplyKey)
 	}
 
 	if ec, ok := meta[metadataErrorCodeKey].(string); ok {

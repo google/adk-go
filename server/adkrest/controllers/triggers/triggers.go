@@ -42,7 +42,8 @@ import (
 	"google.golang.org/adk/v2/session/compaction"
 )
 
-// RetriableRunner runs an agent with retry semantics, creating a new session per retry.
+// RetriableRunner runs an agent with retry semantics. Each delivery gets one
+// session, which its retries share.
 type RetriableRunner struct {
 	sessionService  session.Service
 	agentLoader     agent.Loader
@@ -176,8 +177,10 @@ func (r *RetriableRunner) RunAgent(ctx context.Context, appName, userID, message
 // After MaxRetries is exhausted, raises an error to signal the upstream service (Pub/Sub, Eventarc) to retry at a higher level.
 func (r *RetriableRunner) runAgentWithRetry(ctx context.Context, runR *runner.Runner, userID, sessionID string, userMessage *genai.Content) ([]*session.Event, error) {
 	var runErr error
-	events := []*session.Event{}
 	for i := 0; i <= r.triggerConfig.MaxRetries; i++ {
+		// Fresh per attempt: a throttled attempt's events stay in the session
+		// but are not part of the result.
+		events := []*session.Event{}
 		resp := runR.Run(ctx, userID, sessionID, userMessage, agent.RunConfig{StreamingMode: agent.StreamingModeNone})
 
 		isThrottled := false

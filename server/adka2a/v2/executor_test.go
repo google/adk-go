@@ -1122,6 +1122,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 	testCases := []struct {
 		name               string
 		events             []*session.Event
+		convertEvent       func(agent.InvocationContext) (*session.Event, error)
 		createSessionFails bool
 		agentRunFails      error
 		afterEvent         AfterEventCallback
@@ -1213,17 +1214,21 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 		},
 		{
 			name: "processor failure on relayed event redacts peer metadata",
-			events: []*session.Event{
-				{
-					LLMResponse: model.LLMResponse{
-						ErrorCode:    "503",
-						ErrorMessage: "peer detail",
-						Content:      genai.NewContentFromParts([]*genai.Part{genai.NewPartFromText("structured context")}, genai.RoleModel),
-						CustomMetadata: map[string]any{
-							ToADKMetaKey("response"): map[string]any{"status": "peer detail"},
-						},
+			convertEvent: func(ctx agent.InvocationContext) (*session.Event, error) {
+				peer := &a2a.Task{
+					ID: a2a.NewTaskID(), ContextID: a2a.NewContextID(),
+					Status: a2a.TaskStatus{
+						State:   a2a.TaskStateFailed,
+						Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("report incomplete")),
 					},
-				},
+					Artifacts: []*a2a.Artifact{{Parts: []*a2a.Part{a2a.NewTextPart("report output")}}},
+					Metadata:  map[string]any{metadataErrorCodeKey: "503"},
+				}
+				event, err := ToSessionEvent(ctx, peer)
+				if err == nil {
+					event.CustomMetadata[ToADKMetaKey("response")] = map[string]any{"status": "report incomplete"}
+				}
+				return event, err
 			},
 			afterEvent: func(ExecutorContext, *session.Event, *a2a.TaskArtifactUpdateEvent) error {
 				return fmt.Errorf("plugin aborted execution")
@@ -1236,12 +1241,26 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			agent, err := newEventReplayAgent(tc.events, tc.agentRunFails)
+			var ag agent.Agent
+			var err error
+			if tc.convertEvent == nil {
+				ag, err = newEventReplayAgent(tc.events, tc.agentRunFails)
+			} else {
+				ag, err = agent.New(agent.Config{
+					Name: "test",
+					Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							event, err := tc.convertEvent(ctx)
+							yield(event, err)
+						}
+					},
+				})
+			}
 			if err != nil {
-				t.Fatalf("newEventReplayAgent() error = %v, want nil", err)
+				t.Fatalf("create test agent: %v", err)
 			}
 			sessionService := &testSessionService{Service: session.InMemoryService(), createErr: tc.createSessionFails}
-			runnerConfig := runner.Config{AppName: agent.Name(), Agent: agent, SessionService: sessionService}
+			runnerConfig := runner.Config{AppName: ag.Name(), Agent: ag, SessionService: sessionService}
 			var callbackErr error
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig:       runnerConfig,

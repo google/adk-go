@@ -44,8 +44,9 @@ const ConversationHistoryPlaceholder = "{conversation_history}"
 // in place of "europe-west4" -- and once generalized it cannot come back,
 // because the next pass sees only the previous summary and the retained tail.
 // Measured over ten conversations that each ran ten or more passes, the prompt
-// without instruction 3 lost every early detail in five of them; with it, none
-// of nine lost any. See the package doc, "What bounding costs".
+// without instruction 3 lost every early detail in five of them; with it, no
+// conversation out of nine lost everything, and 70 of 72 probes were recalled.
+// See the package doc, "What bounding costs".
 //
 // It asks only for what the user stated, which is narrower than the problem.
 // Identifiers that arrive in a tool response decay the same way, and for a
@@ -117,6 +118,12 @@ type LLMSummarizerConfig struct {
 	// pasted documents and tool results re-emitted as text, so capping only tool
 	// content made the cost of the same payload depend on which kind of part it
 	// arrived in.
+	//
+	// The previous summary, which tail retention passes back in, is the one
+	// exception. It is rendered whole while the transcript fits within
+	// MaxTranscriptChars, and otherwise keeps as much as the remaining budget
+	// allows, never less than any other part is given. With a negative
+	// MaxTranscriptChars it is always rendered whole.
 	MaxToolContentChars int
 
 	// MaxTranscriptChars caps the whole rendered transcript. Defaults to
@@ -309,7 +316,10 @@ func hasText(c *genai.Content) bool {
 // inside the transcript, and the summarizer has no way to tell a forged turn
 // from a real one. Escaping keeps every rendered line attributable to the
 // author the framework recorded.
-func (s *LLMSummarizer) formatEvents(events []*session.Event, cap int) string {
+//
+// Each part is truncated to cap characters, except the text of a prior summary,
+// which is truncated to summaryCap. A negative value disables truncation.
+func (s *LLMSummarizer) formatEvents(events []*session.Event, cap, summaryCap int) string {
 	var lines []string
 	for _, ev := range events {
 		content := utils.Content(ev)
@@ -327,7 +337,16 @@ func (s *LLMSummarizer) formatEvents(events []*session.Event, cap int) string {
 					lines = append(lines, fmt.Sprintf("%s (thought): %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, cap))))
 				}
 			case p.Text != "":
-				lines = append(lines, fmt.Sprintf("%s: %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, cap))))
+				// A prior summary takes summaryCap rather than cap. Tail
+				// retention re-ingests it as an ordinary model turn, and
+				// anything cut from it here is gone for good, because the next
+				// pass sees only what was rendered. Summaries of about 4,000
+				// characters were measured against the 2,000 default.
+				limit := cap
+				if isCompaction {
+					limit = summaryCap
+				}
+				lines = append(lines, fmt.Sprintf("%s: %s", escapeLines(ev.Author), escapeLines(s.truncateTo(p.Text, limit))))
 			}
 			if p.FunctionCall != nil {
 				lines = append(lines, fmt.Sprintf("%s called tool: %s(%s)",
@@ -545,6 +564,13 @@ const truncationSuffixBudget = 32
 // renderTranscript renders events, keeping the result within the configured
 // transcript budget.
 //
+// A prior summary is rendered whole when the transcript fits that way. When it
+// does not, every part, the summary included, is first rendered against the
+// per-item cap, and the summary then gets nearly all the room left in the
+// budget.
+// So an ordinary part never renders longer than MaxToolContentChars, and the
+// summary never renders shorter than an ordinary part is allowed to.
+//
 // A single oversized part is shrunk first, since one pasted document should not
 // cost the whole budget. If the transcript still does not fit, that is a window
 // too large rather than a part too large, and it is reported instead of
@@ -552,12 +578,45 @@ const truncationSuffixBudget = 32
 // covered, so dropping the oldest from the transcript while still deleting them
 // from history would lose them with nothing standing in their place.
 func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error) {
-	transcript := s.formatEvents(events, s.maxToolContentChars)
+	transcript := s.formatEvents(events, s.maxToolContentChars, -1)
 	size := utf8.RuneCountInString(transcript)
 	if s.maxTranscriptChars < 0 || size <= s.maxTranscriptChars {
 		return transcript, nil
 	}
 
+	partCap := s.maxToolContentChars
+	transcript = s.formatEvents(events, partCap, partCap)
+	size = utf8.RuneCountInString(transcript)
+	if size > s.maxTranscriptChars {
+		transcript, size, partCap = s.shrinkParts(events, transcript, size)
+	}
+	if size > s.maxTranscriptChars {
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
+			size, s.maxTranscriptChars, len(events))
+	}
+
+	// Widen the prior summary into the room left in the budget. The cap that
+	// fits is searched for rather than computed, because rendered size does
+	// not track the cap one for one: an escaped line break renders two
+	// characters wide, and a summary in several parts grows in each of them.
+	// lo always fits, and no part can render longer than the whole budget.
+	for lo, hi := partCap, s.maxTranscriptChars+1; hi-lo > 1; {
+		mid := lo + (hi-lo)/2
+		if wider := s.formatEvents(events, partCap, mid); utf8.RuneCountInString(wider) <= s.maxTranscriptChars {
+			lo, transcript = mid, wider
+		} else {
+			hi = mid
+		}
+	}
+	return transcript, nil
+}
+
+// shrinkParts re-renders events with a per-part cap derived from the
+// transcript budget, applied to every part alike. It returns the smaller of
+// that and transcript, which has size runes, along with the cap the returned
+// transcript was rendered at.
+func (s *LLMSummarizer) shrinkParts(events []*session.Event, transcript string, size int) (string, int, int) {
+	partCap := s.maxToolContentChars
 	// Second pass with a per-part cap derived from the budget, so a few large
 	// parts are shrunk rather than the whole window being refused.
 	//
@@ -583,16 +642,12 @@ func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error
 		// instead of shrunk, and since selection is size-capped the same window
 		// was refused on every later turn and compaction stopped for good.
 		if cap := s.maxTranscriptChars/parts - s.perPartOverhead(events); cap > 0 && (s.maxToolContentChars < 0 || cap < s.maxToolContentChars) {
-			if shrunk := s.formatEvents(events, cap); utf8.RuneCountInString(shrunk) < size {
-				transcript, size = shrunk, utf8.RuneCountInString(shrunk)
+			if shrunk := s.formatEvents(events, cap, cap); utf8.RuneCountInString(shrunk) < size {
+				transcript, size, partCap = shrunk, utf8.RuneCountInString(shrunk), cap
 			}
 		}
 	}
-	if size <= s.maxTranscriptChars {
-		return transcript, nil
-	}
-	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
-		size, s.maxTranscriptChars, len(events))
+	return transcript, size, partCap
 }
 
 // countRenderedParts counts the parts formatEvents would render a line for.

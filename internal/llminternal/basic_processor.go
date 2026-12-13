@@ -15,12 +15,14 @@
 package llminternal
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"maps"
 	"net/http"
 	"reflect"
 	"slices"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -65,7 +67,14 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 		// structured output for tasks is collected via the FinishTaskTool's
 		// declaration (the model emits the value inside the finish_task
 		// FC args, not as a structured text response).
-		if state.Mode != ModeTask {
+		//
+		// Live runs (RunLive) skip OutputSchema too: the Live API accepts no
+		// response schema and has no single final turn to structure. Unlike
+		// adk-python's basic.py:110-115, which still writes response_schema onto
+		// llm_request.config (then ignored by live_connect_config), skipping it
+		// here keeps LLMRequest.Config free of unused ResponseSchema and
+		// ResponseMIMEType for subsequent request processors.
+		if state.Mode != ModeTask && !isLivePreprocess(ctx, f) {
 			if schema := outputSchemaFor(ctx, state); schema != nil && !needOutputSchemaProcessor(state) {
 				req.Config.ResponseSchema = schema
 				req.Config.ResponseMIMEType = "application/json"
@@ -75,6 +84,17 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 		// TODO: missing features
 		//  populate LLMRequest LiveConnectConfig setting
 	}
+}
+
+type livePreprocessKey struct{}
+
+func withLivePreprocess(ctx agent.InvocationContext, f *Flow) agent.InvocationContext {
+	return ctx.WithContext(context.WithValue(ctx, livePreprocessKey{}, f))
+}
+
+func isLivePreprocess(ctx context.Context, f *Flow) bool {
+	liveFlow, _ := ctx.Value(livePreprocessKey{}).(*Flow)
+	return liveFlow != nil && liveFlow == f
 }
 
 // runHTTPOptionsFor returns the part of the run's HTTP options opts to merge
@@ -158,14 +178,15 @@ func canonicalizeHeaders(h http.Header) http.Header {
 // same copy basicRequestProcessor makes for every agent request: pointers,
 // slices, maps, and struct fields are copied recursively, while values held in
 // interface-typed fields, such as HTTPOptions.ExtraBody entries or
-// ResponseJsonSchema, remain shared with cfg. Like clone, it panics on a
-// struct with unexported fields.
+// ResponseJsonSchema, remain shared with cfg. A time.Time, such as those of a
+// Google Search TimeRangeFilter, is copied by value.
 func CloneGenerateContentConfig(cfg *genai.GenerateContentConfig) *genai.GenerateContentConfig {
 	return clone(cfg)
 }
 
 // clone returns a deep copy of the src.
-// NOTE: this does not work for types with unexported fields.
+// NOTE: this panics on a struct with unexported fields that it walks into,
+// other than a time.Time. A value held in an interface is not walked.
 func clone[M any](src M) M {
 	val := reflect.ValueOf(src)
 
@@ -199,7 +220,8 @@ func clone[M any](src M) M {
 // either the zero value of src's type or a shallow copy of src. Structs,
 // pointers, slices and maps are copied recursively; values of every other
 // kind, including interfaces and arrays, are assigned, so what an interface
-// holds stays shared.
+// holds stays shared. A time.Time is assigned too: its fields are
+// unexported, and the time package intends it to be copied by value.
 //
 // It writes into dst in place and copies slices of assigned kinds, such as
 // []byte, with one reflect.Copy, so it allocates only the pointers, slices
@@ -209,6 +231,9 @@ func deepCopy(src, dst reflect.Value) {
 	case reflect.Struct:
 		// Assign every field, then replace the ones that need a deep copy.
 		dst.Set(src)
+		if src.Type() == timeType {
+			return
+		}
 		for i := range src.NumField() {
 			// dst is settable, so its field is settable exactly when the
 			// field is exported.
@@ -275,6 +300,10 @@ func deepCopy(src, dst reflect.Value) {
 		dst.Set(src)
 	}
 }
+
+// timeType is the one struct type with unexported fields that deepCopy
+// assigns rather than walks.
+var timeType = reflect.TypeFor[time.Time]()
 
 // assignedKind reports whether deepCopy copies values of kind k by plain
 // assignment.
