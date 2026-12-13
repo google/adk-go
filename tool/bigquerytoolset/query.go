@@ -87,6 +87,9 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 	if err != nil {
 		return nil, err
 	}
+	if session != nil {
+		b.sessions.touch(sessionKeyOf(ctx, projectID), session)
+	}
 	result := map[string]any{"status": "SUCCESS", "rows": rows}
 	if truncated {
 		result["result_is_likely_truncated"] = true

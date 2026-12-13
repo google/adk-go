@@ -1271,17 +1271,22 @@ func TestSessionCacheRecency(t *testing.T) {
 }
 
 // TestSessionCacheExpiry checks that a session is forgotten before BigQuery
-// ends it for being idle or old, and that each use resets the idle time.
+// ends it for being idle or old, and that only a query run in it, not a
+// lookup, resets the idle time.
 func TestSessionCacheExpiry(t *testing.T) {
 	k := sessionKey{app: "app", user: "user", session: "s", project: "p"}
 	tests := []struct {
 		name  string
 		steps []time.Duration
-		want  bool
+		// lookupOnly skips the touch after each lookup, as when the query
+		// fails.
+		lookupOnly bool
+		want       bool
 	}{
 		{name: "used within idle limit", steps: []time.Duration{sessionIdleLimit - time.Minute}, want: true},
 		{name: "idle too long", steps: []time.Duration{sessionIdleLimit}},
-		{name: "each use resets idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, sessionIdleLimit - time.Minute}, want: true},
+		{name: "each query resets idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, sessionIdleLimit - time.Minute}, want: true},
+		{name: "lookups do not reset idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, time.Minute}, lookupOnly: true},
 		{name: "too old despite use", steps: slices.Repeat([]time.Duration{20 * time.Hour}, 9)},
 	}
 	for _, tc := range tests {
@@ -1293,12 +1298,89 @@ func TestSessionCacheExpiry(t *testing.T) {
 			for _, d := range tc.steps {
 				now = now.Add(d)
 				got = c.get(k)
+				if got != nil && !tc.lookupOnly {
+					c.touch(k, got)
+				}
 			}
 			if (got != nil) != tc.want {
 				t.Errorf("get() = %v, want a session: %t", got, tc.want)
 			}
 			if !tc.want && (len(c.sessions) != 0 || len(c.order) != 0) {
 				t.Errorf("cache holds %d sessions and %d keys after expiry, want none", len(c.sessions), len(c.order))
+			}
+		})
+	}
+}
+
+// TestSessionCacheTouchReplaced checks that a query that ran in a session
+// since replaced for its key does not reset the idle time of the new one.
+func TestSessionCacheTouchReplaced(t *testing.T) {
+	k := sessionKey{app: "app", user: "user", session: "s", project: "p"}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := sessionCache{now: func() time.Time { return now }}
+	old := c.add(k, &bqSession{id: "old"})
+	now = now.Add(sessionIdleLimit)
+	c.get(k)
+	c.add(k, &bqSession{id: "new"})
+	now = now.Add(sessionIdleLimit - time.Minute)
+	c.touch(k, old)
+	now = now.Add(time.Minute)
+	if got := c.get(k); got != nil {
+		t.Errorf("get() = %v, want nil: touching the replaced session reset the new one", got)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedFailedQueryIdle checks that only a
+// successful query keeps a BigQuery session from going idle, so one that
+// BigQuery ended early is replaced after the idle limit.
+func TestExecuteSQL_WriteModeProtectedFailedQueryIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		query       string
+		wantCreated int
+	}{
+		{name: "successful query", query: "SELECT 1", wantCreated: 1},
+		{name: "failed query", query: "SELECT fail", wantCreated: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := 0
+			dryRuns := fakeResponse{bodyFor: func(body string) string {
+				if strings.Contains(body, `"createSession":true`) {
+					created++
+					return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"a"}}},"statistics":{"sessionInfo":{"sessionId":"sess` + strconv.Itoa(created) + `"}}}`
+				}
+				return selectDryRun
+			}}
+			queries := fakeResponse{bodyFor: func(body string) string {
+				if strings.Contains(body, "fail") {
+					return `{"jobComplete":false}`
+				}
+				return ddlResult
+			}}
+			f := newFakeBigQuery(t, map[string]fakeResponse{dryRunPath: dryRuns, queryPath: queries})
+			cfg := Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}
+			c, err := newClient(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("newClient() error = %v", err)
+			}
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			b := &bigQuery{client: c, maxRows: defaultMaxQueryResultRows, writeMode: WriteModeProtected, sessions: sessionCache{now: func() time.Time { return now }}}
+			ctx := newToolContext(t, t.Context(), nil)
+
+			if _, err := b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: "SELECT 1"}); err != nil {
+				t.Fatalf("first executeSQL() error = %v", err)
+			}
+			now = now.Add(sessionIdleLimit - time.Minute)
+			_, err = b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: tc.query})
+			if (err != nil) != (tc.query != "SELECT 1") {
+				t.Fatalf("second executeSQL() error = %v", err)
+			}
+			now = now.Add(time.Minute)
+			if _, err := b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: "SELECT 1"}); err != nil {
+				t.Fatalf("third executeSQL() error = %v", err)
+			}
+			if created != tc.wantCreated {
+				t.Errorf("created %d BigQuery sessions, want %d", created, tc.wantCreated)
 			}
 		})
 	}

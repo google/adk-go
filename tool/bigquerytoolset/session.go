@@ -62,6 +62,10 @@ type sessionKey struct {
 	app, user, session, project string
 }
 
+func sessionKeyOf(ctx agent.Context, projectID string) sessionKey {
+	return sessionKey{app: ctx.AppName(), user: ctx.UserID(), session: ctx.SessionID(), project: projectID}
+}
+
 // sessionCache remembers BigQuery sessions here rather than in session state,
 // as adk-python does, because the caller can write state: a session taken
 // from there could be one created for someone else, and would decide which
@@ -88,7 +92,8 @@ func (c *sessionCache) clock() time.Time {
 }
 
 // get returns the session of k, or nil when there is none or BigQuery may
-// have ended it.
+// have ended it. It leaves the idle time to touch, so a session BigQuery
+// ended early is not kept alive by calls that only fail in it.
 func (c *sessionCache) get(k sessionKey) *bqSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -102,9 +107,17 @@ func (c *sessionCache) get(k sessionKey) *bqSession {
 		delete(c.sessions, k)
 		return nil
 	}
-	e.used = now
 	c.order = append(c.order, k)
 	return e.s
+}
+
+// touch resets the idle time of s, the session of k, after a query ran in it.
+func (c *sessionCache) touch(k sessionKey, s *bqSession) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if e, ok := c.sessions[k]; ok && e.s == s {
+		e.used = c.clock()
+	}
 }
 
 // add remembers s for k and returns the session kept for k, which is the one
@@ -131,7 +144,7 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 // session returns the BigQuery session of the call's ADK session in project
 // projectID, creating it with a dry run on first use.
 func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
-	key := sessionKey{app: ctx.AppName(), user: ctx.UserID(), session: ctx.SessionID(), project: projectID}
+	key := sessionKeyOf(ctx, projectID)
 	if bs := b.sessions.get(key); bs != nil {
 		return bs, nil
 	}

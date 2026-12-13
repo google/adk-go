@@ -70,7 +70,9 @@ type Config struct {
 	// Location is the BigQuery location, such as "US" or "europe-west4", that
 	// execute_sql runs queries in and get_job_info looks jobs up in. Unset,
 	// BigQuery picks the location of a query from the tables it reads, and
-	// jobs outside the US and EU multi-regions are not found.
+	// jobs outside the US and EU multi-regions are not found. With
+	// WriteModeProtected, unset means BigQuery's default location instead
+	// (see WriteModeProtected).
 	Location string
 
 	// ComputeProjectID, when set, is the only project execute_sql runs
