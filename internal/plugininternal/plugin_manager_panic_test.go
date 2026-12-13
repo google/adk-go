@@ -76,18 +76,25 @@ func managerWith(t *testing.T, cfgs ...plugin.Config) *PluginManager {
 // A plugin is third-party code. The run-level callbacks have no recovery above
 // them: a panic in one used to unwind whichever goroutine was draining
 // Runner.Run, so the caller's `for ev, err := range` never saw an error and a
-// host application had to wrap every run in a recover. The tool callbacks
-// reach their caller through recoverToolPanic and the model callbacks through
-// the node scheduler, so those already end as errors and are left alone.
-func TestPluginManager_CallbackPanicBecomesAnError(t *testing.T) {
-	t.Parallel()
+// host application had to wrap every run in a recover. Which of them survived
+// depended on the root agent rather than on the callback -- under an llmagent
+// the node scheduler turned the agent and model callbacks' panics into errors,
+// and under any other root the same panic escaped -- so all eight are covered
+// here and the behavior no longer varies by root. The three tool callbacks are
+// left alone: recoverToolPanic already turns their panics into an error naming
+// the tool.
+// panicCallbackCase is one wrapped callback, configured to panic, with the way
+// to invoke it.
+type panicCallbackCase struct {
+	name     string
+	callback string
+	cfg      func(*plugin.Config)
+	run      func(*PluginManager, agent.InvocationContext, agent.Context) error
+}
 
-	tests := []struct {
-		name     string
-		callback string
-		cfg      func(*plugin.Config)
-		run      func(*PluginManager, agent.InvocationContext, agent.Context) error
-	}{
+// panicCallbackCases covers every callback callPlugin wraps.
+func panicCallbackCases() []panicCallbackCase {
+	return []panicCallbackCase{
 		{
 			name:     "on user message",
 			callback: "OnUserMessageCallback",
@@ -193,6 +200,12 @@ func TestPluginManager_CallbackPanicBecomesAnError(t *testing.T) {
 			},
 		},
 	}
+}
+
+func TestPluginManager_CallbackPanicBecomesAnError(t *testing.T) {
+	t.Parallel()
+
+	tests := panicCallbackCases()
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -279,10 +292,10 @@ func TestPluginManager_AfterRunCallbackPanicIsIsolated(t *testing.T) {
 	}
 }
 
-// recordPanicOnSpan runs call under a fresh invocation span with the given
-// content-capture mode and returns the exception messages recorded on that
-// span, together with its final status.
-func recordPanicOnSpan(t *testing.T, capture string, call func(*PluginManager, agent.InvocationContext)) ([]string, sdktrace.Status) {
+// recordPanicOnSpan configures one plugin with cfg, runs call under a fresh
+// invocation span with the given content-capture mode, and returns the
+// exception messages recorded on that span together with its final status.
+func recordPanicOnSpan(t *testing.T, capture string, cfg func(*plugin.Config), call func(*PluginManager, agent.InvocationContext, agent.Context)) ([]string, sdktrace.Status) {
 	t.Helper()
 	// t.Setenv makes a test using this non-parallel, which is what keeps the
 	// capture mode it applies from reaching another test.
@@ -292,16 +305,10 @@ func recordPanicOnSpan(t *testing.T, capture string, call func(*PluginManager, a
 	t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", capture)
 	telemetry.ApplyEnv()
 
-	pm := managerWith(t, plugin.Config{
-		Name:             "panicker",
-		AfterRunCallback: func(agent.InvocationContext) { panic(pluginPanicValue) },
-		BeforeRunCallback: func(agent.InvocationContext) (*genai.Content, error) {
-			panic(pluginPanicValue)
-		},
-		BeforeAgentCallback: func(agent.Context) (*genai.Content, error) {
-			panic(pluginPanicValue)
-		},
-	})
+	pluginCfg := plugin.Config{Name: "panicker"}
+	cfg(&pluginCfg)
+	pm := managerWith(t, pluginCfg)
+
 	spanCtx, span := telemetry.StartTrace(t.Context(), "invocation")
 	a, err := agent.New(agent.Config{
 		Name: "agent_1",
@@ -325,7 +332,7 @@ func recordPanicOnSpan(t *testing.T, capture string, call func(*PluginManager, a
 				t.Fatalf("the panic escaped the plugin manager: %v", r)
 			}
 		}()
-		call(pm, ictx)
+		call(pm, ictx, icontext.NewCallbackContext(ictx))
 	}()
 	span.End()
 
@@ -369,9 +376,13 @@ func TestPluginManager_AfterRunCallbackPanicOnSpan(t *testing.T) {
 		{name: "no content capture", capture: "", wantOnSpan: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			recorded, status := recordPanicOnSpan(t, tc.capture, func(pm *PluginManager, ictx agent.InvocationContext) {
-				pm.RunAfterRunCallback(ictx)
-			})
+			recorded, status := recordPanicOnSpan(t, tc.capture,
+				func(c *plugin.Config) {
+					c.AfterRunCallback = func(agent.InvocationContext) { panic(pluginPanicValue) }
+				},
+				func(pm *PluginManager, ictx agent.InvocationContext, _ agent.Context) {
+					pm.RunAfterRunCallback(ictx)
+				})
 
 			if onSpan := carries(recorded, pluginPanicValue, "AfterRunCallback"); onSpan != tc.wantOnSpan {
 				t.Errorf("the panic value is on the span = %v, want %v; recorded %q", onSpan, tc.wantOnSpan, recorded)
@@ -379,12 +390,14 @@ func TestPluginManager_AfterRunCallbackPanicOnSpan(t *testing.T) {
 			if !carries(recorded, `plugin "panicker" panicked in AfterRunCallback`) {
 				t.Errorf("the redacted panic is not on the span; recorded %q", recorded)
 			}
-			// Recording it through telemetry.RecordError also fails the span.
-			// The run itself succeeded, so this is the one signal that
-			// something went wrong after the answer shipped; a trace-based
-			// alert sees it.
-			if status.Code != codes.Error {
-				t.Errorf("span status = %v, want %v (the panic must fail the span)", status.Code, codes.Error)
+			// The exception event is the whole signal: the status stays Unset.
+			// Going through telemetry.RecordError would fail the span, and
+			// under agenttool that span is the enclosing execute_tool one
+			// (StartInvocationSpan hands a nested runner a no-op span and an
+			// unchanged context), so a tool that succeeded would be reported
+			// as failed.
+			if status.Code == codes.Error {
+				t.Errorf("span status = %v, want it left alone: the run delivered its answer", status.Code)
 			}
 			if strings.Contains(status.Description, pluginPanicValue) {
 				t.Errorf("the span status carries the panic value: %q", status.Description)
@@ -397,30 +410,11 @@ func TestPluginManager_AfterRunCallbackPanicOnSpan(t *testing.T) {
 // stack have to reach the span instead or they are lost to an operator
 // entirely. They are exception data, so they are recorded only when content
 // capture is on, as telemetry.RecordPanic decides and as the workflow
-// scheduler already does for a node panic.
+// scheduler already does for a node panic. Every callback callPlugin wraps is
+// covered, since they are handed an agent.InvocationContext or an
+// agent.Context and the span is read off whichever one arrives.
 func TestPluginManager_CallbackPanicReachesTheSpan(t *testing.T) {
-	// The wrapped callbacks are handed either an agent.InvocationContext or an
-	// agent.Context, and the span is read off whichever one arrives, so both
-	// forms are exercised.
-	for _, cb := range []struct {
-		name string
-		call func(*PluginManager, agent.InvocationContext) error
-	}{
-		{
-			name: "BeforeRunCallback",
-			call: func(pm *PluginManager, ictx agent.InvocationContext) error {
-				_, err := pm.RunBeforeRunCallback(ictx)
-				return err
-			},
-		},
-		{
-			name: "BeforeAgentCallback",
-			call: func(pm *PluginManager, ictx agent.InvocationContext) error {
-				_, err := pm.RunBeforeAgentCallback(icontext.NewCallbackContext(ictx))
-				return err
-			},
-		},
-	} {
+	for _, cb := range panicCallbackCases() {
 		for _, tc := range []struct {
 			name       string
 			capture    string
@@ -431,14 +425,15 @@ func TestPluginManager_CallbackPanicReachesTheSpan(t *testing.T) {
 		} {
 			t.Run(cb.name+"/"+tc.name, func(t *testing.T) {
 				var runErr error
-				recorded, _ := recordPanicOnSpan(t, tc.capture, func(pm *PluginManager, ictx agent.InvocationContext) {
-					runErr = cb.call(pm, ictx)
-				})
+				recorded, _ := recordPanicOnSpan(t, tc.capture, cb.cfg,
+					func(pm *PluginManager, ictx agent.InvocationContext, cctx agent.Context) {
+						runErr = cb.run(pm, ictx, cctx)
+					})
 
 				if runErr == nil {
-					t.Fatalf("a panicking %s produced no error", cb.name)
+					t.Fatalf("a panicking %s produced no error", cb.callback)
 				}
-				if onSpan := carries(recorded, pluginPanicValue, cb.name); onSpan != tc.wantOnSpan {
+				if onSpan := carries(recorded, pluginPanicValue, cb.callback); onSpan != tc.wantOnSpan {
 					t.Errorf("the panic value is on the span = %v, want %v; recorded %q", onSpan, tc.wantOnSpan, recorded)
 				}
 			})

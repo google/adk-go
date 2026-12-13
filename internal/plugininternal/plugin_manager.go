@@ -198,10 +198,15 @@ func (pm *PluginManager) RunBeforeRunCallback(cctx agent.InvocationContext) (*ge
 // The redacted error is recorded on the span unconditionally, so that a panic
 // here is visible to an operator running with content capture off, which is
 // the default; the panic value and the stack go through telemetry.RecordPanic,
-// which writes them only when capture is on. Recording it through
-// telemetry.RecordError also sets the span's status to Error, so an
-// invocation whose answer reached the caller is still reported as failed when
-// a plugin panicked while cleaning up after it.
+// which writes them only when capture is on.
+//
+// It goes on as a bare exception event rather than through
+// telemetry.RecordError, which would also set the span's status. The span here
+// is not always this run's: a nested runner gets a no-op span from
+// StartInvocationSpan and an unchanged context, so under agenttool
+// trace.SpanFromContext resolves to the enclosing execute_tool span, and
+// failing it would report a tool that succeeded as failed. The run that owns
+// this callback has already delivered its answer either way.
 func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
 	for _, plugin := range pm.plugins {
 		callback := plugin.AfterRunCallback()
@@ -213,7 +218,7 @@ func (pm *PluginManager) RunAfterRunCallback(cctx agent.InvocationContext) {
 				if r := recover(); r != nil {
 					fullErr := toolinternal.NewPluginPanicError(plugin.Name(), "AfterRunCallback", r, debug.Stack())
 					span := trace.SpanFromContext(cctx)
-					telemetry.RecordError(span, fullErr.Redacted())
+					span.RecordError(fullErr.Redacted())
 					telemetry.RecordPanic(span, fullErr)
 				}
 			}()

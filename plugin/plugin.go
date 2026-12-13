@@ -112,10 +112,11 @@ func New(cfg Config) (*Plugin, error) {
 // well, and Go has not followed it there.
 //
 // AfterRunCallback returns nothing and runs from a defer, so the span is the
-// only place a panic there can surface: the redacted message is recorded
-// whatever the content-capture setting is, which also marks the invocation's
-// span failed, the panic value and the stack only when capture is enabled, and
-// the remaining plugins still run. OnAgentErrorCallback is notification-only
+// only place a panic there can surface: the redacted message is recorded as an
+// exception on it whatever the content-capture setting is, the panic value and
+// the stack only when capture is enabled, and the remaining plugins still run.
+// The span's status is left alone, because the run has already delivered its
+// answer and the span may belong to an enclosing agenttool call. OnAgentErrorCallback is notification-only
 // and also lets the remaining plugins run; a panic there is recorded on the
 // span with the panic value in it, whatever the content-capture setting is.
 type Plugin struct {
