@@ -103,13 +103,7 @@ func (w *Workflow) Resume(
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
 		s.state = state
-		defer func() {
-			s.cancelAll()
-			if len(s.runsByName) > 0 {
-				s.run(nil, true)
-			}
-			s.wg.Wait()
-		}()
+		defer s.cleanup()
 
 		// Resume runs in two passes so that when one call
 		// satisfies several askers feeding a JoinNode, the

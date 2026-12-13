@@ -168,9 +168,7 @@ func (d *operationDetails) emit(ctx context.Context, params GenerateContentParam
 		semconv.GenAIRequestModel(params.ModelName),
 		gcpVertexAgentInvocationID.String(params.InvocationID),
 	}
-	if provider, ok := providerName(params.ModelName, params.Backend); ok {
-		attrs = append(attrs, provider)
-	}
+	attrs = append(attrs, genAIProviderName.String(params.Provider))
 	if result.Error != nil {
 		attrs = append(attrs, errorType(result.Error))
 	}

@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/model"
@@ -58,6 +59,9 @@ func TestLoadMemoryTool_BasicProperties(t *testing.T) {
 	}
 	if got := tool.IsLongRunning(); got != false {
 		t.Errorf("IsLongRunning() = %v, want false", got)
+	}
+	if got := tooltype.Resolve(tool); got != tooltype.Datastore {
+		t.Errorf("tooltype.Resolve(load_memory) = %q, want %q", got, tooltype.Datastore)
 	}
 }
 

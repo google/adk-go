@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/artifact"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
@@ -42,6 +43,12 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/loadartifactstool"
 )
+
+func TestLoadArtifactsTool_GenAIToolType(t *testing.T) {
+	if got := tooltype.Resolve(loadartifactstool.New()); got != tooltype.Datastore {
+		t.Errorf("tooltype.Resolve(load_artifacts) = %q, want %q", got, tooltype.Datastore)
+	}
+}
 
 func TestLoadArtifactsTool_Run(t *testing.T) {
 	loadArtifactsTool := loadartifactstool.New()
