@@ -65,6 +65,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -174,7 +175,10 @@ type fallbackModel struct {
 	logger    *slog.Logger
 }
 
-var _ googlellm.GoogleLLM = (*fallbackModel)(nil)
+var (
+	_ googlellm.GoogleLLM    = (*fallbackModel)(nil)
+	_ genaiprovider.Reporter = (*fallbackModel)(nil)
+)
 
 // Name returns the primary model's name.
 func (m *fallbackModel) Name() string {
@@ -197,6 +201,13 @@ func (m *fallbackModel) Capabilities() model.Capabilities {
 // also labels the model call's telemetry span.
 func (m *fallbackModel) GetGoogleLLMVariant() genai.Backend {
 	return googlellm.GetGoogleLLMVariant(m.models[0])
+}
+
+// GenAIProvider returns the primary model's gen_ai.provider.name, which
+// labels the model call's telemetry.
+func (m *fallbackModel) GenAIProvider() genaiprovider.Name {
+	primary := m.models[0]
+	return genaiprovider.Name(genaiprovider.Resolve(primary, googlellm.GetGoogleLLMVariant(primary)))
 }
 
 // GenerateContent calls each model in turn until one succeeds, and yields what

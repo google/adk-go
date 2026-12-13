@@ -82,15 +82,30 @@ func (p *provider) Close() error {
 // NewProvider creates an [exampletool.Provider] that retrieves few-shot examples
 // from a Vertex AI Example Store.
 //
+// Credentials come from Application Default Credentials unless opts say
+// otherwise. The client connects to the regional endpoint of the store's
+// location unless opts include [option.WithEndpoint] or [option.WithGRPCConn].
+// Nil entries in opts are ignored. Client creation ignores cancellation of
+// ctx, so the provider can outlive it.
+//
 // The returned provider implements [io.Closer]. Close it when it is no longer
-// in use to release the underlying client connection.
-func NewProvider(ctx context.Context, config *ProviderConfig) (exampletool.Provider, error) {
+// in use to release the underlying client connection. Close also closes a
+// connection passed with [option.WithGRPCConn].
+func NewProvider(ctx context.Context, config *ProviderConfig, opts ...option.ClientOption) (exampletool.Provider, error) {
 	ctx = context.WithoutCancel(ctx)
 	location, err := parseLocation(config)
 	if err != nil {
 		return nil, err
 	}
-	client, err := newExampleStoreClient(ctx, option.WithEndpoint(aiplatformutil.HostPortURL(location)))
+	// Skip nil options; the underlying client constructor panics on them.
+	allOpts := make([]option.ClientOption, 1, 1+len(opts))
+	allOpts[0] = option.WithEndpoint(aiplatformutil.HostPortURL(location))
+	for _, opt := range opts {
+		if opt != nil {
+			allOpts = append(allOpts, opt)
+		}
+	}
+	client, err := newExampleStoreClient(ctx, allOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("vertexai: create example store client: %w", err)
 	}

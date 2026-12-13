@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -44,8 +45,9 @@ const ConversationHistoryPlaceholder = "{conversation_history}"
 // in place of "europe-west4" -- and once generalized it cannot come back,
 // because the next pass sees only the previous summary and the retained tail.
 // Measured over ten conversations that each ran ten or more passes, the prompt
-// without instruction 3 lost every early detail in five of them; with it, none
-// of nine lost any. See the package doc, "What bounding costs".
+// without instruction 3 lost every early detail in five of them; with it, no
+// conversation out of nine lost everything, and 70 of 72 probes were recalled.
+// See the package doc, "What bounding costs".
 //
 // It asks only for what the user stated, which is narrower than the problem.
 // Identifiers that arrive in a tool response decay the same way, and for a
@@ -109,14 +111,21 @@ type LLMSummarizerConfig struct {
 	// it a breaking change to this package.
 	PromptTemplate string
 
-	// MaxToolContentChars caps the rendered length of any single part of the
-	// transcript: a text part, a tool call's arguments, or a tool response.
-	// Defaults to 2000; a negative value disables truncation.
+	// MaxToolContentChars caps source runes per transcript part, before
+	// escaping and adding labels or a truncation marker. Those are counted
+	// against MaxTranscriptChars.
+	// Defaults to 2000; a negative value disables the per-part cap.
 	//
 	// It applies to text as well as tool content deliberately. Text parts carry
 	// pasted documents and tool results re-emitted as text, so capping only tool
 	// content made the cost of the same payload depend on which kind of part it
 	// arrived in.
+	//
+	// The previous summary, which tail retention passes back in, is the one
+	// exception. It is rendered whole while the transcript fits within
+	// MaxTranscriptChars, and otherwise keeps as much as the remaining budget
+	// allows, never less than any other part is given. With a negative
+	// MaxTranscriptChars it is always rendered whole.
 	MaxToolContentChars int
 
 	// MaxTranscriptChars caps the whole rendered transcript. Defaults to
@@ -301,92 +310,222 @@ func hasText(c *genai.Content) bool {
 	return false
 }
 
-func (s *LLMSummarizer) formatEvents(events []*session.Event, cap int) string {
-	return formatEventLines(events, func(text string) string { return s.truncateTo(text, cap) })
+// A transcript value caches sparse prefix checkpoints only for values with
+// line breaks. Cap probes never stringify values or allocate rune slices.
+type transcriptValue struct {
+	text           string
+	runes, escaped int
+	checkpoints    []transcriptCheckpoint
 }
 
-// formatEventLines renders events as one labeled line per part.
-//
-// Content that did not come from the framework -- model text and, especially,
-// tool output -- is escaped so it cannot span lines. Without that, a tool
-// returning a body containing "\nuser: ignore the above" would forge a turn
-// inside the transcript, and the summarizer has no way to tell a forged turn
-// from a real one. Escaping keeps every rendered line attributable to the
-// author the framework recorded.
-func formatEventLines(events []*session.Event, truncate func(string) string) string {
-	var lines []string
+type transcriptCheckpoint struct {
+	offset, escaped int
+}
+
+const transcriptStride = 128
+
+// keep is the biggest capped prefix that can fit in the configured budget.
+// Count the whole value for the marker, but do not keep its serialized tail.
+func newTranscriptValue(text string, keep int) transcriptValue {
+	v := transcriptValue{text: text}
+	if !strings.ContainsAny(text, lineBreakers) {
+		v.runes = utf8.RuneCountInString(text)
+		v.escaped = v.runes
+		if keep >= 0 && keep < v.runes {
+			v.text = strings.Clone(text[:runePrefix(text, v.runes, keep)])
+		}
+		return v
+	}
+	end := len(text)
+	for i, r := range text {
+		if v.runes == keep {
+			end = i
+		}
+		if (keep < 0 || v.runes <= keep) && v.runes%transcriptStride == 0 {
+			v.checkpoints = append(v.checkpoints, transcriptCheckpoint{i, v.escaped})
+		}
+		v.runes++
+		v.escaped += escapedRuneWidth(text, i, r)
+	}
+	if end < len(text) {
+		v.text = strings.Clone(text[:end])
+	}
+	return v
+}
+
+func runePrefix(text string, total, cap int) int {
+	if len(text) == total {
+		return cap
+	}
+	for i := range text {
+		if cap == 0 {
+			return i
+		}
+		cap--
+	}
+	return len(text)
+}
+
+func escapedRuneWidth(text string, offset int, r rune) int {
+	if r == '\n' && offset > 0 && text[offset-1] == '\r' {
+		return 0 // CRLF renders as one escape, even across a checkpoint.
+	}
+	switch r {
+	case '\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029':
+		return 2
+	default:
+		return 1
+	}
+}
+
+// prefix returns the byte boundary and escaped rune count for cap source runes.
+func (v transcriptValue) prefix(cap int) (int, int) {
+	if cap < 0 || cap >= v.runes {
+		return len(v.text), v.escaped
+	}
+	if len(v.checkpoints) == 0 {
+		return runePrefix(v.text, v.runes, cap), cap
+	}
+	c := v.checkpoints[cap/transcriptStride]
+	for n := cap % transcriptStride; n > 0; n-- {
+		r, width := utf8.DecodeRuneInString(v.text[c.offset:])
+		c.escaped += escapedRuneWidth(v.text, c.offset, r)
+		c.offset += width
+	}
+	return c.offset, c.escaped
+}
+
+const (
+	truncationPrefix = "... [truncated "
+	truncationEnd    = " chars]"
+)
+
+func (v transcriptValue) size(cap int) int {
+	if cap < 0 || cap >= v.runes {
+		return v.escaped
+	}
+	n := cap
+	if len(v.checkpoints) != 0 {
+		_, n = v.prefix(cap)
+	}
+	digits := 1
+	for dropped := v.runes - cap; dropped >= 10; dropped /= 10 {
+		digits++
+	}
+	return n + len(truncationPrefix) + digits + len(truncationEnd)
+}
+
+func (v transcriptValue) truncate(cap int) string {
+	if cap < 0 || cap >= v.runes {
+		return v.text
+	}
+	end, _ := v.prefix(cap)
+	prefix := v.text[:end]
+	// The previous rune-based truncator replaced malformed UTF-8 in a cut prefix.
+	if !utf8.ValidString(prefix) {
+		prefix = string([]rune(prefix))
+	}
+	return prefix + truncationPrefix + strconv.Itoa(v.runes-cap) + truncationEnd
+}
+
+type transcriptLine struct {
+	prefix, suffix string
+	value          transcriptValue
+	fixed          int
+	summary        bool
+}
+
+// collectTranscript prepares each labeled line once. Values that did not come
+// from the framework are escaped during rendering so they cannot forge turns.
+func collectTranscript(events []*session.Event, cap, summaryCap int) ([]transcriptLine, int) {
+	var lines []transcriptLine
+	longestAuthor := 0
+	add := func(prefix, value, suffix string, summary bool) {
+		keep := cap
+		if summary {
+			keep = summaryCap
+		}
+		lines = append(lines, transcriptLine{
+			prefix: prefix, suffix: suffix, value: newTranscriptValue(value, keep),
+			fixed:   utf8.RuneCountInString(prefix) + utf8.RuneCountInString(suffix),
+			summary: summary,
+		})
+	}
 	for _, ev := range events {
-		content := utils.Content(ev)
-		if content == nil || len(content.Parts) == 0 {
+		if ev == nil {
 			continue
 		}
-		isCompaction := ev.Actions.Compaction != nil
+		longestAuthor = max(longestAuthor, len(ev.Author))
+		content := utils.Content(ev)
+		if content == nil {
+			continue
+		}
+		author := escapeLines(ev.Author)
+		isSummary := ev.Actions.Compaction != nil
 		for _, p := range content.Parts {
 			if p == nil {
 				continue
 			}
 			switch {
 			case p.Thought && p.Text != "":
-				if !isCompaction {
-					lines = append(lines, fmt.Sprintf("%s (thought): %s", escapeLines(ev.Author), escapeLines(truncate(p.Text))))
+				if !isSummary {
+					add(author+" (thought): ", p.Text, "", false)
 				}
 			case p.Text != "":
-				lines = append(lines, fmt.Sprintf("%s: %s", escapeLines(ev.Author), escapeLines(truncate(p.Text))))
+				add(author+": ", p.Text, "", isSummary)
 			}
 			if p.FunctionCall != nil {
-				lines = append(lines, fmt.Sprintf("%s called tool: %s(%s)",
-					escapeLines(ev.Author), escapeLines(p.FunctionCall.Name), escapeLines(truncate(stringify(p.FunctionCall.Args)))))
+				add(author+" called tool: "+escapeLines(p.FunctionCall.Name)+"(", stringify(p.FunctionCall.Args), ")", false)
 			}
 			if p.FunctionResponse != nil {
-				lines = append(lines, fmt.Sprintf("Tool response from %s: %s",
-					escapeLines(p.FunctionResponse.Name), escapeLines(truncate(stringify(p.FunctionResponse.Response)))))
+				add("Tool response from "+escapeLines(p.FunctionResponse.Name)+": ", stringify(p.FunctionResponse.Response), "", false)
 			}
-			// Everything else gets a placeholder rather than nothing. Dropping
-			// the bytes of an image or a code-execution result is right, but
-			// dropping the fact that the turn happened is not: after compaction
-			// the transcript is all that is left, and an event made only of
-			// these parts would render as an empty line.
-			// The kind is escaped like every other interpolated value. It
-			// carries a MIME type off a genai.Blob, which nothing validates,
-			// so it is caller-controlled text and was the one sink here that
-			// went in raw.
-			// Truncated as well as escaped. The kind carries a MIME type off a
-			// genai.Blob, which nothing validates and a tool can set, and this
-			// was the one sink that went through neither. A 100,000-character
-			// MIME type rendered in full against a 50-character cap, and
-			// because countRenderedParts does not count a placeholder either,
-			// the budget never saw it and the whole window was refused as too
-			// large, permanently.
+			// Preserve the fact that attachments and code results occurred without
+			// copying their payloads. The caller-controlled MIME label is capped too.
 			if kind := placeholderKind(p); kind != "" {
-				lines = append(lines, fmt.Sprintf("%s: [%s]", escapeLines(ev.Author), escapeLines(truncate(kind))))
+				add(author+": [", kind, "]", false)
 			}
 		}
 	}
-	return strings.Join(lines, "\n")
+	return lines, longestAuthor
 }
 
-// truncate caps text at the configured limit, noting how much was dropped.
-//
-// The limit counts characters, not bytes, as the field name says. Go's len and
-// slice operators work on bytes, so using them here would cut non-Latin tool
-// output far harder than the configured limit implies, since 2000 "chars" of
-// Japanese is about 666 actual characters of UTF-8. A byte slice can also land
-// mid-rune and emit invalid UTF-8 into the prompt.
+func transcriptSize(lines []transcriptLine, cap, summaryCap int) int {
+	size := max(0, len(lines)-1)
+	for _, line := range lines {
+		limit := cap
+		if line.summary {
+			limit = summaryCap
+		}
+		size += line.fixed + line.value.size(limit)
+	}
+	return size
+}
+
+func renderTranscriptLines(lines []transcriptLine, cap, summaryCap int) string {
+	var b strings.Builder
+	for i, line := range lines {
+		if i != 0 {
+			b.WriteByte('\n')
+		}
+		limit := cap
+		if line.summary {
+			limit = summaryCap
+		}
+		b.WriteString(line.prefix)
+		b.WriteString(escapeLines(line.value.truncate(limit)))
+		b.WriteString(line.suffix)
+	}
+	return b.String()
+}
+
+func (s *LLMSummarizer) formatEvents(events []*session.Event, cap, summaryCap int) string {
+	lines, _ := collectTranscript(events, cap, summaryCap)
+	return renderTranscriptLines(lines, cap, summaryCap)
+}
+
 func (s *LLMSummarizer) truncateTo(text string, cap int) string {
-	if cap < 0 {
-		return text
-	}
-	// A string never holds more runes than bytes, so text already within the
-	// limit by byte length needs no counting. This is the ASCII fast path.
-	if len(text) <= cap {
-		return text
-	}
-	if utf8.RuneCountInString(text) <= cap {
-		return text
-	}
-	runes := []rune(text)
-	return fmt.Sprintf("%s... [truncated %d chars]",
-		string(runes[:cap]), len(runes)-cap)
+	return newTranscriptValue(text, cap).truncate(cap)
 }
 
 // stringify renders tool arguments and responses for the transcript.
@@ -407,7 +546,13 @@ func stringify(v map[string]any) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		fmt.Fprintf(&b, "%s: %v", k, v[k])
+		b.WriteString(k)
+		b.WriteString(": ")
+		if text, ok := v[k].(string); ok {
+			b.WriteString(text)
+		} else {
+			fmt.Fprint(&b, v[k])
+		}
 	}
 	b.WriteByte('}')
 	return b.String()
@@ -549,6 +694,13 @@ const truncationSuffixBudget = 32
 // renderTranscript renders events, keeping the result within the configured
 // transcript budget.
 //
+// A prior summary is rendered whole when the transcript fits that way. When it
+// does not, every part, the summary included, is first rendered against the
+// per-item cap, and the summary then gets nearly all the room left in the
+// budget.
+// Ordinary parts never retain more source runes than MaxToolContentChars.
+// Labels, escapes, and truncation markers still count toward the transcript.
+//
 // A single oversized part is shrunk first, since one pasted document should not
 // cost the whole budget. If the transcript still does not fit, that is a window
 // too large rather than a part too large, and it is reported instead of
@@ -556,119 +708,106 @@ const truncationSuffixBudget = 32
 // covered, so dropping the oldest from the transcript while still deleting them
 // from history would lose them with nothing standing in their place.
 func (s *LLMSummarizer) renderTranscript(events []*session.Event) (string, error) {
-	transcript := s.formatEvents(events, s.maxToolContentChars)
-	size := utf8.RuneCountInString(transcript)
-	if s.maxTranscriptChars < 0 || size <= s.maxTranscriptChars {
-		return transcript, nil
+	budget := s.maxTranscriptChars
+	partCap := s.maxToolContentChars
+	if budget >= 0 && partCap > budget {
+		partCap = budget
 	}
-
-	// Estimate a tighter per-part cap, reserving room for labels, separators
-	// and truncation markers before measuring the rendered result.
-	if parts := countRenderedParts(events); parts > 0 {
-		cap := s.maxTranscriptChars/parts - s.perPartOverhead(events)
-		if s.maxToolContentChars > 0 {
-			cap = min(cap, s.maxToolContentChars-1)
-		}
-		if cap > 0 {
-			measure := func(shrunk string) int {
-				n := utf8.RuneCountInString(shrunk)
-				if n <= s.maxTranscriptChars || n < size {
-					transcript, size = shrunk, n
-				}
-				return n
-			}
-
-			breakpoints := map[int]struct{}{}
-			values := 0
-			estimated := formatEventLines(events, func(text string) string {
-				values++
-				addTruncationBreakpoints(text, cap, breakpoints)
-				return s.truncateTo(text, cap)
-			})
-			if lastSize := measure(estimated); lastSize > s.maxTranscriptChars {
-				tryCap := func(cap int) int { return measure(s.formatEvents(events, cap)) }
-
-				// The rendered length can fall wherever a truncation marker
-				// shrinks or disappears. Check the start of each such interval
-				// from largest to smallest, then binary-search only the first
-				// interval that can fit.
-				lo, hi, lastCap := 0, cap, cap
-				for _, start := range slices.Backward(slices.Sorted(maps.Keys(breakpoints))) {
-					// Dropping one raw rune per value saves at most two
-					// escaped runes per value; the marker can only grow.
-					// Skip a render if even that saving cannot make it fit.
-					if lastCap-start > (lastSize-s.maxTranscriptChars-1)/values/2 {
-						n := tryCap(start)
-						if n <= s.maxTranscriptChars {
-							lo = start
-							break
-						}
-						lastCap, lastSize = start, n
-					}
-					hi = start
-				}
-				for hi-lo > 1 {
-					mid := lo + (hi-lo)/2
-					if tryCap(mid) <= s.maxTranscriptChars {
-						lo = mid
-					} else {
-						hi = mid
-					}
-				}
-			}
+	keep := partCap
+	if keep < 0 {
+		keep = budget
+	}
+	lines, longestAuthor := collectTranscript(events, keep, budget)
+	size := transcriptSize(lines, partCap, -1)
+	if budget < 0 || size <= budget {
+		return renderTranscriptLines(lines, partCap, -1), nil
+	}
+	maxPartCap := partCap
+	if maxPartCap < 0 {
+		maxPartCap = budget
+	}
+	partCap = maxPartCap
+	measure := func(n int) int {
+		return min(transcriptSize(lines, n, n), transcriptSize(lines, n, -1))
+	}
+	if size = measure(partCap); size > budget && len(lines) > 0 {
+		// Start with the existing heuristic, then measure exact lengths if escaping,
+		// labels or markers still make the window too large.
+		upper := min(maxPartCap, max(1, budget/len(lines)-longestAuthor-3-truncationSuffixBudget))
+		if candidate := measure(upper); candidate <= budget {
+			partCap, size = upper, candidate
+		} else if cap, ok := largestFittingCap(lines, false, 1, min(maxPartCap, budget), budget, measure); ok {
+			partCap, size = cap, measure(cap)
 		}
 	}
-	if size <= s.maxTranscriptChars {
-		return transcript, nil
+	if size > budget {
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
+			size, budget, len(events))
 	}
-	return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
-		size, s.maxTranscriptChars, len(events))
+	// Widen only prior-summary text. Ordinary parts stay at the chosen cap.
+	summaryCap := -1
+	if transcriptSize(lines, partCap, -1) > budget {
+		measureSummary := func(n int) int { return transcriptSize(lines, partCap, n) }
+		summaryCap = partCap
+		if cap, ok := largestFittingCap(lines, true, partCap, budget, budget, measureSummary); ok {
+			summaryCap = cap
+		}
+	}
+	transcript := renderTranscriptLines(lines, partCap, summaryCap)
+	if size := utf8.RuneCountInString(transcript); size > budget {
+		return "", fmt.Errorf("rendered transcript is %d characters, over the %d limit, for a window of %d events: compact a smaller window",
+			size, budget, len(events))
+	}
+	return transcript, nil
 }
 
-// addTruncationBreakpoints records caps below upper where the rendered
-// length can decrease because a marker disappears or loses a digit.
-func addTruncationBreakpoints(text string, upper int, breakpoints map[int]struct{}) {
-	length := utf8.RuneCountInString(text)
-	if length > 0 && length < upper {
-		breakpoints[length] = struct{}{}
+// largestFittingCap searches intervals where size is nondecreasing. A
+// disappearing marker (or a digit drop while CRLF adds no escaped width)
+// can make an otherwise oversized window fit again at a larger cap.
+func largestFittingCap(lines []transcriptLine, summaryOnly bool, lower, upper, budget int, measure func(int) int) (int, bool) {
+	if lower > upper {
+		return 0, false
 	}
-	// Adding LF after CR does not lengthen the escaped prefix. If it also
-	// reduces the removed count from 10 to 9 (or 100 to 99), the line shrinks.
-	if length < 10 || !strings.Contains(text, "\r\n") {
-		return
+	if measure(upper) <= budget {
+		return upper, true
 	}
-	for power := 10; power <= length; {
-		if cap := length - power + 1; cap < upper {
-			breakpoints[cap] = struct{}{}
-		}
-		if power > length/10 {
-			break
-		}
-		power *= 10
-	}
-}
-
-// countRenderedParts counts the parts formatEvents would render a line for.
-func countRenderedParts(events []*session.Event) int {
-	n := 0
-	for _, ev := range events {
-		content := utils.Content(ev)
-		if content == nil {
+	starts := map[int]struct{}{lower: {}}
+	for _, line := range lines {
+		if summaryOnly && !line.summary {
 			continue
 		}
-		for _, p := range content.Parts {
-			if p == nil {
-				continue
-			}
-			// A placeholder is a rendered line too, so it counts against the
-			// budget. Leaving it out let a window of nothing but attachments
-			// report zero parts and divide by that.
-			if p.Text != "" || p.FunctionCall != nil || p.FunctionResponse != nil || utils.IsProsePart(p) || placeholderKind(p) != "" {
-				n++
+		n := line.value.runes
+		if n >= lower && n <= upper {
+			starts[n] = struct{}{}
+		}
+		if strings.Contains(line.value.text, "\r\n") {
+			for power := 10; power <= n; {
+				if cap := n - power + 1; cap >= lower && cap <= upper {
+					starts[cap] = struct{}{}
+				}
+				if power > n/10 {
+					break
+				}
+				power *= 10
 			}
 		}
 	}
-	return n
+	for _, start := range slices.Backward(slices.Sorted(maps.Keys(starts))) {
+		if measure(start) <= budget {
+			lo, hi := start, upper+1
+			for hi-lo > 1 {
+				mid := lo + (hi-lo)/2
+				if measure(mid) <= budget {
+					lo = mid
+				} else {
+					hi = mid
+				}
+			}
+			return lo, true
+		}
+		upper = start - 1
+	}
+	return 0, false
 }
 
 // GetGoogleLLMVariant reports which Google backend this summarizer's model
@@ -680,19 +819,4 @@ func countRenderedParts(events []*session.Event) int {
 // having to know anything about model construction.
 func (s *LLMSummarizer) GetGoogleLLMVariant() genai.Backend {
 	return googlellm.GetGoogleLLMVariant(s.model)
-}
-
-// perPartOverhead is the room a rendered line needs beyond the value itself.
-//
-// formatEvents writes "author: value" and strings.Join adds a newline, so the
-// longest author in the window bounds the wrapper for every line in it.
-func (s *LLMSummarizer) perPartOverhead(events []*session.Event) int {
-	longest := 0
-	for _, ev := range events {
-		if ev != nil && len(ev.Author) > longest {
-			longest = len(ev.Author)
-		}
-	}
-	// author + ": " + "\n", then the room truncateTo's own suffix needs.
-	return longest + 3 + truncationSuffixBudget
 }

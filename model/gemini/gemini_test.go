@@ -36,6 +36,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/httprr"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/internal/version/versiontest"
@@ -564,6 +565,133 @@ func TestModel_GenerateStreamPreservesEmptyTextForThoughtSignature(t *testing.T)
 	if _, ok := part["thoughtSignature"]; !ok {
 		t.Error("serialized streaming history part lost thoughtSignature")
 	}
+}
+
+// TestModel_GenerateStripsPartMetadataOnVertexAI checks that a part carrying
+// PartMetadata reaches the Vertex AI backend without it: the genai SDK
+// rejects such parts before the request is sent, so the call itself proves
+// the strip happened. The caller's part keeps its PartMetadata.
+func TestModel_GenerateStripsPartMetadataOnVertexAI(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			var requestBody []byte
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var err error
+				requestBody, err = io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				if stream {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": {"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader(
+							"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+						)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(
+						`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`,
+					)),
+				}, nil
+			})
+			testModel, err := NewModel(t.Context(), "gemini-3-flash-preview", &genai.ClientConfig{
+				Backend:    genai.BackendVertexAI,
+				Project:    "test-project",
+				Location:   "eu",
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			part := &genai.Part{Text: "media", PartMetadata: map[string]any{"origin": "caller"}}
+			req := &model.LLMRequest{
+				Contents: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{part}}},
+			}
+			for _, err := range testModel.GenerateContent(t.Context(), req, stream) {
+				if err != nil {
+					t.Fatalf("GenerateContent(stream=%t) error = %v", stream, err)
+				}
+			}
+
+			var payload struct {
+				Contents []struct {
+					Parts []map[string]any `json:"parts"`
+				} `json:"contents"`
+			}
+			if err := json.Unmarshal(requestBody, &payload); err != nil {
+				t.Fatalf("json.Unmarshal(request body) error = %v", err)
+			}
+			if got, want := len(payload.Contents), 1; got != want {
+				t.Fatalf("request contents count = %d, want %d", got, want)
+			}
+			got := payload.Contents[0].Parts[0]
+			if _, ok := got["partMetadata"]; ok {
+				t.Errorf("serialized part = %v, want no partMetadata on the Vertex AI backend", got)
+			}
+			if got["text"] != "media" {
+				t.Errorf("serialized part text = %v, want %q", got["text"], "media")
+			}
+			if part.PartMetadata == nil {
+				t.Error("caller's part lost its PartMetadata; the strip must copy, not mutate")
+			}
+		})
+	}
+}
+
+// TestContentsForBackend pins the strip's guards: only the Vertex AI backend
+// strips, only when a part actually carries PartMetadata, and the input is
+// never modified.
+func TestContentsForBackend(t *testing.T) {
+	withMetadata := func() []*genai.Content {
+		return []*genai.Content{
+			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "plain"}}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "tagged", PartMetadata: map[string]any{"k": "v"}}}},
+			nil,
+		}
+	}
+
+	t.Run("gemini api passes contents through", func(t *testing.T) {
+		contents := withMetadata()
+		if got := contentsForBackend(contents, genai.BackendGeminiAPI); len(got) != len(contents) || got[1] != contents[1] {
+			t.Errorf("contentsForBackend(GeminiAPI) = %v, want the input contents unchanged", got)
+		}
+	})
+
+	t.Run("vertex without part metadata passes contents through", func(t *testing.T) {
+		contents := []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "plain"}}}}
+		got := contentsForBackend(contents, genai.BackendVertexAI)
+		if len(got) != 1 || got[0] != contents[0] {
+			t.Errorf("contentsForBackend(VertexAI, no metadata) = %v, want the input contents unchanged", got)
+		}
+	})
+
+	t.Run("vertex strips on copies", func(t *testing.T) {
+		contents := withMetadata()
+		got := contentsForBackend(contents, genai.BackendVertexAI)
+		if len(got) != len(contents) {
+			t.Fatalf("len(contentsForBackend()) = %d, want %d", len(got), len(contents))
+		}
+		if got[0] != contents[0] {
+			t.Error("content without PartMetadata was copied; want it shared")
+		}
+		if got[2] != nil {
+			t.Errorf("nil content became %v, want nil", got[2])
+		}
+		stripped := got[1].Parts[0]
+		if stripped.PartMetadata != nil {
+			t.Errorf("stripped part PartMetadata = %v, want nil", stripped.PartMetadata)
+		}
+		if stripped.Text != "tagged" {
+			t.Errorf("stripped part text = %q, want %q", stripped.Text, "tagged")
+		}
+		if contents[1].Parts[0].PartMetadata == nil {
+			t.Error("input part lost its PartMetadata; the strip must not mutate the input")
+		}
+	})
 }
 
 func TestModel_TrackingHeaders(t *testing.T) {
@@ -1334,4 +1462,301 @@ func TestGeminiModel_LabelsStrippedOnGeminiAPIAndKeptOnVertex(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestNewModel_VertexModelPathBackend(t *testing.T) {
+	const vertexPublisherModel = "projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+
+	tests := []struct {
+		name                   string
+		modelName              string
+		env                    map[string]string
+		useADC                 bool
+		cfg                    *genai.ClientConfig
+		wantBackend            genai.Backend
+		wantBaseURL            string
+		wantAPIVersion         string
+		wantCredentials        bool
+		wantAcceptsSchemaTools bool
+	}{
+		{
+			name:                   "projects_publisher_model_unspecified_backend_with_api_key",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_minimal_prefix_selects_vertex",
+			modelName:              "projects/foo",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_endpoint_unspecified_backend_with_project_location",
+			modelName: "projects/test-project/locations/us-central1/endpoints/12345",
+			cfg: &genai.ClientConfig{
+				Project:    "test-project",
+				Location:   "us-central1",
+				HTTPClient: &http.Client{},
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://us-central1-aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_overrides_vertex_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "false",
+				"GOOGLE_API_KEY":            "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_non_nil_config_overrides_vertex_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "false",
+			},
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_overrides_enterprise_env_false",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_ENTERPRISE": "false",
+				"GOOGLE_API_KEY":              "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_nil_config_with_gcp_env_and_adc",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_CLOUD_PROJECT":  "test-project",
+				"GOOGLE_CLOUD_LOCATION": "us-central1",
+			},
+			useADC:                 true,
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://us-central1-aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantCredentials:        true,
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_uses_vertex_base_url_env",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_VERTEX_BASE_URL": "https://vertex-proxy.example.test/",
+				"GOOGLE_GEMINI_BASE_URL": "https://gemini-proxy.example.test/",
+				"GOOGLE_API_KEY":         "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://vertex-proxy.example.test/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:      "projects_model_explicit_gemini_api_uses_gemini_base_url_env",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_VERTEX_BASE_URL": "https://vertex-proxy.example.test/",
+				"GOOGLE_GEMINI_BASE_URL": "https://gemini-proxy.example.test/",
+			},
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://gemini-proxy.example.test/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_model_explicit_gemini_api_backend_preserved",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:      "projects_model_explicit_gemini_api_overrides_vertex_env_true",
+			modelName: vertexPublisherModel,
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "true",
+			},
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendGeminiAPI, APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			// genai.NewClient normalizes BackendEnterprise to BackendVertexAI.
+			name:                   "projects_model_explicit_enterprise_backend_preserved",
+			modelName:              vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{Backend: genai.BackendEnterprise, APIKey: "fake-key"},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "short_gemini_model_unspecified_backend_defaults_to_gemini_api",
+			modelName:              "gemini-2.5-flash",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:      "short_gemini_model_nil_config_honors_vertex_env_true",
+			modelName: "gemini-2.5-flash",
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "true",
+				"GOOGLE_API_KEY":            "fake-key",
+			},
+			wantBackend:            genai.BackendVertexAI,
+			wantBaseURL:            "https://aiplatform.googleapis.com/",
+			wantAPIVersion:         "v1beta1",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "empty_model_name_unspecified_backend_stays_gemini_api",
+			modelName:              "",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_without_slash_stays_gemini_api",
+			modelName:              "projects",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: true,
+		},
+		{
+			name:                   "projects_wrong_case_stays_gemini_api",
+			modelName:              "Projects/test-project/locations/us-central1/publishers/google/models/gemini-2.5-flash",
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_leading_space_stays_gemini_api",
+			modelName:              " " + vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+		{
+			name:                   "projects_non_prefix_substring_stays_gemini_api",
+			modelName:              "models/" + vertexPublisherModel,
+			cfg:                    &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:            genai.BackendGeminiAPI,
+			wantBaseURL:            "https://generativelanguage.googleapis.com/",
+			wantAPIVersion:         "v1beta",
+			wantAcceptsSchemaTools: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clearGenaiEnv(t)
+			if tt.useADC {
+				writeServiceAccount(t)
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+
+			var cfg *genai.ClientConfig
+			var origBackend genai.Backend
+			if tt.cfg != nil {
+				copied := *tt.cfg
+				cfg = &copied
+				origBackend = cfg.Backend
+			}
+
+			llm, err := NewModel(t.Context(), tt.modelName, cfg)
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+
+			if cfg != nil && cfg.Backend != origBackend {
+				t.Errorf("caller cfg.Backend mutated to %v, want %v", cfg.Backend, origBackend)
+			}
+
+			gm := llm.(*geminiModel)
+			gotCfg := gm.client.ClientConfig()
+			if gotCfg.Backend != tt.wantBackend {
+				t.Errorf("client.ClientConfig().Backend = %v, want %v", gotCfg.Backend, tt.wantBackend)
+			}
+			if got := googlellm.GetGoogleLLMVariant(llm); got != tt.wantBackend {
+				t.Errorf("googlellm.GetGoogleLLMVariant(llm) = %v, want %v", got, tt.wantBackend)
+			}
+			if gotCfg.HTTPOptions.BaseURL != tt.wantBaseURL {
+				t.Errorf("client.ClientConfig().HTTPOptions.BaseURL = %q, want %q", gotCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
+			}
+			if gotCfg.HTTPOptions.APIVersion != tt.wantAPIVersion {
+				t.Errorf("client.ClientConfig().HTTPOptions.APIVersion = %q, want %q", gotCfg.HTTPOptions.APIVersion, tt.wantAPIVersion)
+			}
+			if tt.wantCredentials && gotCfg.Credentials == nil {
+				t.Error("client.ClientConfig().Credentials = nil, want non-nil ADC credentials")
+			}
+			liveCfg := gm.Client().ClientConfig()
+			wantLiveAPIVersion := defaultGeminiLiveAPIVersion
+			if tt.wantBackend == genai.BackendVertexAI {
+				wantLiveAPIVersion = defaultVertexLiveAPIVersion
+			}
+			if liveCfg.Backend != tt.wantBackend {
+				t.Errorf("Client().ClientConfig().Backend = %v, want %v", liveCfg.Backend, tt.wantBackend)
+			}
+			if liveCfg.HTTPOptions.BaseURL != tt.wantBaseURL {
+				t.Errorf("Client().ClientConfig().HTTPOptions.BaseURL = %q, want %q", liveCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
+			}
+			if liveCfg.HTTPOptions.APIVersion != wantLiveAPIVersion {
+				t.Errorf("Client().ClientConfig().HTTPOptions.APIVersion = %q, want %q", liveCfg.HTTPOptions.APIVersion, wantLiveAPIVersion)
+			}
+			if got := llm.Capabilities().AcceptsOutputSchemaAndTools; got != tt.wantAcceptsSchemaTools {
+				t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = %t, want %t", got, tt.wantAcceptsSchemaTools)
+			}
+		})
+	}
+
+	t.Run("projects_model_nil_config_empty_env_returns_vertex_error", func(t *testing.T) {
+		clearGenaiEnv(t)
+		_, err := NewModel(t.Context(), vertexPublisherModel, nil)
+		if err == nil {
+			t.Fatal("NewModel() error = nil, want Vertex AI configuration error")
+		}
+		if !strings.Contains(err.Error(), "Vertex AI") {
+			t.Errorf("NewModel() error = %q, want error mentioning Vertex AI", err)
+		}
+	})
 }
