@@ -51,12 +51,13 @@ const maxSearchResults = 10
 // no searchable text, such as a blob-only or thought-only event, is stored
 // and reserves its ID, but no search returns it.
 //
-// A query and the stored text are split into words: runs of letters, numbers
-// and underscores, taken after Unicode NFC normalization and lowercased with
-// full Unicode case mapping. A word that mixes Latin and other scripts, such
-// as the Python in 私はPythonを使う, also yields each single-script run as a
-// word, in the query as in the stored text; ASCII digits and underscores
-// count as Latin. Each such run is a query word of its own, so it adds to the
+// A query and the stored text are split into words: runs of letters, numbers,
+// underscores and combining marks, taken after Unicode NFC normalization and
+// lowercased with full Unicode case mapping. A mark with no base character
+// before it is dropped. A word that mixes Latin and other scripts, such as the
+// Python in 私はPythonを使う, also yields each single-script run as a word, in
+// the query as in the stored text; ASCII digits and underscores count as
+// Latin, and a mark stays in the run of the character before it. Each such run is a query word of its own, so it adds to the
 // ranking as any other query word does. An event matches a query word
 // when it has that word. A whole query word with non-ASCII characters also
 // matches anywhere inside the event's text; a run split out of a query word
@@ -319,9 +320,8 @@ func (s *inMemoryService) SearchMemory(ctx context.Context, req *SearchRequest) 
 	return res, nil
 }
 
-// extractWordsLower returns the lowercased \w+ tokens of the NFC form of text,
-// as adk-python's _extract_words_lower does. Combining marks are not word
-// characters, so after NFC a mark that composes nowhere separates words.
+// extractWordsLower returns the lowercased tokens of text, as adk-python's
+// _extract_words_lower does.
 func extractWordsLower(text string) map[string]struct{} {
 	// A Caser may be stateful, so each call builds its own.
 	lower := cases.Lower(language.Und)
@@ -335,7 +335,7 @@ func extractWordsLower(text string) map[string]struct{} {
 // tokens returns the words of the NFC form of text, in their original case:
 // runs of letters, numbers, underscores and combining marks, as adk-python's
 // extract_word_tokens does. Marks such as Thai tone marks and Devanagari
-// vowel signs are part of a word, but a mark with no letter before it is
+// vowel signs are part of a word, but a mark with no base character before it is
 // dropped: the emoji variation selector U+FE0F would otherwise match any
 // emoji.
 func tokens(text string) iter.Seq[string] {

@@ -336,6 +336,7 @@ func Test_inMemoryService_SearchMemory_MixedScriptQuery(t *testing.T) {
 		{name: "Devanagari vowel signs", text: "मुझे हिंदी पसंद है", query: "हिंदी", want: 1},
 		{name: "other Devanagari text", text: "मैं हैदराबाद में रहता हूँ", query: "हिंदी", want: 0},
 		{name: "variation selector is not a word", text: "I love cats \u2764\uFE0F", query: "Dogs \u2764\uFE0F", want: 0},
+		{name: "leading variation selector before a word", text: "\u26A0\uFE0FWarning: disk full", query: "\u2764\uFE0Fcats", want: 0},
 		{name: "Bengali vowel signs", text: "আমি ভাত খাই", query: "ভাত", want: 1},
 		{name: "other Bengali text", text: "ভালো আছি", query: "ভাত", want: 0},
 		{name: "Tamil vowel signs and virama", text: "தமிழ் எனக்கு பிடிக்கும்", query: "தமிழ்", want: 1},
@@ -346,6 +347,7 @@ func Test_inMemoryService_SearchMemory_MixedScriptQuery(t *testing.T) {
 		{name: "keycap emoji", text: "Room 1\uFE0F\u20E3 is free", query: "1\uFE0F\u20E3", want: 1},
 		{name: "digit is not a keycap emoji", text: "Room 1 is free", query: "1\uFE0F\u20E3", want: 0},
 		{name: "other digit is not a keycap emoji", text: "Room 2 is busy", query: "1\uFE0F\u20E3", want: 0},
+		{name: "enclosing mark stays in the word", text: "Room 1\u20E3", query: "1", want: 0},
 		{name: "Latin word with uncomposed marks", text: "ọ̀rọ̀ Yorùbá", query: "ọ̀rọ̀", want: 1},
 		{name: "other Latin word with marks", text: "ọmọ Yorùbá", query: "ọ̀rọ̀", want: 0},
 	} {
