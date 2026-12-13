@@ -148,8 +148,12 @@ const (
 	// only to the temporary tables and models of a BigQuery session, such as
 	// CREATE TEMP TABLE. Each ADK session gets its own BigQuery session in
 	// each project, which the toolset remembers for the 1024 ADK sessions it
-	// served last. A dry run in the BigQuery session finds where a statement
-	// writes, and one that writes anywhere else, or a script, is refused.
+	// served last, until BigQuery would end it for being idle or old. A dry
+	// run in the BigQuery session finds where a statement writes, and one that
+	// writes anywhere else, a script, a CALL, or an export or load is refused.
+	// A BigQuery session reads data in one location only: Location, or
+	// BigQuery's default location when Location is unset, so set Location
+	// when the data is elsewhere.
 	WriteModeProtected WriteMode = "protected"
 )
 

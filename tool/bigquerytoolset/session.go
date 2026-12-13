@@ -16,7 +16,9 @@ package bigquerytoolset
 
 import (
 	"errors"
+	"slices"
 	"sync"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 )
@@ -24,6 +26,14 @@ import (
 // maxRememberedSessions is how many ADK sessions the toolset remembers the
 // BigQuery sessions of, as adk-python does.
 const maxRememberedSessions = 1024
+
+// BigQuery ends a session after 24 hours without a query or 7 days after it
+// began. The toolset forgets a session an hour before either, since its own
+// clock starts after BigQuery's and a query can run for a while.
+const (
+	sessionIdleLimit = 23 * time.Hour
+	sessionAgeLimit  = 7*24*time.Hour - time.Hour
+)
 
 // bqSession is a BigQuery session and the anonymous dataset that holds its
 // temporary tables and models.
@@ -58,15 +68,43 @@ type sessionKey struct {
 // dataset writes are allowed to.
 type sessionCache struct {
 	mu       sync.Mutex
-	sessions map[sessionKey]*bqSession
-	// order holds the keys oldest first, for eviction.
+	sessions map[sessionKey]*cachedSession
+	// order holds the keys least recently used first, for eviction.
 	order []sessionKey
+	// now is time.Now, or a fake clock in tests.
+	now func() time.Time
 }
 
+type cachedSession struct {
+	s             *bqSession
+	created, used time.Time
+}
+
+func (c *sessionCache) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// get returns the session of k, or nil when there is none or BigQuery may
+// have ended it.
 func (c *sessionCache) get(k sessionKey) *bqSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.sessions[k]
+	e, ok := c.sessions[k]
+	if !ok {
+		return nil
+	}
+	c.order = slices.DeleteFunc(c.order, func(o sessionKey) bool { return o == k })
+	now := c.clock()
+	if now.Sub(e.used) >= sessionIdleLimit || now.Sub(e.created) >= sessionAgeLimit {
+		delete(c.sessions, k)
+		return nil
+	}
+	e.used = now
+	c.order = append(c.order, k)
+	return e.s
 }
 
 // add remembers s for k and returns the session kept for k, which is the one
@@ -75,12 +113,13 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.sessions[k]; ok {
-		return old
+		return old.s
 	}
 	if c.sessions == nil {
-		c.sessions = map[sessionKey]*bqSession{}
+		c.sessions = map[sessionKey]*cachedSession{}
 	}
-	c.sessions[k] = s
+	now := c.clock()
+	c.sessions[k] = &cachedSession{s: s, created: now, used: now}
 	c.order = append(c.order, k)
 	if len(c.order) > maxRememberedSessions {
 		delete(c.sessions, c.order[0])

@@ -67,7 +67,7 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 		}
 		if statementType(job) != "SELECT" {
 			switch {
-			case session != nil && destinationDataset(job) != session.dataset:
+			case session != nil && (destinationDataset(job) != session.dataset || refusedInSession[statementType(job)]):
 				return errorDetails("Protected write mode only supports SELECT statements, or write operations in the anonymous dataset of a BigQuery session."), nil
 			case b.writeMode == "" || b.writeMode == WriteModeBlocked:
 				return errorDetails("Read-only mode only supports SELECT statements."), nil
@@ -92,6 +92,17 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 		result["result_is_likely_truncated"] = true
 	}
 	return result, nil
+}
+
+// refusedInSession are the statement types protected write mode refuses even
+// when the dry run puts their destination in the session's dataset, as they
+// can reach outside it.
+var refusedInSession = map[string]bool{
+	"CALL":         true,
+	"EXPORT_DATA":  true,
+	"EXPORT_MODEL": true,
+	"LOAD_DATA":    true,
+	"SCRIPT":       true,
 }
 
 // jobLabels returns Config.JobLabels with the labels adk-python adds to

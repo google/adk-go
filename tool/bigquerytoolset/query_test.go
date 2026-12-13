@@ -21,7 +21,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -999,6 +1002,14 @@ func TestExecuteSQL_WriteModeProtectedWrites(t *testing.T) {
 		{name: "session dataset id in another project", dryRun: writeDryRun("other", testSessionDataset)},
 		{name: "script without destination", dryRun: `{"statistics":{"query":{"statementType":"SCRIPT"}}}`},
 		{name: "missing statement type", dryRun: `{}`},
+		{name: "drop temp table", dryRun: strings.Replace(writeDryRun("p", testSessionDataset), "INSERT", "DROP_TABLE", 1), wantRun: true},
+	}
+	for _, typ := range []string{"CALL", "EXPORT_DATA", "EXPORT_MODEL", "LOAD_DATA", "SCRIPT"} {
+		tests = append(tests, struct {
+			name    string
+			dryRun  string
+			wantRun bool
+		}{name: typ + " in session dataset", dryRun: strings.Replace(writeDryRun("p", testSessionDataset), "INSERT", typ, 1)})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1085,6 +1096,43 @@ func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
 	}
 	if created != 3 {
 		t.Errorf("created %d BigQuery sessions, want 3", created)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedConcurrentCalls checks that concurrent
+// first calls of one ADK session all run in the same BigQuery session.
+func TestExecuteSQL_WriteModeProtectedConcurrentCalls(t *testing.T) {
+	var created atomic.Int32
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if strings.Contains(body, `"createSession":true`) {
+				n := strconv.Itoa(int(created.Add(1)))
+				return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"a"}}},"statistics":{"sessionInfo":{"sessionId":"sess` + n + `"}}}`
+			}
+			return selectDryRun
+		}},
+		queryPath: {body: ddlResult},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+	ctx := newToolContext(t, t.Context(), nil)
+	const calls = 8
+	var wg sync.WaitGroup
+	for range calls {
+		wg.Go(func() {
+			if got, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"}); err != nil || got["status"] != "SUCCESS" {
+				t.Errorf("Run() = %v, %v, want SUCCESS", got, err)
+			}
+		})
+	}
+	wg.Wait()
+	sessions := map[any]bool{}
+	for _, b := range f.requestBodies() {
+		if props, ok := b.(map[string]any)["connectionProperties"]; ok {
+			sessions[props.([]any)[0].(map[string]any)["value"]] = true
+		}
+	}
+	if len(sessions) != 1 {
+		t.Errorf("queries ran in BigQuery sessions %v, want one", sessions)
 	}
 }
 
@@ -1199,5 +1247,59 @@ func TestSessionCache(t *testing.T) {
 	}
 	if len(c.sessions) != maxRememberedSessions || len(c.order) != maxRememberedSessions {
 		t.Errorf("cache holds %d sessions and %d keys, want %d", len(c.sessions), len(c.order), maxRememberedSessions)
+	}
+}
+
+// TestSessionCacheRecency checks that using a session keeps it from being
+// evicted first.
+func TestSessionCacheRecency(t *testing.T) {
+	var c sessionCache
+	key := func(i int) sessionKey {
+		return sessionKey{app: "app", user: "user", session: strconv.Itoa(i), project: "p"}
+	}
+	for i := range maxRememberedSessions {
+		c.add(key(i), &bqSession{id: strconv.Itoa(i)})
+	}
+	c.get(key(0))
+	c.add(key(maxRememberedSessions), &bqSession{})
+	if c.get(key(0)) == nil {
+		t.Error("get() of a recently used key = nil, want its session")
+	}
+	if got := c.get(key(1)); got != nil {
+		t.Errorf("get() of the least recently used key = %v, want nil", got)
+	}
+}
+
+// TestSessionCacheExpiry checks that a session is forgotten before BigQuery
+// ends it for being idle or old, and that each use resets the idle time.
+func TestSessionCacheExpiry(t *testing.T) {
+	k := sessionKey{app: "app", user: "user", session: "s", project: "p"}
+	tests := []struct {
+		name  string
+		steps []time.Duration
+		want  bool
+	}{
+		{name: "used within idle limit", steps: []time.Duration{sessionIdleLimit - time.Minute}, want: true},
+		{name: "idle too long", steps: []time.Duration{sessionIdleLimit}},
+		{name: "each use resets idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, sessionIdleLimit - time.Minute}, want: true},
+		{name: "too old despite use", steps: slices.Repeat([]time.Duration{20 * time.Hour}, 9)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			c := sessionCache{now: func() time.Time { return now }}
+			c.add(k, &bqSession{id: "s"})
+			var got *bqSession
+			for _, d := range tc.steps {
+				now = now.Add(d)
+				got = c.get(k)
+			}
+			if (got != nil) != tc.want {
+				t.Errorf("get() = %v, want a session: %t", got, tc.want)
+			}
+			if !tc.want && (len(c.sessions) != 0 || len(c.order) != 0) {
+				t.Errorf("cache holds %d sessions and %d keys after expiry, want none", len(c.sessions), len(c.order))
+			}
+		})
 	}
 }
