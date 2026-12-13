@@ -194,7 +194,7 @@ func toMissingRemoteSessionParts(ctx agent.InvocationContext, events session.Eve
 		// peer has not seen. Render their calls as text rather than peer calls.
 		// Keep anonymous wrappers' existing attribution behavior.
 		if ctx.Agent().Name() != "" && event.Author != "user" && (event.Author != ctx.Agent().Name() || event.CustomMetadata[plugininternal.BeforeRunReplyKey] == true) {
-			event = presentAsUserMessage(ctx, event)
+			event = presentAsUserMessage(ctx, event, cfg.GenAIPartConverter == nil)
 		}
 		if event.Content == nil || len(event.Content.Parts) == 0 {
 			continue
@@ -226,7 +226,20 @@ func hasIsolationScopeHistory(events session.Events, scope string) bool {
 	return false
 }
 
-func presentAsUserMessage(ctx agent.InvocationContext, agentEvent *session.Event) *session.Event {
+// hasForeignRelayPayload reports whether a non-text, non-function genai.Part
+// carries a concrete media, code, server-tool, or transcript payload rather
+// than standalone metadata (such as ThoughtSignature or PartMetadata).
+func hasForeignRelayPayload(part *genai.Part) bool {
+	return part.InlineData != nil ||
+		part.FileData != nil ||
+		part.ExecutableCode != nil ||
+		part.CodeExecutionResult != nil ||
+		part.ToolCall != nil ||
+		part.ToolResponse != nil ||
+		part.AudioTranscription != nil
+}
+
+func presentAsUserMessage(ctx agent.InvocationContext, agentEvent *session.Event, skipStandaloneMetadata bool) *session.Event {
 	event := session.NewEvent(ctx, ctx.InvocationID())
 	event.Author = "user"
 
@@ -254,7 +267,7 @@ func presentAsUserMessage(ctx agent.InvocationContext, agentEvent *session.Event
 			resp := part.FunctionResponse
 			text := fmt.Sprintf("[%s] %s tool returned result: %v", agentEvent.Author, resp.Name, resp.Response)
 			parts = append(parts, genai.NewPartFromText(text))
-		} else {
+		} else if !skipStandaloneMetadata || hasForeignRelayPayload(part) {
 			parts = append(parts, part)
 		}
 	}
