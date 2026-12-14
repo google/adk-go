@@ -559,14 +559,30 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 		return tl
 	}
 
+	mustStreamTool := func(t *testing.T, name string) tool.Tool {
+		t.Helper()
+		tl, err := functiontool.NewStreaming(functiontool.Config{Name: name, Description: name}, func(agent.Context, emptyArgs) iter.Seq2[string, error] {
+			return func(yield func(string, error) bool) {
+				yield("chunk", nil)
+			}
+		})
+		if err != nil {
+			t.Fatalf("functiontool.NewStreaming(%s): %v", name, err)
+		}
+		return tl
+	}
+
 	tests := []struct {
 		name             string
+		flow             *Flow
+		live             bool
 		tools            map[string]tool.Tool
 		calls            []*genai.FunctionCall
 		wantSpanCount    int
 		wantToolType     string
 		wantErrorType    string
 		wantSpanCode     codes.Code
+		wantStatusPrefix string
 		forbidInSpanText string
 	}{
 		{
@@ -623,12 +639,48 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			forbidInSpanText: "SECRET_USER_DATA_CANARY",
 		},
 		{
-			name:          "missing tool records lookup error",
+			name:             "missing tool records lookup error",
+			tools:            map[string]tool.Tool{},
+			calls:            []*genai.FunctionCall{{ID: "1", Name: "missing"}},
+			wantSpanCount:    1,
+			wantToolType:     "",
+			wantErrorType:    "*errors.errorString",
+			wantSpanCode:     codes.Error,
+			wantStatusPrefix: "tool 'missing' not found.",
+		},
+		{
+			name: "missing tool on-tool-error callback preserves custom error",
+			flow: &Flow{
+				OnToolErrorCallbacks: []OnToolErrorCallback{
+					func(agent.Context, tool.Tool, map[string]any, error) (map[string]any, error) {
+						return nil, testToolCustomErr{}
+					},
+				},
+			},
 			tools:         map[string]tool.Tool{},
 			calls:         []*genai.FunctionCall{{ID: "1", Name: "missing"}},
 			wantSpanCount: 1,
 			wantToolType:  "",
-			wantErrorType: "*errors.errorString",
+			wantErrorType: "google.golang.org/adk/v2/internal/llminternal.testToolCustomErr",
+			wantSpanCode:  codes.Error,
+		},
+		{
+			name: "live streaming tool after-tool callback error preserves Go error type",
+			flow: &Flow{
+				AfterToolCallbacks: []AfterToolCallback{
+					func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+						return nil, testToolCustomErr{}
+					},
+				},
+			},
+			live: true,
+			tools: map[string]tool.Tool{
+				"stream": mustStreamTool(t, "stream"),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "stream"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "google.golang.org/adk/v2/internal/llminternal.testToolCustomErr",
 			wantSpanCode:  codes.Error,
 		},
 		{
@@ -693,7 +745,15 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			}
 			resp := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}
 
-			_, err = (&Flow{}).handleFunctionCalls(invCtx, tc.tools, resp, nil)
+			flow := tc.flow
+			if flow == nil {
+				flow = &Flow{}
+			}
+			if tc.live {
+				_, err = flow.handleLiveFunctionCalls(invCtx, tc.tools, resp, newTestLiveSession(t, nil))
+			} else {
+				_, err = flow.handleFunctionCalls(invCtx, tc.tools, resp, nil)
+			}
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
 			}
@@ -719,6 +779,9 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 				}
 				if sp.Status.Code != tc.wantSpanCode {
 					t.Errorf("span %q status = %v, want %v", sp.Name, sp.Status.Code, tc.wantSpanCode)
+				}
+				if tc.wantStatusPrefix != "" && !strings.HasPrefix(sp.Status.Description, tc.wantStatusPrefix) {
+					t.Errorf("span %q status description = %q, want prefix %q", sp.Name, sp.Status.Description, tc.wantStatusPrefix)
 				}
 				if tc.forbidInSpanText != "" {
 					if strings.Contains(sp.Status.Description, tc.forbidInSpanText) {

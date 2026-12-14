@@ -1209,7 +1209,7 @@ func TestInstrumentAgent_SpanLifecycle(t *testing.T) {
 				},
 				panics:      true,
 				wantStatus:  codes.Error,
-				wantDesc:    errWorkflowPanicked.Error(),
+				wantDesc:    ErrWorkflowPanicked.Error(),
 				wantErrType: "*errors.errorString",
 			},
 			{
@@ -1300,10 +1300,77 @@ func TestInstrumentInvocation_EagerRunPanic(t *testing.T) {
 	if spans[0].Status.Code != codes.Error {
 		t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, codes.Error)
 	}
-	if spans[0].Status.Description != errWorkflowPanicked.Error() {
-		t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, errWorkflowPanicked.Error())
+	if spans[0].Status.Description != ErrWorkflowPanicked.Error() {
+		t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, ErrWorkflowPanicked.Error())
 	}
 	if got := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; got != "*errors.errorString" {
 		t.Errorf("error.type = %q, want *errors.errorString", got)
+	}
+}
+
+func TestWrapInvocationIter_PanicHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		seq          iter.Seq2[*session.Event, error]
+		callerPanics bool
+		wantStatus   codes.Code
+		wantDesc     string
+		wantErrType  string
+	}{
+		{
+			name: "iterator panic records workflow panic sentinel",
+			seq: func(func(*session.Event, error) bool) {
+				panic("live iterator exploded")
+			},
+			wantStatus:  codes.Error,
+			wantDesc:    ErrWorkflowPanicked.Error(),
+			wantErrType: "*errors.errorString",
+		},
+		{
+			name: "caller panic inside yield leaves span unset",
+			seq: func(yield func(*session.Event, error) bool) {
+				yield(&session.Event{}, nil)
+			},
+			callerPanics: true,
+			wantStatus:   codes.Unset,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+			exporter := setupTestTracer(t)
+
+			root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "root"}
+			_, span := StartInvocationSpan(t.Context(), root, "s1")
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				for _, err := range WrapInvocationIter(span, tc.seq) {
+					if err != nil {
+						t.Errorf("unexpected yielded error: %v", err)
+					}
+					if tc.callerPanics {
+						panic("caller exploded")
+					}
+				}
+			}()
+			if recovered == nil {
+				t.Fatal("expected panic to propagate")
+			}
+
+			spans := exporter.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(spans))
+			}
+			if spans[0].Status.Code != tc.wantStatus {
+				t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, tc.wantStatus)
+			}
+			if spans[0].Status.Description != tc.wantDesc {
+				t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, tc.wantDesc)
+			}
+			if got := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; got != tc.wantErrType {
+				t.Errorf("error.type = %q, want %q", got, tc.wantErrType)
+			}
+		})
 	}
 }

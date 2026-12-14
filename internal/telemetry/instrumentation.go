@@ -63,7 +63,7 @@ func SetInvocationSessionID(ctx context.Context, sessionID string) {
 // span when iteration finishes.
 func WrapInvocationIter(span trace.Span, seq iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		t := invocationTracker{span: span, panicErr: errWorkflowPanicked}
+		t := invocationTracker{span: span, panicErr: ErrWorkflowPanicked}
 		defer t.end()
 		seq(t.wrapYield(yield))
 		t.completed = true
@@ -108,7 +108,7 @@ func (t *invocationTracker) end() {
 func InstrumentInvocation(ctx context.Context, root AgentLike, sessionID string, run func(context.Context) iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		ctx, span := StartInvocationSpan(ctx, root, sessionID)
-		t := invocationTracker{span: span, panicErr: errWorkflowPanicked}
+		t := invocationTracker{span: span, panicErr: ErrWorkflowPanicked}
 		defer t.end()
 		run(ctx)(t.wrapYield(yield))
 		t.completed = true
@@ -128,7 +128,7 @@ func InstrumentAgent(ctx context.Context, ictx InvocationContext, a AgentLike, r
 	return func(yield func(*session.Event, error) bool) {
 		panicErr := errAgentPanicked
 		if workflowState(a) != nil {
-			panicErr = errWorkflowPanicked
+			panicErr = ErrWorkflowPanicked
 		}
 		spanCtx, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
 		t := invocationTracker{span: span, panicErr: panicErr}
@@ -283,7 +283,9 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 var (
 	errInferencePanicked = errors.New("model call panicked")
 	errAgentPanicked     = errors.New("agent invocation panicked")
-	errWorkflowPanicked  = errors.New("workflow invocation panicked")
+	// ErrWorkflowPanicked is recorded on an invocation span when a workflow or
+	// Runner.RunLive setup unwinds via an unrecovered panic or runtime.Goexit.
+	ErrWorkflowPanicked = errors.New("workflow invocation panicked")
 )
 
 // notCanceledError returns nil when err is a context cancellation, and err

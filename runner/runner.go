@@ -1081,7 +1081,13 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	ownedByIterator := false
 	defer func() {
 		if !ownedByIterator {
-			telemetry.RecordError(span, err)
+			// RunLive only exits here without ownedByIterator on a non-nil
+			// error return or an unrecovered panic during setup.
+			spanErr := err
+			if spanErr == nil {
+				spanErr = telemetry.ErrWorkflowPanicked
+			}
+			telemetry.RecordError(span, spanErr)
 			span.End()
 		}
 	}()
