@@ -485,7 +485,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						currentBackoff = policy.initialBackoff
 					}
 					if len(fnCalls) > 0 {
-						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
+						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &ev.LLMResponse, sess)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()

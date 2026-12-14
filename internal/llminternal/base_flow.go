@@ -320,7 +320,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 			// Handle function calls.
 
-			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
+			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -868,11 +868,20 @@ func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// handleFunctionCalls calls the functions and returns the function response event.
+// handleFunctionCalls calls the functions for a unary turn and returns the
+// merged function response event.
 //
 // TODO: accept filters to include/exclude function calls.
 // TODO: check feasibility of running tool.Run concurrently.
-func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession) (mergedEvent *session.Event, err error) {
+func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, toolConfirmations, nil)
+}
+
+func (f *Flow) handleLiveFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, liveSess *liveSessionImpl) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, nil, liveSess)
+}
+
+func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess *liveSessionImpl) (mergedEvent *session.Event, err error) {
 	fnCalls := utils.FunctionCalls(resp.Content)
 	// adk-python lists tools in declaration order; toolsDict is a map, so the
 	// names are sorted to keep the not-found error text deterministic.
@@ -917,7 +926,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 			if fnCall.Name == "stop_streaming" {
 				funcToStop, _ := fnCall.Args["function_name"].(string)
 				var status string
-				if impl, ok := liveSess.(*liveSessionImpl); ok && impl.CancelAllStreamingTools(funcToStop) {
+				if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
 					status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
 				} else {
 					status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
@@ -949,106 +958,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						}
 					}
 				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					// A streaming tool goes through the same callback pipeline as
-					// a plain function tool, in live mode and outside it, as it
-					// does in adk-python. A callback that answers the call or
-					// fails it keeps the stream from starting.
-					response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
-					switch {
-					case response != nil || cbErr != nil:
-						// A callback answered the call, so the tool never runs.
-						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
-					case liveSess != nil:
-						cancelCtx, cancel := toolCtx.WithAgentCancel()
-						cancelToolCtx := &cancelledToolContext{
-							Context:   toolCtx,
-							cancelCtx: cancelCtx,
-						}
-						liveImpl, _ := liveSess.(*liveSessionImpl)
-						// The stream outlives this call, so it gets its own copy
-						// of the arguments: the before-tool callbacks' rewrites
-						// reach it, but a callback that keeps args, or an
-						// after-tool callback that edits them, never shares a
-						// map with the background goroutine.
-						streamArgs := cloneArgs(args)
-						// Registering before the after-tool callbacks run keeps a
-						// stop_streaming call from the same batch able to find
-						// this one, as it was before the callbacks ran here.
-						if liveImpl != nil {
-							liveImpl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
-						}
-						// The after-tool callbacks see the pending-result
-						// placeholder the model gets, and one that fails the call
-						// stops the stream before it starts.
-						pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
-						response, cbErr := f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
-						if cbErr != nil {
-							if liveImpl != nil {
-								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-							}
-							cancel()
-							errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
-							result = map[string]any{"error": errText}
-							break
-						}
-						result = response
-						// A stop_streaming call in the same batch can run while
-						// the after-tool callbacks do. It finds this tool
-						// registered, cancels it and reports success, so the
-						// stream must not start once they return.
-						if cancelCtx.Err() != nil {
-							if liveImpl != nil {
-								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-							}
-							break
-						}
-						go func() {
-							defer func() {
-								if liveImpl != nil {
-									liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-								}
-								cancel()
-							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
-								select {
-								case <-cancelCtx.Done():
-									return
-								default:
-								}
-								if err != nil {
-									fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-								updatedContent := &genai.Content{
-									Role: "user",
-									Parts: []*genai.Part{
-										{
-											Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
-										},
-									},
-								}
-								if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-							}
-						}()
-					default:
-						var sb strings.Builder
-						var runErr error
-						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
-							if err != nil {
-								runErr = err
-								break
-							}
-							sb.WriteString(chunk)
-						}
-						var streamed map[string]any
-						if runErr == nil {
-							streamed = map[string]any{"result": sb.String()}
-						}
-						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
-					}
+					result = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 					err := newToolNotFoundError(fnCall.Name, toolNames)
 					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -1233,6 +1143,96 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 		})
 	}
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
+}
+
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) map[string]any {
+	// A streaming tool goes through the same callback pipeline as a plain
+	// function tool, in live mode and outside it, as it does in adk-python.
+	// A callback that answers the call or fails it keeps the stream from starting.
+	response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
+	if response != nil || cbErr != nil {
+		// A callback answered the call, so the tool never runs.
+		return f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+	}
+
+	if liveSess == nil {
+		var sb strings.Builder
+		var runErr error
+		for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
+			if err != nil {
+				runErr = err
+				break
+			}
+			sb.WriteString(chunk)
+		}
+		var streamed map[string]any
+		if runErr == nil {
+			streamed = map[string]any{"result": sb.String()}
+		}
+		return f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+	}
+
+	cancelCtx, cancel := toolCtx.WithAgentCancel()
+	cancelToolCtx := &cancelledToolContext{
+		Context:   toolCtx,
+		cancelCtx: cancelCtx,
+	}
+	// The stream outlives this call, so it gets its own copy of the arguments:
+	// the before-tool callbacks' rewrites reach it, but a callback that keeps
+	// args, or an after-tool callback that edits them, never shares a map with
+	// the background goroutine.
+	streamArgs := cloneArgs(args)
+	// Registering before the after-tool callbacks run keeps a stop_streaming
+	// call from the same batch able to find this call, as it was before the
+	// callbacks ran here.
+	liveSess.RegisterStreamingTool(streamTool.Name(), callID, cancel)
+	// The after-tool callbacks see the pending-result placeholder the model
+	// gets, and one that fails the call stops the stream before it starts.
+	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
+	if cbErr != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		cancel()
+		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
+		return map[string]any{"error": errText}
+	}
+	// A stop_streaming call in the same batch can run while the after-tool
+	// callbacks do. It finds this call registered, cancels it and reports
+	// success, so the stream must not start once they return.
+	if cancelCtx.Err() != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		return response
+	}
+	go func() {
+		defer func() {
+			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+			cancel()
+		}()
+		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
+			select {
+			case <-cancelCtx.Done():
+				return
+			default:
+			}
+			if err != nil {
+				fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				return
+			}
+			updatedContent := &genai.Content{
+				Role: "user",
+				Parts: []*genai.Part{
+					{
+						Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+					},
+				},
+			}
+			if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
+				fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				return
+			}
+		}
+	}()
+	return response
 }
 
 // finishToolCall passes the error of a tool call to the on-tool-error
