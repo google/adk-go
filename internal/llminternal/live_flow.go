@@ -313,9 +313,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 
 			eventsChan := make(chan *session.Event)
-			// Producers must guard sends with connCtx: once a reconnect (or any
-			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
-			// what unblocks them (issue #1152).
+			// Producers guard sends with connCtx so teardown also releases a
+			// producer if both error slots are already occupied (issue #1152).
 			errChan := make(chan liveConnError, 2)
 
 			// Send preprocessed content directly to model if any exists after
@@ -373,24 +372,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 			}()
 
-			// Sending to model loop
-			// reportTarget names the one content whose gate the loop is holding.
-			// It is a pointer, not a channel: a sender that took a value after
-			// every write would drop the target when some other content was what
-			// it wrote, and a user write landing between the loop naming the
-			// pending response and the sender dequeuing it would cost the gate
-			// its report, leaving the loop armed on nothing and hung. With a
-			// pointer the sender claims the target only when it is the very
-			// content it just wrote, so ordinary traffic cannot consume it.
-			// The gate opens once the model has the pending response and never
-			// for a response still queued. The sender selects connCtx.Done and
-			// inputCh at random once both are ready, so a gate opened on dequeue
-			// let a still-parked sender take the follow-up and write it to the
-			// dropped socket, where Send reports nil and the follow-up is lost.
-			// Nothing but that one content is ever reported, so ordinary traffic
-			// never waits on the loop draining written. senderDone is closed when
-			// the sender has exited; the reconnect path waits on it before
-			// opening a gate itself.
+			// Report only writes of the pending response; user writes must not
+			// consume its acknowledgment. Release follow-ups after that response
+			// is written, or after a disconnected sender exits, so they reach
+			// the next connection.
 			var reportTarget atomic.Pointer[genai.Content]
 			written := make(chan *genai.Content, 1)
 			senderDone := make(chan struct{})
@@ -521,7 +506,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				var inputReq agent.LiveRequest
 				// written is always drained so the sender never blocks on its
 				// report; only a report that matches pendingSend opens the gate.
-				writtenCase := written
 				if pendingSend != nil {
 					eventCase = nil
 					if !handedOff {
@@ -622,7 +606,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					// Dequeued, not yet written: the gate stays closed until the
 					// sender reports the write.
 					handedOff = true
-				case c := <-writtenCase:
+				case c := <-written:
 					if c == pendingSend {
 						sess.markPendingSent(pendingSend)
 						pendingSend = nil

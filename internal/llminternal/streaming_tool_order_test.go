@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -37,6 +39,15 @@ import (
 // A streaming tool fails at once while a second call in the same turn takes
 // 50ms. The server should see call_1's pending response before its error.
 func TestLiveErrorFollowUpOrder(t *testing.T) {
+	testLiveFollowUpOrder(t, true)
+}
+
+func TestLiveChunkFollowUpOrder(t *testing.T) {
+	testLiveFollowUpOrder(t, false)
+}
+
+func testLiveFollowUpOrder(t *testing.T, fail bool) {
+	t.Helper()
 	const toolCall = `{"toolCall":{"functionCalls":[` +
 		`{"id":"call_1","name":"lookup","args":{"value":"x"}},` +
 		`{"id":"call_2","name":"slow","args":{}}]}}`
@@ -57,6 +68,13 @@ func TestLiveErrorFollowUpOrder(t *testing.T) {
 						Response map[string]any `json:"response"`
 					} `json:"functionResponses"`
 				} `json:"toolResponse"`
+				ClientContent struct {
+					Turns []struct {
+						Parts []struct {
+							Text string `json:"text"`
+						} `json:"parts"`
+					} `json:"turns"`
+				} `json:"clientContent"`
 			}
 			_ = json.Unmarshal(msg, &m)
 			for _, fr := range m.ToolResponse.FunctionResponses {
@@ -66,6 +84,13 @@ func TestLiveErrorFollowUpOrder(t *testing.T) {
 					got <- "error"
 				}
 			}
+			for _, turn := range m.ClientContent.Turns {
+				for _, part := range turn.Parts {
+					if part.Text == "Function lookup returned: chunk" {
+						got <- "chunk"
+					}
+				}
+			}
 		}
 	})
 	type args struct {
@@ -73,7 +98,12 @@ func TestLiveErrorFollowUpOrder(t *testing.T) {
 	}
 	lookup, _ := functiontool.NewStreaming(functiontool.Config{Name: "lookup"},
 		func(agent.Context, args) iter.Seq2[string, error] {
-			return func(func(string, error) bool) { panic("boom") }
+			return func(yield func(string, error) bool) {
+				if fail {
+					panic("boom")
+				}
+				yield("chunk", nil)
+			}
 		})
 	slow := &mockFunctionTool{name: "slow", runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
 		time.Sleep(50 * time.Millisecond)
@@ -92,7 +122,11 @@ func TestLiveErrorFollowUpOrder(t *testing.T) {
 	}
 	defer func() { _ = sess.Close() }()
 	done := startDrain(seq)
-	for _, want := range []string{"pending", "error"} {
+	followUp := "chunk"
+	if fail {
+		followUp = "error"
+	}
+	for _, want := range []string{"pending", followUp} {
 		select {
 		case result := <-done:
 			t.Fatalf("live stream ended early: %v", result.err)
@@ -307,7 +341,7 @@ func followUpAfterServerDrop(t *testing.T) {
 			t.Fatalf("conn 2 follow-up = %s/%s, want call_1/lookup", fr.ID, fr.Name)
 		}
 		if fr.Response["error"] != streamingToolInternalError("lookup") {
-			t.Fatalf("conn 2 error = %v, want the sanitized internal error", fr.Response["error"])
+			t.Fatal("conn 2 error did not match the sanitized internal error")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("lookup's error follow-up never reached the reconnected session")
@@ -385,19 +419,9 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 		}
 	}()
 
-	// Fire user text for the whole window in which the tool runs and its
-	// response is named, handed to the sender and written.
-	//
-	// The writers are stopped by a defer, so they end with this function
-	// however it ends. On the path that matters, the model's reply arriving,
-	// the function returns from inside the select below; a cleanup that ran
-	// only after it left all four writers running, and they sent as fast as
-	// they could for the rest of the binary's life. Eight runs leaked
-	// thirty-two goroutines, and TestStreamingResponseAggregatorDoesNotRecopyText
-	// reads TotalAlloc for the whole process, so it measured their bytes as
-	// its own and failed. Every send builds its own Content, because the
-	// sender names the pending response by pointer and a shared payload would
-	// let a user write pass for the response and open the gate under test.
+	// Keep user writes active while the tool response is queued and written.
+	// Stop and join every writer on exit. Each write gets fresh content because
+	// pending responses are identified by pointer.
 	var writes sync.WaitGroup
 	stop := make(chan struct{})
 	defer func() {
@@ -440,5 +464,46 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("RunLive never delivered the model's reply: the pending report was lost to a concurrent user write")
+	}
+}
+
+// A pending follow-up stops when its invocation or session ends, even if the
+// model never acknowledges the pending response.
+func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
+	for _, name := range []string{"invocation canceled", "session closed", "response delivered"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sess := newLiveSessionImpl()
+				defer func() { _ = sess.Close() }()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				sess.expectPendingSent("call_1")
+				result := make(chan bool, 1)
+				go func() { result <- sess.waitPendingSent(ctx, "call_1") }()
+				synctest.Wait()
+				select {
+				case <-result:
+					t.Fatal("follow-up released before the pending response")
+				default:
+				}
+				switch name {
+				case "invocation canceled":
+					cancel()
+				case "session closed":
+					_ = sess.Close()
+				case "response delivered":
+					sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}}}})
+				}
+				synctest.Wait()
+				select {
+				case got := <-result:
+					if got != (name == "response delivered") {
+						t.Fatal("pending waiter reported the wrong delivery state")
+					}
+				default:
+					t.Fatal("pending waiter did not finish with its lifecycle")
+				}
+			})
+		})
 	}
 }

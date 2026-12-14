@@ -305,7 +305,7 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 		case req := <-liveSess.inputCh:
 			got := req.Content.Parts[0].FunctionResponse.Response["error"]
 			if got != "Invoking `custom_stream()` failed with an internal error." {
-				t.Fatalf("unexpected tool error: %v", got)
+				t.Fatal("unexpected tool error; want the sanitized internal error")
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing live tool error")
