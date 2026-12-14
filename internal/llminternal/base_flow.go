@@ -1380,8 +1380,9 @@ func (f *Flow) invokeOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool,
 	return nil, fErr
 }
 
-// streamingToolErrorMessage preserves framework errors raised before the
-// handler runs; other live failures use the same generic text as adk-python.
+// streamingToolErrorMessage preserves schema validation and confirmation
+// messages; other live failures use the same generic response as adk-python.
+// Unlike Python, Go does not log raw failures because tools may return private data.
 func streamingToolErrorMessage(toolName string, err error) string {
 	if before, ok := err.(*toolerror.BeforeHandler); ok {
 		return before.Error()

@@ -140,7 +140,7 @@ func TestLiveStreamingToolSanitizesArgumentDecoderErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := liveFrameworkErrorMessage(t, lookup, map[string]any{"value": "valid"}, nil); got != streamingToolInternalError("lookup") {
-		t.Errorf("live error = %q, want generic tool error", got)
+		t.Fatal("live decoder error did not match the generic tool error")
 	}
 }
 
@@ -260,9 +260,9 @@ func TestStreamingHandlerErrorMatchesErrorsIs(t *testing.T) {
 		got = err
 	}
 	if !errors.Is(got, sentinel) {
-		t.Fatalf("errors.Is(handler error, sentinel) = false; got %v", got)
+		t.Fatal("handler error no longer matches the original sentinel")
 	}
 	if got.Error() != sentinel.Error() {
-		t.Fatalf("handler error text changed: got %q, want %q", got.Error(), sentinel.Error())
+		t.Fatal("handler error text changed")
 	}
 }

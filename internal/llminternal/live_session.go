@@ -106,8 +106,9 @@ func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
 	}
 }
 
-// waitPendingSent blocks until callID's pending response was sent. It returns
-// false if ctx ends or the session closes first.
+// waitPendingSent blocks until callID's follow-ups may proceed after a successful
+// pending write or retirement of a disconnected sender. It returns false if ctx
+// ends or the session closes first.
 func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bool {
 	s.mu.Lock()
 	ch, ok := s.pendingSent[callID]
