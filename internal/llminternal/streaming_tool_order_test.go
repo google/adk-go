@@ -129,7 +129,7 @@ func testLiveFollowUpOrder(t *testing.T, fail bool) {
 	for _, want := range []string{"pending", followUp} {
 		select {
 		case result := <-done:
-			t.Fatalf("live stream ended early: %v", result.err)
+			t.Fatalf("live stream ended early with error type %T", result.err)
 		case response := <-got:
 			if response != want {
 				t.Fatalf("response kind = %q, want %q", response, want)
@@ -236,10 +236,10 @@ func TestLiveReconnectDropsQueuedPendingResponseReleasesTool(t *testing.T) {
 
 	select {
 	case result := <-done:
-		t.Fatalf("live stream ended early: %v", result.err)
+		t.Fatalf("live stream ended early with error type %T", result.err)
 	case text := <-gotOnConn2:
 		if text != "Function lookup returned: after-reconnect" {
-			t.Fatalf("conn 2 text = %q, want %q", text, "Function lookup returned: after-reconnect")
+			t.Fatal("streaming tool chunk changed after reconnect")
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("streaming tool chunk never reached reconnected session (pending gate stuck)")
@@ -335,7 +335,7 @@ func followUpAfterServerDrop(t *testing.T) {
 
 	select {
 	case result := <-done:
-		t.Fatalf("live stream ended early: %v", result.err)
+		t.Fatalf("live stream ended early with error type %T", result.err)
 	case fr := <-followUps:
 		if fr.ID != "call_1" || fr.Name != "lookup" {
 			t.Fatalf("conn 2 follow-up = %s/%s, want call_1/lookup", fr.ID, fr.Name)
@@ -504,6 +504,127 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 					t.Fatal("pending waiter did not finish with its lifecycle")
 				}
 			})
+		})
+	}
+}
+
+// blockedPendingMarshal holds the sender inside the pending response's actual
+// serialization, after dequeue but before the socket write can finish.
+type blockedPendingMarshal struct {
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (m *blockedPendingMarshal) MarshalJSON() ([]byte, error) {
+	m.once.Do(func() { close(m.started) })
+	<-m.release
+	return []byte(`true`), nil
+}
+
+func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
+	for _, reconnect := range []bool{false, true} {
+		name := "write acknowledgment"
+		if reconnect {
+			name = "sender retirement"
+		}
+		t.Run(name, func(t *testing.T) {
+			const toolCall = `{"toolCall":{"functionCalls":[{"id":"call_1","name":"lookup","args":{}}]}}`
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releasePending := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releasePending()
+			pending := &blockedPendingMarshal{started: make(chan struct{}), release: release}
+			drop := make(chan struct{})
+			var dropOnce sync.Once
+			dropFirst := func() { dropOnce.Do(func() { close(drop) }) }
+			defer dropFirst()
+			firstClosed := make(chan struct{})
+			secondConnected := make(chan struct{})
+			sessReady := make(chan struct{})
+			followUp := make(chan struct{}, 1)
+			client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+				if connNum == 1 {
+					<-sessReady
+					if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+						return
+					}
+					if reconnect {
+						<-drop
+						_ = conn.Close()
+						close(firstClosed)
+						return
+					}
+				} else if connNum == 2 {
+					close(secondConnected)
+				}
+				for {
+					_, msg, err := conn.ReadMessage()
+					if err != nil {
+						return
+					}
+					if strings.Contains(string(msg), "Function lookup returned: chunk") {
+						followUp <- struct{}{}
+						return
+					}
+				}
+			})
+			lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"},
+				func(agent.Context, map[string]any) iter.Seq2[string, error] {
+					return func(yield func(string, error) bool) { yield("chunk", nil) }
+				})
+			if err != nil {
+				t.Fatalf("create streaming tool: error type %T", err)
+			}
+			f := newReconnectFlow(client, testLiveReconnectPolicy(4, 10))
+			f.Tools = []tool.Tool{lookup}
+			f.AfterToolCallbacks = []AfterToolCallback{
+				func(_ agent.Context, _ tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
+					result["blocked_write"] = pending
+					return result, err
+				},
+			}
+			ctx, cancel := newLiveInvocationContext(t)
+			defer cancel()
+			sess, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("start live flow: error type %T", err)
+			}
+			defer func() { _ = sess.Close() }()
+			done := startDrain(seq)
+			close(sessReady)
+			select {
+			case <-pending.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("pending response never reached the sender")
+			}
+			if reconnect {
+				dropFirst()
+				select {
+				case <-firstClosed:
+				case <-time.After(3 * time.Second):
+					t.Fatal("first connection was not closed")
+				}
+				select {
+				case <-secondConnected:
+					t.Fatal("reconnected while the old sender still owned the pending response")
+				case <-time.After(50 * time.Millisecond):
+				}
+			} else {
+				waitCtx, stopWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer stopWait()
+				if sess.(*liveSessionImpl).waitPendingSent(waitCtx, "call_1") {
+					t.Fatal("follow-up released while its pending response was still being written")
+				}
+			}
+			releasePending()
+			select {
+			case <-followUp:
+			case <-done:
+				t.Fatal("live flow ended before the follow-up arrived")
+			case <-time.After(3 * time.Second):
+				t.Fatal("follow-up did not arrive after the pending writer finished")
+			}
 		})
 	}
 }

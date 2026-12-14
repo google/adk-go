@@ -360,7 +360,7 @@ func TestStreamingFunctionToolHandlerErrorPreservesUnwrapAndErrorText(t *testing
 			gotErr = err
 		}
 		if !errors.Is(gotErr, sentinel) {
-			t.Fatalf("errors.Is(%v, sentinel) = false, want true", gotErr)
+			t.Fatal("handler error no longer matches the original sentinel")
 		}
 	})
 
@@ -383,10 +383,10 @@ func TestStreamingFunctionToolHandlerErrorPreservesUnwrapAndErrorText(t *testing
 			t.Fatal("RunStream() error = nil, want non-nil")
 		}
 		if gotErr.Error() != "plain error text" {
-			t.Errorf("err.Error() = %q, want %q", gotErr.Error(), "plain error text")
+			t.Error("handler error text changed")
 		}
 		if modelText, panicked := toolinternal.ModelErrorText("streaming_tool", gotErr); modelText != "plain error text" || panicked {
-			t.Errorf("ModelErrorText() = (%q, %t), want (%q, false)", modelText, panicked, "plain error text")
+			t.Error("model error text or panic classification changed")
 		}
 	})
 
@@ -408,7 +408,7 @@ func TestStreamingFunctionToolHandlerErrorPreservesUnwrapAndErrorText(t *testing
 			_ = gotErr.Error()
 		})
 		if panicked != "boom in Error()" {
-			t.Fatalf("err.Error() panic = %v, want %q (not %%!v(PANIC=...) string)", panicked, "boom in Error()")
+			t.Fatal("handler Error() did not preserve its original panic")
 		}
 	})
 }
