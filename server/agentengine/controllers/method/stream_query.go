@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
@@ -220,6 +221,7 @@ func (s *streamQueryHandler) run(ctx context.Context, req *models.StreamQueryReq
 		return nil, fmt.Errorf("failed to create runner: %w", err)
 	}
 
+	message = fileuriinternal.CheckContent(ctx, message, config.FileURIPolicy.CheckPart)
 	return r.Run(ctx, req.Input.UserID, req.Input.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 	}), nil
