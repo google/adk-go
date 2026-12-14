@@ -544,7 +544,8 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 			sessReady := make(chan struct{})
 			followUp := make(chan struct{}, 1)
 			client, _ := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
-				if connNum == 1 {
+				switch connNum {
+				case 1:
 					<-sessReady
 					if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
 						return
@@ -555,7 +556,7 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 						close(firstClosed)
 						return
 					}
-				} else if connNum == 2 {
+				case 2:
 					close(secondConnected)
 				}
 				for {
