@@ -17,10 +17,19 @@ package agentregistry
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"testing/iotest"
+
+	"google.golang.org/adk/v2/internal/version"
+	"google.golang.org/adk/v2/internal/version/versiontest"
 )
 
 // newTestRequester returns a restRequester pointing at srv with a fixed parent
@@ -32,6 +41,20 @@ func newTestRequester(srv *httptest.Server) *restRequester {
 		basePath:    "projects/p/locations/l",
 		userProject: "p",
 	}
+}
+
+// rtFunc is an http.RoundTripper that calls f with each request it receives
+// and answers it with an empty 200 response.
+type rtFunc func(*http.Request)
+
+func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	f(r)
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       http.NoBody,
+		Header:     http.Header{},
+		Request:    r,
+	}, nil
 }
 
 func TestRestRequester_Get_RelativePathAndHeaders(t *testing.T) {
@@ -151,5 +174,202 @@ func TestRestRequester_Get_NoUserProjectHeaderWhenEmpty(t *testing.T) {
 	}
 	if hadHeader {
 		t.Error("x-goog-user-project header set, want it omitted when userProject is empty")
+	}
+}
+
+// Registry requests identify ADK in both headers, on the wire.
+func TestRestRequester_Get_IdentifiesADK(t *testing.T) {
+	versiontest.ClearRuntimeEnv(t)
+	var got http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	if err := newTestRequester(srv).Get(context.Background(), "agents", nil, nil); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	want := version.TrackingHeader(nil) // 127.0.0.1 gets no runtime suffix
+	for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
+		if vals := got.Values(name); len(vals) != 1 || vals[0] != want {
+			t.Errorf("%s = %q, want [%q]", name, vals, want)
+		}
+	}
+	if ua := got.Get("User-Agent"); !strings.HasPrefix(ua, "google-adk/") {
+		t.Errorf("User-Agent = %q, want it to start with google-adk/", ua)
+	}
+	// The labels join the existing headers, not replace them.
+	if got.Get("Content-Type") != "application/json" || got.Get("X-Goog-User-Project") != "p" {
+		t.Errorf("Content-Type = %q, X-Goog-User-Project = %q, want application/json and p",
+			got.Get("Content-Type"), got.Get("X-Goog-User-Project"))
+	}
+}
+
+// The hosting runtime is reported to Google API endpoints only.
+func TestRestRequester_Get_RuntimeSuffixOnGoogleAPIOnly(t *testing.T) {
+	versiontest.ClearRuntimeEnv(t)
+	t.Setenv("K_SERVICE", "svc")
+	plain := version.TrackingHeader(nil)
+	tagged := strings.Replace(plain, " ", "+cloud_run ", 1)
+
+	for _, tt := range []struct {
+		name    string
+		baseURL string
+		want    string
+	}{
+		{name: "production endpoint", baseURL: baseURLProd, want: tagged},
+		{name: "mTLS endpoint", baseURL: baseURLMTLS, want: tagged},
+		{name: "other https host", baseURL: "https://registry.example/v1", want: plain},
+		{name: "http googleapis host", baseURL: "http://agentregistry.googleapis.com/v1", want: plain},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var sent http.Header
+			rt := &restRequester{
+				httpClient: &http.Client{Transport: rtFunc(func(r *http.Request) { sent = r.Header.Clone() })},
+				baseURL:    tt.baseURL,
+				basePath:   "projects/p/locations/l",
+			}
+			if err := rt.Get(context.Background(), "agents", nil, nil); err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
+				if vals := sent.Values(name); len(vals) != 1 || vals[0] != tt.want {
+					t.Errorf("%s = %q, want [%q]", name, vals, tt.want)
+				}
+			}
+		})
+	}
+}
+
+// Registry requests through a client the caller supplies are labeled too, and
+// go through that client as given.
+func TestNew_CustomHTTPClientRequestsAreLabeled(t *testing.T) {
+	versiontest.ClearRuntimeEnv(t)
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+	var sent http.Header
+	hc := &http.Client{Transport: rtFunc(func(r *http.Request) { sent = r.Header.Clone() })}
+
+	c, err := New(context.Background(), Config{ProjectID: "p", Location: "l", HTTPClient: hc})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if err := c.requester.Get(context.Background(), "agents", nil, nil); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	want := version.TrackingHeader(nil)
+	for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
+		if vals := sent.Values(name); len(vals) != 1 || vals[0] != want {
+			t.Errorf("%s = %q, want [%q]", name, vals, want)
+		}
+	}
+	if r, ok := c.requester.(*restRequester); !ok || r.httpClient != hc {
+		t.Error("registry requests do not use the caller's client as given")
+	}
+}
+
+// roundTripFunc adapts a function to http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// newFakeRequester returns a restRequester whose client never dials: every
+// request goes to rt.
+func newFakeRequester(rt http.RoundTripper) *restRequester {
+	return &restRequester{
+		httpClient: &http.Client{Transport: rt},
+		baseURL:    "https://registry.test/v1",
+		basePath:   "projects/p/locations/l",
+	}
+}
+
+// adk-python test_make_request_raises_request_error (:1187).
+func TestRestRequester_Get_NetworkError(t *testing.T) {
+	cause := &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	r := newFakeRequester(roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, cause }))
+
+	err := r.Get(t.Context(), "agents", nil, &ListAgentsResponse{})
+	if !errors.Is(err, cause) || !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("Get() error = %v, want it to wrap the dial error", err)
+	}
+	if _, ok := errors.AsType[*APIError](err); ok {
+		t.Error("Get() returned an *APIError for a transport failure")
+	}
+}
+
+// adk-python test_make_request_raises_generic_exception (:1201) and
+// test_make_request_error_handling (:2043).
+func TestRestRequester_Get_OtherFailuresAreWrapped(t *testing.T) {
+	boom, readFail := errors.New("boom"), errors.New("read failed")
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	tests := []struct {
+		name string
+		ctx  context.Context
+		rt   roundTripFunc
+		want error
+	}{
+		{"transport error", t.Context(), func(*http.Request) (*http.Response, error) { return nil, boom }, boom},
+		// Honors the request context the way net/http's transport does.
+		{"canceled context", canceled, func(r *http.Request) (*http.Response, error) { return nil, r.Context().Err() }, context.Canceled},
+		{"body read failure", t.Context(), func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Request:    r,
+				Body:       io.NopCloser(iotest.ErrReader(readFail)),
+			}, nil
+		}, readFail},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := newFakeRequester(tc.rt).Get(tc.ctx, "agents", nil, &ListAgentsResponse{})
+			if !errors.Is(err, tc.want) {
+				t.Errorf("Get() error = %v, want it to wrap %v", err, tc.want)
+			}
+			if _, ok := errors.AsType[*APIError](err); ok {
+				t.Error("Get() returned an *APIError, want a plain wrapped error")
+			}
+		})
+	}
+}
+
+// adk-python test_make_request_raises_http_status_error (:1170), plus the
+// edges of the 2xx range that the 404 and 503 tests do not reach.
+func TestRestRequester_Get_StatusRange(t *testing.T) {
+	tests := []struct {
+		status  int
+		wantErr bool
+	}{
+		{http.StatusOK, false},
+		{http.StatusNoContent, false},
+		{299, false},
+		{http.StatusMultipleChoices, true},
+		{http.StatusBadRequest, true},
+		{http.StatusInternalServerError, true},
+	}
+	for _, tc := range tests {
+		t.Run(strconv.Itoa(tc.status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte("Internal Server Error"))
+			}))
+			defer srv.Close()
+
+			err := newTestRequester(srv).Get(t.Context(), "agents", nil, nil)
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("Get() error = %v, want nil", err)
+				}
+				return
+			}
+			apiErr, ok := errors.AsType[*APIError](err)
+			if !ok || apiErr.StatusCode != tc.status {
+				t.Fatalf("Get() error = %v, want *APIError with status %d", err, tc.status)
+			}
+			if apiErr.Body != "Internal Server Error" {
+				t.Error("APIError.Body is not the raw response body")
+			}
+		})
 	}
 }
