@@ -55,31 +55,6 @@ type invocationScope struct {
 	workflow *agentinternal.State
 }
 
-// agentScopeKey stores the active agent invocation's per-invocation state.
-// Nested invoke_agent spans install a new scope; invoke_workflow spans clear it.
-type agentScopeKey struct{}
-
-// agentInvocationScope holds the active invoke_agent span.
-type agentInvocationScope struct {
-	span trace.Span
-}
-
-// SetAgentRequestModel records the single configured model name on the active
-// invoke_agent span (under the experimental schema). An empty modelName or a
-// context without an active agent span is a no-op.
-func SetAgentRequestModel(ctx context.Context, modelName string) {
-	if modelName == "" {
-		return
-	}
-	s, ok := ctx.Value(agentScopeKey{}).(*agentInvocationScope)
-	if !ok || s == nil {
-		return
-	}
-	if !useLegacySchema() && s.span != nil {
-		s.span.SetAttributes(semconv.GenAIRequestModel(modelName))
-	}
-}
-
 // Operation is the internal sum-type which describes what can be used to start a span.
 type Operation interface {
 	isOperation()
@@ -168,15 +143,13 @@ func sessionID(ictx InvocationContext) string {
 }
 
 func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLike) (context.Context, trace.Span) {
-	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_agent %s", a.Name()), trace.WithAttributes(
+	return tracer().Start(ctx, fmt.Sprintf("invoke_agent %s", a.Name()), trace.WithAttributes(
 		gcpVertexAgentInvocationID.String(ictx.InvocationID()), // used by adk-web
 		semconv.GenAIOperationNameInvokeAgent,
 		semconv.GenAIAgentDescription(a.Description()),
 		semconv.GenAIAgentName(a.Name()),
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
-	spanCtx = context.WithValue(spanCtx, agentScopeKey{}, &agentInvocationScope{span: span})
-	return spanCtx, span
 }
 
 // startInvokeWorkflowSpan starts an invoke_workflow span, marked nested inside another one.
@@ -189,12 +162,8 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 	if ctx.Value(workflowScopeKey{}) != nil && !useLegacySchema() {
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
-	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
-	spanCtx = context.WithValue(spanCtx, workflowScopeKey{}, true)
-	// Clear any enclosing agent scope so nested workflows do not update the
-	// caller agent's span.
-	spanCtx = context.WithValue(spanCtx, agentScopeKey{}, nil)
-	return spanCtx, span
+	ctx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
+	return context.WithValue(ctx, workflowScopeKey{}, true), span
 }
 
 func startInvokeNodeSpan(ctx context.Context, ictx InvocationContext, n WorkflowNodeLike) (context.Context, trace.Span) {

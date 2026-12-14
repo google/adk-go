@@ -790,8 +790,11 @@ func TestHandleFunctionCalls_UnrecoveredPanicRecordsToolSpanError(t *testing.T) 
 	}
 
 	spans := spanExp.GetSpans()
-	if len(spans) != 1 || spans[0].Status.Code != codes.Error || strings.Contains(spans[0].Status.Description, "SECRET_UNRECOVERED_PANIC") {
-		t.Errorf("unexpected span after unrecovered panic: %+v", spans)
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans after unrecovered panic, want 1: %+v", len(spans), spans)
+	}
+	if spans[0].Status.Code != codes.Error || strings.Contains(spans[0].Status.Description, "SECRET_UNRECOVERED_PANIC") {
+		t.Errorf("unexpected span after unrecovered panic: %+v", spans[0])
 	}
 	var gotErrType string
 	for _, kv := range spans[0].Attributes {
