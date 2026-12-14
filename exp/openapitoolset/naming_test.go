@@ -39,24 +39,6 @@ func TestSnakeCase(t *testing.T) {
 	}
 }
 
-func TestRenameKeyword(t *testing.T) {
-	tests := []struct {
-		in, want string
-	}{
-		{"in", "param_in"},
-		{"for", "param_for"},
-		{"class", "param_class"},
-		{"normal", "normal"},
-		{"param_if", "param_if"},
-		{"", ""},
-	}
-	for _, tc := range tests {
-		if got := renameKeyword(tc.in); got != tc.want {
-			t.Errorf("renameKeyword(%q) = %q, want %q", tc.in, got, tc.want)
-		}
-	}
-}
-
 func TestTruncate(t *testing.T) {
 	tests := []struct {
 		in   string

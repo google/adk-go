@@ -51,16 +51,17 @@ var defaultParamNames = map[string]string{
 }
 
 // newAPIParameter names the argument the way adk-python's ApiParameter does:
-// the spec name with Python keywords renamed when preserveName is set, else
-// (or when that is empty) the spec name in snake_case, else a default for the
-// location.
+// the spec name when preserveName is set, else (or when that is empty) the
+// spec name in snake_case, else a default for the location. Unlike
+// adk-python, it does not prefix Python keywords with "param_": the names are
+// map keys here, not Python identifiers.
 func newAPIParameter(originalName, location string, schema map[string]any, required, preserveName bool) *apiParameter {
 	var pyName string
 	if preserveName {
-		pyName = renameKeyword(originalName)
+		pyName = originalName
 	}
 	if pyName == "" {
-		pyName = renameKeyword(snakeCase(originalName))
+		pyName = snakeCase(originalName)
 	}
 	if pyName == "" {
 		pyName = defaultParamNames[location]

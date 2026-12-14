@@ -42,28 +42,6 @@ func snakeCase(s string) string {
 	return strings.Trim(s, "_")
 }
 
-// pythonKeywords is Python's keyword.kwlist. adk-python names the parameters
-// of a generated Python function, so it renames those that are keywords, and
-// the names reach the model in the function declaration.
-var pythonKeywords = map[string]bool{
-	"False": true, "None": true, "True": true, "and": true, "as": true,
-	"assert": true, "async": true, "await": true, "break": true, "class": true,
-	"continue": true, "def": true, "del": true, "elif": true, "else": true,
-	"except": true, "finally": true, "for": true, "from": true, "global": true,
-	"if": true, "import": true, "in": true, "is": true, "lambda": true,
-	"nonlocal": true, "not": true, "or": true, "pass": true, "raise": true,
-	"return": true, "try": true, "while": true, "with": true, "yield": true,
-}
-
-// renameKeyword is adk-python's rename_python_keywords: "in" becomes
-// "param_in", and anything that is not a Python keyword is returned as is.
-func renameKeyword(s string) string {
-	if pythonKeywords[s] {
-		return "param_" + s
-	}
-	return s
-}
-
 // truncate returns the first n characters of s, counted as Python counts
 // them, in code points.
 func truncate(s string, n int) string {

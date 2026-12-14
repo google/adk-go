@@ -39,8 +39,7 @@ type Config struct {
 
 	// PreservePropertyNames keeps the spec's names for the tools' arguments.
 	// By default they are converted to snake_case, so calendarId becomes
-	// calendar_id. Either way, a name that is a Python keyword, such as "in",
-	// gets the prefix "param_", as adk-python names it.
+	// calendar_id.
 	PreservePropertyNames bool
 
 	// ToolNamePrefix, when set, is put in front of every tool name that
