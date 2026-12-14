@@ -31,10 +31,12 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -53,6 +55,7 @@ type RuntimeAPIController struct {
 	pluginConfig      runner.PluginConfig
 	autoCreateSession bool
 	authorizer        authz.Authorizer
+	fileURIPolicy     *fileuri.Policy
 
 	checkOrigin func(*http.Request) bool
 
@@ -164,9 +167,19 @@ type RuntimeAPIControllerConfig struct {
 	//
 	// optional; zero or negative means no cap
 	MaxLiveSessions int
+
+	// FileURIPolicy decides which file URIs in the messages of /run, /run_sse
+	// and /run_live reach the model. A denied file part reaches it as a text
+	// placeholder. See [fileuri.Policy].
+	//
+	// optional; nil denies every file URI, unless the ADK_ALLOW_ALL_FILE_URIS
+	// environment variable is "1" or "true"
+	FileURIPolicy *fileuri.Policy
 }
 
-// NewRuntimeAPIController creates the controller for the Runtime API.
+// NewRuntimeAPIController creates the controller for the Runtime API. It sets
+// no file URI policy, so file URIs in messages are denied unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
 //
 // Deprecated: use [NewRuntimeAPIControllerWithConfig], which does not have to
 // grow a parameter every time the controller gains a setting. This one is kept
@@ -239,10 +252,15 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 		liveSlots:              liveSlots,
 		eventsCompactionConfig: cfg.Compaction,
 		authorizer:             authorizer,
+		fileURIPolicy:          cfg.FileURIPolicy,
 	}
 }
 
 // RunHandler executes a non-streaming agent run for a given session and message.
+//
+// The request's stateDelta is recorded on the turn's user event. It may not
+// change "app:" or "user:" state, which other sessions read: such a key is
+// refused with 400 unless its value is the one a read of the session returns.
 func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Request) error {
 	runAgentRequest, err := decodeRequestBody(req)
 	if err != nil {
@@ -272,7 +290,11 @@ func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Requ
 
 // RunAgent executes a non-streaming agent run for a given session and message.
 func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest models.RunAgentRequest) ([]*session.Event, error) {
-	err := c.validateSessionExists(ctx, runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
+	stored, err := c.sessionStateForRun(ctx, runAgentRequest)
+	if err != nil {
+		return nil, err
+	}
+	stateDelta, err := runStateDelta(runAgentRequest.StateDelta, stored)
 	if err != nil {
 		return nil, err
 	}
@@ -281,10 +303,13 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	if err != nil {
 		return nil, err
 	}
+	// Last, so a request the session lookup or getRunner refuses never reaches
+	// the policy.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(ctx, &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	var opts []runner.RunOption
-	if runAgentRequest.StateDelta != nil {
-		opts = append(opts, runner.WithStateDelta(*runAgentRequest.StateDelta))
+	if stateDelta != nil {
+		opts = append(opts, runner.WithStateDelta(stateDelta))
 	}
 	resp := r.Run(ctx, runAgentRequest.UserId, runAgentRequest.SessionId, &runAgentRequest.NewMessage, *rCfg, opts...)
 
@@ -306,7 +331,23 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 	return events, nil
 }
 
+// checkLiveContent applies the file URI policy to a /run_live message. It
+// runs on the connection's reader goroutine, which net/http does not recover,
+// so a panicking policy predicate would otherwise stop the process. ok is
+// false when the check panicked. The panic value is dropped unread, so it
+// cannot reach the close reason the caller sees.
+func (c *RuntimeAPIController) checkLiveContent(ctx context.Context, content *genai.Content) (checked *genai.Content, ok bool) {
+	defer func() {
+		if recover() != nil {
+			checked, ok = nil, false
+		}
+	}()
+	return fileuriinternal.CheckContent(ctx, content, c.fileURIPolicy.CheckPart), true
+}
+
 // RunSSEHandler executes an agent run and streams the resulting events using Server-Sent Events (SSE).
+//
+// The request's stateDelta is checked as in [RuntimeAPIController.RunHandler].
 func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.Request) {
 	// set custom deadlines for this request - it overrides server-wide timeouts
 	rc := http.NewResponseController(rw)
@@ -333,9 +374,14 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 		}
 	}
 
-	err = c.validateSessionExists(req.Context(), runAgentRequest.AppName, runAgentRequest.UserId, runAgentRequest.SessionId)
+	stored, err := c.sessionStateForRun(req.Context(), runAgentRequest)
 	if err != nil {
 		http.Error(rw, "failed to find the session: "+err.Error(), statusOf(err))
+		return
+	}
+	stateDelta, err := runStateDelta(runAgentRequest.StateDelta, stored)
+	if err != nil {
+		http.Error(rw, err.Error(), statusOf(err))
 		return
 	}
 
@@ -344,6 +390,9 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 		http.Error(rw, "failed to get runner: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	// After the refusals above, and before the flush below, so a predicate
+	// that panics aborts the request before a 200 is committed.
+	runAgentRequest.NewMessage = *fileuriinternal.CheckContent(req.Context(), &runAgentRequest.NewMessage, c.fileURIPolicy.CheckPart)
 
 	// Flush as soon as possible so the client doesn't drop connection.
 	// Add the headers after the error handling to avoid wrong content type.
@@ -360,8 +409,8 @@ func (c *RuntimeAPIController) RunSSEHandler(rw http.ResponseWriter, req *http.R
 	}
 
 	opts := []runner.RunOption{}
-	if runAgentRequest.StateDelta != nil {
-		opts = append(opts, runner.WithStateDelta(*runAgentRequest.StateDelta))
+	if stateDelta != nil {
+		opts = append(opts, runner.WithStateDelta(stateDelta))
 	}
 	resp := r.Run(req.Context(), runAgentRequest.UserId, runAgentRequest.SessionId, &runAgentRequest.NewMessage, *rCfg, opts...)
 
@@ -425,33 +474,68 @@ func flashEvent(rc *http.ResponseController, rw http.ResponseWriter, data string
 	return nil
 }
 
-// validateSessionExists answers 404 before a run starts when the session is
+// sessionStateForRun reads the session a run names, without its events, and
+// returns its state. It answers 404 before a run starts when the session is
 // missing.
-func (c *RuntimeAPIController) validateSessionExists(ctx context.Context, appName, userID, sessionID string) error {
-	// When AutoCreateSession is enabled, the runner is responsible for
-	// creating a missing session. Skip the existence check so the request
-	// can reach the runner, matching ADK-Python behavior.
-	if c.autoCreateSession {
-		return nil
+//
+// When AutoCreateSession is enabled, the runner is responsible for creating a
+// missing session, matching ADK-Python behavior, so a missing session is not
+// an error and has no state. The read is then skipped unless the request
+// carries a state delta to check against the session's state.
+func (c *RuntimeAPIController) sessionStateForRun(ctx context.Context, req models.RunAgentRequest) (session.ReadonlyState, error) {
+	if c.autoCreateSession && req.StateDelta == nil {
+		return nil, nil
 	}
 	// The runner reads the events when the run starts, so this read skips them.
-	_, err := c.sessionService.Get(ctx, &session.GetRequest{
-		AppName:       appName,
-		UserID:        userID,
-		SessionID:     sessionID,
+	resp, err := c.sessionService.Get(ctx, &session.GetRequest{
+		AppName:       req.AppName,
+		UserID:        req.UserId,
+		SessionID:     req.SessionId,
 		ExcludeEvents: true,
 	})
-	if err != nil {
-		// A session the service reports missing, or one the request does not
-		// fully name, is the client's 404. A service that failed to answer is
-		// the server's fault, as in writeSessionServiceError.
-		code := http.StatusInternalServerError
-		if errors.Is(err, session.ErrNotFound) || appName == "" || userID == "" || sessionID == "" {
-			code = http.StatusNotFound
-		}
-		return newStatusError(fmt.Errorf("failed to get session: %w", err), code)
+	if err == nil {
+		return resp.Session.State(), nil
 	}
-	return nil
+	// Services reject an empty ID with a validation error rather than
+	// session.ErrNotFound. The runner creates a session for it too.
+	if c.autoCreateSession && (req.SessionId == "" || errors.Is(err, session.ErrNotFound)) {
+		return nil, nil
+	}
+	// A session the service reports missing, or one the request does not
+	// fully name, is the client's 404. A service that failed to answer is the
+	// server's fault, as in writeSessionServiceError.
+	code := http.StatusInternalServerError
+	if errors.Is(err, session.ErrNotFound) || req.AppName == "" || req.UserId == "" || req.SessionId == "" {
+		code = http.StatusNotFound
+	}
+	return nil, newStatusError(fmt.Errorf("failed to get session: %w", err), code)
+}
+
+// runStateDelta returns the state delta to run with, given the one a run
+// request carries and stored, the state of the session it names.
+//
+// The runner records the delta on the turn's user event, and a session service
+// splits it by prefix as it splits the delta [SessionsAPIController.UpdateSessionHandler]
+// appends, so it is filtered the same way: keys the client echoed back from a
+// read are dropped (see dropEchoedKeys), and an "app:" or "user:" key still
+// left is refused with 400, since it would change state that other sessions
+// read. Unlike a session update, a run keeps "temp:" keys: they reach this
+// run's invocation and are never stored.
+//
+// adk-python passes the delta to the runner as sent. adk-js refuses every
+// scoped key, echoed or not, which breaks the web UI's "Update state" dialog
+// for an agent that uses scoped state.
+func runStateDelta(requested *map[string]any, stored session.ReadonlyState) (map[string]any, error) {
+	if requested == nil {
+		return nil, nil
+	}
+	delta := dropEchoedKeys(*requested, stored)
+	if shared := keysMatching(delta, isSharedStateKey); len(shared) > 0 {
+		return nil, newStatusError(fmt.Errorf(
+			"stateDelta may not change app- or user-scoped state; remove %v (the %q and %q prefixes write state that other sessions read)",
+			shared, session.KeyPrefixApp, session.KeyPrefixUser), http.StatusBadRequest)
+	}
+	return delta, nil
 }
 
 func (c *RuntimeAPIController) getRunner(req models.RunAgentRequest) (*runner.Runner, *agent.RunConfig, error) {
@@ -598,8 +682,14 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	// session returns both.
 	defer context.AfterFunc(peerGone, func() { _ = liveSession.Close() })()
 
+	// checkPanicked is closed by the reader when the file URI check panics,
+	// and readerDone when the reader returns.
+	checkPanicked := make(chan struct{})
+	readerDone := make(chan struct{})
+
 	// Spawning goroutine for reading from the client over WebSocket and pushing it to Runner
 	go func() {
+		defer close(readerDone)
 		defer func() {
 			_ = liveSession.Close()
 		}()
@@ -638,8 +728,15 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 					break
 				}
 
+				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
+				if !ok {
+					// The handler sends the close once this goroutine stops
+					// reading; see below.
+					close(checkPanicked)
+					break
+				}
 				liveReq := agent.LiveRequest{
-					Content: apiReq.Content,
+					Content: content,
 				}
 
 				if apiReq.ActivityStart != nil {
@@ -683,6 +780,18 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 		}
 	}
 
+	select {
+	case <-checkPanicked:
+		// Here rather than on the reader: sendClose writes, which only this
+		// goroutine does, and drains the client's frames, which it may do once
+		// the reader has returned. A fixed reason, so the panic never reaches
+		// the caller.
+		<-readerDone
+		// The loop's last deadline may have passed while the agent was quiet.
+		_ = ws.SetWriteDeadline(time.Now().Add(time.Second))
+		sendClose(websocket.CloseInternalServerErr, "internal error")
+	default:
+	}
 	return nil
 }
 
