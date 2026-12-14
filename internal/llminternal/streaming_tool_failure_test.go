@@ -38,17 +38,18 @@ func liveToolFailure(t *testing.T, lookup tool.Tool, input map[string]any, confi
 	t.Helper()
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockAgent{name: "a"}})
 	response := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: lookup.Name(), Args: input}}}}}
-	sent := make(chan agent.LiveRequest, 1)
-	sess := &mockLiveSession{sendFunc: func(r agent.LiveRequest) error { sent <- r; return nil }}
-	event, err := (&Flow{}).handleFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{"call_1": confirmation}, sess)
+	sess := newLiveSessionImpl()
+	t.Cleanup(func() { _ = sess.Close() })
+	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{"call_1": confirmation}, sess)
 	if err != nil {
 		t.Fatal("unexpected flow error")
 	}
 	if event.Content.Parts[0].FunctionResponse.Response["status"] == nil {
 		t.Fatal("missing pending event")
 	}
+	sess.markPendingSent(event.LLMResponse.Content)
 	select {
-	case request := <-sent:
+	case request := <-sess.inputCh:
 		if request.Content == nil || len(request.Content.Parts) != 1 || request.Content.Parts[0].FunctionResponse == nil {
 			t.Fatal("missing failure response")
 		}

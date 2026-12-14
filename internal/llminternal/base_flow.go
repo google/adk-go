@@ -20,19 +20,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"log"
 	"maps"
-	"net"
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
@@ -245,917 +240,6 @@ func stampAgentNameLabel(ctx agent.InvocationContext, req *model.LLMRequest) {
 	req.Config = &cfg
 }
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
-}
-
-type liveSessionImpl struct {
-	inputCh     chan agent.LiveRequest
-	outputCh    chan eventOrError
-	done        chan struct{}
-	closeOnce   sync.Once
-	audioMgr    *AudioCacheManager
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
-	pendingSent map[string]chan struct{}
-	// finalErr buffers one terminal error for recvIter to deliver after
-	// done is closed: the iterator cannot rely on outputCh (unbuffered)
-	// once Close has been called, because the consumer may be parked in Send.
-	finalMu  sync.Mutex
-	finalErr error
-}
-
-func (s *liveSessionImpl) setFinalError(err error) {
-	s.finalMu.Lock()
-	defer s.finalMu.Unlock()
-	if s.finalErr == nil {
-		s.finalErr = err
-	}
-}
-
-func (s *liveSessionImpl) takeFinalError() error {
-	s.finalMu.Lock()
-	defer s.finalMu.Unlock()
-	err := s.finalErr
-	s.finalErr = nil
-	return err
-}
-
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeTools == nil {
-		s.activeTools = make(map[string][]activeTask)
-	}
-	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
-}
-
-// expectPendingSent records that callID's pending response has not yet been
-// sent to the model.
-func (s *liveSessionImpl) expectPendingSent(callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pendingSent == nil {
-		s.pendingSent = make(map[string]chan struct{})
-	}
-	if _, ok := s.pendingSent[callID]; !ok {
-		s.pendingSent[callID] = make(chan struct{})
-	}
-}
-
-// markPendingSent releases follow-ups for every function response in content.
-func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
-	if content == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, part := range content.Parts {
-		if part.FunctionResponse == nil {
-			continue
-		}
-		if ch, ok := s.pendingSent[part.FunctionResponse.ID]; ok {
-			close(ch)
-			delete(s.pendingSent, part.FunctionResponse.ID)
-		}
-	}
-}
-
-// waitPendingSent blocks until callID's pending response was sent. It returns
-// false if ctx ends or the session closes first.
-func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bool {
-	s.mu.Lock()
-	ch, ok := s.pendingSent[callID]
-	s.mu.Unlock()
-	if !ok {
-		return true
-	}
-	select {
-	case <-ch:
-		return true
-	case <-ctx.Done():
-		return false
-	case <-s.done:
-		return false
-	}
-}
-
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
-		return
-	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
-		delete(s.activeTools, toolName)
-	}
-}
-
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
-	for _, task := range tasks {
-		task.cancel()
-	}
-	delete(s.activeTools, toolName)
-	return true
-}
-
-type eventOrError struct {
-	event *session.Event
-	err   error
-}
-
-func newLiveSessionImpl() *liveSessionImpl {
-	return &liveSessionImpl{
-		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
-		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
-	}
-}
-
-func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
-	select {
-	case s.inputCh <- req:
-		return nil
-	case <-s.done:
-		return io.EOF
-	}
-}
-
-func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
-	return func(yield func(*session.Event, error) bool) {
-		for {
-			if err := s.takeFinalError(); err != nil {
-				// Deliver the buffered terminal error; no more events follow.
-				_ = yield(nil, err)
-				return
-			}
-			select {
-			case res := <-s.outputCh:
-				if !yield(res.event, res.err) {
-					return
-				}
-			case <-s.done:
-				// done closing and finalErr being set are not ordered with
-				// the iterator's first check, so drain the terminal error
-				// here too instead of dropping it.
-				if err := s.takeFinalError(); err != nil {
-					_ = yield(nil, err)
-				}
-				return
-			}
-		}
-	}
-}
-
-func (s *liveSessionImpl) Close() error {
-	s.closeOnce.Do(func() {
-		close(s.done)
-	})
-	return nil
-}
-
-func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
-	select {
-	case s.outputCh <- eventOrError{event: ev}:
-		return true
-	case <-s.done:
-		return false
-	}
-}
-
-func (s *liveSessionImpl) pushError(err error) bool {
-	select {
-	case s.outputCh <- eventOrError{err: err}:
-		return true
-	case <-s.done:
-		return false
-	}
-}
-
-// tornDown reports whether the session was closed or the invocation canceled.
-func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
-	select {
-	case <-sess.done:
-		return true
-	case <-ctx.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-// flushLiveAudio flushes the live session's audio caches and pushes any
-// created file-data events. It cancels in-flight artifact saves if ctx cancels
-// or sess closes, logs non-teardown flush errors without terminating the
-// session (matching adk-python's best-effort flush), and records ctx.Err() as
-// the terminal error when ctx cancels.
-func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUser bool, cleanup func()) bool {
-	if tornDown(ctx, sess) {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			sess.setFinalError(ctxErr)
-		}
-		cleanup()
-		return false
-	}
-
-	flushGoCtx, cancelFlush := context.WithCancel(ctx)
-	stopWatch := make(chan struct{})
-	watchDone := make(chan struct{})
-	go func() {
-		defer close(watchDone)
-		select {
-		case <-sess.done:
-			cancelFlush()
-		case <-stopWatch:
-		}
-	}()
-	flushedEvents, err := sess.audioMgr.FlushCaches(ctx.WithContext(flushGoCtx), flushUser, true)
-	close(stopWatch)
-	<-watchDone
-	cancelFlush()
-
-	if tornDown(ctx, sess) {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			sess.setFinalError(ctxErr)
-		}
-		cleanup()
-		return false
-	}
-	if err != nil {
-		// TODO(foxfrikses): switch to structured logging (log/slog) once ADK
-		// provides a library logger on Flow/Runner.
-		log.Printf("failed to flush live audio cache: %v", err) //nolint:forbidigo // best-effort live audio flush cannot return the error without terminating the session
-	}
-	for _, fev := range flushedEvents {
-		if !sess.pushEvent(fev) {
-			cleanup()
-			return false
-		}
-	}
-	return true
-}
-
-// waitBeforeReconnect paces a reconnect, reporting whether it should go ahead.
-// Teardown during the wait cuts it short, so Close stays prompt.
-//
-// The re-check after the timer matters: select picks uniformly among ready
-// cases, so a teardown landing as the timer fires would otherwise report
-// "proceed" half the time and dial a socket nobody reads.
-func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return !tornDown(ctx, sess)
-	case <-sess.done:
-		return false
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// isResumable reports whether a live-connection error means the socket is
-// gone and the flow should reconnect, rather than surface the error and stop.
-//
-// Both the reader and the sender goroutine report into the same errChan and
-// the flow acts on whichever arrives first, so the two must classify the same
-// connection loss the same way. They do not produce the same text. The reader
-// usually sees the websocket close ("close 1006 ... unexpected EOF"), and on a
-// reset it can get the raw socket error instead. The sender sees the raw
-// socket write failure, whose wording is platform-specific ("write: broken
-// pipe" on Linux, "wsasend: An established connection was aborted by the
-// software in your host machine." on Windows), and over wss:// it arrives
-// wrapped by crypto/tls. Matching the *net.OpError by type rather than by text
-// gives a dropped or reset connection the same verdict on both goroutines and
-// on every platform.
-//
-// A timed-out connection does not always get one verdict, because the kernel
-// reports the timeout to only one call. On Linux every later call sees a
-// closed connection instead: a read gets EOF, which gorilla reports as
-// close 1006, and a write gets EPIPE, and both resume. The call that does get
-// ETIMEDOUT is fatal if gorilla/websocket hides it, which it does for any
-// net.Error whose Temporary() is true (hideTempErr). That is the case for a
-// read over ws:// or wss:// and for a write over ws://. crypto/tls wraps a
-// failed write in an error whose Temporary() is always false, so a timed-out
-// write over wss:// keeps the *net.OpError and resumes. So on Linux a
-// timed-out connection resumes or ends depending on which goroutine reaches
-// errChan first, unless the timeout lands on a wss:// write. On Windows the
-// timeout is WSAETIMEDOUT (10060) and the other call gets WSAECONNRESET
-// (10054). Go treats neither as temporary, so both keep the *net.OpError and
-// the connection resumes whichever goroutine reports first.
-func isResumable(err error) bool {
-	if err == nil {
-		return false
-	}
-	if err == io.EOF {
-		return true
-	}
-	// A failed read or write on the underlying socket of an already-established
-	// connection. The dial lives on a different path, which handles its own
-	// errors, so reaching here means a live connection dropped.
-	if _, ok := errors.AsType[*net.OpError](err); ok {
-		return true
-	}
-	// Match the close code rather than the text: gorilla puts the socket
-	// addresses in its error text, so a port such as 41008 would match "1008".
-	var closeErr *websocket.CloseError
-	if errors.As(err, &closeErr) && closeErr.Code == websocket.ClosePolicyViolation {
-		return true
-	}
-	errStr := err.Error()
-	return strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "EOF") ||
-		strings.Contains(errStr, "GoAway")
-}
-
-// hasRealtimeInput reports whether v should be passed to SendRealtime. A nil
-// pointer of one of the types LiveRequest.RealtimeInput documents carries no
-// input, as a None field in adk-python does.
-func hasRealtimeInput(v any) bool {
-	switch v := v.(type) {
-	case nil:
-		return false
-	case *genai.Blob:
-		return v != nil
-	case *genai.ActivityStart:
-		return v != nil
-	case *genai.ActivityEnd:
-		return v != nil
-	}
-	return true
-}
-
-// isEmptyLiveResponse reports whether r carries nothing worth an event, as
-// the response built from the Live API's setupComplete does. adk-python's live
-// flow skips the same responses.
-func isEmptyLiveResponse(r *model.LLMResponse) bool {
-	return r.Content == nil && r.ErrorCode == "" && !r.Interrupted && !r.TurnComplete &&
-		r.InputTranscription == nil && r.OutputTranscription == nil && r.UsageMetadata == nil &&
-		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil
-}
-
-// CloneLiveRunConfig returns a copy of live with its slices and pointed-to
-// sub-configs deep-copied, or nil when live is nil.
-func CloneLiveRunConfig(live *agent.LiveRunConfig) *agent.LiveRunConfig {
-	return clone(live)
-}
-
-func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
-	clientProvider, ok := f.Model.(interface {
-		Client() *genai.Client
-	})
-	if !ok {
-		return nil, nil, fmt.Errorf("model does not support live connection")
-	}
-	client := clientProvider.Client()
-
-	runCfg := runconfig.FromContext(ctx)
-	if runCfg == nil || runCfg.Live == nil {
-		return nil, nil, fmt.Errorf("live run config not found")
-	}
-	// Snapshot synchronously before starting the background goroutine so
-	// callers may reuse or mutate LiveRunConfig once RunLive returns, and
-	// reconnect handle updates never leak back into runCfg.Live.
-	live := CloneLiveRunConfig(runCfg.Live)
-
-	sess := newLiveSessionImpl()
-
-	go func() {
-		defer func() {
-			_ = sess.Close()
-		}()
-
-		nreq := &model.LLMRequest{
-			Model: f.Model.Name(),
-		}
-		// Scope live preprocessing to this Flow's preprocess call so nested
-		// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
-		// their OutputSchema handling.
-		for ev, err := range f.preprocess(withLivePreprocess(ctx, f), nreq) {
-			if err != nil {
-				sess.pushError(err)
-				return
-			}
-			if ev != nil {
-				if !sess.pushEvent(ev) {
-					return
-				}
-			}
-		}
-
-		reqConfig := nreq.Config
-		if reqConfig == nil {
-			reqConfig = &genai.GenerateContentConfig{}
-		}
-
-		// ThinkingConfig is not forwarded because shared-config agents may target
-		// live models that do not support thinking budgets.
-		liveConnectConfig := &genai.LiveConnectConfig{
-			ResponseModalities:       live.ResponseModalities,
-			SpeechConfig:             live.SpeechConfig,
-			SystemInstruction:        reqConfig.SystemInstruction,
-			Tools:                    reqConfig.Tools,
-			SessionResumption:        live.SessionResumption,
-			InputAudioTranscription:  live.InputAudioTranscription,
-			OutputAudioTranscription: live.OutputAudioTranscription,
-			RealtimeInputConfig:      live.RealtimeInputConfig,
-			ContextWindowCompression: live.ContextWindowCompression,
-			AvatarConfig:             live.AvatarConfig,
-			TranslationConfig:        live.TranslationConfig,
-			Temperature:              reqConfig.Temperature,
-			TopP:                     reqConfig.TopP,
-			TopK:                     reqConfig.TopK,
-			MaxOutputTokens:          reqConfig.MaxOutputTokens,
-			Seed:                     reqConfig.Seed,
-			MediaResolution:          reqConfig.MediaResolution,
-			SafetySettings:           reqConfig.SafetySettings,
-		}
-		// Leave affective dialog and proactivity unset for the models
-		// IsGemini3xLive matches. Affective dialog is not supported on them,
-		// and proactive audio is either always on (Gemini 3.8 Live, where
-		// sending proactive_audio: false is an error) or not supported
-		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both.
-		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			liveConnectConfig.EnableAffectiveDialog = live.EnableAffectiveDialog
-			liveConnectConfig.Proactivity = live.Proactivity
-		}
-
-		iCtx, isIContext := ctx.(*icontext.InvocationContext)
-
-		policy := f.reconnect
-		if policy == nil {
-			policy = defaultLiveReconnectPolicy()
-		}
-		// reconnectAttempts counts consecutive reconnects since a connection
-		// last worked and drives the backoff; a connection works by delivering
-		// content or by outliving healthyUptime. shortLivedReconnects counts
-		// only the connections that died inside healthyUptime, and never
-		// resets.
-		reconnectAttempts := 0
-		shortLivedReconnects := 0
-		currentBackoff := policy.initialBackoff
-		// lastConnWasBrief records whether the connection that just dropped
-		// died inside healthyUptime. A connection the server cycles after
-		// minutes of service is routine, so it spends neither budget and clears
-		// the consecutive one; charging it would let a long call die of old
-		// age.
-		lastConnWasBrief := false
-		var lastErr error
-		// isReconnect is false only for the very first dial; every path back to
-		// the loop top sets it. It is what makes a first-ever connect failure
-		// fatal while a failed redial is charged to the budget.
-		isReconnect := false
-
-		for {
-			if isReconnect {
-				reconnectAttempts++
-				if lastConnWasBrief {
-					shortLivedReconnects++
-				}
-				if reconnectAttempts > policy.maxAttempts {
-					// Resumable errors are swallowed while retrying, so
-					// without this the caller's stream just goes quiet.
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
-					return
-				}
-				if shortLivedReconnects > policy.maxTotal {
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
-					return
-				}
-				sleepDuration := policy.jittered(currentBackoff)
-				currentBackoff = policy.nextBackoff(currentBackoff)
-
-				log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-					reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
-				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
-					// Cancellation reports itself, matching the consumer
-					// loop's ctx.Done arm; Close is a clean teardown.
-					if err := ctx.Err(); err != nil {
-						sess.pushError(err)
-					}
-					return
-				}
-			}
-			if isIContext {
-				handle := iCtx.LiveSessionResumptionHandle()
-				if handle != "" {
-					if liveConnectConfig.SessionResumption == nil {
-						liveConnectConfig.SessionResumption = &genai.SessionResumptionConfig{}
-					}
-					liveConnectConfig.SessionResumption.Handle = handle
-					if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
-						liveConnectConfig.SessionResumption.Transparent = true
-					}
-				}
-			}
-			// TODO(kdroste): refactor underlying context
-			connCtx, cancelConn := context.WithCancel(ctx)
-
-			if liveConnectConfig.SessionResumption != nil {
-				log.Printf("connecting with live session handle: %s\n", liveConnectConfig.SessionResumption.Handle) //nolint:forbidigo // pre-slog call site
-			}
-			liveSession, err := client.Live.Connect(connCtx, f.Model.Name(), liveConnectConfig)
-			if err != nil {
-				cancelConn()
-				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
-				if isReconnect {
-					// genai returns without closing the socket it dialed when
-					// the setup write fails, and it dials with a context-less
-					// dialer, so cancelConn cannot release it either. Each
-					// budgeted redial against such an endpoint strands one fd
-					// until the process exits; the bounds above cap how many.
-					lastErr = err
-					lastConnWasBrief = true
-					continue
-				}
-				sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
-				return
-			}
-
-			connectedAt := time.Now()
-			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
-
-			cleanup := func() {
-				cancelConn()
-				_ = liveConn.Close()
-			}
-
-			eventsChan := make(chan *session.Event)
-			// Producers must guard sends with connCtx: once a reconnect (or any
-			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
-			// what unblocks them (issue #1152).
-			errChan := make(chan liveConnError, 2)
-
-			// Send preprocessed content directly to model if any exists after
-			// early preprocessing, unless this connection resumes a session: the
-			// server restores that session's history from the handle, so
-			// replaying it would put the conversation in twice and, when it ends
-			// on a user turn, have the model answer that turn again. This
-			// matches adk-python, which skips send_history while it holds a
-			// resumption handle (live/_live_llm_flow.py).
-			resuming := liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != ""
-			if len(nreq.Contents) > 0 && !resuming {
-				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
-					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
-					sess.pushError(err)
-					// cleanup, not a bare return: genai dials the live socket
-					// with a context-less websocket.DefaultDialer.Dial, and
-					// nothing in the SDK watches a context, so only an explicit
-					// Close releases it. Returning without cleanup strands the
-					// connection for the life of the process.
-					cleanup()
-					return
-				}
-			}
-
-			// Reading from model loop
-			go func() {
-				for {
-					resp, err := liveConn.Recv(connCtx)
-					if err != nil {
-						select {
-						case errChan <- liveConnError{err: err, at: time.Now()}:
-						case <-connCtx.Done():
-						}
-						return
-					}
-					if resp != nil {
-						if resp.SessionResumptionHandle != "" {
-							if isIContext {
-								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
-								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
-							}
-						}
-						if isEmptyLiveResponse(resp) {
-							continue
-						}
-						ev := session.NewEvent(ctx, ctx.InvocationID())
-						ev.Author = ctx.Agent().Name()
-						ev.LLMResponse = *resp
-						select {
-						case eventsChan <- ev:
-						case <-connCtx.Done():
-							return
-						}
-					}
-				}
-			}()
-
-			// Sending to model loop
-			// reportTarget names the one content whose gate the loop is holding.
-			// It is a pointer, not a channel: a sender that took a value after
-			// every write would drop the target when some other content was what
-			// it wrote, and a user write landing between the loop naming the
-			// pending response and the sender dequeuing it would cost the gate
-			// its report, leaving the loop armed on nothing and hung. With a
-			// pointer the sender claims the target only when it is the very
-			// content it just wrote, so ordinary traffic cannot consume it.
-			// The gate opens once the model has the pending response and never
-			// for a response still queued. The sender selects connCtx.Done and
-			// inputCh at random once both are ready, so a gate opened on dequeue
-			// let a still-parked sender take the follow-up and write it to the
-			// dropped socket, where Send reports nil and the follow-up is lost.
-			// Nothing but that one content is ever reported, so ordinary traffic
-			// never waits on the loop draining written. senderDone is closed when
-			// the sender has exited; the reconnect path waits on it before
-			// opening a gate itself.
-			var reportTarget atomic.Pointer[genai.Content]
-			written := make(chan *genai.Content, 1)
-			senderDone := make(chan struct{})
-			go func() {
-				defer close(senderDone)
-				for {
-					select {
-					case <-connCtx.Done():
-						return
-					case req, ok := <-sess.inputCh:
-						if !ok {
-							return
-						}
-						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-							// Reported, not acted on here: the loop owns the gate.
-							// Claimed only by the write that this target names, so
-							// a write of other content leaves it for its own.
-							if target := reportTarget.Load(); target == req.Content {
-								if reportTarget.CompareAndSwap(target, nil) {
-									select {
-									case written <- req.Content:
-									case <-connCtx.Done():
-										return
-									}
-								}
-							}
-						}
-						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && isValidAudioMIMEType(blob.MIMEType) {
-								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
-							}
-							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-						}
-					}
-				}
-			}()
-
-			// pendingSend holds a function response awaiting delivery to the
-			// model, queued on sess.inputCh so the sender goroutine is the
-			// connection's only writer; a direct write from this loop races
-			// it and panics (#1819). It is declared inside the per-connection
-			// loop: the response itself is discarded with a dropped socket, and
-			// what crosses to the next connection is only its gate, opened after
-			// this connection's sender has exited. handedOff records that the
-			// sender has taken pendingSend off inputCh but not yet reported
-			// writing it.
-			var pendingSend *genai.Content
-			handedOff := false
-
-			reconnect := false
-			// handleConnError is the one policy for a failed connection,
-			// shared by the loop's priority check and its blocking select. It
-			// reports whether to reconnect; a terminal error is recorded and
-			// cleaned up here, so the caller only returns on false.
-			handleConnError := func(ce liveConnError) bool {
-				if !isResumable(ce.err) {
-					// pushError would park here until the consumer pulls from
-					// outputCh, but the consumer may already be blocked in Send,
-					// which only Close can release. Buffer the terminal error so
-					// the iterator can deliver it; the deferred Close above ends
-					// waits in Send and recvIter when this goroutine returns.
-					sess.setFinalError(ce.err)
-					cleanup()
-					return false
-				}
-				log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-				lastErr = ce.err
-				// Score the connection's life from where the error was
-				// produced, not from here: this loop also runs tools
-				// and blocks on the caller, and crediting that time as
-				// uptime would let a flapping backend pass as healthy.
-				lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
-				if !lastConnWasBrief {
-					// The connection served for as long as a healthy
-					// one does, which is the only evidence a session
-					// the model has nothing to say on ever produces.
-					// Without this the consecutive budget ends such a
-					// call after maxAttempts of the cycles the Live API
-					// performs as ordinary lifecycle.
-					reconnectAttempts = 0
-					currentBackoff = policy.initialBackoff
-				}
-				reconnect = true
-				return true
-			}
-
-			for !reconnect {
-				// A connection error outranks everything else this loop can
-				// do. The reader parks an error on errChan the moment Recv
-				// fails, but a select picks among ready cases at random, so
-				// without this the loop could hand pendingSend to a sender
-				// whose socket is already gone, or act on the write it
-				// reports, before it sees the error. Either would open the
-				// gate on a dead connection and let that sender take the
-				// follow-up. Check here first, every iteration, so the error
-				// is handled before any case below is armed or read.
-				select {
-				case ce := <-errChan:
-					if !handleConnError(ce) {
-						return // terminal: handleConnError already cleaned up
-					}
-				default:
-				}
-				if reconnect {
-					break // The error ends this connection
-				}
-
-				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is written, so a second tool
-				// response cannot overwrite the first (nil channel cases never
-				// fire in a select). The gate opens on the sender's report, not
-				// on the dequeue: a dequeued response can still fail to write.
-				eventCase := eventsChan
-				var inputCase chan agent.LiveRequest
-				var inputReq agent.LiveRequest
-				// written is always drained so the sender never blocks on its
-				// report; only a report that matches pendingSend opens the gate.
-				writtenCase := written
-				if pendingSend != nil {
-					eventCase = nil
-					if !handedOff {
-						inputCase = sess.inputCh
-						inputReq = agent.LiveRequest{Content: pendingSend}
-					}
-				}
-				select {
-				case ev := <-eventCase:
-					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
-						for _, part := range ev.LLMResponse.Content.Parts {
-							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
-								sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
-							}
-						}
-					}
-					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
-					var tools map[string]tool.Tool
-					if len(fnCalls) > 0 {
-						tools = make(map[string]tool.Tool, len(f.Tools))
-						for _, t := range f.Tools {
-							tools[t.Name()] = t
-						}
-						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
-					}
-					// Snapshot fields read after sess.pushEvent(ev); downstream
-					// consumers (e.g. runner OnEvent plugins) may mutate *ev in place.
-					hasContent := ev.LLMResponse.Content != nil
-					interrupted := ev.LLMResponse.Interrupted
-					turnComplete := ev.LLMResponse.TurnComplete
-					shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
-					// On a barge-in (interrupted without turnComplete), deliver interrupted
-					// before saving model audio so callers can stop playback immediately;
-					// otherwise save before turnComplete so callers stopping at turnComplete
-					// still receive the flushed audio events (matching adk-python's
-					// live/_live_llm_flow.py postprocess_live_flow).
-					isBargeIn := interrupted && !turnComplete
-					flushUser := turnComplete && !interrupted
-					if shouldFlush && !isBargeIn {
-						if !flushLiveAudio(ctx, sess, flushUser, cleanup) {
-							return
-						}
-					}
-					if !sess.pushEvent(ev) {
-						cleanup()
-						return
-					}
-					if shouldFlush && isBargeIn {
-						if !flushLiveAudio(ctx, sess, false, cleanup) {
-							return
-						}
-					}
-					// Content proves this connection is serving, so the
-					// consecutive budget starts over; shortLivedReconnects does
-					// not, which is what bounds a backend that serves one frame
-					// per connection and then hangs up.
-					if hasContent {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
-					}
-					if len(fnCalls) > 0 {
-						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
-						if err != nil {
-							sess.pushError(err)
-							cleanup()
-							return
-						}
-						if respEv != nil {
-							if !sess.pushEvent(respEv) {
-								cleanup()
-								return
-							}
-							// Check if task_completed was invoked.
-							var isTaskCompleted bool
-							if respEv.LLMResponse.Content != nil {
-								for _, part := range respEv.LLMResponse.Content.Parts {
-									if part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
-										isTaskCompleted = true
-										break
-									}
-								}
-							}
-							if isTaskCompleted {
-								time.Sleep(100 * time.Millisecond)
-								cleanup()
-								return
-							}
-							// Queue the function response for the sender
-							// goroutine, the connection's only writer, and name it
-							// as the one to report once written, before the sender
-							// can take it.
-							pendingSend = respEv.LLMResponse.Content
-							handedOff = false
-							reportTarget.Store(pendingSend)
-						}
-					}
-				case inputCase <- inputReq:
-					// Dequeued, not yet written: the gate stays closed until the
-					// sender reports the write.
-					handedOff = true
-				case c := <-writtenCase:
-					if c == pendingSend {
-						sess.markPendingSent(pendingSend)
-						pendingSend = nil
-					}
-				case ce := <-errChan:
-					if !handleConnError(ce) {
-						return // terminal: handleConnError already cleaned up
-					}
-				case <-sess.done:
-					cleanup()
-					return
-				case <-ctx.Done():
-					sess.pushError(ctx.Err())
-					cleanup()
-					return
-				}
-				if reconnect {
-					break // Break the for loop
-				}
-			}
-
-			// Cleanup before reconnecting
-			cleanup()
-			// A pending response that this connection never wrote is
-			// discarded with it. Open its gate only once this connection's
-			// sender has exited, so the streaming tool's follow-ups go to the
-			// next connection rather than being dequeued by a sender still
-			// parked on inputCh and written to the closed socket, where Send
-			// reports nil and the follow-up is lost. A pending response the
-			// sender did write already opened its gate.
-			<-senderDone
-			sess.markPendingSent(pendingSend)
-
-			if !reconnect {
-				break
-			}
-			isReconnect = true
-		}
-	}()
-
-	return sess, sess.recvIter(), nil
-}
-
 func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		if f.Model == nil {
@@ -1237,7 +321,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 			// Handle function calls.
 
-			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
+			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -1785,11 +869,20 @@ func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// handleFunctionCalls calls the functions and returns the function response event.
+// handleFunctionCalls calls the functions for a unary turn and returns the
+// merged function response event.
 //
 // TODO: accept filters to include/exclude function calls.
 // TODO: check feasibility of running tool.Run concurrently.
-func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession) (mergedEvent *session.Event, err error) {
+func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, toolConfirmations, nil)
+}
+
+func (f *Flow) handleLiveFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, liveSess *liveSessionImpl) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, nil, liveSess)
+}
+
+func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess *liveSessionImpl) (mergedEvent *session.Event, err error) {
 	fnCalls := utils.FunctionCalls(resp.Content)
 	// adk-python lists tools in declaration order; toolsDict is a map, so the
 	// names are sorted to keep the not-found error text deterministic.
@@ -1834,7 +927,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 			if fnCall.Name == "stop_streaming" {
 				funcToStop, _ := fnCall.Args["function_name"].(string)
 				var status string
-				if impl, ok := liveSess.(*liveSessionImpl); ok && impl.CancelAllStreamingTools(funcToStop) {
+				if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
 					status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
 				} else {
 					status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
@@ -1866,134 +959,7 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 						}
 					}
 				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					// A streaming tool goes through the same callback pipeline as
-					// a plain function tool, in live mode and outside it, as it
-					// does in adk-python. A callback that answers the call or
-					// fails it keeps the stream from starting.
-					response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
-					switch {
-					case response != nil || cbErr != nil:
-						// A callback answered the call, so the tool never runs.
-						result = f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
-					case liveSess != nil:
-						cancelCtx, cancel := toolCtx.WithAgentCancel()
-						cancelToolCtx := &cancelledToolContext{
-							Context:   toolCtx,
-							cancelCtx: cancelCtx,
-						}
-						liveImpl, _ := liveSess.(*liveSessionImpl)
-						// The stream outlives this call, so it gets its own copy
-						// of the arguments: the before-tool callbacks' rewrites
-						// reach it, but a callback that keeps args, or an
-						// after-tool callback that edits them, never shares a
-						// map with the background goroutine.
-						streamArgs := cloneArgs(args)
-						// Registering before the after-tool callbacks run keeps a
-						// stop_streaming call from the same batch able to find
-						// this one, as it was before the callbacks ran here.
-						if liveImpl != nil {
-							liveImpl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
-						}
-						// The after-tool callbacks see the pending-result
-						// placeholder the model gets, and one that fails the call
-						// stops the stream before it starts.
-						pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
-						response, cbErr := f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
-						if cbErr != nil {
-							if liveImpl != nil {
-								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-							}
-							cancel()
-							errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
-							result = map[string]any{"error": errText}
-							break
-						}
-						result = response
-						// A stop_streaming call in the same batch can run while
-						// the after-tool callbacks do. It finds this tool
-						// registered, cancels it and reports success, so the
-						// stream must not start once they return.
-						if cancelCtx.Err() != nil {
-							if liveImpl != nil {
-								liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-							}
-							break
-						}
-						if liveImpl != nil {
-							liveImpl.expectPendingSent(fnCall.ID)
-						}
-						go func() {
-							defer func() {
-								if liveImpl != nil {
-									liveImpl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-								}
-								cancel()
-							}()
-							waited := false
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
-								select {
-								case <-cancelCtx.Done():
-									return
-								default:
-								}
-								// Hold every follow-up until this call's pending response has
-								// reached the model, so the model never sees "pending" last.
-								if !waited {
-									waited = true
-									if impl, ok := liveSess.(*liveSessionImpl); ok && !impl.waitPendingSent(cancelCtx, fnCall.ID) {
-										return
-									}
-								}
-								if err != nil {
-									errorContent := &genai.Content{
-										Role: "user",
-										Parts: []*genai.Part{
-											{
-												FunctionResponse: &genai.FunctionResponse{
-													ID:   fnCall.ID,
-													Name: streamTool.Name(),
-													Response: map[string]any{
-														"error": streamingToolErrorMessage(streamTool.Name(), err),
-													},
-												},
-											},
-										},
-									}
-									// The send error has nowhere to go: this goroutine has no caller,
-									// and a failed send means the session is already closing.
-									_ = liveSess.Send(agent.LiveRequest{Content: errorContent})
-									return
-								}
-								updatedContent := &genai.Content{
-									Role: "user",
-									Parts: []*genai.Part{
-										{
-											Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
-										},
-									},
-								}
-								if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-							}
-						}()
-					default:
-						var sb strings.Builder
-						var runErr error
-						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
-							if err != nil {
-								runErr = err
-								break
-							}
-							sb.WriteString(chunk)
-						}
-						var streamed map[string]any
-						if runErr == nil {
-							streamed = map[string]any{"result": sb.String()}
-						}
-						result = f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
-					}
+					result = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
 				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 					err := newToolNotFoundError(fnCall.Name, toolNames)
 					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -2180,6 +1146,113 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) map[string]any {
+	// A streaming tool goes through the same callback pipeline as a plain
+	// function tool, in live mode and outside it, as it does in adk-python.
+	// A callback that answers the call or fails it keeps the stream from starting.
+	response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
+	if response != nil || cbErr != nil {
+		// A callback answered the call, so the tool never runs.
+		return f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+	}
+
+	if liveSess == nil {
+		var sb strings.Builder
+		var runErr error
+		for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
+			if err != nil {
+				runErr = err
+				break
+			}
+			sb.WriteString(chunk)
+		}
+		var streamed map[string]any
+		if runErr == nil {
+			streamed = map[string]any{"result": sb.String()}
+		}
+		return f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+	}
+
+	cancelCtx, cancel := toolCtx.WithAgentCancel()
+	cancelToolCtx := &cancelledToolContext{
+		Context:   toolCtx,
+		cancelCtx: cancelCtx,
+	}
+	// The stream outlives this call, so it gets its own copy of the arguments:
+	// the before-tool callbacks' rewrites reach it, but a callback that keeps
+	// args, or an after-tool callback that edits them, never shares a map with
+	// the background goroutine.
+	streamArgs := cloneArgs(args)
+	// Registering before the after-tool callbacks run keeps a stop_streaming
+	// call from the same batch able to find this call, as it was before the
+	// callbacks ran here.
+	liveSess.RegisterStreamingTool(streamTool.Name(), callID, cancel)
+	// The after-tool callbacks see the pending-result placeholder the model
+	// gets, and one that fails the call stops the stream before it starts.
+	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
+	if cbErr != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		cancel()
+		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
+		return map[string]any{"error": errText}
+	}
+	// A stop_streaming call in the same batch can run while the after-tool
+	// callbacks do. It finds this call registered, cancels it and reports
+	// success, so the stream must not start once they return.
+	if cancelCtx.Err() != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		return response
+	}
+	liveSess.expectPendingSent(callID)
+	go func() {
+		defer func() {
+			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+			cancel()
+		}()
+		waited := false
+		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
+			select {
+			case <-cancelCtx.Done():
+				return
+			default:
+			}
+			// The model must receive the pending response before any follow-up.
+			if !waited {
+				waited = true
+				if !liveSess.waitPendingSent(cancelCtx, callID) {
+					return
+				}
+			}
+			if err != nil {
+				errorContent := &genai.Content{
+					Role: "user",
+					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+						ID: callID, Name: streamTool.Name(),
+						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), err)},
+					}}},
+				}
+				// A failed send means the session is already closing.
+				_ = liveSess.Send(agent.LiveRequest{Content: errorContent})
+				return
+			}
+			updatedContent := &genai.Content{
+				Role: "user",
+				Parts: []*genai.Part{
+					{
+						Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+					},
+				},
+			}
+			if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
+				fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				return
+			}
+		}
+	}()
+	return response
+}
+
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
 // function response for the model.
@@ -2307,9 +1380,8 @@ func (f *Flow) invokeOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool,
 	return nil, fErr
 }
 
-// streamingToolErrorMessage preserves only framework errors in live mode raised before the
-// handler runs. Custom tools need not use ADK's handler wrapper, so unknown
-// errors must also be sanitized, as in adk-python's _live_caller.
+// streamingToolErrorMessage preserves framework errors raised before the
+// handler runs; other live failures use the same generic text as adk-python.
 func streamingToolErrorMessage(toolName string, err error) string {
 	if before, ok := err.(*toolerror.BeforeHandler); ok {
 		return before.Error()
@@ -2317,9 +1389,6 @@ func streamingToolErrorMessage(toolName string, err error) string {
 	return streamingToolInternalError(toolName)
 }
 
-// streamingToolInternalError is the generic FunctionResponse error text for a
-// failed streaming tool. Panic values, handler errors and stacks stay out of
-// the model-facing payload (parity with adk-python _live_caller).
 func streamingToolInternalError(toolName string) string {
 	return fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName)
 }
