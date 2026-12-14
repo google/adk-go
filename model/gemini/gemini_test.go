@@ -1712,21 +1712,36 @@ func TestNewModel_VertexModelPathBackend(t *testing.T) {
 				t.Errorf("caller cfg.Backend mutated to %v, want %v", cfg.Backend, origBackend)
 			}
 
-			gotCfg := llm.(*geminiModel).Client().ClientConfig()
+			gm := llm.(*geminiModel)
+			gotCfg := gm.client.ClientConfig()
 			if gotCfg.Backend != tt.wantBackend {
-				t.Errorf("Client().ClientConfig().Backend = %v, want %v", gotCfg.Backend, tt.wantBackend)
+				t.Errorf("client.ClientConfig().Backend = %v, want %v", gotCfg.Backend, tt.wantBackend)
 			}
 			if got := googlellm.GetGoogleLLMVariant(llm); got != tt.wantBackend {
 				t.Errorf("googlellm.GetGoogleLLMVariant(llm) = %v, want %v", got, tt.wantBackend)
 			}
 			if gotCfg.HTTPOptions.BaseURL != tt.wantBaseURL {
-				t.Errorf("Client().ClientConfig().HTTPOptions.BaseURL = %q, want %q", gotCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
+				t.Errorf("client.ClientConfig().HTTPOptions.BaseURL = %q, want %q", gotCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
 			}
 			if gotCfg.HTTPOptions.APIVersion != tt.wantAPIVersion {
-				t.Errorf("Client().ClientConfig().HTTPOptions.APIVersion = %q, want %q", gotCfg.HTTPOptions.APIVersion, tt.wantAPIVersion)
+				t.Errorf("client.ClientConfig().HTTPOptions.APIVersion = %q, want %q", gotCfg.HTTPOptions.APIVersion, tt.wantAPIVersion)
 			}
 			if tt.wantCredentials && gotCfg.Credentials == nil {
-				t.Error("Client().ClientConfig().Credentials = nil, want non-nil ADC credentials")
+				t.Error("client.ClientConfig().Credentials = nil, want non-nil ADC credentials")
+			}
+			liveCfg := gm.Client().ClientConfig()
+			wantLiveAPIVersion := defaultGeminiLiveAPIVersion
+			if tt.wantBackend == genai.BackendVertexAI {
+				wantLiveAPIVersion = defaultVertexLiveAPIVersion
+			}
+			if liveCfg.Backend != tt.wantBackend {
+				t.Errorf("Client().ClientConfig().Backend = %v, want %v", liveCfg.Backend, tt.wantBackend)
+			}
+			if liveCfg.HTTPOptions.BaseURL != tt.wantBaseURL {
+				t.Errorf("Client().ClientConfig().HTTPOptions.BaseURL = %q, want %q", liveCfg.HTTPOptions.BaseURL, tt.wantBaseURL)
+			}
+			if liveCfg.HTTPOptions.APIVersion != wantLiveAPIVersion {
+				t.Errorf("Client().ClientConfig().HTTPOptions.APIVersion = %q, want %q", liveCfg.HTTPOptions.APIVersion, wantLiveAPIVersion)
 			}
 			if got := llm.Capabilities().AcceptsOutputSchemaAndTools; got != tt.wantAcceptsSchemaTools {
 				t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = %t, want %t", got, tt.wantAcceptsSchemaTools)
