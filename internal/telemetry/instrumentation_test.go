@@ -1339,3 +1339,35 @@ func TestInstrumentAgent_SpanLifecycle(t *testing.T) {
 		})
 	})
 }
+
+func TestInstrumentInvocation_EagerRunPanic(t *testing.T) {
+	setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+	exporter := setupTestTracer(t)
+
+	root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "root"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		for range InstrumentInvocation(t.Context(), root, "s1", func(context.Context) iter.Seq2[*session.Event, error] { //nolint:errcheck // test panics eagerly
+			panic("eager panic")
+		}) {
+		}
+	}()
+	if recovered != "eager panic" {
+		t.Fatalf("recovered = %v, want %q", recovered, "eager panic")
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error {
+		t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, codes.Error)
+	}
+	if spans[0].Status.Description != errWorkflowPanicked.Error() {
+		t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, errWorkflowPanicked.Error())
+	}
+	if got := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; got != "*errors.errorString" {
+		t.Errorf("error.type = %q, want *errors.errorString", got)
+	}
+}

@@ -108,7 +108,10 @@ func (t *invocationTracker) end() {
 func InstrumentInvocation(ctx context.Context, root AgentLike, sessionID string, run func(context.Context) iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		ctx, span := StartInvocationSpan(ctx, root, sessionID)
-		WrapInvocationIter(span, run(ctx))(yield)
+		t := invocationTracker{span: span, panicErr: errWorkflowPanicked}
+		defer t.end()
+		run(ctx)(t.wrapYield(yield))
+		t.completed = true
 	}
 }
 
