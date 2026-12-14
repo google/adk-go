@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -130,6 +131,21 @@ type GenerateContentParams struct {
 	Stream bool
 }
 
+// elapsed is the ended span's duration from its own timestamps, or
+// fallbackEnd minus fallbackStart when the span does not expose them.
+func elapsed(span trace.Span, fallbackStart, fallbackEnd time.Time) time.Duration {
+	if s, ok := span.(interface {
+		StartTime() time.Time
+		EndTime() time.Time
+	}); ok {
+		// From wall-clock readings, without the monotonic one, so the result
+		// equals the duration exporters compute from the span's timestamps
+		// even when the system clock is adjusted while the span is open.
+		return s.EndTime().Round(0).Sub(s.StartTime().Round(0))
+	}
+	return fallbackEnd.Sub(fallbackStart)
+}
+
 // startGenerateContentSpan starts a new semconv generate_content span.
 func startGenerateContentSpan(ctx context.Context, params GenerateContentParams) (context.Context, trace.Span) {
 	modelName := params.ModelName
@@ -160,12 +176,23 @@ type generateContentResult struct {
 	Response *model.LLMResponse
 	EventID  string
 	Error    error
+	// Canceled reports that the call was canceled. A cancellation is not an
+	// Error, but the call still reports finish reason error.
+	Canceled bool
 	// Responses are every response of the call, in order, ending with
 	// Response. Nil means Response alone. The legacy schema reads only Response.
 	Responses []*model.LLMResponse
 	// RequestModel is the model name requested for the call, used as a
 	// fallback for gen_ai.response.model when no response reports ModelVersion.
 	RequestModel string
+}
+
+// finishErr is the error the finish reason reflects: Error, or a cancellation.
+func (r generateContentResult) finishErr() error {
+	if r.Error == nil && r.Canceled {
+		return context.Canceled
+	}
+	return r.Error
 }
 
 func (r generateContentResult) responses() []*model.LLMResponse {
@@ -228,12 +255,12 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	var attrs []attribute.KeyValue
 	// Record a finish reason when the call produced a response or an error; a
 	// nil response and nil error means there is no result to describe.
-	if params.Response != nil || params.Error != nil {
-		finishReason := schemaFinishReason(params.Response, params.Error)
+	if err := params.finishErr(); params.Response != nil || err != nil {
+		finishReason := schemaFinishReason(params.Response, err)
 		if !useLegacySchema() {
 			// Omitted rather than guessed when the model reported none, as in
 			// adk-python's _to_finish_reason.
-			finishReason = reportedFinishReason(params.Response, params.Error)
+			finishReason = reportedFinishReason(params.Response, err)
 		}
 		if finishReason != "" {
 			attrs = append(attrs, semconv.GenAIResponseFinishReasons(finishReason))
