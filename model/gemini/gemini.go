@@ -66,6 +66,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -119,12 +120,16 @@ type geminiModel struct {
 // [genai.BackendVertexAI] instead of deferring backend selection to the
 // environment; an explicit cfg.Backend takes precedence.
 //
-// For Live API connections, when cfg is nil or cfg.HTTPOptions.APIVersion is
-// empty, the live client (derived lazily on first live use) uses "v1alpha" on
-// the Gemini API and "v1beta1" on Vertex AI (or the version suffix carried by
-// a *.googleapis.com BaseURL), leaving unary GenerateContent calls on the genai
-// SDK's default API version. Setting cfg.HTTPOptions.APIVersion explicitly pins
-// both live and unary calls to that version.
+// When cfg is nil or cfg.HTTPOptions.APIVersion is empty and the
+// GOOGLE_GENAI_API_VERSION environment variable is unset, unary calls and
+// context caching use "v1beta" on the Gemini API, not the genai SDK's default
+// "v1", which does not serve context caching, the "-latest" aliases or some
+// preview models. On Vertex AI they use the SDK's default. For Live API
+// connections, when cfg is nil or cfg.HTTPOptions.APIVersion is empty, the
+// live client (derived lazily on first live use) uses "v1alpha" on the Gemini
+// API and "v1beta1" on Vertex AI (or the version suffix carried by a
+// *.googleapis.com BaseURL). Setting cfg.HTTPOptions.APIVersion explicitly
+// pins both live and unary calls to that version.
 //
 // On Vertex AI with credentials, from cfg or Application Default Credentials,
 // the client presents the environment's client certificate under the rule
@@ -158,6 +163,9 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 	// never reach it.
 	callerHeaders := cfgCopy.HTTPOptions.Headers
 	cfgCopy.HTTPOptions.Headers = version.WithTrackingHeaders(callerHeaders, nil)
+	if usesSDKDefaultGeminiAPIVersion(ctx, &cfgCopy) {
+		cfgCopy.HTTPOptions.APIVersion = defaultGeminiAPIVersion
+	}
 
 	client, err := newClient(ctx, &cfgCopy)
 	if err != nil {
@@ -189,6 +197,35 @@ func NewModel(ctx context.Context, modelName string, cfg *genai.ClientConfig) (m
 		}
 	}
 	return m, nil
+}
+
+// defaultGeminiAPIVersion is the version unary calls use on the Gemini API
+// when neither the config nor GOOGLE_GENAI_API_VERSION names one. adk-python
+// keeps the same default (models/google_llm.py, utils/_genai_api_version.py).
+const defaultGeminiAPIVersion = "v1beta"
+
+// usesSDKDefaultGeminiAPIVersion reports whether genai would give cfg its own
+// default API version on the Gemini API backend.
+func usesSDKDefaultGeminiAPIVersion(ctx context.Context, cfg *genai.ClientConfig) bool {
+	if cfg.HTTPOptions.APIVersion != "" || os.Getenv("GOOGLE_GENAI_API_VERSION") != "" {
+		return false
+	}
+	switch cfg.Backend {
+	case genai.BackendGeminiAPI:
+		return true
+	case genai.BackendUnspecified:
+		// The SDK picks the backend from the environment. Given an HTTP client
+		// it neither detects credentials nor builds a transport, so resolving
+		// the backend this way is cheap, though the SDK prints its warnings
+		// about the environment a second time. A config it rejects is rejected
+		// again, and reported, when the model's own client is built.
+		resolving := *cfg
+		resolving.HTTPClient = &http.Client{}
+		client, err := genai.NewClient(ctx, &resolving)
+		return err == nil && client.ClientConfig().Backend == genai.BackendGeminiAPI
+	default:
+		return false
+	}
 }
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"

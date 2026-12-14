@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -896,9 +897,16 @@ func checkLiveHandshake(t *testing.T, handshakes <-chan http.Header, wantUA, wan
 	if got := handshake.Values("User-Agent"); len(got) != 1 || got[0] != wantUA {
 		t.Errorf("handshake User-Agent = %q, want [%q]", got, wantUA)
 	}
-	if got := handshake.Values("X-Goog-Api-Client"); len(got) != 1 || got[0] != wantAPIClient {
-		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q]", got, wantAPIClient)
+	if got := handshake.Values("X-Goog-Api-Client"); !isLiveAPIClient(got, wantAPIClient) {
+		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q, \"google-genai-sdk/...\"]", got, wantAPIClient)
 	}
+}
+
+// isLiveAPIClient reports whether a Live handshake's X-Goog-Api-Client values
+// are want followed by the genai SDK's own label, which the SDK appends as a
+// second value since v1.79.0.
+func isLiveAPIClient(got []string, want string) bool {
+	return len(got) == 2 && got[0] == want && strings.HasPrefix(got[1], "google-genai-sdk/")
 }
 
 func TestModel_RespectsRequestModel(t *testing.T) {
@@ -1759,4 +1767,162 @@ func TestNewModel_VertexModelPathBackend(t *testing.T) {
 			t.Errorf("NewModel() error = %q, want error mentioning Vertex AI", err)
 		}
 	})
+}
+
+func TestNewModel_GeminiAPIVersion(t *testing.T) {
+	tests := []struct {
+		name           string
+		env            map[string]string
+		cfg            *genai.ClientConfig
+		wantBackend    genai.Backend
+		wantAPIVersion string
+		wantErr        bool
+	}{
+		{
+			name:           "gemini_api_without_version_uses_v1beta",
+			cfg:            &genai.ClientConfig{APIKey: "fake-key", Backend: genai.BackendGeminiAPI},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1beta",
+		},
+		{
+			name:           "backend_from_environment_uses_v1beta",
+			env:            map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "false"},
+			cfg:            &genai.ClientConfig{APIKey: "fake-key"},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1beta",
+		},
+		{
+			name:           "nil_config_uses_v1beta",
+			env:            map[string]string{"GOOGLE_API_KEY": "fake-key"},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1beta",
+		},
+		{
+			name:           "caller_http_client_uses_v1beta",
+			cfg:            &genai.ClientConfig{APIKey: "fake-key", HTTPClient: &http.Client{}},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1beta",
+		},
+		{
+			name: "configured_version_is_kept",
+			cfg: &genai.ClientConfig{
+				APIKey:      "fake-key",
+				Backend:     genai.BackendGeminiAPI,
+				HTTPOptions: genai.HTTPOptions{APIVersion: "v1"},
+			},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1",
+		},
+		{
+			name:           "environment_version_is_kept",
+			env:            map[string]string{"GOOGLE_GENAI_API_VERSION": "v1"},
+			cfg:            &genai.ClientConfig{APIKey: "fake-key", Backend: genai.BackendGeminiAPI},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1",
+		},
+		{
+			name: "vertex_ai_keeps_the_sdk_default",
+			cfg: &genai.ClientConfig{
+				Backend:    genai.BackendVertexAI,
+				Project:    "test-project",
+				Location:   "us-central1",
+				HTTPClient: &http.Client{},
+			},
+			wantBackend:    genai.BackendVertexAI,
+			wantAPIVersion: "v1beta1",
+		},
+		{
+			name: "vertex_ai_from_environment_keeps_the_sdk_default",
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_VERTEXAI": "true",
+				"GOOGLE_CLOUD_PROJECT":      "test-project",
+				"GOOGLE_CLOUD_LOCATION":     "us-central1",
+			},
+			cfg:            &genai.ClientConfig{HTTPClient: &http.Client{}},
+			wantBackend:    genai.BackendVertexAI,
+			wantAPIVersion: "v1beta1",
+		},
+		{
+			name: "enterprise_backend_keeps_the_sdk_default",
+			cfg: &genai.ClientConfig{
+				Backend:    genai.BackendEnterprise,
+				Project:    "test-project",
+				Location:   "us-central1",
+				HTTPClient: &http.Client{},
+			},
+			wantBackend:    genai.BackendVertexAI,
+			wantAPIVersion: "v1beta1",
+		},
+		{
+			name: "enterprise_from_environment_keeps_the_sdk_default",
+			env: map[string]string{
+				"GOOGLE_GENAI_USE_ENTERPRISE": "true",
+				"GOOGLE_CLOUD_PROJECT":        "test-project",
+				"GOOGLE_CLOUD_LOCATION":       "us-central1",
+			},
+			cfg:            &genai.ClientConfig{HTTPClient: &http.Client{}},
+			wantBackend:    genai.BackendVertexAI,
+			wantAPIVersion: "v1beta1",
+		},
+		{
+			// The SDK maps "beta" to each backend's beta version itself.
+			name:           "environment_beta_uses_v1beta",
+			env:            map[string]string{"GOOGLE_GENAI_API_VERSION": "beta"},
+			cfg:            &genai.ClientConfig{APIKey: "fake-key", Backend: genai.BackendGeminiAPI},
+			wantBackend:    genai.BackendGeminiAPI,
+			wantAPIVersion: "v1beta",
+		},
+		{
+			// Neither an API key nor a project: resolving the backend fails,
+			// and so does NewModel.
+			name:    "unusable_config_is_reported",
+			cfg:     &genai.ClientConfig{},
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, name := range []string{
+				"GOOGLE_GENAI_API_VERSION", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE",
+				"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+				"GOOGLE_CLOUD_REGION", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
+			} {
+				// genai treats a variable set to "" as set, so each is unset;
+				// t.Setenv restores it after the test.
+				t.Setenv(name, "")
+				if err := os.Unsetenv(name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for name, value := range tt.env {
+				t.Setenv(name, value)
+			}
+			var callerVersion string
+			if tt.cfg != nil {
+				callerVersion = tt.cfg.HTTPOptions.APIVersion
+			}
+
+			llm, err := NewModel(t.Context(), "gemini-2.5-flash", tt.cfg)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("NewModel() succeeded, want an error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+
+			got := llm.(*geminiModel).client.ClientConfig()
+			if got.Backend != tt.wantBackend {
+				t.Errorf("client Backend = %v, want %v", got.Backend, tt.wantBackend)
+			}
+			if got.HTTPOptions.APIVersion != tt.wantAPIVersion {
+				t.Errorf("client APIVersion = %q, want %q", got.HTTPOptions.APIVersion, tt.wantAPIVersion)
+			}
+			if tt.cfg != nil && tt.cfg.HTTPOptions.APIVersion != callerVersion {
+				t.Errorf("NewModel changed the caller's APIVersion to %q, want %q", tt.cfg.HTTPOptions.APIVersion, callerVersion)
+			}
+		})
+	}
 }
