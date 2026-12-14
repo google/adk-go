@@ -184,10 +184,17 @@ func isExplicitCachingUnsupported(err error) bool {
 	return false
 }
 
+func requestGenerateConfig(req *model.LLMRequest) genai.GenerateContentConfig {
+	if req.Config == nil {
+		return genai.GenerateContentConfig{}
+	}
+	return *req.Config
+}
+
 // prepare decides which cache req uses, creating a cache on the provider when
 // one is due.
 func (c *contextCache) prepare(ctx context.Context, req *model.LLMRequest) cachePlan {
-	if req.Config.CachedContent != "" {
+	if req.Config != nil && req.Config.CachedContent != "" {
 		return cachePlan{req: req}
 	}
 	scope := scopeFor(c.client.ClientConfig())
@@ -360,15 +367,16 @@ type fingerprinter struct {
 }
 
 func newFingerprinter(req *model.LLMRequest, modelName string, scope cacheScope) *fingerprinter {
-	tools, err := canonicalTools(req.Config.Tools)
+	cfg := requestGenerateConfig(req)
+	tools, err := canonicalTools(cfg.Tools)
 	return &fingerprinter{
 		req: req,
 		data: fingerprintData{
 			Model:             modelName,
 			Scope:             scope,
-			SystemInstruction: req.Config.SystemInstruction,
+			SystemInstruction: cfg.SystemInstruction,
 			Tools:             tools,
-			ToolConfig:        req.Config.ToolConfig,
+			ToolConfig:        cfg.ToolConfig,
 		},
 		ok: err == nil,
 	}
@@ -462,13 +470,14 @@ func (c *contextCache) createCache(ctx context.Context, req *model.LLMRequest, s
 	// the same request-body handling: the caller's or client's extras provider,
 	// and the go-genai#931 workaround for parts that carry only a signature.
 	createOpts.ExtrasRequestProvider = providerPreservingEmptyTextThoughtSignatures(createOpts.ExtrasRequestProvider, c.client.ClientConfig().HTTPOptions.ExtrasRequestProvider)
+	reqCfg := requestGenerateConfig(req)
 	createCfg := &genai.CreateCachedContentConfig{
 		HTTPOptions:       createOpts,
 		TTL:               ttl,
 		DisplayName:       fmt.Sprintf("adk-cache-%d-%dcontents", platform.Now(ctx).Unix(), count),
-		SystemInstruction: req.Config.SystemInstruction,
-		Tools:             req.Config.Tools,
-		ToolConfig:        req.Config.ToolConfig,
+		SystemInstruction: reqCfg.SystemInstruction,
+		Tools:             reqCfg.Tools,
+		ToolConfig:        reqCfg.ToolConfig,
 	}
 	if count > 0 {
 		createCfg.Contents = contentsForBackend(req.Contents[:count], c.client.ClientConfig().Backend)
@@ -510,7 +519,7 @@ func (c *contextCache) createCache(ctx context.Context, req *model.LLMRequest, s
 // contents is rejected.
 func applyCache(req *model.LLMRequest, name string, count int) *model.LLMRequest {
 	out := *req
-	cfg := *req.Config
+	cfg := requestGenerateConfig(req)
 	cfg.SystemInstruction = nil
 	cfg.Tools = nil
 	cfg.ToolConfig = nil
@@ -545,8 +554,9 @@ func minCacheTokens(modelName string) int32 {
 // word either way.
 func estimatePrefixTokens(req *model.LLMRequest, count int) int32 {
 	full := req.PreviousPromptTokenCount
-	fixed := textChars(req.Config.SystemInstruction)
-	for _, t := range req.Config.Tools {
+	cfg := requestGenerateConfig(req)
+	fixed := textChars(cfg.SystemInstruction)
+	for _, t := range cfg.Tools {
 		if encoded, err := json.Marshal(t); err == nil {
 			fixed += len(encoded)
 		}
