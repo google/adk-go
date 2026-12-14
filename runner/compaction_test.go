@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
@@ -476,6 +477,122 @@ func TestPostInvocationCompactionPanicIsReportedNotUnwound(t *testing.T) {
 	}
 	if !strings.Contains(gotErr.Error(), "panicked") {
 		t.Errorf("error = %v, want it to name the panic", gotErr)
+	}
+}
+
+// leakingPanickingSummarizer is third-party code that panics with a value
+// shaped like the user or model data a summarizer operates on.
+type leakingPanickingSummarizer struct{}
+
+const leakingPanicSecret = "user-secret-123"
+
+func (leakingPanickingSummarizer) SummarizeEvents(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+	panic("summarizer exploded: " + leakingPanicSecret)
+}
+
+// TestCompactionPanicValueIsRedacted pins that a summarizer panic value never
+// reaches the caller's error or the compaction span's error description unless
+// content capture on spans is enabled.
+//
+// A summarizer runs on the full conversation, so its panic value may carry
+// user or model data. The span must still fail visibly under every
+// configuration, and the caller must still receive a compaction error, but the
+// raw value belongs behind the same redaction gate the workflow scheduler uses.
+func TestCompactionPanicValueIsRedacted(t *testing.T) {
+	const userID, sessionID = "u", "s"
+	for _, tc := range []struct {
+		name       string
+		capture    string
+		wantDetail bool
+	}{
+		{name: "content capture off", capture: "", wantDetail: false},
+		{name: "content capture on spans", capture: "SPAN_ONLY", wantDetail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Registered before Setenv so, with last-in-first-out cleanups, the
+			// environment is restored before the capture mode is re-read.
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+
+			exp := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+
+			r, _ := newCompactionRunner(t, &scriptedModel{replyFmt: "answer %d"}, &compaction.Config{
+				CompactionInterval: 1,
+				Summarizer:         leakingPanickingSummarizer{},
+			})
+
+			var gotErr error
+			for _, err := range r.Run(t.Context(), userID, sessionID, genai.NewContentFromText("q1", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					gotErr = err
+				}
+			}
+
+			if gotErr == nil {
+				t.Fatal("a panicking summarizer produced no error, so the failure is invisible")
+			}
+			if !errors.Is(gotErr, compaction.ErrCompaction) {
+				t.Errorf("error = %v, want it to wrap compaction.ErrCompaction", gotErr)
+			}
+			if strings.Contains(gotErr.Error(), leakingPanicSecret) {
+				t.Errorf("error = %v, leaks the summarizer's panic value", gotErr)
+			}
+
+			var compact []tracetest.SpanStub
+			for _, sp := range exp.GetSpans() {
+				if strings.HasPrefix(sp.Name, "compact_events") {
+					compact = append(compact, sp)
+				}
+			}
+			if len(compact) != 1 {
+				t.Fatalf("recorded %d compaction spans, want 1", len(compact))
+			}
+			span := compact[0]
+			if span.Status.Code != codes.Error {
+				t.Errorf("span status = %v, want %v", span.Status.Code, codes.Error)
+			}
+			if strings.Contains(span.Status.Description, leakingPanicSecret) {
+				t.Errorf("span status description = %q, leaks the summarizer's panic value", span.Status.Description)
+			}
+			var hasErrorType bool
+			for _, a := range span.Attributes {
+				if a.Key == "error.type" {
+					hasErrorType = true
+				}
+			}
+			if !hasErrorType {
+				t.Error("the failed compaction span has no error.type")
+			}
+
+			var messages []string
+			for _, ev := range span.Events {
+				if ev.Name != "exception" {
+					continue
+				}
+				for _, a := range ev.Attributes {
+					if a.Key == "exception.message" {
+						messages = append(messages, a.Value.Emit())
+					}
+				}
+			}
+			var sawRedacted, sawDetail bool
+			for _, m := range messages {
+				if m == "summarizer panicked" {
+					sawRedacted = true
+				}
+				if strings.Contains(m, leakingPanicSecret) {
+					sawDetail = true
+				}
+			}
+			if !sawRedacted {
+				t.Errorf("exception messages = %q, want a redacted \"summarizer panicked\" recorded unconditionally", messages)
+			}
+			if sawDetail != tc.wantDetail {
+				t.Errorf("exception messages = %q, panic detail present = %t, want %t", messages, sawDetail, tc.wantDetail)
+			}
+		})
 	}
 }
 
