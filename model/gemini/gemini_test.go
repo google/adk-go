@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -283,6 +282,9 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 		map[string]any{"thought": true, "thoughtSignature": "thought-only"},
 		map[string]any{"thought": true},
 		map[string]any{"speechMetadata": map[string]any{"speaker": "speaker-1"}, "thoughtSignature": "speech"},
+		map[string]any{"audioMetadata": map[string]any{"endOffset": "1s"}, "thoughtSignature": "audio"},
+		map[string]any{"documentMetadata": map[string]any{"startPage": 1}, "thoughtSignature": "document"},
+		map[string]any{"spreadsheetMetadata": map[string]any{"visibleCells": "A1:B2"}, "thoughtSignature": "spreadsheet"},
 	}
 	body := map[string]any{
 		"contents": []any{map[string]any{"role": "model", "parts": parts}},
@@ -321,6 +323,11 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 	}
 	if got, ok := parts[6].(map[string]any)["text"]; !ok || got != "" {
 		t.Errorf("speech-metadata signature part text = %#v, present = %t; want present empty text", got, ok)
+	}
+	for _, part := range parts[7:] {
+		if got, ok := part.(map[string]any)["text"]; !ok || got != "" {
+			t.Errorf("metadata signature part %v text = %#v, present = %t; want present empty text", part, got, ok)
+		}
 	}
 
 	if original.HTTPOptions == configured.HTTPOptions {
@@ -1882,18 +1889,7 @@ func TestNewModel_GeminiAPIVersion(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			for _, name := range []string{
-				"GOOGLE_GENAI_API_VERSION", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE",
-				"GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
-				"GOOGLE_CLOUD_REGION", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_VERTEX_BASE_URL",
-			} {
-				// genai treats a variable set to "" as set, so each is unset;
-				// t.Setenv restores it after the test.
-				t.Setenv(name, "")
-				if err := os.Unsetenv(name); err != nil {
-					t.Fatal(err)
-				}
-			}
+			clearGenaiEnv(t)
 			for name, value := range tt.env {
 				t.Setenv(name, value)
 			}
