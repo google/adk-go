@@ -157,8 +157,10 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 	// alert keyed on exception.type sees it, and let the panic continue.
 	//
 	// The summarizer runs on full conversation history, so its panic value may
-	// carry user or model data. Record a redacted error under every
-	// configuration to keep the status, error.type and exception event intact,
+	// carry user or model data. Unlike adk-python's compaction.py, which
+	// records the exception directly, Go follows its span content policy.
+	// Record a redacted error under every configuration to keep the status,
+	// error.type and exception event intact,
 	// and leave the value and the goroutine stack to RecordPanic, which records
 	// them only when content capture on spans allows it.
 	defer func() {

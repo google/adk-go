@@ -490,9 +490,9 @@ func (leakingPanickingSummarizer) SummarizeEvents(context.Context, []*session.Ev
 	panic("summarizer exploded: " + leakingPanicSecret)
 }
 
-// TestCompactionPanicValueIsRedacted pins that a summarizer panic value never
-// reaches the caller's error or the compaction span's error description unless
-// content capture on spans is enabled.
+// TestCompactionPanicValueIsRedacted verifies that the caller's error and the
+// span status description are always sanitized. Only opt-in span content
+// capture includes the summarizer panic value and stack in an exception event.
 //
 // A summarizer runs on the full conversation, so its panic value may carry
 // user or model data. The span must still fail visibly under every
@@ -500,6 +500,7 @@ func (leakingPanickingSummarizer) SummarizeEvents(context.Context, []*session.Ev
 // raw value belongs behind the same redaction gate the workflow scheduler uses.
 func TestCompactionPanicValueIsRedacted(t *testing.T) {
 	const userID, sessionID = "u", "s"
+	const stackMarker = "\nstack: goroutine "
 	for _, tc := range []struct {
 		name       string
 		capture    string
@@ -539,6 +540,9 @@ func TestCompactionPanicValueIsRedacted(t *testing.T) {
 			if strings.Contains(gotErr.Error(), leakingPanicSecret) {
 				t.Errorf("error = %v, leaks the summarizer's panic value", gotErr)
 			}
+			if strings.Contains(gotErr.Error(), stackMarker) {
+				t.Error("caller error contains a goroutine stack")
+			}
 
 			var compact []tracetest.SpanStub
 			for _, sp := range exp.GetSpans() {
@@ -555,6 +559,9 @@ func TestCompactionPanicValueIsRedacted(t *testing.T) {
 			}
 			if strings.Contains(span.Status.Description, leakingPanicSecret) {
 				t.Errorf("span status description = %q, leaks the summarizer's panic value", span.Status.Description)
+			}
+			if strings.Contains(span.Status.Description, stackMarker) {
+				t.Error("span status description contains a goroutine stack")
 			}
 			var hasErrorType bool
 			for _, a := range span.Attributes {
@@ -577,20 +584,19 @@ func TestCompactionPanicValueIsRedacted(t *testing.T) {
 					}
 				}
 			}
-			var sawRedacted, sawDetail bool
+			var sawRedacted, sawValue, sawStack bool
 			for _, m := range messages {
 				if m == "summarizer panicked" {
 					sawRedacted = true
 				}
-				if strings.Contains(m, leakingPanicSecret) {
-					sawDetail = true
-				}
+				sawValue = sawValue || strings.Contains(m, leakingPanicSecret)
+				sawStack = sawStack || strings.Contains(m, stackMarker)
 			}
 			if !sawRedacted {
 				t.Errorf("exception messages = %q, want a redacted \"summarizer panicked\" recorded unconditionally", messages)
 			}
-			if sawDetail != tc.wantDetail {
-				t.Errorf("exception messages = %q, panic detail present = %t, want %t", messages, sawDetail, tc.wantDetail)
+			if sawValue != tc.wantDetail || sawStack != tc.wantDetail {
+				t.Errorf("exception panic value present = %t, stack present = %t, want both = %t", sawValue, sawStack, tc.wantDetail)
 			}
 		})
 	}

@@ -315,10 +315,10 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// entry point, and they are copies of each other.
 	defer func() {
 		if rec := recover(); rec != nil {
-			// The panic value comes from third-party code that had the full
-			// conversation in hand, so it may carry user or model data. Report
-			// the failure without embedding it; summarizeTraced records the
-			// detail on the span, gated by content capture.
+			// Panic values may contain user or model data, so never embed
+			// them in the caller error. Only summarizer panics can record
+			// their value and stack on the compaction span, subject to
+			// span content capture.
 			err = fmt.Errorf("%w: post-invocation: compaction panicked", compaction.ErrCompaction)
 		}
 	}()
