@@ -420,20 +420,21 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 				}
 			}
 
+			const wantRedacted = `plugin "panicking" OnAgentErrorCallback panicked`
 			var hasRedacted, hasDetail bool
 			for _, msg := range messages {
-				if strings.Contains(msg, "OnAgentErrorCallback panicked") {
+				if msg == wantRedacted {
 					hasRedacted = true
 				}
 				if strings.Contains(msg, panicSecret) && strings.Contains(msg, "goroutine") {
 					hasDetail = true
 				}
-				if !tc.wantDetail && strings.Contains(msg, panicSecret) {
-					t.Errorf("span exception leaked panic value %q with capture=%q: %q", panicSecret, tc.capture, msg)
+				if !tc.wantDetail && (strings.Contains(msg, panicSecret) || strings.Contains(msg, "goroutine") || strings.Contains(msg, "stack:")) {
+					t.Errorf("span exception leaked panic details with capture=%q: %q", tc.capture, msg)
 				}
 			}
 			if !hasRedacted {
-				t.Errorf("panic was not recorded on the span (messages=%v)", messages)
+				t.Errorf("expected redacted panic message %q on span, got messages=%v", wantRedacted, messages)
 			}
 			if tc.wantDetail && !hasDetail {
 				t.Errorf("expected panic value and stack on span with capture=%q, got messages=%v", tc.capture, messages)
