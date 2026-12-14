@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -700,6 +701,96 @@ func TestCompactionSpanRecordsAPanicAsAnException(t *testing.T) {
 	}
 	if !sawException {
 		t.Error("no exception event was recorded, so an alert keyed on exception.type misses a panicking summarizer")
+	}
+}
+
+// TestCompactionSpanGatesPanicDetailsOnContentCapture pins that a panicking
+// summarizer's raw panic value and stack are only recorded on the compaction
+// span when span content capture is enabled, while the redacted error, span
+// status, and error.type are always recorded.
+func TestCompactionSpanGatesPanicDetailsOnContentCapture(t *testing.T) {
+	const (
+		panicSecret  = "summarizer exploded"
+		wantRedacted = "summarizer panicked"
+	)
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
+		textEvent("c", "inv2", 3, "q2"), modelTextEvent("d", "inv2", 4, "a2"),
+	}
+	cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &panickingSummarizer{}}
+
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{
+		{capture: "", wantDetail: false},
+		{capture: "EVENT_ONLY", wantDetail: false},
+		{capture: "SPAN_ONLY", wantDetail: true},
+		{capture: "SPAN_AND_EVENT", wantDetail: true},
+	} {
+		t.Run("capture="+tc.capture, func(t *testing.T) {
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+
+			exp := spanRecorder(t)
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, _, _ = SlidingWindow(context.Background(), cfg, &staticSession{events: events}, "")
+			}()
+			if recovered != panicSecret {
+				t.Fatalf("recovered panic = %v, want %q", recovered, panicSecret)
+			}
+
+			spans := exp.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("recorded %d spans, want 1", len(spans))
+			}
+			span := spans[0]
+			if span.Status.Code != codes.Error {
+				t.Errorf("span status code = %v, want %v", span.Status.Code, codes.Error)
+			}
+			if span.Status.Description != wantRedacted {
+				t.Errorf("span status description = %q, want %q", span.Status.Description, wantRedacted)
+			}
+			if !slices.ContainsFunc(span.Attributes, func(kv attribute.KeyValue) bool { return kv.Key == "error.type" }) {
+				t.Error("failed compaction span is missing error.type attribute")
+			}
+
+			var messages []string
+			for _, e := range span.Events {
+				if e.Name != "exception" {
+					continue
+				}
+				for _, kv := range e.Attributes {
+					if kv.Key == "exception.message" {
+						messages = append(messages, kv.Value.AsString())
+					}
+				}
+			}
+
+			var hasRedacted, hasDetail bool
+			for _, msg := range messages {
+				if msg == wantRedacted {
+					hasRedacted = true
+				}
+				if strings.Contains(msg, panicSecret) && strings.Contains(msg, "goroutine") && strings.Contains(msg, "stack:") {
+					hasDetail = true
+				}
+				if !tc.wantDetail && (strings.Contains(msg, panicSecret) || strings.Contains(msg, "goroutine") || strings.Contains(msg, "stack:")) {
+					t.Errorf("span exception leaked panic details with capture=%q", tc.capture)
+				}
+			}
+			if !hasRedacted {
+				t.Errorf("expected redacted panic message %q on span, got %d exception messages", wantRedacted, len(messages))
+			}
+			if tc.wantDetail && !hasDetail {
+				t.Errorf("expected panic value and stack on span with capture=%q", tc.capture)
+			}
+		})
 	}
 }
 

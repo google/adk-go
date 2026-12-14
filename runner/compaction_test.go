@@ -474,8 +474,14 @@ func TestPostInvocationCompactionPanicIsReportedNotUnwound(t *testing.T) {
 	if gotErr == nil {
 		t.Fatal("a panicking summarizer produced no error, so the failure is invisible")
 	}
+	if !errors.Is(gotErr, compaction.ErrCompaction) {
+		t.Errorf("error = %v, want compaction.ErrCompaction", gotErr)
+	}
 	if !strings.Contains(gotErr.Error(), "panicked") {
 		t.Errorf("error = %v, want it to name the panic", gotErr)
+	}
+	if strings.Contains(gotErr.Error(), "summarizer exploded") {
+		t.Error("runner error leaked raw panic value")
 	}
 }
 

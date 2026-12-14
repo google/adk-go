@@ -16,8 +16,10 @@ package compactioninternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"slices"
 
 	"google.golang.org/genai"
@@ -152,12 +154,16 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 	// A Summarizer is third-party code and may panic. The OTel SDK records an
 	// exception event on the way out but leaves the status Unset, which reads
 	// as success, so a panicking summarizer would look like a healthy one that
-	// happened to produce nothing. Mark it, record it as an exception so an
-	// alert keyed on exception.type sees it, and let the panic continue.
+	// happened to produce nothing. Record only a redacted error unconditionally
+	// so span status, error.type, and exception alerting see the failure without
+	// leaking user content; gate the raw panic value and stack behind
+	// telemetry.RecordPanic, and let the panic continue.
 	defer func() {
 		if r := recover(); r != nil {
-			err := fmt.Errorf("summarizer panicked: %v", r)
-			telemetry.RecordError(span, err)
+			redacted := errors.New("summarizer panicked")
+			fullErr := fmt.Errorf("%w: %v\nstack: %s", redacted, r, debug.Stack())
+			telemetry.RecordError(span, redacted)
+			telemetry.RecordPanic(span, fullErr)
 			span.End()
 			finished = true
 			panic(r)
