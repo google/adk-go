@@ -21,12 +21,15 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -657,6 +660,346 @@ func TestRunHandlersSessionLookupStatus(t *testing.T) {
 
 			if rr.Code != tt.wantStatus {
 				t.Errorf("status = %d, want %d; body: %s", rr.Code, tt.wantStatus, rr.Body.String())
+			}
+		})
+	}
+}
+
+// TestRunHandlersStateDelta pins which state delta keys a run accepts.
+//
+// A run's state delta is recorded on the turn's user event, and a session
+// service splits it by prefix: "app:" into state every user of the app reads,
+// "user:" into state every session of that user reads. So a client may write
+// those only by echoing back what a read returned, as the web UI's "Update
+// state" dialog does with the whole state map it read.
+func TestRunHandlersStateDelta(t *testing.T) {
+	stored := map[string]any{
+		"app:prompt":  "set-by-app",
+		"user:locale": "en",
+		"app:count":   7, // An int, which the client can only echo as a float64.
+		"theme":       "light",
+	}
+	tests := []struct {
+		name  string
+		delta map[string]any
+		// wantRejected are the keys a 400 must name; empty means 200.
+		wantRejected []string
+		// wantState are keys the run must see, with their values.
+		wantState map[string]any
+	}{
+		{
+			name:         "new app-scoped key",
+			delta:        map[string]any{"app:prompt": "injected"},
+			wantRejected: []string{"app:prompt"},
+		},
+		{
+			name:         "new user-scoped key",
+			delta:        map[string]any{"user:locale": "fr"},
+			wantRejected: []string{"user:locale"},
+		},
+		{
+			name:         "app-scoped key the session does not hold",
+			delta:        map[string]any{"app:brandnew": "x"},
+			wantRejected: []string{"app:brandnew"},
+		},
+		{
+			name:         "only the changed shared key is named",
+			delta:        map[string]any{"app:prompt": "set-by-app", "user:locale": "fr", "theme": "dark"},
+			wantRejected: []string{"user:locale"},
+		},
+		{
+			name:      "the web UI echoes every shared key back",
+			delta:     map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "app:count": 7.0, "theme": "dark"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+		},
+		{
+			name:      "temp-scoped key reaches the run",
+			delta:     map[string]any{"temp:hint": "per-request"},
+			wantState: map[string]any{"temp:hint": "per-request"},
+		},
+		{
+			name:      "session key",
+			delta:     map[string]any{"theme": "dark"},
+			wantState: map[string]any{"theme": "dark"},
+		},
+	}
+	for _, streaming := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("streaming=%v/%s", streaming, tt.name), func(t *testing.T) {
+				var seen map[string]any
+				fakeAgent, err := agent.New(agent.Config{
+					Name: "testApp",
+					Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+						seen = maps.Collect(ctx.Session().State().All())
+						return testAgent([]testAgentResult{{event: makeEvent("invocation-1", "testApp", "Hello")}})(ctx)
+					},
+				})
+				if err != nil {
+					t.Fatalf("agent.New failed: %v", err)
+				}
+				sessionService := session.InMemoryService()
+				if _, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "testUser", SessionID: "s1", State: stored}); err != nil {
+					t.Fatalf("Create failed: %v", err)
+				}
+				controller := NewRuntimeAPIControllerWithConfig(RuntimeAPIControllerConfig{
+					SessionService: sessionService,
+					AgentLoader:    agent.NewSingleLoader(fakeAgent),
+					SSETimeout:     10 * time.Second,
+				})
+
+				reqBytes, err := json.Marshal(models.RunAgentRequest{
+					AppName:    "testApp",
+					UserId:     "testUser",
+					SessionId:  "s1",
+					Streaming:  streaming,
+					NewMessage: genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "Hello"}}},
+					StateDelta: &tt.delta,
+				})
+				if err != nil {
+					t.Fatalf("json.Marshal failed: %v", err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBuffer(reqBytes))
+				rr := httptest.NewRecorder()
+				if streaming {
+					controller.RunSSEHandler(&recorderWithDeadline{rr}, req)
+				} else {
+					NewErrorHandler(controller.RunHandler)(rr, req)
+				}
+
+				if len(tt.wantRejected) > 0 {
+					if rr.Code != http.StatusBadRequest {
+						t.Fatalf("status = %d, want %d; body: %s", rr.Code, http.StatusBadRequest, rr.Body.String())
+					}
+					for _, key := range tt.wantRejected {
+						if !strings.Contains(rr.Body.String(), key) {
+							t.Errorf("error body %q does not name the rejected key %q", rr.Body.String(), key)
+						}
+					}
+					for key := range tt.delta {
+						if !slices.Contains(tt.wantRejected, key) && strings.Contains(rr.Body.String(), key) {
+							t.Errorf("error body %q names %q, which the client did not change", rr.Body.String(), key)
+						}
+					}
+					if seen != nil {
+						t.Error("the agent ran despite the refused state delta")
+					}
+				} else {
+					if rr.Code != http.StatusOK {
+						t.Fatalf("status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
+					}
+					for key, want := range tt.wantState {
+						if got := seen[key]; got != want {
+							t.Errorf("the run saw state[%q] = %v, want %v", key, got, want)
+						}
+					}
+				}
+
+				// Whatever happened, the shared state is as the app left it.
+				other, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "testUser"})
+				if err != nil {
+					t.Fatalf("Create failed: %v", err)
+				}
+				for key, want := range map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "app:count": 7} {
+					if got, err := other.Session.State().Get(key); err != nil || got != want {
+						t.Errorf("another session reads state[%q] = %v (err %v), want %v", key, got, err, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRunHandlersStateDeltaWithAutoCreateSession covers runs on a controller
+// that creates a missing session. For a session that does not exist yet there
+// is no stored state for an echo to match, so every shared key is a write. For
+// one that exists, an echo is still dropped.
+func TestRunHandlersStateDeltaWithAutoCreateSession(t *testing.T) {
+	tests := []struct {
+		name      string
+		existing  bool
+		sessionID string
+		// delta is sent as the request's stateDelta; nil sends none.
+		delta      map[string]any
+		wantStatus int
+		// wantLightReads is how many session reads skip the events. The
+		// runner's own read, which loads them, is not counted.
+		wantLightReads int
+	}{
+		{name: "new session, app-scoped key", sessionID: "new", delta: map[string]any{"app:prompt": "injected"}, wantStatus: http.StatusBadRequest, wantLightReads: 1},
+		{name: "new session, user-scoped key", sessionID: "new", delta: map[string]any{"user:locale": "fr"}, wantStatus: http.StatusBadRequest, wantLightReads: 1},
+		{name: "no session ID, app-scoped key", delta: map[string]any{"app:prompt": "injected"}, wantStatus: http.StatusBadRequest, wantLightReads: 1},
+		{name: "new session, session key", sessionID: "new", delta: map[string]any{"theme": "dark"}, wantStatus: http.StatusOK, wantLightReads: 1},
+		{name: "no session ID, session key", delta: map[string]any{"theme": "dark"}, wantStatus: http.StatusOK, wantLightReads: 1},
+		{name: "existing session, the web UI echoes shared keys", existing: true, sessionID: "s1", delta: map[string]any{"app:prompt": "set-by-app", "theme": "dark"}, wantStatus: http.StatusOK, wantLightReads: 1},
+		{name: "existing session, changed app-scoped key", existing: true, sessionID: "s1", delta: map[string]any{"app:prompt": "injected"}, wantStatus: http.StatusBadRequest, wantLightReads: 1},
+		// Nothing to check, so the run costs the runner's read alone, as it
+		// did before state deltas were checked.
+		{name: "new session, no state delta", sessionID: "new", wantStatus: http.StatusOK},
+	}
+	for _, streaming := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("streaming=%v/%s", streaming, tt.name), func(t *testing.T) {
+				fakeAgent, err := agent.New(agent.Config{
+					Name: "testApp",
+					Run:  testAgent([]testAgentResult{{event: makeEvent("invocation-1", "testApp", "Hello")}}),
+				})
+				if err != nil {
+					t.Fatalf("agent.New failed: %v", err)
+				}
+				sessionService := &testutil.RecordingSessionService{Service: session.InMemoryService()}
+				// Shared state the app set, which every new session reads too.
+				if _, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "admin", State: map[string]any{"app:prompt": "set-by-app"}}); err != nil {
+					t.Fatalf("Create failed: %v", err)
+				}
+				if tt.existing {
+					if _, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "testUser", SessionID: tt.sessionID}); err != nil {
+						t.Fatalf("Create failed: %v", err)
+					}
+				}
+				controller := NewRuntimeAPIControllerWithConfig(RuntimeAPIControllerConfig{
+					SessionService:    sessionService,
+					AgentLoader:       agent.NewSingleLoader(fakeAgent),
+					SSETimeout:        10 * time.Second,
+					AutoCreateSession: true,
+				})
+				runRequest := models.RunAgentRequest{
+					AppName:    "testApp",
+					UserId:     "testUser",
+					SessionId:  tt.sessionID,
+					Streaming:  streaming,
+					NewMessage: genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "Hello"}}},
+				}
+				if tt.delta != nil {
+					runRequest.StateDelta = &tt.delta
+				}
+				reqBytes, err := json.Marshal(runRequest)
+				if err != nil {
+					t.Fatalf("json.Marshal failed: %v", err)
+				}
+				req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBuffer(reqBytes))
+				rr := httptest.NewRecorder()
+				if streaming {
+					controller.RunSSEHandler(&recorderWithDeadline{rr}, req)
+				} else {
+					NewErrorHandler(controller.RunHandler)(rr, req)
+				}
+				if rr.Code != tt.wantStatus {
+					t.Fatalf("status = %d, want %d; body: %s", rr.Code, tt.wantStatus, rr.Body.String())
+				}
+				light := 0
+				for _, g := range sessionService.Gets() {
+					if g.ExcludeEvents {
+						light++
+					}
+				}
+				if light != tt.wantLightReads {
+					t.Errorf("session reads without events = %d, want %d", light, tt.wantLightReads)
+				}
+
+				list, err := sessionService.List(t.Context(), &session.ListRequest{AppName: "testApp", UserID: "testUser"})
+				if err != nil {
+					t.Fatalf("List failed: %v", err)
+				}
+				wantSessions := 0
+				if tt.existing || tt.wantStatus == http.StatusOK {
+					wantSessions = 1
+				}
+				if len(list.Sessions) != wantSessions {
+					t.Fatalf("sessions after the run = %d, want %d", len(list.Sessions), wantSessions)
+				}
+				if wantSessions == 0 {
+					return
+				}
+				state := list.Sessions[0].State()
+				if prompt, err := state.Get("app:prompt"); err != nil || prompt != "set-by-app" {
+					t.Errorf("state[app:prompt] = %v (err %v), want set-by-app", prompt, err)
+				}
+				if want, ok := tt.delta["theme"]; ok && tt.wantStatus == http.StatusOK {
+					if theme, err := state.Get("theme"); err != nil || theme != want {
+						t.Errorf("state[theme] = %v (err %v), want %v", theme, err, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestRunHandlersStateDeltaKeepsEchoedCredentialSecrets covers the web UI's
+// "Update state" dialog on a session holding a credential. A read strips the
+// credential's secrets, so the dialog sends it back without them; written as
+// sent, it would overwrite the stored secrets the next tool call needs.
+func TestRunHandlersStateDeltaKeepsEchoedCredentialSecrets(t *testing.T) {
+	stored := map[string]any{
+		"drive": map[string]any{
+			"authType": "oauth2",
+			"oauth2":   map[string]any{"clientId": "app", "accessToken": "at", "refreshToken": "rt"},
+		},
+	}
+	for _, streaming := range []bool{false, true} {
+		t.Run(fmt.Sprintf("streaming=%v", streaming), func(t *testing.T) {
+			var seen any
+			fakeAgent, err := agent.New(agent.Config{
+				Name: "testApp",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					seen, _ = ctx.Session().State().Get("drive")
+					return testAgent([]testAgentResult{{event: makeEvent("invocation-1", "testApp", "Hello")}})(ctx)
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+			sessionService := session.InMemoryService()
+			if _, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "testUser", SessionID: "s1", State: stored}); err != nil {
+				t.Fatalf("Create failed: %v", err)
+			}
+
+			// What a read hands the client.
+			got, err := sessionService.Get(t.Context(), &session.GetRequest{AppName: "testApp", UserID: "testUser", SessionID: "s1"})
+			if err != nil {
+				t.Fatalf("Get failed: %v", err)
+			}
+			read, err := models.FromSession(got.Session)
+			if err != nil {
+				t.Fatalf("FromSession failed: %v", err)
+			}
+			b, err := json.Marshal(read.State)
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			var delta map[string]any
+			if err := json.Unmarshal(b, &delta); err != nil {
+				t.Fatalf("json.Unmarshal failed: %v", err)
+			}
+			delta["theme"] = "dark"
+
+			controller := NewRuntimeAPIControllerWithConfig(RuntimeAPIControllerConfig{
+				SessionService: sessionService,
+				AgentLoader:    agent.NewSingleLoader(fakeAgent),
+				SSETimeout:     10 * time.Second,
+			})
+			reqBytes, err := json.Marshal(models.RunAgentRequest{
+				AppName:    "testApp",
+				UserId:     "testUser",
+				SessionId:  "s1",
+				Streaming:  streaming,
+				NewMessage: genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{Text: "Hello"}}},
+				StateDelta: &delta,
+			})
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/run", bytes.NewBuffer(reqBytes))
+			rr := httptest.NewRecorder()
+			if streaming {
+				controller.RunSSEHandler(&recorderWithDeadline{rr}, req)
+			} else {
+				NewErrorHandler(controller.RunHandler)(rr, req)
+			}
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
+			}
+			if diff := cmp.Diff(stored["drive"], seen); diff != "" {
+				t.Errorf("the run saw state[drive] mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

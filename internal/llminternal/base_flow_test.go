@@ -610,7 +610,7 @@ func TestHandleFunctionCalls_CallbackArgEditsDoNotReachTheCallEvent(t *testing.T
 				Agent:        &mockAgent{name: "agent_1"},
 			})
 
-			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
 			}
@@ -973,7 +973,7 @@ func TestHandleFunctionCallsPanicFailsOnlyItsCall(t *testing.T) {
 		Agent:        &mockAgent{name: "agent_1"},
 	})
 
-	mergedEvent, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+	mergedEvent, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2341,7 +2341,7 @@ func TestHandleFunctionCallsUnknownTool(t *testing.T) {
 				FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "ghost", Args: map[string]any{}},
 			}}}}
 
-			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
 			}

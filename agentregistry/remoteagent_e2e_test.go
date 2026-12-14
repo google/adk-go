@@ -17,6 +17,7 @@ package agentregistry
 import (
 	"encoding/json"
 	"iter"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,6 +45,13 @@ import (
 // record without protocolVersion defaults to 0.3.0 and must speak A2A 0.3 on
 // the wire, as must an explicit 0.3.0 record, while an explicit 1.0 record
 // speaks 1.0.
+//
+// An embedded card in the 0.3 shape (a top-level url instead of
+// supportedInterfaces) is read through the a2av0 parser. Each such case serves
+// the agent from an a2av0 handler, so the reply arriving at all pins the
+// interface the conversion built: a url without preferredTransport must become
+// a JSONRPC interface at 0.3, because a 1.0 transport, or the wrong binding, is
+// refused by that server.
 func TestRemoteAgent_E2E(t *testing.T) {
 	const reply = "hello from the remote agent"
 
@@ -75,6 +83,48 @@ func TestRemoteAgent_E2E(t *testing.T) {
 			version: a2av0.Version,
 			record: func(serverURL string) Agent {
 				return embeddedRecord(t, serverURL, a2a.TransportProtocolHTTPJSON, a2av0.Version)
+			},
+		},
+		{
+			name:    "embedded 0.3 card with only a url defaults to JSONRPC 0.3",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{"url": serverURL})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with preferredTransport over HTTP_JSON",
+			binding: a2a.TransportProtocolHTTPJSON,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"url":                serverURL,
+					"preferredTransport": "HTTP+JSON",
+					"protocolVersion":    "0.3.0",
+				})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with only additionalInterfaces",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"additionalInterfaces": []map[string]string{{"url": serverURL, "transport": "JSONRPC"}},
+				})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with securitySchemes",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"url":             serverURL,
+					"securitySchemes": map[string]any{"bearer": map[string]string{"type": "http", "scheme": "bearer"}},
+					"security":        []map[string][]string{{"bearer": {}}},
+				})
 			},
 		},
 		{
@@ -220,6 +270,33 @@ func embeddedRecord(t *testing.T, serverURL string, binding a2a.TransportProtoco
 	})
 	if err != nil {
 		t.Fatalf("marshaling embedded card: %v", err)
+	}
+	return Agent{
+		DisplayName: "Echo",
+		Description: "echoes a canned reply",
+		Card:        &Card{Type: cardTypeA2AAgentCard, Content: card},
+	}
+}
+
+// embedded03Record is a registry record that carries an A2A_AGENT_CARD in the
+// 0.3 shape: a streaming-capable card whose endpoint members (url,
+// preferredTransport, additionalInterfaces, and so on) come from fields, and
+// that has no supportedInterfaces.
+func embedded03Record(t *testing.T, fields map[string]any) Agent {
+	t.Helper()
+	body := map[string]any{
+		"name":               "Echo",
+		"description":        "echoes a canned reply",
+		"version":            "1",
+		"skills":             []any{},
+		"capabilities":       map[string]any{"streaming": true},
+		"defaultInputModes":  []string{"text"},
+		"defaultOutputModes": []string{"text"},
+	}
+	maps.Copy(body, fields)
+	card, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshaling embedded 0.3 card: %v", err)
 	}
 	return Agent{
 		DisplayName: "Echo",
