@@ -83,37 +83,54 @@ Sometimes a value must stay out of the session while the model and tools still
 see it during the turn it was given in. Combine four hooks in one plugin:
 
 - `OnUserMessageCallback` and `OnEventCallback` replace the value with a
-  placeholder.
+  placeholder, in the content and in `Actions.StateDelta`, which is where
+  `OutputKey` writes the agent's reply.
 - `BeforeModelCallback` restores this invocation's originals in the request.
 - `AfterRunCallback` forgets them.
 
-See `examples/redaction`, whose test checks each of those properties.
+Key the originals by session and invocation ID, and make each placeholder
+random. One invocation can span several runs: a `Run` that answers a paused
+call (a tool confirmation, a long-running tool, a request for input) reuses the
+paused invocation's ID, while `AfterRunCallback` fires after each run. So on
+the resumed run the originals are already gone. A placeholder numbered per
+invocation could then be minted again for a different value, and restored with
+the wrong one. A tool with `RequireConfirmation` runs in that resumed run, so it
+receives the placeholder, not the value.
 
-One invocation can span several runs. A `Run` that answers a paused call (a
-tool confirmation, a long-running tool, a request for input) reuses the paused
-invocation's ID, while `AfterRunCallback` fires after each run. So on the
-resumed run the originals are already gone, and placeholders numbered per
-invocation can repeat with a different value behind them.
+With `StreamingModeSSE` a value can be split across partial events, and
+streamed function call arguments arrive in `PartialArgs`, so a rule applied to
+each partial misses it. Drop the content of partial events in
+`OnEventCallback`. The caller then receives the reply once, redacted, in the
+final event.
+
+Rewrite typed values through their JSON form, not only strings, `map[string]any`
+and `[]any`. The original call in a confirmation request is a
+`*genai.FunctionCall`, and a tool result can hold typed values such as a
+`[]map[string]string`.
+
+See `examples/redaction`, whose test checks each of those properties, and whose
+README Notes list the limits below in more detail.
 
 Redaction in a plugin does not reach every copy of the content. Check the ones
 your application uses:
 
-- telemetry, when message content capture is on
-- the `agentanalytics` plugin, which logs events
+- telemetry, which records model inputs and outputs, and tool arguments and
+  results, when message content capture is on
+- the `agentanalytics` plugin, which logs user messages, events and model
+  requests
+- `Runner.RunLive`, which stores live user messages and transcriptions without
+  calling `OnUserMessageCallback`, and runs no model hooks
 - attachments (`InlineData` parts). With `RunConfig.SaveInputBlobsAsArtifacts`
   the runner writes them to the artifact service after `OnUserMessageCallback`
   returns, so strip or replace them there if they must not be saved
-- typed values that a rewrite of strings, `map[string]any` and `[]any`
-  skips. The original call in a confirmation request is a `*genai.FunctionCall`,
-  and a function tool whose result is not a JSON object returns it as the Go
-  value under `"result"`
-- `OutputKey`, which writes the agent's reply to `Actions.StateDelta`, and from
-  there to session state
-- streaming partials, which pass through `OnEventCallback` and reach the caller
-  of `Run` one chunk at a time, so a rule applied per event misses a value split
-  across two chunks
-- `Runner.RunLive`, which stores user input without calling either hook, and
-  runs no model hooks
+- an agent's `OutputArtifact`, which is saved before `OnEventCallback` sees the
+  event
+- non-text part fields such as `ExecutableCode` or `CodeExecutionResult`
+
+Keeping originals in memory also needs a bound. `AfterRunCallback` does not run
+for a run that fails while storing the user message, or whose caller stops
+reading at the user event that `runner.WithYieldUserMessage` yields, so those
+entries stay behind. Expire entries with a TTL or a size limit.
 
 ## Traps
 
@@ -128,19 +145,23 @@ your application uses:
   and `tool.ErrConfirmationRejected` reach it too, so pass those through with
   `nil, nil`, as `retryandreflect` does, or the model sees your replacement
   instead of the rejection.
-- **A plugin placed before yours can skip it.** Because the first non-nil
-  return wins, register plugins that must always run, such as redaction or
-  policy, first. The cost: when a plugin replaces a message or an event, no
-  later plugin's `OnUserMessageCallback` or `OnEventCallback` sees it at all,
-  neither the original nor the replacement. That includes `loggingplugin` and
-  `agentanalytics`.
+- **Plugin order decides who sees what.** Because the first non-nil return
+  wins, a plugin that replaces a message or an event hides it from every later
+  plugin's `OnUserMessageCallback` or `OnEventCallback`, both the original and
+  the replacement. Register plugins that only observe and return `nil`, such
+  as `loggingplugin` and `agentanalytics`, before one that replaces, such as
+  redaction. They lose no callbacks there, but they see raw values, so scrub
+  their output with their own options (`agentanalytics` has `ContentFormatter`
+  and `PayloadColumnDenylist`). A plugin that returns a replacement goes after
+  redaction, or it skips it.
 - **`AfterAgentCallback` does not run** when the caller stops iterating or the
   invocation ends early. For cleanup, prefer the plugin's `AfterRunCallback`.
   It runs once the user's message is stored, including when the caller stops
   iterating or `BeforeRunCallback` ends the run. It does not run when storing
   the message fails, for example when `OnUserMessageCallback` returns an
-  error, so don't leave state behind in `OnUserMessageCallback` that only
-  `AfterRunCallback` removes.
+  error, or when the caller stops at the user event yielded by
+  `runner.WithYieldUserMessage`. So don't leave state behind in
+  `OnUserMessageCallback` that only `AfterRunCallback` removes.
 
 ## Built-in plugins
 
