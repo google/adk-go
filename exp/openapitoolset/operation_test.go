@@ -248,33 +248,6 @@ func TestPreservePropertyNames(t *testing.T) {
 	}
 }
 
-func TestRequiredSchemeName(t *testing.T) {
-	tests := []struct {
-		name string
-		json string
-		want string
-	}{
-		{"none", `null`, ""},
-		{"empty list", `[]`, ""},
-		{"single", `[{"oauth2": ["a", "b"]}]`, "oauth2"},
-		{"empty requirement", `[{}]`, ""},
-		{"optional listed first", `[{}, {"apiKey": []}]`, ""},
-		{"optional listed last", `[{"apiKey": []}, {}]`, ""},
-		{"required", `[{"apiKey": []}]`, "apiKey"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var security openapi3.SecurityRequirements
-			if err := json.Unmarshal([]byte(tc.json), &security); err != nil {
-				t.Fatal(err)
-			}
-			if got := requiredSchemeName(security); got != tc.want {
-				t.Errorf("requiredSchemeName(%s) = %q, want %q", tc.json, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestParseOperationFalseSchemaError(t *testing.T) {
 	op := `{"operationId": "x", "parameters": [{"name": "p", "in": "query", "schema": false}]}`
 	if _, _, err := parseOperation(decodeOp(t, op), false); err == nil {

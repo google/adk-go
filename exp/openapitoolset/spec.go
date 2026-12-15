@@ -21,8 +21,6 @@ import (
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
-
-	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 // parsedOperation is one operation of a spec, ready to become a tool:
@@ -36,9 +34,6 @@ type parsedOperation struct {
 	params      []*apiParameter
 	// body describes how the request body is sent, or nil when there is none.
 	body *requestBodyInfo
-	// authScheme is the scheme the operation's security requirement names,
-	// or nil when it needs none.
-	authScheme *toolauth.Scheme
 	// operation is the JSON of the Operation object, with the path item's
 	// parameters merged in and local references resolved.
 	operation []byte
@@ -72,11 +67,6 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	if len(doc.Servers) > 0 && doc.Servers[0] != nil {
 		baseURL = doc.Servers[0].URL
 	}
-	globalScheme := requiredSchemeName(doc.Security)
-	var schemes openapi3.SecuritySchemes
-	if doc.Components != nil {
-		schemes = doc.Components.SecuritySchemes
-	}
 	if doc.Paths == nil {
 		return nil, nil
 	}
@@ -101,7 +91,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 			if op == nil {
 				continue
 			}
-			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, globalScheme, schemes, preserveNames)
+			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, preserveNames)
 			if err != nil {
 				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
 			}
@@ -114,7 +104,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	return ops, nil
 }
 
-func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL, globalScheme string, schemes openapi3.SecuritySchemes, preserveNames bool) (*parsedOperation, error) {
+func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool) (*parsedOperation, error) {
 	// Each operation gets its own copy: the path item's parameters are added
 	// to it, and the path item is shared by its methods.
 	opCopy := *op
@@ -151,21 +141,6 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 		return nil, err
 	}
 
-	// An operation that declares security of its own overrides the global
-	// requirement, including when it declares that none is needed.
-	schemeName := globalScheme
-	if op.Security != nil {
-		schemeName = requiredSchemeName(*op.Security)
-	}
-	var scheme *toolauth.Scheme
-	if schemeName != "" {
-		if ref := schemes[schemeName]; ref != nil && ref.Value != nil {
-			if scheme, err = decodeScheme(ref.Value); err != nil {
-				return nil, fmt.Errorf("security scheme %q: %w", schemeName, err)
-			}
-		}
-	}
-
 	description := op.Description
 	if description == "" {
 		description = op.Summary
@@ -181,7 +156,6 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 		operationID: op.OperationID,
 		params:      parameters,
 		body:        body,
-		authScheme:  scheme,
 		operation:   opJSON,
 	}, nil
 }
@@ -240,19 +214,4 @@ func jsonPointer(root any, p string) (any, bool) {
 		}
 	}
 	return cur, true
-}
-
-// decodeScheme converts a kin-openapi security scheme to a toolauth one. Both
-// use the OpenAPI field names, so the JSON encoding of one decodes as the
-// other.
-func decodeScheme(s *openapi3.SecurityScheme) (*toolauth.Scheme, error) {
-	b, err := json.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	var out toolauth.Scheme
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
 }

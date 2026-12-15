@@ -269,7 +269,7 @@ func TestPetStoreAPI(t *testing.T) {
 		gotWire = append(gotWire, wire{r.Method, r.Path, r.APIKey})
 	}
 	wantWire := []wire{
-		{"GET", "/health", ""},
+		{"GET", "/health", demoAPIKey},
 		{"GET", "/pets", demoAPIKey},
 		{"GET", "/pets/99", demoAPIKey},
 		{"GET", "/pets/2", demoAPIKey},

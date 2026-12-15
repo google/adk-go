@@ -22,12 +22,10 @@
 // in a later version without notice.
 //
 // Calling a tool sends the HTTP request to the spec's first server URL and
-// returns the decoded response. An API key, an HTTP basic or bearer credential,
-// an OAuth2 or OpenID Connect credential that already holds an access token, and
-// a Google service account are applied directly from [Config.AuthCredential]. A
-// scheme that still needs the end user to authorize — an OAuth2 or OpenID
-// Connect flow with no token — is not supported yet, and calling such a tool
-// returns an error.
+// returns the decoded response. The toolset does not authenticate requests:
+// the spec's security requirements and schemes are ignored. A caller that
+// needs a credential adds it in [Config.HTTPClient]'s transport or through
+// [Config.HeaderProvider].
 //
 // A toolset is made from the spec text and given to an agent:
 //
@@ -55,8 +53,8 @@
 //     reference that points at nothing is an error, where adk-python leaves it
 //     in place. A schema that refers back to one it is nested in is cut at the
 //     repeat and becomes the empty schema.
-//   - A security requirement that names several schemes uses the first in
-//     sorted order, where adk-python takes the first in the order of the spec.
+//   - Security schemes are not applied, where adk-python authenticates with
+//     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted
 //     order, where a Python dict keeps the order it was built in.
 //   - The properties of a declaration's parameter schema are a Go map, so
@@ -69,6 +67,6 @@
 //     against private, loopback or metadata targets. Restrict egress in
 //     [Config.HTTPClient] instead.
 //   - Redirects are followed as [Config.HTTPClient]'s CheckRedirect decides,
-//     where adk-python never follows them. A caller that sends credentials
+//     where adk-python never follows them. A caller that adds credentials
 //     should refuse redirects to another origin in CheckRedirect.
 package openapitoolset

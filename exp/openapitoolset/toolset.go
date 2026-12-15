@@ -24,7 +24,6 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 // Config configures a [Toolset].
@@ -52,25 +51,14 @@ type Config struct {
 	// called with each tool under its unprefixed name.
 	ToolFilter tool.Predicate
 
-	// AuthScheme, when set, replaces the security scheme every tool took from
-	// the spec, so one scheme authenticates them all. A tool that had no scheme
-	// gets this one too.
-	AuthScheme *toolauth.Scheme
-	// AuthCredential, when set, is the credential every tool authenticates
-	// with. An API key, an HTTP basic or bearer credential, an OAuth2 or OpenID
-	// Connect credential that already holds an access token, and a Google
-	// service account are applied directly. A scheme that still needs the end
-	// user to authorize (an OAuth2 or OpenID Connect flow with no token) is not
-	// supported yet: calling such a tool returns an error.
-	AuthCredential *toolauth.Credential
-
 	// HTTPClient sends every tool's request. Required. It is used as given and
 	// owns the whole egress policy: timeouts, proxy, TLS config, which hosts
 	// and addresses may be reached (for example refusing private, loopback or
 	// cloud metadata addresses), and whether redirects are followed. The
-	// toolset applies no network restrictions of its own; a caller that sends
-	// credentials should set CheckRedirect so they do not follow a redirect to
-	// another origin.
+	// toolset applies no network restrictions and no authentication of its
+	// own; a caller that adds credentials, in the transport or through
+	// HeaderProvider, should set CheckRedirect so they do not follow a
+	// redirect to another origin.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
@@ -128,13 +116,8 @@ func New(cfg Config) (*Toolset, error) {
 	tools := make([]*RESTAPITool, len(ops))
 	for i, op := range ops {
 		name := truncate(snakeCase(op.name), maxToolNameLength)
-		scheme := op.authScheme
-		if cfg.AuthScheme != nil {
-			scheme = cfg.AuthScheme
-		}
-		t := newRESTAPITool(name, op.description, op.endpoint, op.operationID, op.params, op.body, scheme)
+		t := newRESTAPITool(name, op.description, op.endpoint, op.operationID, op.params, op.body)
 		t.operation = op.operation
-		t.authCredential = cfg.AuthCredential
 		t.client = cfg.HTTPClient
 		t.headerProvider = cfg.HeaderProvider
 		tools[i] = t

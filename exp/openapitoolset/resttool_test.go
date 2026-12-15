@@ -69,9 +69,6 @@ func TestNewRESTAPIToolEmptyOperation(t *testing.T) {
 	if len(props) != 0 {
 		t.Errorf("properties = %v, want empty", props)
 	}
-	if tl.authScheme != nil {
-		t.Errorf("authScheme = %+v, want nil (RESTAPITool ignores the operation's security)", tl.authScheme)
-	}
 	if op := tl.Operation(); len(op) != 0 {
 		t.Errorf("Operation() = %v, want empty", op)
 	}

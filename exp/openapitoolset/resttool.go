@@ -31,7 +31,6 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/toolauth"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
@@ -62,12 +61,6 @@ type RESTAPIToolConfig struct {
 	// is an operation with no parameters and no request body.
 	Operation map[string]any
 
-	// AuthScheme and AuthCredential authenticate the request. See
-	// [Config.AuthScheme] and [Config.AuthCredential]. An operation built here
-	// has no security of its own, so these are the only source of auth for it.
-	AuthScheme     *toolauth.Scheme
-	AuthCredential *toolauth.Credential
-
 	// HTTPClient sends the tool's request. Required. See [Config.HTTPClient].
 	HTTPClient *http.Client
 	// HeaderProvider adds headers to each request. See [Config.HeaderProvider].
@@ -88,11 +81,6 @@ type RESTAPITool struct {
 	params      []*apiParameter
 	// body describes how the request body is sent, or nil when there is none.
 	body *requestBodyInfo
-	// authScheme is the scheme the operation's security requirement names in
-	// the spec, or the toolset-level override, or nil.
-	authScheme *toolauth.Scheme
-	// authCredential is the credential to authenticate with, or nil.
-	authCredential *toolauth.Credential
 	// parameters is the JSON schema of the arguments.
 	parameters map[string]any
 	// operation is the JSON of the Operation object the tool was made from.
@@ -131,22 +119,20 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
 	}
-	t := newRESTAPITool(truncate(cfg.Name, maxToolNameLength), cfg.Description, cfg.Endpoint, operationID, params, body, cfg.AuthScheme)
+	t := newRESTAPITool(truncate(cfg.Name, maxToolNameLength), cfg.Description, cfg.Endpoint, operationID, params, body)
 	t.operation = opJSON
-	t.authCredential = cfg.AuthCredential
 	t.client = cfg.HTTPClient
 	t.headerProvider = cfg.HeaderProvider
 	return t, nil
 }
 
-func newRESTAPITool(name, description string, endpoint Endpoint, operationID string, params []*apiParameter, body *requestBodyInfo, scheme *toolauth.Scheme) *RESTAPITool {
+func newRESTAPITool(name, description string, endpoint Endpoint, operationID string, params []*apiParameter, body *requestBodyInfo) *RESTAPITool {
 	return &RESTAPITool{
 		name:        name,
 		description: description,
 		endpoint:    endpoint,
 		params:      params,
 		body:        body,
-		authScheme:  scheme,
 		parameters:  parametersSchema(operationID, params),
 	}
 }
@@ -176,14 +162,6 @@ func (t *RESTAPITool) IsLongRunning() bool {
 // Endpoint returns where the tool sends its request.
 func (t *RESTAPITool) Endpoint() Endpoint {
 	return t.endpoint
-}
-
-// AuthScheme returns the scheme the tool authenticates with, or nil when it
-// needs no authentication. For a tool of a [Toolset] it is
-// [Config.AuthScheme] when set, else the scheme the operation's security
-// requirement names in the spec. The caller must not modify it.
-func (t *RESTAPITool) AuthScheme() *toolauth.Scheme {
-	return t.authScheme
 }
 
 // Operation returns the OpenAPI Operation object the tool was made from, as
@@ -229,8 +207,8 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 // the model can read and react to it. Redirects are followed as the
 // configured client's CheckRedirect decides.
 //
-// Authentication is not supported yet: an operation whose security requirement
-// names a scheme is refused with an error until a later release adds it.
+// The tool does not authenticate the request; the operation's security
+// requirement is ignored.
 func (t *RESTAPITool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	m, ok := args.(map[string]any)
 	if !ok {
@@ -251,16 +229,6 @@ func (t *RESTAPITool) Run(ctx agent.Context, args any) (map[string]any, error) {
 // separated so it needs only a context.Context: Run resolves the header
 // provider, which needs the agent context, and passes its headers here.
 func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders map[string]string) (map[string]any, error) {
-	ra, ok, err := t.resolveAuth(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("openapitoolset: resolve auth for tool %q: %w", t.name, err)
-	}
-	if !ok {
-		// The scheme needs a credential only an interactive flow can obtain,
-		// which is not supported yet.
-		return t.errorResponse("this operation requires end-user authentication, which is not supported yet"), nil
-	}
-
 	prepared, err := t.prepareRequest(args)
 	if err != nil {
 		if invalid, ok := errors.AsType[*inputValidationError](err); ok {
@@ -268,7 +236,6 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 		}
 		return nil, fmt.Errorf("openapitoolset: build request for tool %q: %w", t.name, err)
 	}
-	applyAuth(prepared, ra)
 
 	req, err := prepared.httpRequest(ctx)
 	if err != nil {

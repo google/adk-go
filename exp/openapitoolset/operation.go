@@ -272,25 +272,3 @@ func parametersSchema(operationID string, params []*apiParameter) map[string]any
 		"type":       "object",
 	}
 }
-
-// requiredSchemeName returns the name of the security scheme a security
-// requirement list asks for: the first scheme of the first requirement. It
-// returns "" when the list is empty or has an empty requirement, which is the
-// OpenAPI way of making authentication optional; adk-python's
-// _required_scheme_name then attaches no scheme, so the tool does not stop to
-// ask for a credential.
-//
-// A requirement that names several schemes needs all of them. kin-openapi
-// holds a requirement as a Go map, so the first of them in sorted order is
-// used, where adk-python takes the first in the order of the spec.
-func requiredSchemeName(security openapi3.SecurityRequirements) string {
-	if len(security) == 0 {
-		return ""
-	}
-	for _, req := range security {
-		if len(req) == 0 {
-			return ""
-		}
-	}
-	return slices.Sorted(maps.Keys(security[0]))[0]
-}

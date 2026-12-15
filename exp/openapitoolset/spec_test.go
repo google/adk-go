@@ -242,39 +242,6 @@ func TestParseEmptyPathItem(t *testing.T) {
 	}
 }
 
-func TestParseSpecGlobalAuthScheme(t *testing.T) {
-	spec := `{
-  "openapi": "3.1.0",
-  "info": {"title": "API", "version": "1.0.0"},
-  "security": [{"api_key": []}],
-  "components": {"securitySchemes": {"api_key": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
-  "paths": {"/test": {"get": {"operationId": "testGet", "responses": {"200": {"description": "ok"}}}}}
-}`
-	op := parse(t, spec)[0]
-	if op.authScheme == nil {
-		t.Fatal("authScheme is nil, want apiKey")
-	}
-	if op.authScheme.Type != "apiKey" {
-		t.Errorf("authScheme.Type = %q, want apiKey", op.authScheme.Type)
-	}
-}
-
-func TestParseSpecLocalAuthScheme(t *testing.T) {
-	spec := `{
-  "openapi": "3.1.0",
-  "info": {"title": "API", "version": "1.0.0"},
-  "components": {"securitySchemes": {"local_auth": {"type": "http", "scheme": "bearer"}}},
-  "paths": {"/test": {"get": {"operationId": "testGet", "security": [{"local_auth": []}], "responses": {"200": {"description": "ok"}}}}}
-}`
-	op := parse(t, spec)[0]
-	if op.authScheme == nil || op.authScheme.Type != "http" {
-		t.Fatalf("authScheme = %+v, want http", op.authScheme)
-	}
-	if op.authScheme.Scheme != "bearer" {
-		t.Errorf("authScheme.Scheme = %q, want bearer", op.authScheme.Scheme)
-	}
-}
-
 func TestParseSpecServers(t *testing.T) {
 	spec := `{
   "openapi": "3.1.0",
@@ -560,32 +527,6 @@ func TestSanitizeType(t *testing.T) {
 				t.Errorf("type mismatch (-want +got):\n%s", diff)
 			}
 		})
-	}
-}
-
-func TestParseSpecKeepsSecuritySchemeType(t *testing.T) {
-	// A security scheme's type is not a schema type, so its apiKey survives
-	// while an invalid schema type next to it is dropped.
-	spec := `{
-  "openapi": "3.1.0",
-  "info": {"title": "API", "version": "1.0.0"},
-  "security": [{"api_key": []}],
-  "components": {
-    "schemas": {"InvalidSchema": {"type": "Any"}},
-    "securitySchemes": {"api_key": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}
-  },
-  "paths": {"/test": {"get": {
-    "operationId": "testGet",
-    "parameters": [{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/InvalidSchema"}}],
-    "responses": {"200": {"description": "ok"}}
-  }}}
-}`
-	op := parse(t, spec)[0]
-	if op.authScheme == nil || op.authScheme.Type != "apiKey" {
-		t.Errorf("authScheme = %+v, want type apiKey", op.authScheme)
-	}
-	if typ, ok := op.params[0].schema["type"]; ok {
-		t.Errorf("parameter schema type = %v, want dropped", typ)
 	}
 }
 

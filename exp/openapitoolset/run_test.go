@@ -22,8 +22,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 // runTool runs t with args through the core run path, which needs only a
@@ -175,23 +173,6 @@ func TestRunTransportErrorHidesURL(t *testing.T) {
 	}
 	if strings.Contains(errMsg, url) {
 		t.Errorf("error = %q, must not leak the request URL", errMsg)
-	}
-}
-
-func TestRunRequiresAuthErrors(t *testing.T) {
-	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
-		Name:       "test_tool",
-		Endpoint:   Endpoint{BaseURL: "https://example.com", Path: "/api", Method: "get"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A spec-parsed tool carries the auth scheme; set one directly here.
-	tool.authScheme = &toolauth.Scheme{Type: toolauth.SchemeTypeOAuth2}
-	res := runTool(t, tool, map[string]any{})
-	if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "authentication") {
-		t.Errorf("error = %q, want it to mention authentication", errMsg)
 	}
 }
 

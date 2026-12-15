@@ -14,12 +14,12 @@ calls the public https://random.dog API.
 | Spec | Tools | Exercises |
 |---|---|---|
 | [`specs/weather.yaml`](specs/weather.yaml) (simple) | `weather_get_current_weather` | One unauthenticated `GET`, a required query parameter, an optional enum |
-| [`specs/petstore.yaml`](specs/petstore.yaml) (complex) | `petstore_list_pets`, `petstore_get_pet_by_id`, `petstore_place_order`, `petstore_get_health` | Global API-key security with one operation opting out (`security: []`), an array query parameter, a required parameter with a default, a path parameter, a `$ref` JSON request body with a nested object, a JSON array response, a `text/plain` response, and HTTP errors |
+| [`specs/petstore.yaml`](specs/petstore.yaml) (complex) | `petstore_list_pets`, `petstore_get_pet_by_id`, `petstore_place_order`, `petstore_get_health` | An API-key-protected backend (the spec's `security` is documentation only), an array query parameter, a required parameter with a default, a path parameter, a `$ref` JSON request body with a nested object, a JSON array response, a `text/plain` response, and HTTP errors |
 | [`specs/randomdog.yaml`](specs/randomdog.yaml) (public) | `randomdog_get_random_dog` | A real external API, `GET /woof.json`, with optional array query parameters `include` and `filter` sent comma-separated (`explode: false`) |
 
 Each toolset gets a `ToolNamePrefix`, so the APIs can share one agent. The
-pet store toolset is given an `AuthCredential`, which it sends as the
-`X-API-Key` header the spec's `apiKey` scheme names.
+toolset does not authenticate requests, so the pet store toolset is given a
+`HeaderProvider` that sets the `X-API-Key` header on every request.
 
 ## Running the sample
 

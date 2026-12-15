@@ -37,7 +37,6 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/tool"
-	"google.golang.org/adk/v2/tool/toolauth"
 )
 
 var (
@@ -99,7 +98,7 @@ func main() {
 
 // newAgent builds an agent with one toolset per spec. The weather and pet
 // store tools send their requests to baseURL, a local backend, and the random
-// dog tool to dogURL. The pet store tools authenticate with apiKey.
+// dog tool to dogURL. The pet store tools send apiKey in the X-API-Key header.
 func newAgent(m model.LLM, baseURL, dogURL, apiKey string) (agent.Agent, error) {
 	// One client serves every toolset, so they share its connections.
 	client := &http.Client{Timeout: time.Minute}
@@ -115,9 +114,8 @@ func newAgent(m model.LLM, baseURL, dogURL, apiKey string) (agent.Agent, error) 
 		HTTPClient:     client,
 		Spec:           withBaseURL(petstoreSpec, baseURL),
 		ToolNamePrefix: "petstore",
-		AuthCredential: &toolauth.Credential{
-			AuthType: toolauth.CredentialTypeAPIKey,
-			APIKey:   apiKey,
+		HeaderProvider: func(agent.ReadonlyContext) (map[string]string, error) {
+			return map[string]string{"X-API-Key": apiKey}, nil
 		},
 	})
 	if err != nil {

@@ -123,9 +123,6 @@ func TestToolExisting(t *testing.T) {
 	if tl.endpoint.Path != "/calendars" {
 		t.Errorf("path = %q, want /calendars", tl.endpoint.Path)
 	}
-	if tl.authScheme == nil || tl.authScheme.Type != "oauth2" {
-		t.Errorf("authScheme = %+v, want oauth2", tl.authScheme)
-	}
 
 	get, ok := ts.Tool("calendar_calendars_get")
 	if !ok {
@@ -153,9 +150,6 @@ func TestToolAccessors(t *testing.T) {
 	wantEndpoint := Endpoint{BaseURL: "https://www.googleapis.com/calendar/v3", Path: "/calendars/{calendarId}", Method: "get"}
 	if got := get.Endpoint(); got != wantEndpoint {
 		t.Errorf("Endpoint() = %+v, want %+v", got, wantEndpoint)
-	}
-	if s := get.AuthScheme(); s == nil || s.Type != "oauth2" {
-		t.Errorf("AuthScheme() = %+v, want oauth2", s)
 	}
 
 	op := get.Operation()
@@ -281,69 +275,6 @@ func TestPreservePropertyNamesToolset(t *testing.T) {
 	}
 	if _, ok := propsDefault["calendarId"]; ok {
 		t.Error("calendarId present in default mode; want snake_case only")
-	}
-}
-
-func TestOptionalSecurity(t *testing.T) {
-	tests := []struct {
-		name       string
-		security   string
-		wantScheme bool
-	}{
-		{"optional operation security", `"security": [{}, {"apiKey": []}],`, false},
-		{"required operation security", `"security": [{"apiKey": []}],`, true},
-		{"optional listed last", `"security": [{"apiKey": []}, {}],`, false},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			spec := []byte(`{
-  "openapi": "3.0.0",
-  "info": {"title": "Test API", "version": "1.0"},
-  "servers": [{"url": "https://api.example.com"}],
-  "components": {"securitySchemes": {"apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
-  "paths": {"/items": {"get": {"operationId": "listItems", ` + tc.security + ` "responses": {"200": {"description": "OK"}}}}}
-}`)
-			ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: spec})
-			if err != nil {
-				t.Fatal(err)
-			}
-			tl, ok := ts.Tool("list_items")
-			if !ok {
-				t.Fatal("list_items not found")
-			}
-			if tc.wantScheme && tl.authScheme == nil {
-				t.Error("authScheme is nil, want apiKey")
-			}
-			if !tc.wantScheme && tl.authScheme != nil {
-				t.Errorf("authScheme = %+v, want nil", tl.authScheme)
-			}
-		})
-	}
-}
-
-func TestOperationSecurityOverridesGlobal(t *testing.T) {
-	spec := []byte(`{
-  "openapi": "3.0.0",
-  "info": {"title": "Test API", "version": "1.0"},
-  "servers": [{"url": "https://api.example.com"}],
-  "security": [{"apiKey": []}],
-  "components": {"securitySchemes": {"apiKey": {"type": "apiKey", "in": "header", "name": "X-API-Key"}}},
-  "paths": {
-    "/items": {"get": {"operationId": "listItems", "security": [{}], "responses": {"200": {"description": "OK"}}}},
-    "/other": {"get": {"operationId": "listOther", "responses": {"200": {"description": "OK"}}}}
-  }
-}`)
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: spec})
-	if err != nil {
-		t.Fatal(err)
-	}
-	items, _ := ts.Tool("list_items")
-	if items.authScheme != nil {
-		t.Error("list_items should opt out of global security")
-	}
-	other, _ := ts.Tool("list_other")
-	if other.authScheme == nil {
-		t.Error("list_other should inherit global security")
 	}
 }
 
