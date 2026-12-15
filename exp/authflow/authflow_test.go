@@ -1347,3 +1347,111 @@ func TestSignInRequestThatCannotDecodeFailsBeforePersistingRequestEvent(t *testi
 		t.Errorf("session events mismatch, want no response and no request (-want +got):\n%s", diff)
 	}
 }
+
+func TestConfirmationAnsweredWithCredentialIsNotDroppedWhenSiblingRequestsAnotherCredential(t *testing.T) {
+	endpoint := newTokenEndpoint(t)
+	credA, credB := calendarConfig(endpoint.URL), contactsConfig(endpoint.URL)
+	twoCreds, err := functiontool.New(functiontool.Config{Name: "two_creds", Description: "Reads two protected resources."},
+		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
+			for _, cfg := range []*toolauth.Config{credA, credB} {
+				cred, err := authflow.GetAuthResponse(ctx, cfg)
+				if err != nil {
+					return nil, err
+				}
+				if cred == nil {
+					if err := authflow.RequestCredential(ctx, cfg); err != nil {
+						return nil, err
+					}
+					return map[string]any{"status": "waiting for sign-in"}, nil
+				}
+				key, err := cfg.Key()
+				if err != nil {
+					return nil, err
+				}
+				if err := ctx.State().Set(key, *cred); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"data": "ready"}, nil
+		})
+	if err != nil {
+		t.Fatalf("functiontool.New(two_creds) failed: %v", err)
+	}
+
+	var gatedRuns atomic.Int32
+	gatedOp, err := functiontool.New(functiontool.Config{
+		Name:                "gated_op",
+		Description:         "Runs a confirmed operation.",
+		RequireConfirmation: true,
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		gatedRuns.Add(1)
+		return map[string]any{"executed": true}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New(gated_op) failed: %v", err)
+	}
+
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		{Role: genai.RoleModel, Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{Name: "two_creds", Args: map[string]any{}}},
+			{FunctionCall: &genai.FunctionCall{Name: "gated_op", Args: map[string]any{}}},
+		}},
+		genai.NewContentFromText("All done.", genai.RoleModel),
+	}}
+	r := newRunner(t, llm, twoCreds, gatedOp)
+
+	turn1, err := testutil.CollectEvents(r.Run(t, "s1", "run both"))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	credRequests1 := credentialRequests(turn1)
+	if len(credRequests1) != 1 {
+		t.Fatalf("turn 1 credential requests = %d, want 1", len(credRequests1))
+	}
+	var confirmCallID string
+	for _, ev := range turn1 {
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
+				confirmCallID = p.FunctionCall.ID
+			}
+		}
+	}
+	if confirmCallID == "" {
+		t.Fatalf("turn 1 emitted no adk_request_confirmation; events = %q", eventKinds(turn1))
+	}
+
+	credAAnswer := answer(t, credRequests1[0], "code-a")
+	combinedTurn2 := &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{
+			credAAnswer.Parts[0],
+			{FunctionResponse: &genai.FunctionResponse{
+				ID:       confirmCallID,
+				Name:     "adk_request_confirmation",
+				Response: map[string]any{"confirmed": true},
+			}},
+		},
+	}
+	turn2, err := testutil.CollectEvents(r.RunContent(t, "s1", combinedTurn2))
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	credRequests2 := credentialRequests(turn2)
+	if len(credRequests2) != 1 {
+		t.Fatalf("turn 2 credential requests = %d, want 1", len(credRequests2))
+	}
+
+	turn3, err := testutil.CollectEvents(r.RunContent(t, "s1", answer(t, credRequests2[0], "code-b")))
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	if got := gatedRuns.Load(); got != 1 {
+		t.Errorf("gated_op ran %d times across the three turns, want 1", got)
+	}
+	if got := turn3[len(turn3)-1].Content.Parts[0].Text; got != "All done." {
+		t.Errorf("turn 3 ended with %q, want %q; events = %q", got, "All done.", eventKinds(turn3))
+	}
+}
