@@ -486,7 +486,7 @@ func TestCallTool(t *testing.T) {
 				OnToolErrorCallbacks: tc.onToolErrorCallbacks,
 			}
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
-			got := f.callTool(agent.NewToolContext(ctx, "", nil, nil), tc.tool, tc.args)
+			got, _ := f.callTool(agent.NewToolContext(ctx, "", nil, nil), tc.tool, tc.args)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("callTool() mismatch (-want +got):\n%s", diff)
 			}
@@ -850,7 +850,7 @@ func TestCallToolPanics(t *testing.T) {
 			}
 			ctx := icontext.NewInvocationContext(context.WithValue(spanCtx, plugincontext.PluginManagerCtxKey, plugins), icontext.InvocationContextParams{})
 
-			got := f.callTool(agent.NewToolContext(ctx, "", nil, nil), testTool, args)
+			got, _ := f.callTool(agent.NewToolContext(ctx, "", nil, nil), testTool, args)
 			span.End()
 
 			want := map[string]any{"error": "Invoking `testTool()` failed with an internal error."}
