@@ -171,6 +171,48 @@ func TestReconstructRunState_LatestOutcome(t *testing.T) {
 	}
 }
 
+func TestResume_ReconstructBeforeReply(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		reenter     bool
+		wantTrigger string
+		wantOutput  string
+	}{
+		{name: "re-entry", reenter: true, wantTrigger: "prepare", wantOutput: "draft"},
+		{name: "handoff", wantOutput: "yes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prepare := constNode("prepare", "draft")
+			ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, input any, emit func(*session.Event) error) (any, error) {
+				reply, err := ResumeOrRequestInput(ctx, emit, session.RequestInput{InterruptID: "approval"})
+				if err != nil {
+					return nil, err
+				}
+				if reply != "yes" {
+					t.Error("re-entry did not receive the reply")
+				}
+				return input, nil
+			}, NodeConfig{RerunOnResume: &tc.reenter})
+			wf := mustNew(t, Chain(Start, prepare, ask))
+			events := drain(t, wf.Run(newSeededMockCtx(t)))
+
+			// Restore before the reply arrives. Only Resume sees the reply.
+			state, err := wf.ReconstructRunState(fakeSession{events: sliceEvents(events)}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns := nodeState(t, state, "ask")
+			if ns.Status != NodeWaiting || ns.TriggeredBy != tc.wantTrigger {
+				t.Error("unexpected waiting state or trigger")
+			}
+			drain(t, wf.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{"approval": "yes"}))
+			if ns.Status != NodeCompleted || ns.Output != tc.wantOutput {
+				t.Error("expected the original input on re-entry and the reply on handoff")
+			}
+		})
+	}
+}
+
 func TestReconstructRunState_PreviouslyResumedReentry(t *testing.T) {
 	c := NewFunctionNode("c", func(agent.Context, any) (string, error) { return "result", nil }, NodeConfig{RerunOnResume: new(true)})
 	wf, err := New("root", []Edge{{From: Start, To: c}})
@@ -287,6 +329,15 @@ func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
 			name:        "recorded_trigger",
 			edges:       routedElsewhere,
 			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			name:        "waiting_before_direct_resume",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b")},
+			wantStatus:  NodeWaiting,
 			wantTrigger: "b",
 			wantInput:   "B",
 		},
