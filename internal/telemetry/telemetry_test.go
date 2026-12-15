@@ -690,25 +690,6 @@ func attributesToMap(attrs []attribute.KeyValue) map[attribute.Key]string {
 	return m
 }
 
-func TestErrorType(t *testing.T) {
-	apiErr := genai.APIError{Code: 429}
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"api error", apiErr, "429"},
-		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
-		{"other error", errors.New("boom"), "*errors.errorString"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := errorType(tc.err).Value.AsString(); got != tc.want {
-				t.Errorf("errorType() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestSchemaURL(t *testing.T) {
 	for _, tc := range []struct {
 		schema string

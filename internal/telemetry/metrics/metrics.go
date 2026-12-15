@@ -12,16 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+// Package metrics encapsulates OpenTelemetry GenAI metric instruments and
+// recording logic for ADK.
+package metrics
 
 import (
+	"errors"
+	"strconv"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/version"
 )
+
+const meterName = "gcp.vertex.agent"
 
 var (
 	// inferenceDurationBuckets are in seconds. The chunk timings and tool
@@ -71,7 +80,7 @@ type instruments struct {
 
 // newInstruments creates every instrument on one meter of the given provider.
 func newInstruments(mp metric.MeterProvider) instruments {
-	m := mp.Meter(systemName, metric.WithInstrumentationVersion(version.Version))
+	m := mp.Meter(meterName, metric.WithInstrumentationVersion(version.Version))
 	return instruments{
 		inferenceDuration: created(m.Float64Histogram("gen_ai.client.inference.duration",
 			metric.WithUnit("s"),
@@ -148,4 +157,13 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 	i := newInstruments(mp)
 	original := instrumentsOverride.Swap(&i)
 	t.Cleanup(func() { instrumentsOverride.Store(original) })
+}
+
+// ErrorType returns the semconv error.type attribute for err, preferring an
+// API status code when err wraps a genai.APIError.
+func ErrorType(err error) attribute.KeyValue {
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
+		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
+	}
+	return semconv.ErrorType(err)
 }
