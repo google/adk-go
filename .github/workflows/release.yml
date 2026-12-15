@@ -65,10 +65,61 @@ jobs:
         if: env.HAS_RELEASE_PAT != 'true'
         run: echo "::warning title=Release skipped::RELEASE_PAT is not configured, so no release PR was created or updated."
 
-      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759  # v5.0.3
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759  # v5.0.3
         if: env.HAS_RELEASE_PAT == 'true'
         with:
           token: ${{ secrets.RELEASE_PAT }}
           config-file: ${{ steps.line.outputs.config }}
           manifest-file: ${{ steps.line.outputs.manifest }}
           target-branch: ${{ github.ref_name }}
+
+      # release-please's default changelog groups commits by type and extracts
+      # BREAKING CHANGE notes, but does not list first-time contributors.
+      # Ask GitHub's release-notes API for the New Contributors block and
+      # append it to the root module's published release (skipping submodules
+      # such as plugin/agentanalytics, because GitHub's API is repo-wide).
+      - name: Append new contributors to the release notes
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          RELEASE_ID: ${{ steps.release.outputs.id }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          body="$(gh api "repos/$REPO/releases/$RELEASE_ID" --jq '.body // ""' | tr -d '\r')"
+          if grep -q '^## New Contributors$' <<<"$body"; then
+            echo "Release $TAG already has a New Contributors section."
+            exit 0
+          fi
+
+          # Use the same previous tag release-please compared against, so a v1
+          # release compares against the previous v1 tag rather than v2.
+          first_line="${body%%$'\n'*}"
+          prev_tag="$(sed -nE 's|^## \[[^]]+\]\([^)]+/compare/([^)]+)\.\.\.[^)]+\).*|\1|p' <<<"$first_line")"
+          args=(-f "tag_name=$TAG" -f "target_commitish=$BRANCH")
+          if [ -n "$prev_tag" ]; then
+            args+=(-f "previous_tag_name=$prev_tag")
+          fi
+
+          generated="$(gh api -X POST "repos/$REPO/releases/generate-notes" "${args[@]}" --jq '.body // ""' | tr -d '\r')"
+          contributors="$(awk '
+            /^## New Contributors$/ { found=1; print; next }
+            found && /^$/ && !seen { next }
+            found && /^[-*] / { seen=1; print; next }
+            found { exit }
+          ' <<<"$generated")"
+
+          if ! grep -q '^[-*] ' <<<"$contributors"; then
+            echo "No new contributors for $TAG (previous tag: ${prev_tag:-none})."
+            exit 0
+          fi
+
+          updated="$(printf '%s\n\n%s\n' "$body" "$contributors")"
+          jq -n --arg body "$updated" '{body: $body}' \
+            | gh api -X PATCH "repos/$REPO/releases/$RELEASE_ID" --input - >/dev/null
+          echo "Appended New Contributors to release $TAG."
