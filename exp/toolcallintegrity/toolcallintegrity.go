@@ -55,6 +55,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -67,7 +68,7 @@ const (
 
 	// InternalMetadataPrefix is the prefix of the event custom metadata keys
 	// that only ADK code writes.
-	InternalMetadataPrefix = "__adk_internal_"
+	InternalMetadataPrefix = modelmetadata.InternalMetadataPrefix
 
 	// StampsMetadataKey is the event custom metadata key holding the event's
 	// stamps, a map from function call ID to stamp.

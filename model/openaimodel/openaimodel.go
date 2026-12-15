@@ -69,9 +69,8 @@ type ClientConfig struct {
 // A turn left with nothing to read reports the same wording in ErrorCode and
 // ErrorMessage instead, which callers treat as a failed turn.
 //
-// It reaches in-process callers, session storage and A2A metadata, but not
-// REST: server/adkrest maps events field by field and omits CustomMetadata, so
-// an ADK Web consumer sees the FinishReason alone.
+// It reaches in-process callers, session storage, A2A metadata, and REST, so
+// an ADK Web consumer sees it alongside FinishReason.
 const FinishMessageKey = "openai_finish_message"
 
 // NewModel constructs a model talking to the API named by cfg.

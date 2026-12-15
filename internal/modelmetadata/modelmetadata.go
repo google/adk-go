@@ -13,9 +13,15 @@
 // limitations under the License.
 
 // Package modelmetadata holds the LLMResponse.CustomMetadata keys that ADK's
-// models write and other ADK packages read.
+// models write and other ADK packages read, and the prefix of custom metadata
+// keys that ADK keeps to itself.
 package modelmetadata
 
 // AnthropicCacheCreationInputTokens holds the int64 count of tokens an
 // Anthropic response wrote to the prompt cache, when greater than zero.
 const AnthropicCacheCreationInputTokens = "anthropic_cache_creation_input_tokens"
+
+// InternalMetadataPrefix is the prefix of event custom metadata keys that only
+// ADK code writes, such as the stamps and restored-event marker of
+// exp/toolcallintegrity. Outward-facing serializers leave these keys out.
+const InternalMetadataPrefix = "__adk_internal_"
