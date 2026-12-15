@@ -599,10 +599,7 @@ func partChars(part *genai.Part) int {
 			}
 		}
 	}
-	if part.InlineData != nil {
-		chars += mediaPartChars
-	}
-	if part.FileData != nil {
+	if part.InlineData != nil || part.FileData != nil {
 		chars += mediaPartChars
 	}
 	if part.ExecutableCode != nil {
@@ -620,7 +617,7 @@ func jsonMapChars(m map[string]any) int {
 	}
 	encoded, err := json.Marshal(m)
 	if err != nil {
-		return 0
+		return len(fmt.Sprint(m))
 	}
 	return len(encoded)
 }
