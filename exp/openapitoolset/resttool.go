@@ -23,6 +23,7 @@ import (
 	"net/http"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"golang.org/x/net/html/charset"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -263,13 +264,45 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 	return t.mapResponse(resp)
 }
 
+func ReadBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "text/plain; charset=utf-8"
+	}
+
+	var r io.Reader
+	r = resp.Body
+	if maxBytes > 0 {
+		r = io.LimitReader(r, maxBytes)
+	}
+	r, err := charset.NewReader(r, contentType)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read body using the contentType: %w", err)
+	}
+	body, err := io.ReadAll(r)
+	return body, err
+}
+
 // mapResponse turns an HTTP response into the tool's result.
 func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		return t.errorResponse(fmt.Sprintf("Status Code: %d, %s", resp.StatusCode, string(body))), nil
+		body, err := ReadBody(resp, maxErrorBodyBytes)
+		// body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+		msg := ""
+		if err != nil {
+			msg = fmt.Sprintf("Status Code: %d, err: %s, body: %s", resp.StatusCode, err, string(body))
+		} else {
+			msg = fmt.Sprintf("Status Code: %d, %s", resp.StatusCode, string(body))
+		}
+		return t.errorResponse(msg), nil
 	}
-	body, err := io.ReadAll(resp.Body)
+
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" {
+		contentType = "text/plain; charset=utf-8"
+	}
+
+	body, err := ReadBody(resp, 0)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: read response for tool %q: %w", t.name, err)
 	}
