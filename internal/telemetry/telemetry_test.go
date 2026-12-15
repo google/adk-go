@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -574,25 +575,29 @@ func TestExecuteTool(t *testing.T) {
 }
 
 func TestTraceMergedToolCallsResult(t *testing.T) {
+	base := map[attribute.Key]string{
+		semconv.GenAIOperationNameKey:   "execute_tool",
+		semconv.GenAIToolNameKey:        mergeToolName,
+		semconv.GenAIToolDescriptionKey: mergeToolName,
+	}
+	placeholder := maps.Clone(base)
+	placeholder[gcpVertexAgentToolCallArgsName] = "N/A"
+	placeholder[gcpVertexAgentToolResponseName] = "{}"
+	withContent := maps.Clone(placeholder)
+	withContent[gcpVertexAgentToolResponseName] = "null"
 	for _, tc := range []struct {
 		schemaVersion string
+		capture       string
 		want          map[attribute.Key]string
 	}{
-		{otelSemconv136, map[attribute.Key]string{
-			semconv.GenAIOperationNameKey:   "execute_tool",
-			semconv.GenAIToolNameKey:        mergeToolName,
-			semconv.GenAIToolDescriptionKey: mergeToolName,
-			gcpVertexAgentToolCallArgsName:  "N/A",
-			gcpVertexAgentToolResponseName:  "null",
-		}},
-		{"otel_semconv_1_44", map[attribute.Key]string{
-			semconv.GenAIOperationNameKey:   "execute_tool",
-			semconv.GenAIToolNameKey:        mergeToolName,
-			semconv.GenAIToolDescriptionKey: mergeToolName,
-		}},
+		{otelSemconv136, "", placeholder},
+		{otelSemconv136, "EVENT_ONLY", placeholder},
+		{otelSemconv136, "SPAN_ONLY", withContent},
+		{otelSemconv136, "SPAN_AND_EVENT", withContent},
+		{"otel_semconv_1_44", "SPAN_AND_EVENT", base},
 	} {
-		t.Run(tc.schemaVersion, func(t *testing.T) {
-			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schemaVersion})
+		t.Run(tc.schemaVersion+"/"+tc.capture, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schemaVersion, captureMessageContentEnvVar: tc.capture})
 			exporter := setupTestTracer(t)
 
 			_, span := StartTrace(t.Context(), "execute_tool (merged)")
@@ -624,6 +629,45 @@ func TestExecuteTool_OmitsWhatIsUnknown(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, attributesToMap(exporter.GetSpans()[0].Attributes)); diff != "" {
 		t.Errorf("attributes mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecuteTool_LegacyToolContent(t *testing.T) {
+	event := func(resp map[string]any) *session.Event {
+		return &session.Event{ID: "e", LLMResponse: model.LLMResponse{
+			Content: &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c", Response: resp}}}},
+		}}
+	}
+	for _, tc := range []struct {
+		capture      string
+		resp         map[string]any
+		wantArgs     string
+		wantResponse string
+	}{
+		{"", map[string]any{"r": "v"}, "{}", "{}"},
+		{"EVENT_ONLY", map[string]any{"r": "v"}, "{}", "{}"},
+		{"SPAN_ONLY", map[string]any{"r": "v"}, `{"a":"v"}`, `{"r":"v"}`},
+		{"SPAN_ONLY", nil, `{"a":"v"}`, "<not specified>"},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.capture, tc.resp), func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: otelSemconv136, captureMessageContentEnvVar: tc.capture})
+			exporter := setupTestTracer(t)
+
+			_, span := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "t", Args: map[string]any{"a": "v"}})
+			TraceToolResult(span, TraceToolResultParams{Description: "d", ResponseEvent: event(tc.resp)})
+			span.End()
+
+			got := attributesToMap(exporter.GetSpans()[0].Attributes)
+			if got[gcpVertexAgentToolCallArgsName] != tc.wantArgs {
+				t.Errorf("tool_call_args = %q, want %q", got[gcpVertexAgentToolCallArgsName], tc.wantArgs)
+			}
+			if got[gcpVertexAgentToolResponseName] != tc.wantResponse {
+				t.Errorf("tool_response = %q, want %q", got[gcpVertexAgentToolResponseName], tc.wantResponse)
+			}
+			if got[semconv.GenAIToolCallIDKey] != "c" {
+				t.Errorf("tool call ID = %q, want %q", got[semconv.GenAIToolCallIDKey], "c")
+			}
+		})
 	}
 }
 
