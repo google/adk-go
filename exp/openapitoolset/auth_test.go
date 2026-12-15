@@ -241,12 +241,11 @@ func authServerTool(t *testing.T, scheme *toolauth.Scheme, cred *toolauth.Creden
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient:                http.DefaultClient,
-		Name:                      "test_tool",
-		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
-		AllowPrivateNetworkAccess: true,
-		AuthScheme:                scheme,
-		AuthCredential:            cred,
+		HTTPClient:     http.DefaultClient,
+		Name:           "test_tool",
+		Endpoint:       Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
+		AuthScheme:     scheme,
+		AuthCredential: cred,
 	})
 	if err != nil {
 		t.Fatal(err)

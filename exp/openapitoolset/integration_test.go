@@ -263,8 +263,6 @@ func TestEndToEndCallEchoesBody(t *testing.T) {
 
 	ts, err := openapitoolset.New(openapitoolset.Config{
 		HTTPClient: http.DefaultClient,
-		// The test server listens on loopback.
-		AllowPrivateNetworkAccess: true,
 		HeaderProvider: func(agent.ReadonlyContext) (map[string]string, error) {
 			return map[string]string{"X-Correlation-ID": "corr-1"}, nil
 		},

@@ -28,7 +28,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"google.golang.org/adk/v2/internal/version"
 )
+
+// userAgent is the User-Agent a tool sends, naming ADK, its version and the
+// tool, as adk-python's RestApiTool does.
+func userAgent(toolName string) string {
+	return fmt.Sprintf("%s (tool: %s)", version.TrackingHeader(nil), toolName)
+}
 
 // inputValidationError is a request that cannot be built from the tool-call
 // arguments, such as a missing required path parameter or a traversal attempt.

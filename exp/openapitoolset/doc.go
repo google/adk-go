@@ -65,4 +65,10 @@
 //     adk-python applies it in a wrapper around the toolset, which ADK Go
 //     does not have.
 //   - adk-python logs each tool it makes; this package logs nothing.
+//   - There is no allow_private_network_access, and requests are not checked
+//     against private, loopback or metadata targets. Restrict egress in
+//     [Config.HTTPClient] instead.
+//   - Redirects are followed as [Config.HTTPClient]'s CheckRedirect decides,
+//     where adk-python never follows them. A caller that sends credentials
+//     should refuse redirects to another origin in CheckRedirect.
 package openapitoolset

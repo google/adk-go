@@ -64,27 +64,19 @@ type Config struct {
 	// supported yet: calling such a tool returns an error.
 	AuthCredential *toolauth.Credential
 
-	// HTTPClient sends every tool's request. Required. It sets the timeouts,
-	// proxy, TLS config and any other transport option, and it is used as
-	// given, so the private network check applies only the lexical scheme and
-	// hostname checks; the client is responsible for its own egress policy,
-	// such as refusing to dial a hostname that resolves to a private address.
-	// Redirects are never followed, whatever the client's CheckRedirect: a 3xx
-	// response is reported to the model as an error status.
+	// HTTPClient sends every tool's request. Required. It is used as given and
+	// owns the whole egress policy: timeouts, proxy, TLS config, which hosts
+	// and addresses may be reached (for example refusing private, loopback or
+	// cloud metadata addresses), and whether redirects are followed. The
+	// toolset applies no network restrictions of its own; a caller that sends
+	// credentials should set CheckRedirect so they do not follow a redirect to
+	// another origin.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
 	// set on the request, overriding any the tool set. Use it for request
 	// metadata such as a correlation ID.
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
-
-	// AllowPrivateNetworkAccess lets tools send requests to loopback, private,
-	// link-local (including the cloud metadata endpoint) and "*.internal" /
-	// "*.local" targets. By default such requests are refused, as in
-	// adk-python (allow_private_network_access=False), as are non-HTTP
-	// schemes. The check is lexical: it looks at the URL's scheme and host,
-	// not at the address a hostname resolves to. See HTTPClient.
-	AllowPrivateNetworkAccess bool
 }
 
 // Toolset is a [tool.Toolset] with one [RESTAPITool] for each operation of an
@@ -145,7 +137,6 @@ func New(cfg Config) (*Toolset, error) {
 		t.authCredential = cfg.AuthCredential
 		t.client = cfg.HTTPClient
 		t.headerProvider = cfg.HeaderProvider
-		t.blockPrivate = !cfg.AllowPrivateNetworkAccess
 		tools[i] = t
 	}
 	disambiguateToolNames(tools)

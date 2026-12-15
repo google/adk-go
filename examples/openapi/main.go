@@ -82,7 +82,7 @@ func main() {
 	}
 	go func() { _ = http.Serve(ln, newBackend(demoAPIKey)) }()
 
-	a, err := newAgent(m, "http://"+ln.Addr().String(), randomDogURL, false, demoAPIKey)
+	a, err := newAgent(m, "http://"+ln.Addr().String(), randomDogURL, demoAPIKey)
 	if err != nil {
 		log.Fatalf("Failed to create agent: %v", err)
 	}
@@ -99,27 +99,22 @@ func main() {
 
 // newAgent builds an agent with one toolset per spec. The weather and pet
 // store tools send their requests to baseURL, a local backend, and the random
-// dog tool to dogURL; dogIsLocal lets the random dog tool reach a loopback
-// stand-in, which is refused by default. The pet store tools authenticate
-// with apiKey.
-func newAgent(m model.LLM, baseURL, dogURL string, dogIsLocal bool, apiKey string) (agent.Agent, error) {
+// dog tool to dogURL. The pet store tools authenticate with apiKey.
+func newAgent(m model.LLM, baseURL, dogURL, apiKey string) (agent.Agent, error) {
 	// One client serves every toolset, so they share its connections.
 	client := &http.Client{Timeout: time.Minute}
 	weather, err := openapitoolset.New(openapitoolset.Config{
 		HTTPClient:     client,
 		Spec:           withBaseURL(weatherSpec, baseURL),
 		ToolNamePrefix: "weather",
-		// The demo backend listens on loopback, which is refused by default.
-		AllowPrivateNetworkAccess: true,
 	})
 	if err != nil {
 		return nil, err
 	}
 	petstore, err := openapitoolset.New(openapitoolset.Config{
-		HTTPClient:                client,
-		Spec:                      withBaseURL(petstoreSpec, baseURL),
-		ToolNamePrefix:            "petstore",
-		AllowPrivateNetworkAccess: true,
+		HTTPClient:     client,
+		Spec:           withBaseURL(petstoreSpec, baseURL),
+		ToolNamePrefix: "petstore",
 		AuthCredential: &toolauth.Credential{
 			AuthType: toolauth.CredentialTypeAPIKey,
 			APIKey:   apiKey,
@@ -129,10 +124,9 @@ func newAgent(m model.LLM, baseURL, dogURL string, dogIsLocal bool, apiKey strin
 		return nil, err
 	}
 	randomDog, err := openapitoolset.New(openapitoolset.Config{
-		HTTPClient:                client,
-		Spec:                      withBaseURL(randomDogSpec, dogURL),
-		ToolNamePrefix:            "randomdog",
-		AllowPrivateNetworkAccess: dogIsLocal,
+		HTTPClient:     client,
+		Spec:           withBaseURL(randomDogSpec, dogURL),
+		ToolNamePrefix: "randomdog",
 	})
 	if err != nil {
 		return nil, err

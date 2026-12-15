@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"golang.org/x/net/html/charset"
@@ -70,10 +72,6 @@ type RESTAPIToolConfig struct {
 	HTTPClient *http.Client
 	// HeaderProvider adds headers to each request. See [Config.HeaderProvider].
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
-	// AllowPrivateNetworkAccess lets the tool send requests to private,
-	// loopback, link-local and similar targets, which are refused by default.
-	// See [Config.AllowPrivateNetworkAccess].
-	AllowPrivateNetworkAccess bool
 }
 
 // RESTAPITool is a tool for one operation of a REST API. Its declaration
@@ -102,7 +100,6 @@ type RESTAPITool struct {
 
 	client         *http.Client
 	headerProvider func(agent.ReadonlyContext) (map[string]string, error)
-	blockPrivate   bool
 }
 
 // NewRESTAPITool returns a tool for the operation in cfg. It fails when
@@ -139,7 +136,6 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	t.authCredential = cfg.AuthCredential
 	t.client = cfg.HTTPClient
 	t.headerProvider = cfg.HeaderProvider
-	t.blockPrivate = !cfg.AllowPrivateNetworkAccess
 	return t, nil
 }
 
@@ -228,9 +224,10 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 // args are the tool-call arguments, keyed by the argument names in the
 // declaration. A 2xx JSON object is returned as is; any other 2xx JSON value is
 // wrapped as {"result": value}; a non-JSON 2xx body is returned as {"text":
-// body}. An HTTP error status, a request that cannot be built, a blocked
-// target, or a timeout is reported as {"error": ...} rather than a Go error, so
-// the model can read and react to it.
+// body}. An HTTP error status, a request that cannot be built, a transport
+// error, or a timeout is reported as {"error": ...} rather than a Go error, so
+// the model can read and react to it. Redirects are followed as the
+// configured client's CheckRedirect decides.
 //
 // Authentication is not supported yet: an operation whose security requirement
 // names a scheme is refused with an error until a later release adds it.
@@ -273,15 +270,6 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 	}
 	applyAuth(prepared, ra)
 
-	if t.blockPrivate {
-		if err := checkURL(prepared.url); err != nil {
-			if invalid, ok := errors.AsType[*inputValidationError](err); ok {
-				return t.errorResponse(invalid.Error()), nil
-			}
-			return nil, fmt.Errorf("openapitoolset: validate URL for tool %q: %w", t.name, err)
-		}
-	}
-
 	req, err := prepared.httpRequest(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: build request for tool %q: %w", t.name, err)
@@ -290,12 +278,31 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 		req.Header.Set(k, v)
 	}
 
-	resp, err := withoutRedirects(t.client).Do(req)
+	resp, err := t.client.Do(req)
 	if err != nil {
 		return t.errorResponse(requestErrorMessage(err)), nil
 	}
 	defer func() { _ = resp.Body.Close() }()
 	return t.mapResponse(resp)
+}
+
+// requestErrorMessage turns a transport error into a message for the model
+// without leaking the full request URL. A timeout is named; any other error
+// is reduced to its cause, which carries the dialed address but not the URL's
+// query.
+func requestErrorMessage(err error) string {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "Request timed out."
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "Request timed out."
+	}
+	// Strip the *url.Error wrapper, whose Error() prints the full request URL.
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return fmt.Sprintf("the request could not be completed: %v", urlErr.Err)
+	}
+	return fmt.Sprintf("the request could not be completed: %v", err)
 }
 
 func readBody(resp *http.Response, maxBytes int64) ([]byte, error) {
