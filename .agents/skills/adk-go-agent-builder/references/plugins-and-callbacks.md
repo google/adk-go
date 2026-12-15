@@ -9,9 +9,12 @@ ADK Go has two places to hook into a run:
 - **Plugins** are built with `plugin.New(plugin.Config{...})` and registered on
   the runner in `runner.Config.PluginConfig.Plugins`, or on
   `launcher.Config.PluginConfig` with the launcher. A plugin applies to every
-  agent the runner runs, and adds run-level hooks that agents do not have:
-  `OnUserMessageCallback`, `BeforeRunCallback`, `AfterRunCallback`,
-  `OnEventCallback`.
+  agent the runner runs. It adds hooks that agents do not have: the run-level
+  `OnUserMessageCallback`, `BeforeRunCallback`, `AfterRunCallback` and
+  `OnEventCallback`, and `OnAgentErrorCallback`, which is told about an error
+  an agent returned but cannot replace it.
+- An agent run through `agenttool` gets the calling runner's plugins for its
+  model, tool and agent hooks, but not the run-level ones.
 
 Use a plugin for anything that must hold for the whole application: logging,
 redaction, policy, metrics. Use an agent callback for behavior that belongs to
@@ -37,9 +40,12 @@ What a returned value does, per hook:
 |---|---|
 | `BeforeModelCallback` | skips the model call and is used as its response |
 | `AfterModelCallback` | replaces the model's response |
-| `BeforeToolCallback` | skips the tool and is used as its result |
+| `OnModelErrorCallback` | replaces the model error, and the after-model callbacks run on it |
+| `BeforeToolCallback` | skips the tool, and the after-tool callbacks run on it |
 | `AfterToolCallback` | replaces the tool's result |
+| `OnToolErrorCallback` | replaces the tool error, and the after-tool callbacks run on it |
 | `BeforeAgentCallback` | skips the agent and is emitted as its reply |
+| `AfterAgentCallback` | is emitted as an extra event after the agent's own |
 | `OnUserMessageCallback` | replaces the user's message |
 | `OnEventCallback` | replaces the event |
 | `BeforeRunCallback` | ends the run with that content as the reply |
@@ -58,14 +64,15 @@ for an event is what the next turn sees.
   user's message. The user message does not pass through `OnEventCallback`.
 - **`OnEventCallback`'s replacement is what the session stores and what the
   caller of `Run` receives.** Return a modified copy. The flow runs function
-  calls from the original event's content, so editing that event in place
-  changes the arguments the tool receives.
-- **`BeforeModelCallback` changes one request only.** Adding, removing or
-  replacing contents and parts in `req.Contents` is not stored. This is the
-  place to add something the model should see now but that must not be
-  persisted. Values nested inside function call arguments and function
-  responses are shared with the stored events, so replace those maps rather
-  than editing them in place.
+  calls from the original event's content, so editing that event's content in
+  place changes the arguments the tool receives.
+- **`BeforeModelCallback` changes one request only, if it replaces values
+  rather than editing them in place.** The request holds its own copy of each
+  content and part, and of the top-level map of each function call's arguments
+  and function response. Values nested inside those maps are shared with the
+  stored event, so setting a key in a nested map changes the event the session
+  holds. This is the place to add something the model should see now but that
+  must not be persisted.
 - **State keys with the `temp:` prefix are not stored**, but the prefix covers
   state only. It does not keep a value out of messages, tool calls or tool
   results.
@@ -82,9 +89,11 @@ see it during the turn it was given in. Combine four hooks in one plugin:
 
 See `examples/redaction`, whose test checks each of those properties.
 
-This section describes `Runner.Run`. `Runner.RunLive` never calls
-`OnUserMessageCallback`: live user input reaches the session as transcription
-events, which pass through `OnEventCallback`.
+One invocation can span several runs. A `Run` that answers a paused call (a
+tool confirmation, a long-running tool, a request for input) reuses the paused
+invocation's ID, while `AfterRunCallback` fires after each run. So on the
+resumed run the originals are already gone, and placeholders numbered per
+invocation can repeat with a different value behind them.
 
 Redaction in a plugin does not reach every copy of the content. Check the ones
 your application uses:
@@ -94,18 +103,31 @@ your application uses:
 - attachments (`InlineData` parts). With `RunConfig.SaveInputBlobsAsArtifacts`
   the runner writes them to the artifact service after `OnUserMessageCallback`
   returns, so strip or replace them there if they must not be saved
+- typed values that a rewrite of strings, `map[string]any` and `[]any`
+  skips. The original call in a confirmation request is a `*genai.FunctionCall`,
+  and a function tool whose result is not a JSON object returns it as the Go
+  value under `"result"`
+- `OutputKey`, which writes the agent's reply to `Actions.StateDelta`, and from
+  there to session state
+- streaming partials, which pass through `OnEventCallback` and reach the caller
+  of `Run` one chunk at a time, so a rule applied per event misses a value split
+  across two chunks
+- `Runner.RunLive`, which stores user input without calling either hook, and
+  runs no model hooks
 
 ## Traps
 
 - **Callbacks can run concurrently.** Tool calls from one model response run in
   parallel by default, and parallel sub-agents run at the same time. Guard any
   state a callback shares, and key per-invocation data by
-  `ctx.InvocationID()`. A `Run` that answers a paused long-running call
-  reuses the paused run's invocation ID, so data keyed by it must not assume
-  one `Run` per ID.
+  `ctx.InvocationID()`. A `Run` that answers a paused call reuses the paused
+  invocation's ID, so data keyed by it must not assume one `Run` per ID.
 - **A tool error is not a run error.** A tool that returns an error reaches the
   model as an `{"error": ...}` result, and the run continues. Use
-  `OnToolErrorCallback` to replace that result.
+  `OnToolErrorCallback` to replace that result. `tool.ErrConfirmationRequired`
+  and `tool.ErrConfirmationRejected` reach it too, so pass those through with
+  `nil, nil`, as `retryandreflect` does, or the model sees your replacement
+  instead of the rejection.
 - **A plugin placed before yours can skip it.** Because the first non-nil
   return wins, register plugins that must always run, such as redaction or
   policy, first. The cost: when a plugin replaces a message or an event, no
