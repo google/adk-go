@@ -34,7 +34,7 @@ const (
 )
 
 // Location is where an artifact is stored as slash-separated paths relative to
-// RootDir.
+// the store root.
 type Location struct {
 	ScopePath string // Session or user artifacts directory.
 	Name      string // Artifact path below ScopePath (without "user:" prefix).
@@ -59,8 +59,8 @@ func (l Location) ScopeRelativeSegments() []string {
 }
 
 // ResolveLocation validates inputs and maps an artifact to its on-disk
-// location. On Windows, segments consisting only of dots and whitespace are
-// rejected because Win32 strips trailing dots and spaces.
+// location. On Windows, segments consisting only of ASCII spaces and dots are
+// rejected because Win32 strips trailing spaces and dots.
 func ResolveLocation(app, user, session, fileName string) (Location, error) {
 	name, userScoped := strings.CutPrefix(fileName, UserPrefix)
 	if err := validateID("AppName", app); err != nil {
@@ -94,10 +94,11 @@ type Scope struct {
 
 // ValidSubdir reports whether subdirectory rel under this scope can contain
 // artifacts addressable by Load/Delete. List uses it to skip unaddressable
-// subtrees (such as "versions", backslashes, or a session folder named
-// "user:foo" whose prefix routes lookups to the user scope instead).
+// subtrees (such as "versions", backslashes, leading whitespace, or a session
+// folder named "user:foo" whose prefix routes lookups to the user scope
+// instead).
 func (s Scope) ValidSubdir(rel string) bool {
-	if validateArtifactPath(rel) != nil {
+	if validateArtifactPath(rel) != nil || strings.TrimLeftFunc(rel, isSpace) != rel {
 		return false
 	}
 	return s.UserScoped || !strings.HasPrefix(rel, UserPrefix)
@@ -196,7 +197,10 @@ func validateID(field, id string) error {
 
 // validateName checks a filename (without "user:"). Rejects outer whitespace
 // rather than trimming it, and rejects "metadata.json" as the last segment or
-// "versions" anywhere.
+// "versions" anywhere. Unlike adk-python (which rejects reserved names only on
+// save so pre-2.10 stores stay readable), ADK Go enforces this on every
+// operation because it has no pre-existing stores to grandfather in and keeps a
+// single validation path across Save, Load, Delete, and List.
 func validateName(name string, userScoped bool) error {
 	if name == "" && userScoped {
 		return invalid(`FileName must not be bare "user:"`)
@@ -243,16 +247,16 @@ func validatePath(field, s string) error {
 			return invalid(field + ` must not contain empty, ".", or ".." segments`)
 		}
 		if isWindows && isDotsOrSpaces(segment) {
-			return invalid(field + " must not contain segments made only of dots and whitespace")
+			return invalid(field + " must not contain segments made only of spaces and dots")
 		}
 	}
 	return nil
 }
 
-// Windows strips trailing dots and spaces, turning dots/spaces-only segments
-// into the empty name (aliasing the parent directory).
+// Windows strips trailing ASCII spaces and dots, turning segments made only of
+// them into the empty name (aliasing the parent directory).
 func isDotsOrSpaces(segment string) bool {
-	return strings.TrimFunc(segment, func(r rune) bool { return r == '.' || isSpace(r) }) == ""
+	return strings.Trim(segment, " .") == ""
 }
 
 // Matches Python's str.isspace (used by adk-python's .strip() checks), which
