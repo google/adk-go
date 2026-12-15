@@ -15,13 +15,19 @@
 package adka2a
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aevent"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
 )
 
 func TestPartsTwoWayConversion(t *testing.T) {
@@ -255,6 +261,107 @@ func TestPartsNonObjectDataPartRoundTrip(t *testing.T) {
 			}
 			if diff := cmp.Diff([]*a2a.Part{a2aPart}, got); diff != "" {
 				t.Fatalf("ToA2AParts() wrong result (+got,-want)\ndiff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestPartsEmptyArraySurvivesTaskUpdate(t *testing.T) {
+	testCases := []struct {
+		name string
+		data any
+		want string
+	}{
+		{name: "top-level", data: []any{}, want: "[]"},
+		{name: "nested in object", data: map[string]any{"items": []any{}}, want: `{"items":[]}`},
+		{name: "nested in array", data: []any{[]any{}}, want: "[[]]"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			gen, err := ToGenAIPart(a2a.NewDataPart(tc.data))
+			if err != nil {
+				t.Fatalf("ToGenAIPart() error = %v", err)
+			}
+			back, err := ToA2APart(gen, nil)
+			if err != nil {
+				t.Fatalf("ToA2APart() error = %v", err)
+			}
+
+			task := &a2a.Task{ID: "task", ContextID: "context"}
+			update := a2a.NewArtifactUpdateEvent(task, "artifact", back)
+			update.Append = false
+			shallow, err := a2aevent.ApplyShallowUpdate(task, update)
+			if err != nil {
+				t.Fatalf("ApplyShallowUpdate() error = %v", err)
+			}
+			deep, err := a2aevent.ApplyUpdate(task, update)
+			if err != nil {
+				t.Fatalf("ApplyUpdate() error = %v", err)
+			}
+
+			parts := []struct {
+				name string
+				part *a2a.Part
+			}{
+				{name: "converter", part: back},
+				{name: "shallow", part: shallow.Artifacts[0].Parts[0]},
+				{name: "deep", part: deep.Artifacts[0].Parts[0]},
+			}
+			for _, p := range parts {
+				t.Run(p.name, func(t *testing.T) {
+					encoded, err := json.Marshal(p.part.Data())
+					if err != nil {
+						t.Fatalf("json.Marshal() error = %v", err)
+					}
+					if string(encoded) != tc.want {
+						t.Errorf("data JSON = %s, want %s", encoded, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestPartsEmptyArraySurvivesServerResponse(t *testing.T) {
+	emptyPart, err := ToGenAIPart(a2a.NewDataPart([]any{}))
+	if err != nil {
+		t.Fatalf("ToGenAIPart() error = %v", err)
+	}
+
+	for _, mode := range []OutputMode{OutputArtifactPerRun, OutputArtifactPerEvent} {
+		t.Run(string(mode), func(t *testing.T) {
+			testAgent, err := newEventReplayAgent([]*session.Event{{LLMResponse: modelResponseFromParts(emptyPart)}}, nil)
+			if err != nil {
+				t.Fatalf("newEventReplayAgent() error = %v", err)
+			}
+			executor := NewExecutor(ExecutorConfig{
+				RunnerConfig: runner.Config{
+					AppName:        testAgent.Name(),
+					Agent:          testAgent,
+					SessionService: session.InMemoryService(),
+				},
+				OutputMode: mode,
+			})
+			handler := a2asrv.NewHandler(executor)
+			res, err := handler.SendMessage(t.Context(), &a2a.SendMessageRequest{
+				Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			})
+			if err != nil {
+				t.Fatalf("SendMessage() error = %v", err)
+			}
+			task, ok := res.(*a2a.Task)
+			if !ok {
+				t.Fatalf("SendMessage() result = %T, want *a2a.Task", res)
+			}
+			if len(task.Artifacts) == 0 || len(task.Artifacts[0].Parts) == 0 {
+				t.Fatalf("task has no artifact parts: %+v", task)
+			}
+			encoded, err := json.Marshal(task.Artifacts[0].Parts[0].Data())
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			if string(encoded) != "[]" {
+				t.Errorf("data JSON = %s, want []", encoded)
 			}
 		})
 	}

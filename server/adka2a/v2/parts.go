@@ -17,6 +17,7 @@ package adka2a
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -42,6 +43,43 @@ const (
 	a2aDataPartTypeCodeExecResult     = "code_execution_result"
 	a2aDataPartTypeCodeExecutableCode = "executable_code"
 )
+
+// emptyJSONArray stands in for an empty JSON array parsed into an interface.
+// a2a-go deep-copies tasks with gob, which decodes an empty []any as a nil
+// slice and serializes it as JSON null. This value survives gob and marshals
+// back to [].
+type emptyJSONArray struct{}
+
+func (emptyJSONArray) MarshalJSON() ([]byte, error) {
+	return []byte("[]"), nil
+}
+
+func init() {
+	gob.Register(emptyJSONArray{})
+}
+
+// preserveEmptyArrays replaces empty arrays in a decoded JSON value with
+// emptyJSONArray, including arrays nested in objects and other arrays.
+func preserveEmptyArrays(value any) any {
+	switch v := value.(type) {
+	case []any:
+		if len(v) == 0 {
+			return emptyJSONArray{}
+		}
+		for i := range v {
+			v[i] = preserveEmptyArrays(v[i])
+		}
+	case map[string]any:
+		for key := range v {
+			v[key] = preserveEmptyArrays(v[key])
+		}
+	}
+	return value
+}
+
+func newDataPart(data any) *a2a.Part {
+	return a2a.NewDataPart(preserveEmptyArrays(data))
+}
 
 // IsPartial takes metadata of an A2A object (eg. a2a.Part, a2a.Artifact) and returns true if
 // it was marked as partial based on the ADK partial flag set on the original ADK object.
@@ -101,7 +139,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]*a2a.Part, 
 			if err := json.Unmarshal(jsonBytes, &data); err != nil {
 				return nil, err
 			}
-			result[i] = a2a.NewDataPart(data)
+			result[i] = newDataPart(data)
 		} else if part.InlineData != nil || part.FileData != nil {
 			r, err := toA2AFilePart(part)
 			if err != nil {
@@ -160,7 +198,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 		if err != nil {
 			return nil, err
 		}
-		r := a2a.NewDataPart(data)
+		r := newDataPart(data)
 		r.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeCodeExecResult)
 		return r, nil
 	}
@@ -170,7 +208,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 		if err != nil {
 			return nil, err
 		}
-		r := a2a.NewDataPart(data)
+		r := newDataPart(data)
 		r.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionResponse)
 		return r, nil
 	}
@@ -180,7 +218,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 		if err != nil {
 			return nil, err
 		}
-		r := a2a.NewDataPart(data)
+		r := newDataPart(data)
 		r.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeCodeExecutableCode)
 		return r, nil
 	}
@@ -190,7 +228,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 		if err != nil {
 			return nil, err
 		}
-		r := a2a.NewDataPart(data)
+		r := newDataPart(data)
 		r.SetMeta(a2aDataPartMetaTypeKey, a2aDataPartTypeFunctionCall)
 		r.SetMeta(a2aDataPartMetaLongRunningKey, slices.Contains(longRunningToolIDs, part.FunctionCall.ID))
 		return r, nil
@@ -200,7 +238,7 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 	if err != nil {
 		return nil, err
 	}
-	return a2a.NewDataPart(mapStruct), nil
+	return newDataPart(mapStruct), nil
 }
 
 // convertMessage converts a caller's message, with the converter if one is
