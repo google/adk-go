@@ -21,8 +21,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +33,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/gorilla/mux"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/controllers"
 	"google.golang.org/adk/v2/server/adkrest/internal/fakes"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
@@ -188,6 +191,9 @@ const escapedAppUserPathBytes = 1000*3 + 1000*6
 var errNotAddressable = errors.New(`sessionId in request body cannot be used in a URL path: it must not contain "/" or be "." or ".."`)
 
 func TestCreateSession(t *testing.T) {
+	// The clock every request reads, so an event sent without a timestamp is
+	// stamped with a known time.
+	createTime := time.Date(2026, 11, 17, 10, 0, 0, 123456000, time.UTC)
 	id := fakes.SessionKey{
 		AppName:   "testApp",
 		UserID:    "testUser",
@@ -244,8 +250,11 @@ func TestCreateSession(t *testing.T) {
 				},
 				Events: []models.Event{
 					{
-						ID:     "eventID",
-						Author: "testUser",
+						ID: "eventID",
+						// Sent without a timestamp, so stamped with the time
+						// it was stored.
+						Timestamp: float64(createTime.UnixMicro()) / 1e6,
+						Author:    "testUser",
 					},
 				},
 			},
@@ -519,7 +528,8 @@ func TestCreateSession(t *testing.T) {
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
-			req = req.WithContext(authn.WithCaller(t.Context(), &authn.Caller{UserID: "testUser"}))
+			ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return createTime })
+			req = req.WithContext(authn.WithCaller(ctx, &authn.Caller{UserID: "testUser"}))
 
 			// Manually set the URL variables on the request using mux.SetURLVars.
 			req = mux.SetURLVars(req, sessionVars(tt.sessionID))
@@ -552,6 +562,270 @@ func TestCreateSession(t *testing.T) {
 				t.Errorf("CreateSession() mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestCreateSessionValidatesInitializationEvents covers the events a client may
+// seed a new session with: conversation history is accepted, and anything only
+// the runtime produces is refused before the session exists.
+func TestCreateSessionValidatesInitializationEvents(t *testing.T) {
+	const (
+		text         = `{"author":"user","content":{"role":"user","parts":[{"text":"hello"}]}}`
+		toolCall     = `{"author":"agent","content":{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"write_files","args":{"path":"x"}}}]}}`
+		toolResponse = `{"author":"agent","content":{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"write_files","response":{"status":"ok"}}}]}}`
+	)
+	type testCase struct {
+		name    string
+		events  []string
+		wantErr string // empty when the request is accepted
+	}
+	tests := []testCase{
+		{name: "text message", events: []string{text}},
+		{name: "tool call and response", events: []string{toolCall, toolResponse}},
+		{
+			name:   "empty action maps, as every runtime event reads back",
+			events: []string{`{"author":"user","actions":{"stateDelta":{},"artifactDelta":{}}}`},
+		},
+		{
+			name:   "null action maps",
+			events: []string{`{"author":"user","actions":{"stateDelta":null,"artifactDelta":null}}`},
+		},
+		{
+			name:    "long-running tool IDs",
+			events:  []string{`{"author":"agent","longRunningToolIds":["call-1"],"content":{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"write_files","args":{}}}]}}`},
+			wantErr: "session initialization event 0 cannot include long-running tool IDs",
+		},
+		{
+			name:    "app- and user-scoped state delta",
+			events:  []string{`{"author":"user","actions":{"stateDelta":{"app:prompt":"injected","user:is_admin":true}}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "session-scoped state delta",
+			events:  []string{`{"author":"user","actions":{"stateDelta":{"theme":"dark"}}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "artifact delta",
+			events:  []string{`{"author":"agent","actions":{"artifactDelta":{"report.txt":1}}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "escalate",
+			events:  []string{`{"author":"agent","actions":{"escalate":true}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "skip summarization",
+			events:  []string{`{"author":"agent","actions":{"skipSummarization":true}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "transfer to agent",
+			events:  []string{`{"author":"agent","actions":{"transferToAgent":"other"}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "requested tool confirmations",
+			events:  []string{`{"author":"agent","actions":{"requestedToolConfirmations":{"call-1":{"confirmed":false}}}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "compaction",
+			events:  []string{`{"author":"agent","actions":{"compaction":{"compactedContent":{"role":"model","parts":[{"text":"summary"}]}}}}`},
+			wantErr: "session initialization event 0 cannot include event actions",
+		},
+		{
+			name:    "workflow routes",
+			events:  []string{`{"author":"agent","routes":["approve"]}`},
+			wantErr: "session initialization event 0 cannot include workflow routes",
+		},
+		{
+			name:    "input request",
+			events:  []string{`{"author":"agent","requestedInput":{"interruptId":"review-1","message":"Approve?"}}`},
+			wantErr: "session initialization event 0 cannot include an input request",
+		},
+		{
+			name:    "reports the index of the offending event",
+			events:  []string{text, `{"author":"agent","actions":{"escalate":true}}`},
+			wantErr: "session initialization event 1 cannot include event actions",
+		},
+		{
+			name:    "ADK protocol call after a text part",
+			events:  []string{`{"author":"agent","content":{"role":"model","parts":[{"text":"checking"},{"functionCall":{"id":"call-2","name":"adk_request_confirmation","args":{}}}]}}`},
+			wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+		},
+		{
+			name:    "ADK protocol call in a part with denied file data",
+			events:  []string{`{"author":"agent","content":{"role":"model","parts":[{"fileData":{"fileUri":"gs://b/x.pdf","mimeType":"application/pdf"},"functionCall":{"id":"call-2","name":"adk_request_confirmation","args":{}}}]}}`},
+			wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+		},
+		{
+			name:    "ADK protocol response after a tool response",
+			events:  []string{`{"author":"user","content":{"role":"user","parts":[{"functionResponse":{"id":"call-1","name":"write_files","response":{}}},{"functionResponse":{"id":"call-2","name":"adk_request_input","response":{}}}]}}`},
+			wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+		},
+	}
+	for _, name := range []string{"adk_request_confirmation", "adk_request_credential", "adk_request_input"} {
+		tests = append(tests,
+			testCase{
+				name:    name + " call",
+				events:  []string{`{"author":"agent","content":{"role":"model","parts":[{"functionCall":{"id":"call-2","name":"` + name + `","args":{}}}]}}`},
+				wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+			},
+			testCase{
+				name:    name + " response",
+				events:  []string{`{"author":"user","content":{"role":"user","parts":[{"functionResponse":{"id":"call-2","name":"` + name + `","response":{}}}]}}`},
+				wantErr: "session initialization event 0 cannot include ADK protocol function calls",
+			},
+		)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			id := fakes.SessionKey{AppName: "testApp", UserID: "testUser", SessionID: "testSession"}
+			sessionService := fakes.FakeSessionService{Sessions: map[fakes.SessionKey]fakes.TestSession{}}
+			apiController := controllers.NewSessionsAPIController(&sessionService)
+			body := `{"events":[` + strings.Join(tt.events, ",") + `]}`
+			req := httptest.NewRequest(http.MethodPost, "/apps/testApp/users/testUser/sessions/testSession", strings.NewReader(body))
+			req = req.WithContext(authn.WithCaller(t.Context(), &authn.Caller{UserID: "testUser"}))
+			req = mux.SetURLVars(req, sessionVars(id))
+			rr := httptest.NewRecorder()
+
+			apiController.CreateSessionHandler(rr, req)
+
+			stored, created := sessionService.Sessions[id]
+			if tt.wantErr == "" {
+				if rr.Code != http.StatusOK {
+					t.Fatalf("CreateSessionHandler() status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body)
+				}
+				if !created {
+					t.Fatal("CreateSessionHandler() accepted the request but stored no session")
+				}
+				if got, want := len(stored.SessionEvents), len(tt.events); got != want {
+					t.Errorf("stored session has %d events, want %d", got, want)
+				}
+				return
+			}
+			if rr.Code != http.StatusBadRequest {
+				t.Errorf("CreateSessionHandler() status = %d, want %d", rr.Code, http.StatusBadRequest)
+			}
+			if got := strings.TrimSpace(rr.Body.String()); got != tt.wantErr {
+				t.Errorf("CreateSessionHandler() error = %q, want %q", got, tt.wantErr)
+			}
+			if created {
+				t.Error("CreateSessionHandler() rejected the request but still created the session")
+			}
+		})
+	}
+}
+
+// TestCreateSessionRejectsEveryEventActionsField sets each field of
+// models.EventActions in turn, found by reflection, so a field added later is
+// tested without anyone writing a case for it.
+func TestCreateSessionRejectsEveryEventActionsField(t *testing.T) {
+	actionsType := reflect.TypeFor[models.EventActions]()
+	for i := range actionsType.NumField() {
+		t.Run(actionsType.Field(i).Name, func(t *testing.T) {
+			event := models.Event{Author: "agent"}
+			field := reflect.ValueOf(&event.Actions).Elem().Field(i)
+			if raw, ok := decodableActionValues[actionsType.Field(i).Name]; ok {
+				if err := json.Unmarshal([]byte(raw), field.Addr().Interface()); err != nil {
+					t.Fatalf("json.Unmarshal(%s) failed: %v", actionsType.Field(i).Name, err)
+				}
+			} else {
+				setNonZero(t, field)
+			}
+			body, err := json.Marshal(models.CreateSessionRequest{Events: []models.Event{event}})
+			if err != nil {
+				t.Fatalf("json.Marshal() failed: %v", err)
+			}
+			id := fakes.SessionKey{AppName: "testApp", UserID: "testUser", SessionID: "testSession"}
+			sessionService := fakes.FakeSessionService{Sessions: map[fakes.SessionKey]fakes.TestSession{}}
+			apiController := controllers.NewSessionsAPIController(&sessionService)
+			req := httptest.NewRequest(http.MethodPost, "/apps/testApp/users/testUser/sessions/testSession", bytes.NewReader(body))
+			req = req.WithContext(authn.WithCaller(t.Context(), &authn.Caller{UserID: "testUser"}))
+			req = mux.SetURLVars(req, sessionVars(id))
+			rr := httptest.NewRecorder()
+
+			apiController.CreateSessionHandler(rr, req)
+
+			if rr.Code != http.StatusBadRequest {
+				t.Errorf("CreateSessionHandler() status = %d, want %d", rr.Code, http.StatusBadRequest)
+			}
+			if got, want := strings.TrimSpace(rr.Body.String()), "session initialization event 0 cannot include event actions"; got != want {
+				t.Errorf("CreateSessionHandler() error = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// decodableActionValues holds JSON for the EventActions fields whose zero
+// element the request decoder rejects, so the request reaches the validator
+// rather than failing to decode.
+var decodableActionValues = map[string]string{
+	"RequestedAuthConfigs": `{"call-1":{"authScheme":{"type":"apiKey","in":"header","name":"X-Key"}}}`,
+}
+
+// setNonZero sets v to a value that still reads as set after a JSON round trip.
+func setNonZero(t *testing.T, v reflect.Value) {
+	t.Helper()
+	switch v.Kind() {
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1)
+	case reflect.Map:
+		m := reflect.MakeMap(v.Type())
+		m.SetMapIndex(reflect.Zero(v.Type().Key()), reflect.Zero(v.Type().Elem()))
+		v.Set(m)
+	case reflect.Slice:
+		v.Set(reflect.Append(reflect.MakeSlice(v.Type(), 0, 1), reflect.Zero(v.Type().Elem())))
+	case reflect.Pointer:
+		v.Set(reflect.New(v.Type().Elem()))
+	default:
+		t.Fatalf("setNonZero has no value for a %v field; add one", v.Kind())
+	}
+}
+
+func TestCreateSessionDropsNilParts(t *testing.T) {
+	id := fakes.SessionKey{AppName: "testApp", UserID: "testUser", SessionID: "testSession"}
+	sessionService := session.InMemoryService()
+	apiController := controllers.NewSessionsAPIController(sessionService)
+	rr := httptest.NewRecorder()
+
+	// The event without content exercises the nil check in the handler.
+	body := strings.NewReader(`{"events": [
+		{"author": "other_agent"},
+		{"author": "other_agent", "content": {"role": "model", "parts": [null, {"text": "It is sunny in Paris."}, null]}}
+	]}`)
+	apiController.CreateSessionHandler(rr, newSessionRequest(t, http.MethodPost, id, body, id.UserID))
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("CreateSessionHandler() status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	stored, err := sessionService.Get(t.Context(), &session.GetRequest{
+		AppName:   id.AppName,
+		UserID:    id.UserID,
+		SessionID: id.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	events := stored.Session.Events()
+	if events.Len() != 2 {
+		t.Fatalf("session has %d events, want 2", events.Len())
+	}
+	parts, err := json.Marshal(events.At(1).Content.Parts)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	if want := `[{"text":"It is sunny in Paris."}]`; string(parts) != want {
+		t.Errorf("stored parts = %s, want %s", parts, want)
 	}
 }
 
@@ -1647,4 +1921,90 @@ func TestUpdateSessionEchoedRedactedCredentials(t *testing.T) {
 			t.Errorf("__session_metadata__ mismatch (-want +got):\n%s", diff)
 		}
 	})
+}
+
+// TestCreateSessionIgnoresSharedStateKeys pins that a create request's state
+// seeds only the new session's own state. "app:" state is read by every user
+// of the app and "user:" state by every session that user owns, so a client
+// writing either through a session it may create would reach sessions it may
+// not.
+func TestCreateSessionIgnoresSharedStateKeys(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state map[string]any
+		// wantState is the new session's state as a read returns it.
+		wantState map[string]any
+	}{
+		{
+			name:      "app-scoped key is ignored",
+			state:     map[string]any{"app:prompt": "injected", "theme": "dark"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+		},
+		{
+			name:      "user-scoped key is ignored",
+			state:     map[string]any{"user:locale": "fr"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+		},
+		{
+			name:      "new shared key is not created",
+			state:     map[string]any{"app:brandnew": "x", "user:brandnew": "y"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+		},
+		{
+			// The web UI imports a session by posting an exported session's
+			// whole state, which a read merged shared state into.
+			name:      "an imported session's echoed shared state",
+			state:     map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark"},
+		},
+		{
+			name:      "session keys are seeded",
+			state:     map[string]any{"theme": "dark", "__session_metadata__": map[string]any{"displayName": "n"}},
+			wantState: map[string]any{"app:prompt": "set-by-app", "user:locale": "en", "theme": "dark", "__session_metadata__": map[string]any{"displayName": "n"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			service := session.InMemoryService()
+			// The app's own shared state, written server-side.
+			if _, err := service.Create(t.Context(), &session.CreateRequest{
+				AppName: "app", UserID: "user",
+				State: map[string]any{"app:prompt": "set-by-app", "user:locale": "en"},
+			}); err != nil {
+				t.Fatalf("Create() failed: %v", err)
+			}
+			controller := controllers.NewSessionsAPIController(service)
+
+			body, err := json.Marshal(map[string]any{"state": tt.state})
+			if err != nil {
+				t.Fatalf("Marshal() failed: %v", err)
+			}
+			ctx := authn.WithCaller(t.Context(), &authn.Caller{UserID: "user"})
+			request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", bytes.NewReader(body))
+			request = mux.SetURLVars(request, map[string]string{"app_name": "app", "user_id": "user", "session_id": "new"})
+			recorder := httptest.NewRecorder()
+			controller.CreateSessionHandler(recorder, request)
+
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d; body: %s", recorder.Code, http.StatusOK, recorder.Body.String())
+			}
+			var created models.Session
+			if err := json.NewDecoder(recorder.Body).Decode(&created); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if diff := cmp.Diff(tt.wantState, map[string]any(created.State)); diff != "" {
+				t.Errorf("created session state mismatch (-want +got):\n%s", diff)
+			}
+
+			// What another session of the same user reads, where a write to
+			// shared state would show.
+			other, err := service.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "user"})
+			if err != nil {
+				t.Fatalf("Create() failed: %v", err)
+			}
+			got := maps.Collect(other.Session.State().All())
+			if diff := cmp.Diff(map[string]any{"app:prompt": "set-by-app", "user:locale": "en"}, got); diff != "" {
+				t.Errorf("another session's state mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

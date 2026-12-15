@@ -22,6 +22,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -33,8 +34,17 @@ const (
 
 	// CacheCreationInputTokensMetadataKey is the key in [model.LLMResponse.CustomMetadata]
 	// holding the int64 count of prompt-cache creation tokens when > 0.
-	CacheCreationInputTokensMetadataKey = "anthropic_cache_creation_input_tokens"
+	CacheCreationInputTokensMetadataKey = modelmetadata.AnthropicCacheCreationInputTokens
 )
+
+// contentBlockTypeMetadataKey is the key in [genai.Part.PartMetadata] recording
+// the Anthropic content block type a thought part was converted from. A
+// `thinking` block with empty text and a `redacted_thinking` block otherwise
+// produce identical parts — Thought set, no text, only a signature — so the
+// request conversion reads this key to replay the part as the block type it
+// came from. Parts without the key, built by callers or stored before it was
+// recorded, keep the historical replay as `redacted_thinking`.
+const contentBlockTypeMetadataKey = "anthropic_content_block_type"
 
 func convertMessageToLLMResponse(msg *anthropic.Message, unwrapOutput bool) (*model.LLMResponse, error) {
 	if msg == nil {
@@ -61,6 +71,7 @@ func convertMessageToLLMResponse(msg *anthropic.Message, unwrapOutput bool) (*mo
 	}
 
 	finishReason, rawStopReason := mapStopReason(msg.StopReason)
+	errorCode, errorMessage := emptyResponseError(msg.StopReason, finishReason, parts)
 	usageMeta, cacheCreationTokens := extractUsageMetadata(msg.Usage)
 
 	var customMeta map[string]any
@@ -82,11 +93,36 @@ func convertMessageToLLMResponse(msg *anthropic.Message, unwrapOutput bool) (*mo
 		},
 		UsageMetadata:  usageMeta,
 		FinishReason:   finishReason,
-		ModelVersion:   string(msg.Model),
+		ErrorCode:      errorCode,
+		ErrorMessage:   errorMessage,
+		ModelVersion:   msg.Model,
 		Partial:        false,
 		TurnComplete:   true,
 		CustomMetadata: customMeta,
 	}, nil
+}
+
+// emptyResponseError returns the ErrorCode and ErrorMessage for a turn that
+// stopped for a reason other than [genai.FinishReasonStop] without producing
+// anything to act on, such as a refusal or a turn cut off by max_tokens before
+// any output. Only non-thought text and function calls count as content, so a
+// turn holding nothing but thinking is reported too. It returns empty strings
+// when the turn has content or no stop reason, and for a stop reason that maps
+// to [genai.FinishReasonStop].
+//
+// This matches adk-python's _empty_response_error in models/anthropic_llm.py,
+// and model/gemini, which reports a candidate with no parts and a non-STOP
+// finish reason the same way.
+func emptyResponseError(stopReason anthropic.StopReason, finishReason genai.FinishReason, parts []*genai.Part) (code, message string) {
+	if stopReason == "" || finishReason == genai.FinishReasonStop {
+		return "", ""
+	}
+	for _, p := range parts {
+		if !p.Thought && (p.Text != "" || p.FunctionCall != nil) {
+			return "", ""
+		}
+	}
+	return string(finishReason), fmt.Sprintf("Claude stopped with %s (stop_reason %q) and no content", finishReason, stopReason)
 }
 
 func convertContentBlock(block *anthropic.ContentBlockUnion, unwrapOutput bool) (*genai.Part, bool, error) {
@@ -98,6 +134,12 @@ func convertContentBlock(block *anthropic.ContentBlockUnion, unwrapOutput bool) 
 		}
 		if block.Signature != "" {
 			part.ThoughtSignature = []byte(block.Signature)
+		}
+		if block.Thinking == "" && block.Signature != "" {
+			// With no text, this part is indistinguishable from one converted
+			// from a redacted_thinking block; record where it came from so
+			// the request conversion replays it as a thinking block.
+			part.PartMetadata = map[string]any{contentBlockTypeMetadataKey: block.Type}
 		}
 		return part, true, nil
 

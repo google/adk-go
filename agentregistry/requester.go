@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"google.golang.org/adk/v2/internal/version"
 )
 
 // requester performs registry API GET requests: base-URL selection,
@@ -51,7 +53,13 @@ func (e *APIError) Error() string {
 }
 
 // restRequester is the default requester: it issues authenticated GETs to the
-// third-party (public) Agent Registry REST endpoint.
+// third-party (public) Agent Registry REST endpoint. Get puts the ADK client
+// labels in each request's user-agent and x-goog-api-client headers (see
+// [version.WithTrackingHeaders]). The HTTP client's own Transport runs after
+// that. A user-agent or x-goog-api-client a caller-supplied Config.HTTPClient
+// sets with Header.Set replaces the labels in that header, and a User-Agent it
+// adds with Header.Add is not sent, because net/http sends only the first
+// user-agent value.
 type restRequester struct {
 	httpClient  *http.Client
 	baseURL     string
@@ -80,6 +88,10 @@ func (r *restRequester) Get(ctx context.Context, resourcePath string, params url
 	if r.userProject != "" {
 		req.Header.Set("x-goog-user-project", r.userProject)
 	}
+	// Labels the request as ADK traffic, as adk-python's merge_tracking_headers
+	// does in _make_request. Done here rather than in a transport so a
+	// caller-supplied Config.HTTPClient is labeled without being copied.
+	req.Header = version.WithTrackingHeaders(req.Header, req.URL)
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
