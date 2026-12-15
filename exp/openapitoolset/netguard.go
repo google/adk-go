@@ -22,27 +22,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"syscall"
-	"time"
 
 	"google.golang.org/adk/v2/internal/version"
 )
-
-// Timeouts for the default HTTP client. The connect timeout is short so an
-// unreachable host fails fast; the overall timeout is generous so a slow but
-// legitimate API still completes, matching adk-python's read/write budget.
-const (
-	connectTimeout = 10 * time.Second
-	requestTimeout = 600 * time.Second
-)
-
-// errBlockedHost is returned by the dial guard when a request targets a
-// non-global address. It carries the host so the error names what was blocked.
-type errBlockedHost struct {
-	host string
-}
-
-func (e *errBlockedHost) Error() string { return "Blocked host: " + e.host }
 
 // userAgent is the User-Agent a tool sends, naming ADK, its version and the
 // tool, as adk-python's RestApiTool does.
@@ -56,36 +38,11 @@ func userAgent(toolName string) string {
 // redirect would carry credential headers (an API key header,
 // AdditionalHeaders, HeaderProvider headers) to another origin, and its target
 // would not pass the URL checks. The copy shares c's transport, so connection
-// reuse and the dial-time guard are unchanged, and c itself is not modified.
+// reuse is unchanged, and c itself is not modified.
 func withoutRedirects(c *http.Client) *http.Client {
 	cc := *c
 	cc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &cc
-}
-
-// defaultHTTPClient returns the client used when the caller supplies none. When
-// blockPrivate is set, its dialer refuses any connection to a non-global IP, so
-// the check runs against the address actually dialed and also covers a hostname
-// that resolves to a private address (DNS rebinding included).
-func defaultHTTPClient(blockPrivate bool) *http.Client {
-	if !blockPrivate {
-		return &http.Client{Timeout: requestTimeout}
-	}
-	dialer := &net.Dialer{Timeout: connectTimeout}
-	dialer.Control = func(_, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			host = address
-		}
-		if ip := net.ParseIP(host); ip != nil && !isGlobalUnicast(ip) {
-			return &errBlockedHost{host: host}
-		}
-		return nil
-	}
-	return &http.Client{
-		Timeout:   requestTimeout,
-		Transport: &http.Transport{DialContext: dialer.DialContext},
-	}
 }
 
 // isGlobalUnicast reports whether ip is a globally routable unicast address,
@@ -123,9 +80,9 @@ var blockedHostnameSuffixes = []string{".localhost", ".local", ".internal", ".me
 // checkURL applies the lexical SSRF checks that do not need DNS: the scheme
 // must be http or https, a hostname must be present, and the hostname must not
 // name the local machine or internal infrastructure. It is the part of
-// adk-python's _validate_url that holds whoever resolves DNS, so it runs even
-// with a caller-supplied client that the dial guard cannot reach. It returns an
-// *inputValidationError so the message reaches the model.
+// adk-python's _validate_url that holds whoever resolves DNS, so it applies
+// whatever client the caller supplies. It returns an *inputValidationError so
+// the message reaches the model.
 func checkURL(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -161,13 +118,10 @@ func isBlockedHostname(host string) bool {
 }
 
 // requestErrorMessage turns a transport error into a message for the model
-// without leaking the full request URL. A timeout and a blocked host are named;
-// any other error is reduced to its cause, which carries the dialed address but
-// not the URL's query.
+// without leaking the full request URL. A timeout is named; any other error
+// is reduced to its cause, which carries the dialed address but not the URL's
+// query.
 func requestErrorMessage(err error) string {
-	if blocked, ok := errors.AsType[*errBlockedHost](err); ok {
-		return blocked.Error()
-	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return "Request timed out."

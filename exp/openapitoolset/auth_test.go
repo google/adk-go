@@ -241,6 +241,7 @@ func authServerTool(t *testing.T, scheme *toolauth.Scheme, cred *toolauth.Creden
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient:                http.DefaultClient,
 		Name:                      "test_tool",
 		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
 		AllowPrivateNetworkAccess: true,
@@ -311,7 +312,7 @@ func TestRunAppliesBasic(t *testing.T) {
 func TestToolsetAppliesConfigAuthToAllTools(t *testing.T) {
 	scheme := apiKeyScheme("header", "X-API-Key")
 	cred := &toolauth.Credential{AuthType: toolauth.CredentialTypeAPIKey, APIKey: "k"}
-	ts, err := New(Config{Spec: loadFixture(t), AuthScheme: scheme, AuthCredential: cred})
+	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), AuthScheme: scheme, AuthCredential: cred})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,6 +344,7 @@ func TestRunNoAuthWhenSchemeNil(t *testing.T) {
 
 func TestRunNeedsInteractiveAuthErrors(t *testing.T) {
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient:     http.DefaultClient,
 		Name:           "test_tool",
 		Endpoint:       Endpoint{BaseURL: "https://example.com", Path: "/api", Method: "get"},
 		AuthScheme:     &toolauth.Scheme{Type: toolauth.SchemeTypeOAuth2},

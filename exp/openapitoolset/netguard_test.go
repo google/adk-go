@@ -15,7 +15,6 @@
 package openapitoolset
 
 import (
-	"context"
 	"io"
 	"net"
 	"net/http"
@@ -44,8 +43,9 @@ func TestBlocksPrivateNetworksLexical(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tool, err := NewRESTAPITool(RESTAPIToolConfig{
-				Name:     "test_tool",
-				Endpoint: Endpoint{BaseURL: tc.baseURL, Path: "/api", Method: "get"},
+				HTTPClient: http.DefaultClient,
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: tc.baseURL, Path: "/api", Method: "get"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -56,36 +56,6 @@ func TestBlocksPrivateNetworksLexical(t *testing.T) {
 				t.Errorf("error = %q, want it to contain %q", errMsg, tc.want)
 			}
 		})
-	}
-}
-
-func TestBlocksPrivateNetworksDialGuard(t *testing.T) {
-	// A hostname that resolves to a loopback address is blocked at dial time,
-	// even though the lexical check passes it. The default guarded client's
-	// dialer sees the resolved IP.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{}`)
-	}))
-	t.Cleanup(srv.Close)
-	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// "localtest.me" resolves to 127.0.0.1 but is not a lexically blocked name.
-	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_tool",
-		Endpoint: Endpoint{BaseURL: "http://localtest.me:" + port, Path: "/api", Method: "get"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := tool.run(context.Background(), map[string]any{}, nil)
-	if err != nil {
-		t.Fatalf("run: %v", err)
-	}
-	errMsg, _ := res["error"].(string)
-	if !strings.Contains(errMsg, "Blocked host") {
-		t.Skipf("dial guard not exercised (DNS for localtest.me unavailable): %v", res)
 	}
 }
 
@@ -104,6 +74,7 @@ func TestPrivateNetworkAccess(t *testing.T) {
 		"paths": {"/api": {"get": {"operationId": "get_api", "responses": {"200": {"description": "ok"}}}}}}`)
 	for _, allow := range []bool{false, true} {
 		restTool, err := NewRESTAPITool(RESTAPIToolConfig{
+			HTTPClient:                http.DefaultClient,
 			Name:                      "test_tool",
 			Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
 			AllowPrivateNetworkAccess: allow,
@@ -111,7 +82,7 @@ func TestPrivateNetworkAccess(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ts, err := New(Config{Spec: spec, AllowPrivateNetworkAccess: allow})
+		ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: spec, AllowPrivateNetworkAccess: allow})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -140,8 +111,9 @@ func TestPrivateNetworkAccess(t *testing.T) {
 
 func TestRedirectsNotFollowed(t *testing.T) {
 	// A 3xx is reported as an error status, and the redirect target, which
-	// would receive the API key header, is never contacted. This holds for the
-	// default client and for a supplied client that follows redirects.
+	// would receive the API key header, is never contacted. This holds for a
+	// client with the default redirect policy and for one that follows every
+	// redirect.
 	var targetHits atomic.Int32
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		targetHits.Add(1)
@@ -158,7 +130,7 @@ func TestRedirectsNotFollowed(t *testing.T) {
 		name   string
 		client *http.Client
 	}{
-		{"default client", nil},
+		{"default redirect policy", &http.Client{}},
 		{"client that follows redirects", following},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

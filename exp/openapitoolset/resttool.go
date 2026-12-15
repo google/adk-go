@@ -66,8 +66,7 @@ type RESTAPIToolConfig struct {
 	AuthScheme     *toolauth.Scheme
 	AuthCredential *toolauth.Credential
 
-	// HTTPClient sends the tool's request. When nil, a client with bounded
-	// timeouts is used. See [Config.HTTPClient].
+	// HTTPClient sends the tool's request. Required. See [Config.HTTPClient].
 	HTTPClient *http.Client
 	// HeaderProvider adds headers to each request. See [Config.HeaderProvider].
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
@@ -106,12 +105,15 @@ type RESTAPITool struct {
 	blockPrivate   bool
 }
 
-// NewRESTAPITool returns a tool for the operation in cfg. It fails when the
-// operation cannot be parsed, for example when a schema in it is the boolean
-// false.
+// NewRESTAPITool returns a tool for the operation in cfg. It fails when
+// cfg.Name or cfg.HTTPClient is not set, or when the operation cannot be
+// parsed, for example when a schema in it is the boolean false.
 func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	if cfg.Name == "" {
 		return nil, errors.New("openapitoolset: RESTAPIToolConfig.Name is required")
+	}
+	if cfg.HTTPClient == nil {
+		return nil, errors.New("openapitoolset: RESTAPIToolConfig.HTTPClient is required")
 	}
 	op := &openapi3.Operation{}
 	if cfg.Operation != nil {
@@ -288,11 +290,7 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 		req.Header.Set(k, v)
 	}
 
-	client := t.client
-	if client == nil {
-		client = defaultHTTPClient(t.blockPrivate)
-	}
-	resp, err := withoutRedirects(client).Do(req)
+	resp, err := withoutRedirects(t.client).Do(req)
 	if err != nil {
 		return t.errorResponse(requestErrorMessage(err)), nil
 	}

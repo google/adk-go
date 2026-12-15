@@ -31,7 +31,10 @@
 //
 // A toolset is made from the spec text and given to an agent:
 //
-//	tools, err := openapitoolset.New(openapitoolset.Config{Spec: specYAML})
+//	tools, err := openapitoolset.New(openapitoolset.Config{
+//		Spec:       specYAML,
+//		HTTPClient: &http.Client{Timeout: time.Minute},
+//	})
 //	if err != nil {
 //		return err
 //	}

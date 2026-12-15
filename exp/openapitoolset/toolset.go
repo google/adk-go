@@ -64,14 +64,13 @@ type Config struct {
 	// supported yet: calling such a tool returns an error.
 	AuthCredential *toolauth.Credential
 
-	// HTTPClient sends every tool's request. When nil, each tool uses a client
-	// with bounded timeouts (a short connect timeout and a generous overall
-	// one). Supply one to set a proxy, a custom TLS config, or any other
-	// transport option. A supplied client is used as given, so the private
-	// network check then applies only the lexical scheme and hostname checks,
-	// not the dial-time IP guard; the client is responsible for its own egress policy. Redirects
-	// are never followed, whatever the client's CheckRedirect: a 3xx response
-	// is reported to the model as an error status.
+	// HTTPClient sends every tool's request. Required. It sets the timeouts,
+	// proxy, TLS config and any other transport option, and it is used as
+	// given, so the private network check applies only the lexical scheme and
+	// hostname checks; the client is responsible for its own egress policy,
+	// such as refusing to dial a hostname that resolves to a private address.
+	// Redirects are never followed, whatever the client's CheckRedirect: a 3xx
+	// response is reported to the model as an error status.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
@@ -83,10 +82,8 @@ type Config struct {
 	// link-local (including the cloud metadata endpoint) and "*.internal" /
 	// "*.local" targets. By default such requests are refused, as in
 	// adk-python (allow_private_network_access=False), as are non-HTTP
-	// schemes. With the default client the check runs against the
-	// address actually dialed, so it also covers a hostname that resolves to
-	// such an address; with a supplied HTTPClient only the lexical checks
-	// apply.
+	// schemes. The check is lexical: it looks at the URL's scheme and host,
+	// not at the address a hostname resolves to. See HTTPClient.
 	AllowPrivateNetworkAccess bool
 }
 
@@ -102,9 +99,10 @@ type Toolset struct {
 }
 
 // New parses the spec in cfg into one tool per operation, reading it with
-// kin-openapi's [openapi3.Loader]. It fails when the spec is not an OpenAPI
-// document in JSON or YAML, uses a reference to another document or one that
-// points at nothing, or has an operation that cannot be parsed.
+// kin-openapi's [openapi3.Loader]. It fails when cfg.HTTPClient is not set,
+// when the spec is not an OpenAPI document in JSON or YAML, uses a reference
+// to another document or one that points at nothing, or has an operation that
+// cannot be parsed.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,
@@ -124,6 +122,9 @@ type Toolset struct {
 //
 // The tools send their requests to the first server URL in the spec.
 func New(cfg Config) (*Toolset, error) {
+	if cfg.HTTPClient == nil {
+		return nil, errors.New("openapitoolset: Config.HTTPClient is required")
+	}
 	spec, err := cfg.loadSpec()
 	if err != nil {
 		return nil, err

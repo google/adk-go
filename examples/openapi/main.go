@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"time"
 
 	"google.golang.org/genai"
 
@@ -102,7 +103,10 @@ func main() {
 // stand-in, which is refused by default. The pet store tools authenticate
 // with apiKey.
 func newAgent(m model.LLM, baseURL, dogURL string, dogIsLocal bool, apiKey string) (agent.Agent, error) {
+	// One client serves every toolset, so they share its connections.
+	client := &http.Client{Timeout: time.Minute}
 	weather, err := openapitoolset.New(openapitoolset.Config{
+		HTTPClient:     client,
 		Spec:           withBaseURL(weatherSpec, baseURL),
 		ToolNamePrefix: "weather",
 		// The demo backend listens on loopback, which is refused by default.
@@ -112,6 +116,7 @@ func newAgent(m model.LLM, baseURL, dogURL string, dogIsLocal bool, apiKey strin
 		return nil, err
 	}
 	petstore, err := openapitoolset.New(openapitoolset.Config{
+		HTTPClient:                client,
 		Spec:                      withBaseURL(petstoreSpec, baseURL),
 		ToolNamePrefix:            "petstore",
 		AllowPrivateNetworkAccess: true,
@@ -124,6 +129,7 @@ func newAgent(m model.LLM, baseURL, dogURL string, dogIsLocal bool, apiKey strin
 		return nil, err
 	}
 	randomDog, err := openapitoolset.New(openapitoolset.Config{
+		HTTPClient:                client,
 		Spec:                      withBaseURL(randomDogSpec, dogURL),
 		ToolNamePrefix:            "randomdog",
 		AllowPrivateNetworkAccess: dogIsLocal,

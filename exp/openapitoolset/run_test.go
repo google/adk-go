@@ -47,6 +47,7 @@ func newServerTool(t *testing.T, handler http.HandlerFunc, operation map[string]
 		op = map[string]any{"operationId": "test_op", "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
 	}
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient:                http.DefaultClient,
 		Name:                      "test_tool",
 		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
 		AllowPrivateNetworkAccess: true,
@@ -110,6 +111,7 @@ func TestRunDotSegmentPathParamFailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient:                http.DefaultClient,
 		Name:                      "test_tool",
 		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/files/{name}", Method: "get"},
 		AllowPrivateNetworkAccess: true,
@@ -181,8 +183,9 @@ func TestRunTransportErrorHidesURL(t *testing.T) {
 
 func TestRunRequiresAuthErrors(t *testing.T) {
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_tool",
-		Endpoint: Endpoint{BaseURL: "https://example.com", Path: "/api", Method: "get"},
+		HTTPClient: http.DefaultClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: "https://example.com", Path: "/api", Method: "get"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -221,6 +224,7 @@ func TestRunSendsBodyAndQuery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient:                http.DefaultClient,
 		Name:                      "create_items",
 		Endpoint:                  Endpoint{BaseURL: srv.URL, Path: "/items", Method: "post"},
 		AllowPrivateNetworkAccess: true,

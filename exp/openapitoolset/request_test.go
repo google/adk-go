@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
@@ -258,8 +259,9 @@ func TestPrepareRequestArrayBodyWithConflict(t *testing.T) {
 	// A query param and an array body both named "array": the body is renamed
 	// array_0 by the parser and still sent as the JSON payload.
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_op",
-		Endpoint: sampleEndpoint,
+		HTTPClient: http.DefaultClient,
+		Name:       "test_op",
+		Endpoint:   sampleEndpoint,
 		Operation: map[string]any{
 			"operationId": "test_op",
 			"parameters":  []any{map[string]any{"name": "array", "in": "query", "schema": map[string]any{"type": "string"}}},
@@ -545,8 +547,9 @@ func TestPrepareRequestBaseURLHandling(t *testing.T) {
 func TestPrepareRequestMultipleMimeTypes(t *testing.T) {
 	// The first media type of the request body is used.
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		Name:     "test_op",
-		Endpoint: sampleEndpoint,
+		HTTPClient: http.DefaultClient,
+		Name:       "test_op",
+		Endpoint:   sampleEndpoint,
 		Operation: map[string]any{
 			"operationId": "test_op",
 			"requestBody": map[string]any{"content": map[string]any{
