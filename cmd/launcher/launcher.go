@@ -27,6 +27,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/authn"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/telemetry"
@@ -136,6 +137,17 @@ type Config struct {
 	// You can also use [authz.Strict] which will ensure that the calling user and the
 	// user from the payload are matching exactly
 	Authorizer authz.Authorizer
+
+	// FileURIPolicy decides which file URIs callers send to the REST API (in
+	// messages and in the events of a new session) and to the Agent Engine
+	// server reach the model. A model backend fetches a file URI with the
+	// agent's own credentials, so a URI the caller chose could otherwise have
+	// the model read anything the agent can read. When nil, every file URI is
+	// denied, unless the ADK_ALLOW_ALL_FILE_URIS environment variable is
+	// "1" or "true". That variable also opens A2A when its policy is nil. See
+	// [fileuri.Policy]. A2A has its own policy, set with the a2a
+	// sublauncher's -a2a_file_uri_prefixes flag.
+	FileURIPolicy *fileuri.Policy
 
 	// Compaction enables context compaction for the sessions the
 	// runners created here drive, replacing older events with summaries. Nil,
