@@ -25,6 +25,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -1118,7 +1119,7 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 	return func(yield func(*session.Event, error) bool) {
 		f.toolsetAuth = nil
 		// apply request processor functions to the request in the configured order.
-		for _, processor := range f.RequestProcessors {
+		for i, processor := range f.RequestProcessors {
 			for ev, err := range processor(ctx, req, f) {
 				if err != nil {
 					yield(nil, err)
@@ -1133,9 +1134,11 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 					}
 				}
 			}
-			// A processor that ended the invocation, such as toolset
-			// authentication asking for a credential, stops the request here.
-			if ctx.Ended() {
+			// A processor that ended the invocation stops remaining request
+			// processors once both user-answer processors (authPreprocessor and
+			// RequestConfirmationRequestProcessor) have had a chance to act on
+			// the latest user message.
+			if ctx.Ended() && (i+1 >= len(f.RequestProcessors) || reflect.ValueOf(f.RequestProcessors[i+1]).Pointer() != reflect.ValueOf(RequestConfirmationRequestProcessor).Pointer()) {
 				return
 			}
 		}

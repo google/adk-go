@@ -19,6 +19,7 @@ import (
 	"iter"
 	"maps"
 	"slices"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -198,9 +199,10 @@ func storeCredentialAnswers(state session.State, requests map[string]*toolauth.T
 }
 
 // toolCallsToResume returns the IDs of the tool calls to run again: the ones
-// the answered requests name, and the ones that asked for a credential the
-// answers provided in the same tool response as a named call, since only the
-// first call per credential key was named.
+// the answered requests name (excluding toolset credential requests, whose IDs
+// start with toolsetAuthIDPrefix and correspond to no tool call), and the ones
+// that asked for a credential the answers provided in the same tool response
+// as a named call, since only the first call per credential key was named.
 //
 // A call is resumed only while its latest record still asks: this agent's
 // latest response for it lists a credential request, or, with no such response
@@ -212,6 +214,9 @@ func storeCredentialAnswers(state session.State, requests map[string]*toolauth.T
 func toolCallsToResume(events []*session.Event, agentName string, requests map[string]*toolauth.ToolArguments, authorized map[string]bool) map[string]bool {
 	named := map[string]bool{}
 	for _, req := range requests {
+		if strings.HasPrefix(req.FunctionCallID, toolsetAuthIDPrefix) {
+			continue
+		}
 		named[req.FunctionCallID] = true
 	}
 	resume := maps.Clone(named)
@@ -234,7 +239,7 @@ func toolCallsToResume(events []*session.Event, agentName string, requests map[s
 			continue
 		}
 		for id, cfg := range pending {
-			if authorized[cfg.CredentialKey] {
+			if !strings.HasPrefix(id, toolsetAuthIDPrefix) && authorized[cfg.CredentialKey] {
 				resume[id] = true
 			}
 		}
