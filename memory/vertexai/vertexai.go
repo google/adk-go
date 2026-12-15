@@ -36,7 +36,7 @@ type ServiceConfig struct {
 	vertexaiutil.AgentEngineData
 	// StateKeySessionLastUpdateTime controls the process of the generation of memories.
 	// If set to "", the whole session is used to generate the memories.
-	// If provided, the value is treated as a key for Session State. Retrieved value (time.Time is expected) is used to filter the events to the most recent ones.
+	// If provided, the value is treated as a key for Session State. Retrieved value (time.Time or an RFC3339 string) is used to filter the events to the most recent ones.
 	// Warning! The value for State under this key should be set as soon as possible (for instance, during the BeforeRunCallback)
 	StateKeySessionLastUpdateTime string
 	WaitForCompletion             bool
@@ -91,7 +91,8 @@ func (v *vertexAIService) AddSessionToMemory(ctx context.Context, s session.Sess
 		// Session backends using JSON/structpb persistence reload time.Time values as RFC3339 strings.
 		parsed, err := time.Parse(time.RFC3339Nano, val)
 		if err != nil {
-			return fmt.Errorf("invalid timestamp string for %q: %w", v.stateKeySessionLastUpdateTime, err)
+			// time.Parse returns a *time.ParseError containing the input string, so return a constant diagnostic without wrapping it.
+			return fmt.Errorf("invalid last-update timestamp: expected RFC3339 string")
 		}
 		tm = parsed
 	default:

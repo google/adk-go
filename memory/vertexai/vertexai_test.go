@@ -17,6 +17,7 @@ package vertexai
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,6 +196,18 @@ func TestNilGuards(t *testing.T) {
 			t.Fatalf("SearchMemory() = %+v, want 1 memory with 'valid fact'", got.Memories)
 		}
 	})
+
+	t.Run("SearchMemory nil response returns empty memories", func(t *testing.T) {
+		t.Parallel()
+		svc := newTestMemoryService(t, &fakeMemoryBank{response: nil}, "")
+		got, err := svc.SearchMemory(t.Context(), &memory.SearchRequest{AppName: "app", UserID: "user", Query: "q"})
+		if err != nil {
+			t.Fatalf("SearchMemory() error = %v", err)
+		}
+		if len(got.Memories) != 0 {
+			t.Fatalf("SearchMemory() = %+v, want empty memories", got.Memories)
+		}
+	})
 }
 
 func TestAddSessionToMemory_LastUpdateTimeTypes(t *testing.T) {
@@ -217,6 +230,16 @@ func TestAddSessionToMemory_LastUpdateTimeTypes(t *testing.T) {
 		{
 			name:      "RFC3339Nano string from persisted session state",
 			val:       wantTime.Format(time.RFC3339Nano),
+			wantStart: wantTime,
+		},
+		{
+			name:      "whole-second RFC3339 string",
+			val:       "2026-03-04T05:06:07Z",
+			wantStart: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC),
+		},
+		{
+			name:      "RFC3339Nano string with numeric offset",
+			val:       "2026-03-04T10:36:07.123456789+05:30",
 			wantStart: wantTime,
 		},
 		{
@@ -259,6 +282,40 @@ func TestAddSessionToMemory_LastUpdateTimeTypes(t *testing.T) {
 			gotStart := bank.lastGenReq.GetVertexSessionSource().GetStartTime().AsTime()
 			if !gotStart.Equal(tc.wantStart) {
 				t.Errorf("StartTime = %v, want %v", gotStart, tc.wantStart)
+			}
+		})
+	}
+}
+
+func TestAddSessionToMemory_TimestampErrorsOmitState(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, value string
+	}{
+		{name: "malformed", value: "session-state-marker"},
+		{name: "out-of-range month", value: "2026-13-04T05:06:07Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bank := &fakeMemoryBank{}
+			svc := newTestMemoryService(t, bank, "last_update")
+			created, err := session.InMemoryService().Create(t.Context(), &session.CreateRequest{
+				AppName: "app",
+				UserID:  "user",
+				State:   map[string]any{"last_update": tc.value},
+			})
+			if err != nil {
+				t.Fatalf("Create() error = %v", err)
+			}
+			err = svc.AddSessionToMemory(t.Context(), created.Session)
+			if err == nil {
+				t.Fatal("AddSessionToMemory() error = nil, want error")
+			}
+			if strings.Contains(err.Error(), tc.value) {
+				t.Errorf("error %q leaks session state value %q", err.Error(), tc.value)
+			}
+			if bank.lastGenReq != nil {
+				t.Error("invalid timestamp reached GenerateMemories")
 			}
 		})
 	}
