@@ -150,9 +150,12 @@
 // that timestamp. Which of several events sharing the timestamp at the edge
 // of the window are read is not specified.
 // [session.GetRequest.After] is compared exactly: an event is returned when
-// its timestamp is not before After. An event adk-python wrote carries the
-// microsecond its "timestamp" field holds, which can be one off from the
-// float in its event_data, so resuming from an event's Timestamp returns it.
+// its timestamp is not before After. Float times adk-python wrote, such as an
+// event's timestamp and a compaction's range, are read at the microsecond
+// Python's datetime.fromtimestamp rounds them to. That is the microsecond
+// adk-python 2.12.0 and later store in an event's "timestamp" field, so
+// resuming from an event's Timestamp returns it, and a compaction that starts
+// or ends at an event covers it.
 // With [session.GetRequest.ExcludeEvents] set, Get reads no events, only the
 // session, app and user state documents.
 //

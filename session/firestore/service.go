@@ -489,18 +489,6 @@ func (s *firestoreService) Get(ctx context.Context, req *session.GetRequest) (*s
 		if err != nil {
 			return nil, fmt.Errorf("firestore: decoding event %q in session %q: %w", evDoc.Ref.ID, req.SessionID, err)
 		}
-		// adk-python stores the "timestamp" field as the event's float time
-		// rounded half to even (firestore_session_service.py:705), and the
-		// float in event_data decodes rounded half away from zero, so the
-		// two can differ by a microsecond. The field is what After and the
-		// window were compared against, so the event carries it, and
-		// resuming from its Timestamp returns it. A field holding another
-		// time, such as the write time some releases stored, is left alone.
-		if ts, ok := evData["timestamp"].(time.Time); ok {
-			if d := ts.Sub(ev.Timestamp); d != 0 && d.Abs() <= time.Microsecond {
-				ev.Timestamp = ts.UTC()
-			}
-		}
 		indexedEvents = append(indexedEvents, indexedEvent{
 			ev:       ev,
 			revision: parseRevision(evData["revision"]),
@@ -1385,6 +1373,11 @@ func decodeEventData(raw any) (*session.Event, error) {
 	if err := json.Unmarshal(b, ev); err != nil {
 		return nil, err
 	}
+	// session.Event rounds a float timestamp differently from Python, so
+	// the float is decoded again as adk-python rounds it.
+	if secs, ok := m["timestamp"].(float64); ok {
+		ev.Timestamp = pythonEpochSeconds(secs)
+	}
 	return ev, nil
 }
 
@@ -1417,7 +1410,7 @@ func normalizeCompactionTimestampsForGo(eventMap map[string]any) {
 	}
 	for _, k := range []string{"startTimestamp", "endTimestamp"} {
 		if secs, ok := compMap[k].(float64); ok {
-			compMap[k] = epochSecondsToRFC3339(secs)
+			compMap[k] = pythonEpochSeconds(secs).Format(time.RFC3339Nano)
 		}
 	}
 }
@@ -1461,9 +1454,21 @@ func toStdBase64(m map[string]any, key string) {
 	m[key] = urlSafeToStdBase64.Replace(s)
 }
 
-func epochSecondsToRFC3339(secs float64) string {
-	micros := math.Round(secs * 1e6)
-	return time.UnixMicro(int64(micros)).UTC().Format(time.RFC3339Nano)
+// pythonEpochSeconds returns secs, float epoch seconds as adk-python writes
+// them, at the microsecond Python's datetime.fromtimestamp picks: the
+// fraction of the second is scaled to microseconds and rounded half to even.
+// adk-python stores an event's "timestamp" field that way
+// (firestore_session_service.py:706 in 2.16.0) and copies event times into a
+// compaction's range (apps/llm_event_summarizer.py:168), so decoding both
+// with this rounding keeps an event's Timestamp equal to that field and to a
+// range bound taken from it. session.Event instead scales the whole float to
+// microseconds before rounding, and a float64 of today's epoch seconds
+// scaled that way holds only quarter microseconds, which puts about one
+// adk-python time in eight a microsecond later. Times ADK Go writes are whole
+// microseconds, which both keep.
+func pythonEpochSeconds(secs float64) time.Time {
+	sec, frac := math.Modf(secs)
+	return time.Unix(int64(sec), int64(math.RoundToEven(frac*1e6))*1e3).UTC()
 }
 
 func convertEventMapKeyCase(m map[string]any, keyFn func(string) string) map[string]any {
@@ -1672,8 +1677,7 @@ func parseUpdateTime(raw any) time.Time {
 	case time.Time:
 		return v
 	case float64:
-		micros := math.Round(v * 1e6)
-		return time.UnixMicro(int64(micros)).UTC()
+		return pythonEpochSeconds(v)
 	case int64:
 		return time.Unix(v, 0).UTC()
 	case string:
