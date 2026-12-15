@@ -29,11 +29,11 @@ import (
 	"google.golang.org/adk/v2/platform"
 )
 
-// timedSpan wraps a trace.Span with the state shared by metric-bearing spans:
-// fallback clock timing, first non-canceled error capture, and concurrent-safe
-// idempotent End.
+// timedSpan holds the state shared by metric-bearing spans: the underlying
+// trace span, fallback clock timing, first non-canceled error capture, and
+// concurrent-safe idempotent End.
 type timedSpan struct {
-	trace.Span
+	span          trace.Span
 	ctx           context.Context
 	fallbackStart time.Time
 	mu            sync.Mutex
@@ -41,12 +41,16 @@ type timedSpan struct {
 	ended         bool
 }
 
-func (s *timedSpan) recordMetricError(err error) {
+func (s *timedSpan) recordError(err error) {
+	if err = notCanceledError(err); err == nil {
+		return
+	}
 	s.mu.Lock()
 	if s.err == nil {
 		s.err = err
 	}
 	s.mu.Unlock()
+	RecordError(s.span, err)
 }
 
 func (s *timedSpan) end(options ...trace.SpanEndOption) (time.Duration, error, bool) {
@@ -58,8 +62,8 @@ func (s *timedSpan) end(options ...trace.SpanEndOption) (time.Duration, error, b
 	s.ended = true
 	err := s.err
 	s.mu.Unlock()
-	s.Span.End(options...)
-	return elapsed(s.Span, s.fallbackStart, platform.Now(s.ctx)), err, true
+	s.span.End(options...)
+	return elapsed(s.span, s.fallbackStart, platform.Now(s.ctx)), err, true
 }
 
 func countInferenceCall(ctx context.Context) {

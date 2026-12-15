@@ -613,17 +613,17 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
 		a := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "a"}
-		_, aSpan := StartNodeSpan(t.Context(), ictx, OperationAgent{Agent: a})
-		RecordError(aSpan, context.Canceled)
-		RecordError(aSpan, customMetricErr{})
-		RecordError(aSpan, genai.APIError{Code: 500})
+		_, aSpan := startAgentSpan(t.Context(), ictx, a)
+		aSpan.RecordError(context.Canceled)
+		aSpan.RecordError(customMetricErr{})
+		aSpan.RecordError(genai.APIError{Code: 500})
 		aSpan.End()
 		aSpan.End()
 
 		_, wSpan := startInvokeWorkflowSpan(t.Context(), "w", "s1")
-		RecordError(wSpan, context.Canceled)
-		RecordError(wSpan, customMetricErr{})
-		RecordError(wSpan, genai.APIError{Code: 500})
+		wSpan.RecordError(context.Canceled)
+		wSpan.RecordError(customMetricErr{})
+		wSpan.RecordError(genai.APIError{Code: 500})
 		wSpan.End()
 		wSpan.End()
 
@@ -836,7 +836,7 @@ func TestMetricSpanEdgeGuardsAndConcurrency(t *testing.T) {
 		reader := setupTestMeter(t)
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
-		_, aSpan := StartNodeSpan(t.Context(), ictx, OperationAgent{Agent: plainAgentLike{name: ""}})
+		_, aSpan := startAgentSpan(t.Context(), ictx, plainAgentLike{name: ""})
 		aSpan.End()
 
 		_, wSpan := startInvokeWorkflowSpan(t.Context(), "", "s1")
@@ -873,17 +873,17 @@ func TestMetricSpanEdgeGuardsAndConcurrency(t *testing.T) {
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
 		_, toolSpan := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "t", AgentName: "a"})
-		_, agentSp := StartNodeSpan(t.Context(), ictx, OperationAgent{Agent: &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "a"}})
+		_, agentSp := startAgentSpan(t.Context(), ictx, &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "a"})
 		_, wfSpan := startInvokeWorkflowSpan(t.Context(), "w", "s1")
 
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				RecordError(toolSpan, customMetricErr{})
+				toolSpan.RecordError(customMetricErr{})
 				toolSpan.End()
-				RecordError(agentSp, customMetricErr{})
+				agentSp.RecordError(customMetricErr{})
 				agentSp.End()
-				RecordError(wfSpan, customMetricErr{})
+				wfSpan.RecordError(customMetricErr{})
 				wfSpan.End()
 			})
 		}

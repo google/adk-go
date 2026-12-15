@@ -129,8 +129,8 @@ func TestInvokeAgent(t *testing.T) {
 			exporter := setupTestTracer(t)
 			ctx := t.Context()
 
-			_, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
-			RecordError(span, tc.err)
+			_, span := startAgentSpan(ctx, ictx, a)
+			span.RecordError(tc.err)
 			span.End()
 
 			spans := exporter.GetSpans()

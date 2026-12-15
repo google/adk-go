@@ -299,26 +299,32 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
-// executeToolSpan wraps an execute_tool span so End records its duration metric
-// and counts the tool call against the enclosing agent invocation.
-type executeToolSpan struct {
-	timedSpan
+// ExecuteToolSpan tracks an active execute_tool span and records
+// gen_ai.execute_tool.duration when ended.
+type ExecuteToolSpan struct {
+	timed     timedSpan
 	toolName  string
 	toolType  tooltype.Type
 	agentName string
 }
 
+// RecordError records a non-canceled error on the span and notes the first
+// such error for gen_ai.execute_tool.duration.
+func (s *ExecuteToolSpan) RecordError(err error) {
+	s.timed.recordError(err)
+}
+
 // End ends the span, counts the tool call against the enclosing agent, and
 // records gen_ai.execute_tool.duration.
-func (s *executeToolSpan) End(options ...trace.SpanEndOption) {
-	if d, err, ok := s.end(options...); ok {
-		countToolCall(s.ctx)
-		recordExecuteToolDuration(s.ctx, s.toolName, s.toolType, s.agentName, d, err)
+func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.timed.end(options...); ok {
+		countToolCall(s.timed.ctx)
+		recordExecuteToolDuration(s.timed.ctx, s.toolName, s.toolType, s.agentName, d, err)
 	}
 }
 
 // StartExecuteToolSpan starts a new semconv execute_tool span.
-func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
+func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, *ExecuteToolSpan) {
 	fallbackStart := platform.Now(ctx)
 	toolName := params.ToolName
 	typ := tooltype.Resolve(params.Tool)
@@ -345,8 +351,8 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
-	return spanCtx, &executeToolSpan{
-		timedSpan: timedSpan{Span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+	return spanCtx, &ExecuteToolSpan{
+		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		toolName:  toolName,
 		toolType:  typ,
 		agentName: params.AgentName,
@@ -361,11 +367,11 @@ type TraceToolResultParams struct {
 }
 
 // TraceToolResult records the tool execution events.
-func TraceToolResult(span trace.Span, params TraceToolResultParams) {
-	RecordError(span, params.Error)
+func TraceToolResult(span *ExecuteToolSpan, params TraceToolResultParams) {
+	span.RecordError(params.Error)
 	// A span that does not record drops all of it, the serialized response
 	// included.
-	if !span.IsRecording() {
+	if !span.timed.span.IsRecording() {
 		return
 	}
 
@@ -391,7 +397,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 				attributes = append(attributes, spanContentAttributes([]contentAttr{{genAIToolCallResult, toolPayload(functionResponse.Response)}})...)
 			}
 		}
-		span.SetAttributes(attributes...)
+		span.timed.span.SetAttributes(attributes...)
 		return
 	}
 
@@ -412,20 +418,15 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 	attributes = append(attributes,
 		semconv.GenAIToolCallID(toolCallID),
 		gcpVertexAgentToolResponseName.String(toolResponse))
-	span.SetAttributes(attributes...)
+	span.timed.span.SetAttributes(attributes...)
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
-// error.type. A nil or canceled err records nothing. When span is the wrapped
-// handle returned by a metric-bearing Start* call (rather than
-// trace.SpanFromContext), err is also noted for its duration metric. Every
-// span set to ERROR goes through it.
+// error.type. A nil or canceled err records nothing. Every span set to ERROR
+// goes through it.
 func RecordError(span trace.Span, err error) {
 	if err = notCanceledError(err); err == nil {
 		return
-	}
-	if r, ok := span.(metricErrorRecorder); ok {
-		r.recordMetricError(err)
 	}
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
