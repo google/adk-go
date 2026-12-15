@@ -296,13 +296,13 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 		} else if diff := cmp.Diff(wantAttrs, pts[0].Attrs); diff != "" {
 			t.Errorf("invoke_agent.duration attrs mismatch (-want +got):\n%s", diff)
 		}
-		if pts := got["gen_ai.invoke_agent.inference_calls"]; len(pts) != 1 || pts[0].Value != 2 {
-			t.Errorf("invoke_agent.inference_calls = %+v, want single point with value 2", pts)
+		if pts := got["gen_ai.invoke_agent.inference_calls"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != 2 {
+			t.Errorf("invoke_agent.inference_calls = %+v, want single sample with value 2", pts)
 		} else if diff := cmp.Diff(wantAttrs, pts[0].Attrs); diff != "" {
 			t.Errorf("invoke_agent.inference_calls attrs mismatch (-want +got):\n%s", diff)
 		}
-		if pts := got["gen_ai.invoke_agent.tool_calls"]; len(pts) != 1 || pts[0].Value != 3 {
-			t.Errorf("invoke_agent.tool_calls = %+v, want single point with value 3", pts)
+		if pts := got["gen_ai.invoke_agent.tool_calls"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != 3 {
+			t.Errorf("invoke_agent.tool_calls = %+v, want single sample with value 3", pts)
 		} else if diff := cmp.Diff(wantAttrs, pts[0].Attrs); diff != "" {
 			t.Errorf("invoke_agent.tool_calls attrs mismatch (-want +got):\n%s", diff)
 		}
@@ -326,11 +326,11 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 		}
 
 		got := collectMetrics(t, reader)
-		if pts := got["gen_ai.invoke_agent.inference_calls"]; len(pts) != 1 || pts[0].Value != 0 {
-			t.Errorf("invoke_agent.inference_calls = %+v, want 0", pts)
+		if pts := got["gen_ai.invoke_agent.inference_calls"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != 0 {
+			t.Errorf("invoke_agent.inference_calls = %+v, want single sample with value 0", pts)
 		}
-		if pts := got["gen_ai.invoke_agent.tool_calls"]; len(pts) != 1 || pts[0].Value != 0 {
-			t.Errorf("invoke_agent.tool_calls = %+v, want 0", pts)
+		if pts := got["gen_ai.invoke_agent.tool_calls"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != 0 {
+			t.Errorf("invoke_agent.tool_calls = %+v, want single sample with value 0", pts)
 		}
 	})
 
@@ -412,6 +412,9 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 		got := collectMetrics(t, reader)
 		infByAgent := map[string]float64{}
 		for _, p := range got["gen_ai.invoke_agent.inference_calls"] {
+			if p.Count != 1 {
+				t.Errorf("inference_calls count for %q = %d, want 1", p.Attrs[semconv.GenAIAgentNameKey], p.Count)
+			}
 			infByAgent[p.Attrs[semconv.GenAIAgentNameKey]] = p.Value
 		}
 		if diff := cmp.Diff(map[string]float64{"parent": 0, "child": 1}, infByAgent); diff != "" {
@@ -419,6 +422,9 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 		}
 		toolByAgent := map[string]float64{}
 		for _, p := range got["gen_ai.invoke_agent.tool_calls"] {
+			if p.Count != 1 {
+				t.Errorf("tool_calls count for %q = %d, want 1", p.Attrs[semconv.GenAIAgentNameKey], p.Count)
+			}
 			toolByAgent[p.Attrs[semconv.GenAIAgentNameKey]] = p.Value
 		}
 		if diff := cmp.Diff(map[string]float64{"parent": 1, "child": 1}, toolByAgent); diff != "" {
@@ -608,7 +614,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 
 	t.Run("double End and double error on agent and workflow spans", func(t *testing.T) {
 		setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
-		setupTestTracer(t)
+		spans := setupTestTracer(t)
 		reader := setupTestMeter(t)
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
@@ -627,11 +633,18 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 		wSpan.End()
 		wSpan.End()
 
+		const wantErrType = "google.golang.org/adk/v2/internal/telemetry.customMetricErr"
+		for _, sp := range spans.GetSpans() {
+			if got := attributesToMap(sp.Attributes)[semconv.ErrorTypeKey]; got != wantErrType {
+				t.Errorf("span %q error.type = %q, want %q", sp.Name, got, wantErrType)
+			}
+		}
+
 		got := collectMetrics(t, reader)
-		if pts := got["gen_ai.invoke_agent.duration"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Attrs[semconv.ErrorTypeKey] != "google.golang.org/adk/v2/internal/telemetry.customMetricErr" {
+		if pts := got["gen_ai.invoke_agent.duration"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Attrs[semconv.ErrorTypeKey] != wantErrType {
 			t.Errorf("invoke_agent.duration = %+v, want count=1 with first error type", pts)
 		}
-		if pts := got["gen_ai.invoke_workflow.duration"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Attrs[semconv.ErrorTypeKey] != "google.golang.org/adk/v2/internal/telemetry.customMetricErr" {
+		if pts := got["gen_ai.invoke_workflow.duration"]; len(pts) != 1 || pts[0].Count != 1 || pts[0].Attrs[semconv.ErrorTypeKey] != wantErrType {
 			t.Errorf("invoke_workflow.duration = %+v, want count=1 with first error type", pts)
 		}
 	})

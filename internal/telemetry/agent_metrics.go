@@ -46,10 +46,11 @@ func (s *timedSpan) recordError(err error) {
 		return
 	}
 	s.mu.Lock()
-	if s.err == nil {
-		s.err = err
+	defer s.mu.Unlock()
+	if s.ended || s.err != nil {
+		return
 	}
-	s.mu.Unlock()
+	s.err = err
 	RecordError(s.span, err)
 }
 

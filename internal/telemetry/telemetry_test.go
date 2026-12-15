@@ -42,8 +42,8 @@ var errTest = errors.New("test error")
 // fakeAgent satisfies both [AgentLike] and [agentinternal.Agent]
 // by embedding [agentinternal.State] (which provides the unexported
 // internal() method required by the Agent interface). Used by
-// node-tracing tests to drive [StartNodeSpan] without spinning up
-// a real agent.
+// node-tracing tests to drive startAgentSpan and [InstrumentAgent]
+// without spinning up a real agent.
 type fakeAgent struct {
 	agentinternal.State
 	name        string
