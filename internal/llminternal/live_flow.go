@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"log"
@@ -226,63 +227,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		}
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
-
-		policy := f.reconnect
-		if policy == nil {
-			policy = defaultLiveReconnectPolicy()
-		}
-		// reconnectAttempts counts consecutive reconnects since a connection
-		// last worked and drives the backoff; a connection works by delivering
-		// content or by outliving healthyUptime. shortLivedReconnects counts
-		// only the connections that died inside healthyUptime, and never
-		// resets.
-		reconnectAttempts := 0
-		shortLivedReconnects := 0
-		currentBackoff := policy.initialBackoff
-		// lastConnWasBrief records whether the connection that just dropped
-		// died inside healthyUptime. A connection the server cycles after
-		// minutes of service is routine, so it spends neither budget and clears
-		// the consecutive one; charging it would let a long call die of old
-		// age.
-		lastConnWasBrief := false
-		var lastErr error
-		// isReconnect is false only for the very first dial; every path back to
-		// the loop top sets it. It is what makes a first-ever connect failure
-		// fatal while a failed redial is charged to the budget.
-		isReconnect := false
+		reconnector := newLiveReconnector(f.reconnect)
+		reconnecting := false
 
 		for {
-			if isReconnect {
-				reconnectAttempts++
-				if lastConnWasBrief {
-					shortLivedReconnects++
-				}
-				if reconnectAttempts > policy.maxAttempts {
-					// Resumable errors are swallowed while retrying, so
-					// without this the caller's stream just goes quiet.
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
-					return
-				}
-				if shortLivedReconnects > policy.maxTotal {
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
-					return
-				}
-				sleepDuration := policy.jittered(currentBackoff)
-				currentBackoff = policy.nextBackoff(currentBackoff)
-
-				log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-					reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
-				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
-					// Cancellation reports itself, matching the consumer
-					// loop's ctx.Done arm; Close is a clean teardown.
-					if err := ctx.Err(); err != nil {
-						sess.pushError(err)
-					}
-					return
-				}
-			}
 			if isIContext {
 				handle := iCtx.LiveSessionResumptionHandle()
 				if handle != "" {
@@ -305,20 +253,25 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			if err != nil {
 				cancelConn()
 				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
-				if isReconnect {
-					// genai returns without closing the socket it dialed when
-					// the setup write fails, and it dials with a context-less
-					// dialer, so cancelConn cannot release it either. Each
-					// budgeted redial against such an endpoint strands one fd
-					// until the process exits; the bounds above cap how many.
-					lastErr = err
-					lastConnWasBrief = true
-					continue
+				if !reconnecting {
+					sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
+					return
 				}
-				sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
-				return
+				// genai returns without closing the socket it dialed when the
+				// setup write fails, and it dials with a context-less dialer,
+				// so cancelConn cannot release it either. Each budgeted redial
+				// against such an endpoint strands one fd until the process
+				// exits; the reconnector's bounds cap how many.
+				if waitErr := reconnector.wait(ctx, sess.done, err, 0, false); waitErr != nil {
+					if !errors.Is(waitErr, errLiveSessionClosed) {
+						sess.pushError(waitErr)
+					}
+					return
+				}
+				continue
 			}
 
+			reconnecting = true
 			connectedAt := time.Now()
 			var liveSessionID string
 			if liveSession.SetupComplete != nil {
@@ -439,9 +392,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// to survive until the write is confirmed, which stays open on
 			// #1819.
 			var pendingSend *genai.Content
+			var deliveredContent bool
 
-			reconnect := false
-			for !reconnect {
+			var dropErr *liveConnError
+			for dropErr == nil {
 				// Arm the inputCh send only while a response is pending, and
 				// hold further events until it is delivered, so a second tool
 				// response cannot overwrite the first (nil channel cases never
@@ -512,13 +466,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							return
 						}
 					}
-					// Content proves this connection is serving, so the
-					// consecutive budget starts over; shortLivedReconnects does
-					// not, which is what bounds a backend that serves one frame
-					// per connection and then hangs up.
 					if hasContent {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
+						deliveredContent = true
 					}
 					if len(fnCalls) > 0 {
 						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, streams)
@@ -557,23 +506,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				case ce := <-errChan:
 					if isResumable(ce.err) {
 						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-						lastErr = ce.err
-						// Score the connection's life from where the error was
-						// produced, not from here: this loop also runs tools
-						// and blocks on the caller, and crediting that time as
-						// uptime would let a flapping backend pass as healthy.
-						lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
-						if !lastConnWasBrief {
-							// The connection served for as long as a healthy
-							// one does, which is the only evidence a session
-							// the model has nothing to say on ever produces.
-							// Without this the consecutive budget ends such a
-							// call after maxAttempts of the cycles the Live API
-							// performs as ordinary lifecycle.
-							reconnectAttempts = 0
-							currentBackoff = policy.initialBackoff
-						}
-						reconnect = true
+						dropErr = &ce
 						break // Break the select
 					}
 					// pushError would park here until the consumer pulls from
@@ -592,18 +525,24 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					cleanup()
 					return
 				}
-				if reconnect {
-					break // Break the for loop
-				}
 			}
 
-			// Cleanup before reconnecting
+			// Cleanup before waiting to reconnect.
 			cleanup()
 
-			if !reconnect {
+			if dropErr == nil {
 				break
 			}
-			isReconnect = true
+			// Score the connection's life from where the error was produced,
+			// not from here: the event loop also runs tools and blocks on the
+			// caller, and crediting that time as uptime would let a flapping
+			// backend pass as healthy.
+			if err := reconnector.wait(ctx, sess.done, dropErr.err, dropErr.at.Sub(connectedAt), deliveredContent); err != nil {
+				if !errors.Is(err, errLiveSessionClosed) {
+					sess.pushError(err)
+				}
+				return
+			}
 		}
 	}()
 
