@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1509,6 +1510,26 @@ func TestEstimatePrefixTokens(t *testing.T) {
 		},
 		PreviousPromptTokenCount: 4000,
 	}
+	unmarshalableMap := map[string]any{"bad": math.NaN()}
+	unmarshalableReq := &model.LLMRequest{
+		Contents: []*genai.Content{
+			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "fn", Args: unmarshalableMap}}}},
+			genai.NewContentFromText(strings.Repeat("c", len("fn")+len(fmt.Sprint(unmarshalableMap))), genai.RoleUser),
+		},
+		Config:                   &genai.GenerateContentConfig{},
+		PreviousPromptTokenCount: 4000,
+	}
+	bothMediaFieldsReq := &model.LLMRequest{
+		Contents: []*genai.Content{
+			{Role: genai.RoleUser, Parts: []*genai.Part{{
+				InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte("x")},
+				FileData:   &genai.FileData{FileURI: "gs://bucket/a.png", MIMEType: "image/png"},
+			}}},
+			genai.NewContentFromText(strings.Repeat("t", 258*4), genai.RoleUser),
+		},
+		Config:                   &genai.GenerateContentConfig{},
+		PreviousPromptTokenCount: 4000,
+	}
 	tests := []struct {
 		name  string
 		req   *model.LLMRequest
@@ -1529,6 +1550,8 @@ func TestEstimatePrefixTokens(t *testing.T) {
 		{name: "non-text system instruction scales prefix share", req: nonTextSysReq, count: 0, want: 2000},
 		{name: "executable code and result scale prefix share", req: codeReq, count: 1, want: 1000},
 		{name: "nil args and response maps count as zero chars", req: nilMapReq, count: 1, want: 2000},
+		{name: "unmarshalable args map falls back to formatted string length", req: unmarshalableReq, count: 1, want: 2000},
+		{name: "part with both inline and file data counts media once", req: bothMediaFieldsReq, count: 1, want: 2000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
