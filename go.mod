@@ -59,6 +59,7 @@ require (
 )
 
 require (
+	cloud.google.com/go/firestore v1.29.2
 	github.com/a2aproject/a2a-go/v2 v2.8.0
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 )

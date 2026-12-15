@@ -512,7 +512,7 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 						}
 					}
 					sp := invocationSpan(t, exp)
-					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error" || outcome == "cancel"
+					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error"
 					wantStatus := codes.Unset
 					if failed {
 						wantStatus = codes.Error
@@ -537,9 +537,6 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 					wantType := ""
 					if failed && os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
 						wantType = "429"
-						if outcome == "cancel" {
-							wantType = "*errors.errorString"
-						}
 					}
 					if errorType != wantType {
 						t.Error("span error.type does not match the failure and schema")
@@ -557,6 +554,56 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 					}
 				})
 			}
+		}
+	})
+}
+
+func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		p := mustTraceValue(plugin.New(plugin.Config{
+			Name: "panicking",
+			BeforeRunCallback: func(agent.InvocationContext) (*genai.Content, error) {
+				panic("SECRET_SETUP_PANIC")
+			},
+		}))
+		root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"}))}
+		r := mustTraceValue(New(Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
+		}))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _, _ = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+		}()
+		if recovered != "SECRET_SETUP_PANIC" {
+			t.Fatalf("recovered = %v, want %q", recovered, "SECRET_SETUP_PANIC")
+		}
+
+		sp := invocationSpan(t, exp)
+		if sp.Status.Code != codes.Error {
+			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if sp.Status.Description != telemetry.ErrWorkflowPanicked.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, telemetry.ErrWorkflowPanicked.Error())
+		}
+		var errorType string
+		for _, attr := range sp.Attributes {
+			if attr.Key == "error.type" {
+				errorType = attr.Value.AsString()
+			}
+		}
+		wantType := ""
+		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+			wantType = "*errors.errorString"
+		}
+		if errorType != wantType {
+			t.Errorf("span error.type = %q, want %q", errorType, wantType)
 		}
 	})
 }
