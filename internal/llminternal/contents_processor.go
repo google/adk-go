@@ -15,16 +15,17 @@
 package llminternal
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"iter"
-	"log"
 	"maps"
 	"slices"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
@@ -94,7 +95,7 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 				events = append(events, e)
 			}
 		}
-		contents, err := fn(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope(), events, isSingleTurn, ctx.UserContent())
+		contents, err := fn(ctx, ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope(), events, isSingleTurn, ctx.UserContent())
 		if err != nil {
 			yield(nil, err)
 			return
@@ -111,11 +112,11 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 
 // buildContentsDefault returns the contents for the LLM request by applying
 // filtering, rearrangement, and content processing to the given events.
-func buildContentsDefault(agentName, invocationBranch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
-	return buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope, events, events, isSingleTurn, userContent)
+func buildContentsDefault(ctx context.Context, agentName, invocationBranch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
+	return buildContentsDefaultWithCallSource(ctx, agentName, invocationBranch, isolationScope, events, events, isSingleTurn, userContent)
 }
 
-func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope string, events, allEvents []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
+func buildContentsDefaultWithCallSource(ctx context.Context, agentName, invocationBranch, isolationScope string, events, allEvents []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
 	// parse the events, leaving the contents and the function calls and responses from the current agent.
 	var filtered []*session.Event
 	callIDs := functionCallIDs(allEvents)
@@ -238,7 +239,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	}
 	filtered = processedEvents
 
-	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, allEvents)
+	filtered, orphanRemnants := dropOrphanedFunctionResponses(ctx, filtered, allEvents)
 
 	//  src/google/adk/flows/llm_flows/contents.py
 	// 	 - _rearrange_events_for_async_function_response
@@ -255,7 +256,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	// first would leave a function response as the last event and let
 	// rearrangeEventsForLatestFunctionResponse discard the turns between it
 	// and its call.
-	filtered = dropOrphanedFunctionCalls(filtered)
+	filtered = dropOrphanedFunctionCalls(ctx, filtered)
 
 	var contents []*genai.Content
 	for _, ev := range filtered {
@@ -303,7 +304,7 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 
 // dropOrphanedFunctionResponses also identifies surviving events whose orphaned
 // responses were removed, so later rearrangement preserves their remaining content.
-func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
+func dropOrphanedFunctionResponses(ctx context.Context, events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
 	callIDs := make(map[string]struct{})
 	for _, event := range allEvents {
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
@@ -358,7 +359,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 	}
 
 	if len(orphanedIDs) > 0 {
-		log.Printf("adk: dropping function responses with no matching function call: %q", orphanedIDs) //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).WarnContext(ctx, "dropping function responses with no matching function call", "function_call_ids", orphanedIDs)
 	}
 	return result, orphanRemnants
 }
@@ -374,7 +375,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 //
 // Events carrying a dropped call are cloned, so the session history is not
 // modified, and an event left with no parts is removed.
-func dropOrphanedFunctionCalls(events []*session.Event) []*session.Event {
+func dropOrphanedFunctionCalls(ctx context.Context, events []*session.Event) []*session.Event {
 	answered := make(map[string]struct{})
 	for _, event := range events {
 		for _, response := range utils.FunctionResponses(utils.Content(event)) {
@@ -421,7 +422,7 @@ func dropOrphanedFunctionCalls(events []*session.Event) []*session.Event {
 	}
 
 	if len(orphanedIDs) > 0 {
-		log.Printf("adk: dropping function calls with no matching function response: %q", orphanedIDs) //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).WarnContext(ctx, "dropping function calls with no matching function response", "function_call_ids", orphanedIDs)
 	}
 	return result
 }
@@ -776,7 +777,7 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 //
 //	In multi-agent scenarios, the "current turn" for an agent starts from an
 //	actual user or from another agent.
-func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
+func buildContentsCurrentTurnContextOnly(ctx context.Context, agentName, branch, isolationScope string, events []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
 	// The IDs of every call in the session, an empty one included. Full-history
 	// mode pairs a result and a call that both lack an ID, so none mode tracks
 	// them too; skipping them, as adk-python does, would leave such a result
@@ -860,18 +861,18 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 			}
 			continue
 		}
-		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
+		return buildContentsDefaultWithCallSource(ctx, agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
 	}
 	// With no earlier turn start, the turn starts at the latest hand-over, the
 	// event it started at before hand-overs were skipped. Falling back to the
 	// whole session instead would show the agent its own earlier turns.
 	// adk-python returns [] here.
 	if handover >= 0 {
-		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[handover:], events, isSingleTurn, userContent)
+		return buildContentsDefaultWithCallSource(ctx, agentName, branch, isolationScope, events[handover:], events, isSingleTurn, userContent)
 	}
 	// NOTE: in Python, it returns [] if there is no event authored by a user or another agent,
 	// but that may be a bug.
-	return buildContentsDefault(agentName, branch, isolationScope, events, isSingleTurn, userContent)
+	return buildContentsDefault(ctx, agentName, branch, isolationScope, events, isSingleTurn, userContent)
 }
 
 // isEmptyEvent reports whether ev gives the model nothing to read: no content

@@ -87,7 +87,7 @@ func BenchmarkBuildContents(b *testing.B) {
 			user := genai.NewContentFromText("hello", genai.RoleUser)
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := buildContentsDefault("agent", "", "", events, false, user); err != nil {
+				if _, err := buildContentsDefault(b.Context(), "agent", "", "", events, false, user); err != nil {
 					b.Fatal(err)
 				}
 			}

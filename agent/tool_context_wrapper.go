@@ -16,12 +16,12 @@ package agent
 
 import (
 	"context"
-	"log"
 	"time"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
@@ -58,7 +58,7 @@ func (c *toolContextWrapper) WithAgentTimeout(timeout time.Duration) (Context, c
 
 // InvocationContext implements [Context].
 func (c *toolContextWrapper) InvocationContext() InvocationContext {
-	log.Print("InvocationContext() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("InvocationContext")
 	return nil
 }
 
@@ -69,24 +69,24 @@ func (c *toolContextWrapper) SubScheduler() DynamicSubScheduler {
 
 // Agent implements [Context].
 func (c *toolContextWrapper) Agent() Agent {
-	log.Print("Agent() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("Agent")
 	return nil
 }
 
 // EndInvocation implements [Context].
 func (c *toolContextWrapper) EndInvocation() {
-	log.Print("EndInvocation() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("EndInvocation")
 }
 
 // Ended implements [Context].
 func (c *toolContextWrapper) Ended() bool {
-	log.Print("Ended() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("Ended")
 	return false
 }
 
 // IsolationScope implements [Context].
 func (c *toolContextWrapper) IsolationScope() string {
-	log.Print("IsolationScope() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("IsolationScope")
 	return ""
 }
 
@@ -102,43 +102,43 @@ func (c *toolContextWrapper) Path() string {
 
 // ResumedInput implements [Context].
 func (c *toolContextWrapper) ResumedInput(interruptID string) (any, bool) {
-	log.Print("ResumedInput() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("ResumedInput")
 	return nil, false
 }
 
 // RunConfig implements [Context].
 func (c *toolContextWrapper) RunConfig() *RunConfig {
-	log.Print("RunConfig() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("RunConfig")
 	return nil
 }
 
 // RunID implements [Context].
 func (c *toolContextWrapper) RunID() string {
-	log.Print("RunID() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("RunID")
 	return ""
 }
 
 // Session implements [Context].
 func (c *toolContextWrapper) Session() session.Session {
-	log.Print("Session() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("Session")
 	return nil
 }
 
 // WithBranch implements [Context].
 func (c *toolContextWrapper) WithBranch(branch string) Context {
-	log.Print("WithBranch() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("WithBranch")
 	return nil
 }
 
 // WithContext implements [Context].
 func (c *toolContextWrapper) WithContext(ctx context.Context) InvocationContext {
-	log.Print("WithContext() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("WithContext")
 	return nil
 }
 
 // WithAgentContext implements [Context].
 func (c *toolContextWrapper) WithAgentContext(ctx context.Context) Context {
-	log.Print("WithAgentContext() is not supported for tool context") //nolint:forbidigo // pre-slog call site
+	c.unsupported("WithAgentContext")
 	return nil
 }
 
@@ -252,3 +252,11 @@ func (c *toolContextWrapper) Value(key any) any {
 }
 
 var _ Context = (*toolContextWrapper)(nil)
+
+// unsupported records a call to a method that a tool context does not
+// support. The method returns a zero value, so the call carries on. The
+// logger is read through c rather than c.context, because c's Value fails
+// closed when there is no inner context.
+func (c *toolContextWrapper) unsupported(method string) {
+	adklog.FromContext(c).WarnContext(c, "method is not supported on a tool context", "method", method)
+}

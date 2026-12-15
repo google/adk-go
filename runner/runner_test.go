@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -113,7 +114,7 @@ func TestRunner_findAgentToRun(t *testing.T) {
 			r := &Runner{
 				rootAgent: tt.rootAgent,
 			}
-			gotAgent, err := r.findAgentToRun(tt.session, tt.userMessage)
+			gotAgent, err := r.findAgentToRun(t.Context(), tt.session, tt.userMessage)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Runner.findAgentToRun() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -1212,10 +1213,12 @@ func TestRunner_NilEventYieldedTerminatesRun(t *testing.T) {
 		t.Fatalf("Create() error = %v", err)
 	}
 
+	logger, rec := adklogtest.New()
 	r, err := New(Config{
 		AppName:        "test_app",
 		Agent:          nilAgent,
 		SessionService: sessionService,
+		Logger:         logger,
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -1249,5 +1252,9 @@ func TestRunner_NilEventYieldedTerminatesRun(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run() did not terminate after a nil event")
+	}
+	// The error is yielded, so logging it too would record it twice.
+	if msgs := rec.Messages(); len(msgs) != 0 {
+		t.Errorf("Run() logged %q, want the yielded error left to the caller", msgs)
 	}
 }

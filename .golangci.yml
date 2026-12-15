@@ -23,6 +23,7 @@ linters:
     - misspell
     - modernize
     - revive
+    - sloglint
     - unconvert
     - wastedassign
     - whitespace
@@ -53,6 +54,14 @@ linters:
         - pattern: ^print(ln)?$
           pkg: ^$
           msg: library code must not write to stderr; see "Logging and error messages" in AGENTS.md
+
+    # Enforces the record shape AGENTS.md sets for ADK's diagnostics: the
+    # caller's context on every record, so a handler can read trace context,
+    # and a constant message with every variable value in an attribute.
+    sloglint:
+      context: all
+      static-msg: true
+      key-naming-case: snake
 
     misspell:
       locale: US
@@ -130,6 +139,10 @@ linters:
       - path: '(^|/)(cmd|examples)/'
         linters:
           - forbidigo
+      # A test has no caller whose context a record could carry.
+      - path: '_test\.go$'
+        linters:
+          - sloglint
       - path: '^plugin/loggingplugin/'
         linters:
           - forbidigo

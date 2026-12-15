@@ -20,8 +20,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
-	"log"
 	"maps"
 	"runtime/debug"
 	"slices"
@@ -33,6 +33,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
@@ -159,8 +160,8 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 				}
 				thoughtOnlyTurns++
 				if thoughtOnlyTurns >= maxConsecutiveThoughtOnlyTurns {
-					log.Printf("adk: model %q produced %d consecutive thought-only turns without an answer (limit %d) for agent %q (invocation %q); giving up and returning the last thinking event", //nolint:forbidigo // pre-slog call site
-						f.Model.Name(), thoughtOnlyTurns, maxConsecutiveThoughtOnlyTurns, ctx.Agent().Name(), ctx.InvocationID())
+					adklog.FromContext(ctx).WarnContext(ctx, "model produced only thought-only turns up to the limit; returning the last thinking event",
+						"model", f.Model.Name(), "turns", thoughtOnlyTurns, "agent", ctx.Agent().Name(), "invocation_id", ctx.InvocationID())
 					return
 				}
 			} else {
@@ -172,8 +173,8 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 				// an a2a peer whose stream ends on an appended artifact chunk with no
 				// terminal status). The turn was truncated, not completed, which is
 				// not expected, so we log a warning and return instead of looping again.
-				log.Printf("adk: agent %q (invocation %q): step ended on a partial event from %q; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history", //nolint:forbidigo // pre-slog call site
-					ctx.Agent().Name(), ctx.InvocationID(), lastEvent.Author)
+				adklog.FromContext(ctx).WarnContext(ctx, "step ended on a partial event; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history",
+					"agent", ctx.Agent().Name(), "invocation_id", ctx.InvocationID(), "author", lastEvent.Author)
 				return
 			}
 		}
@@ -1226,7 +1227,9 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 			default:
 			}
 			if err != nil {
-				fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				// The error comes from the application's own tool and goes to the
+				// application's own logger, so it is recorded as is.
+				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "streaming tool failed", "tool", streamTool.Name(), "function_call_id", callID, "error", err)
 				return
 			}
 			updatedContent := &genai.Content{
@@ -1238,7 +1241,12 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 				},
 			}
 			if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-				fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				// io.EOF means the live session was closed, an ordinary end
+				// that leaves the tool nowhere to send to.
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "could not send streaming tool output to the live session", "tool", streamTool.Name(), "function_call_id", callID, "error", err)
 				return
 			}
 		}

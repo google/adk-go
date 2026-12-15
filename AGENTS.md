@@ -150,15 +150,23 @@ any of them. `forbidigo` enforces this in `golangci-lint`. Code under `cmd/` and
 `examples/`, tests, and `plugin/loggingplugin` are exempt, because each of them
 owns the terminal it writes to.
 
-ADK has no logger for library code to write through yet, so return the error to
-the caller instead. When that is impossible and a maintainer agrees the call
-site in review, mark the line
+Return the error to the caller whenever you can. When the caller has no other
+way to see what happened, log it through the application's logger.
+`runner.Config.Logger` carries that logger on the context of every invocation,
+and code running inside one reads it with `adklog.FromContext(ctx)` from
+`internal/adklog`. That falls back to `slog.Default()` when the application set
+no logger. New library code reaches the default only through it. Code
+that runs outside an invocation has no logger yet: when it cannot return the
+error and a maintainer agrees the call site in review, mark the line
 `//nolint:forbidigo // <why the error cannot be returned>`. Call sites that
-predate the rule carry `//nolint:forbidigo // pre-slog call site`; do not copy
-that marker onto new code.
+predate the rule carry `//nolint:forbidigo // pre-slog call site` and are being
+moved to the runner's logger
+([#2921](https://github.com/google/adk-go/issues/2921)); do not copy that
+marker onto new code.
 
 Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
-`slog.LevelDebug - 4`, for traffic that would drown out `DEBUG`:
+`adklog.LevelTrace`, `slog.LevelDebug - 4`, for traffic that would drown out
+`DEBUG`:
 
 | Level   | Use it for |
 | ------- | ---------- |
@@ -177,6 +185,8 @@ Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
   re-raises in places (`runners.py`); ADK Go does not. `ERROR` is for errors ADK
   swallows in background goroutines and at transport boundaries. A failed
   cleanup is `WARN`, even when ADK swallows its error.
+- Write every record with the caller's context, through a `...Context` method,
+  `Log` or `LogAttrs`, so a handler can attach trace context.
 - Messages are constant strings. Put every variable value in an attribute, so a
   backend can group records by message:
   `logger.WarnContext(ctx, "function call from an unknown agent", "author", ev.Author, "event_id", ev.ID)`.
@@ -187,6 +197,8 @@ Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
 - Guard expensive arguments. Check `logger.Enabled(ctx, level)` before
   assembling them, or implement `slog.LogValuer` when the cost is rendering one
   value.
+- `sloglint` enforces the context, the constant message and snake_case keys in
+  `golangci-lint`.
 
 ## Comments
 

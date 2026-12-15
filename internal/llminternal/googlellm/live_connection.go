@@ -17,12 +17,12 @@ package googlellm
 import (
 	"context"
 	"fmt"
-	"log"
 	"reflect"
 	"strings"
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -50,10 +50,9 @@ func (c *LiveConnection) SendHistory(ctx context.Context, history []*genai.Conte
 	// TODO: genai seems to be missing initial_history_in_client_content flag
 	isGemini31 := strings.Contains(c.modelName, "gemini-3.1")
 	if isGemini31 {
-		log.Printf("skipping sending history for gemini 3.1\n") //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).DebugContext(ctx, "skipping live history for a model that does not accept it", "model", c.modelName)
 		return nil
 	}
-	log.Printf("sending preprocessed content %d\n", len(history)) //nolint:forbidigo // pre-slog call site
 
 	var filteredHistory []*genai.Content
 	for _, content := range history {
@@ -84,7 +83,7 @@ func (c *LiveConnection) SendHistory(ctx context.Context, history []*genai.Conte
 			})
 		}
 	}
-	log.Printf("sending history: of size %d\n", len(filteredHistory)) //nolint:forbidigo // pre-slog call site
+	adklog.FromContext(ctx).DebugContext(ctx, "sending live history", "model", c.modelName, "contents", len(history), "sent", len(filteredHistory))
 	turnComplete := len(filteredHistory) > 0 && filteredHistory[len(filteredHistory)-1].Role == "user"
 	if len(filteredHistory) > 0 {
 		err := c.sdkSession.SendClientContent(genai.LiveClientContentInput{
@@ -152,10 +151,10 @@ func (c *LiveConnection) SendContent(ctx context.Context, content *genai.Content
 		if err != nil {
 			return fmt.Errorf("failed to send tool response: %w", err)
 		}
-		log.Printf("sending tool response\n") //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sent live tool response", "responses", len(functionResponses))
 	} else {
 		if IsGemini3xLive(c.modelName) && len(content.Parts) == 1 && content.Parts[0].Text != "" {
-			log.Printf("Attempting to send text via SendRealtimeInput\n") //nolint:forbidigo // pre-slog call site
+			adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sending live text as realtime input", "model", c.modelName)
 			err := c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 				Text: content.Parts[0].Text,
 			})
@@ -201,8 +200,8 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 				})
 			}
 			// Everything else goes to the audio field, where genai rejects a type
-			// other than audio/*. adk-python drops such a blob with a warning; ADK has
-			// no logger for library code yet, so the error goes to the caller.
+			// other than audio/*. adk-python drops such a blob with a warning; ADK Go
+			// returns genai's error, so the caller sees the rejection.
 			return c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 				Audio: v,
 			})
@@ -212,12 +211,12 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 			Media: v,
 		})
 	case *genai.ActivityStart:
-		log.Printf("sending activity start\n") //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sending live activity start")
 		return c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 			ActivityStart: v,
 		})
 	case *genai.ActivityEnd:
-		log.Printf("sending activity end\n") //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sending live activity end")
 		return c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 			ActivityEnd: v,
 		})

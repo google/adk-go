@@ -20,7 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"log"
+	"log/slog"
 	"maps"
 	"slices"
 	"time"
@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/adklog"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
@@ -102,6 +103,27 @@ type Config struct {
 	//
 	// optional
 	ContextCache *model.ContextCacheConfig
+
+	// Logger receives the diagnostics ADK writes while this runner drives an
+	// invocation: work ADK carried on past, such as an event from an agent it
+	// cannot find, and failures it cannot return, such as a compaction that
+	// failed after the last event was delivered. ADK puts no prompts, model
+	// output, tool arguments or results, or session contents into a record,
+	// but an error returned by application code, such as a streaming tool, a
+	// summarizer or a session service, is recorded as that code returned it.
+	// Errors that [Runner.Run] and [Runner.RunLive] yield are not logged.
+	//
+	// Records are written with the caller's context, so a handler can read
+	// trace context from it. Levels follow [log/slog], with one more below
+	// [slog.LevelDebug], at slog.LevelDebug-4, for traffic that repeats within
+	// an invocation, such as live frames.
+	//
+	// Nil, the default, uses the logger of the invocation this runner runs
+	// inside, as when an agent tool drives a sub-agent with its own runner, and
+	// otherwise [slog.Default], looked up when each record is written.
+	//
+	// optional
+	Logger *slog.Logger
 }
 
 // PluginConfig configures the plugins a [Runner] applies and how long it waits
@@ -182,6 +204,7 @@ func New(cfg Config) (*Runner, error) {
 		autoCreateSession: cfg.AutoCreateSession,
 		compactionConfig:  compactionConfig,
 		contextCache:      contextCache,
+		logger:            cfg.Logger,
 	}, nil
 }
 
@@ -276,6 +299,9 @@ type Runner struct {
 	// contextCache is nil when context caching is disabled. Otherwise it is
 	// a validated copy of Config.ContextCache.
 	contextCache *model.ContextCacheConfig
+
+	// logger is Config.Logger, nil when the caller set none.
+	logger *slog.Logger
 }
 
 // invocationIDOf returns the invocation an InvocationContext names, or "".
@@ -391,7 +417,8 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	}
 	discardRaced := func() {
 		finish(nil, "another compaction covering the same events landed while summarizing")
-		log.Printf("adk: discarding a context compaction summary because the session changed inside its range while summarizing") //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).WarnContext(ctx, "discarding a context compaction summary",
+			"reason", "the session changed inside its range while summarizing")
 	}
 
 	lost, err := raced()
@@ -435,7 +462,8 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 			// prompt.
 			if !compactioninternal.SanitizeSummary(modified) {
 				finish(nil, "a plugin left the summary with nothing usable in it")
-				log.Printf("adk: discarding a context compaction summary because a plugin left no usable content in it") //nolint:forbidigo // pre-slog call site
+				adklog.FromContext(ctx).WarnContext(ctx, "discarding a context compaction summary",
+					"reason", "a plugin left no usable content in it")
 				return nil
 			}
 			summary = modified
@@ -477,14 +505,15 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// and claims a range wider than it summarized until this lands.
 	repairCtx, cancelRepair := compactioninternal.RepairContext(ctx)
 	defer cancelRepair()
+	logger := adklog.FromContext(ctx)
 	if latest, err := r.reloadSession(repairCtx, storedSession); err != nil {
-		log.Printf("adk: could not re-read the session to check a stored compaction for stragglers: %v", err) //nolint:forbidigo // pre-slog call site
+		logger.ErrorContext(ctx, "could not re-read the session to check a stored compaction for stragglers", "error", err)
 	} else if repair := compactioninternal.RepairAfterAppend(summary, known, latest); repair != nil {
 		if err := r.sessionService.AppendEvent(repairCtx, current, repair); err != nil {
-			log.Printf("adk: could not store a corrected compaction record: %v", err) //nolint:forbidigo // pre-slog call site
+			logger.ErrorContext(ctx, "could not store a corrected compaction record", "error", err)
 		} else {
-			log.Printf("adk: corrected a compaction record that would have covered %d event(s) it did not summarize", //nolint:forbidigo // pre-slog call site
-				len(repair.Actions.Compaction.ExcludedEvents)-len(summary.Actions.Compaction.ExcludedEvents))
+			logger.WarnContext(ctx, "corrected a compaction record that covered events it did not summarize",
+				"events", len(repair.Actions.Compaction.ExcludedEvents)-len(summary.Actions.Compaction.ExcludedEvents))
 		}
 	}
 	return nil
@@ -660,6 +689,7 @@ func (r *Runner) getOrCreateSession(ctx context.Context, userID, sessionID strin
 // For each user message it finds the proper agent within an agent tree to
 // continue the conversation within the session.
 func (r *Runner) Run(ctx context.Context, userID, sessionID string, msg *genai.Content, cfg agent.RunConfig, opts ...RunOption) iter.Seq2[*session.Event, error] {
+	ctx = adklog.NewContext(ctx, r.logger)
 	return telemetry.InstrumentInvocation(ctx, r.rootAgent, sessionID, func(ctx context.Context) iter.Seq2[*session.Event, error] {
 		return r.run(ctx, userID, sessionID, msg, cfg, opts...)
 	})
@@ -757,7 +787,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			if hasTaskSubAgent() {
 				agentToRun = r.rootAgent
 			} else {
-				agentToRun, err = r.findAgentToRun(storedSession, msg)
+				agentToRun, err = r.findAgentToRun(ctx, storedSession, msg)
 				if err != nil {
 					yield(nil, err)
 					return
@@ -802,7 +832,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		}
 		defer func() {
 			if err := compactOnce(); err != nil {
-				log.Printf("adk: %v", err) //nolint:forbidigo // pre-slog call site
+				adklog.FromContext(ctx).ErrorContext(ctx, "post-invocation compaction failed", "error", err)
 			}
 		}()
 
@@ -905,9 +935,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			}
 
 			if event == nil {
-				err := fmt.Errorf("adk: agent %q yielded a nil event", agentToRun.Name())
-				log.Printf("%v", err) //nolint:forbidigo // pre-slog call site
-				yield(nil, err)
+				yield(nil, fmt.Errorf("adk: agent %q yielded a nil event", agentToRun.Name()))
 				return
 			}
 			stampTimestamp(ctx, event)
@@ -1079,6 +1107,7 @@ func (s *closedLiveSession) Close() error {
 // including after closing the live session.
 // Closing the session alone does not end or export the invocation span.
 func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agent.LiveRunConfig, opts ...RunOption) (_ agent.LiveSession, _ iter.Seq2[*session.Event, error], err error) {
+	ctx = adklog.NewContext(ctx, r.logger)
 	// Unlike Python's live generator, Go starts callbacks before returning
 	// the session and iterator, so the span must start here too.
 	ctx, span := telemetry.StartInvocationSpan(ctx, r.rootAgent, sessionID)
@@ -1108,7 +1137,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	telemetry.SetInvocationSessionID(ctx, storedSession.ID())
 
 	// msg is nil for Live run as it's streaming
-	agentToRun, err := r.findAgentToRun(storedSession, nil)
+	agentToRun, err := r.findAgentToRun(ctx, storedSession, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1208,7 +1237,6 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 					}
 					err = fmt.Errorf("%w; discarded buffered event IDs: %q", err, ids)
 				}
-				log.Printf("%v", err) //nolint:forbidigo // pre-slog call site
 				yield(nil, err)
 				return
 			}
@@ -1449,13 +1477,13 @@ func findActiveTaskIsolationScope(sess session.Session) string {
 
 // findAgentToRun returns the agent that should handle the next request based on
 // session history.
-func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (agent.Agent, error) {
+func (r *Runner) findAgentToRun(ctx context.Context, session session.Session, msg *genai.Content) (agent.Agent, error) {
 	if event := utils.FunctionCallEvent(session.Events(), msg); event != nil {
 		subAgent := r.rootAgent.FindAgent(event.Author)
 		if subAgent != nil {
 			return subAgent, nil
 		}
-		log.Printf("Function call from an unknown agent: %s, event id: %s", event.Author, event.ID) //nolint:forbidigo // pre-slog call site
+		adklog.FromContext(ctx).WarnContext(ctx, "function call from an unknown agent", "author", event.Author, "event_id", event.ID)
 	}
 
 	events := session.Events()
@@ -1469,7 +1497,7 @@ func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (ag
 		subAgent := r.rootAgent.FindAgent(event.Author)
 		// Agent not found, continue looking for the other event.
 		if subAgent == nil {
-			log.Printf("Event from an unknown agent: %s, event id: %s", event.Author, event.ID) //nolint:forbidigo // pre-slog call site
+			adklog.FromContext(ctx).WarnContext(ctx, "event from an unknown agent", "author", event.Author, "event_id", event.ID)
 			continue
 		}
 

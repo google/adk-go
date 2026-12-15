@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -23,6 +24,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -41,14 +44,21 @@ func TestDropOrphanedFunctionResponses_LogAndClone(t *testing.T) {
 	want := *event
 	want.LLMResponse.Content = genai.NewContentFromText("Keep this", "user")
 	want.LLMResponse.Content.Parts = append(want.LLMResponse.Content.Parts, &genai.Part{Text: "Keep this too"})
-	output := captureLog(t, func() {
-		got, _ := dropOrphanedFunctionResponses([]*session.Event{event}, nil)
-		if diff := cmp.Diff([]*session.Event{&want}, got); diff != "" {
-			t.Errorf("pruned events mismatch (-want +got):\n%s", diff)
-		}
-	})
-	if want := "adk: dropping function responses with no matching function call: [\"stale\\nforged\" \"other\"]\n"; output != want {
-		t.Errorf("log = %q, want %q", output, want)
+	logger, rec := adklogtest.New()
+	got, _ := dropOrphanedFunctionResponses(adklog.NewContext(t.Context(), logger), []*session.Event{event}, nil)
+	if diff := cmp.Diff([]*session.Event{&want}, got); diff != "" {
+		t.Errorf("pruned events mismatch (-want +got):\n%s", diff)
+	}
+	// The IDs travel as one []string attribute, never formatted into the
+	// message, so an ID carrying a newline cannot forge a second record: the
+	// handler escapes or encodes it.
+	wantRecords := []adklogtest.Record{{
+		Level:   slog.LevelWarn,
+		Message: "dropping function responses with no matching function call",
+		Attrs:   map[string]any{"function_call_ids": []string{"stale\nforged", "other"}},
+	}}
+	if diff := cmp.Diff(wantRecords, rec.Records()); diff != "" {
+		t.Errorf("log records mismatch (-want +got):\n%s", diff)
 	}
 	if len(event.Content.Parts) != 3 || event.Content.Parts[0].FunctionResponse == nil || event.Content.Parts[1].FunctionResponse == nil || event.Content.Parts[2] == nil {
 		t.Fatal("pruning mutated the original event parts")
@@ -78,22 +88,26 @@ func TestDropOrphanedFunctionCalls(t *testing.T) {
 	wantParallel.LLMResponse.Content.Parts = []*genai.Part{{Text: "Calling tools."}, call("answered"), call("")}
 	want := []*session.Event{wantParallel, answer, longRunning, user}
 
-	output := captureLog(t, func() {
-		got := dropOrphanedFunctionCalls(events)
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Fatalf("pruned events mismatch (-want +got):\n%s", diff)
+	logger, rec := adklogtest.New()
+	got := dropOrphanedFunctionCalls(adklog.NewContext(t.Context(), logger), events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("pruned events mismatch (-want +got):\n%s", diff)
+	}
+	for i, ev := range got {
+		if ev == parallel {
+			t.Errorf("got[%d] is the stored event; want a clone because a call was dropped from it", i)
 		}
-		for i, ev := range got {
-			if ev == parallel {
-				t.Errorf("got[%d] is the stored event; want a clone because a call was dropped from it", i)
-			}
-		}
-		if got[2] != longRunning || got[3] != user {
-			t.Error("events without a dropped call were copied; want the stored events returned as is")
-		}
-	})
-	if want := "adk: dropping function calls with no matching function response: [\"orphan_1\" \"orphan_2\"]\n"; output != want {
-		t.Errorf("log = %q, want %q", output, want)
+	}
+	if got[2] != longRunning || got[3] != user {
+		t.Error("events without a dropped call were copied; want the stored events returned as is")
+	}
+	wantRecords := []adklogtest.Record{{
+		Level:   slog.LevelWarn,
+		Message: "dropping function calls with no matching function response",
+		Attrs:   map[string]any{"function_call_ids": []string{"orphan_1", "orphan_2"}},
+	}}
+	if diff := cmp.Diff(wantRecords, rec.Records()); diff != "" {
+		t.Errorf("log records mismatch (-want +got):\n%s", diff)
 	}
 	if len(parallel.Content.Parts) != 4 || parallel.Content.Parts[2].FunctionCall == nil || len(onlyOrphan.Content.Parts) != 1 {
 		t.Fatal("pruning mutated the original event parts")
@@ -108,7 +122,7 @@ func TestDropOrphanedFunctionCalls_NothingToDrop(t *testing.T) {
 		{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("hello", "user")}},
 	}
 	output := captureLog(t, func() {
-		got := dropOrphanedFunctionCalls(events)
+		got := dropOrphanedFunctionCalls(t.Context(), events)
 		if !slices.Equal(got, events) {
 			t.Error("dropOrphanedFunctionCalls changed a history with no orphaned call; want the input events returned unchanged")
 		}
