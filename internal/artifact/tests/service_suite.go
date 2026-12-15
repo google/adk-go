@@ -28,7 +28,27 @@ import (
 	"google.golang.org/adk/v2/artifact"
 )
 
-func TestArtifactService(t *testing.T, name string, factory func(t *testing.T) (artifact.Service, error)) {
+// SuiteOption configures backend-specific expectations in [TestArtifactService].
+type SuiteOption func(*suiteConfig)
+
+type suiteConfig struct {
+	nativeJSONMetadata bool
+}
+
+// WithNativeJSONMetadata configures [TestArtifactService] to expect native JSON
+// metadata values (float64 for numbers, bool for booleans) instead of
+// stringified values.
+func WithNativeJSONMetadata() SuiteOption {
+	return func(cfg *suiteConfig) {
+		cfg.nativeJSONMetadata = true
+	}
+}
+
+func TestArtifactService(t *testing.T, name string, factory func(t *testing.T) (artifact.Service, error), opts ...SuiteOption) {
+	var cfg suiteConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
 	t.Run(fmt.Sprintf("Test%sArtifactService", name), func(t *testing.T) {
 		ctx := t.Context()
 		// Create the service using the factory for this sub-test
@@ -70,7 +90,7 @@ func TestArtifactService(t *testing.T, name string, factory func(t *testing.T) (
 		if err != nil {
 			t.Fatalf("Failed to set up service: %v", err)
 		}
-		testArtifactService_GetArtifactVersion(ctx, t, srv, name)
+		testArtifactService_GetArtifactVersion(ctx, t, srv, name, cfg)
 	})
 }
 
@@ -571,7 +591,7 @@ func testArtifactService_Empty(ctx context.Context, t *testing.T, srv artifact.S
 	})
 }
 
-func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, srv artifact.Service, testSuffix string) {
+func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, srv artifact.Service, testSuffix string, cfg suiteConfig) {
 	appName := "testapp"
 	userID := "testuser"
 	sessionID := "testsession"
@@ -595,6 +615,13 @@ func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, s
 		}
 	}
 
+	wantCount := any("2")
+	wantEnabled := any("true")
+	if cfg.nativeJSONMetadata {
+		wantCount = float64(2)
+		wantEnabled = true
+	}
+
 	canonicalURIs := make(map[int64]string)
 	for _, tc := range []struct {
 		name         string
@@ -603,8 +630,8 @@ func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, s
 		wantMimeType string
 		wantMetadata map[string]any
 	}{
-		{name: "latest", wantVersion: 2, wantMimeType: "text/plain", wantMetadata: map[string]any{"version": "v3", "enabled": "true"}},
-		{name: "specific", version: new(int64(1)), wantVersion: 1, wantMimeType: "image/png", wantMetadata: map[string]any{"version": "v2", "count": "2"}},
+		{name: "latest", wantVersion: 2, wantMimeType: "text/plain", wantMetadata: map[string]any{"version": "v3", "enabled": wantEnabled}},
+		{name: "specific", version: new(int64(1)), wantVersion: 1, wantMimeType: "image/png", wantMetadata: map[string]any{"version": "v2", "count": wantCount}},
 		{name: "empty metadata", version: new(int64(0)), wantVersion: 0, wantMimeType: "text/plain", wantMetadata: map[string]any{}},
 	} {
 		t.Run(fmt.Sprintf("GetArtifactVersion_%s_%s", tc.name, testSuffix), func(t *testing.T) {
@@ -685,7 +712,7 @@ func testArtifactService_GetArtifactVersion(ctx context.Context, t *testing.T, s
 		if err != nil {
 			t.Fatalf("GetArtifactVersion() failed: %v", err)
 		}
-		assertArtifactVersion(t, resp.ArtifactVersion, 1, "image/png", map[string]any{"version": "v2", "count": "2"})
+		assertArtifactVersion(t, resp.ArtifactVersion, 1, "image/png", map[string]any{"version": "v2", "count": wantCount})
 	})
 
 	if err := srv.Delete(ctx, &artifact.DeleteRequest{
