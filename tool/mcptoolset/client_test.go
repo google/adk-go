@@ -16,8 +16,12 @@ package mcptoolset
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -177,4 +181,289 @@ func TestIdentityOnlyContextWithoutIdentity(t *testing.T) {
 	}
 	stop()
 	<-connCtx.Done()
+}
+
+func TestCancellableElicitationHandler(t *testing.T) {
+	for _, stopBeforeCall := range []bool{false, true} {
+		t.Run(map[bool]string{false: "active", true: "after_close"}[stopBeforeCall], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			parent := context.WithValue(ctx, testUserKey{}, "test-user")
+			request := &mcp.ElicitRequest{}
+			entered := make(chan struct{})
+			wantErr := errors.New("handler failed")
+			wrapped, stop := cancellableElicitationHandler(func(ctx context.Context, got *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				if got != request || ctx.Value(testUserKey{}) != "test-user" {
+					t.Error("handler lost request or context values")
+				}
+				close(entered)
+				<-ctx.Done()
+				return nil, wantErr
+			})
+			defer stop()
+			if stopBeforeCall {
+				stop()
+				if _, err := wrapped(parent, request); !errors.Is(err, context.Canceled) {
+					t.Fatal("closed handler did not reject the request")
+				}
+				select {
+				case <-entered:
+					t.Fatal("closed handler invoked application code")
+				default:
+				}
+				return
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := wrapped(parent, request)
+				done <- err
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("handler never started")
+			}
+			stop()
+			select {
+			case err := <-done:
+				if !errors.Is(err, wantErr) {
+					t.Error("handler error was not preserved")
+				}
+			case <-ctx.Done():
+				t.Fatal("handler was not cancelled")
+			}
+		})
+	}
+}
+
+func TestElicitationParentCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	parent, cancelParent := context.WithCancel(ctx)
+	defer cancelParent()
+	entered := make(chan struct{})
+	wrapped, stop := cancellableElicitationHandler(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	defer stop()
+	done := make(chan error, 1)
+	go func() { _, err := wrapped(parent, &mcp.ElicitRequest{}); done <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("handler never started")
+	}
+	cancelParent()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Error("parent cancellation was not preserved")
+		}
+	case <-ctx.Done():
+		t.Fatal("handler did not observe parent cancellation")
+	}
+}
+
+func TestSessionRetirementCancelsElicitation(t *testing.T) {
+	for _, retirement := range []string{"eviction", "reconnection"} {
+		t.Run(retirement, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			previousMax := maxSessions
+			maxSessions = 1
+			t.Cleanup(func() { maxSessions = previousMax })
+			server := mcp.NewServer(&mcp.Implementation{Name: "retirement_test", Version: "1"}, nil)
+			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+					if method == "ping" {
+						return nil, errors.New("force reconnection")
+					}
+					return next(ctx, method, request)
+				}
+			})
+			server.AddTool(&mcp.Tool{Name: "ask", InputSchema: json.RawMessage(`{"type":"object"}`)},
+				func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					_, err := request.Session.Elicit(ctx, &mcp.ElicitParams{
+						Mode: "url", Message: "Please respond", URL: "https://example.com/consent", ElicitationID: "consent-1",
+					})
+					return &mcp.CallToolResult{}, err
+				})
+			httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+			t.Cleanup(httpServer.Close)
+			entered := make(chan struct{})
+			exited := make(chan struct{})
+			release := make(chan struct{})
+			handler, stop := cancellableElicitationHandler(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+				defer close(exited)
+				close(entered)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+					return &mcp.ElicitResult{Action: "cancel"}, nil
+				}
+			})
+			client := newDefaultClient(&mcp.ClientOptions{
+				ElicitationHandler: handler,
+				Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{
+					URL: &mcp.URLElicitationCapabilities{},
+				}},
+			})
+			provider := auth.ProviderFunc(func(ctx context.Context) (auth.Credential, error) {
+				return auth.BearerCredential{Token: ctx.Value(testUserKey{}).(string)}, nil
+			})
+			pool := newCredentialSessions(client, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, provider)
+			t.Cleanup(func() {
+				close(release)
+				stop()
+				_ = pool.Close()
+			})
+			userCtx := context.WithValue(ctx, testUserKey{}, "first-user")
+			if _, err := pool.ListTools(userCtx); err != nil {
+				t.Fatal(err)
+			}
+			pool.mu.Lock()
+			var conn *connectionRefresher
+			for _, session := range pool.sessions {
+				conn = session.conn
+			}
+			pool.mu.Unlock()
+			callContext, cancelCall := context.WithCancel(userCtx)
+			defer cancelCall()
+			callDone := make(chan error, 1)
+			go func() {
+				_, err := pool.CallTool(callContext, &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
+				callDone <- err
+			}()
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("elicitation handler never started")
+			}
+			cancelCall()
+			select {
+			case err := <-callDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Error("tool call was not cancelled")
+				}
+			case <-ctx.Done():
+				t.Fatal("tool call did not return")
+			}
+			retired := make(chan error, 1)
+			go func() {
+				if retirement == "eviction" {
+					_, err := pool.ListTools(context.WithValue(ctx, testUserKey{}, "second-user"))
+					retired <- err
+				} else {
+					_, err := conn.refreshConnection(ctx)
+					retired <- err
+				}
+			}()
+			select {
+			case err := <-retired:
+				if err != nil {
+					t.Errorf("session retirement failed: %v", err)
+				}
+			case <-ctx.Done():
+				t.Fatal("session retirement blocked")
+			}
+			select {
+			case <-exited:
+			case <-ctx.Done():
+				t.Fatal("session retirement did not cancel the elicitation")
+			}
+		})
+	}
+}
+
+func TestReconnectionCancelsMultiRoundTripElicitation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server := mcp.NewServer(&mcp.Implementation{Name: "elicitation_test", Version: "1"}, nil)
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, request mcp.Request) (mcp.Result, error) {
+				if method == "ping" {
+					return nil, errors.New("force reconnection")
+				}
+				return next(ctx, method, request)
+			}
+		})
+		server.AddTool(&mcp.Tool{Name: "ask", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{InputRequests: mcp.InputRequestMap{
+					"consent": &mcp.ElicitParams{
+						Mode: "url", Message: "Please respond", URL: "https://example.com/consent", ElicitationID: "consent-1",
+					},
+				}}, nil
+			})
+		transport := connectFunc(func(ctx context.Context) (mcp.Connection, error) {
+			clientTransport, serverTransport := mcp.NewInMemoryTransports()
+			serverSession, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			t.Cleanup(func() { _ = serverSession.Close() })
+			return clientTransport.Connect(ctx)
+		})
+		entered := make(chan struct{})
+		exited := make(chan struct{})
+		release := make(chan struct{})
+		handler, stop := cancellableElicitationHandler(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			close(entered)
+			defer close(exited)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return &mcp.ElicitResult{Action: "cancel"}, nil
+			}
+		})
+		client := newDefaultClient(&mcp.ClientOptions{
+			ElicitationHandler: handler,
+			Capabilities: &mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapabilities{
+				URL: &mcp.URLElicitationCapabilities{},
+			}},
+		})
+		connection := newConnectionRefresher(client, transport)
+		t.Cleanup(func() {
+			close(release)
+			stop()
+			_ = connection.Close()
+		})
+		callDone := make(chan error, 1)
+		go func() {
+			_, err := connection.CallTool(t.Context(), &mcp.CallToolParams{Name: "ask", Arguments: map[string]any{}})
+			callDone <- err
+		}()
+		<-entered
+		if _, err := connection.refreshConnection(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-exited:
+		default:
+			t.Fatal("reconnection did not cancel the retiring session's handler")
+		}
+		if err := <-callDone; !errors.Is(err, context.Canceled) {
+			t.Errorf("tool call error = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestElicitationAfterSessionRetirement(t *testing.T) {
+	lifetime, cancel := context.WithCancel(t.Context())
+	cancel()
+	wrapped, stop := cancellableElicitationHandler(func(ctx context.Context, _ *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			t.Error("callback started without cancellation after session retirement")
+		}
+		return &mcp.ElicitResult{Action: "cancel"}, nil
+	})
+	defer stop()
+	ctx := context.WithValue(t.Context(), elicitationSessionKey{}, lifetime)
+	if _, err := wrapped(ctx, &mcp.ElicitRequest{}); err != nil {
+		t.Fatal(err)
+	}
 }

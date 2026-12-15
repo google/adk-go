@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -34,6 +35,8 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -44,6 +47,11 @@ const (
 
 	executeToolName = "execute_tool"
 	mergeToolName   = "(merged tools)"
+
+	// emptyToolContent replaces legacy tool arguments and results when content
+	// capture on spans is off. The keys stay because the web UI reads them, as
+	// in adk-python.
+	emptyToolContent = "{}"
 )
 
 var (
@@ -52,6 +60,7 @@ var (
 	gcpVertexAgentToolResponseName  = attribute.Key("gcp.vertex.agent.tool_response")
 	gcpVertexAgentInvocationID      = attribute.Key("gcp.vertex.agent.invocation_id")
 	genAIUsageCacheReadInputTokens  = attribute.Key("gen_ai.usage.cache_read.input_tokens")
+	genAIUsageCacheWriteInputTokens = attribute.Key("gen_ai.usage.cache_write.input_tokens")
 	genAIUsageReasoningOutputTokens = attribute.Key("gen_ai.usage.reasoning.output_tokens")
 	genAIToolCallArguments          = attribute.Key("gen_ai.tool.call.arguments")
 	genAIToolCallResult             = attribute.Key("gen_ai.tool.call.result")
@@ -94,16 +103,6 @@ func OverrideTracerForTesting(t interface{ Cleanup(func()) }, tp trace.TracerPro
 	t.Cleanup(func() { tracerOverride.Store(original) })
 }
 
-type TraceAgentResultParams struct {
-	ResponseEvent *session.Event
-	Error         error
-}
-
-// TraceAgentResult records the result of the agent invocation, including status and error.
-func TraceAgentResult(span trace.Span, params TraceAgentResultParams) {
-	RecordError(span, params.Error)
-}
-
 type GenerateContentParams struct {
 	// ModelName is the name of the model being used for generation.
 	ModelName string
@@ -112,12 +111,30 @@ type GenerateContentParams struct {
 	// Request is required.
 	Request *model.LLMRequest
 	Backend genai.Backend
+	// Provider is the gen_ai.provider.name of the call, from
+	// [genaiprovider.Resolve].
+	Provider string
 	// Stream reports whether the model was asked to stream. A call that is not
 	// streamed ends at its one response, whether or not it reports a finish
 	// reason. Unlike adk-python, which waits for the generator to finish, so
 	// the tool a model without finish reasons asks for is not traced inside
 	// the inference.
 	Stream bool
+}
+
+// elapsed is the ended span's duration from its own timestamps, or
+// fallbackEnd minus fallbackStart when the span does not expose them.
+func elapsed(span trace.Span, fallbackStart, fallbackEnd time.Time) time.Duration {
+	if s, ok := span.(interface {
+		StartTime() time.Time
+		EndTime() time.Time
+	}); ok {
+		// From wall-clock readings, without the monotonic one, so the result
+		// equals the duration exporters compute from the span's timestamps
+		// even when the system clock is adjusted while the span is open.
+		return s.EndTime().Round(0).Sub(s.StartTime().Round(0))
+	}
+	return fallbackEnd.Sub(fallbackStart)
 }
 
 // startGenerateContentSpan starts a new semconv generate_content span.
@@ -129,8 +146,8 @@ func startGenerateContentSpan(ctx context.Context, params GenerateContentParams)
 		semconv.GenAIOperationNameGenerateContent,
 		semconv.GenAIRequestModel(modelName),
 	}
-	if provider, ok := providerName(params.ModelName, params.Backend); ok && !useLegacySchema() {
-		attrs = append(attrs, provider)
+	if !useLegacySchema() {
+		attrs = append(attrs, genAIProviderName.String(params.Provider))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("generate_content %s", modelName), trace.WithAttributes(attrs...))
 	// After the sampling decision, not before: converting a whole conversation
@@ -150,12 +167,23 @@ type generateContentResult struct {
 	Response *model.LLMResponse
 	EventID  string
 	Error    error
+	// Canceled reports that the call was canceled. A cancellation is not an
+	// Error, but the call still reports finish reason error.
+	Canceled bool
 	// Responses are every response of the call, in order, ending with
 	// Response. Nil means Response alone. The legacy schema reads only Response.
 	Responses []*model.LLMResponse
 	// RequestModel is the model name requested for the call, used as a
 	// fallback for gen_ai.response.model when no response reports ModelVersion.
 	RequestModel string
+}
+
+// finishErr is the error the finish reason reflects: Error, or a cancellation.
+func (r generateContentResult) finishErr() error {
+	if r.Error == nil && r.Canceled {
+		return context.Canceled
+	}
+	return r.Error
 }
 
 func (r generateContentResult) responses() []*model.LLMResponse {
@@ -183,16 +211,19 @@ func (r generateContentResult) responseModel() string {
 	return r.RequestModel
 }
 
-// usage is the token usage of the latest response that reports any, as a
-// stream may repeat it on every chunk or put it on one.
-func (r generateContentResult) usage() *genai.GenerateContentResponseUsageMetadata {
+// usageResponse is the latest response that reports token usage, as a stream
+// may repeat it on every chunk or put it on one.
+func (r generateContentResult) usageResponse() *model.LLMResponse {
 	if useLegacySchema() {
-		return r.Response.UsageMetadata
+		if r.Response.UsageMetadata == nil {
+			return nil
+		}
+		return r.Response
 	}
 	responses := r.responses()
 	for _, response := range slices.Backward(responses) {
-		if u := response.UsageMetadata; u != nil {
-			return u
+		if response.UsageMetadata != nil {
+			return response
 		}
 	}
 	return nil
@@ -215,12 +246,12 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	var attrs []attribute.KeyValue
 	// Record a finish reason when the call produced a response or an error; a
 	// nil response and nil error means there is no result to describe.
-	if params.Response != nil || params.Error != nil {
-		finishReason := schemaFinishReason(params.Response, params.Error)
+	if err := params.finishErr(); params.Response != nil || err != nil {
+		finishReason := schemaFinishReason(params.Response, err)
 		if !useLegacySchema() {
 			// Omitted rather than guessed when the model reported none, as in
 			// adk-python's _to_finish_reason.
-			finishReason = reportedFinishReason(params.Response, params.Error)
+			finishReason = reportedFinishReason(params.Response, err)
 		}
 		if finishReason != "" {
 			attrs = append(attrs, semconv.GenAIResponseFinishReasons(finishReason))
@@ -233,7 +264,8 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	if model := params.responseModel(); model != "" {
 		attrs = append(attrs, semconv.GenAIResponseModel(model))
 	}
-	if u := params.usage(); u != nil {
+	if resp := params.usageResponse(); resp != nil {
+		u := resp.UsageMetadata
 		attrs = append(attrs,
 			// Tool-use prompt tokens are reported separately from PromptTokenCount and
 			// are billed as input, so they belong in gen_ai.usage.input_tokens. This
@@ -247,6 +279,9 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 			genAIUsageCacheReadInputTokens.Int(int(u.CachedContentTokenCount)),
 			genAIUsageReasoningOutputTokens.Int(int(u.ThoughtsTokenCount)),
 		)
+		if n, _ := resp.CustomMetadata[modelmetadata.AnthropicCacheCreationInputTokens].(int64); n > 0 {
+			attrs = append(attrs, genAIUsageCacheWriteInputTokens.Int64(n))
+		}
 	}
 	return attrs
 }
@@ -257,18 +292,34 @@ type StartExecuteToolSpanParams struct {
 	ToolName string
 	// Args is the arguments of the tool call.
 	Args map[string]any
+	// AgentName is the name of the agent executing the tool.
+	AgentName string
+	// Tool is the tool being executed, or nil if no tool has the name.
+	Tool any
 }
 
 // StartExecuteToolSpan starts a new semconv execute_tool span.
 func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
 	toolName := params.ToolName
+	typ := tooltype.Resolve(params.Tool)
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameExecuteTool,
 		semconv.GenAIToolName(toolName),
 	}
 	legacy := useLegacySchema()
 	if legacy {
-		attrs = append(attrs, gcpVertexAgentToolCallArgsName.String(safeSerialize(params.Args)))
+		args := emptyToolContent
+		if captureContentOnSpans() {
+			args = safeSerialize(params.Args)
+		}
+		attrs = append(attrs, gcpVertexAgentToolCallArgsName.String(args))
+	} else {
+		if params.AgentName != "" {
+			attrs = append(attrs, semconv.GenAIAgentName(params.AgentName))
+		}
+		if typ != "" {
+			attrs = append(attrs, semconv.GenAIToolType(string(typ)))
+		}
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("execute_tool %s", toolName), trace.WithAttributes(attrs...))
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
@@ -319,13 +370,17 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 		return
 	}
 
+	capture := captureContentOnSpans()
 	toolCallID := "<not specified>"
-	toolResponse := "<not specified>"
+	toolResponse := emptyToolContent
+	if capture {
+		toolResponse = "<not specified>"
+	}
 	if functionResponse != nil {
 		if functionResponse.ID != "" {
 			toolCallID = functionResponse.ID
 		}
-		if functionResponse.Response != nil {
+		if capture && functionResponse.Response != nil {
 			toolResponse = safeSerialize(functionResponse.Response)
 		}
 	}
@@ -336,9 +391,10 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
-// error.type. A nil err records nothing. Every span set to ERROR goes through it.
+// error.type. A nil or canceled err records nothing. Every span set to ERROR
+// goes through it.
 func RecordError(span trace.Span, err error) {
-	if err == nil {
+	if err = notCanceledError(err); err == nil {
 		return
 	}
 	span.RecordError(err)
@@ -366,35 +422,6 @@ func errorType(err error) attribute.KeyValue {
 	return semconv.ErrorType(err)
 }
 
-// WrapYield wraps a yield function to add tracing of values returned by iterators. Read [iter.Seq2] for more information about yield.
-// Limitations:
-// * if yield is called multiple times, then the span will be finalized with the values from the last call.
-//
-// Parameters:
-//
-//	span: The OpenTelemetry span to be managed.
-//	yield: The original yield function `func(T, error) bool`.
-//	finalizeSpan: A function `func(trace.Span, T, error)` called just before the span is ended to record final attributes.
-//
-// Returns:
-//
-//	wrapped: A wrapped yield function with the same signature as the original.
-//	endSpan: A function to be called via `defer` to ensure the span is finalized with capture data and ended.
-func WrapYield[T any](span trace.Span, yield func(T, error) bool, finalizeSpan func(trace.Span, T, error)) (wrapped func(T, error) bool, endSpan func()) {
-	var val T
-	var err error
-	wrapped = func(v T, e error) bool {
-		val = v
-		err = e
-		return yield(v, e)
-	}
-	endSpan = func() {
-		finalizeSpan(span, val, err)
-		span.End()
-	}
-	return wrapped, endSpan
-}
-
 // StartTrace starts a new span with the given name.
 func StartTrace(ctx context.Context, traceName string) (context.Context, trace.Span) {
 	return tracer().Start(ctx, traceName)
@@ -414,9 +441,13 @@ func TraceMergedToolCallsResult(span trace.Span, fnResponseEvent *session.Event,
 		semconv.GenAIToolDescriptionKey.String(mergeToolName),
 	}
 	if useLegacySchema() {
+		toolResponse := emptyToolContent
+		if captureContentOnSpans() {
+			toolResponse = safeSerialize(fnResponseEvent)
+		}
 		attributes = append(attributes,
 			gcpVertexAgentToolCallArgsName.String("N/A"),
-			gcpVertexAgentToolResponseName.String(safeSerialize(fnResponseEvent)))
+			gcpVertexAgentToolResponseName.String(toolResponse))
 	}
 	if fnResponseEvent != nil {
 		attributes = append(attributes, gcpVertexAgentEventID.String(fnResponseEvent.ID))
