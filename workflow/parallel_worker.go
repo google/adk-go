@@ -173,6 +173,11 @@ func (n *ParallelWorker) runWorker(ctx agent.Context, idx int, item any, sem cha
 			<-sem
 		}
 	}()
+	defer func() {
+		if r := recover(); r != nil {
+			resCh <- workerResult{index: idx, err: fmt.Errorf("node %q panicked: %v", n.wrapped.Name(), r)}
+		}
+	}()
 
 	retryCfg := n.retryCfg
 	failedAttempts := 0
