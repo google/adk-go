@@ -2330,12 +2330,12 @@ func TestFirestoreService_Get_OrdersTiedTimestampsByRevision(t *testing.T) {
 	}
 }
 
-// adk-python stores an event's "timestamp" field as its float time rounded
-// half to even (firestore_session_service.py:706 in 2.16.0). The values below
-// are a float half way between two microseconds and the field google-adk
-// 2.16.0 writes for it. Rounded half away from zero, the event would be a
-// microsecond after the field After is compared against, and resuming from
-// its Timestamp would skip it.
+// adk-python stores an event's "timestamp" field as datetime.fromtimestamp of
+// its float time (firestore_session_service.py:706 in 2.16.0). The values
+// below are a float that session.Event decodes a microsecond later than
+// Python does, and the field google-adk 2.16.0 writes for it. Decoded that
+// way, the event would be after the field After is compared against, and
+// resuming from its Timestamp would skip it.
 func TestFirestoreService_Get_PythonEventTimestampMatchesAfter(t *testing.T) {
 	ctx := t.Context()
 	svc, srv := newTestService(t, Config{})
@@ -2376,9 +2376,10 @@ func TestFirestoreService_Get_PythonEventTimestampMatchesAfter(t *testing.T) {
 // adk-python sets a compaction's range from the float times of the events it
 // summarizes (apps/llm_event_summarizer.py:168 in 2.16.1) and treats an event
 // at either end as covered. The documents below are what google-adk 2.16.1
-// stores for two events and a compaction of both, the first event at a float
-// half way between two microseconds. Read back, the compaction must still
-// cover both events, so building the prompt replaces them with the summary.
+// stores for two events and a compaction of both, each event at a float that
+// session.Event decodes a microsecond later than Python does. Read back, the
+// range must still start and end at those events, so building the prompt
+// replaces them with the summary.
 func TestFirestoreService_Get_PythonCompactionCoversItsEvents(t *testing.T) {
 	ctx := t.Context()
 	svc, srv := newTestService(t, Config{})
@@ -2401,12 +2402,12 @@ func TestFirestoreService_Get_PythonCompactionCoversItsEvents(t *testing.T) {
 		},
 		{
 			id:        "py-b",
-			eventData: `{"content":{"parts":[{"text":"second"}],"role":"model"},"id":"py-b","invocation_id":"inv-1","author":"agent","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{}},"node_info":{"path":""},"timestamp":1765134365.5}`,
-			field:     time.Date(2025, 12, 7, 19, 6, 5, 500000000, time.UTC),
+			eventData: `{"content":{"parts":[{"text":"second"}],"role":"model"},"id":"py-b","invocation_id":"inv-1","author":"agent","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{}},"node_info":{"path":""},"timestamp":1765134365.2441125}`,
+			field:     time.Date(2025, 12, 7, 19, 6, 5, 244112000, time.UTC),
 		},
 		{
 			id:        "py-c",
-			eventData: `{"id":"py-c","invocation_id":"inv-2","author":"user","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1765134364.2441125,"end_timestamp":1765134365.5,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"timestamp":1765134366.0}`,
+			eventData: `{"id":"py-c","invocation_id":"inv-2","author":"user","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1765134364.2441125,"end_timestamp":1765134365.2441125,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"timestamp":1765134366.0}`,
 			field:     time.Date(2025, 12, 7, 19, 6, 6, 0, time.UTC),
 		},
 	} {
@@ -2422,8 +2423,16 @@ func TestFirestoreService_Get_PythonCompactionCoversItsEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get() error = %v", err)
 	}
+	events := slices.Collect(resp.Session.Events().All())
+	if len(events) != 3 || events[2].Actions.Compaction == nil {
+		t.Fatalf("Get() returned %d events, want py-a, py-b and the compaction py-c", len(events))
+	}
+	c := events[2].Actions.Compaction
+	if !c.StartTimestamp.Equal(events[0].Timestamp) || !c.EndTimestamp.Equal(events[1].Timestamp) {
+		t.Errorf("compaction range = [%v, %v], want the events' times [%v, %v]", c.StartTimestamp, c.EndTimestamp, events[0].Timestamp, events[1].Timestamp)
+	}
 	var texts []string
-	for _, ev := range compactioninternal.Apply(slices.Collect(resp.Session.Events().All())) {
+	for _, ev := range compactioninternal.Apply(events) {
 		if ev.Content != nil {
 			for _, p := range ev.Content.Parts {
 				texts = append(texts, p.Text)
@@ -2443,16 +2452,19 @@ func TestPythonEpochSeconds(t *testing.T) {
 		secs float64
 		want int64 // microseconds since the epoch
 	}{
-		{name: "half_way_rounds_to_even", secs: 1765134364.2441125, want: 1765134364244112},
+		{name: "half_microsecond_rounds_down_to_even", secs: 1765134364.0078125, want: 1765134364007812},
+		{name: "half_microsecond_rounds_up_to_even", secs: 1765134364.0234375, want: 1765134364023438},
+		{name: "scaled_epoch_lands_on_half", secs: 1765134364.2441125, want: 1765134364244112},
 		{name: "fraction_rounded_on_its_own", secs: 1765134364.2441134, want: 1765134364244113},
 		{name: "carries_into_next_second", secs: 1765134364.9999995, want: 1765134365000000},
 		{name: "whole_second", secs: 1765134364, want: 1765134364000000},
 		{name: "negative", secs: -1.5000005, want: -1500001},
-		{name: "negative_half_way_rounds_to_zero", secs: -5e-07, want: 0},
+		{name: "negative_tie_rounds_to_zero", secs: -5e-07, want: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, want := pythonEpochSeconds(tc.secs), time.UnixMicro(tc.want); !got.Equal(want) {
-				t.Errorf("pythonEpochSeconds(%v) = %v, want %v", tc.secs, got, want.UTC())
+			want := time.UnixMicro(tc.want).UTC()
+			if got := pythonEpochSeconds(tc.secs); !got.Equal(want) || got.Location() != time.UTC {
+				t.Errorf("pythonEpochSeconds(%v) = %v, want %v", tc.secs, got, want)
 			}
 		})
 	}

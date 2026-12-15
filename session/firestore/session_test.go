@@ -207,9 +207,10 @@ func TestSerializationAndParsingHelpers(t *testing.T) {
 		if got := parseUpdateTime(float64(want.Unix())); !got.Equal(want) {
 			t.Errorf("parseUpdateTime(float64) = %v, want %v", got, want)
 		}
-		// Rounded half to even, as Python's datetime.fromtimestamp does.
-		if got, half := parseUpdateTime(1765134364.2441125), time.UnixMicro(1765134364244112); !got.Equal(half) {
-			t.Errorf("parseUpdateTime(1765134364.2441125) = %v, want %v", got, half)
+		// A half microsecond, rounded to even as Python's
+		// datetime.fromtimestamp does.
+		if got, half := parseUpdateTime(1765134364.0078125), time.UnixMicro(1765134364007812); !got.Equal(half) {
+			t.Errorf("parseUpdateTime(1765134364.0078125) = %v, want %v", got, half)
 		}
 		if got := parseUpdateTime(want.Unix()); !got.Equal(want) {
 			t.Errorf("parseUpdateTime(int64) = %v, want %v", got, want)
