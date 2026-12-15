@@ -15,6 +15,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -62,7 +64,6 @@ type redactor struct {
 	pattern *regexp.Regexp
 
 	mu        sync.Mutex
-	nextID    int
 	originals map[invocationKey]map[string]string // session+invocation -> placeholder -> original
 }
 
@@ -158,10 +159,10 @@ func (r *redactor) replaceLocked(key invocationKey, changed *bool) func(string) 
 				originals = map[string]string{}
 				r.originals[key] = originals
 			}
-			// The invocation ID and monotonic counter keep a placeholder from
-			// an earlier turn or paused run from colliding with a later one.
-			r.nextID++
-			placeholder := fmt.Sprintf("[redacted:%s#%d]", key.invocationID, r.nextID)
+			// A random placeholder never repeats, so one stored by an earlier
+			// turn, or by a paused run before a restart, cannot be restored
+			// with a later value.
+			placeholder := fmt.Sprintf("[redacted:%s]", rand.Text())
 			originals[placeholder] = match
 			return placeholder
 		})
@@ -188,8 +189,8 @@ func (r *redactor) restore(key invocationKey, req *model.LLMRequest) {
 }
 
 // rewriteContent returns a copy of c with f applied to text parts and to
-// strings inside function call arguments and function responses (walking
-// map[string]any, []any, []string, and *genai.FunctionCall).
+// strings inside function call arguments and function responses, including
+// typed values nested in them.
 func rewriteContent(c *genai.Content, f func(string) string) *genai.Content {
 	if c == nil {
 		return nil
@@ -255,7 +256,19 @@ func rewriteValue(v any, f func(string) string) any {
 		fc := *v
 		fc.Args = rewriteValue(v.Args, f).(map[string]any)
 		return &fc
-	default:
+	case nil, bool, float64:
 		return v
+	default:
+		// Other typed values, such as a tool's []map[string]string result, are
+		// rewritten through their JSON form.
+		b, err := json.Marshal(v)
+		if err != nil {
+			return v
+		}
+		var j any
+		if err := json.Unmarshal(b, &j); err != nil {
+			return v
+		}
+		return rewriteValue(j, f)
 	}
 }

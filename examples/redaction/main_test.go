@@ -294,19 +294,23 @@ func TestRedactionHITLResume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := runner.New(runner.Config{
-		AppName:           "app",
-		Agent:             a,
-		SessionService:    session.InMemoryService(),
-		AutoCreateSession: true,
-		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	sessions := session.InMemoryService()
+	newRunner := func(p *plugin.Plugin) *runner.Runner {
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             a,
+			SessionService:    sessions,
+			AutoCreateSession: true,
+			PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
 	}
 
 	var inv1, inv2 string
-	for ev, err := range r.Run(t.Context(), "user", "s", genai.NewContentFromText("My SSN is "+ssn+".", genai.RoleUser), agent.RunConfig{}) {
+	for ev, err := range newRunner(p).Run(t.Context(), "user", "s", genai.NewContentFromText("My SSN is "+ssn+".", genai.RoleUser), agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +326,13 @@ func TestRedactionHITLResume(t *testing.T) {
 			},
 		}},
 	}
-	for ev, err := range r.Run(t.Context(), "user", "s", resumeMsg, agent.RunConfig{}) {
+	// A fresh plugin stands in for a process restart between the pause and
+	// the answer, so the placeholder must not repeat across plugin instances.
+	p2, err := newRedactionPlugin(ssnPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev, err := range newRunner(p2).Run(t.Context(), "user", "s", resumeMsg, agent.RunConfig{}) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -359,11 +369,11 @@ func TestRedactionTypedValuesAndStateDelta(t *testing.T) {
 	listTool, err := functiontool.New(functiontool.Config{
 		Name:        "list_ssns",
 		Description: "Return a slice of SSNs.",
-	}, func(ctx agent.Context, _ map[string]any) ([]string, error) {
+	}, func(ctx agent.Context, _ map[string]any) ([]map[string]string, error) {
 		if err := ctx.State().Set("tool_secret", ssn); err != nil {
 			return nil, err
 		}
-		return []string{ssn}, nil
+		return []map[string]string{{"ssn": ssn}}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +429,7 @@ func TestRedactionTypedValuesAndStateDelta(t *testing.T) {
 	}
 
 	// Turn 1 triggers RequireConfirmation (nested *genai.FunctionCall), []any, and SSN map key.
-	// Turn 2 has no SSN in the prompt (!changed path), triggers []string tool result, and writes OutputKey.
+	// Turn 2 has no SSN in the prompt (!changed path), triggers a typed tool result, and writes OutputKey.
 	for _, prompt := range []string{"Confirm " + ssn, "List without secret"} {
 		for ev, err := range r.Run(t.Context(), "user", "s", genai.NewContentFromText(prompt, genai.RoleUser), agent.RunConfig{}) {
 			if err != nil {
