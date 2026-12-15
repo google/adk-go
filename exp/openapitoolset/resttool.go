@@ -300,7 +300,7 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 	return t.mapResponse(resp)
 }
 
-func ReadBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+func readBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "text/plain; charset=utf-8"
@@ -322,7 +322,7 @@ func ReadBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 // mapResponse turns an HTTP response into the tool's result.
 func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, err := ReadBody(resp, maxErrorBodyBytes)
+		body, err := readBody(resp, maxErrorBodyBytes)
 		// body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
 		msg := ""
 		if err != nil {
@@ -338,7 +338,7 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 		contentType = "text/plain; charset=utf-8"
 	}
 
-	body, err := ReadBody(resp, 0)
+	body, err := readBody(resp, 0)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: read response for tool %q: %w", t.name, err)
 	}
