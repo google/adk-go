@@ -97,10 +97,12 @@
             "attributes": {
               "error.type": "*errors.errorString",
               "gcp.vertex.agent.event_id": "PRESENT",
+              "gen_ai.agent.name": "some_root_agent",
               "gen_ai.operation.name": "execute_tool",
               "gen_ai.tool.call.id": "PRESENT",
               "gen_ai.tool.description": "A sample tool.",
-              "gen_ai.tool.name": "some_tool"
+              "gen_ai.tool.name": "some_tool",
+              "gen_ai.tool.type": "function"
             },
             "status": "ERROR",
             "children": [],
