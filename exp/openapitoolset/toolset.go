@@ -140,6 +140,7 @@ func New(cfg Config) (*Toolset, error) {
 			scheme = cfg.AuthScheme
 		}
 		t := newRESTAPITool(name, op.description, op.endpoint, op.operationID, op.params, op.body, scheme)
+		t.operation = op.operation
 		t.authCredential = cfg.AuthCredential
 		t.client = cfg.HTTPClient
 		t.headerProvider = cfg.HeaderProvider

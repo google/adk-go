@@ -39,6 +39,9 @@ type parsedOperation struct {
 	// authScheme is the scheme the operation's security requirement names,
 	// or nil when it needs none.
 	authScheme *toolauth.Scheme
+	// operation is the JSON of the Operation object, with the path item's
+	// parameters merged in and local references resolved.
+	operation []byte
 }
 
 // httpMethods are the operation keys of a path item, in the order
@@ -78,6 +81,14 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 		return nil, nil
 	}
 	paths := doc.Paths.Map()
+	// The document as JSON, which the operations' local references are
+	// resolved against.
+	var root map[string]any
+	if b, err := json.Marshal(doc); err != nil {
+		return nil, err
+	} else if err := json.Unmarshal(b, &root); err != nil {
+		return nil, err
+	}
 
 	var ops []*parsedOperation
 	for _, path := range orderedKeys(paths, pathItemOrigin) {
@@ -92,6 +103,9 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 			}
 			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, globalScheme, schemes, preserveNames)
 			if err != nil {
+				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
+			}
+			if parsed.operation, err = resolvedOperationJSON(parsed.operation, root); err != nil {
 				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
 			}
 			ops = append(ops, parsed)
@@ -156,6 +170,10 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 	if description == "" {
 		description = op.Summary
 	}
+	opJSON, err := json.Marshal(op)
+	if err != nil {
+		return nil, err
+	}
 	return &parsedOperation{
 		name:        truncate(snakeCase(op.OperationID), maxToolNameLength),
 		description: description,
@@ -164,7 +182,64 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 		params:      parameters,
 		body:        body,
 		authScheme:  scheme,
+		operation:   opJSON,
 	}, nil
+}
+
+// resolvedOperationJSON returns the operation JSON op with every local
+// reference "#/..." replaced by the value it points at in root. A reference
+// that refers back to a value it is nested in is cut to {}, as schemas are
+// for the function declaration; one that points at nothing is left as is.
+func resolvedOperationJSON(op []byte, root map[string]any) ([]byte, error) {
+	var v any
+	if err := json.Unmarshal(op, &v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(resolveLocalRefs(v, root, map[string]bool{}))
+}
+
+func resolveLocalRefs(v any, root map[string]any, active map[string]bool) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if ref, ok := x["$ref"].(string); ok && strings.HasPrefix(ref, "#/") {
+			if active[ref] {
+				return map[string]any{}
+			}
+			if target, ok := jsonPointer(root, ref[2:]); ok {
+				active[ref] = true
+				defer delete(active, ref)
+				return resolveLocalRefs(target, root, active)
+			}
+		}
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[k] = resolveLocalRefs(val, root, active)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = resolveLocalRefs(val, root, active)
+		}
+		return out
+	}
+	return v
+}
+
+// jsonPointer looks up the JSON pointer p (without its leading "#/") in root.
+func jsonPointer(root any, p string) (any, bool) {
+	cur := root
+	for tok := range strings.SplitSeq(p, "/") {
+		tok = strings.ReplaceAll(strings.ReplaceAll(tok, "~1", "/"), "~0", "~")
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if cur, ok = m[tok]; !ok {
+			return nil, false
+		}
+	}
+	return cur, true
 }
 
 // decodeScheme converts a kin-openapi security scheme to a toolauth one. Both

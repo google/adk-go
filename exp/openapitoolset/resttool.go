@@ -98,6 +98,8 @@ type RESTAPITool struct {
 	authCredential *toolauth.Credential
 	// parameters is the JSON schema of the arguments.
 	parameters map[string]any
+	// operation is the JSON of the Operation object the tool was made from.
+	operation []byte
 
 	client         *http.Client
 	headerProvider func(agent.ReadonlyContext) (map[string]string, error)
@@ -126,7 +128,12 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
 	}
 	operationID := op.OperationID
+	opJSON, err := json.Marshal(op)
+	if err != nil {
+		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
+	}
 	t := newRESTAPITool(truncate(cfg.Name, maxToolNameLength), cfg.Description, cfg.Endpoint, operationID, params, body, cfg.AuthScheme)
+	t.operation = opJSON
 	t.authCredential = cfg.AuthCredential
 	t.client = cfg.HTTPClient
 	t.headerProvider = cfg.HeaderProvider
@@ -166,6 +173,35 @@ func (t *RESTAPITool) Description() string {
 // IsLongRunning implements [tool.Tool]. It returns false.
 func (t *RESTAPITool) IsLongRunning() bool {
 	return false
+}
+
+// Endpoint returns where the tool sends its request.
+func (t *RESTAPITool) Endpoint() Endpoint {
+	return t.endpoint
+}
+
+// AuthScheme returns the scheme the tool authenticates with, or nil when it
+// needs no authentication. For a tool of a [Toolset] it is
+// [Config.AuthScheme] when set, else the scheme the operation's security
+// requirement names in the spec. The caller must not modify it.
+func (t *RESTAPITool) AuthScheme() *toolauth.Scheme {
+	return t.authScheme
+}
+
+// Operation returns the OpenAPI Operation object the tool was made from, as
+// decoded from JSON. For a tool of a [Toolset], the path's parameters are
+// merged into it, an operationId derived from the path and method is filled
+// in when the spec has none, and local $ref references are inlined, cut
+// where they refer back to a value they are nested in. For a tool made with
+// [NewRESTAPITool] it is RESTAPIToolConfig.Operation as kin-openapi reads
+// it. Each call returns a new map, which the caller may modify.
+func (t *RESTAPITool) Operation() map[string]any {
+	out := map[string]any{}
+	if len(t.operation) > 0 {
+		// t.operation was produced by json.Marshal, so it decodes.
+		_ = json.Unmarshal(t.operation, &out)
+	}
+	return out
 }
 
 // Declaration returns the tool's function declaration. Its parameters are a

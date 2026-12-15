@@ -132,6 +132,52 @@ func TestToolExisting(t *testing.T) {
 	}
 }
 
+func TestToolAccessors(t *testing.T) {
+	ts, err := New(Config{Spec: loadFixture(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get, ok := ts.Tool("calendar_calendars_get")
+	if !ok {
+		t.Fatal("calendar_calendars_get not found")
+	}
+	wantEndpoint := Endpoint{BaseURL: "https://www.googleapis.com/calendar/v3", Path: "/calendars/{calendarId}", Method: "get"}
+	if got := get.Endpoint(); got != wantEndpoint {
+		t.Errorf("Endpoint() = %+v, want %+v", got, wantEndpoint)
+	}
+	if s := get.AuthScheme(); s == nil || s.Type != "oauth2" {
+		t.Errorf("AuthScheme() = %+v, want oauth2", s)
+	}
+
+	op := get.Operation()
+	if op["operationId"] != "calendar.calendars.get" {
+		t.Errorf("operationId = %v", op["operationId"])
+	}
+	params, _ := op["parameters"].([]any)
+	// calendarId, then the seven path-level parameters merged in.
+	if len(params) != 8 {
+		t.Fatalf("got %d parameters, want 8: %v", len(params), params)
+	}
+	first, _ := params[0].(map[string]any)
+	if first["name"] != "calendarId" || first["in"] != "path" || first["required"] != true {
+		t.Errorf("parameters[0] = %v, want the calendarId path parameter", first)
+	}
+	// A path-level parameter is a $ref in the spec; it is inlined.
+	last, _ := params[7].(map[string]any)
+	if _, isRef := last["$ref"]; isRef || last["name"] != "userIp" {
+		t.Errorf("parameters[7] = %v, want the inlined userIp parameter", last)
+	}
+	schema := op["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
+	if _, isRef := schema["$ref"]; isRef || schema["type"] != "object" {
+		t.Errorf("response schema = %v, want the inlined Calendar schema", schema)
+	}
+
+	op["operationId"] = "changed"
+	if get.Operation()["operationId"] != "calendar.calendars.get" {
+		t.Error("modifying the result of Operation() changed the tool")
+	}
+}
+
 func TestToolNonExisting(t *testing.T) {
 	ts, err := New(Config{Spec: loadFixture(t)})
 	if err != nil {

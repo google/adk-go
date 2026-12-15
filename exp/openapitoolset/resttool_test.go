@@ -66,6 +66,33 @@ func TestNewRESTAPIToolEmptyOperation(t *testing.T) {
 	if tl.authScheme != nil {
 		t.Errorf("authScheme = %+v, want nil (RESTAPITool ignores the operation's security)", tl.authScheme)
 	}
+	if op := tl.Operation(); len(op) != 0 {
+		t.Errorf("Operation() = %v, want empty", op)
+	}
+}
+
+func TestNewRESTAPIToolOperation(t *testing.T) {
+	tl, err := NewRESTAPITool(RESTAPIToolConfig{
+		Name:     "get_item",
+		Endpoint: Endpoint{BaseURL: "https://example.com", Path: "/items/{id}", Method: "get"},
+		Operation: map[string]any{
+			"operationId": "getItem",
+			"parameters":  []any{map[string]any{"name": "id", "in": "path", "required": true, "schema": map[string]any{"type": "string"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := tl.Endpoint(); got.Path != "/items/{id}" || got.Method != "get" {
+		t.Errorf("Endpoint() = %+v", got)
+	}
+	op := tl.Operation()
+	if op["operationId"] != "getItem" {
+		t.Errorf("operationId = %v, want getItem", op["operationId"])
+	}
+	if params, _ := op["parameters"].([]any); len(params) != 1 {
+		t.Errorf("parameters = %v, want one", op["parameters"])
+	}
 }
 
 func TestNewRESTAPIToolRequiresName(t *testing.T) {
