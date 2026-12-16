@@ -16,6 +16,7 @@ package session_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -888,4 +889,78 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
+	ctx := t.Context()
+	s := session.InMemoryService()
+
+	inputState := map[string]any{
+		"temp:scratch": "secret",
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+	}
+
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+		State:     inputState,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	// Mutating the caller's map after Create must not affect stored state.
+	inputState["topic"] = "mutated"
+	inputState["injected"] = "bad"
+
+	checkState := func(t *testing.T, label string, st session.ReadonlyState) {
+		t.Helper()
+		if val, err := st.Get("temp:scratch"); !errors.Is(err, session.ErrStateKeyNotExist) {
+			t.Errorf("%s: Get(temp:scratch) = (%v, %v), want ErrStateKeyNotExist", label, val, err)
+		}
+		if val, err := st.Get("injected"); !errors.Is(err, session.ErrStateKeyNotExist) {
+			t.Errorf("%s: Get(injected) = (%v, %v), want ErrStateKeyNotExist", label, val, err)
+		}
+		for k, want := range map[string]any{
+			"app:theme":   "dark",
+			"user:locale": "en",
+			"topic":       "go",
+		} {
+			got, err := st.Get(k)
+			if err != nil {
+				t.Errorf("%s: Get(%q) error = %v, want %v", label, k, err, want)
+				continue
+			}
+			if got != want {
+				t.Errorf("%s: Get(%q) = %v, want %v", label, k, got, want)
+			}
+		}
+	}
+
+	checkState(t, "Create", created.Session.State())
+
+	got, err := s.Get(ctx, &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	checkState(t, "Get", got.Session.State())
+
+	listed, err := s.List(ctx, &session.ListRequest{
+		AppName: "app",
+		UserID:  "user",
+	})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("List() returned %d sessions, want 1", len(listed.Sessions))
+	}
+	checkState(t, "List", listed.Sessions[0].State())
 }
