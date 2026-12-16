@@ -132,11 +132,11 @@ func carriesOutput(resp *model.LLMResponse) bool {
 }
 
 // Record records the duration and token usage of the whole call, given how
-// long it took, and accumulates reported tokens into any active agent scope on
-// ctx when experimental token metrics are enabled. Every call records the
-// duration and token histograms once, failed calls included, with usage the
-// call did not report as zero tokens. The usage counters get only the tokens
-// the call reported.
+// long it took, and accumulates reported tokens into any active agent or
+// workflow scopes on ctx when their experimental features are enabled. Every
+// call records the duration and token histograms once, failed calls included,
+// with usage the call did not report as zero tokens. The usage counters get
+// only the tokens the call reported.
 func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	var responseModel string
 	if len(c.responses) > 0 {

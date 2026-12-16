@@ -25,15 +25,20 @@ func TestRead(t *testing.T) {
 		want     bool
 	}{
 		{"unset", "", "", TokenUsage, false},
-		{"blanket true", "true", "", TokenUsage, true},
-		{"blanket 1", "1", "", TokenUsage, true},
-		{"blanket trimmed uppercase", " TRUE ", "", TokenUsage, true},
+		{"unset workflow", "", "", Workflow, false},
+		{"blanket true", "true", "", TokenUsage | Workflow, true},
+		{"blanket 1", "1", "", TokenUsage | Workflow, true},
+		{"blanket trimmed uppercase", " TRUE ", "", Workflow, true},
+		{"blanket true overrides narrower features", "true", "token_usage", Workflow, true},
 		{"blanket false leaves features active", "false", "token_usage", TokenUsage, true},
-		{"blanket 0 leaves features active", "0", "token_usage", TokenUsage, true},
+		{"blanket 0 leaves features active", "0", "workflow", Workflow, true},
 		{"blanket yes is not truthy", "yes", "", TokenUsage, false},
 		{"single named feature", "", "token_usage", TokenUsage, true},
-		{"whitespace and case normalized", "", " Token_Usage ", TokenUsage, true},
-		{"unrecognized and empty entries ignored", "", ",unknown_feature, ,token_usage,", TokenUsage, true},
+		{"other feature stays off", "", "token_usage", Workflow, false},
+		{"multi-gate requires all", "", "workflow", Workflow | TokenUsage, false},
+		{"multi-gate with both", "", "workflow,token_usage", Workflow | TokenUsage, true},
+		{"whitespace and case normalized", "", " Token_Usage , Workflow ", TokenUsage | Workflow, true},
+		{"unrecognized and empty entries ignored", "", ",unknown_feature, ,workflow,", Workflow, true},
 		{"only unrecognized", "", "not_a_feature", TokenUsage, false},
 	}
 

@@ -30,9 +30,13 @@ const (
 type Features uint8
 
 const (
-	// TokenUsage gates experimental per-agent token rollup metrics.
+	// TokenUsage gates experimental per-agent token rollup metrics, and
+	// (together with Workflow) per-workflow token rollup metrics.
 	TokenUsage Features = 1 << iota
-	all                 = ^Features(0)
+	// Workflow gates experimental per-workflow rollup metrics (token rollups
+	// also require TokenUsage).
+	Workflow
+	all = ^Features(0)
 )
 
 // Has reports whether every feature bit in required is enabled.
@@ -59,6 +63,8 @@ func Read() Features {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "token_usage":
 			enabled |= TokenUsage
+		case "workflow":
+			enabled |= Workflow
 		}
 	}
 	return enabled

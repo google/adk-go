@@ -315,8 +315,8 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End ends the span, counts the tool call against the enclosing agent, and
-// records gen_ai.execute_tool.duration.
+// End ends the span, counts the tool call against the enclosing agent and
+// workflow scopes, and records gen_ai.execute_tool.duration.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)

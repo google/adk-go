@@ -25,10 +25,11 @@
 // format of earlier releases, until at least March 31, 2027.
 // otel_semconv_1_44 (or 2) names the default. Values are case-insensitive.
 //
-// Experimental per-agent rollup metrics (adk.experimental.*) are off by
-// default. Set ADK_EXPERIMENTAL_TELEMETRY=true (or 1) to enable all of them,
-// or ADK_EXPERIMENTAL_TELEMETRY_FEATURES to a comma-separated list of feature
-// names (token_usage).
+// Experimental per-agent and per-workflow rollup metrics (adk.experimental.*)
+// are off by default. Set ADK_EXPERIMENTAL_TELEMETRY=true (or 1) to enable
+// all of them, or ADK_EXPERIMENTAL_TELEMETRY_FEATURES to a comma-separated
+// list of feature names (token_usage, workflow); per-workflow token rollups
+// require workflow alongside token_usage.
 package telemetry
 
 import (

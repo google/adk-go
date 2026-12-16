@@ -71,7 +71,7 @@ func TestRecordAgentToolAndWorkflowMetrics(t *testing.T) {
 		Duration:  50 * time.Millisecond,
 		Err:       genai.APIError{Code: 503},
 	})
-	RecordInvokeWorkflowDuration(ctx, InvokeWorkflowParams{
+	RecordInvokeWorkflow(ctx, InvokeWorkflowParams{
 		WorkflowName: "pipeline",
 		Nested:       true,
 		Duration:     2 * time.Second,
@@ -208,6 +208,136 @@ func TestAgentScopeTokenGating(t *testing.T) {
 		}
 		if p := findAgent("adk.experimental.invoke_agent.total_tokens", "output_only"); p.Value != 15 {
 			t.Errorf("output_only total_tokens = %v, want 15", p.Value)
+		}
+	})
+}
+
+func TestWorkflowScopeAndHotPathGating(t *testing.T) {
+	t.Run("disabled features skip workflow accumulation on hot path", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "")
+		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+
+		if HasWorkflowScope(t.Context()) {
+			t.Fatal("HasWorkflowScope(plain ctx) = true, want false")
+		}
+		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
+		if !HasWorkflowScope(wfCtx) {
+			t.Fatal("HasWorkflowScope(wfCtx) = false, want true")
+		}
+		aCtx, as := WithAgentScope(wfCtx)
+
+		CountInferenceCall(aCtx)
+		CountToolCall(aCtx)
+		accumulateTokens(aCtx, tokenusage.Usage{Input: 100, Output: 25})
+
+		if as.inferenceCalls.Load() != 1 || as.toolCalls.Load() != 1 {
+			t.Errorf("agent call counts = (%d, %d), want (1, 1)", as.inferenceCalls.Load(), as.toolCalls.Load())
+		}
+		if ws.inferenceCalls.Load() != 0 || ws.toolCalls.Load() != 0 {
+			t.Errorf("workflow counts = (%d, %d), want (0, 0) when workflow disabled",
+				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+		}
+		if _, reported := ws.tokens.Snapshot(); reported {
+			t.Error("workflow tokens accumulated despite workflow/token_usage disabled")
+		}
+	})
+
+	t.Run("token_usage only skips workflow counts and tokens on hot path", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "")
+		t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage")
+
+		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
+		aCtx, as := WithAgentScope(wfCtx)
+
+		CountInferenceCall(aCtx)
+		CountToolCall(aCtx)
+		accumulateTokens(aCtx, tokenusage.Usage{Input: 40, Output: 10})
+
+		if _, reported := as.tokens.Snapshot(); !reported {
+			t.Error("agent tokens not accumulated despite token_usage enabled")
+		}
+		if ws.inferenceCalls.Load() != 0 || ws.toolCalls.Load() != 0 {
+			t.Errorf("workflow counts = (%d, %d), want (0, 0) when only token_usage enabled",
+				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+		}
+		if _, reported := ws.tokens.Snapshot(); reported {
+			t.Error("workflow tokens accumulated despite workflow disabled")
+		}
+	})
+
+	t.Run("workflow only accumulates counts but omits tokens on hot path and flush", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "")
+		t.Setenv(experimentalTelemetryFeaturesEnvVar, "workflow")
+		reader := setupTestMeter(t)
+
+		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
+		aCtx, as := WithAgentScope(wfCtx)
+
+		CountInferenceCall(aCtx)
+		CountToolCall(aCtx)
+		accumulateTokens(aCtx, tokenusage.Usage{Input: 40, Output: 10})
+
+		if ws.inferenceCalls.Load() != 1 || ws.toolCalls.Load() != 1 {
+			t.Errorf("workflow counts = (%d, %d), want (1, 1) when workflow enabled",
+				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+		}
+		if _, reported := as.tokens.Snapshot(); reported {
+			t.Error("agent tokens accumulated despite token_usage disabled")
+		}
+		if _, reported := ws.tokens.Snapshot(); reported {
+			t.Error("workflow tokens accumulated despite token_usage disabled")
+		}
+
+		// Populate workflow tokens directly to pin the flush-time token_usage guard too.
+		ws.tokens.Add(tokenusage.Usage{Input: 40, Output: 10})
+		RecordInvokeWorkflow(wfCtx, InvokeWorkflowParams{WorkflowName: "root", Scope: ws, Duration: time.Second})
+
+		got := collectMetrics(t, reader)
+		if pts := got["adk.experimental.invoke_workflow.inference_calls"]; len(pts) != 1 || pts[0].Value != 1 {
+			t.Errorf("invoke_workflow.inference_calls = %+v, want 1", pts)
+		}
+		if pts := got["adk.experimental.invoke_workflow.tool_calls"]; len(pts) != 1 || pts[0].Value != 1 {
+			t.Errorf("invoke_workflow.tool_calls = %+v, want 1", pts)
+		}
+		if pts := got["adk.experimental.invoke_workflow.total_tokens"]; len(pts) != 0 {
+			t.Errorf("invoke_workflow.total_tokens = %+v, want none when token_usage disabled", pts)
+		}
+	})
+
+	t.Run("enabled features roll up across nested workflow scopes", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+		reader := setupTestMeter(t)
+
+		outerCtx, outer := WithWorkflowScope(t.Context(), "outer")
+		innerCtx, inner := WithWorkflowScope(outerCtx, "inner")
+		agentCtx, agent := WithAgentScope(innerCtx)
+
+		CountInferenceCall(agentCtx)
+		CountToolCall(agentCtx)
+		accumulateTokens(agentCtx, tokenusage.Usage{Input: 40, Output: 10, CacheRead: 5, Reasoning: 2, ToolInput: 3})
+
+		RecordInvokeAgent(agentCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: agent, Duration: time.Second})
+		RecordInvokeWorkflow(innerCtx, InvokeWorkflowParams{WorkflowName: "inner", Nested: false, Scope: inner, Duration: time.Second})
+		RecordInvokeWorkflow(outerCtx, InvokeWorkflowParams{WorkflowName: "outer", Nested: false, Scope: outer, Duration: 2 * time.Second})
+
+		got := collectMetrics(t, reader)
+		if pts := got["adk.experimental.invoke_agent.total_tokens"]; len(pts) != 1 || pts[0].Value != 50 {
+			t.Errorf("invoke_agent.total_tokens = %+v, want 50", pts)
+		}
+		// Duration omits nested when Nested=false, while experimental metrics still mark nested via Scope.parent.
+		for _, p := range got["gen_ai.invoke_workflow.duration"] {
+			if p.Attrs[genAIWorkflowNested] != "" {
+				t.Errorf("invoke_workflow.duration unexpectedly set nested on %+v", p)
+			}
+		}
+		var sawInnerNested bool
+		for _, p := range got["adk.experimental.invoke_workflow.total_tokens"] {
+			if p.Attrs[genAIWorkflowName] == "inner" && p.Attrs[adkExperimentalRootAgentName] == "outer" && p.Attrs[genAIWorkflowNested] == "true" && p.Value == 50 {
+				sawInnerNested = true
+			}
+		}
+		if !sawInnerNested {
+			t.Errorf("missing nested inner workflow token point with root_agent=outer: %+v", got["adk.experimental.invoke_workflow.total_tokens"])
 		}
 	})
 }

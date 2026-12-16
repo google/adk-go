@@ -44,9 +44,10 @@ func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) 
 		ctx, span := StartTrace(ctx, "invocation")
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
 	}
-	// Unlike ADK Python, nested invocations add no span, preserving the
-	// existing Go convention of omitting implementation details.
-	if ctx.Value(workflowScopeKey{}) != nil {
+	// Unlike ADK Python, nested invocations add no span or nested workflow
+	// metrics, preserving Go's convention of omitting nested-runner wrapper
+	// spans; activity rolls straight into the enclosing workflow.
+	if metrics.HasWorkflowScope(ctx) {
 		return ctx, &InvocationSpan{timed: timedSpan{span: noop.Span{}}}
 	}
 	ctx, span := startInvokeWorkflowSpan(ctx, root.Name(), sessionID)

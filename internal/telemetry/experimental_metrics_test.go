@@ -20,6 +20,7 @@ import (
 	"iter"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -35,6 +36,8 @@ const (
 	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
 	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
 )
+
+var adkExperimentalRootAgentName = attribute.Key("adk.experimental.root_agent.name")
 
 func runMockInference(ctx context.Context, usage *genai.GenerateContentResponseUsageMetadata, callErr error) {
 	params := GenerateContentParams{
@@ -62,6 +65,14 @@ func runMockInference(ctx context.Context, usage *genai.GenerateContentResponseU
 	}
 }
 
+func runMockTool(ctx context.Context, toolName, agentName string) {
+	_, span := StartExecuteToolSpan(ctx, StartExecuteToolSpanParams{
+		ToolName:  toolName,
+		AgentName: agentName,
+	})
+	span.End()
+}
+
 func experimentalMetricNames(got map[string][]metricPoint) []string {
 	var names []string
 	for name := range got {
@@ -73,6 +84,17 @@ func experimentalMetricNames(got map[string][]metricPoint) []string {
 	return names
 }
 
+func findPointByAttrs(t *testing.T, points []metricPoint, want map[attribute.Key]string) metricPoint {
+	t.Helper()
+	for _, p := range points {
+		if cmp.Equal(want, p.Attrs) {
+			return p
+		}
+	}
+	t.Fatalf("no point matching attrs %v in %+v", want, points)
+	return metricPoint{}
+}
+
 func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 	agentTokenMetrics := []string{
 		"adk.experimental.invoke_agent.cache_read.input_tokens",
@@ -82,6 +104,20 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 		"adk.experimental.invoke_agent.tool.input_tokens",
 		"adk.experimental.invoke_agent.total_tokens",
 	}
+	workflowTokenMetrics := []string{
+		"adk.experimental.invoke_workflow.cache_read.input_tokens",
+		"adk.experimental.invoke_workflow.input_tokens",
+		"adk.experimental.invoke_workflow.output_tokens",
+		"adk.experimental.invoke_workflow.reasoning.output_tokens",
+		"adk.experimental.invoke_workflow.tool.input_tokens",
+		"adk.experimental.invoke_workflow.total_tokens",
+	}
+	workflowCallMetrics := []string{
+		"adk.experimental.invoke_workflow.inference_calls",
+		"adk.experimental.invoke_workflow.tool_calls",
+	}
+	allExperimental := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics)
+	slices.Sort(allExperimental)
 
 	tests := []struct {
 		name     string
@@ -90,9 +126,15 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 		want     []string
 	}{
 		{name: "off by default"},
-		{name: "blanket true enables agent tokens", blanket: "true", want: agentTokenMetrics},
-		{name: "blanket 1 enables agent tokens", blanket: "1", want: agentTokenMetrics},
-		{name: "token_usage enables agent tokens", features: "token_usage", want: agentTokenMetrics},
+		{name: "blanket true enables all 14", blanket: "true", want: allExperimental},
+		{name: "blanket 1 enables all 14", blanket: "1", want: allExperimental},
+		{name: "token_usage only enables agent tokens", features: "token_usage", want: agentTokenMetrics},
+		{name: "workflow only enables workflow call counts", features: "workflow", want: workflowCallMetrics},
+		{
+			name:     "workflow and token_usage enable agent tokens, workflow tokens, and workflow calls",
+			features: "workflow,token_usage",
+			want:     allExperimental,
+		},
 		{
 			name:     "blanket false keeps named feature enabled",
 			blanket:  "false",
@@ -118,12 +160,22 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 				PromptTokenCount:     10,
 				CandidatesTokenCount: 5,
 			}, nil)
+			runMockTool(agentCtx, "search", root.Name())
 			agentSpan.End()
 			wfSpan.End()
 
-			got := experimentalMetricNames(collectMetrics(t, reader))
+			metrics := collectMetrics(t, reader)
+			got := experimentalMetricNames(metrics)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("experimental metrics mismatch (-want +got):\n%s", diff)
+			}
+			if slices.Contains(tc.want, "adk.experimental.invoke_workflow.inference_calls") {
+				if pts := metrics["adk.experimental.invoke_workflow.inference_calls"]; len(pts) != 1 || pts[0].Value != 1 {
+					t.Errorf("invoke_workflow.inference_calls = %+v, want 1", pts)
+				}
+				if pts := metrics["adk.experimental.invoke_workflow.tool_calls"]; len(pts) != 1 || pts[0].Value != 1 {
+					t.Errorf("invoke_workflow.tool_calls = %+v, want 1", pts)
+				}
 			}
 		})
 	}
@@ -241,24 +293,230 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 		}
 	})
 
-	t.Run("omits empty agent name", func(t *testing.T) {
+	t.Run("mid-turn env flip does not change gating for active workflow", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "")
+		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "root"}
+		wfCtx, wfSpan := StartInvocationSpan(t.Context(), root, "s1")
+
+		// Flip env on mid-turn; root workflow already snapshotted off.
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+
+		agentCtx, agentSpan := startAgentSpan(wfCtx, ictx, root)
+		runMockInference(agentCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 5}, nil)
+		agentSpan.End()
+
+		nestedCtx, nestedSpan := startInvokeWorkflowSpan(wfCtx, "nested", "s1")
+		runMockInference(nestedCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5, CandidatesTokenCount: 2}, nil)
+		nestedSpan.End()
+
+		wfSpan.End()
+
+		if names := experimentalMetricNames(collectMetrics(t, reader)); len(names) != 0 {
+			t.Errorf("mid-turn env flip emitted %v, want none", names)
+		}
+	})
+
+	t.Run("omits empty agent and workflow names", func(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "true")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		wfCtx, wfSpan := startInvokeWorkflowSpan(t.Context(), "", "s1")
 		unnamed := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: ""}
-		aCtx, aSpan := startAgentSpan(t.Context(), ictx, unnamed)
+		aCtx, aSpan := startAgentSpan(wfCtx, ictx, unnamed)
 		runMockInference(aCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 5}, nil)
 		aSpan.End()
+		wfSpan.End()
 
 		got := collectMetrics(t, reader)
 		if pts := got["adk.experimental.invoke_agent.input_tokens"]; len(pts) != 1 || len(pts[0].Attrs) != 0 {
 			t.Errorf("empty agent attrs = %+v, want empty map", pts)
 		}
+		if pts := got["adk.experimental.invoke_workflow.input_tokens"]; len(pts) != 1 || len(pts[0].Attrs) != 0 {
+			t.Errorf("empty workflow attrs = %+v, want empty map", pts)
+		}
+	})
+}
+
+func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
+	t.Run("nested workflows roll up inclusively and propagate root_agent.name", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		outerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "outer_wf"}
+		innerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "inner_wf"}
+		emptyWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "empty_wf"}
+		agentA := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "agent_a"}
+		agentB := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "agent_b"}
+
+		rootCtx, rootSpan := StartInvocationSpan(t.Context(), outerWf, "s1")
+		wfCtx, ownedSpan := startAgentSpan(rootCtx, ictx, outerWf)
+		defer ownedSpan.End()
+
+		// Direct agent inside outer_wf.
+		aCtx, aSpan := startAgentSpan(wfCtx, ictx, agentA)
+		runMockInference(aCtx, &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:        100,
+			ToolUsePromptTokenCount: 10,
+			CandidatesTokenCount:    20,
+			ThoughtsTokenCount:      5,
+			CachedContentTokenCount: 30,
+		}, nil)
+		runMockTool(aCtx, "transfer_to_agent", agentA.Name())
+		aSpan.End()
+
+		// Nested workflow with an agent.
+		innerCtx, innerSpan := startAgentSpan(wfCtx, ictx, innerWf)
+		bCtx, bSpan := startAgentSpan(innerCtx, ictx, agentB)
+		runMockInference(bCtx, &genai.GenerateContentResponseUsageMetadata{
+			PromptTokenCount:        60,
+			CandidatesTokenCount:    12,
+			ThoughtsTokenCount:      3,
+			CachedContentTokenCount: 20,
+		}, nil)
+		runMockTool(bCtx, "lookup", agentB.Name())
+		bSpan.End()
+		innerSpan.End()
+
+		// Nested workflow with no LLM calls: emits 0 counts, omits token histograms.
+		_, emptySpan := startAgentSpan(wfCtx, ictx, emptyWf)
+		emptySpan.End()
+
+		rootSpan.End()
+
+		got := collectMetrics(t, reader)
+
+		// Per-agent tokens stay exclusive.
+		agentIn := got["adk.experimental.invoke_agent.input_tokens"]
+		if len(agentIn) != 2 {
+			t.Fatalf("invoke_agent.input_tokens = %+v, want 2 points", agentIn)
+		}
+		if p := findPointByAttrs(t, agentIn, map[attribute.Key]string{semconv.GenAIAgentNameKey: "agent_a"}); p.Value != 110 {
+			t.Errorf("agent_a input_tokens = %v, want 110", p.Value)
+		}
+		if p := findPointByAttrs(t, agentIn, map[attribute.Key]string{semconv.GenAIAgentNameKey: "agent_b"}); p.Value != 60 {
+			t.Errorf("agent_b input_tokens = %v, want 60", p.Value)
+		}
+
+		outerAttrs := map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "outer_wf",
+		}
+		innerAttrs := map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "inner_wf",
+			genAIWorkflowNested:          "true",
+		}
+		emptyAttrs := map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "empty_wf",
+			genAIWorkflowNested:          "true",
+		}
+
+		// Token histograms: outer (inclusive) + inner (own); empty_wf omitted.
+		wantWorkflowTokens := map[string]struct{ outer, inner float64 }{
+			"adk.experimental.invoke_workflow.input_tokens":            {170, 60},
+			"adk.experimental.invoke_workflow.output_tokens":           {40, 15},
+			"adk.experimental.invoke_workflow.total_tokens":            {210, 75},
+			"adk.experimental.invoke_workflow.cache_read.input_tokens": {50, 20},
+			"adk.experimental.invoke_workflow.reasoning.output_tokens": {8, 3},
+			"adk.experimental.invoke_workflow.tool.input_tokens":       {10, 0},
+		}
+		for name, want := range wantWorkflowTokens {
+			pts := got[name]
+			if len(pts) != 2 {
+				t.Fatalf("%s: got %d points (%+v), want 2 (empty_wf omitted)", name, len(pts), pts)
+			}
+			if p := findPointByAttrs(t, pts, outerAttrs); p.Value != want.outer {
+				t.Errorf("%s outer = %v, want %v", name, p.Value, want.outer)
+			}
+			if p := findPointByAttrs(t, pts, innerAttrs); p.Value != want.inner {
+				t.Errorf("%s inner = %v, want %v", name, p.Value, want.inner)
+			}
+		}
+
+		// Call counts: all 3 workflows emit, including zeros for empty_wf.
+		wantWorkflowCounts := map[string]struct{ outer, inner, empty float64 }{
+			"adk.experimental.invoke_workflow.inference_calls": {2, 1, 0},
+			"adk.experimental.invoke_workflow.tool_calls":      {2, 1, 0},
+		}
+		for name, want := range wantWorkflowCounts {
+			pts := got[name]
+			if len(pts) != 3 {
+				t.Fatalf("%s: got %d points (%+v), want 3", name, len(pts), pts)
+			}
+			if p := findPointByAttrs(t, pts, outerAttrs); p.Value != want.outer {
+				t.Errorf("%s outer = %v, want %v", name, p.Value, want.outer)
+			}
+			if p := findPointByAttrs(t, pts, innerAttrs); p.Value != want.inner {
+				t.Errorf("%s inner = %v, want %v", name, p.Value, want.inner)
+			}
+			if p := findPointByAttrs(t, pts, emptyAttrs); p.Value != want.empty {
+				t.Errorf("%s empty = %v, want %v", name, p.Value, want.empty)
+			}
+		}
 	})
 
-	t.Run("legacy schema emits agent tokens", func(t *testing.T) {
+	t.Run("nested StartInvocationSpan clears caller agent scope and rolls into outer workflow", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		parent := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "parent"}
+		child := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "child"}
+
+		wfCtx, wfSpan := StartInvocationSpan(t.Context(), parent, "s1")
+		parentCtx, parentSpan := startAgentSpan(wfCtx, ictx, parent)
+		runMockInference(parentCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 100, CandidatesTokenCount: 20}, nil)
+
+		// Nested runner (e.g. AgentTool): clears parent's agent scope, keeps outer workflow scope.
+		nestedCtx, nestedSpan := StartInvocationSpan(parentCtx, child, "sub")
+		// Any direct call before child's span must not charge parent's agent scope.
+		runMockTool(nestedCtx, "stray_tool", "nested")
+		childCtx, childSpan := startAgentSpan(nestedCtx, ictx, child)
+		runMockInference(childCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 50, CandidatesTokenCount: 10}, nil)
+		childSpan.End()
+		nestedSpan.End()
+
+		parentSpan.End()
+		wfSpan.End()
+
+		got := collectMetrics(t, reader)
+		if p := findPointByAttrs(t, got["gen_ai.invoke_agent.tool_calls"], map[attribute.Key]string{
+			semconv.GenAIOperationNameKey: "invoke_agent",
+			semconv.GenAIAgentNameKey:     "parent",
+		}); p.Value != 0 {
+			t.Errorf("parent tool_calls = %v, want 0 (nested runner must not leak into parent agent)", p.Value)
+		}
+		if p := findPointByAttrs(t, got["adk.experimental.invoke_agent.input_tokens"], map[attribute.Key]string{semconv.GenAIAgentNameKey: "parent"}); p.Value != 100 {
+			t.Errorf("parent input_tokens = %v, want 100", p.Value)
+		}
+		if p := findPointByAttrs(t, got["adk.experimental.invoke_agent.input_tokens"], map[attribute.Key]string{semconv.GenAIAgentNameKey: "child"}); p.Value != 50 {
+			t.Errorf("child input_tokens = %v, want 50", p.Value)
+		}
+		wfIn := got["adk.experimental.invoke_workflow.input_tokens"]
+		if len(wfIn) != 1 || wfIn[0].Value != 150 {
+			t.Errorf("invoke_workflow.input_tokens = %+v, want single outer point=150", wfIn)
+		}
+		wfTools := got["adk.experimental.invoke_workflow.tool_calls"]
+		if len(wfTools) != 1 || wfTools[0].Value != 1 {
+			t.Errorf("invoke_workflow.tool_calls = %+v, want 1", wfTools)
+		}
+	})
+
+	t.Run("legacy schema emits agent tokens and marks nested experimental workflows", func(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, otelSemconv136)
 		setupTestTracer(t)
@@ -275,6 +533,77 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 		got := collectMetrics(t, reader)
 		if pts := got["adk.experimental.invoke_agent.input_tokens"]; len(pts) != 1 || pts[0].Value != 30 {
 			t.Errorf("legacy invoke_agent.input_tokens = %+v, want 30", pts)
+		}
+		if pts := got["adk.experimental.invoke_workflow.input_tokens"]; len(pts) != 0 {
+			t.Errorf("legacy non-workflow emitted invoke_workflow.input_tokens = %+v, want none", pts)
+		}
+
+		// Explicit workflow nesting under legacy schema still marks gen_ai.workflow.nested on experimental metrics.
+		reader = setupTestMeter(t)
+		outerCtx, outerSpan := startInvokeWorkflowSpan(t.Context(), "outer", "s1")
+		innerCtx, innerSpan := startInvokeWorkflowSpan(outerCtx, "inner", "s1")
+		runMockInference(innerCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 12, CandidatesTokenCount: 4}, nil)
+		innerSpan.End()
+		outerSpan.End()
+
+		got = collectMetrics(t, reader)
+		p := findPointByAttrs(t, got["adk.experimental.invoke_workflow.input_tokens"], map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer",
+			genAIWorkflowName:            "inner",
+			genAIWorkflowNested:          "true",
+		})
+		if p.Value != 12 {
+			t.Errorf("legacy nested workflow input_tokens = %v, want 12", p.Value)
+		}
+	})
+
+	t.Run("concurrent accumulation is race-free", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		_ = ictx.Session() // initialize lazy test session before concurrent reads
+		root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeParallelAgent}, name: "parallel"}
+		wfCtx, wfSpan := StartInvocationSpan(t.Context(), root, "s1")
+
+		const workers = 8
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				a := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "branch"}
+				aCtx, aSpan := startAgentSpan(wfCtx, ictx, a)
+				runMockInference(aCtx, &genai.GenerateContentResponseUsageMetadata{
+					PromptTokenCount:        10,
+					ToolUsePromptTokenCount: 2,
+					CandidatesTokenCount:    5,
+					ThoughtsTokenCount:      1,
+					CachedContentTokenCount: 3,
+				}, nil)
+				runMockTool(aCtx, "t", "branch")
+				aSpan.End()
+			})
+		}
+		wg.Wait()
+		wfSpan.End()
+
+		got := collectMetrics(t, reader)
+		want := map[string]float64{
+			"adk.experimental.invoke_workflow.input_tokens":            workers * 12,
+			"adk.experimental.invoke_workflow.output_tokens":           workers * 6,
+			"adk.experimental.invoke_workflow.total_tokens":            workers * 18,
+			"adk.experimental.invoke_workflow.cache_read.input_tokens": workers * 3,
+			"adk.experimental.invoke_workflow.reasoning.output_tokens": workers * 1,
+			"adk.experimental.invoke_workflow.tool.input_tokens":       workers * 2,
+			"adk.experimental.invoke_workflow.inference_calls":         workers,
+			"adk.experimental.invoke_workflow.tool_calls":              workers,
+		}
+		for name, wantVal := range want {
+			pts := got[name]
+			if len(pts) != 1 || pts[0].Value != wantVal {
+				t.Errorf("%s = %+v, want %v", name, pts, wantVal)
+			}
 		}
 	})
 

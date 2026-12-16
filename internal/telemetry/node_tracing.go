@@ -47,9 +47,6 @@ var (
 	genAIWorkflowNested = attribute.Key("gen_ai.workflow.nested")
 )
 
-// workflowScopeKey marks a context as running inside an invoke_workflow span.
-type workflowScopeKey struct{}
-
 type invocationScopeKey struct{}
 
 // invocationScope identifies the span owned by this runner and, for workflow
@@ -173,7 +170,7 @@ func (s *timedSpan) end(options ...trace.SpanEndOption) (time.Duration, error, b
 }
 
 // InvocationSpan tracks an active invocation, agent, or workflow span and
-// records its duration (and, for agents, call counts) when ended.
+// records its duration and any enabled rollup metrics when ended.
 type InvocationSpan struct {
 	timed timedSpan
 	onEnd func(d time.Duration, err error)
@@ -241,7 +238,7 @@ func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLi
 // startInvokeWorkflowSpan starts an invoke_workflow span, marked nested inside another one.
 func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (context.Context, *InvocationSpan) {
 	fallbackStart := platform.Now(ctx)
-	nested := ctx.Value(workflowScopeKey{}) != nil
+	nested := metrics.HasWorkflowScope(ctx)
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
 		genAIWorkflowName.String(name),
@@ -251,14 +248,15 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
-	spanCtx = context.WithValue(spanCtx, workflowScopeKey{}, true)
+	spanCtx, scope := metrics.WithWorkflowScope(spanCtx, name)
 	spanCtx = metrics.ClearAgentScope(spanCtx)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		onEnd: func(d time.Duration, err error) {
-			metrics.RecordInvokeWorkflowDuration(spanCtx, metrics.InvokeWorkflowParams{
+			metrics.RecordInvokeWorkflow(spanCtx, metrics.InvokeWorkflowParams{
 				WorkflowName: name,
 				Nested:       nested && !useLegacySchema(),
+				Scope:        scope,
 				Duration:     d,
 				Err:          err,
 			})
