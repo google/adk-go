@@ -142,6 +142,35 @@ func TestConnectionURI(t *testing.T) {
 			protocols: nil,
 			wantOK:    false,
 		},
+		{
+			// adk-python test_get_connection_uri_returns_none_if_no_url_in_interfaces (:590).
+			name:   "interface without url is not ok",
+			ifaces: []Interface{{ProtocolBinding: bindingJSONRPC}},
+			wantOK: false,
+		},
+		{
+			name: "interface without url is skipped for the next one in the same protocol",
+			protocols: []Protocol{{ProtocolVersion: "0.3.0", Interfaces: []Interface{
+				{ProtocolBinding: bindingJSONRPC},
+				{URL: "https://b.example", ProtocolBinding: bindingJSONRPC},
+			}}},
+			wantURL:     "https://b.example",
+			wantVersion: "0.3.0",
+			wantBinding: a2a.TransportProtocolJSONRPC,
+			wantOK:      true,
+		},
+		{
+			name: "interface without url is skipped for a later protocol",
+			protocols: []Protocol{
+				{Type: "A2A_AGENT", Interfaces: []Interface{{ProtocolBinding: bindingJSONRPC}}},
+				{Type: "A2A_AGENT", ProtocolVersion: "1.0", Interfaces: []Interface{{URL: "https://c.example", ProtocolBinding: bindingJSONRPC}}},
+			},
+			protocolType: "A2A_AGENT",
+			wantURL:      "https://c.example",
+			wantVersion:  "1.0",
+			wantBinding:  a2a.TransportProtocolJSONRPC,
+			wantOK:       true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
