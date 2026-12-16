@@ -91,13 +91,14 @@ func (r *redactor) plugin() (*plugin.Plugin, error) {
 			if ev.Partial {
 				// A match can straddle streamed chunks, and redacting both a
 				// partial chunk and the final aggregated event would mint two
-				// placeholders for the same value. Strip partial content so the
-				// client sees only the redacted final event.
-				if ev.Content == nil {
+				// placeholders for the same value. Strip partial content and
+				// state so the client sees only the redacted final event.
+				if ev.Content == nil && len(ev.Actions.StateDelta) == 0 {
 					return nil, nil
 				}
 				redacted := *ev
 				redacted.Content = nil
+				redacted.Actions.StateDelta = nil
 				return &redacted, nil
 			}
 			key := keyFromInvocation(ic)
@@ -185,6 +186,10 @@ func (r *redactor) restore(key invocationKey, req *model.LLMRequest) {
 	replacer := strings.NewReplacer(pairs...)
 	for i, c := range req.Contents {
 		req.Contents[i] = rewriteContent(c, replacer.Replace)
+	}
+	// State templating can copy a placeholder into the system instruction.
+	if req.Config != nil {
+		req.Config.SystemInstruction = rewriteContent(req.Config.SystemInstruction, replacer.Replace)
 	}
 }
 

@@ -53,10 +53,12 @@ sequenceDiagram
    function call arguments, function responses and `Actions.StateDelta`. It
    returns a copy. The flow runs the function calls from the event's content, so
    editing it in place would hand the tool the placeholder. For partial streamed
-   events (`ev.Partial`), it strips the content. That keeps a value split across
-   chunks from reaching the client before the final event is redacted.
+   events (`ev.Partial`), it strips the content and the state delta. That keeps a
+   value split across chunks from reaching the client before the final event is
+   redacted.
 3. `BeforeModelCallback` swaps this invocation's placeholders back for the
-   originals, so a follow-up model call within the same turn still sees them.
+   originals in the request contents and the system instruction, so a follow-up
+   model call within the same turn still sees them.
 4. `AfterRunCallback` drops the originals. Placeholders from earlier turns stay
    in the next turn's history as they are.
 
@@ -110,21 +112,36 @@ model, and runs offline.
 - **The session store is not the only place content goes.** Telemetry records
   model inputs and outputs (and tool arguments and results) when message content
   capture is on. The `agentanalytics` plugin logs user messages, events and
-  model requests. `Runner.RunLive` bypasses `OnUserMessageCallback` and persists
-  live user messages and transcriptions directly. Check each path you enable.
+  model requests. Check each path you enable. Two paths reach the session store
+  without this plugin rewriting them:
+  - A state delta passed with `runner.WithStateDelta`, as the REST server does
+    for a request's `stateDelta`, is put on the user event, which no plugin
+    callback rewrites.
+  - `Runner.RunLive` stores live user messages without calling
+    `OnUserMessageCallback`. Its transcriptions do pass through
+    `OnEventCallback`, but the plugin does not rewrite `InputTranscription` or
+    `OutputTranscription`.
 - **Streaming trades latency for redaction.** With `StreamingModeSSE`, which
   `console` uses in a terminal, a value can be split across chunks, and streamed
   function call arguments arrive in `PartialArgs`. The plugin drops the content
-  of every partial event, so the client receives the reply once, redacted, when
-  the final event arrives.
+  and state delta of every partial event. The client receives the reply once,
+  redacted, when the final event arrives.
 - **Strings in content and state deltas are redacted.** Typed values inside tool
-  arguments and results are rewritten through their JSON form. That covers a
-  `[]map[string]string` result and the `*genai.FunctionCall` in a confirmation
-  request. Three things are not rewritten:
+  arguments, tool results and state deltas are rewritten through their JSON form,
+  so they come back as JSON-decoded types. That covers a `[]map[string]string`
+  result and the `*genai.FunctionCall` in a confirmation request. A value
+  `encoding/json` cannot marshal is left as it is. These are not rewritten:
   - Attachments in `InlineData` parts. With `SaveInputBlobsAsArtifacts` they are
     written to the artifact service as they arrived.
   - An agent's `OutputArtifact`, which is saved before the plugin sees the event.
   - Non-text part fields such as `ExecutableCode` or `CodeExecutionResult`.
+  - Other event fields, such as grounding and citation metadata,
+    `CustomMetadata`, `ErrorMessage`, `Output` and
+    `Actions.RequestedToolConfirmations`.
+- **`temp:` state holds the placeholder too.** The plugin redacts `temp:` keys
+  like any other, because the caller receives the event before the session drops
+  them. The session still copies the delta into live state, so a later tool in
+  the same turn reads the placeholder from a `temp:` key.
 - **A confirmed tool gets the placeholder.** A tool with `RequireConfirmation`
   runs in the run that answers the confirmation, after the first run's originals
   are gone, so it receives the placeholder instead of the value.

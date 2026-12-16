@@ -492,6 +492,81 @@ func TestRewriteNilPreservation(t *testing.T) {
 	}
 }
 
+// TestRedactionSSEPartialStateDelta checks that a state delta written by a
+// model callback during streaming does not reach the caller on partial events.
+func TestRedactionSSEPartialStateDelta(t *testing.T) {
+	m := &streamingModel{turns: [][]*model.LLMResponse{{
+		{Partial: true},
+		{Partial: true, Content: genai.NewContentFromText("Checking", genai.RoleModel)},
+		{Partial: false, TurnComplete: true, Content: genai.NewContentFromText("Checking", genai.RoleModel)},
+	}}}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "helper",
+		Model: m,
+		AfterModelCallbacks: []llmagent.AfterModelCallback{func(ctx agent.Context, _ *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+			return nil, ctx.State().Set("seen", ssn)
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := newRedactionPlugin(ssnPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+		PluginConfig:      runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev, err := range r.Run(t.Context(), "user", "s", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{StreamingMode: agent.StreamingModeSSE}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), ssn) {
+			t.Errorf("yielded event (partial=%v) leaked SSN: %s", ev.Partial, b)
+		}
+	}
+
+	// A partial event can carry a state delta and no content. The partial
+	// branch returns before it reads the invocation context.
+	ev := session.NewEvent(t.Context(), "inv")
+	ev.Partial = true
+	ev.Actions.StateDelta = map[string]any{"seen": ssn}
+	got, err := p.OnEventCallback()(nil, ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || got.Actions.StateDelta != nil {
+		t.Errorf("OnEventCallback(partial event with only a state delta) = %+v, want the state delta dropped", got)
+	}
+}
+
+// TestRestoreSystemInstruction checks that placeholders reaching the system
+// instruction through state templating are restored for the same invocation.
+func TestRestoreSystemInstruction(t *testing.T) {
+	red := newRedactor(ssnPattern)
+	key := invocationKey{invocationID: "inv"}
+	c, _ := red.redact(key, genai.NewContentFromText(ssn, genai.RoleUser))
+	req := &model.LLMRequest{Config: &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText("Known SSN: "+c.Parts[0].Text, genai.RoleUser),
+	}}
+	red.restore(key, req)
+	if got := req.Config.SystemInstruction.Parts[0].Text; got != "Known SSN: "+ssn {
+		t.Errorf("system instruction = %q, want the SSN restored", got)
+	}
+	red.restore(key, &model.LLMRequest{}) // a request without Config must not panic
+}
+
 func TestRedactionConcurrentAndSessionIsolation(t *testing.T) {
 	red := newRedactor(ssnPattern)
 	p, err := red.plugin()
