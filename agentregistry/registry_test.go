@@ -189,8 +189,8 @@ func TestNewReportsABrokenCertificateConfig(t *testing.T) {
 // Config.ProjectID. That header comes from restRequester (requester.go). The
 // fake ADC sets no quota project, so the transport adds none either. With one
 // set, the transport adds it, which adk-python's MCP egress does not:
-// TestMCPToolset_GoogleAPIsEgressSendsQuotaProject pins that difference. It
-// relies on TestMain's PinOff, so no client certificate is loaded.
+// TestMCPToolset_GoogleAPIsEgressSendsQuotaProject pins that difference. This
+// test relies on TestMain's PinOff, so no client certificate is loaded.
 func TestNew_ADCClientSendsBearerToken(t *testing.T) {
 	clientcerttest.ADC(t) // fake service account; its token server answers "token"
 	var (
