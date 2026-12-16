@@ -315,7 +315,11 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// entry point, and they are copies of each other.
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = fmt.Errorf("%w: post-invocation: compaction panicked: %v", compaction.ErrCompaction, rec)
+			// Panic values may contain user or model data, so never embed
+			// them in the caller error. Only summarizer panics can record
+			// their value and stack on the compaction span, subject to
+			// span content capture.
+			err = fmt.Errorf("%w: post-invocation: compaction panicked", compaction.ErrCompaction)
 		}
 	}()
 	// Tail retention may already have compacted this turn from inside the
