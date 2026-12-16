@@ -15,8 +15,12 @@
 package openapitoolset
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -646,5 +650,61 @@ func TestParseSpecCircularReferenceIsCut(t *testing.T) {
 	a := b["properties"].(map[string]any)["a"].(map[string]any)
 	if len(a) != 0 {
 		t.Errorf("a = %v, want the empty schema where the cycle repeats", a)
+	}
+}
+
+// refDAGSpec returns a spec whose request body is a chain of depth schemas,
+// each referring to the next twice, so that inlining it yields 2^depth
+// copies of the last.
+func refDAGSpec(depth int) string {
+	var b strings.Builder
+	b.WriteString(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"post": {"operationId": "x",
+    "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/S0"}}}},
+    "responses": {"200": {"description": "ok"}}}}},
+  "components": {"schemas": {`)
+	for i := range depth {
+		fmt.Fprintf(&b, `"S%d": {"type": "object", "properties": {"a": {"$ref": "#/components/schemas/S%d"}, "b": {"$ref": "#/components/schemas/S%d"}}}, `, i, i+1, i+1)
+	}
+	fmt.Fprintf(&b, `"S%d": {"type": "string"}}}}`, depth)
+	return b.String()
+}
+
+func TestNewRejectsExponentialRefExpansion(t *testing.T) {
+	// Unbounded, depth 30 would inline 2^30 schemas.
+	start := time.Now()
+	_, err := New(Config{Spec: []byte(refDAGSpec(30)), HTTPClient: http.DefaultClient})
+	if !errors.Is(err, errSpecTooLarge) {
+		t.Fatalf("New error = %v, want errSpecTooLarge", err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("New took %v, want it to stop early", d)
+	}
+}
+
+func TestNewAcceptsSharedRefsUnderCap(t *testing.T) {
+	// 2^10 copies is well under the cap and loads.
+	ts, err := New(Config{Spec: []byte(refDAGSpec(10)), HTTPClient: http.DefaultClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ts.Tool("x"); !ok {
+		t.Error("tool x missing")
+	}
+}
+
+func TestResolvedOperationJSONRejectsExponentialExpansion(t *testing.T) {
+	// Each schema refers to the next twice; this is the path behind
+	// Operation(), separate from the declaration's schema conversion.
+	root := map[string]any{}
+	schemas := map[string]any{"S30": map[string]any{"type": "string"}}
+	for i := range 30 {
+		next := map[string]any{"$ref": fmt.Sprintf("#/components/schemas/S%d", i+1)}
+		schemas[fmt.Sprintf("S%d", i)] = map[string]any{"properties": map[string]any{"a": next, "b": next}}
+	}
+	root["components"] = map[string]any{"schemas": schemas}
+	_, err := resolvedOperationJSON([]byte(`{"schema": {"$ref": "#/components/schemas/S0"}}`), root)
+	if !errors.Is(err, errSpecTooLarge) {
+		t.Fatalf("resolvedOperationJSON error = %v, want errSpecTooLarge", err)
 	}
 }

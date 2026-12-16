@@ -94,12 +94,13 @@ func schemaRefOrigin(s *openapi3.SchemaRef) *openapi3.Origin {
 // schema false accepts nothing: as the schema of a parameter or request body,
 // which no argument could then satisfy, it is an error, while inside one, as
 // in a tuple's "items": false, it is kept as false. This is where adk-python's
-// _schema_from_openapi rejects it.
+// _schema_from_openapi rejects it. A schema whose inlined form exceeds
+// [maxExpandedNodes] schemas is an error.
 func schemaMap(s *openapi3.SchemaRef) (map[string]any, error) {
 	if isFalseSchema(s) {
 		return nil, errFalseSchema
 	}
-	v, err := (&schemaConverter{stack: map[*openapi3.Schema]bool{}}).convert(s)
+	v, err := (&schemaConverter{stack: map[*openapi3.Schema]bool{}, budget: maxExpandedNodes}).convert(s)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +108,16 @@ func schemaMap(s *openapi3.SchemaRef) (map[string]any, error) {
 }
 
 var errFalseSchema = errors.New("uses an unsatisfiable false schema")
+
+// maxExpandedNodes caps how many nodes inlining the references of one schema
+// or operation may produce. A schema reached through several references is
+// copied once for each, so a few kilobytes of schemas that each refer to the
+// next twice expand to 2^depth copies: 18 levels allocate gigabytes. Real
+// specs stay far below the cap, and a spec from an untrusted source cannot
+// exhaust memory. adk-python has no such cap.
+const maxExpandedNodes = 10_000
+
+var errSpecTooLarge = fmt.Errorf("inlining its references produces more than %d nodes", maxExpandedNodes)
 
 // isFalseSchema reports whether s is the boolean schema false.
 func isFalseSchema(s *openapi3.SchemaRef) bool {
@@ -116,6 +127,9 @@ func isFalseSchema(s *openapi3.SchemaRef) bool {
 type schemaConverter struct {
 	// stack holds the schemas being converted, to break reference cycles.
 	stack map[*openapi3.Schema]bool
+	// budget is how many more schemas may be converted; see
+	// [maxExpandedNodes].
+	budget int
 }
 
 // convert returns the JSON schema s holds: a map, or the boolean false for
@@ -129,6 +143,9 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 			return map[string]any{"$ref": s.Ref}, nil
 		}
 		return map[string]any{}, nil
+	}
+	if c.budget--; c.budget < 0 {
+		return nil, errSpecTooLarge
 	}
 	v := s.Value
 	if v.Always != nil {

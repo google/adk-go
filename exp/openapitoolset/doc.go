@@ -53,6 +53,10 @@
 //     reference that points at nothing is an error, where adk-python leaves it
 //     in place. A schema that refers back to one it is nested in is cut at the
 //     repeat and becomes the empty schema.
+//   - Inlining the references of one operation may produce at most a fixed
+//     number of schema nodes, so a small spec whose schemas each refer to the
+//     next several times cannot exhaust memory; a spec over the cap is an
+//     error. adk-python has no such cap.
 //   - Security schemes are not applied, where adk-python authenticates with
 //     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted

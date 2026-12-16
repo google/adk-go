@@ -163,41 +163,70 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 // resolvedOperationJSON returns the operation JSON op with every local
 // reference "#/..." replaced by the value it points at in root. A reference
 // that refers back to a value it is nested in is cut to {}, as schemas are
-// for the function declaration; one that points at nothing is left as is.
+// for the function declaration; one that points at nothing is left as is. A
+// result of more than [maxExpandedNodes] objects and arrays is an error.
 func resolvedOperationJSON(op []byte, root map[string]any) ([]byte, error) {
 	var v any
 	if err := json.Unmarshal(op, &v); err != nil {
 		return nil, err
 	}
-	return json.Marshal(resolveLocalRefs(v, root, map[string]bool{}))
+	r := &refResolver{root: root, active: map[string]bool{}, budget: maxExpandedNodes}
+	resolved, err := r.resolve(v)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(resolved)
 }
 
-func resolveLocalRefs(v any, root map[string]any, active map[string]bool) any {
+type refResolver struct {
+	root map[string]any
+	// active holds the references being resolved, to break cycles.
+	active map[string]bool
+	// budget is how many more objects and arrays may be copied; see
+	// [maxExpandedNodes].
+	budget int
+}
+
+func (r *refResolver) resolve(v any) (any, error) {
 	switch x := v.(type) {
 	case map[string]any:
 		if ref, ok := x["$ref"].(string); ok && strings.HasPrefix(ref, "#/") {
-			if active[ref] {
-				return map[string]any{}
+			if r.active[ref] {
+				return map[string]any{}, nil
 			}
-			if target, ok := jsonPointer(root, ref[2:]); ok {
-				active[ref] = true
-				defer delete(active, ref)
-				return resolveLocalRefs(target, root, active)
+			if target, ok := jsonPointer(r.root, ref[2:]); ok {
+				r.active[ref] = true
+				defer delete(r.active, ref)
+				return r.resolve(target)
 			}
+		}
+		if r.budget--; r.budget < 0 {
+			return nil, errSpecTooLarge
 		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = resolveLocalRefs(val, root, active)
+			resolved, err := r.resolve(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = resolved
 		}
-		return out
+		return out, nil
 	case []any:
+		if r.budget--; r.budget < 0 {
+			return nil, errSpecTooLarge
+		}
 		out := make([]any, len(x))
 		for i, val := range x {
-			out[i] = resolveLocalRefs(val, root, active)
+			resolved, err := r.resolve(val)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = resolved
 		}
-		return out
+		return out, nil
 	}
-	return v
+	return v, nil
 }
 
 // jsonPointer looks up the JSON pointer p (without its leading "#/") in root.
