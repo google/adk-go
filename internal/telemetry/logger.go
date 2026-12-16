@@ -22,9 +22,9 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
@@ -125,7 +125,7 @@ func captureContentOnSpans() bool {
 	return mode == captureSpanOnly || mode == captureSpanAndEvent
 }
 
-var defaultLoggerProvider = global.GetLoggerProvider()
+var defaultLoggerProvider = otel.GetLoggerProvider()
 
 // loggerOverride is atomic because goroutines a test leaves behind can still
 // be logging when the next test swaps the provider.
