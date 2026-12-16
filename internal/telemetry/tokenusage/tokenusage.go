@@ -33,6 +33,7 @@ type Usage struct {
 	CacheRead  int64
 	CacheWrite int64
 	Reasoning  int64
+	ToolInput  int64
 
 	// Per-modality breakdowns of Input, Output and CacheRead, if the model
 	// gives them.
@@ -41,12 +42,20 @@ type Usage struct {
 	CacheReadDetails []*genai.ModalityTokenCount
 }
 
+// Reported reports whether this usage carries any input or output tokens.
+// Because genai.GenerateContentResponseUsageMetadata uses plain int32 fields,
+// explicit zeros are indistinguishable from omitted counts.
+func (u Usage) Reported() bool {
+	return u.Input != 0 || u.Output != 0
+}
+
 func fromMetadata(u *genai.GenerateContentResponseUsageMetadata) Usage {
 	return Usage{
 		Input:            int64(u.PromptTokenCount) + int64(u.ToolUsePromptTokenCount),
 		Output:           int64(u.CandidatesTokenCount) + int64(u.ThoughtsTokenCount),
 		CacheRead:        int64(u.CachedContentTokenCount),
 		Reasoning:        int64(u.ThoughtsTokenCount),
+		ToolInput:        int64(u.ToolUsePromptTokenCount),
 		InputDetails:     slices.Concat(u.PromptTokensDetails, u.ToolUsePromptTokensDetails),
 		OutputDetails:    u.CandidatesTokensDetails,
 		CacheReadDetails: u.CacheTokensDetails,
@@ -62,7 +71,7 @@ func FromResponses(responses []*model.LLMResponse) Usage {
 		if r.UsageMetadata == nil {
 			continue
 		}
-		if u := fromMetadata(r.UsageMetadata); u.Input != 0 || u.Output != 0 {
+		if u := fromMetadata(r.UsageMetadata); u.Reported() {
 			u.CacheWrite, _ = r.CustomMetadata[modelmetadata.AnthropicCacheCreationInputTokens].(int64)
 			return u
 		}

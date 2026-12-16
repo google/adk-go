@@ -49,6 +49,12 @@ func TestInstruments(t *testing.T) {
 	inst().invokeWorkflowDuration.Record(ctx, 1)
 	inst().invokeAgentInferenceCalls.Record(ctx, 1)
 	inst().invokeAgentToolCalls.Record(ctx, 1)
+	inst().invokeAgentTokens.input.Record(ctx, 1)
+	inst().invokeAgentTokens.output.Record(ctx, 1)
+	inst().invokeAgentTokens.total.Record(ctx, 1)
+	inst().invokeAgentTokens.cacheReadInput.Record(ctx, 1)
+	inst().invokeAgentTokens.reasoningOutput.Record(ctx, 1)
+	inst().invokeAgentTokens.toolInput.Record(ctx, 1)
 
 	type instrument struct {
 		Kind, Unit, Description string
@@ -59,6 +65,8 @@ func TestInstruments(t *testing.T) {
 	agentSeconds := []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6}
 	workflowSeconds := []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200}
 	calls := []float64{1, 2, 4, 8, 16, 32, 64, 128}
+	expInputTokens := []float64{0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576}
+	expOutputTokens := []float64{0, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072}
 	want := map[string]instrument{
 		"gen_ai.client.inference.duration":                       {"float64 histogram", "s", "GenAI client inference operation duration.", seconds},
 		"gen_ai.client.inference.operation.input_tokens":         {"int64 histogram", "{token}", "The number of input (prompt) tokens used per inference operation.", tokens},
@@ -75,6 +83,12 @@ func TestInstruments(t *testing.T) {
 		"gen_ai.invoke_workflow.duration":                        {"float64 histogram", "s", "Records duration of GenAI workflow.", workflowSeconds},
 		"gen_ai.invoke_agent.inference_calls":                    {"int64 histogram", "{inference_call}", "The number of inference (model) calls a GenAI agent makes during a single invocation.", calls},
 		"gen_ai.invoke_agent.tool_calls":                         {"int64 histogram", "{tool_call}", "The number of tool calls a GenAI agent makes during a single invocation.", calls},
+		"adk.experimental.invoke_agent.input_tokens":             {"int64 histogram", "{token}", "Input (prompt) tokens, summing the prompt itself and the results of server-side tool calls. Prompt tokens served from a cache are part of the prompt count, so they are included here too. Summed over one agent invocation.", expInputTokens},
+		"adk.experimental.invoke_agent.output_tokens":            {"int64 histogram", "{token}", "Output (completion) tokens, summing candidate and reasoning tokens. The tokens a model spends emitting a tool call are candidate tokens, so they count here. Summed over one agent invocation.", expOutputTokens},
+		"adk.experimental.invoke_agent.total_tokens":             {"int64 histogram", "{token}", "Input plus output tokens, derived from those two rather than taken from the model-reported total. Summed over one agent invocation.", expInputTokens},
+		"adk.experimental.invoke_agent.cache_read.input_tokens":  {"int64 histogram", "{token}", "Input tokens served from a provider-managed cache. Summed over one agent invocation.", expInputTokens},
+		"adk.experimental.invoke_agent.reasoning.output_tokens":  {"int64 histogram", "{token}", "Output tokens spent on reasoning (chain-of-thought / extended thinking). Summed over one agent invocation.", expOutputTokens},
+		"adk.experimental.invoke_agent.tool.input_tokens":        {"int64 histogram", "{token}", "Input tokens from server-side tool results the model fed back to itself within one request, such as code execution or search grounding. Zero for client-side function tools, whose responses arrive as ordinary content on the next request and bill as plain prompt tokens. Summed over one agent invocation.", expInputTokens},
 	}
 
 	var rm metricdata.ResourceMetrics

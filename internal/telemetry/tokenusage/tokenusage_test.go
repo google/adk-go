@@ -36,9 +36,9 @@ func TestFromMetadata(t *testing.T) {
 		in   genai.GenerateContentResponseUsageMetadata
 		want Usage
 	}{
-		{"input all present", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, ToolUsePromptTokenCount: 5}, Usage{Input: 15}},
+		{"input all present", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, ToolUsePromptTokenCount: 5}, Usage{Input: 15, ToolInput: 5}},
 		{"input only prompt", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10}, Usage{Input: 10}},
-		{"input only tool", genai.GenerateContentResponseUsageMetadata{ToolUsePromptTokenCount: 5}, Usage{Input: 5}},
+		{"input only tool", genai.GenerateContentResponseUsageMetadata{ToolUsePromptTokenCount: 5}, Usage{Input: 5, ToolInput: 5}},
 		{"output all present", genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 20, ThoughtsTokenCount: 8}, Usage{Output: 28, Reasoning: 8}},
 		{"output only candidates", genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 20}, Usage{Output: 20}},
 		{"output only thoughts", genai.GenerateContentResponseUsageMetadata{ThoughtsTokenCount: 8}, Usage{Output: 8, Reasoning: 8}},
@@ -46,7 +46,7 @@ func TestFromMetadata(t *testing.T) {
 		{
 			"every count",
 			genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 100, ToolUsePromptTokenCount: 20, CandidatesTokenCount: 30, ThoughtsTokenCount: 15, CachedContentTokenCount: 60, TotalTokenCount: 9999},
-			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15},
+			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15, ToolInput: 20},
 		},
 		{
 			// The input details cover both prompt and tool-use tokens.
@@ -58,7 +58,7 @@ func TestFromMetadata(t *testing.T) {
 				CachedContentTokenCount: 8, CacheTokensDetails: text(8),
 			},
 			Usage{
-				Input: 25, Output: 30, CacheRead: 8,
+				Input: 25, Output: 30, CacheRead: 8, ToolInput: 5,
 				InputDetails:     append(text(20), image(5)...),
 				OutputDetails:    text(30),
 				CacheReadDetails: text(8),
@@ -126,6 +126,25 @@ func TestFromResponses(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if diff := cmp.Diff(tc.want, FromResponses(tc.responses)); diff != "" {
 				t.Errorf("FromResponses() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestUsageReported(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   Usage
+		want bool
+	}{
+		{"zero value", Usage{}, false},
+		{"input only", Usage{Input: 1}, true},
+		{"output only", Usage{Output: 1}, true},
+		{"cache and tool without input or output", Usage{CacheRead: 5, ToolInput: 3}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.in.Reported(); got != tc.want {
+				t.Errorf("%+v.Reported() = %t, want %t", tc.in, got, tc.want)
 			}
 		})
 	}

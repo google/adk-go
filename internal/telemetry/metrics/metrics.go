@@ -17,6 +17,7 @@
 package metrics
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"sync/atomic"
@@ -41,7 +42,59 @@ var (
 	agentDurationBuckets     = []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6}
 	workflowDurationBuckets  = []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200}
 	callCountBuckets         = []float64{1, 2, 4, 8, 16, 32, 64, 128}
+	// Leading 0 isolates exact zeros in OTel's upper-inclusive buckets.
+	experimentalInputTokenBuckets  = []float64{0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576}
+	experimentalOutputTokenBuckets = []float64{0, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072}
 )
+
+const perInvocationDesc = "one agent invocation"
+
+type tokenHistograms struct {
+	input           metric.Int64Histogram
+	output          metric.Int64Histogram
+	total           metric.Int64Histogram
+	cacheReadInput  metric.Int64Histogram
+	reasoningOutput metric.Int64Histogram
+	toolInput       metric.Int64Histogram
+}
+
+func newTokenHistograms(m metric.Meter, prefix, scopeDesc string) tokenHistograms {
+	hist := func(suffix, desc string, bounds []float64) metric.Int64Histogram {
+		return created(m.Int64Histogram(prefix+"."+suffix,
+			metric.WithUnit("{token}"),
+			metric.WithDescription(desc+" Summed over "+scopeDesc+"."),
+			metric.WithExplicitBucketBoundaries(bounds...)))
+	}
+	return tokenHistograms{
+		input: hist("input_tokens",
+			"Input (prompt) tokens, summing the prompt itself and the results of server-side tool calls. Prompt tokens served from a cache are part of the prompt count, so they are included here too.",
+			experimentalInputTokenBuckets),
+		output: hist("output_tokens",
+			"Output (completion) tokens, summing candidate and reasoning tokens. The tokens a model spends emitting a tool call are candidate tokens, so they count here.",
+			experimentalOutputTokenBuckets),
+		total: hist("total_tokens",
+			"Input plus output tokens, derived from those two rather than taken from the model-reported total.",
+			experimentalInputTokenBuckets),
+		cacheReadInput: hist("cache_read.input_tokens",
+			"Input tokens served from a provider-managed cache.",
+			experimentalInputTokenBuckets),
+		reasoningOutput: hist("reasoning.output_tokens",
+			"Output tokens spent on reasoning (chain-of-thought / extended thinking).",
+			experimentalOutputTokenBuckets),
+		toolInput: hist("tool.input_tokens",
+			"Input tokens from server-side tool results the model fed back to itself within one request, such as code execution or search grounding. Zero for client-side function tools, whose responses arrive as ordinary content on the next request and bill as plain prompt tokens.",
+			experimentalInputTokenBuckets),
+	}
+}
+
+func (h *tokenHistograms) record(ctx context.Context, totals tokenTotals, opt metric.MeasurementOption) {
+	h.input.Record(ctx, totals.input, opt)
+	h.output.Record(ctx, totals.output, opt)
+	h.total.Record(ctx, totals.total(), opt)
+	h.cacheReadInput.Record(ctx, totals.cacheRead, opt)
+	h.reasoningOutput.Record(ctx, totals.reasoning, opt)
+	h.toolInput.Record(ctx, totals.toolInput, opt)
+}
 
 // defaultInstruments are created on the global provider at package
 // initialization. They forward to the first provider the application installs
@@ -77,6 +130,7 @@ type instruments struct {
 	invokeWorkflowDuration     metric.Float64Histogram
 	invokeAgentInferenceCalls  metric.Int64Histogram
 	invokeAgentToolCalls       metric.Int64Histogram
+	invokeAgentTokens          tokenHistograms
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
@@ -138,6 +192,7 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("{tool_call}"),
 			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
 			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
+		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", perInvocationDesc),
 	}
 }
 
