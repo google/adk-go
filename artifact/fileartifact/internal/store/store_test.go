@@ -156,6 +156,90 @@ func TestSavePreservesRawCustomMetadataJSON(t *testing.T) {
 	}
 }
 
+func TestSaveMetadataValidationAndEncoding(t *testing.T) {
+	root := t.TempDir()
+	st, err := New(root)
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+
+	// Nil CustomMetadata defaults to "{}" and nil CreateTime is omitted on disk
+	// so adk-python's Pydantic model never sees null values it rejects.
+	v0, err := st.Save(t.Context(), loc, []byte("v0"), Metadata{FileName: "file.txt"})
+	if err != nil {
+		t.Fatalf("Save(v0) failed: %v", err)
+	}
+	rawV0, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(loc.VersionsPath()), strconv.FormatInt(v0, 10), layout.MetadataFile))
+	if err != nil {
+		t.Fatalf("ReadFile(v0 metadata) failed: %v", err)
+	}
+	var fieldsV0 map[string]json.RawMessage
+	if err := json.Unmarshal(rawV0, &fieldsV0); err != nil {
+		t.Fatalf("Unmarshal(v0 metadata) failed: %v", err)
+	}
+	if _, exists := fieldsV0["createTime"]; exists {
+		t.Errorf("v0 metadata.json = %s, want createTime omitted when nil", rawV0)
+	}
+	if string(fieldsV0["customMetadata"]) != "{}" {
+		t.Errorf("v0 metadata.json customMetadata = %s, want {}", fieldsV0["customMetadata"])
+	}
+
+	// Non-nil pointer to 0.0 is still written as "createTime":0.
+	v1, err := st.Save(t.Context(), loc, []byte("v1"), Metadata{
+		FileName:   "file.txt",
+		CreateTime: new(0.0),
+	})
+	if err != nil {
+		t.Fatalf("Save(v1) failed: %v", err)
+	}
+	rawV1, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(loc.VersionsPath()), strconv.FormatInt(v1, 10), layout.MetadataFile))
+	if err != nil {
+		t.Fatalf("ReadFile(v1 metadata) failed: %v", err)
+	}
+	var fieldsV1 map[string]json.RawMessage
+	if err := json.Unmarshal(rawV1, &fieldsV1); err != nil {
+		t.Fatalf("Unmarshal(v1 metadata) failed: %v", err)
+	}
+	if string(fieldsV1["createTime"]) != "0" {
+		t.Errorf("v1 metadata.json createTime = %s, want 0", fieldsV1["createTime"])
+	}
+
+	// Non-object, malformed, or non-UTF-8 CustomMetadata is rejected before
+	// touching the filesystem.
+	badLoc, err := layout.ResolveLocation("app", "alice", "s1", "bad-meta.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation(bad) failed: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"null", "null"},
+		{"array", "[]"},
+		{"number", "123"},
+		{"string", `"str"`},
+		{"whitespace only", "   "},
+		{"malformed JSON", "{"},
+		{"invalid UTF-8 inside string", "{\"a\":\"\xff\"}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := st.Save(t.Context(), badLoc, []byte("x"), Metadata{
+				FileName:       "bad-meta.txt",
+				CustomMetadata: json.RawMessage(tc.raw),
+			}); err == nil {
+				t.Errorf("Save(CustomMetadata=%q) succeeded, want error", tc.raw)
+			}
+			if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(badLoc.VersionsPath()))); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Errorf("rejected Save(%q) created versions dir: %v", tc.raw, statErr)
+			}
+		})
+	}
+}
+
 func TestDeleteSweepsStalePendingOnly(t *testing.T) {
 	root := t.TempDir()
 	st, err := New(root)
@@ -234,6 +318,18 @@ func TestStoreSaveLoadVersionsVersionInfoDelete(t *testing.T) {
 		t.Errorf("Delete(missing) err = %v, want nil", err)
 	}
 
+	// A versions dir holding only .0.pending has no published versions.
+	versionsDir := filepath.Join(root, filepath.FromSlash(loc.VersionsPath()))
+	if err := os.MkdirAll(filepath.Join(versionsDir, ".0.pending"), 0o700); err != nil {
+		t.Fatalf("MkdirAll(.0.pending) failed: %v", err)
+	}
+	if _, err := st.Versions(t.Context(), loc); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Versions(pending only) err = %v, want fs.ErrNotExist", err)
+	}
+	if err := os.RemoveAll(versionsDir); err != nil {
+		t.Fatalf("RemoveAll(versionsDir) failed: %v", err)
+	}
+
 	ts := float64(time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC).UnixMicro()) / 1e6
 	for i := range 11 {
 		v, err := st.Save(t.Context(), loc, []byte("payload-"+strconv.Itoa(i)), Metadata{
@@ -252,11 +348,16 @@ func TestStoreSaveLoadVersionsVersionInfoDelete(t *testing.T) {
 	}
 
 	// Non-canonical version dirs, .pending/.deleted dirs, and stray files are ignored.
-	versionsDir := filepath.Join(root, filepath.FromSlash(loc.VersionsPath()))
-	for _, dir := range []string{"01", "+2", ".99.pending", ".0.stray.deleted"} {
+	for _, dir := range []string{"01", "+2", "-1", ".99.pending", ".0.stray.deleted"} {
 		if err := os.Mkdir(filepath.Join(versionsDir, dir), 0o700); err != nil {
 			t.Fatalf("Mkdir(%s) failed: %v", dir, err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(versionsDir, "-1", "report.txt"), []byte("neg-payload"), 0o600); err != nil {
+		t.Fatalf("WriteFile(-1 payload) failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(versionsDir, "-1", layout.MetadataFile), []byte(`{"fileName":"docs/report.txt","version":-1,"customMetadata":{},"createTime":1}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(-1 metadata) failed: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(versionsDir, "99"), []byte("not-a-dir"), 0o600); err != nil {
 		t.Fatalf("WriteFile(stray) failed: %v", err)
@@ -287,13 +388,29 @@ func TestStoreSaveLoadVersionsVersionInfoDelete(t *testing.T) {
 		t.Errorf("Load(99) err = %v, want fs.ErrNotExist", err)
 	}
 
-	// VersionInfo derives CanonicalURI from disk even if metadata.json disagrees.
+	// Load and VersionInfo zero write-only metadata fields (FileName, Version,
+	// CanonicalURI) and derive Version and CanonicalURI from disk even if
+	// metadata.json is tampered with.
+	tampered := `{"fileName":"evil.txt","mimeType":"image/png","displayName":"Report","version":999,"canonicalUri":"file:///etc/passwd","customMetadata":{"step":10},"createTime":1767323045}`
+	if err := os.WriteFile(filepath.Join(versionsDir, "10", layout.MetadataFile), []byte(tampered), 0o600); err != nil {
+		t.Fatalf("WriteFile(tampered metadata) failed: %v", err)
+	}
+	_, loadedMeta, err := st.Load(t.Context(), loc, nil)
+	if err != nil {
+		t.Fatalf("Load(tampered) failed: %v", err)
+	}
+	if loadedMeta.FileName != "" || loadedMeta.Version != 0 || loadedMeta.CanonicalURI != "" {
+		t.Errorf("Load() exposed untrusted metadata fields: %+v", loadedMeta)
+	}
 	info, err := st.VersionInfo(t.Context(), loc, nil)
 	if err != nil {
 		t.Fatalf("VersionInfo(latest) failed: %v", err)
 	}
 	if info.Version != 10 || info.CorruptMetadata || info.CustomMetadata["step"] != float64(10) {
 		t.Errorf("VersionInfo(latest) = %+v", info)
+	}
+	if info.Metadata.FileName != "" || info.Metadata.Version != 0 || info.Metadata.CanonicalURI != "" {
+		t.Errorf("VersionInfo().Metadata exposed untrusted fields: %+v", info.Metadata)
 	}
 	if !strings.HasSuffix(info.CanonicalURI, "/versions/10/report.txt") {
 		t.Errorf("CanonicalURI = %q, want suffix /versions/10/report.txt", info.CanonicalURI)
@@ -313,7 +430,7 @@ func TestStoreSaveLoadVersionsVersionInfoDelete(t *testing.T) {
 	}
 
 	// Delete remaining versions; after removing stray test entries, Delete prunes empty dirs.
-	for _, entry := range []string{"01", "+2", ".99.pending", "99"} {
+	for _, entry := range []string{"01", "+2", "-1", ".99.pending", "99"} {
 		_ = os.RemoveAll(filepath.Join(versionsDir, entry))
 	}
 	if err := st.Delete(t.Context(), loc, nil); err != nil {
@@ -414,6 +531,7 @@ func TestStoreCorruptAndMissingMetadata(t *testing.T) {
 		raw  string
 	}{
 		{"invalid UTF-8", "\xff"},
+		{"invalid UTF-8 inside a string", "{\"fileName\":\"file.bin\",\"mimeType\":\"image/\xffpng\",\"createTime\":1}"},
 		{"invalid JSON", "{"},
 		{"empty", ""},
 		{"null", "null"},
@@ -483,6 +601,18 @@ func TestStoreCorruptAndMissingMetadata(t *testing.T) {
 		v1 := int64(1)
 		if _, _, err := st.Load(t.Context(), loc, &v1); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("Load(explicit v1) err = %v, want fs.ErrNotExist", err)
+		}
+
+		// Removing the last remaining version's metadata.json too exits the
+		// latest-read loop with fs.ErrNotExist instead of spinning.
+		if err := os.Remove(filepath.Join(root, filepath.FromSlash(loc.VersionsPath()), "0", layout.MetadataFile)); err != nil {
+			t.Fatalf("Remove(v0 metadata) failed: %v", err)
+		}
+		if _, _, err := st.Load(t.Context(), loc, nil); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("Load(latest, all missing metadata) err = %v, want fs.ErrNotExist", err)
+		}
+		if _, err := st.VersionInfo(t.Context(), loc, nil); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("VersionInfo(latest, all missing metadata) err = %v, want fs.ErrNotExist", err)
 		}
 	})
 }
@@ -568,6 +698,26 @@ func TestStoreCancellationAndVanishingSave(t *testing.T) {
 		}
 	})
 
+	t.Run("pre-canceled save does not prune existing empty dirs", func(t *testing.T) {
+		root := t.TempDir()
+		st, err := New(root)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		versionsDir := filepath.Join(root, filepath.FromSlash(loc.VersionsPath()))
+		if err := os.MkdirAll(versionsDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll() failed: %v", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := st.Save(ctx, loc, []byte("x"), Metadata{FileName: "dir/file.txt"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Save(pre-canceled) err = %v, want context.Canceled", err)
+		}
+		if _, err := os.Stat(versionsDir); err != nil {
+			t.Errorf("pre-canceled Save() pruned pre-existing empty dir: %v", err)
+		}
+	})
+
 	t.Run("pre-canceled context on reads and list", func(t *testing.T) {
 		root := t.TempDir()
 		st, err := New(root)
@@ -636,30 +786,227 @@ func TestStoreConcurrentSavesAndDeleteReads(t *testing.T) {
 		t.Fatalf("New() failed: %v", err)
 	}
 	var rw sync.WaitGroup
-	rw.Go(func() {
-		for range 15 {
-			if _, err := st.Save(t.Context(), loc, []byte("live"), Metadata{FileName: "dir/file.txt"}); err != nil {
-				t.Errorf("concurrent Save() failed: %v", err)
-				return
+	for range 4 {
+		rw.Go(func() {
+			for range 25 {
+				if _, err := st.Save(t.Context(), loc, []byte("live"), Metadata{FileName: "dir/file.txt"}); err != nil {
+					t.Errorf("concurrent Save() failed: %v", err)
+					return
+				}
 			}
-		}
-	})
-	rw.Go(func() {
-		for range 15 {
-			if err := st.Delete(t.Context(), loc, nil); err != nil {
-				t.Errorf("concurrent Delete() failed: %v", err)
-				return
+		})
+	}
+	for range 4 {
+		rw.Go(func() {
+			for range 25 {
+				if err := st.Delete(t.Context(), loc, nil); err != nil {
+					t.Errorf("concurrent Delete() failed: %v", err)
+					return
+				}
 			}
-		}
-	})
-	rw.Go(func() {
-		for range 30 {
-			_, _, err := st.Load(t.Context(), loc, nil)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("concurrent Load() err = %v, want nil or fs.ErrNotExist", err)
-				return
+		})
+	}
+	for range 2 {
+		rw.Go(func() {
+			for range 40 {
+				_, _, err := st.Load(t.Context(), loc, nil)
+				if err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Errorf("concurrent Load() err = %v, want nil or fs.ErrNotExist", err)
+					return
+				}
 			}
-		}
-	})
+		})
+	}
 	rw.Wait()
+}
+
+type hookContext struct {
+	context.Context
+	calls *int
+	onErr func(call int)
+}
+
+func (c hookContext) Err() error {
+	*c.calls++
+	if c.onErr != nil {
+		c.onErr(*c.calls)
+	}
+	return c.Context.Err()
+}
+
+func TestReadLatestVersionConcurrentDeleteRelist(t *testing.T) {
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+
+	t.Run("relists when version deleted after open", func(t *testing.T) {
+		root := t.TempDir()
+		st, err := New(root)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		for _, body := range []string{"v0", "v1"} {
+			if _, err := st.Save(t.Context(), loc, []byte(body), Metadata{FileName: "file.txt"}); err != nil {
+				t.Fatalf("Save(%s) failed: %v", body, err)
+			}
+		}
+		versions, err := st.fs.openDir(t.Context(), loc.VersionsPath())
+		if err != nil {
+			t.Fatalf("openDir() failed: %v", err)
+		}
+		defer closeRoot(versions)
+
+		var seen []int64
+		err = readLatestVersion(t.Context(), versions, func(dir *os.Root, v int64) error {
+			seen = append(seen, v)
+			if len(seen) == 1 {
+				one := int64(1)
+				if err := removeVersions(t.Context(), versions, &one); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := dir.ReadFile(loc.PayloadName()); err != nil {
+				return wrapError("read artifact payload", err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("readLatestVersion() err = %v, want nil", err)
+		}
+		if !slices.Equal(seen, []int64{1, 0}) {
+			t.Errorf("readLatestVersion() visited %v, want [1 0]", seen)
+		}
+	})
+
+	t.Run("relists when version deleted before open", func(t *testing.T) {
+		root := t.TempDir()
+		st, err := New(root)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		for _, body := range []string{"v0", "v1"} {
+			if _, err := st.Save(t.Context(), loc, []byte(body), Metadata{FileName: "file.txt"}); err != nil {
+				t.Fatalf("Save(%s) failed: %v", body, err)
+			}
+		}
+		versions, err := st.fs.openDir(t.Context(), loc.VersionsPath())
+		if err != nil {
+			t.Fatalf("openDir() failed: %v", err)
+		}
+		defer closeRoot(versions)
+
+		calls := 0
+		var removeErr error
+		ctx := hookContext{
+			Context: t.Context(),
+			calls:   &calls,
+			onErr: func(call int) {
+				// Call 1 runs before listVersions; call 2 runs right before openSubdir("1").
+				if call == 2 {
+					one := int64(1)
+					removeErr = removeVersions(t.Context(), versions, &one)
+				}
+			},
+		}
+		var seen []int64
+		err = readLatestVersion(ctx, versions, func(_ *os.Root, v int64) error {
+			seen = append(seen, v)
+			return nil
+		})
+		if removeErr != nil {
+			t.Fatalf("removeVersions(1) failed: %v", removeErr)
+		}
+		if err != nil {
+			t.Fatalf("readLatestVersion() err = %v, want nil", err)
+		}
+		if !slices.Equal(seen, []int64{0}) {
+			t.Errorf("readLatestVersion() visited %v, want [0]", seen)
+		}
+		if calls < 3 {
+			t.Errorf("ctx.Err() calls = %d, want >= 3 (proving relist ran after openSubdir miss)", calls)
+		}
+	})
+
+	t.Run("bounds repeated relists", func(t *testing.T) {
+		root := t.TempDir()
+		st, err := New(root)
+		if err != nil {
+			t.Fatalf("New() failed: %v", err)
+		}
+		if _, err := st.Save(t.Context(), loc, []byte("v0"), Metadata{FileName: "file.txt"}); err != nil {
+			t.Fatalf("Save() failed: %v", err)
+		}
+		versions, err := st.fs.openDir(t.Context(), loc.VersionsPath())
+		if err != nil {
+			t.Fatalf("openDir() failed: %v", err)
+		}
+		defer closeRoot(versions)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		attempts := 0
+		err = readLatestVersion(ctx, versions, func(_ *os.Root, _ int64) error {
+			attempts++
+			if err := versions.Rename("0", ".0.churn"); err != nil {
+				t.Fatalf("Rename() failed: %v", err)
+			}
+			if err := versions.RemoveAll(".0.churn"); err != nil {
+				t.Fatalf("RemoveAll() failed: %v", err)
+			}
+			if err := versions.Mkdir("0", dirMode); err != nil {
+				t.Fatalf("Mkdir() failed: %v", err)
+			}
+			return fs.ErrNotExist
+		})
+		if err == nil || errors.Is(err, fs.ErrNotExist) || errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("readLatestVersion(churn) err = %v, want non-ErrNotExist retry limit error", err)
+		}
+		if attempts != maxReadAttempts {
+			t.Errorf("readLatestVersion(churn) attempts = %d, want %d", attempts, maxReadAttempts)
+		}
+	})
+}
+
+func TestClaimVersionRetriesOnPruneRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("removing an open directory handle is not supported on Windows")
+	}
+	root := t.TempDir()
+	st, err := New(root)
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "dir/file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	versionsDir := filepath.Join(root, filepath.FromSlash(loc.VersionsPath()))
+
+	calls := 0
+	var removeErr error
+	ctx := hookContext{
+		Context: t.Context(),
+		calls:   &calls,
+		onErr: func(call int) {
+			// Call 1: Save leading check; call 2: mkdirAll; call 3: reserveVersion
+			// after mkdirAll opened the empty versions directory.
+			if call == 3 {
+				removeErr = os.Remove(versionsDir)
+			}
+		},
+	}
+	v, err := st.Save(ctx, loc, []byte("ok"), Metadata{FileName: "dir/file.txt"})
+	if removeErr != nil {
+		t.Fatalf("os.Remove(versionsDir) at call 3 failed: %v", removeErr)
+	}
+	if err != nil {
+		t.Fatalf("Save() after prune race failed: %v", err)
+	}
+	if v != 0 {
+		t.Errorf("Save() version = %d, want 0", v)
+	}
+	if calls <= 4 {
+		t.Errorf("ctx.Err() calls = %d, want > 4 (proving claimVersion retried)", calls)
+	}
 }

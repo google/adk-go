@@ -97,7 +97,10 @@ func (t fsTree) mkdirAll(ctx context.Context, rel string) (*os.Root, error) {
 		return root, nil
 	}
 	nativeRel := filepath.FromSlash(rel)
-	if err := root.MkdirAll(nativeRel, dirMode); err != nil {
+	// os.Root.MkdirAll returns fs.ErrExist if a concurrent Delete prunes the
+	// last directory between its mkdirat and lstatat; let OpenRoot below decide
+	// (fs.ErrNotExist retries in claimVersion, ENOTDIR fails immediately).
+	if err := root.MkdirAll(nativeRel, dirMode); err != nil && !errors.Is(err, fs.ErrExist) {
 		closeRoot(root)
 		return nil, wrapError("create directory", err)
 	}
@@ -125,9 +128,6 @@ func (t fsTree) pruneEmpty(ctx context.Context, scopePath string, segments []str
 	defer closeRoot(scopeDir)
 
 	for i := len(segments); i > 0; i-- {
-		if ctx.Err() != nil {
-			return
-		}
 		p := filepath.Join(segments[:i]...)
 		info, err := scopeDir.Lstat(p)
 		if err != nil {
@@ -199,7 +199,6 @@ func writeFile(dir *os.Root, name string, data []byte) error {
 // virtualized or FUSE filesystems return EINVAL or ErrUnsupported.
 func syncDir(dir *os.Root) error {
 	if runtime.GOOS == "windows" {
-		// Windows refuses to flush a read-only dir handle; NTFS journals dir updates.
 		return nil
 	}
 	handle, err := dir.Open(".")

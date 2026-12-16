@@ -62,6 +62,11 @@ func (s *Store) Save(ctx context.Context, location layout.Location, data []byte,
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	var err error
+	metadata.CustomMetadata, err = normalizeCustomMetadata(metadata.CustomMetadata)
+	if err != nil {
+		return 0, err
+	}
 	res, err := s.claimVersion(ctx, location.VersionsPath())
 	if err != nil {
 		// Cleanup must run even if ctx was canceled mid-Save so no empty dirs leak.
@@ -109,7 +114,9 @@ func (s *Store) Load(ctx context.Context, location layout.Location, version *int
 
 // VersionInfo reads metadata (falling back to the payload file's ModTime when
 // createTime is missing, out of range, or metadata.json is corrupt) for
-// version, or latest when version is nil.
+// version, or latest when version is nil. Unlike adk-python, which falls back
+// to the current time when createTime is missing, ModTime stays stable across
+// repeated calls and lets readLatestVersion detect a concurrent delete.
 func (s *Store) VersionInfo(ctx context.Context, location layout.Location, version *int64) (StoredVersion, error) {
 	var result StoredVersion
 	err := s.readVersion(ctx, location, version, func(dir *os.Root, v int64) error {
@@ -117,10 +124,7 @@ func (s *Store) VersionInfo(ctx context.Context, location layout.Location, versi
 		if err != nil {
 			return err
 		}
-		createTime, ok := time.Time{}, false
-		if !corruptMetadata {
-			createTime, ok = metadata.createTime()
-		}
+		createTime, ok := metadata.createTime()
 		if !ok {
 			// Returning fs.ErrNotExist when the payload is absent lets
 			// readLatestVersion detect a concurrent delete and relist instead
@@ -190,6 +194,10 @@ func (s *Store) Delete(ctx context.Context, location layout.Location, version *i
 
 // ListScope returns the external filenames of all artifacts with at least one
 // published version under scope. A missing scope directory returns nil, nil.
+// Unlike adk-python, which reads fileName from metadata.json (listing user
+// artifacts saved without a session without the "user:" prefix), ADK Go
+// derives names from the directory layout so user-scoped artifacts always
+// carry "user:" and ListScope avoids reading untrusted metadata.json files.
 func (s *Store) ListScope(ctx context.Context, scope layout.Scope) ([]string, error) {
 	dir, err := s.fs.openDir(ctx, scope.Path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -208,8 +216,8 @@ func (s *Store) ListScope(ctx context.Context, scope layout.Scope) ([]string, er
 // them from the directory layout instead of trusting the file).
 //
 // CustomMetadata holds raw JSON object bytes so Save writes caller-validated
-// JSON verbatim without a float64 round-trip; an empty CustomMetadata is
-// written as "{}".
+// JSON without a float64 round-trip; an empty CustomMetadata is written as
+// "{}".
 type Metadata struct {
 	FileName       string          `json:"fileName"`
 	MIMEType       string          `json:"mimeType,omitempty"` // Absent for text parts.
@@ -217,7 +225,7 @@ type Metadata struct {
 	Version        int64           `json:"version"`
 	CanonicalURI   string          `json:"canonicalUri"`
 	CustomMetadata json.RawMessage `json:"customMetadata"`
-	CreateTime     *float64        `json:"createTime"` // Unix seconds.
+	CreateTime     *float64        `json:"createTime,omitempty"` // Unix seconds.
 }
 
 // StoredVersion carries the on-disk details read for GetArtifactVersion.
@@ -236,8 +244,11 @@ const (
 	// Bounds retries when concurrent Delete/prune removes an empty parent dir
 	// between mkdirAll and reserveVersion; in practice retry 1-2 succeeds.
 	maxClaimAttempts = 100
-	pendingSuffix    = ".pending"
-	deletedSuffix    = ".deleted"
+	// Bounds concurrent-delete relists in readLatestVersion so sustained churn
+	// or a synthetic-inode filesystem where sameDir misbehaves cannot spin.
+	maxReadAttempts = 100
+	pendingSuffix   = ".pending"
+	deletedSuffix   = ".deleted"
 	// Staging directories older than this are swept on Delete as leftovers from
 	// crashed saves; 24 hours is well above any live local-filesystem Save.
 	stalePendingTTL = 24 * time.Hour
@@ -260,14 +271,22 @@ type reservation struct {
 	pendingDir  string
 }
 
+func normalizeCustomMetadata(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return json.RawMessage("{}"), nil
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if !utf8.Valid(raw) || len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(raw) {
+		return nil, errors.New("custom metadata must be a valid UTF-8 JSON object")
+	}
+	return raw, nil
+}
+
 // publish writes and syncs data and metadata in pendingDir before renaming it
 // to the published version number. versionsDir itself is intentionally not
 // fsynced after Rename: we guarantee crash atomicity (no partial version is
 // ever visible), trading post-return power-loss durability for latency.
 func (r *reservation) publish(ctx context.Context, payloadName string, data []byte, metadata Metadata) error {
-	if len(metadata.CustomMetadata) == 0 {
-		metadata.CustomMetadata = json.RawMessage("{}")
-	}
 	rawMetadata, err := json.Marshal(metadata)
 	if err != nil {
 		return fmt.Errorf("encode artifact metadata: %w", err)
@@ -405,9 +424,11 @@ func (s *Store) readVersion(ctx context.Context, location layout.Location, versi
 // readLatestVersion reads the highest published version, relisting after a
 // concurrent delete and stepping back past versions whose metadata.json is
 // absent (e.g. external modification or interrupted deletion; Versions and List
-// inspect directory names only, so they still see such a directory).
+// inspect directory names only, so they still see such a directory). Unlike
+// adk-python, which falls back to reading a version without metadata.json as
+// text, ADK Go steps back to avoid misinterpreting incomplete or binary data.
 func readLatestVersion(ctx context.Context, versions *os.Root, read func(dir *os.Root, version int64) error) error {
-	for {
+	for range maxReadAttempts {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -455,6 +476,7 @@ func readLatestVersion(ctx context.Context, versions *os.Root, read func(dir *os
 			return errNotFound
 		}
 	}
+	return errors.New("read latest artifact version: exceeded retry limit")
 }
 
 // readMetadata parses metadata.json and decodes customMetadata into a map. A
@@ -477,9 +499,17 @@ func readMetadata(dir *os.Root) (metadata Metadata, custom map[string]any, corru
 	if len(metadata.CustomMetadata) > 0 && json.Unmarshal(metadata.CustomMetadata, &custom) != nil {
 		return Metadata{}, nil, true, nil
 	}
+	// FileName, Version, and CanonicalURI are write-only in ADK Go; zero them so
+	// callers cannot accidentally trust values read from metadata.json.
+	metadata.FileName = ""
+	metadata.Version = 0
+	metadata.CanonicalURI = ""
 	return metadata, custom, false, nil
 }
 
+// listVersions returns sorted published version numbers under dir. Unlike
+// adk-python's int() parsing (which accepts "01", "+2", or " 3"), ADK Go
+// accepts only canonical non-negative base-10 integers via layout.ParseVersion.
 func listVersions(dir *os.Root) ([]int64, error) {
 	entries, err := fs.ReadDir(dir.FS(), ".")
 	if err != nil {

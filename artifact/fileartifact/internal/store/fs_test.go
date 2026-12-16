@@ -67,6 +67,20 @@ func TestTreePruneEmpty(t *testing.T) {
 		t.Errorf("empty child scope/a still exists: %v", err)
 	}
 
+	// Missing deepest segment still continues up and prunes empty ancestors.
+	dir, err = tree.mkdirAll(t.Context(), "scope/partial/sub")
+	if err != nil {
+		t.Fatalf("mkdirAll() failed: %v", err)
+	}
+	_ = dir.Close() // Test setup directory handle; nothing to flush.
+	tree.pruneEmpty(t.Context(), "scope", []string{"partial", "sub", "versions"})
+	if _, err := os.Stat(filepath.Join(root, "scope", "partial")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("empty scope/partial still exists after missing-leaf prune: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "scope")); err != nil {
+		t.Errorf("scope directory was removed: %v", err)
+	}
+
 	// Non-empty ancestor stops pruning.
 	dir, err = tree.mkdirAll(t.Context(), "scope/keep/sub/versions")
 	if err != nil {
@@ -244,6 +258,13 @@ func TestNewTreeSymlinkRootAndConfinement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newTree(symlink) failed: %v", err)
 	}
+	wantRoot, err := filepath.EvalSymlinks(realRoot)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(realRoot) failed: %v", err)
+	}
+	if tree.rootDir != wantRoot {
+		t.Errorf("tree.rootDir = %q, want %q", tree.rootDir, wantRoot)
+	}
 
 	// An external symlink placed below root must be rejected by os.Root.
 	outside := filepath.Join(base, "outside")
@@ -268,5 +289,32 @@ func TestNewTreeSymlinkRootAndConfinement(t *testing.T) {
 	}
 	if _, err := os.Lstat(missingTarget); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("newTree(dangling) created symlink target: Lstat err = %v", err)
+	}
+}
+
+func TestTreeMkdirAllRegularFile(t *testing.T) {
+	root := t.TempDir()
+	tree, err := newTree(root)
+	if err != nil {
+		t.Fatalf("newTree() failed: %v", err)
+	}
+	scopeDir, err := tree.mkdirAll(t.Context(), "scope")
+	if err != nil {
+		t.Fatalf("mkdirAll(scope) failed: %v", err)
+	}
+	if err := writeFile(scopeDir, "file", []byte("x")); err != nil {
+		closeRoot(scopeDir)
+		t.Fatalf("writeFile() failed: %v", err)
+	}
+	closeRoot(scopeDir)
+
+	for _, rel := range []string{"scope/file", "scope/file/sub"} {
+		_, err := tree.mkdirAll(t.Context(), rel)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("mkdirAll(%q) err = %v, want non-nil error not wrapping fs.ErrNotExist", rel, err)
+		}
+		if _, ok := errors.AsType[*fs.PathError](err); ok {
+			t.Errorf("mkdirAll(%q) leaked *fs.PathError: %v", rel, err)
+		}
 	}
 }
