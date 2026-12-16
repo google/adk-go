@@ -224,14 +224,15 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 
 		CountInferenceCall(aCtx)
 		CountToolCall(aCtx)
+		ws.AddCompaction()
 		accumulateTokens(aCtx, tokenusage.Usage{Input: 100, Output: 25})
 
 		if as.inferenceCalls.Load() != 1 || as.toolCalls.Load() != 1 {
 			t.Errorf("agent call counts = (%d, %d), want (1, 1)", as.inferenceCalls.Load(), as.toolCalls.Load())
 		}
-		if ws.InferenceCalls() != 0 || ws.ToolCalls() != 0 {
-			t.Errorf("workflow counts = (%d, %d), want (0, 0) when workflow disabled",
-				ws.InferenceCalls(), ws.ToolCalls())
+		if ws.InferenceCalls() != 0 || ws.ToolCalls() != 0 || ws.Compactions() != 0 {
+			t.Errorf("workflow counts = (%d, %d, %d), want (0, 0, 0) when workflow disabled",
+				ws.InferenceCalls(), ws.ToolCalls(), ws.Compactions())
 		}
 		if _, reported := ws.Tokens(); reported {
 			t.Error("workflow tokens accumulated despite workflow/token_usage disabled")
@@ -312,6 +313,7 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 
 		CountInferenceCall(agentCtx)
 		CountToolCall(agentCtx)
+		inner.AddCompaction()
 		accumulateTokens(agentCtx, tokenusage.Usage{Input: 40, Output: 10, CacheRead: 5, Reasoning: 2, ToolInput: 3})
 
 		RecordInvokeAgent(agentCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: agent, Duration: time.Second})
@@ -321,6 +323,9 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		got := collectMetrics(t, reader)
 		if pts := got["adk.experimental.invoke_agent.total_tokens"]; len(pts) != 1 || pts[0].Value != 50 {
 			t.Errorf("invoke_agent.total_tokens = %+v, want 50", pts)
+		}
+		if pts := got["adk.experimental.invoke_workflow.compactions"]; len(pts) != 2 {
+			t.Fatalf("invoke_workflow.compactions = %+v, want 2 points", pts)
 		}
 		// Duration omits nested when Nested=false, while experimental metrics still mark nested via Scope.Nested().
 		for _, p := range got["gen_ai.invoke_workflow.duration"] {

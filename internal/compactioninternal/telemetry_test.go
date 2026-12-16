@@ -24,6 +24,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
@@ -813,4 +815,153 @@ type usageReportingFailer struct {
 
 func (f *usageReportingFailer) SummarizeEvents(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
 	return compaction.SummarizeResult{Usage: f.usage}, errors.New(`summarizer stopped before finishing (finish reason "MAX_TOKENS"), so the summary is incomplete`)
+}
+
+type stubRootAgent struct{ name string }
+
+func (a stubRootAgent) Name() string        { return a.name }
+func (a stubRootAgent) Description() string { return "" }
+
+func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
+	collectCompactions := func(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+		t.Helper()
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(t.Context(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name == "adk.experimental.invoke_workflow.compactions" {
+					pts := m.Data.(metricdata.Histogram[int64]).DataPoints
+					if len(pts) != 1 {
+						t.Fatalf("compactions points = %d, want 1", len(pts))
+					}
+					return pts[0].Sum
+				}
+			}
+		}
+		t.Fatal("adk.experimental.invoke_workflow.compactions was not recorded")
+		return 0
+	}
+
+	events := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		modelTextEvent("b", "inv1", 2, "a1"),
+		textEvent("c", "inv2", 3, "q2"),
+		modelTextEvent("d", "inv2", 4, "a2"),
+	}
+	overThresholdModel := modelTextEvent("b", "inv1", 2, "a1")
+	overThresholdModel.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 500}
+	overThreshold := []*session.Event{
+		textEvent("a", "inv1", 1, "q1"),
+		overThresholdModel,
+		textEvent("c", "inv2", 3, "q2"),
+	}
+
+	tests := []struct {
+		name string
+		run  func(ctx context.Context)
+		want int64
+	}{
+		{
+			name: "sliding window stored",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
+				if _, err := slidingWindowStored(ctx, cfg, &staticSession{events: events}); err != nil {
+					t.Fatalf("slidingWindowStored: %v", err)
+				}
+			},
+			want: 1,
+		},
+		{
+			name: "sliding window discarded after race still counts",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
+				summary, finish, err := SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
+				if err != nil || summary == nil {
+					t.Fatalf("SlidingWindow() summary=%t err=%v, want non-nil summary", summary != nil, err)
+				}
+				finish(nil, "competing compaction")
+			},
+			want: 1,
+		},
+		{
+			name: "sliding window failed in finish still counts",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
+				summary, finish, err := SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
+				if err != nil || summary == nil {
+					t.Fatalf("SlidingWindow() summary=%t err=%v, want non-nil summary", summary != nil, err)
+				}
+				finish(errors.New("append failed"), "")
+			},
+			want: 1,
+		},
+		{
+			name: "tail retention stored",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: &fakeSummarizer{summary: "SUM"}}
+				if _, err := tailRetentionStored(ctx, cfg, &staticSession{events: overThreshold}, TurnScope{}, nil, nil); err != nil {
+					t.Fatalf("tailRetentionStored: %v", err)
+				}
+			},
+			want: 1,
+		},
+		{
+			name: "summarizer error does not count",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &usageReportingFailer{}}
+				_, _ = slidingWindowStored(ctx, cfg, &staticSession{events: events})
+			},
+			want: 0,
+		},
+		{
+			name: "summarizer decline does not count",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{}}
+				if _, err := slidingWindowStored(ctx, cfg, &staticSession{events: events}); err != nil {
+					t.Fatalf("slidingWindowStored: %v", err)
+				}
+			},
+			want: 0,
+		},
+		{
+			name: "summarizer panic does not count",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &panickingSummarizer{}}
+				defer func() { _ = recover() }()
+				_, _, _ = SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
+			},
+			want: 0,
+		},
+		{
+			name: "pre-summarizer decline does not count",
+			run: func(ctx context.Context) {
+				cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 10, Summarizer: &fakeSummarizer{summary: "SUM"}}
+				if _, err := tailRetentionStored(ctx, cfg, &staticSession{events: overThreshold}, TurnScope{}, nil, nil); err != nil {
+					t.Fatalf("tailRetentionStored: %v", err)
+				}
+			},
+			want: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ADK_EXPERIMENTAL_TELEMETRY", "")
+			t.Setenv("ADK_EXPERIMENTAL_TELEMETRY_FEATURES", "workflow,compaction")
+			t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+			_ = spanRecorder(t)
+			reader := sdkmetric.NewManualReader()
+			telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+			wfCtx, wfSpan := telemetry.StartInvocationSpan(t.Context(), stubRootAgent{name: "root"}, "s1")
+			tc.run(wfCtx)
+			wfSpan.End()
+
+			if got := collectCompactions(t, reader); got != tc.want {
+				t.Errorf("compactions = %d, want %d", got, tc.want)
+			}
+		})
+	}
 }

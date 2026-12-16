@@ -116,7 +116,14 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 		"adk.experimental.invoke_workflow.inference_calls",
 		"adk.experimental.invoke_workflow.tool_calls",
 	}
-	allExperimental := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics)
+	workflowCompactionMetrics := []string{
+		"adk.experimental.invoke_workflow.compactions",
+	}
+	workflowAndTokenMetrics := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics)
+	slices.Sort(workflowAndTokenMetrics)
+	workflowAndCompactionMetrics := slices.Concat(workflowCallMetrics, workflowCompactionMetrics)
+	slices.Sort(workflowAndCompactionMetrics)
+	allExperimental := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics, workflowCompactionMetrics)
 	slices.Sort(allExperimental)
 
 	tests := []struct {
@@ -126,14 +133,20 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 		want     []string
 	}{
 		{name: "off by default"},
-		{name: "blanket true enables all 14", blanket: "true", want: allExperimental},
-		{name: "blanket 1 enables all 14", blanket: "1", want: allExperimental},
+		{name: "blanket true enables all 15", blanket: "true", want: allExperimental},
+		{name: "blanket 1 enables all 15", blanket: "1", want: allExperimental},
 		{name: "token_usage only enables agent tokens", features: "token_usage", want: agentTokenMetrics},
 		{name: "workflow only enables workflow call counts", features: "workflow", want: workflowCallMetrics},
+		{name: "compaction alone enables nothing", features: "compaction"},
 		{
 			name:     "workflow and token_usage enable agent tokens, workflow tokens, and workflow calls",
 			features: "workflow,token_usage",
-			want:     allExperimental,
+			want:     workflowAndTokenMetrics,
+		},
+		{
+			name:     "workflow and compaction enable workflow calls and compactions",
+			features: "workflow,compaction",
+			want:     workflowAndCompactionMetrics,
 		},
 		{
 			name:     "blanket false keeps named feature enabled",
@@ -161,6 +174,7 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 				CandidatesTokenCount: 5,
 			}, nil)
 			runMockTool(agentCtx, "search", root.Name())
+			CountCompaction(agentCtx)
 			agentSpan.End()
 			wfSpan.End()
 
@@ -417,7 +431,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		runMockTool(aCtx, "transfer_to_agent", agentA.Name())
 		aSpan.End()
 
-		// Two-deep nested workflow (outer_wf -> mid_wf -> inner_wf) with an agent at the leaf.
+		// Two-deep nested workflow (outer_wf -> mid_wf -> inner_wf) with an agent + compactions at the leaf.
 		midCtx, midSpan := startAgentSpan(wfCtx, ictx, midWf)
 		innerCtx, innerSpan := startAgentSpan(midCtx, ictx, innerWf)
 		bCtx, bSpan := startAgentSpan(innerCtx, ictx, agentB)
@@ -428,6 +442,8 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			CachedContentTokenCount: 20,
 		}, nil)
 		runMockTool(bCtx, "lookup", agentB.Name())
+		CountCompaction(bCtx)
+		CountCompaction(bCtx)
 		bSpan.End()
 		innerSpan.End()
 		midSpan.End()
@@ -436,6 +452,8 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		_, emptySpan := startAgentSpan(wfCtx, ictx, emptyWf)
 		emptySpan.End()
 
+		// Post-invocation compaction in outer_wf.
+		CountCompaction(wfCtx)
 		rootSpan.End()
 
 		got := collectMetrics(t, reader)
@@ -497,10 +515,11 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			}
 		}
 
-		// Call counts: all 4 workflows emit once (Count==1), including zeros for empty_wf.
+		// Call & compaction counts: all 4 workflows emit once (Count==1), including zeros for empty_wf.
 		wantWorkflowCounts := map[string]struct{ outer, mid, inner, empty float64 }{
 			"adk.experimental.invoke_workflow.inference_calls": {2, 1, 1, 0},
 			"adk.experimental.invoke_workflow.tool_calls":      {2, 1, 1, 0},
+			"adk.experimental.invoke_workflow.compactions":     {3, 2, 2, 0},
 		}
 		for name, want := range wantWorkflowCounts {
 			pts := got[name]
@@ -637,6 +656,8 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 					CachedContentTokenCount: 3,
 				}, nil)
 				runMockTool(aCtx, "t", "branch")
+				CountCompaction(aCtx)
+				CountCompaction(aCtx)
 				aSpan.End()
 			})
 		}
@@ -653,6 +674,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			"adk.experimental.invoke_workflow.tool.input_tokens":       workers * 2,
 			"adk.experimental.invoke_workflow.inference_calls":         workers,
 			"adk.experimental.invoke_workflow.tool_calls":              workers,
+			"adk.experimental.invoke_workflow.compactions":             workers * 2,
 		}
 		for name, wantVal := range want {
 			pts := got[name]

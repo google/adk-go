@@ -36,6 +36,8 @@ const (
 	// Workflow gates experimental per-workflow rollup metrics (token rollups
 	// also require TokenUsage).
 	Workflow
+	// Compaction gates experimental per-workflow compaction count metrics.
+	Compaction
 	all = ^Features(0)
 )
 
@@ -65,6 +67,8 @@ func Read() Features {
 			enabled |= TokenUsage
 		case "workflow":
 			enabled |= Workflow
+		case "compaction":
+			enabled |= Compaction
 		}
 	}
 	return enabled

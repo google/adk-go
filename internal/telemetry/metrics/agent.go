@@ -199,7 +199,8 @@ type InvokeWorkflowParams struct {
 }
 
 // RecordInvokeWorkflow records gen_ai.invoke_workflow.duration and, when opted
-// in via Scope, experimental per-workflow token and call-count rollups.
+// in via Scope, experimental per-workflow token, call-count, and compaction
+// rollups.
 func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
@@ -225,4 +226,7 @@ func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	}
 	i.invokeWorkflowInferenceCalls.Record(ctx, params.Scope.InferenceCalls(), expOpt)
 	i.invokeWorkflowToolCalls.Record(ctx, params.Scope.ToolCalls(), expOpt)
+	if params.Scope.Features().Has(experimental.Compaction) {
+		i.invokeWorkflowCompactions.Record(ctx, params.Scope.Compactions(), expOpt)
+	}
 }

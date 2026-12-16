@@ -63,6 +63,7 @@ func TestInstruments(t *testing.T) {
 	inst().invokeWorkflowTokens.toolInput.Record(ctx, 1)
 	inst().invokeWorkflowInferenceCalls.Record(ctx, 1)
 	inst().invokeWorkflowToolCalls.Record(ctx, 1)
+	inst().invokeWorkflowCompactions.Record(ctx, 1)
 
 	type instrument struct {
 		Kind, Unit, Description string
@@ -106,6 +107,7 @@ func TestInstruments(t *testing.T) {
 		"adk.experimental.invoke_workflow.tool.input_tokens":       {"int64 histogram", "{token}", "Input tokens from server-side tool results the model fed back to itself within one request, such as code execution or search grounding. Zero for client-side function tools, whose responses arrive as ordinary content on the next request and bill as plain prompt tokens. Summed over one workflow invocation, across every agent that ran in it.", expInputTokens},
 		"adk.experimental.invoke_workflow.inference_calls":         {"int64 histogram", "1", "Number of inference (model) calls over one workflow invocation, across every agent that ran in it.", expCalls},
 		"adk.experimental.invoke_workflow.tool_calls":              {"int64 histogram", "1", "Number of tool calls over one workflow invocation, across every agent that ran in it. Includes the `transfer_to_agent` calls that route between them.", expCalls},
+		"adk.experimental.invoke_workflow.compactions":             {"int64 histogram", "1", "Number of conversation compactions over one workflow invocation, across every agent that ran in it. Counts every summary produced, including one the runner then discards because a newer turn changed the session meanwhile. Recorded whether or not the workflow compacted, so the share of turns that do is readable off the unnested datapoints.", expCalls},
 	}
 
 	var rm metricdata.ResourceMetrics
