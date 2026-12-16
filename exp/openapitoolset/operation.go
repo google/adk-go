@@ -192,6 +192,12 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool) ([]*apiPa
 		}
 		params := make([]*apiParameter, 0, len(names))
 		for _, name := range names {
+			// A property no value satisfies would be an argument the model
+			// can never fill, so it is rejected, as by adk-python; a false
+			// schema nested deeper is a valid constraint and is kept.
+			if props[name] == false {
+				return nil, nil, fmt.Errorf("request body media type %q: properties %q: %w", mediaType, name, errFalseSchema)
+			}
 			ps, _ := props[name].(map[string]any)
 			if ps == nil {
 				ps = map[string]any{}

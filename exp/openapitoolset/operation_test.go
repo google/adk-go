@@ -16,6 +16,7 @@ package openapitoolset
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 
@@ -269,9 +270,61 @@ func TestPreservePropertyNames(t *testing.T) {
 }
 
 func TestParseOperationFalseSchemaError(t *testing.T) {
-	op := `{"operationId": "x", "parameters": [{"name": "p", "in": "query", "schema": false}]}`
-	if _, _, err := parseOperation(decodeOp(t, op), false); err == nil {
-		t.Fatal("parseOperation succeeded, want error for a false schema")
+	// A false schema where it would make an argument impossible to fill is
+	// rejected, as by adk-python's _schema_from_openapi.
+	tests := map[string]string{
+		"parameter":     `{"operationId": "x", "parameters": [{"name": "p", "in": "query", "schema": false}]}`,
+		"request body":  `{"operationId": "x", "requestBody": {"content": {"application/json": {"schema": false}}}}`,
+		"body property": `{"operationId": "x", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"forbidden": false}}}}}}`,
+	}
+	for name, op := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := parseOperation(decodeOp(t, op), false)
+			if !errors.Is(err, errFalseSchema) {
+				t.Fatalf("parseOperation error = %v, want errFalseSchema", err)
+			}
+		})
+	}
+}
+
+func TestParseOperationNestedFalseSchemaKept(t *testing.T) {
+	// A false schema inside a parameter or body schema is a valid
+	// constraint, as adk-python leaves it, and is kept in the declaration.
+	tests := []struct {
+		name string
+		op   string
+		get  func(schema map[string]any) any
+	}{
+		{
+			name: "tuple items",
+			op:   `{"operationId": "x", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"pair": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "integer"}], "items": false}}}}}}}`,
+			get: func(s map[string]any) any {
+				return s["properties"].(map[string]any)["pair"].(map[string]any)["items"]
+			},
+		},
+		{
+			name: "nested property",
+			op:   `{"operationId": "x", "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"meta": {"type": "object", "properties": {"forbidden": false, "k": {"type": "string"}}}}}}}}}`,
+			get: func(s map[string]any) any {
+				return s["properties"].(map[string]any)["meta"].(map[string]any)["properties"].(map[string]any)["forbidden"]
+			},
+		},
+		{
+			name: "parameter items",
+			op:   `{"operationId": "x", "parameters": [{"name": "p", "in": "query", "schema": {"type": "array", "prefixItems": [{"type": "string"}], "items": false}}]}`,
+			get: func(s map[string]any) any {
+				return s["properties"].(map[string]any)["p"].(map[string]any)["items"]
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			params := parseOp(t, tc.op, false)
+			schema := parametersSchema("x", params)
+			if got := tc.get(schema); got != false {
+				t.Errorf("nested schema = %#v, want false", got)
+			}
+		})
 	}
 }
 

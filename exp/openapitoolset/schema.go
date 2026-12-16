@@ -90,10 +90,27 @@ func schemaRefOrigin(s *openapi3.SchemaRef) *openapi3.Origin {
 // reference left unresolved, which only an operation given to
 // [NewRESTAPITool] can hold, is kept as {"$ref": ...}. Invalid schema types
 // are dropped as described in [sanitizeType]. No schema and the boolean
-// schema true accept anything, so both are the empty schema; false accepts
-// nothing, which no argument can satisfy, and is an error.
+// schema true accept anything, so both are the empty schema. The boolean
+// schema false accepts nothing: as the schema of a parameter or request body,
+// which no argument could then satisfy, it is an error, while inside one, as
+// in a tuple's "items": false, it is kept as false. This is where adk-python's
+// _schema_from_openapi rejects it.
 func schemaMap(s *openapi3.SchemaRef) (map[string]any, error) {
-	return (&schemaConverter{stack: map[*openapi3.Schema]bool{}}).convert(s)
+	if isFalseSchema(s) {
+		return nil, errFalseSchema
+	}
+	v, err := (&schemaConverter{stack: map[*openapi3.Schema]bool{}}).convert(s)
+	if err != nil {
+		return nil, err
+	}
+	return v.(map[string]any), nil
+}
+
+var errFalseSchema = errors.New("uses an unsatisfiable false schema")
+
+// isFalseSchema reports whether s is the boolean schema false.
+func isFalseSchema(s *openapi3.SchemaRef) bool {
+	return s != nil && s.Value != nil && s.Value.Always != nil && !*s.Value.Always
 }
 
 type schemaConverter struct {
@@ -101,7 +118,9 @@ type schemaConverter struct {
 	stack map[*openapi3.Schema]bool
 }
 
-func (c *schemaConverter) convert(s *openapi3.SchemaRef) (map[string]any, error) {
+// convert returns the JSON schema s holds: a map, or the boolean false for
+// the false schema.
+func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 	if s == nil {
 		return map[string]any{}, nil
 	}
@@ -116,7 +135,7 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (map[string]any, error)
 		if *v.Always {
 			return map[string]any{}, nil
 		}
-		return nil, errors.New("uses an unsatisfiable false schema")
+		return false, nil
 	}
 	if c.stack[v] {
 		return map[string]any{}, nil
