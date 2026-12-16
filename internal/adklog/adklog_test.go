@@ -60,3 +60,18 @@ func TestFromContextReadsDefaultPerCall(t *testing.T) {
 		t.Errorf("FromContext() = %p, want the logger set by slog.SetDefault %p", got, l)
 	}
 }
+
+// TestKeys pins the attribute keys on the wire: a semconv bump that renamed one
+// would break users' queries and alerts, so it has to fail here first.
+func TestKeys(t *testing.T) {
+	for got, want := range map[string]string{
+		AgentNameKey:    "gen_ai.agent.name",
+		RequestModelKey: "gen_ai.request.model",
+		ToolNameKey:     "gen_ai.tool.name",
+		ToolCallIDKey:   "gen_ai.tool.call.id",
+	} {
+		if got != want {
+			t.Errorf("key = %q, want %q", got, want)
+		}
+	}
+}

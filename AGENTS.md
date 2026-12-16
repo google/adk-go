@@ -190,15 +190,21 @@ Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
 - Messages are constant strings. Put every variable value in an attribute, so a
   backend can group records by message:
   `logger.WarnContext(ctx, "function call from an unknown agent", "author", ev.Author, "event_id", ev.ID)`.
-- Use the standard attribute keys `tool`, `model`, `error`, `event_id`, `author`
-  and `function_call_id`. Attach an error as `"error", err` rather than
-  formatting it into the message, and add a stable `kind` attribute when the
-  error text carries generated IDs.
+- When a span records the same fact, use its OpenTelemetry semantic-convention
+  key through the constants in `internal/adklog`: `adklog.ToolNameKey`
+  (`gen_ai.tool.name`), `adklog.RequestModelKey` (`gen_ai.request.model`),
+  `adklog.AgentNameKey` (`gen_ai.agent.name`) and `adklog.ToolCallIDKey`
+  (`gen_ai.tool.call.id`), so logs and spans can be queried together. Other
+  keys are snake_case: `error`, `event_id`, `invocation_id`, `author`.
+- Attach an error as `"error", err` rather than formatting it into the message,
+  and add a stable `kind` attribute when the error text carries generated IDs.
+  Do not log it as `error.type`: on spans that key holds a category, not the
+  error.
 - Guard expensive arguments. Check `logger.Enabled(ctx, level)` before
   assembling them, or implement `slog.LogValuer` when the cost is rendering one
   value.
-- `sloglint` enforces the context, the constant message and snake_case keys in
-  `golangci-lint`.
+- `sloglint` enforces the context and the constant message in `golangci-lint`,
+  and rejects the span keys that carry prompts, model output or tool payloads.
 
 ## Comments
 

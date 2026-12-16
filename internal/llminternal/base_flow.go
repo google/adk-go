@@ -161,7 +161,7 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 				thoughtOnlyTurns++
 				if thoughtOnlyTurns >= maxConsecutiveThoughtOnlyTurns {
 					adklog.FromContext(ctx).WarnContext(ctx, "model produced only thought-only turns up to the limit; returning the last thinking event",
-						"model", f.Model.Name(), "turns", thoughtOnlyTurns, "agent", ctx.Agent().Name(), "invocation_id", ctx.InvocationID())
+						adklog.RequestModelKey, f.Model.Name(), "turns", thoughtOnlyTurns, adklog.AgentNameKey, ctx.Agent().Name(), "invocation_id", ctx.InvocationID())
 					return
 				}
 			} else {
@@ -174,7 +174,7 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 				// terminal status). The turn was truncated, not completed, which is
 				// not expected, so we log a warning and return instead of looping again.
 				adklog.FromContext(ctx).WarnContext(ctx, "step ended on a partial event; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history",
-					"agent", ctx.Agent().Name(), "invocation_id", ctx.InvocationID(), "author", lastEvent.Author)
+					adklog.AgentNameKey, ctx.Agent().Name(), "invocation_id", ctx.InvocationID(), "author", lastEvent.Author)
 				return
 			}
 		}
@@ -1229,7 +1229,7 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 			if err != nil {
 				// The error comes from the application's own tool and goes to the
 				// application's own logger, so it is recorded as is.
-				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "streaming tool failed", "tool", streamTool.Name(), "function_call_id", callID, "error", err)
+				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "streaming tool failed", adklog.ToolNameKey, streamTool.Name(), adklog.ToolCallIDKey, callID, "error", err)
 				return
 			}
 			updatedContent := &genai.Content{
@@ -1246,7 +1246,7 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 				if errors.Is(err, io.EOF) {
 					return
 				}
-				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "could not send streaming tool output to the live session", "tool", streamTool.Name(), "function_call_id", callID, "error", err)
+				adklog.FromContext(toolCtx).ErrorContext(toolCtx, "could not send streaming tool output to the live session", adklog.ToolNameKey, streamTool.Name(), adklog.ToolCallIDKey, callID, "error", err)
 				return
 			}
 		}

@@ -50,7 +50,7 @@ func (c *LiveConnection) SendHistory(ctx context.Context, history []*genai.Conte
 	// TODO: genai seems to be missing initial_history_in_client_content flag
 	isGemini31 := strings.Contains(c.modelName, "gemini-3.1")
 	if isGemini31 {
-		adklog.FromContext(ctx).DebugContext(ctx, "skipping live history for a model that does not accept it", "model", c.modelName)
+		adklog.FromContext(ctx).DebugContext(ctx, "skipping live history for a model that does not accept it", adklog.RequestModelKey, c.modelName)
 		return nil
 	}
 
@@ -83,7 +83,7 @@ func (c *LiveConnection) SendHistory(ctx context.Context, history []*genai.Conte
 			})
 		}
 	}
-	adklog.FromContext(ctx).DebugContext(ctx, "sending live history", "model", c.modelName, "contents", len(history), "sent", len(filteredHistory))
+	adklog.FromContext(ctx).DebugContext(ctx, "sending live history", adklog.RequestModelKey, c.modelName, "contents", len(history), "sent", len(filteredHistory))
 	turnComplete := len(filteredHistory) > 0 && filteredHistory[len(filteredHistory)-1].Role == "user"
 	if len(filteredHistory) > 0 {
 		err := c.sdkSession.SendClientContent(genai.LiveClientContentInput{
@@ -154,7 +154,7 @@ func (c *LiveConnection) SendContent(ctx context.Context, content *genai.Content
 		adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sent live tool response", "responses", len(functionResponses))
 	} else {
 		if IsGemini3xLive(c.modelName) && len(content.Parts) == 1 && content.Parts[0].Text != "" {
-			adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sending live text as realtime input", "model", c.modelName)
+			adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "sending live text as realtime input", adklog.RequestModelKey, c.modelName)
 			err := c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 				Text: content.Parts[0].Text,
 			})

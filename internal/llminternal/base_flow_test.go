@@ -1937,9 +1937,9 @@ func TestFlowRunPartialLastEvent(t *testing.T) {
 				Level:   slog.LevelWarn,
 				Message: "step ended on a partial event; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history",
 				Attrs: map[string]any{
-					"agent":         invCtx.Agent().Name(),
-					"invocation_id": invCtx.InvocationID(),
-					"author":        tc.wantLogAuthor,
+					"gen_ai.agent.name": invCtx.Agent().Name(),
+					"invocation_id":     invCtx.InvocationID(),
+					"author":            tc.wantLogAuthor,
 				},
 			}}
 			if diff := cmp.Diff(wantRecords, rec.Records()); diff != "" {

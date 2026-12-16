@@ -251,14 +251,14 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 					// A failed sub-agent ends the sequence, as in Run.
 					if !yield(ev, err) || err != nil {
 						if err := subSess.Close(); err != nil {
-							adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", "agent", subAgent.Name(), "error", err)
+							adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", adklog.AgentNameKey, subAgent.Name(), "error", err)
 						}
 						return
 					}
 				}
 			}
 			if err := subSess.Close(); err != nil {
-				adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", "agent", subAgent.Name(), "error", err)
+				adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", adklog.AgentNameKey, subAgent.Name(), "error", err)
 			}
 		}
 	}

@@ -61,7 +61,18 @@ linters:
     sloglint:
       context: all
       static-msg: true
-      key-naming-case: snake
+      # Keys follow the OpenTelemetry semantic conventions, which are dotted,
+      # so there is no key-naming-case. Ban the span keys that carry prompts,
+      # model output and tool payloads: spans write them only when content
+      # capture is on, and logs have no such switch.
+      forbidden-keys:
+        - gen_ai.input.messages
+        - gen_ai.output.messages
+        - gen_ai.system_instructions
+        - gen_ai.tool.call.arguments
+        - gen_ai.tool.call.result
+        - gcp.vertex.agent.tool_call_args
+        - gcp.vertex.agent.tool_response
 
     misspell:
       locale: US
