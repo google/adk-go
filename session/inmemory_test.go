@@ -17,6 +17,7 @@ package session_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/platform"
@@ -861,9 +863,11 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 	}{
 		{name: "after only", want: []string{"e40", "e30", "e50", "e60", "e70"}},
 		{name: "with num recent events", numRecentEvents: 6, want: []string{"e40", "e30", "e50", "e60", "e70"}},
-		// The trim runs before the filter, in append order, so e40 falls out of
-		// a five-event window even though it is at or after After.
-		{name: "num recent events trims first", numRecentEvents: 5, want: []string{"e30", "e50", "e60", "e70"}},
+		// The filter runs before the trim, so e40 is kept even though the last
+		// five appended events do not include it.
+		{name: "num recent events applies after the filter", numRecentEvents: 5, want: []string{"e40", "e30", "e50", "e60", "e70"}},
+		// The trim keeps the last N matching events in append order.
+		{name: "num recent events keeps the last matching events", numRecentEvents: 4, want: []string{"e30", "e50", "e60", "e70"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -886,4 +890,67 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
+	ctx := t.Context()
+	s := session.InMemoryService()
+
+	inputState := map[string]any{
+		"temp:scratch": "secret",
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+	}
+
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+		State:     inputState,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	// Mutating the caller's map after Create must not affect stored state.
+	inputState["topic"] = "mutated"
+	inputState["injected"] = "bad"
+
+	wantState := map[string]any{
+		"app:theme":   "dark",
+		"user:locale": "en",
+		"topic":       "go",
+	}
+	checkState := func(t *testing.T, label string, st session.ReadonlyState) {
+		t.Helper()
+		gotState := maps.Collect(st.All())
+		if diff := cmp.Diff(wantState, gotState); diff != "" {
+			t.Errorf("%s: State() mismatch (-want +got):\n%s", label, diff)
+		}
+	}
+
+	checkState(t, "Create", created.Session.State())
+
+	got, err := s.Get(ctx, &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	checkState(t, "Get", got.Session.State())
+
+	listed, err := s.List(ctx, &session.ListRequest{
+		AppName: "app",
+		UserID:  "user",
+	})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("List() returned %d sessions, want 1", len(listed.Sessions))
+	}
+	checkState(t, "List", listed.Sessions[0].State())
 }

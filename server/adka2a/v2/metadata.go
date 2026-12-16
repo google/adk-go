@@ -62,10 +62,14 @@ type invocationMeta struct {
 func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.ExecutorContext) invocationMeta {
 	userID, sessionID := "A2A_USER_"+reqCtx.ContextID, reqCtx.ContextID
 
-	// a2a sdk attaches authn info to the call context, use it when provided
+	// The user ID scopes the session, user-prefixed state, artifacts and memory,
+	// so it comes only from a caller the server authenticated. A name on an
+	// unauthenticated user is a claim the caller made, not one the server
+	// checked, so such a request runs as the anonymous user for its context, as
+	// adk-python and adk-js do.
 	if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
-		if callCtx.User != nil && callCtx.User.Name != "" {
-			userID = callCtx.User.Name
+		if u := callCtx.User; u != nil && u.Authenticated && u.Name != "" {
+			userID = u.Name
 		}
 	}
 
@@ -136,11 +140,15 @@ func setActionsMeta(meta map[string]any, actions session.EventActions) map[strin
 func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 	taskInfo, meta := a2aEvent.TaskInfo(), a2aEvent.Meta()
 
-	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && len(au.Artifact.Metadata) > 0 {
-		if meta == nil {
-			meta = make(map[string]any)
+	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && au.Artifact != nil && len(au.Artifact.Metadata) > 0 {
+		if len(meta) == 0 {
+			meta = au.Artifact.Metadata
+		} else {
+			merged := make(map[string]any, len(meta)+len(au.Artifact.Metadata))
+			maps.Copy(merged, meta)
+			maps.Copy(merged, au.Artifact.Metadata)
+			meta = merged
 		}
-		maps.Copy(meta, au.Artifact.Metadata)
 	}
 
 	if err := processMeta(metadataCitationKey, meta, &event.CitationMetadata); err != nil {
@@ -167,7 +175,7 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 		event.LLMResponse.ErrorCode = ec
 	}
 
-	event.Actions = toEventActions(a2aEvent.Meta())
+	event.Actions = toEventActions(meta)
 	return nil
 }
 
