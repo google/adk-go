@@ -637,6 +637,9 @@ func TestPrepareRequestEmbeddedQueryParams(t *testing.T) {
 	if req.url != "https://integrations.googleapis.com/v2/projects/p/integrations/Flow:execute" {
 		t.Errorf("url = %q, want query and fragment stripped", req.url)
 	}
+	if _, ok := req.query["POST_files"]; ok {
+		t.Errorf("query = %v, want no POST_files from the fragment label", req.query)
+	}
 }
 
 func TestPrepareRequestEmbeddedAndExplicitQueryParams(t *testing.T) {
@@ -671,5 +674,38 @@ func TestPrepareRequestStripsFragmentOnly(t *testing.T) {
 	}
 	if req.url != "https://example.com/api" {
 		t.Errorf("url = %q, want fragment stripped", req.url)
+	}
+	if len(req.query) != 0 {
+		t.Errorf("query = %v, want empty", req.query)
+	}
+}
+
+func TestPrepareRequestEmbeddedBlankKeys(t *testing.T) {
+	tests := []struct {
+		path string
+		want url.Values
+	}{
+		// A fragment's blank keys are dropped, as adk-python's parse_qs does.
+		{"/api#fragment", url.Values{}},
+		{"/api#a&b=", url.Values{}},
+		{"/api#x=1", url.Values{"x": {"1"}}},
+		{"/api#a&x=1", url.Values{"x": {"1"}}},
+		{"/api?a#a", url.Values{"a": {""}}},
+		// The query string's blank keys are kept, unlike adk-python.
+		{"/api?flag", url.Values{"flag": {""}}},
+		{"/api?a=&b=1", url.Values{"a": {""}, "b": {"1"}}},
+	}
+	for _, tc := range tests {
+		tool := testTool(Endpoint{BaseURL: "https://example.com", Path: tc.path, Method: "get"}, nil, nil)
+		req, err := tool.prepareRequest(map[string]any{})
+		if err != nil {
+			t.Fatalf("%s: %v", tc.path, err)
+		}
+		if req.url != "https://example.com/api" {
+			t.Errorf("%s: url = %q, want query and fragment stripped", tc.path, req.url)
+		}
+		if got := req.query.Encode(); got != tc.want.Encode() {
+			t.Errorf("%s: query = %q, want %q", tc.path, got, tc.want.Encode())
+		}
 	}
 }

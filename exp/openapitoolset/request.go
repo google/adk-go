@@ -201,20 +201,36 @@ func (t *RESTAPITool) missingPathParam(name string) error {
 // set explicitly wins, but one only placed there by an exploded object (in
 // spread) is overridden. It is the "move embedded query params" step of
 // adk-python's _prepare_request_params.
+//
+// Empty values in the fragment are dropped, so a bare label such as
+// "#POST_files" does not reach the server as "?POST_files=", matching
+// adk-python's parse_qs. Unlike adk-python, a blank key in the query string
+// itself, such as "?flag" or "?a=", is kept: the spec author wrote it into
+// the request URL.
 func extractEmbeddedQuery(rawURL string, query url.Values, spread map[string]bool) (string, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return "", fmt.Errorf("invalid request URL: %w", err)
 	}
-	for _, part := range []string{parsed.RawQuery, parsed.Fragment} {
-		if part == "" {
+	parts := []struct {
+		raw        string
+		isFragment bool
+	}{{parsed.RawQuery, false}, {parsed.Fragment, true}}
+	for _, part := range parts {
+		if part.raw == "" {
 			continue
 		}
-		values, err := url.ParseQuery(part)
+		values, err := url.ParseQuery(part.raw)
 		if err != nil {
 			continue
 		}
 		for key, vals := range values {
+			if part.isFragment {
+				vals = slices.DeleteFunc(vals, func(v string) bool { return v == "" })
+				if len(vals) == 0 {
+					continue
+				}
+			}
 			if _, set := query[key]; !set || spread[key] {
 				query[key] = vals
 				delete(spread, key)
