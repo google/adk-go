@@ -128,6 +128,7 @@
             "name": "execute_tool some_delegate_agent",
             "attributes": {
               "gcp.vertex.agent.event_id": "PRESENT",
+              "gen_ai.agent.name": "some_delegating_agent",
               "gen_ai.operation.name": "execute_tool",
               "gen_ai.tool.call.arguments": {
                 "request": "delegate this"

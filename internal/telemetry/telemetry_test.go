@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -28,8 +29,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/genai"
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
@@ -37,76 +36,6 @@ import (
 	"google.golang.org/adk/v2/model/anthropicmodel"
 	"google.golang.org/adk/v2/session"
 )
-
-func TestWrapYield(t *testing.T) {
-	t.Parallel()
-
-	var finalized bool
-	finalizeFn := func(span trace.Span, val string, err error) {
-		if val != "test" {
-			t.Errorf("unexpected value in finalizeFn: got %q, want %q", val, "test")
-		}
-		if !errors.Is(err, errTest) {
-			t.Errorf("unexpected error in finalizeFn: got %v, want %v", err, errTest)
-		}
-		finalized = true
-	}
-
-	yieldFn := func(val string, err error) bool {
-		if val != "test" {
-			t.Errorf("unexpected value in yieldFn: got %q, want %q", val, "test")
-		}
-		if !errors.Is(err, errTest) {
-			t.Errorf("unexpected error in yieldFn: got %v, want %v", err, errTest)
-		}
-		return true
-	}
-
-	_, span := noop.NewTracerProvider().Tracer("test").Start(t.Context(), "test")
-	wrappedYield, endSpan := WrapYield(span, yieldFn, finalizeFn)
-
-	if !wrappedYield("test", errTest) {
-		t.Error("wrappedYield should have returned true")
-	}
-
-	endSpan()
-
-	if !finalized {
-		t.Error("finalizeFn was not called")
-	}
-}
-
-func TestWrapYield_MultipleCalls(t *testing.T) {
-	t.Parallel()
-
-	var finalized bool
-	finalizeFn := func(span trace.Span, val string, err error) {
-		if val != "last" {
-			t.Errorf("unexpected value in finalizeFn: got %q, want %q", val, "last")
-		}
-		if !errors.Is(err, errTest) {
-			t.Errorf("unexpected error in finalizeFn: got %v, want %v", err, errTest)
-		}
-		finalized = true
-	}
-
-	yieldFn := func(val string, err error) bool {
-		return true
-	}
-
-	_, span := noop.NewTracerProvider().Tracer("test").Start(t.Context(), "test")
-	wrappedYield, endSpan := WrapYield(span, yieldFn, finalizeFn)
-
-	wrappedYield("first", nil)
-	wrappedYield("", fmt.Errorf("some error"))
-	wrappedYield("last", errTest)
-
-	endSpan()
-
-	if !finalized {
-		t.Error("finalizeFn was not called")
-	}
-}
 
 var errTest = errors.New("test error")
 
@@ -162,17 +91,14 @@ func TestInvokeAgent(t *testing.T) {
 	}
 	ictx := &fakeInvocationContext{t: t, sessionID: sessionID, invocationID: invocationID}
 	tests := []struct {
-		name         string
-		resultParams TraceAgentResultParams
-		wantName     string
-		wantStatus   codes.Code
-		wantAttrs    map[attribute.Key]string
+		name       string
+		err        error
+		wantName   string
+		wantStatus codes.Code
+		wantAttrs  map[attribute.Key]string
 	}{
 		{
-			name: "Success",
-			resultParams: TraceAgentResultParams{
-				ResponseEvent: session.NewEvent(t.Context(), "test-invocation-id"),
-			},
+			name:       "Success",
 			wantName:   "invoke_agent test-agent",
 			wantStatus: codes.Unset,
 			wantAttrs: map[attribute.Key]string{
@@ -184,10 +110,8 @@ func TestInvokeAgent(t *testing.T) {
 			},
 		},
 		{
-			name: "Error",
-			resultParams: TraceAgentResultParams{
-				Error: errTest,
-			},
+			name:       "Error",
+			err:        errTest,
 			wantName:   "invoke_agent test-agent",
 			wantStatus: codes.Error,
 			wantAttrs: map[attribute.Key]string{
@@ -206,7 +130,7 @@ func TestInvokeAgent(t *testing.T) {
 			ctx := t.Context()
 
 			_, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
-			TraceAgentResult(span, tc.resultParams)
+			RecordError(span, tc.err)
 			span.End()
 
 			spans := exporter.GetSpans()
@@ -221,9 +145,9 @@ func TestInvokeAgent(t *testing.T) {
 			if gotSpan.Status.Code != tc.wantStatus {
 				t.Errorf("expected status %v, got %v", tc.wantStatus, gotSpan.Status.Code)
 			}
-			if tc.resultParams.Error != nil {
-				if gotSpan.Status.Description != tc.resultParams.Error.Error() {
-					t.Errorf("expected status description %q, got %q", tc.resultParams.Error.Error(), gotSpan.Status.Description)
+			if tc.err != nil {
+				if gotSpan.Status.Description != tc.err.Error() {
+					t.Errorf("expected status description %q, got %q", tc.err.Error(), gotSpan.Status.Description)
 				}
 			}
 
@@ -574,25 +498,29 @@ func TestExecuteTool(t *testing.T) {
 }
 
 func TestTraceMergedToolCallsResult(t *testing.T) {
+	base := map[attribute.Key]string{
+		semconv.GenAIOperationNameKey:   "execute_tool",
+		semconv.GenAIToolNameKey:        mergeToolName,
+		semconv.GenAIToolDescriptionKey: mergeToolName,
+	}
+	placeholder := maps.Clone(base)
+	placeholder[gcpVertexAgentToolCallArgsName] = "N/A"
+	placeholder[gcpVertexAgentToolResponseName] = "{}"
+	withContent := maps.Clone(placeholder)
+	withContent[gcpVertexAgentToolResponseName] = "null"
 	for _, tc := range []struct {
 		schemaVersion string
+		capture       string
 		want          map[attribute.Key]string
 	}{
-		{otelSemconv136, map[attribute.Key]string{
-			semconv.GenAIOperationNameKey:   "execute_tool",
-			semconv.GenAIToolNameKey:        mergeToolName,
-			semconv.GenAIToolDescriptionKey: mergeToolName,
-			gcpVertexAgentToolCallArgsName:  "N/A",
-			gcpVertexAgentToolResponseName:  "null",
-		}},
-		{"otel_semconv_1_44", map[attribute.Key]string{
-			semconv.GenAIOperationNameKey:   "execute_tool",
-			semconv.GenAIToolNameKey:        mergeToolName,
-			semconv.GenAIToolDescriptionKey: mergeToolName,
-		}},
+		{otelSemconv136, "", placeholder},
+		{otelSemconv136, "EVENT_ONLY", placeholder},
+		{otelSemconv136, "SPAN_ONLY", withContent},
+		{otelSemconv136, "SPAN_AND_EVENT", withContent},
+		{"otel_semconv_1_44", "SPAN_AND_EVENT", base},
 	} {
-		t.Run(tc.schemaVersion, func(t *testing.T) {
-			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schemaVersion})
+		t.Run(tc.schemaVersion+"/"+tc.capture, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schemaVersion, captureMessageContentEnvVar: tc.capture})
 			exporter := setupTestTracer(t)
 
 			_, span := StartTrace(t.Context(), "execute_tool (merged)")
@@ -624,6 +552,45 @@ func TestExecuteTool_OmitsWhatIsUnknown(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, attributesToMap(exporter.GetSpans()[0].Attributes)); diff != "" {
 		t.Errorf("attributes mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestExecuteTool_LegacyToolContent(t *testing.T) {
+	event := func(resp map[string]any) *session.Event {
+		return &session.Event{ID: "e", LLMResponse: model.LLMResponse{
+			Content: &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c", Response: resp}}}},
+		}}
+	}
+	for _, tc := range []struct {
+		capture      string
+		resp         map[string]any
+		wantArgs     string
+		wantResponse string
+	}{
+		{"", map[string]any{"r": "v"}, "{}", "{}"},
+		{"EVENT_ONLY", map[string]any{"r": "v"}, "{}", "{}"},
+		{"SPAN_ONLY", map[string]any{"r": "v"}, `{"a":"v"}`, `{"r":"v"}`},
+		{"SPAN_ONLY", nil, `{"a":"v"}`, "<not specified>"},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.capture, tc.resp), func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: otelSemconv136, captureMessageContentEnvVar: tc.capture})
+			exporter := setupTestTracer(t)
+
+			_, span := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "t", Args: map[string]any{"a": "v"}})
+			TraceToolResult(span, TraceToolResultParams{Description: "d", ResponseEvent: event(tc.resp)})
+			span.End()
+
+			got := attributesToMap(exporter.GetSpans()[0].Attributes)
+			if got[gcpVertexAgentToolCallArgsName] != tc.wantArgs {
+				t.Errorf("tool_call_args = %q, want %q", got[gcpVertexAgentToolCallArgsName], tc.wantArgs)
+			}
+			if got[gcpVertexAgentToolResponseName] != tc.wantResponse {
+				t.Errorf("tool_response = %q, want %q", got[gcpVertexAgentToolResponseName], tc.wantResponse)
+			}
+			if got[semconv.GenAIToolCallIDKey] != "c" {
+				t.Errorf("tool call ID = %q, want %q", got[semconv.GenAIToolCallIDKey], "c")
+			}
+		})
 	}
 }
 
@@ -871,6 +838,104 @@ func TestTraceGenerateContentResult_ResponseModel(t *testing.T) {
 			}
 			if !ok || got != tc.want {
 				t.Fatalf("gen_ai.response.model = %q (present=%v), want %q", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecordError(t *testing.T) {
+	tests := []struct {
+		name          string
+		schema        string
+		err           error
+		wantStatus    codes.Code
+		wantEvent     bool
+		wantErrorType string
+	}{
+		{
+			name:       "nil error",
+			schema:     "otel_semconv_1_44",
+			wantStatus: codes.Unset,
+		},
+		{
+			name:       "context.Canceled is not an error",
+			schema:     "otel_semconv_1_44",
+			err:        context.Canceled,
+			wantStatus: codes.Unset,
+		},
+		{
+			name:       "wrapped context.Canceled is not an error",
+			schema:     "otel_semconv_1_44",
+			err:        fmt.Errorf("aborted: %w", context.Canceled),
+			wantStatus: codes.Unset,
+		},
+		{
+			name:       "context.Canceled is not an error in legacy schema",
+			schema:     "otel_semconv_1_36",
+			err:        context.Canceled,
+			wantStatus: codes.Unset,
+		},
+		{
+			name:          "context.DeadlineExceeded is an error",
+			schema:        "otel_semconv_1_44",
+			err:           context.DeadlineExceeded,
+			wantStatus:    codes.Error,
+			wantEvent:     true,
+			wantErrorType: "context.deadlineExceededError",
+		},
+		{
+			name:          "regular error in default schema",
+			schema:        "otel_semconv_1_44",
+			err:           errTest,
+			wantStatus:    codes.Error,
+			wantEvent:     true,
+			wantErrorType: "*errors.errorString",
+		},
+		{
+			name:       "regular error in legacy schema omits error.type",
+			schema:     "otel_semconv_1_36",
+			err:        errTest,
+			wantStatus: codes.Error,
+			wantEvent:  true,
+		},
+		{
+			name:          "APIError records status code as error.type",
+			schema:        "otel_semconv_1_44",
+			err:           fmt.Errorf("call: %w", genai.APIError{Code: 429}),
+			wantStatus:    codes.Error,
+			wantEvent:     true,
+			wantErrorType: "429",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: tc.schema})
+			exporter := setupTestTracer(t)
+
+			_, span := StartTrace(t.Context(), "test-op")
+			RecordError(span, tc.err)
+			span.End()
+
+			spans := exporter.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(spans))
+			}
+			got := spans[0]
+			if got.Status.Code != tc.wantStatus {
+				t.Errorf("Status.Code = %v, want %v", got.Status.Code, tc.wantStatus)
+			}
+			if gotEvent := len(got.Events) > 0; gotEvent != tc.wantEvent {
+				t.Errorf("has exception event = %v (events=%v), want %v", gotEvent, got.Events, tc.wantEvent)
+			}
+			attrs := attributesToMap(got.Attributes)
+			gotType, hasType := attrs[semconv.ErrorTypeKey]
+			if tc.wantErrorType == "" {
+				if hasType {
+					t.Errorf("error.type = %q, want absent", gotType)
+				}
+			} else if !hasType || gotType != tc.wantErrorType {
+				t.Errorf("error.type = %q (present=%v), want %q", gotType, hasType, tc.wantErrorType)
 			}
 		})
 	}

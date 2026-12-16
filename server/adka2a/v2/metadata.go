@@ -146,13 +146,15 @@ func setActionsMeta(meta map[string]any, actions session.EventActions) map[strin
 func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 	taskInfo, meta := a2aEvent.TaskInfo(), a2aEvent.Meta()
 
-	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && len(au.Artifact.Metadata) > 0 {
-		if meta == nil {
-			meta = make(map[string]any)
+	if au, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent); ok && au.Artifact != nil && len(au.Artifact.Metadata) > 0 {
+		if len(meta) == 0 {
+			meta = au.Artifact.Metadata
 		} else {
-			meta = maps.Clone(meta)
+			merged := make(map[string]any, len(meta)+len(au.Artifact.Metadata))
+			maps.Copy(merged, meta)
+			maps.Copy(merged, au.Artifact.Metadata)
+			meta = merged
 		}
-		maps.Copy(meta, au.Artifact.Metadata)
 	}
 
 	if err := processMeta(metadataCitationKey, meta, &event.CitationMetadata); err != nil {
@@ -184,7 +186,7 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 		event.LLMResponse.ErrorCode = ec
 	}
 
-	event.Actions = toEventActions(a2aEvent.Meta())
+	event.Actions = toEventActions(meta)
 	return nil
 }
 
