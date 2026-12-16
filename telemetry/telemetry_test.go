@@ -717,6 +717,7 @@ func TestGcpExporters(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
 	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+	t.Setenv(envAgentEngineID, "")
 
 	cfg, err := configure(ctx,
 		WithOtelToCloud(true),
@@ -793,6 +794,92 @@ func TestGcpExporters(t *testing.T) {
 		t.Fatalf("telemetry.Shutdown() failed: %v", err)
 	}
 	if got := len(requests()[gcpMetricsEndpoint]); got != 1 {
+		t.Errorf("got %d metric requests after Shutdown, want still 1", got)
+	}
+}
+
+func TestGcpExportersAgentEngine(t *testing.T) {
+	transport := &recordingTransport{}
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Transport: transport})
+	creds := &google.Credentials{
+		ProjectID:   resourceProject,
+		TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}),
+	}
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+	t.Setenv(envAgentEngineID, "1234567890")
+
+	cfg, err := configure(ctx,
+		WithOtelToCloud(true),
+		WithGoogleCredentials(creds),
+		WithGcpQuotaProject(quotaProject),
+	)
+	if err != nil {
+		t.Fatalf("configure() unexpected error: %v", err)
+	}
+	if len(cfg.metricReaders) != 1 {
+		t.Fatalf("got %d metric readers, want 1", len(cfg.metricReaders))
+	}
+	if _, ok := cfg.metricReaders[0].(*requestDrivenMetricReader); !ok {
+		t.Fatalf("got metric reader %T, want *requestDrivenMetricReader on Agent Engine", cfg.metricReaders[0])
+	}
+	// GCP span exporter + metricsFlushingSpanProcessor.
+	if len(cfg.spanProcessors) != 2 {
+		t.Fatalf("got %d span processors, want 2", len(cfg.spanProcessors))
+	}
+
+	providers, err := newInternal(cfg)
+	if err != nil {
+		t.Fatalf("newInternal() unexpected error: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := providers.Shutdown(context.WithoutCancel(ctx)); err != nil {
+			t.Errorf("telemetry.Shutdown() failed: %v", err)
+		}
+	})
+
+	counter, err := providers.MeterProvider.Meter("test-meter").Int64Counter("test-counter")
+	if err != nil {
+		t.Fatalf("failed to create counter: %v", err)
+	}
+
+	// Metrics are drained by HTTPMiddleware at request end without ForceFlush.
+	handler := providers.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		counter.Add(r.Context(), 1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/stream", nil))
+
+	metricHeaders := func() []http.Header {
+		transport.mu.Lock()
+		defer transport.mu.Unlock()
+		var out []http.Header
+		for _, req := range transport.requests {
+			if req.URL.String() == gcpMetricsEndpoint {
+				out = append(out, req.Header)
+			}
+		}
+		return out
+	}
+
+	headers := metricHeaders()
+	if len(headers) != 1 {
+		t.Fatalf("got %d metric requests after HTTP request, want 1", len(headers))
+	}
+	if headers[0].Get("Authorization") != "Bearer test-token" {
+		t.Error("Authorization header does not carry the credentials' token")
+	}
+	if headers[0].Get("x-goog-user-project") != quotaProject {
+		t.Errorf("got x-goog-user-project %q, want %q", headers[0].Get("x-goog-user-project"), quotaProject)
+	}
+
+	// Shutdown exports no further metrics.
+	if err := providers.Shutdown(ctx); err != nil {
+		t.Fatalf("telemetry.Shutdown() failed: %v", err)
+	}
+	if got := len(metricHeaders()); got != 1 {
 		t.Errorf("got %d metric requests after Shutdown, want still 1", got)
 	}
 }
@@ -1160,14 +1247,16 @@ type envVars struct {
 
 func TestConfigureExporters(t *testing.T) {
 	testCases := []struct {
-		name    string
-		envVars envVars
-		opts    []Option
+		name          string
+		envVars       envVars
+		agentEngineID string
+		opts          []Option
 		// The client address is nested deep inside the http client of the exporter, which is nested in a processor.
 		// Accessing it via reflection is too brittle. The best thing we can do is a smoke test, which checks the number of created processors.
 		wantSpanProcessors int
 		wantLogProcessors  int
 		wantMetricReaders  int
+		wantRequestMetrics bool
 	}{
 		{
 			name:               "no processors",
@@ -1295,6 +1384,44 @@ func TestConfigureExporters(t *testing.T) {
 			wantLogProcessors:  1,
 			wantMetricReaders:  0,
 		},
+		{
+			name:          "Agent Engine with otel_to_cloud",
+			agentEngineID: "12345",
+			opts: []Option{
+				WithOtelToCloud(true),
+				WithGoogleCredentials(&google.Credentials{ProjectID: "test-project"}),
+			},
+			wantSpanProcessors: 2,
+			wantLogProcessors:  0,
+			wantMetricReaders:  1,
+			wantRequestMetrics: true,
+		},
+		{
+			name:          "Agent Engine with otel_to_cloud and WithTracerProvider",
+			agentEngineID: "12345",
+			opts: []Option{
+				WithOtelToCloud(true),
+				WithGoogleCredentials(&google.Credentials{ProjectID: "test-project"}),
+				WithTracerProvider(sdktrace.NewTracerProvider()),
+			},
+			wantSpanProcessors: 0,
+			wantLogProcessors:  0,
+			wantMetricReaders:  1,
+			wantRequestMetrics: true,
+		},
+		{
+			name:          "Agent Engine with otel_to_cloud and WithMeterProvider",
+			agentEngineID: "12345",
+			opts: []Option{
+				WithOtelToCloud(true),
+				WithGoogleCredentials(&google.Credentials{ProjectID: "test-project"}),
+				WithMeterProvider(sdkmetric.NewMeterProvider()),
+			},
+			wantSpanProcessors: 1,
+			wantLogProcessors:  0,
+			wantMetricReaders:  0,
+			wantRequestMetrics: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1303,6 +1430,7 @@ func TestConfigureExporters(t *testing.T) {
 			t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", tc.envVars.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT)
 			t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", tc.envVars.OTEL_EXPORTER_OTLP_METRICS_ENDPOINT)
 			t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", tc.envVars.OTEL_EXPORTER_OTLP_LOGS_ENDPOINT)
+			t.Setenv(envAgentEngineID, tc.agentEngineID)
 			// Set the quota project needed to configure GCP exporters.
 			t.Setenv("GOOGLE_CLOUD_PROJECT", "test-project")
 			ctx := t.Context()
@@ -1319,6 +1447,9 @@ func TestConfigureExporters(t *testing.T) {
 			}
 			if len(cfg.metricReaders) != tc.wantMetricReaders {
 				t.Errorf("got %d metric readers, want %d", len(cfg.metricReaders), tc.wantMetricReaders)
+			}
+			if (cfg.requestMetrics != nil) != tc.wantRequestMetrics {
+				t.Errorf("requestMetrics present = %v, want %v", cfg.requestMetrics != nil, tc.wantRequestMetrics)
 			}
 		})
 	}

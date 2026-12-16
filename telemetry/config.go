@@ -57,6 +57,9 @@ type config struct {
 
 	// meterProvider overrides the default MeterProvider.
 	meterProvider *sdkmetric.MeterProvider
+
+	// requestMetrics is set when export runs through the request-driven reader.
+	requestMetrics *requestDrivenMetricReader
 }
 
 // Option configures adk telemetry.
@@ -71,6 +74,10 @@ func (fn optionFunc) apply(cfg *config) error {
 }
 
 // WithOtelToCloud enables/disables exporting telemetry to GCP.
+// On Vertex AI Agent Engine (when GOOGLE_CLOUD_AGENT_ENGINE_ID is set), GCP
+// metrics export on the HTTP request lifecycle; callers serving with their own
+// http.Server instead of ADK's web launcher should wrap their handler with
+// [Providers.HTTPMiddleware].
 func WithOtelToCloud(value bool) Option {
 	return optionFunc(func(cfg *config) error {
 		cfg.oTelToCloud = value

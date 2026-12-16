@@ -91,13 +91,22 @@ func configure(ctx context.Context, opts ...Option) (*config, error) {
 	}
 	for _, m := range exp.metricExporters {
 		var reader sdkmetric.Reader
-		if m.exportOnShutdown {
+		switch m.mode {
+		case metricReaderRequestDriven:
+			reqReader := newRequestDrivenMetricReader(ctx, m.exporter)
+			cfg.requestMetrics = reqReader
+			reader = reqReader
+			// A span processor cannot be attached to a caller-supplied TracerProvider.
+			if cfg.tracerProvider == nil {
+				cfg.spanProcessors = append(cfg.spanProcessors, &metricsFlushingSpanProcessor{reader: reqReader})
+			}
+		case metricReaderPeriodicExportOnShutdown:
 			// adk-python disables automatic meter-provider shutdown at exit.
 			// Explicit Go shutdown flushes the env-configured OTLP endpoint,
 			// which is not assumed to enforce Cloud Monitoring's minimum interval.
 			// Google Cloud readers still skip the final export.
 			reader = sdkmetric.NewPeriodicReader(&guardedExporter{Exporter: m.exporter}, m.opts...)
-		} else {
+		default:
 			reader = newNoFinalExportReader(m.exporter, m.opts...)
 		}
 		cfg.metricReaders = append(cfg.metricReaders, reader)
@@ -125,6 +134,7 @@ func newInternal(cfg *config) (*Providers, error) {
 		TracerProvider: tp,
 		LoggerProvider: lp,
 		MeterProvider:  mp,
+		requestMetrics: cfg.requestMetrics,
 	}, nil
 }
 
@@ -225,12 +235,21 @@ type exporters struct {
 	metricExporters []metricExporter
 }
 
-// metricExporter is a metric exporter and the options of the periodic reader
-// that will drive it.
+// metricReaderMode selects which reader wraps a configured metric exporter.
+// The zero value is the periodic reader that skips the final export on Shutdown.
+type metricReaderMode int
+
+const (
+	metricReaderPeriodicNoFinalExport metricReaderMode = iota
+	metricReaderPeriodicExportOnShutdown
+	metricReaderRequestDriven
+)
+
+// metricExporter is a metric exporter and how its reader should drive it.
 type metricExporter struct {
-	exporter         sdkmetric.Exporter
-	opts             []sdkmetric.PeriodicReaderOption
-	exportOnShutdown bool
+	exporter sdkmetric.Exporter
+	opts     []sdkmetric.PeriodicReaderOption
+	mode     metricReaderMode
 }
 
 func (e *exporters) add(other exporters) {
@@ -285,7 +304,7 @@ func otlpExporters(ctx context.Context, own ownProviders) (exporters, error) {
 		if err != nil {
 			return exporters{}, fmt.Errorf("failed to create OTLP HTTP metric exporter: %w", err)
 		}
-		exp.metricExporters = append(exp.metricExporters, metricExporter{exporter: exporter, exportOnShutdown: true})
+		exp.metricExporters = append(exp.metricExporters, metricExporter{exporter: exporter, mode: metricReaderPeriodicExportOnShutdown})
 	}
 	if own.logger && endpointSet("LOGS") {
 		exporter, err := otlploghttp.New(ctx)
@@ -320,7 +339,11 @@ func gcpExporters(ctx context.Context, cfg *config, own ownProviders) (exporters
 		if err != nil {
 			return exporters{}, fmt.Errorf("failed to create GCP metric exporter: %w", err)
 		}
-		exp.metricExporters = append(exp.metricExporters, metricExporter{exporter: exporter, opts: []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(gcpMetricExportInterval)}})
+		if isAgentEngine() {
+			exp.metricExporters = append(exp.metricExporters, metricExporter{exporter: exporter, mode: metricReaderRequestDriven})
+		} else {
+			exp.metricExporters = append(exp.metricExporters, metricExporter{exporter: exporter, opts: []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(gcpMetricExportInterval)}})
+		}
 	}
 	// TODO log exporter
 	return exp, nil
