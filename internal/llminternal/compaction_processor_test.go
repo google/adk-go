@@ -16,11 +16,14 @@ package llminternal_test
 
 import (
 	"context"
+	"iter"
+	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
@@ -324,4 +327,121 @@ func TestCompactionProcessorRepairsAStragglerStoredDuringTheAppend(t *testing.T)
 		}
 	}
 	t.Errorf("the event stored during the append was dropped from the prompt and no summary describes it")
+}
+
+type capturingSummaryModel struct {
+	mu          sync.Mutex
+	reqs        []*model.LLMRequest
+	hasDeadline []bool
+	reply       string
+}
+
+func (m *capturingSummaryModel) Name() string { return "capturing-summary-model" }
+
+func (m *capturingSummaryModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *capturingSummaryModel) GenerateContent(ctx context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	_, ok := ctx.Deadline()
+	m.mu.Lock()
+	m.reqs = append(m.reqs, req)
+	m.hasDeadline = append(m.hasDeadline, ok)
+	m.mu.Unlock()
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{
+			Content:      genai.NewContentFromText(m.reply, genai.RoleModel),
+			FinishReason: genai.FinishReasonStop,
+		}, nil)
+	}
+}
+
+func TestCompactionProcessorLazyDefaultSummarizer(t *testing.T) {
+	t.Parallel()
+
+	svc, sess := tailRetentionFixture(t, 4)
+	temp := float32(0.25)
+	summaryModel := &capturingSummaryModel{reply: "LAZY SUMMARY"}
+	testAgent := utils.Must(llmagent.New(llmagent.Config{
+		Name:  "assistant",
+		Model: summaryModel,
+		GenerateContentConfig: &genai.GenerateContentConfig{
+			Temperature: &temp,
+			Labels:      map[string]string{"lane": "lazy"},
+		},
+	}))
+	cfg := &compaction.Config{
+		TokenThreshold:     100,
+		EventRetentionSize: 1,
+	}
+	rt := compactionctx.NewNestedRuntime(cfg, svc, 5*time.Second)
+
+	baseCtx := t.Context()
+	if _, hasDeadline := baseCtx.Deadline(); hasDeadline {
+		t.Fatal("t.Context() unexpectedly carried a deadline")
+	}
+	ctx := compactionctx.ToContext(baseCtx, rt)
+	ictx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+		Agent:   testAgent,
+		Session: sess,
+	})
+
+	for ev, err := range llminternal.CompactionRequestProcessor(ictx, &model.LLMRequest{}, &llminternal.Flow{Model: summaryModel}) {
+		if ev != nil || err != nil {
+			t.Fatalf("unexpected processor yield (%v, %v)", ev, err)
+		}
+	}
+
+	if cfg.Summarizer != nil {
+		t.Errorf("cfg.Summarizer was mutated to %v, want nil", cfg.Summarizer)
+	}
+	if rt.Config().Summarizer != nil {
+		t.Errorf("rt.Config().Summarizer was mutated to %v, want nil", rt.Config().Summarizer)
+	}
+	if got := len(storedCompactions(t, svc)); got != 1 {
+		t.Fatalf("stored %d compaction events, want 1", got)
+	}
+	if len(summaryModel.reqs) != 1 {
+		t.Fatalf("summaryModel calls = %d, want 1", len(summaryModel.reqs))
+	}
+	if !summaryModel.hasDeadline[0] {
+		t.Error("summarization call had no context deadline, want deadline from DefaultSummarizerTimeout")
+	}
+	gotCfg := summaryModel.reqs[0].Config
+	if gotCfg == nil || gotCfg.Temperature == nil || *gotCfg.Temperature != 0.25 || gotCfg.Labels["lane"] != "lazy" {
+		t.Errorf("summarization request config = %+v, want Temperature=0.25 and Labels[lane]=lazy", gotCfg)
+	}
+}
+
+func TestCompactionProcessorLazyDefaultSummarizerDegradesOnNonLLMAgent(t *testing.T) {
+	t.Parallel()
+
+	svc, sess := tailRetentionFixture(t, 4)
+	nonLLM, err := agent.New(agent.Config{Name: "plain"})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1}
+	rt := compactionctx.NewNestedRuntime(cfg, svc, 5*time.Second)
+	ictx := icontext.NewInvocationContext(compactionctx.ToContext(t.Context(), rt), icontext.InvocationContextParams{
+		Agent:   nonLLM,
+		Session: sess,
+	})
+
+	for ev, err := range llminternal.CompactionRequestProcessor(ictx, &model.LLMRequest{}, &llminternal.Flow{}) {
+		if ev != nil || err != nil {
+			t.Fatalf("unexpected processor yield (%v, %v)", ev, err)
+		}
+	}
+	if got := len(storedCompactions(t, svc)); got != 0 {
+		t.Errorf("stored %d compaction events, want 0", got)
+	}
+	for range 2 {
+		for ev, err := range llminternal.CompactionRequestProcessor(ictx, &model.LLMRequest{}, &llminternal.Flow{}) {
+			if ev != nil || err != nil {
+				t.Fatalf("unexpected processor yield (%v, %v)", ev, err)
+			}
+		}
+	}
+	if rt.GateFor("plain", "", "").AllowAt() {
+		t.Error("gate remained open after 3 failed lazy-summarizer attempts, want closed")
+	}
 }

@@ -66,7 +66,10 @@ const cacheCleanupTimeout = 30 * time.Second
 // cache size: 2048 tokens for Gemini 2.5 and 4096 for Gemini 3. It is reused
 // until it expires, has served CacheIntervals invocations, or the prefix
 // changes. The state that carries it from one request to the next is the
-// model.CacheMetadata on each response.
+// model.CacheMetadata on each response. An agent tool invoked under a caching
+// runner propagates the caller's ContextCacheConfig to its nested runner with
+// TTL capped at five minutes; each call starts in a fresh session with empty
+// cache state.
 //
 // It differs from adk-python in these ways, each deliberate:
 //
@@ -86,10 +89,6 @@ const cacheCleanupTimeout = 30 * time.Second
 //     later turn until the recorded expiry does the same.
 //   - A request that already names a cache in its config is sent as it is.
 //     adk-python replaces that cache with its own.
-//   - The caller of an agent tool keeps caching to itself: the agent tool's
-//     own runner has no ContextCache config, so its agent runs uncached.
-//     adk-python passes the caller's config on, with the TTL capped at five
-//     minutes (tools/agent_tool.py).
 //   - A cache that cannot be created or deleted is reported on the
 //     create_cache or delete_cache span, which records the error, rather than
 //     in a warning log, since ADK Go library code has no logger. adk-python

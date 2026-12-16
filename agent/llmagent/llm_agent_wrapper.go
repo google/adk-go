@@ -233,31 +233,39 @@ func PrepareLLMAgentInput(a agent.Agent, ctx agent.InvocationContext, nodeInput 
 	return ev
 }
 
-// ProcessLLMAgentOutput post-processes a model-authored event from the
+// ProcessLLMAgentOutput post-processes a model-authored event from an
 // LlmAgent.
 //
-// On the agent's final text turn (no function calls, not partial,
-// role=model) we:
-//   - parse the text against the agent's OutputSchema if set, else
-//     keep the raw text;
-//   - record an OutputKey state-delta on the event so the runner
-//     persists it (Go writes to ev.Actions.StateDelta; Python writes
-//     to ctx.actions.state_delta — the runner reconciles the
-//     per-event delta into session state on AppendEvent, so the two
-//     paths converge);
-//   - stash the parsed value on event.Output for the node's terminal
+// On the agent's final text turn (no function calls, not partial, role=model)
+// it concatenates non-thought text parts and:
+//   - when OutputSchema is set, strips any markdown code fence wrapping the
+//     entire reply, parses the result as a JSON object, and validates it
+//     against OutputSchema; else keeps the raw text. All-whitespace text with
+//     OutputSchema set leaves ev.Output nil and ev.Actions.StateDelta
+//     untouched;
+//   - writes ev.Actions.StateDelta[OutputKey] when OutputKey is non-empty and
+//     the resulting output value is non-nil, so the runner persists it into
+//     session state on AppendEvent. For a JSON "null" reply (raw or fenced)
+//     under OutputSchema when OutputSchema.Required is empty, ev.Output holds
+//     a typed-nil map[string]any(nil), ev.Actions.StateDelta[OutputKey] (when
+//     OutputKey != "") is set to map[string]any(nil), and
+//     ev.NodeInfo.MessageAsOutput is set to true;
+//   - stores the parsed or raw value on ev.Output for the node's terminal
 //     output;
-//   - mark the message as the node's output (NodeInfo.MessageAsOutput),
-//     except when the OutputSchema produced a non-null parsed value, which
-//     is the output in its own right.
+//   - marks the message as the node's output (NodeInfo.MessageAsOutput),
+//     except when OutputSchema produced a non-null parsed value, which is the
+//     output in its own right.
 //
 // When the agent's OutputArtifact was saved on this event, which its
-// ArtifactDelta records, the text is the artifact reference: it is not
-// parsed against OutputSchema, OutputKey is left as the save already wrote
-// it, and event.Output is the reference text.
+// ArtifactDelta records, the text is the artifact reference: OutputKey is left
+// as the save wrote it, and ev.Output is the reference text.
 //
-// Returns an error iff OutputSchema validation fails on a non-empty
-// model reply; the caller (runSingleTurn) propagates it.
+// Returns an error iff OutputSchema parsing or validation fails on a
+// non-whitespace model reply, leaving ev unmodified; the caller
+// (runSingleTurn) propagates it.
+//
+// Safe to call concurrently on the same agent with distinct events; not safe
+// to call concurrently on the same event.
 func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 	if ev == nil {
 		return nil

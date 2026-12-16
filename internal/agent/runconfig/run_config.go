@@ -36,8 +36,9 @@ const (
 // context by the runner and must be used by pointer: it holds the invocation's
 // model-call counter.
 type RunConfig struct {
-	StreamingMode StreamingMode
-	Live          *agent.LiveRunConfig
+	StreamingMode             StreamingMode
+	SaveInputBlobsAsArtifacts bool
+	Live                      *agent.LiveRunConfig
 
 	// MaxLLMCalls is the resolved model-call budget for this invocation. See
 	// ResolveMaxLLMCalls. Non-positive means no limit.

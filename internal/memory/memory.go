@@ -17,9 +17,22 @@ package memory
 import (
 	"context"
 
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/session"
 )
+
+var _ agent.Memory = (*Memory)(nil)
+
+// ServiceFrom returns the backing [memory.Service] behind m, or nil when m is
+// nil, is not a [*Memory], or holds a nil Service.
+func ServiceFrom(m agent.Memory) memory.Service {
+	mem, ok := m.(*Memory)
+	if !ok || mem == nil {
+		return nil
+	}
+	return mem.Service
+}
 
 type Memory struct {
 	Service   memory.Service

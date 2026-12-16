@@ -108,6 +108,9 @@ func ValidateMapOnSchema(args map[string]any, schema *genai.Schema, isInput bool
 			return fmt.Errorf("%s arg: '%q' validation failed: %w", argType, key, err)
 		}
 		if !ok {
+			if !isInput {
+				return fmt.Errorf("%s arg: '%q' type mismatch, expected schema type %s, got value of type %T", argType, key, propSchema.Type, value)
+			}
 			return fmt.Errorf("%s arg: '%q' type mismatch, expected schema type %s, got value %v of type %T", argType, key, propSchema.Type, value, value)
 		}
 	}
@@ -120,13 +123,19 @@ func ValidateMapOnSchema(args map[string]any, schema *genai.Schema, isInput bool
 	return nil
 }
 
-// ValidateOutputSchema validates an output JSON string against a schema.
+// ValidateOutputSchema strips any outer markdown code fence from output,
+// parses the result as a JSON object, and validates it against schema. It
+// returns the decoded map on success (or nil for a JSON "null" reply when
+// schema has no required keys), or (nil, err) when schema is nil, output is
+// not a valid JSON object, or the map fails schema validation.
+//
+// Safe for concurrent use; schema is read-only.
 func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, error) {
 	if schema == nil {
 		return nil, fmt.Errorf("schema cannot be nil")
 	}
 	var outputMap map[string]any
-	err := json.Unmarshal([]byte(output), &outputMap)
+	err := json.Unmarshal([]byte(stripJSONCodeFence(output)), &outputMap)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse output JSON: %w", err)
 	}
@@ -135,4 +144,63 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 		return nil, err
 	}
 	return outputMap, nil
+}
+
+func stripJSONCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 6 || !strings.HasPrefix(trimmed, "```") || !strings.HasSuffix(trimmed, "```") {
+		return s
+	}
+	inner := trimmed[3 : len(trimmed)-3]
+	i := 0
+	for i < len(inner) && isFenceLangChar(inner[i]) {
+		i++
+	}
+	for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
+		i++
+	}
+	if strings.HasPrefix(inner[i:], "\r\n") {
+		i += 2
+	} else if i < len(inner) && inner[i] == '\n' {
+		i++
+	}
+	return strings.TrimSpace(inner[i:])
+}
+
+func isFenceLangChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// ValidateOutputSchemaValue parses output as JSON and validates the value
+// against schema, removing any wrapping markdown code fence before parsing.
+// Unlike ValidateOutputSchema, the value may be of any type the schema allows:
+// an object, an array, a scalar, or null for a nullable schema. A schema
+// without a type but with properties or required keys is an object schema. It
+// returns the decoded value (a map[string]any, []any or scalar), or an error
+// when schema is nil, output is not valid JSON, or the value fails schema
+// validation. The error never quotes the value, and schema is read-only.
+func ValidateOutputSchemaValue(output string, schema *genai.Schema) (any, error) {
+	if schema == nil {
+		return nil, fmt.Errorf("schema cannot be nil")
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(stripJSONCodeFence(output)), &parsed); err != nil {
+		return nil, fmt.Errorf("failed to parse output JSON: %w", err)
+	}
+
+	target := schema
+	if schema.Type == "" && (len(schema.Properties) > 0 || len(schema.Required) > 0) {
+		s := *schema
+		s.Type = genai.TypeObject
+		target = &s
+	}
+
+	ok, err := matchType(parsed, target, false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("output type mismatch, expected schema type %s, got value of type %T", target.Type, parsed)
+	}
+	return parsed, nil
 }

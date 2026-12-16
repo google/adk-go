@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/agenttool"
 )
@@ -144,6 +145,53 @@ func TestAgentTool_Run_ForwardsRunConfigLabels(t *testing.T) {
 			want := map[string]string{"customer": "acme", "adk_agent_name": "child"}
 			if diff := cmp.Diff(want, cfg.Labels); diff != "" {
 				t.Errorf("child request labels mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestAgentTool_Run_ForwardsSaveInputBlobsAsArtifacts(t *testing.T) {
+	for name, newRoot := range rootBuilders {
+		t.Run(name, func(t *testing.T) {
+			var childSawSaveBlobs bool
+			customChild, err := agent.New(agent.Config{
+				Name:        "child",
+				Description: "Reads SaveInputBlobsAsArtifacts.",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						if rc := ctx.RunConfig(); rc != nil {
+							childSawSaveBlobs = rc.SaveInputBlobsAsArtifacts
+						}
+						ev := session.NewEvent(ctx, ctx.InvocationID())
+						ev.Author = "child"
+						ev.Content = genai.NewContentFromText("done", genai.RoleModel)
+						yield(ev, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New(child) error = %v", err)
+			}
+			parentModel := &recordingModel{name: "parent-model", responses: []*genai.Content{
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "child", Args: map[string]any{"request": "go"}}}}},
+				genai.NewContentFromText("parent answer", genai.RoleModel),
+			}}
+			parent, err := llmagent.New(llmagent.Config{
+				Name:  "parent",
+				Model: parentModel,
+				Tools: []tool.Tool{agenttool.New(customChild, nil)},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New(parent) error = %v", err)
+			}
+			r := testutil.NewTestAgentRunner(t, newRoot(t, parent))
+			if _, err := testutil.CollectEvents(r.RunContentWithConfig(t, "session", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{
+				SaveInputBlobsAsArtifacts: true,
+			})); err != nil {
+				t.Fatalf("run failed: %v", err)
+			}
+			if !childSawSaveBlobs {
+				t.Error("child RunConfig().SaveInputBlobsAsArtifacts = false, want true")
 			}
 		})
 	}

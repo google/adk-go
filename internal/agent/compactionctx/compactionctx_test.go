@@ -18,10 +18,17 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
+
+type stubSummarizer struct{ name string }
+
+func (*stubSummarizer) SummarizeEvents(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+	return compaction.SummarizeResult{}, nil
+}
 
 func TestFromContextWithoutRuntime(t *testing.T) {
 	t.Parallel()
@@ -183,5 +190,166 @@ func TestGateIsScopedPerAgent(t *testing.T) {
 	bystander := rt.GateFor("bystander", "root", "")
 	if !bystander.AllowAt() {
 		t.Error("an agent that has neither compacted nor failed was gated by another agent's failures")
+	}
+}
+
+func TestRuntimeNestedConfigAndProvenance(t *testing.T) {
+	t.Parallel()
+
+	svc := session.InMemoryService()
+	explicitSum := &stubSummarizer{name: "explicit"}
+	defaultSum := &stubSummarizer{name: "default"}
+	timeout := 45 * time.Second
+
+	var nilRT *Runtime
+	if nilRT.NestedConfig() != nil {
+		t.Error("nilRT.NestedConfig() != nil, want nil")
+	}
+	if nilRT.SkipPostInvocation() {
+		t.Error("nilRT.SkipPostInvocation() = true, want false")
+	}
+	if got := nilRT.DefaultSummarizerTimeout(); got != 0 {
+		t.Errorf("nilRT.DefaultSummarizerTimeout() = %v, want 0", got)
+	}
+
+	nilCfgRT := NewRunnerRuntime(nil, true, svc, timeout)
+	if nilCfgRT != nil {
+		t.Errorf("NewRunnerRuntime(nil, ...) = %v, want nil", nilCfgRT)
+	}
+
+	orig := &compaction.Config{
+		CompactionInterval: 2,
+		OverlapSize:        1,
+		TokenThreshold:     100,
+		EventRetentionSize: 3,
+		Summarizer:         explicitSum,
+	}
+	explicitRT := NewRunnerRuntime(orig, false, svc, timeout)
+	if explicitRT.SkipPostInvocation() {
+		t.Error("NewRunnerRuntime.SkipPostInvocation() = true, want false")
+	}
+	if got := explicitRT.DefaultSummarizerTimeout(); got != timeout {
+		t.Errorf("NewRunnerRuntime.DefaultSummarizerTimeout() = %v, want %v", got, timeout)
+	}
+	nested := explicitRT.NestedConfig()
+	if nested == nil {
+		t.Fatal("explicitRT.NestedConfig() = nil, want non-nil")
+	}
+	if nested == orig {
+		t.Fatal("NestedConfig() returned the same pointer as orig, want a fresh copy")
+	}
+	if nested.CompactionInterval != 0 || nested.OverlapSize != 0 {
+		t.Errorf("NestedConfig() kept sliding window: interval=%d overlap=%d, want 0, 0", nested.CompactionInterval, nested.OverlapSize)
+	}
+	if nested.TokenThreshold != 100 || nested.EventRetentionSize != 3 {
+		t.Errorf("NestedConfig() = %+v, want TokenThreshold=100 EventRetentionSize=3", nested)
+	}
+	if nested.Summarizer != explicitSum {
+		t.Errorf("NestedConfig().Summarizer = %v, want explicitSum", nested.Summarizer)
+	}
+	if orig.CompactionInterval != 2 || orig.OverlapSize != 1 {
+		t.Errorf("NestedConfig() mutated orig: %+v", orig)
+	}
+
+	resolvedDefault := &compaction.Config{
+		CompactionInterval: 1,
+		TokenThreshold:     200,
+		EventRetentionSize: 1,
+		Summarizer:         defaultSum,
+	}
+	defaultRT := NewRunnerRuntime(resolvedDefault, true, svc, timeout)
+	nestedDefault := defaultRT.NestedConfig()
+	if nestedDefault == nil {
+		t.Fatal("defaultRT.NestedConfig() = nil, want non-nil")
+	}
+	if nestedDefault.Summarizer != nil {
+		t.Errorf("defaultRT.NestedConfig().Summarizer = %v, want nil", nestedDefault.Summarizer)
+	}
+	if defaultRT.Config().Summarizer != defaultSum {
+		t.Errorf("defaultRT.Config().Summarizer = %v, want defaultSum", defaultRT.Config().Summarizer)
+	}
+
+	disabledCases := []struct {
+		name string
+		cfg  *compaction.Config
+	}{
+		{name: "sliding_window_only", cfg: &compaction.Config{CompactionInterval: 1}},
+		{name: "negative_threshold", cfg: &compaction.Config{TokenThreshold: -1, EventRetentionSize: 1}},
+		{name: "negative_retention", cfg: &compaction.Config{TokenThreshold: 100, EventRetentionSize: -1}},
+		{name: "zero_retention", cfg: &compaction.Config{TokenThreshold: 100, EventRetentionSize: 0}},
+	}
+	for _, tc := range disabledCases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := New(tc.cfg, svc)
+			if got := rt.NestedConfig(); got != nil {
+				t.Errorf("NestedConfig() = %+v, want nil", got)
+			}
+		})
+	}
+}
+
+func TestNewNestedRuntimeAndSingleHopMark(t *testing.T) {
+	t.Parallel()
+
+	svc := session.InMemoryService()
+	timeout := 30 * time.Second
+	nestedCfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1}
+	nestedRT := NewNestedRuntime(nestedCfg, svc, timeout)
+	if !nestedRT.SkipPostInvocation() {
+		t.Error("NewNestedRuntime.SkipPostInvocation() = false, want true")
+	}
+	if got := nestedRT.DefaultSummarizerTimeout(); got != timeout {
+		t.Errorf("NewNestedRuntime.DefaultSummarizerTimeout() = %v, want %v", got, timeout)
+	}
+	if !nestedRT.defaultSummarizer {
+		t.Error("NewNestedRuntime(Summarizer: nil).defaultSummarizer = false, want true")
+	}
+	if got := nestedRT.NestedConfig(); got == nil || got.Summarizer != nil || got.TokenThreshold != 100 {
+		t.Errorf("2-level NestedConfig() = %+v, want TokenThreshold=100 Summarizer=nil", got)
+	}
+
+	explicitSum := &stubSummarizer{name: "explicit"}
+	explicitNestedRT := NewNestedRuntime(&compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: explicitSum}, svc, timeout)
+	if explicitNestedRT.defaultSummarizer {
+		t.Error("NewNestedRuntime(explicit).defaultSummarizer = true, want false")
+	}
+	if got := explicitNestedRT.NestedConfig(); got == nil || got.Summarizer != explicitSum {
+		t.Errorf("2-level NestedConfig() with explicit summarizer = %+v, want explicitSum", got)
+	}
+
+	var nilCtx context.Context
+	if gotCtx, gotCfg, ok := TakeNestedCompaction(nilCtx); gotCtx != nil || gotCfg != nil || ok {
+		t.Errorf("TakeNestedCompaction(nil) = (%v, %v, %v), want (nil, nil, false)", gotCtx, gotCfg, ok)
+	}
+	base := context.Background()
+	if gotCtx, gotCfg, ok := TakeNestedCompaction(base); gotCtx != base || gotCfg != nil || ok {
+		t.Errorf("TakeNestedCompaction(unmarked) = (%v, %v, %v), want (base, nil, false)", gotCtx, gotCfg, ok)
+	}
+
+	markedNil := WithNestedCompaction(base, nil)
+	clearedNil, gotCfg, ok := TakeNestedCompaction(markedNil)
+	if !ok || gotCfg != nil {
+		t.Fatalf("TakeNestedCompaction(markedNil) = (%v, %v), want (nil, true)", gotCfg, ok)
+	}
+	if _, gotCfg2, ok2 := TakeNestedCompaction(clearedNil); ok2 || gotCfg2 != nil {
+		t.Errorf("second TakeNestedCompaction(clearedNil) = (%v, %v), want (nil, false)", gotCfg2, ok2)
+	}
+
+	marked := WithNestedCompaction(base, nestedCfg)
+	cleared, gotCfg, ok := TakeNestedCompaction(marked)
+	if !ok || gotCfg != nestedCfg {
+		t.Fatalf("TakeNestedCompaction(marked) = (%v, %v), want (%v, true)", gotCfg, ok, nestedCfg)
+	}
+	if _, gotCfg2, ok2 := TakeNestedCompaction(cleared); ok2 || gotCfg2 != nil {
+		t.Errorf("second TakeNestedCompaction(cleared) = (%v, %v), want (nil, false)", gotCfg2, ok2)
+	}
+	nestedCfg2 := &compaction.Config{TokenThreshold: 250, EventRetentionSize: 2}
+	reMarked := WithNestedCompaction(cleared, nestedCfg2)
+	cleared2, gotCfg3, ok3 := TakeNestedCompaction(reMarked)
+	if !ok3 || gotCfg3 != nestedCfg2 {
+		t.Fatalf("TakeNestedCompaction(reMarked) = (%v, %v), want (%v, true)", gotCfg3, ok3, nestedCfg2)
+	}
+	if _, _, ok4 := TakeNestedCompaction(cleared2); ok4 {
+		t.Error("TakeNestedCompaction(cleared2) = true, want false")
 	}
 }

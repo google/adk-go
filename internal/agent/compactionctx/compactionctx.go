@@ -26,6 +26,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/session"
@@ -42,6 +43,15 @@ type Runtime struct {
 	// swap it mid-turn, and the config it points at is shared across every
 	// invocation of the runner, so a mutation would leak between turns.
 	config *compaction.Config
+	// defaultSummarizer reports whether config.Summarizer was omitted by the
+	// caller and synthesized as a default; immutable after construction.
+	defaultSummarizer bool
+	// skipPostInvocation disables post-invocation sliding-window compaction
+	// for nested agenttool runs; immutable after construction.
+	skipPostInvocation bool
+	// defaultSummarizerTimeout bounds lazily constructed default LLM
+	// summarizers in this invocation; immutable after construction.
+	defaultSummarizerTimeout time.Duration
 	// sessionService persists the summary events the compactor produces.
 	sessionService session.Service
 
@@ -184,7 +194,52 @@ func New(cfg *compaction.Config, svc session.Service) *Runtime {
 	if cfg == nil {
 		return nil
 	}
-	return &Runtime{config: cfg, sessionService: svc}
+	return &Runtime{
+		config:            cfg,
+		defaultSummarizer: cfg.Summarizer == nil,
+		sessionService:    svc,
+	}
+}
+
+// NewRunnerRuntime builds a Runtime for a runner invocation seeded with cfg
+// (nil or validated and immutable), defaultSummarizer (true when the caller
+// omitted Summarizer), svc, and summarizerTimeout (0 applies no extra deadline
+// beyond the caller's context). A nil cfg returns nil.
+func NewRunnerRuntime(
+	cfg *compaction.Config,
+	defaultSummarizer bool,
+	svc session.Service,
+	summarizerTimeout time.Duration,
+) *Runtime {
+	if cfg == nil {
+		return nil
+	}
+	return &Runtime{
+		config:                   cfg,
+		defaultSummarizer:        defaultSummarizer,
+		sessionService:           svc,
+		defaultSummarizerTimeout: summarizerTimeout,
+	}
+}
+
+// NewNestedRuntime builds a Runtime for a nested agenttool run carrying cfg
+// (nil or a validated tail-retention-only config whose Summarizer may be nil
+// for lazy per-agent default summarization), svc, and summarizerTimeout (0
+// applies no extra deadline). The returned Runtime reports SkipPostInvocation()
+// as true even when cfg is nil so post-invocation compaction never runs on the
+// nested session.
+func NewNestedRuntime(
+	cfg *compaction.Config,
+	svc session.Service,
+	summarizerTimeout time.Duration,
+) *Runtime {
+	return &Runtime{
+		config:                   cfg,
+		defaultSummarizer:        cfg != nil && cfg.Summarizer == nil,
+		skipPostInvocation:       true,
+		defaultSummarizerTimeout: summarizerTimeout,
+		sessionService:           svc,
+	}
 }
 
 // Config returns the compaction config.
@@ -193,6 +248,39 @@ func (rt *Runtime) Config() *compaction.Config {
 		return nil
 	}
 	return rt.config
+}
+
+// NestedConfig returns a fresh tail-retention-only copy of rt's compaction
+// config for a nested agenttool run, or nil when rt is nil or tail-retention
+// compaction is inactive. CompactionInterval and OverlapSize are cleared, and
+// Summarizer is kept only when supplied explicitly by the caller.
+func (rt *Runtime) NestedConfig() *compaction.Config {
+	if rt == nil || !compactioninternal.HasTailRetention(rt.config) || rt.config.EventRetentionSize <= 0 {
+		return nil
+	}
+	nested := &compaction.Config{
+		TokenThreshold:     rt.config.TokenThreshold,
+		EventRetentionSize: rt.config.EventRetentionSize,
+	}
+	if !rt.defaultSummarizer {
+		nested.Summarizer = rt.config.Summarizer
+	}
+	return nested
+}
+
+// SkipPostInvocation reports whether post-invocation compaction must be skipped
+// for this invocation.
+func (rt *Runtime) SkipPostInvocation() bool {
+	return rt != nil && rt.skipPostInvocation
+}
+
+// DefaultSummarizerTimeout returns the timeout for lazily constructed default
+// LLM summarizers in this invocation, or 0 for a nil receiver or when unset.
+func (rt *Runtime) DefaultSummarizerTimeout() time.Duration {
+	if rt == nil {
+		return 0
+	}
+	return rt.defaultSummarizerTimeout
 }
 
 // SessionService returns the service that persists summaries.
@@ -259,5 +347,36 @@ type ctxKey int
 
 const runtimeCtxKey ctxKey = 0
 
-// RecordAt notes that a compaction was performed at this prompt size.
-//
+type nestedCompactionKey struct{}
+
+type nestedCompactionMark struct {
+	cfg    *compaction.Config
+	active bool
+}
+
+// WithNestedCompaction returns a child context carrying a single-hop nested
+// compaction mark with cfg (which may be nil when tail-retention compaction is
+// inactive on the caller). Calling [TakeNestedCompaction] on the returned
+// context yields (clearedCtx, cfg, true).
+func WithNestedCompaction(ctx context.Context, cfg *compaction.Config) context.Context {
+	return context.WithValue(ctx, nestedCompactionKey{}, nestedCompactionMark{
+		cfg:    cfg,
+		active: true,
+	})
+}
+
+// TakeNestedCompaction reads and clears the single-hop mark installed by
+// [WithNestedCompaction]. When ctx carries an active mark, it returns a child
+// context with the mark cleared, the marked config (possibly nil), and true;
+// calling TakeNestedCompaction again on the returned context yields false. When
+// ctx is nil or unmarked, it returns (ctx, nil, false).
+func TakeNestedCompaction(ctx context.Context) (context.Context, *compaction.Config, bool) {
+	if ctx == nil {
+		return nil, nil, false
+	}
+	mark, ok := ctx.Value(nestedCompactionKey{}).(nestedCompactionMark)
+	if !ok || !mark.active {
+		return ctx, nil, false
+	}
+	return context.WithValue(ctx, nestedCompactionKey{}, nestedCompactionMark{}), mark.cfg, true
+}
