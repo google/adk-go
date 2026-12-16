@@ -39,6 +39,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -298,8 +299,33 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
+// ExecuteToolSpan tracks an active execute_tool span and records
+// gen_ai.execute_tool.duration when ended.
+type ExecuteToolSpan struct {
+	timed     timedSpan
+	toolName  string
+	toolType  tooltype.Type
+	agentName string
+}
+
+// RecordError records a non-canceled error on the span and notes the first
+// such error for gen_ai.execute_tool.duration.
+func (s *ExecuteToolSpan) RecordError(err error) {
+	s.timed.recordError(err)
+}
+
+// End ends the span, counts the tool call against the enclosing agent, and
+// records gen_ai.execute_tool.duration.
+func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.timed.end(options...); ok {
+		countToolCall(s.timed.ctx)
+		recordExecuteToolDuration(s.timed.ctx, s.toolName, s.toolType, s.agentName, d, err)
+	}
+}
+
 // StartExecuteToolSpan starts a new semconv execute_tool span.
-func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
+func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, *ExecuteToolSpan) {
+	fallbackStart := platform.Now(ctx)
 	toolName := params.ToolName
 	typ := tooltype.Resolve(params.Tool)
 	attrs := []attribute.KeyValue{
@@ -325,7 +351,12 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
-	return spanCtx, span
+	return spanCtx, &ExecuteToolSpan{
+		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+		toolName:  toolName,
+		toolType:  typ,
+		agentName: params.AgentName,
+	}
 }
 
 type TraceToolResultParams struct {
@@ -336,13 +367,13 @@ type TraceToolResultParams struct {
 }
 
 // TraceToolResult records the tool execution events.
-func TraceToolResult(span trace.Span, params TraceToolResultParams) {
+func TraceToolResult(span *ExecuteToolSpan, params TraceToolResultParams) {
+	span.RecordError(params.Error)
 	// A span that does not record drops all of it, the serialized response
 	// included.
-	if !span.IsRecording() {
+	if !span.timed.span.IsRecording() {
 		return
 	}
-	RecordError(span, params.Error)
 
 	attributes := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(executeToolName),
@@ -366,7 +397,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 				attributes = append(attributes, spanContentAttributes([]contentAttr{{genAIToolCallResult, toolPayload(functionResponse.Response)}})...)
 			}
 		}
-		span.SetAttributes(attributes...)
+		span.timed.span.SetAttributes(attributes...)
 		return
 	}
 
@@ -387,7 +418,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 	attributes = append(attributes,
 		semconv.GenAIToolCallID(toolCallID),
 		gcpVertexAgentToolResponseName.String(toolResponse))
-	span.SetAttributes(attributes...)
+	span.timed.span.SetAttributes(attributes...)
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
