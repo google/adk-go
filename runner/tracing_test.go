@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -392,6 +394,8 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					tp, exp := newInvocationTraceExporter(t)
+					metricReader := sdkmetric.NewManualReader()
+					telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader)))
 					ctx := t.Context()
 					var parentSC trace.SpanContext
 					if parentTrace {
@@ -552,6 +556,35 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 							t.Error("live child outlived invocation span")
 						}
 					}
+
+					var rm metricdata.ResourceMetrics
+					if err := metricReader.Collect(t.Context(), &rm); err != nil {
+						t.Fatal(err)
+					}
+					var wfPoints []metricdata.HistogramDataPoint[float64]
+					for _, sm := range rm.ScopeMetrics {
+						for _, m := range sm.Metrics {
+							if m.Name == "gen_ai.invoke_workflow.duration" {
+								wfPoints = append(wfPoints, m.Data.(metricdata.Histogram[float64]).DataPoints...)
+							}
+						}
+					}
+					if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+						if len(wfPoints) != 1 || wfPoints[0].Count != 1 {
+							t.Fatalf("gen_ai.invoke_workflow.duration points = %+v, want 1", wfPoints)
+						}
+						var gotErrType string
+						for _, kv := range wfPoints[0].Attributes.ToSlice() {
+							if kv.Key == "error.type" {
+								gotErrType = kv.Value.AsString()
+							}
+						}
+						if gotErrType != wantType {
+							t.Errorf("workflow duration error.type = %q, want %q", gotErrType, wantType)
+						}
+					} else if len(wfPoints) != 0 {
+						t.Errorf("legacy schema unexpectedly emitted gen_ai.invoke_workflow.duration: %+v", wfPoints)
+					}
 				})
 			}
 		}
@@ -604,6 +637,86 @@ func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 		}
 		if errorType != wantType {
 			t.Errorf("span error.type = %q, want %q", errorType, wantType)
+		}
+	})
+}
+
+func TestNestedRunLiveToolCallsDoNotLeakToOuterAgent(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		reader := sdkmetric.NewManualReader()
+		telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+		liveRoot := &mockLiveAgent{
+			Agent: mustTraceValue(agent.New(agent.Config{Name: "live_root"})),
+			runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return &dummyLiveSession{}, func(func(*session.Event, error) bool) {
+					_, span := telemetry.StartExecuteToolSpan(ctx, telemetry.StartExecuteToolSpanParams{
+						ToolName:  "live_tool",
+						AgentName: "live_root",
+					})
+					span.End()
+				}, nil
+			},
+		}
+		inner := mustTraceValue(New(Config{
+			AppName:           "inner",
+			Agent:             liveRoot,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+
+		outer := mustTraceValue(agent.New(agent.Config{
+			Name: "outer",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					_, seq, err := inner.RunLive(ctx, "u", "s2", agent.LiveRunConfig{})
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					for _, err := range seq {
+						if err != nil {
+							yield(nil, err)
+							return
+						}
+					}
+				}
+			},
+		}))
+		r := mustTraceValue(New(Config{
+			AppName:           "outer",
+			Agent:             outer,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+		for _, err := range r.Run(t.Context(), "u", "s1", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(t.Context(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		var sawOuter bool
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "gen_ai.invoke_agent.tool_calls" {
+					continue
+				}
+				for _, p := range m.Data.(metricdata.Histogram[int64]).DataPoints {
+					if v, _ := p.Attributes.Value("gen_ai.agent.name"); v.AsString() == "outer" {
+						sawOuter = true
+						if p.Count != 1 || p.Sum != 0 {
+							t.Errorf("outer agent tool_calls = (count=%d, sum=%d), want (count=1, sum=0)", p.Count, p.Sum)
+						}
+					}
+				}
+			}
+		}
+		if !sawOuter {
+			t.Error("missing gen_ai.invoke_agent.tool_calls datapoint for outer agent")
 		}
 	})
 }

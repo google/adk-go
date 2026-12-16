@@ -39,6 +39,11 @@ func TestInstruments(t *testing.T) {
 	inst().usageReasoningOutputTokens.Add(ctx, 1)
 	inst().timeToFirstChunk.Record(ctx, 1)
 	inst().timePerOutputChunk.Record(ctx, 1)
+	inst().executeToolDuration.Record(ctx, 1)
+	inst().invokeAgentDuration.Record(ctx, 1)
+	inst().invokeWorkflowDuration.Record(ctx, 1)
+	inst().invokeAgentInferenceCalls.Record(ctx, 1)
+	inst().invokeAgentToolCalls.Record(ctx, 1)
 
 	type instrument struct {
 		Kind, Unit, Description string
@@ -46,6 +51,9 @@ func TestInstruments(t *testing.T) {
 	}
 	seconds := []float64{0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92}
 	tokens := []float64{1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864}
+	agentSeconds := []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6}
+	workflowSeconds := []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200}
+	calls := []float64{1, 2, 4, 8, 16, 32, 64, 128}
 	want := map[string]instrument{
 		"gen_ai.client.inference.duration":                       {"float64 histogram", "s", "GenAI client inference operation duration.", seconds},
 		"gen_ai.client.inference.operation.input_tokens":         {"int64 histogram", "{token}", "The number of input (prompt) tokens used per inference operation.", tokens},
@@ -57,6 +65,11 @@ func TestInstruments(t *testing.T) {
 		"gen_ai.client.inference.usage.reasoning.output_tokens":  {"int64 counter", "{token}", "The number of output tokens used for reasoning (e.g. chain-of-thought, extended thinking).", nil},
 		"gen_ai.client.inference.time_to_first_chunk":            {"float64 histogram", "s", "Time from the start of a logical inference operation to the first chunk in its streaming response.", seconds},
 		"gen_ai.client.inference.time_per_output_chunk":          {"float64 histogram", "s", "Time per output chunk, recorded for each chunk received after the first one, measured as the time elapsed from the end of the previous chunk to the end of the current chunk.", seconds},
+		"gen_ai.execute_tool.duration":                           {"float64 histogram", "s", "The duration of a single tool execution.", seconds},
+		"gen_ai.invoke_agent.duration":                           {"float64 histogram", "s", "The end-to-end duration of a single in-process agent invocation, from the moment the invocation starts until the agent emits the last chunk of its final response or terminates with an error.", agentSeconds},
+		"gen_ai.invoke_workflow.duration":                        {"float64 histogram", "s", "Records duration of GenAI workflow.", workflowSeconds},
+		"gen_ai.invoke_agent.inference_calls":                    {"int64 histogram", "{inference_call}", "The number of inference (model) calls a GenAI agent makes during a single invocation.", calls},
+		"gen_ai.invoke_agent.tool_calls":                         {"int64 histogram", "{tool_call}", "The number of tool calls a GenAI agent makes during a single invocation.", calls},
 	}
 
 	var rm metricdata.ResourceMetrics
