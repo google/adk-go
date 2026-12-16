@@ -190,7 +190,7 @@ func EnforceStrictOpenAISchema(val any) {
 	}
 
 	t, hasType := schema["type"]
-	isObj := hasType && t == "object"
+	isObj := hasType && isObjectType(t)
 	propsMap, _ := schema["properties"].(map[string]any)
 
 	if isObj {
@@ -233,6 +233,19 @@ func EnforceStrictOpenAISchema(val any) {
 			EnforceStrictOpenAISchema(itemsVal)
 		}
 	}
+}
+
+func isObjectType(t any) bool {
+	if s, ok := t.(string); ok {
+		return s == "object"
+	}
+	if arr, ok := t.([]any); ok {
+		return slices.Contains(arr, any("object"))
+	}
+	if arr, ok := t.([]string); ok {
+		return slices.Contains(arr, "object")
+	}
+	return false
 }
 
 func cloneSchemaValue(val any) any {

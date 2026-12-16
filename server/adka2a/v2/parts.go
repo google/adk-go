@@ -97,7 +97,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]*a2a.Part, 
 			}
 			result[i] = r
 		} else if jsonBytes, ok := validateDataPartJSON(part); ok {
-			var data map[string]any
+			var data any
 			if err := json.Unmarshal(jsonBytes, &data); err != nil {
 				return nil, err
 			}
@@ -282,7 +282,8 @@ func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 				r.Thought = thought
 			}
 			result[i] = r
-		} else if data := part.Data(); data != nil {
+		} else if _, ok := part.Content.(a2a.Data); ok {
+			// Match the content type: a data part may hold any JSON value, null included.
 			r, err := toGenAIDataPart(part)
 			if err != nil {
 				return nil, err
