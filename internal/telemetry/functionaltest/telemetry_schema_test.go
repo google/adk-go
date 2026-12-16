@@ -47,6 +47,11 @@ const (
 	adkTelemetrySchemaVersionOptIn = "ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN"
 )
 
+const (
+	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
+	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
+)
+
 func goldenPath(c testcasedata.Case) string {
 	return filepath.Join("testdata", c.ID()+".json")
 }
@@ -54,6 +59,9 @@ func goldenPath(c testcasedata.Case) string {
 // TestTelemetrySchema drives each case end to end and holds the spans and log
 // records it emits to the recorded golden.
 func TestTelemetrySchema(t *testing.T) {
+	// Seed experimental env vars so non-experimental cases pin record()'s env isolation.
+	t.Setenv(experimentalTelemetryEnvVar, "true")
+	t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage,workflow,compaction")
 	for _, tc := range testcaseimpl.Cases() {
 		t.Run(tc.ID(), func(t *testing.T) {
 			got := record(t, tc)
@@ -95,6 +103,12 @@ func record(t *testing.T, tc testcasedata.Case) *telemetrytest.Digest {
 	t.Cleanup(telemetry.ApplyEnv)
 	t.Setenv(captureContentEnvVar, string(tc.Capture))
 	t.Setenv(adkTelemetrySchemaVersionOptIn, string(tc.SchemaVersion))
+	expVal := ""
+	if tc.Experimental {
+		expVal = "true"
+	}
+	t.Setenv(experimentalTelemetryEnvVar, expVal)
+	t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
 	telemetry.ApplyEnv()
 
 	spanExp := tracetest.NewInMemoryExporter()
