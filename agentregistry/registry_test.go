@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/oauth2/google"
@@ -28,6 +30,8 @@ import (
 	htransport "google.golang.org/api/transport"
 
 	"google.golang.org/adk/v2/internal/clientcert/clientcerttest"
+	"google.golang.org/adk/v2/internal/version"
+	"google.golang.org/adk/v2/internal/version/versiontest"
 )
 
 // New builds its default client through the Google auth library, which loads
@@ -177,6 +181,91 @@ func TestNewReportsABrokenCertificateConfig(t *testing.T) {
 
 	if c, err := New(t.Context(), Config{ProjectID: "my-project", Location: "us-central1"}); err == nil {
 		t.Fatalf("New() = %+v, nil error; want an error for a workload section without paths", c)
+	}
+}
+
+// TestNew_ADCClientSendsBearerToken pins what the ADC-backed client puts on the
+// wire: the bearer token, and no x-goog-user-project derived from
+// Config.ProjectID (adk-python test_get_auth_headers, :984). That header comes
+// from restRequester (requester.go). The fake ADC sets no quota project, so the
+// transport adds none either. It relies on TestMain's PinOff, so no client
+// certificate is loaded.
+func TestNew_ADCClientSendsBearerToken(t *testing.T) {
+	clientcerttest.ADC(t) // fake service account; its token server answers "token"
+	var (
+		mu  sync.Mutex
+		got http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.Header.Clone()
+		mu.Unlock()
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(t.Context(), Config{ProjectID: "my-project", Location: "us-central1"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	resp, err := c.httpClient.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	_ = resp.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got.Get("Authorization") != "Bearer token" {
+		t.Error("Authorization is not the bearer token from the fake ADC")
+	}
+	if _, ok := got["X-Goog-User-Project"]; ok {
+		t.Error("the ADC client set x-goog-user-project, want it left to restRequester")
+	}
+}
+
+// The ADC client's transport must leave restRequester's tracking labels in
+// place: it sets User-Agent itself only when a user agent is configured.
+func TestNew_ADCClientKeepsTrackingHeaders(t *testing.T) {
+	clientcerttest.ADC(t)
+	versiontest.ClearRuntimeEnv(t)
+	var (
+		mu  sync.Mutex
+		got http.Header
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = r.Header.Clone()
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := New(t.Context(), Config{ProjectID: "my-project", Location: "us-central1"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	r, ok := c.requester.(*restRequester)
+	if !ok {
+		t.Fatalf("requester is %T, want *restRequester", c.requester)
+	}
+	r.baseURL = srv.URL
+	if err := r.Get(t.Context(), "agents", nil, nil); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := version.TrackingHeader(nil)
+	for _, name := range []string{"User-Agent", "X-Goog-Api-Client"} {
+		if vals := got.Values(name); len(vals) != 1 || vals[0] != want {
+			t.Errorf("%s = %q, want [%q]", name, vals, want)
+		}
+	}
+	if got.Get("Authorization") != "Bearer token" {
+		t.Error("Authorization is not the bearer token from the fake ADC")
+	}
+	if got.Get("X-Goog-User-Project") != "my-project" {
+		t.Errorf("X-Goog-User-Project = %q, want my-project", got.Get("X-Goog-User-Project"))
 	}
 }
 
