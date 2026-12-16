@@ -105,7 +105,10 @@ func (t *RESTAPITool) prepareRequest(args map[string]any) (*preparedRequest, err
 		}
 		switch p.location {
 		case "path":
-			pathParams[p.originalName] = paramString(v)
+			s, empty := paramStringForPath(v)
+			if !empty {
+				pathParams[p.originalName] = s
+			}
 		case "query":
 			if v == nil {
 				continue
@@ -434,6 +437,25 @@ func declaredProps(schema map[string]any) map[string]bool {
 	return declared
 }
 
+// paramStringForPath serializes a path parameter value with [paramString] and
+// reports whether it is empty: nil, or a value that serializes to only
+// whitespace. An empty value is left out of the path parameters, so that
+// buildURL rejects it as a missing required parameter instead of sending
+// /pets/None or /pets/ with the request's credentials, as adk-python does
+// (rest_api_tool.py, _prepare_request_params). Whitespace only decides
+// emptiness; a non-empty value is returned untrimmed, since " 7 " and "7"
+// name different resources.
+func paramStringForPath(v any) (s string, empty bool) {
+	if v == nil {
+		return "", true
+	}
+	s = paramString(v)
+	if strings.TrimSpace(s) == "" {
+		return "", true
+	}
+	return s, false
+}
+
 // paramString serializes a path, header, cookie or query value for the wire. It
 // is adk-python's _to_param_string: a boolean is its JSON spelling, a list or
 // object is comma-joined (dropping nil entries), and anything else is its
@@ -441,7 +463,9 @@ func declaredProps(schema map[string]any) map[string]bool {
 func paramString(v any) string {
 	switch v := v.(type) {
 	case nil:
-		return "None" // Python str(None); reached only for a nil path value.
+		// Python str(None). Path, query, header and cookie values skip nil
+		// before they get here, so only a nil form field reaches it.
+		return "None"
 	case bool:
 		if v {
 			return "true"

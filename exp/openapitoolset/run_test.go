@@ -128,6 +128,34 @@ func TestRunDotSegmentPathParamFailsClosed(t *testing.T) {
 	}
 }
 
+func TestRunEmptyPathParamFailsClosed(t *testing.T) {
+	var called bool
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	t.Cleanup(srv.Close)
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: http.DefaultClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/pets/{petId}", Method: "delete"},
+		Operation: map[string]any{
+			"operationId": "test_op",
+			"parameters":  []any{map[string]any{"name": "petId", "in": "path", "required": true, "schema": map[string]any{"type": "string"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []any{nil, "", "  "} {
+		called = false
+		res := runTool(t, tool, map[string]any{"pet_id": value})
+		if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, `Missing required path parameter "pet_id"`) {
+			t.Errorf("%#v: error = %q, want the missing path parameter error", value, errMsg)
+		}
+		if called {
+			t.Errorf("%#v: an empty path parameter must not issue an HTTP request", value)
+		}
+	}
+}
+
 func TestRunTimeout(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(200 * time.Millisecond)

@@ -425,6 +425,61 @@ func TestPrepareRequestMissingRequiredPathParam(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestEmptyPathParamIsMissing(t *testing.T) {
+	tool := testTool(
+		Endpoint{BaseURL: "https://example.com", Path: "/pets/{petId}", Method: "get"},
+		[]*apiParameter{{originalName: "petId", pyName: "pet_id", location: "path", required: true}}, nil)
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"nil", nil},
+		{"empty string", ""},
+		{"spaces", "  "},
+		{"tab and newline", "\t\n"},
+		{"empty array", []any{}},
+		{"array of nil", []any{nil}},
+		{"empty object", map[string]any{}},
+		{"object of nil", map[string]any{"a": nil}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tool.prepareRequest(map[string]any{"pet_id": tc.value})
+			var invalid *inputValidationError
+			if !errors.As(err, &invalid) {
+				t.Fatalf("error = %v, want inputValidationError", err)
+			}
+			if got := invalid.Error(); !strings.Contains(got, "Missing required path parameter") || !strings.Contains(got, "pet_id") {
+				t.Errorf("error = %q, want the missing path parameter error naming pet_id", got)
+			}
+		})
+	}
+}
+
+func TestPrepareRequestPathParamKeepsSurroundingSpaces(t *testing.T) {
+	tool := testTool(
+		Endpoint{BaseURL: "https://example.com", Path: "/pets/{petId}", Method: "get"},
+		[]*apiParameter{{originalName: "petId", pyName: "pet_id", location: "path", required: true}}, nil)
+	tests := []struct {
+		value any
+		want  string
+	}{
+		{" 7 ", "https://example.com/pets/%207%20"},
+		{"a b", "https://example.com/pets/a%20b"},
+		{0.0, "https://example.com/pets/0"},
+		{false, "https://example.com/pets/false"},
+	}
+	for _, tc := range tests {
+		req, err := tool.prepareRequest(map[string]any{"pet_id": tc.value})
+		if err != nil {
+			t.Fatalf("%#v: %v", tc.value, err)
+		}
+		if req.url != tc.want {
+			t.Errorf("%#v: url = %q, want %q", tc.value, req.url, tc.want)
+		}
+	}
+}
+
 func TestPrepareRequestRequiredParamDefault(t *testing.T) {
 	tool := testTool(
 		Endpoint{BaseURL: "https://example.com", Path: "/users/{userId}/messages", Method: "get"},
