@@ -84,3 +84,83 @@ func TestInMemoryGet_NumRecentEventsAllocatesOnlyReturnedEvents(t *testing.T) {
 		}
 	}
 }
+
+// TestInMemoryService_CreateStateScopes checks that Create splits app:, user:,
+// and session-local state the same way AppendEvent does: only non-prefixed,
+// non-temp keys are stored on the session, and temp: keys are dropped.
+func TestInMemoryService_CreateStateScopes(t *testing.T) {
+	ctx := t.Context()
+	svc := InMemoryService()
+	s := svc.(*inMemoryService)
+
+	resp, err := s.Create(ctx, &CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s",
+		State: map[string]any{
+			"temp:t": "tmp",
+			"app:a":  "app-value",
+			"user:u": "user-value",
+			"local":  "session-value",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	wantMerged := map[string]any{
+		"app:a":  "app-value",
+		"user:u": "user-value",
+		"local":  "session-value",
+	}
+	collect := func(st State) map[string]any {
+		got := make(map[string]any)
+		for k, v := range st.All() {
+			got[k] = v
+		}
+		return got
+	}
+	checkMerged := func(name string, st State) {
+		t.Helper()
+		got := collect(st)
+		if len(got) != len(wantMerged) {
+			t.Errorf("%s state = %v, want %v", name, got, wantMerged)
+			return
+		}
+		for k, want := range wantMerged {
+			if got[k] != want {
+				t.Errorf("%s state[%q] = %v, want %v", name, k, got[k], want)
+			}
+		}
+	}
+	checkMerged("Create", resp.Session.State())
+
+	got, err := s.Get(ctx, &GetRequest{AppName: "app", UserID: "user", SessionID: "s"})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	checkMerged("Get", got.Session.State())
+
+	list, err := s.List(ctx, &ListRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(list.Sessions) != 1 {
+		t.Fatalf("List() returned %d sessions, want 1", len(list.Sessions))
+	}
+	checkMerged("List", list.Sessions[0].State())
+
+	stored, ok := s.sessions.Get(id{appName: "app", userID: "user", sessionID: "s"}.Encode())
+	if !ok {
+		t.Fatal("session not stored")
+	}
+	if len(stored.state) != 1 || stored.state["local"] != "session-value" {
+		t.Errorf("stored session state = %v, want only local session key", stored.state)
+	}
+	if got := s.appState["app"]["a"]; got != "app-value" {
+		t.Errorf("stored app state[\"a\"] = %v, want %q", got, "app-value")
+	}
+	if got := s.userState["app"]["user"]["u"]; got != "user-value" {
+		t.Errorf("stored user state[\"u\"] = %v, want %q", got, "user-value")
+	}
+}
