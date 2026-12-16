@@ -22,12 +22,16 @@ import (
 	"iter"
 	"log"
 	"net/http"
+	"strings"
 
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
@@ -73,6 +77,12 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}
+	// The Python Agent Engine template substitutes "default-user-id" when
+	// request_json names no user. This handler never did and rejects it
+	// instead, so that no request runs without naming its user.
+	if err := requireUserID(runReq.UserID); err != nil {
+		return err
+	}
 	if err := s.ensureBackendSession(ctx, runReq, requestedSessionID); err != nil {
 		err = fmt.Errorf("s.ensureBackendSession() failed: %w", err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
@@ -92,7 +102,6 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 	// from this moment on we must not return error. Instead, it should be handled by using helper.EmitJSONError
 
 	for event, err := range events {
-		log.Printf("Processing event: %+v err: %+v\n", event, err) //nolint:forbidigo // pre-slog call site
 		if err != nil {
 			// A compaction failure is bookkeeping, not the turn. The events are
 			// already persisted and the agent has already answered, so emitting
@@ -115,15 +124,16 @@ func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw
 		if event == nil {
 			continue
 		}
-		if event.LLMResponse.Content == nil {
-			continue
-		}
 
 		err = helper.EmitJSON(rw, models.StreamingAgentRunWithEventsResponse{
-			Events:    []*session.Event{event},
+			Events:    []*session.Event{helper.EventForStream(event)},
 			SessionID: runReq.SessionID,
 		})
 		if err != nil {
+			if errors.Is(err, helper.ErrEventEncoding) {
+				// An error frame would end iteration in Agent Engine clients.
+				continue
+			}
 			e := fmt.Errorf("helper.EmitJSON() failed: %w", err)
 			log.Print(e.Error()) //nolint:forbidigo // pre-slog call site
 			e = helper.EmitJSONError(rw, e)
@@ -158,7 +168,9 @@ func decodeStreamingAgentRunWithEventsRequest(req *models.StreamingAgentRunWithE
 // VertexAISessionService cannot use that resource name as a caller-provided
 // backend session ID. This method treats the incoming session_id as either a
 // backend ADK session ID returned by a previous response, or an external
-// first-turn resource that needs a newly-created backend session.
+// first-turn resource that needs a newly-created backend session. A failure to
+// look up any other ID is returned, unless it reports the session as missing
+// (session.ErrNotFound) or the ID as invalid (INVALID_ARGUMENT).
 func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Context, req *models.StreamingAgentRunWithEventsRunRequest, requestedSessionID string) error {
 	if requestedSessionID == "" {
 		return nil
@@ -170,14 +182,24 @@ func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Co
 		return fmt.Errorf("session service is required for backend session handling")
 	}
 
+	// The runner reads the events when the run starts, so this read skips them.
 	getResp, err := s.config.SessionService.Get(ctx, &session.GetRequest{
-		AppName:   s.agentEngineID,
-		UserID:    req.UserID,
-		SessionID: requestedSessionID,
+		AppName:       s.agentEngineID,
+		UserID:        req.UserID,
+		SessionID:     requestedSessionID,
+		ExcludeEvents: true,
 	})
 	if err == nil && getResp.Session != nil {
 		req.SessionID = getResp.Session.ID()
 		return nil
+	}
+	// Creating a session after any other failure would leave the caller's history
+	// behind without telling them. Vertex AI answers a malformed session name with
+	// INVALID_ARGUMENT. A resource name gets a new session on any failure: a
+	// backend may reject it locally, and it names no backend session whose history
+	// could be lost.
+	if err != nil && !errors.Is(err, session.ErrNotFound) && status.Code(err) != codes.InvalidArgument && !strings.HasPrefix(requestedSessionID, "projects/") {
+		return fmt.Errorf("sessionService.Get() failed: %w", err)
 	}
 
 	createResp, err := s.config.SessionService.Create(ctx, &session.CreateRequest{
@@ -258,6 +280,7 @@ func (s *streamingAgentRunWithEventsHandler) run(ctx context.Context, req *model
 	// The path mirrors Python AdkApp.streaming_agent_run_with_events,
 	// which does not force SSE mode. Sending both partial and final events here
 	// causes Gemini Enterprise to render duplicate answer text.
+	message = fileuriinternal.CheckContent(ctx, message, config.FileURIPolicy.CheckPart)
 	return r.Run(ctx, req.UserID, req.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeNone,
 	}), nil

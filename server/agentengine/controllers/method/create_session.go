@@ -84,6 +84,9 @@ func (c *createSessionHandler) Handle(ctx context.Context, rw http.ResponseWrite
 	if err != nil {
 		return fmt.Errorf("json.Unmarshal() failed: %w", err)
 	}
+	if err := requireUserID(req.Input.UserID); err != nil {
+		return err
+	}
 
 	ssReq := &session.CreateRequest{
 		AppName: c.agentEngineID,

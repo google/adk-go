@@ -63,6 +63,14 @@ var ErrNothingToResume = errors.New("workflow: no waiting node matched the suppl
 //     scheduled again with the response delivered via
 //     ctx.ResumedInput. Successful completion clears the consumed
 //     responses; reconstructed history retains the completed result.
+//     The completion is recorded in history, so a later visit of the
+//     node (via loop-back routing) does not get the responses again,
+//     and a repeated answer to them yields ErrNothingToResume, unless
+//     the node has since raised the same interrupt ID again. Then the
+//     answer counts for the new pause. The record is written only if
+//     the caller reads the run's events past the node's completion.
+//     Until the node completes, a rerun after a further pause or a
+//     failure still gets the responses.
 //     - A handoff node is set to NodeCompleted and its response is
 //     routed to its successors without re-running the asker; a
 //     duplicate Resume then matches no waiting node and yields
@@ -95,13 +103,7 @@ func (w *Workflow) Resume(
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
 		s.state = state
-		defer func() {
-			s.cancelAll()
-			if len(s.runsByName) > 0 {
-				s.run(nil, true)
-			}
-			s.wg.Wait()
-		}()
+		defer s.cleanup()
 
 		// Resume runs in two passes so that when one call
 		// satisfies several askers feeding a JoinNode, the
@@ -221,6 +223,9 @@ func (w *Workflow) Resume(
 		// Pass 2: walk successors of the deferred handoffs.
 		// All matched askers are now NodeCompleted, so any
 		// downstream JoinNode sees a settled predecessor set.
+		// Schedule each ready join once, while delivering each
+		// handoff separately to ordinary successors.
+		scheduledJoins := map[*JoinNode]bool{}
 		for _, h := range deferredHandoffs {
 			// findSuccessors is called with event=nil, so
 			// successors reached only via a concrete Route
@@ -241,6 +246,12 @@ func (w *Workflow) Resume(
 				// work (a duplicate resume). Keeps Resume idempotent.
 				if state.completed[succ.node.Name()] {
 					continue
+				}
+				if join, ok := succ.node.(*JoinNode); ok {
+					if scheduledJoins[join] {
+						continue
+					}
+					scheduledJoins[join] = true
 				}
 				s.scheduleNode(succ.node, succ.input, succ.triggeredBy, succ.branch)
 				scheduled++

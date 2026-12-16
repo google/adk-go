@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 )
@@ -127,6 +128,30 @@ func (m *apigeeModel) Name() string {
 	return m.name
 }
 
+func (m *apigeeModel) Capabilities() model.Capabilities {
+	if m == nil {
+		return model.Capabilities{}
+	}
+	return model.Capabilities{
+		AcceptsOutputSchemaAndTools: !googlellm.IsGeminiModel(m.name),
+	}
+}
+
+// GetGoogleLLMVariant returns the backend the proxy serves, the Gemini API or
+// Vertex AI. The flow reads it to shape the request for that backend, for
+// example to drop display names, which the Gemini API rejects.
+func (m *apigeeModel) GetGoogleLLMVariant() genai.Backend {
+	if m == nil {
+		return genai.BackendUnspecified
+	}
+	return googlellm.GetGoogleLLMVariant(m.delegate)
+}
+
+var (
+	_ model.LLM           = (*apigeeModel)(nil)
+	_ googlellm.GoogleLLM = (*apigeeModel)(nil)
+)
+
 // GenerateContent calls the underlying model.
 func (m *apigeeModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	// The flow sets req.Model to Name(), the full "apigee/..." string, and the
@@ -181,10 +206,10 @@ func parseModelName(modelName string) (*modelInfo, error) {
 }
 
 func resolveProxyURL(proxyURL string) string {
-	if proxyURL != "" {
-		return proxyURL
+	if v := strings.TrimSpace(proxyURL); v != "" {
+		return v
 	}
-	return os.Getenv(apigeeProxyURLEnvVar)
+	return strings.TrimSpace(os.Getenv(apigeeProxyURLEnvVar))
 }
 
 func generateHTTPOptions(proxyURL, apiVersion string, customHeaders http.Header) *genai.HTTPOptions {
@@ -220,8 +245,8 @@ func generateClientConfig(isVertexAI bool, backendType genai.Backend, httpOption
 		Backend:     backendType,
 	}
 
-	project := os.Getenv(projectEnvVar)
-	location := os.Getenv(locationEnvVar)
+	project := strings.TrimSpace(os.Getenv(projectEnvVar))
+	location := strings.TrimSpace(os.Getenv(locationEnvVar))
 	if isVertexAI {
 		if project == "" {
 			return nil, fmt.Errorf("%s environment variable must be set", projectEnvVar)

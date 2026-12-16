@@ -20,25 +20,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/gorilla/mux"
+	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/authz"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
+	"google.golang.org/adk/v2/workflow"
 )
 
 // TODO: Confirm error handling and target semantic for REST API.
 
 // SessionsAPIController is the controller for the Sessions API.
 type SessionsAPIController struct {
-	service    session.Service
-	authorizer authz.Authorizer
+	service       session.Service
+	authorizer    authz.Authorizer
+	fileURIPolicy *fileuri.Policy
 }
 
 // NewSessionsAPIController creates a new SessionsAPIController.
@@ -51,7 +60,19 @@ func (c *SessionsAPIController) WithAuthorizer(authorizer authz.Authorizer) {
 	c.authorizer = authorizer
 }
 
+// WithFileURIPolicy sets the policy that decides which file URIs in the events
+// of a new session are stored, and so reach the model on a later run. A denied
+// file part is stored as a text placeholder. A nil policy, the default, denies
+// every file URI, unless the ADK_ALLOW_ALL_FILE_URIS environment variable is
+// "1" or "true". See [fileuri.Policy].
+func (c *SessionsAPIController) WithFileURIPolicy(policy *fileuri.Policy) {
+	c.fileURIPolicy = policy
+}
+
 // CreateSessionHandler is an HTTP handler for the create session API.
+//
+// The request's state seeds the new session's own state. "app:" and "user:"
+// keys in it are ignored: they would write state that other sessions read.
 func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req *http.Request) {
 	params := mux.Vars(req)
 	sessionID, err := models.SessionIDFromHTTPParameters(params)
@@ -75,6 +96,20 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 			return
 		}
 	}
+	// Null parts are dropped rather than rejected; see decodeRequestBody.
+	for _, event := range createSessionRequest.Events {
+		if event.Content != nil {
+			event.Content.Parts = slices.DeleteFunc(event.Content.Parts, func(p *genai.Part) bool {
+				return p == nil
+			})
+		}
+	}
+	// Validate before anything is created, so a rejected request leaves no
+	// session behind.
+	if err := validateSessionInitializationEvents(createSessionRequest.Events); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 	// Convert every event before creating anything, so an event the request
 	// cannot carry is a 400 with no session left behind, rather than a 500
 	// after the session is already stored.
@@ -87,6 +122,25 @@ func (c *SessionsAPIController) CreateSessionHandler(rw http.ResponseWriter, req
 		}
 		events = append(events, sessionEvent)
 	}
+	// After validation, so a denied file part replaced by placeholder text
+	// cannot hide anything else the part carried from it, and after
+	// conversion, so a request refused by either never reaches the policy.
+	for _, event := range events {
+		event.Content = fileuriinternal.CheckContent(req.Context(), event.Content, c.fileURIPolicy.CheckPart)
+	}
+	// A client may seed the new session's own state, but not state that
+	// other sessions read. See isSharedStateKey.
+	//
+	// Such keys are dropped rather than refused, as UpdateSessionHandler
+	// refuses them, because the web UI imports a session by posting an
+	// exported session's whole state, and a read merges app- and user-scoped
+	// state into it. A create has no stored session to tell that echo from a
+	// write, and dropping the keys leaves the shared state as stored, which
+	// the new session reads anyway. adk-python writes these keys as sent;
+	// adk-js refuses them with 400, which breaks that import.
+	maps.DeleteFunc(createSessionRequest.State, func(key string, _ any) bool {
+		return isSharedStateKey(key)
+	})
 	respSession, err := c.createSession(req.Context(), sessionID, createSessionRequest.State, events)
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -106,12 +160,106 @@ func (c *SessionsAPIController) createSession(ctx context.Context, sessionID mod
 		return models.Session{}, err
 	}
 	for _, event := range events {
+		// An event sent without a timestamp arrives with the zero time. Stored
+		// as it is, it moves the session's last update back to year 1, so the
+		// session reports lastUpdateTime -62135596800 and sorts as the oldest
+		// in the list, and session/database reads it back ahead of any event
+		// that has a timestamp. adk-python's Event defaults the timestamp to
+		// the current time, and the runner stamps the events it stores the
+		// same way, so stamp the time the event is stored.
+		if event.Timestamp.IsZero() {
+			event.Timestamp = platform.Now(ctx)
+		}
 		err = c.service.AppendEvent(ctx, session.Session, event)
 		if err != nil {
 			return models.Session{}, err
 		}
 	}
 	return models.FromSession(session.Session)
+}
+
+// adkProtocolFunctionNames are the function calls ADK generates itself to drive
+// human-in-the-loop flows, as opposed to calls to a tool.
+var adkProtocolFunctionNames = []string{
+	toolconfirmation.FunctionCallName,
+	toolauth.RequestCredentialFunctionCallName,
+	workflow.WorkflowInputFunctionCallName,
+}
+
+// validateSessionInitializationEvents rejects events submitted with a new
+// session that claim to be ADK-generated: ones carrying event actions,
+// long-running tool IDs, workflow routes, an input request, or a call to or
+// response from one of [adkProtocolFunctionNames].
+//
+// Those fields are runtime output. Accepting them from a client would let it
+// write app- and user-scoped state through Actions.StateDelta, which other
+// sessions and users read, or plant the calls ADK reserves for its own
+// confirmation, credential and input requests. Ordinary messages, tool calls
+// and tool responses are allowed, so a conversation that used tools can still
+// be restored.
+//
+// This mirrors adk-python's _validate_session_initialization_events. Routes
+// and RequestedInput have no counterpart there because Python carries them
+// elsewhere — the route in EventActions, the input request in the
+// adk_request_input call — where its check already rejects them. Go keeps
+// them on the event, so they are checked explicitly.
+func validateSessionInitializationEvents(events []models.Event) error {
+	for i, event := range events {
+		var disallowed string
+		switch {
+		case len(event.LongRunningToolIDs) > 0:
+			disallowed = "long-running tool IDs"
+		case hasEventActions(event.Actions):
+			disallowed = "event actions"
+		case len(event.Routes) > 0:
+			disallowed = "workflow routes"
+		case event.RequestedInput != nil:
+			disallowed = "an input request"
+		case callsADKProtocolFunction(event.Content):
+			disallowed = "ADK protocol function calls"
+		default:
+			continue
+		}
+		return fmt.Errorf("session initialization event %d cannot include %s", i, disallowed)
+	}
+	return nil
+}
+
+// hasEventActions reports whether any field of actions is set. It checks every
+// field by reflection rather than by name, so a field added to
+// [models.EventActions] is covered without changing this function. An empty
+// map counts as unset: every event the runtime writes reads back with
+// "stateDelta": {} and "artifactDelta": {}.
+func hasEventActions(actions models.EventActions) bool {
+	for _, field := range reflect.ValueOf(actions).Fields() {
+		switch field.Kind() {
+		case reflect.Map, reflect.Slice:
+			if field.Len() > 0 {
+				return true
+			}
+		default:
+			if !field.IsZero() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// callsADKProtocolFunction reports whether content holds a function call or
+// function response named in [adkProtocolFunctionNames].
+func callsADKProtocolFunction(content *genai.Content) bool {
+	for _, call := range utils.FunctionCalls(content) {
+		if slices.Contains(adkProtocolFunctionNames, call.Name) {
+			return true
+		}
+	}
+	for _, response := range utils.FunctionResponses(content) {
+		if slices.Contains(adkProtocolFunctionNames, response.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteSessionHandler handles deleting a specific session.
@@ -239,7 +387,7 @@ func (c *SessionsAPIController) UpdateSessionHandler(rw http.ResponseWriter, req
 	// What the client echoes back is not a write, so drop that first. See
 	// dropEchoedKeys.
 	stateDelta := dropEchoedKeys(updateRequest.StateDelta, storedSession.Session.State())
-	if scoped := scopedStateKeys(stateDelta); len(scoped) > 0 {
+	if scoped := keysMatching(stateDelta, isScopedStateKey); len(scoped) > 0 {
 		http.Error(rw, fmt.Sprintf(
 			"stateDelta may only contain session-scoped keys; remove %v (the %q, %q and %q prefixes write outside this session)",
 			scoped, session.KeyPrefixApp, session.KeyPrefixUser, session.KeyPrefixTemp),
@@ -323,43 +471,52 @@ func (c *SessionsAPIController) ListSessionsHandler(rw http.ResponseWriter, req 
 	EncodeJSONResponse(sessions, http.StatusOK, rw)
 }
 
-// scopedStateKeys returns the keys of delta that are not session-scoped, in a
-// stable order. See [SessionsAPIController.UpdateSessionHandler].
-func scopedStateKeys(delta map[string]any) []string {
-	var scoped []string
+// keysMatching returns the keys of delta for which match reports true, in a
+// stable order.
+func keysMatching(delta map[string]any, match func(key string) bool) []string {
+	var keys []string
 	for key := range delta {
-		if isScopedStateKey(key) {
-			scoped = append(scoped, key)
+		if match(key) {
+			keys = append(keys, key)
 		}
 	}
-	slices.Sort(scoped)
-	return scoped
+	slices.Sort(keys)
+	return keys
+}
+
+// isSharedStateKey reports whether key writes state that other sessions read:
+// "app:" into state shared by every user of the app, "user:" into state shared
+// by every session that user owns.
+func isSharedStateKey(key string) bool {
+	return strings.HasPrefix(key, session.KeyPrefixApp) ||
+		strings.HasPrefix(key, session.KeyPrefixUser)
 }
 
 // isScopedStateKey reports whether key writes outside the session that names
-// it: "app:" into state shared by every user of the app, "user:" into state
-// shared by every session that user owns, "temp:" into per-invocation state.
+// it: into shared state (see isSharedStateKey), or "temp:" into per-invocation
+// state.
 func isScopedStateKey(key string) bool {
-	return strings.HasPrefix(key, session.KeyPrefixApp) ||
-		strings.HasPrefix(key, session.KeyPrefixUser) ||
-		strings.HasPrefix(key, session.KeyPrefixTemp)
+	return isSharedStateKey(key) || strings.HasPrefix(key, session.KeyPrefixTemp)
 }
 
 // dropEchoedKeys returns delta without the keys a client sent back as a read
 // returned them: scoped keys, and keys whose value a read returns with
 // credential secrets stripped.
 //
-// The web UI's session list renames a session by posting back the whole state
-// map it read, with one metadata key changed. A read merges app- and
-// user-scoped state in and strips credential secrets, so that payload carries
-// scoped keys the user never touched and credentials without their secrets.
-// Refusing the scoped keys breaks rename for every agent that uses scoped
-// state, and writing the redacted credentials back overwrites the stored
-// secrets.
+// The web UI posts back the whole state map it read, with one key changed: its
+// session list does so to rename a session through UpdateSessionHandler, and
+// its "Update state" dialog as the next run's state delta. A read merges app-
+// and user-scoped state in and strips credential secrets, so that payload
+// carries scoped keys the user never touched and credentials without their
+// secrets. Refusing the scoped keys breaks both for every agent that uses
+// scoped state, and writing the redacted credentials back overwrites the
+// stored secrets.
 //
 // Dropping such a key leaves the session as it stands. A scoped key carrying a
-// different value is still a write outside this session, and is still
-// refused. Every other key is written as submitted, changed or not.
+// different value is still a write outside this session, and the caller
+// decides what to do with it. Every other key is written as submitted, changed
+// or not. A nil stored state, as for a session that does not exist yet, drops
+// nothing.
 func dropEchoedKeys(delta map[string]any, stored session.ReadonlyState) map[string]any {
 	read := models.RedactedState(stored)
 	kept := make(map[string]any, len(delta))

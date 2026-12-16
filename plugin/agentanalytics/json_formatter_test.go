@@ -42,6 +42,7 @@ import (
 )
 
 func TestFormatContentParts(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name      string
 		content   *genai.Content
@@ -187,13 +188,13 @@ func TestFormatContentParts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := FormatContentParts(tt.content, tt.maxLength)
+			got, _ := formatContentParts(tt.content, tt.maxLength, true)
 			if len(got) != len(tt.want) {
-				t.Fatalf("FormatContentParts() len = %v, want %v", len(got), len(tt.want))
+				t.Fatalf("formatContentParts() len = %v, want %v", len(got), len(tt.want))
 			}
 			for i := range got {
 				if !reflect.DeepEqual(got[i], tt.want[i]) {
-					t.Errorf("FormatContentParts() got[%d] = %v, want %v", i, got[i], tt.want[i])
+					t.Errorf("formatContentParts() got[%d] = %v, want %v", i, got[i], tt.want[i])
 				}
 			}
 		})
@@ -214,6 +215,7 @@ type nestedStruct struct {
 }
 
 func TestSmartTruncate(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name      string
 		obj       any
@@ -307,12 +309,12 @@ func TestSmartTruncate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotBytes, truncated, err := SmartTruncate(tt.obj, tt.maxLength)
+			gotBytes, truncated, err := smartTruncate(tt.obj, tt.maxLength, true)
 			if err != nil {
-				t.Fatalf("SmartTruncate() error = %v", err)
+				t.Fatalf("smartTruncate() error = %v", err)
 			}
 			if truncated != tt.wantTrunc {
-				t.Errorf("SmartTruncate() truncated = %v, want %v", truncated, tt.wantTrunc)
+				t.Errorf("smartTruncate() truncated = %v, want %v", truncated, tt.wantTrunc)
 			}
 
 			// We use json.Unmarshal to canonicalize the JSON before comparison because map key order is non-deterministic
@@ -327,7 +329,7 @@ func TestSmartTruncate(t *testing.T) {
 				}
 
 				if gotObj == nil || wantObj == nil || !reflect.DeepEqual(gotObj, wantObj) {
-					t.Errorf("SmartTruncate() = %s, want %s", string(gotBytes), tt.wantStr)
+					t.Errorf("smartTruncate() = %s, want %s", string(gotBytes), tt.wantStr)
 				}
 			}
 		})
@@ -366,6 +368,7 @@ func nested(depth int) any {
 }
 
 func TestSmartTruncate_Guards(t *testing.T) {
+	runInParallel(t)
 	cyclicMap := map[string]any{"a": 1}
 	cyclicMap["self"] = cyclicMap
 	cyclicSlice := make([]any, 1)
@@ -399,21 +402,22 @@ func TestSmartTruncate_Guards(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, truncated, err := SmartTruncate(tt.obj, 100)
+			got, truncated, err := smartTruncate(tt.obj, 100, true)
 			if err != nil {
-				t.Fatalf("SmartTruncate() error: %v", err)
+				t.Fatalf("smartTruncate() error: %v", err)
 			}
 			if string(got) != tt.want {
-				t.Errorf("SmartTruncate() = %s, want %s", got, tt.want)
+				t.Errorf("smartTruncate() = %s, want %s", got, tt.want)
 			}
 			if truncated != tt.wantTrunc {
-				t.Errorf("SmartTruncate() truncated = %v, want %v", truncated, tt.wantTrunc)
+				t.Errorf("smartTruncate() truncated = %v, want %v", truncated, tt.wantTrunc)
 			}
 		})
 	}
 }
 
 func TestSmartTruncate_DepthLimit(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name     string
 		depth    int
@@ -424,24 +428,25 @@ func TestSmartTruncate_DepthLimit(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, truncated, err := SmartTruncate(nested(tt.depth), 100)
+			got, truncated, err := smartTruncate(nested(tt.depth), 100, true)
 			if err != nil {
-				t.Fatalf("SmartTruncate() error: %v", err)
+				t.Fatalf("smartTruncate() error: %v", err)
 			}
 			if hasLeaf := bytes.Contains(got, []byte(`"leaf"`)); hasLeaf != tt.wantLeaf {
-				t.Errorf("SmartTruncate() kept the leaf = %v, want %v", hasLeaf, tt.wantLeaf)
+				t.Errorf("smartTruncate() kept the leaf = %v, want %v", hasLeaf, tt.wantLeaf)
 			}
 			if hasMarker := bytes.Contains(got, []byte(maxDepthPlaceholder)); hasMarker == tt.wantLeaf {
-				t.Errorf("SmartTruncate() wrote %s = %v, want %v", maxDepthPlaceholder, hasMarker, !tt.wantLeaf)
+				t.Errorf("smartTruncate() wrote %s = %v, want %v", maxDepthPlaceholder, hasMarker, !tt.wantLeaf)
 			}
 			if truncated == tt.wantLeaf {
-				t.Errorf("SmartTruncate() truncated = %v, want %v", truncated, !tt.wantLeaf)
+				t.Errorf("smartTruncate() truncated = %v, want %v", truncated, !tt.wantLeaf)
 			}
 		})
 	}
 }
 
 func TestSmartTruncate_RedactsSensitiveKeys(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name     string
 		obj      any
@@ -592,6 +597,7 @@ func TestSmartTruncate_RedactsSensitiveKeys(t *testing.T) {
 }
 
 func TestRedactJSONText_FailClosed(t *testing.T) {
+	runInParallel(t)
 	deepJSON := `{"api_key":"secret"}`
 	for range maxSanitizeDepth + 2 {
 		deepJSON = `{"nested":` + deepJSON + `}`
@@ -639,34 +645,35 @@ func TestRedactJSONText_FailClosed(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, truncated, err := SmartTruncate(tt.obj, 200)
+			got, truncated, err := smartTruncate(tt.obj, 200, true)
 			if err != nil {
-				t.Fatalf("SmartTruncate() error: %v", err)
+				t.Fatalf("smartTruncate() error: %v", err)
 			}
 			if string(got) != tt.want {
-				t.Errorf("SmartTruncate() = %s, want %s", got, tt.want)
+				t.Errorf("smartTruncate() = %s, want %s", got, tt.want)
 			}
 			if !truncated {
-				t.Error("SmartTruncate() truncated = false, want true when failing closed")
+				t.Error("smartTruncate() truncated = false, want true when failing closed")
 			}
 		})
 	}
 
 	t.Run("deeply nested JSON string fails closed", func(t *testing.T) {
-		got, truncated, err := SmartTruncate(map[string]any{"payload": deepJSON}, 10000)
+		got, truncated, err := smartTruncate(map[string]any{"payload": deepJSON}, 10000, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate() error: %v", err)
+			t.Fatalf("smartTruncate() error: %v", err)
 		}
 		if bytes.Contains(got, []byte("secret")) {
-			t.Errorf("SmartTruncate() leaked secret in deep JSON: %s", got)
+			t.Errorf("smartTruncate() leaked secret in deep JSON: %s", got)
 		}
 		if !truncated {
-			t.Error("SmartTruncate() truncated = false, want true for deep JSON")
+			t.Error("smartTruncate() truncated = false, want true for deep JSON")
 		}
 	})
 }
 
 func TestWalkStruct_OmitEmptyShadowsEmbeddedField(t *testing.T) {
+	runInParallel(t)
 	type Embedded struct {
 		X string `json:"x"`
 		Y string `json:"y"`
@@ -676,23 +683,24 @@ func TestWalkStruct_OmitEmptyShadowsEmbeddedField(t *testing.T) {
 		X string `json:"x,omitempty"`
 	}
 	v := Outer{Embedded: Embedded{X: "inner-x", Y: "inner-y"}, X: ""}
-	got, truncated, err := SmartTruncate(v, 100)
+	got, truncated, err := smartTruncate(v, 100, true)
 	if err != nil {
-		t.Fatalf("SmartTruncate() error: %v", err)
+		t.Fatalf("smartTruncate() error: %v", err)
 	}
 	if truncated {
-		t.Error("SmartTruncate() truncated = true, want false")
+		t.Error("smartTruncate() truncated = true, want false")
 	}
 	wantBytes, err := json.Marshal(v)
 	if err != nil {
 		t.Fatalf("json.Marshal() error: %v", err)
 	}
 	if string(got) != string(wantBytes) {
-		t.Errorf("SmartTruncate() = %s, want %s (matching encoding/json)", got, wantBytes)
+		t.Errorf("smartTruncate() = %s, want %s (matching encoding/json)", got, wantBytes)
 	}
 }
 
 func TestWalkStruct_PromotesEmbeddedPointerToUnexportedStruct(t *testing.T) {
+	runInParallel(t)
 	type promotedInner struct {
 		Name  string `json:"name"`
 		Token string `json:"token,omitempty"`
@@ -717,12 +725,12 @@ func TestWalkStruct_PromotesEmbeddedPointerToUnexportedStruct(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name+" matches encoding/json", func(t *testing.T) {
-			got, truncated, err := SmartTruncate(tt.v, 1000)
+			got, truncated, err := smartTruncate(tt.v, 1000, true)
 			if err != nil {
-				t.Fatalf("SmartTruncate() error: %v", err)
+				t.Fatalf("smartTruncate() error: %v", err)
 			}
 			if truncated {
-				t.Error("SmartTruncate() truncated = true, want false")
+				t.Error("smartTruncate() truncated = true, want false")
 			}
 			wantBytes, err := json.Marshal(tt.v)
 			if err != nil {
@@ -730,13 +738,13 @@ func TestWalkStruct_PromotesEmbeddedPointerToUnexportedStruct(t *testing.T) {
 			}
 			var gotV, wantV any
 			if err := json.Unmarshal(got, &gotV); err != nil {
-				t.Fatalf("SmartTruncate() output %s is not JSON: %v", got, err)
+				t.Fatalf("smartTruncate() output %s is not JSON: %v", got, err)
 			}
 			if err := json.Unmarshal(wantBytes, &wantV); err != nil {
 				t.Fatalf("json.Unmarshal(%s) error: %v", wantBytes, err)
 			}
 			if !reflect.DeepEqual(gotV, wantV) {
-				t.Errorf("SmartTruncate() = %s, want %s (matching encoding/json)", got, wantBytes)
+				t.Errorf("smartTruncate() = %s, want %s (matching encoding/json)", got, wantBytes)
 			}
 		})
 	}
@@ -746,25 +754,26 @@ func TestWalkStruct_PromotesEmbeddedPointerToUnexportedStruct(t *testing.T) {
 			promotedInner: &promotedInner{Name: "inner-name", Token: "r14-promoted-token-secret"},
 			Extra:         "outer-extra",
 		}
-		got, _, err := SmartTruncate(v, 1000)
+		got, _, err := smartTruncate(v, 1000, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate() error: %v", err)
+			t.Fatalf("smartTruncate() error: %v", err)
 		}
 		if bytes.Contains(got, []byte("r14-promoted-token-secret")) {
-			t.Errorf("SmartTruncate() leaked the promoted token: %s", got)
+			t.Errorf("smartTruncate() leaked the promoted token: %s", got)
 		}
 		var m map[string]any
 		if err := json.Unmarshal(got, &m); err != nil {
-			t.Fatalf("SmartTruncate() output %s is not a JSON object: %v", got, err)
+			t.Fatalf("smartTruncate() output %s is not a JSON object: %v", got, err)
 		}
 		want := map[string]any{"name": "inner-name", "token": redactedValue, "extra": "outer-extra"}
 		if !reflect.DeepEqual(m, want) {
-			t.Errorf("SmartTruncate() = %v, want %v", m, want)
+			t.Errorf("smartTruncate() = %v, want %v", m, want)
 		}
 	})
 }
 
 func TestSanitizeURI(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name        string
 		uri         string
@@ -883,6 +892,7 @@ func TestSanitizeURI(t *testing.T) {
 }
 
 func TestRedactErrorMessage(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name string
 		msg  string
@@ -2470,6 +2480,7 @@ func TestRedactErrorMessage(t *testing.T) {
 }
 
 func TestSanitizeRawText(t *testing.T) {
+	runInParallel(t)
 	t.Run("deeply quoted credential text remains unparseable blob", func(t *testing.T) {
 		payload := `{"\u0061pi_key": "secret_credential_value"`
 		for range 8 {
@@ -2569,9 +2580,9 @@ func TestSanitizeRawText(t *testing.T) {
 			"document": strings.Repeat("A", 100*1024),
 			"api_key":  "secret_key_val",
 		}
-		got, truncated, err := SmartTruncate(largeObj, 500*1024)
+		got, truncated, err := smartTruncate(largeObj, 500*1024, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate: %v", err)
+			t.Fatalf("smartTruncate: %v", err)
 		}
 		if truncated {
 			t.Errorf("expected truncated=false for large JSON under max limit")
@@ -2845,10 +2856,10 @@ func TestSanitizeRawText(t *testing.T) {
 			if got != tt.want || !lost {
 				t.Errorf("sanitizeRawText(%q) = (%q, %v), want (%q, true)", tt.raw, got, lost, tt.want)
 			}
-			truncJSON, truncated, err := SmartTruncate(tt.raw, 4096)
+			truncJSON, truncated, err := smartTruncate(tt.raw, 4096, true)
 			var trunc string
 			if err != nil || json.Unmarshal(truncJSON, &trunc) != nil || trunc != tt.want || !truncated {
-				t.Errorf("SmartTruncate(%q) = (%s, %v, %v), want (%q, true, nil)", tt.raw, truncJSON, truncated, err, tt.want)
+				t.Errorf("smartTruncate(%q) = (%s, %v, %v), want (%q, true, nil)", tt.raw, truncJSON, truncated, err, tt.want)
 			}
 		}
 		for _, depth := range []int{5, 9} {
@@ -2870,6 +2881,26 @@ func TestSanitizeRawText(t *testing.T) {
 		}
 		if got, want := scrubErrorText(`{"msg":"password=SECRET123"}`), `{"msg":"password=[REDACTED]}`; got != want {
 			t.Errorf("scrubErrorText unescaped JSON pair = %q, want %q", got, want)
+		}
+		// Scrubbing the text of the valid JSON value takes its closing quote
+		// with the redacted value. sanitizeRawText and smartTruncate return
+		// that malformed text, as main did. A second call reads it as any
+		// other malformed JSON text: sanitizeRawText keeps it as prose, and
+		// smartTruncate, which keeps none, fails it closed, as on main.
+		const scrubbedPair = `{"msg":"password=[REDACTED]}`
+		if got, lost := sanitizeRawText(`{"msg":"password=SECRET123"}`); got != scrubbedPair || !lost {
+			t.Errorf("sanitizeRawText(unescaped JSON pair) = (%q, %v), want (%q, true)", got, lost, scrubbedPair)
+		}
+		if got, lost := sanitizeRawText(scrubbedPair); got != scrubbedPair || lost {
+			t.Errorf("sanitizeRawText(%q) = (%q, %v), want unchanged and lost=false", scrubbedPair, got, lost)
+		}
+		wantPair := `"{\"msg\":\"password=[REDACTED]}"`
+		if raw, truncated, err := smartTruncate(`{"msg":"password=SECRET123"}`, 4096, true); err != nil || !truncated || string(raw) != wantPair {
+			t.Errorf("smartTruncate(unescaped JSON pair) = (%s, %v, %v), want (%s, true, nil)", raw, truncated, err, wantPair)
+		}
+		wantClosed := `"` + unparseableJSONPlaceholder + `"`
+		if raw, truncated, err := smartTruncate(scrubbedPair, 4096, true); err != nil || !truncated || string(raw) != wantClosed {
+			t.Errorf("smartTruncate(%q) = (%s, %v, %v), want (%s, true, nil)", scrubbedPair, raw, truncated, err, wantClosed)
 		}
 		for _, harmless := range []string{
 			`C:\new\file.txt`,
@@ -2903,8 +2934,11 @@ func TestSanitizeRawText(t *testing.T) {
 				t.Errorf("sanitizeRawText(%q) = (%q, %v), want (%q, false)", pair.raw, got, lost, pair.want)
 			}
 		}
-		if got, want := nestedPairEnd("token=abc rest", len("token=abc "), 0), len("token=abc "); got != want {
-			t.Errorf("nestedPairEnd fallback = %d, want %d", got, want)
+		if got := redactErrorMessage("token=abc rest"); got != "token=[REDACTED] rest" {
+			t.Errorf("redactErrorMessage(token=abc rest) = %q, want %q", got, "token=[REDACTED] rest")
+		}
+		if got, lost := sanitizeRawText("token=abc rest"); got != "token=[REDACTED] rest" || !lost {
+			t.Errorf("sanitizeRawText(token=abc rest) = (%q, %v), want (%q, true)", got, lost, "token=[REDACTED] rest")
 		}
 	})
 
@@ -2922,9 +2956,9 @@ func TestSanitizeRawText(t *testing.T) {
 			"unterminated fragment with escaped quotes": `"a" "` + strings.Repeat(`x\"`, 62) + filler,
 		}
 		for name, text := range samples {
-			start := time.Now()
-			got, lost := sanitizeRawText(text)
-			if d := time.Since(start); d > 3*time.Second {
+			var got string
+			var lost bool
+			if d := withinWallClock(3*time.Second, func() { got, lost = sanitizeRawText(text) }); d > 3*time.Second {
 				t.Errorf("%s: sanitizeRawText took %v for a 100 KB text", name, d)
 			}
 			if got != text || lost {
@@ -2945,9 +2979,9 @@ func TestSanitizeRawText(t *testing.T) {
 			"keys without spaces": "password=SECRET123-" + strings.Repeat("token:", 10_000) + " x",
 		}
 		for name, text := range samples {
-			start := time.Now()
-			got, lost := sanitizeRawText(text)
-			if d := time.Since(start); d > 3*time.Second {
+			var got string
+			var lost bool
+			if d := withinWallClock(3*time.Second, func() { got, lost = sanitizeRawText(text) }); d > 3*time.Second {
 				t.Errorf("%s: sanitizeRawText took %v for a %d-byte text", name, d, len(text))
 			}
 			if strings.Contains(got, "SECRET123") {
@@ -2971,16 +3005,16 @@ func TestSanitizeRawText(t *testing.T) {
 			"105KB quoted colons with Windows path":                     strings.Repeat(`see "design": user notes; `, 4_100) + `C:\\users\\alice`,
 		}
 		for name, text := range unchanged {
-			start := time.Now()
-			if got := redactErrorMessage(text); got != text {
-				t.Errorf("%s: redactErrorMessage redacted clean text (len=%d)", name, len(got))
-			}
-			if d := time.Since(start); d > 3*time.Second {
+			var red string
+			if d := withinWallClock(3*time.Second, func() { red = redactErrorMessage(text) }); d > 3*time.Second {
 				t.Errorf("%s: redactErrorMessage took %v for a %d-byte text", name, d, len(text))
 			}
-			start = time.Now()
-			got, lost := sanitizeRawText(text)
-			if d := time.Since(start); d > 3*time.Second {
+			if red != text {
+				t.Errorf("%s: redactErrorMessage redacted clean text (len=%d)", name, len(red))
+			}
+			var got string
+			var lost bool
+			if d := withinWallClock(3*time.Second, func() { got, lost = sanitizeRawText(text) }); d > 3*time.Second {
 				t.Errorf("%s: sanitizeRawText took %v for a %d-byte text", name, d, len(text))
 			}
 			if got != text || lost {
@@ -2989,9 +3023,9 @@ func TestSanitizeRawText(t *testing.T) {
 		}
 
 		withCred := strings.Repeat("design review notes; ", 2_500) + `retry\npassword=SECRET123`
-		start := time.Now()
-		got, lost := sanitizeRawText(withCred)
-		if d := time.Since(start); d > 3*time.Second {
+		var got string
+		var lost bool
+		if d := withinWallClock(3*time.Second, func() { got, lost = sanitizeRawText(withCred) }); d > 3*time.Second {
 			t.Errorf("escaped credential after 50KB prose: sanitizeRawText took %v", d)
 		}
 		if got != redactedSensitiveTextPlaceholder || !lost {
@@ -3034,7 +3068,7 @@ func TestSanitizeRawText(t *testing.T) {
 			name string
 			raw  string
 			// want is the result of sanitizeRawText, redactErrorMessage and
-			// SmartTruncate. scrubErrorText returns
+			// smartTruncate. scrubErrorText returns
 			// redactedSensitiveTextPlaceholder for every raw.
 			want string
 		}{
@@ -3069,10 +3103,10 @@ func TestSanitizeRawText(t *testing.T) {
 			if got := scrubErrorText(tt.raw); got != redactedSensitiveTextPlaceholder {
 				t.Errorf("%s: scrubErrorText = %.80q, want %q", tt.name, got, redactedSensitiveTextPlaceholder)
 			}
-			truncJSON, _, err := SmartTruncate(tt.raw, 1<<20)
+			truncJSON, _, err := smartTruncate(tt.raw, 1<<20, true)
 			var trunc string
 			if err != nil || json.Unmarshal(truncJSON, &trunc) != nil || trunc != tt.want {
-				t.Errorf("%s: SmartTruncate = (%.80s, %v), want %q", tt.name, truncJSON, err, tt.want)
+				t.Errorf("%s: smartTruncate = (%.80s, %v), want %q", tt.name, truncJSON, err, tt.want)
 			}
 		}
 	})
@@ -3131,9 +3165,8 @@ func TestSanitizeRawText(t *testing.T) {
 				{"redactErrorMessage", redactErrorMessage},
 				{"scrubErrorText", scrubErrorText},
 			} {
-				start := time.Now()
-				got := redact.fn(text)
-				if d := time.Since(start); d > 3*time.Second {
+				var got string
+				if d := withinWallClock(3*time.Second, func() { got = redact.fn(text) }); d > 3*time.Second {
 					t.Errorf("%s: %s took %v for a %d-byte text", tc.name, redact.name, d, len(text))
 				}
 				for _, k := range tc.kept {
@@ -3147,20 +3180,22 @@ func TestSanitizeRawText(t *testing.T) {
 }
 
 func TestSmartTruncate_NodeBudgetLimit(t *testing.T) {
+	t.Parallel()
 	t.Run("oversized slice stops at budget with single sentinel", func(t *testing.T) {
+		runInParallel(t)
 		items := make([]any, maxSanitizeNodes*2)
 		for i := range items {
 			items[i] = "x"
 		}
-		got, truncated, err := SmartTruncate(items, 100)
+		got, truncated, err := smartTruncate(items, 100, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate() error: %v", err)
+			t.Fatalf("smartTruncate() error: %v", err)
 		}
 		if !truncated {
-			t.Error("SmartTruncate() truncated = false, want true when node budget is exceeded")
+			t.Error("smartTruncate() truncated = false, want true when node budget is exceeded")
 		}
 		if count := bytes.Count(got, []byte(sanitizeBudgetPlaceholder)); count != 1 {
-			t.Errorf("SmartTruncate() emitted %s %d times, want 1", sanitizeBudgetPlaceholder, count)
+			t.Errorf("smartTruncate() emitted %s %d times, want 1", sanitizeBudgetPlaceholder, count)
 		}
 		var parsed []any
 		if err := json.Unmarshal(got, &parsed); err != nil {
@@ -3175,19 +3210,20 @@ func TestSmartTruncate_NodeBudgetLimit(t *testing.T) {
 	})
 
 	t.Run("oversized sensitive temp map charges budget and stops", func(t *testing.T) {
+		runInParallel(t)
 		m := make(map[string]any, maxSanitizeNodes+500)
 		for i := range maxSanitizeNodes + 500 {
 			m["temp:k_"+strconv.Itoa(i)] = "secret"
 		}
-		got, truncated, err := SmartTruncate(m, 100)
+		got, truncated, err := smartTruncate(m, 100, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate() error: %v", err)
+			t.Fatalf("smartTruncate() error: %v", err)
 		}
 		if !truncated {
-			t.Error("SmartTruncate() truncated = false, want true when temp map exceeds node budget")
+			t.Error("smartTruncate() truncated = false, want true when temp map exceeds node budget")
 		}
 		if !bytes.Contains(got, []byte(sanitizeBudgetPlaceholder)) {
-			t.Errorf("SmartTruncate() did not emit %s when temp map exceeded node budget", sanitizeBudgetPlaceholder)
+			t.Errorf("smartTruncate() did not emit %s when temp map exceeded node budget", sanitizeBudgetPlaceholder)
 		}
 		var parsed map[string]any
 		if err := json.Unmarshal(got, &parsed); err != nil {
@@ -3199,25 +3235,27 @@ func TestSmartTruncate_NodeBudgetLimit(t *testing.T) {
 	})
 
 	t.Run("JSON text shares sanitizer node budget", func(t *testing.T) {
+		runInParallel(t)
 		items := make([]any, maxSanitizeNodes-5)
 		for i := range items {
 			items[i] = "x"
 		}
 		items = append(items, `[1,2,3,4,5,6,7,8,9,10]`)
-		got, truncated, err := SmartTruncate(items, 100)
+		got, truncated, err := smartTruncate(items, 100, true)
 		if err != nil {
-			t.Fatalf("SmartTruncate() error: %v", err)
+			t.Fatalf("smartTruncate() error: %v", err)
 		}
 		if !truncated {
-			t.Error("SmartTruncate() truncated = false, want true when JSON text exhausts shared node budget")
+			t.Error("smartTruncate() truncated = false, want true when JSON text exhausts shared node budget")
 		}
 		if !bytes.Contains(got, []byte(sanitizeBudgetPlaceholder)) {
-			t.Errorf("SmartTruncate() did not emit %s when JSON text exhausted shared node budget", sanitizeBudgetPlaceholder)
+			t.Errorf("smartTruncate() did not emit %s when JSON text exhausted shared node budget", sanitizeBudgetPlaceholder)
 		}
 	})
 }
 
 func TestContentSummaries(t *testing.T) {
+	runInParallel(t)
 	content := &genai.Content{Parts: []*genai.Part{
 		{Text: "hello world"},
 		{FunctionCall: &genai.FunctionCall{Name: "lookup"}},
@@ -3334,6 +3372,7 @@ func responseRowsOf(t *testing.T, content *genai.Content, maxLength int) map[str
 }
 
 func TestResponseMessageSummaryLengthCap(t *testing.T) {
+	runInParallel(t)
 	// Two text parts of fullLength runes, neither cut by the per-part limit
 	// when it is fullLength, join to a summary of exactly
 	// fullLength + responseSummarySlack runes.
@@ -3539,7 +3578,94 @@ func TestResponseMessageSummaryLengthCap(t *testing.T) {
 	})
 }
 
+// The language of an executable code part and the outcome of a code execution
+// result part are plain strings, so a summary redacts and bounds them like a
+// function name instead of printing them as they came.
+func TestMessageSummaryCodeLabel(t *testing.T) {
+	runInParallel(t)
+	atCap := strings.Repeat("n", 256)
+	overCap := strings.Repeat("n", 257)
+	wideAtCap := strings.Repeat("ñ", 256)
+	const secret = "SYNTHETIC_SECRET_0123456789"
+	credential := "py api_key=" + secret
+	redacted := "py api_key=" + redactedValue
+
+	kinds := []struct {
+		name   string
+		prefix string
+		part   func(label string) *genai.Part
+	}{
+		{
+			name:   "language",
+			prefix: "Executable code (",
+			part: func(label string) *genai.Part {
+				return &genai.Part{ExecutableCode: &genai.ExecutableCode{Language: genai.Language(label), Code: "x"}}
+			},
+		},
+		{
+			name:   "outcome",
+			prefix: "Code execution result (",
+			part: func(label string) *genai.Part {
+				return &genai.Part{CodeExecutionResult: &genai.CodeExecutionResult{Outcome: genai.Outcome(label), Output: "x"}}
+			},
+		},
+	}
+	builders := []struct {
+		name   string
+		render func(*genai.Content, int, bool) (string, bool)
+	}{
+		{name: "response summary", render: formatResponseContent},
+		{name: "text summary", render: contentSummary},
+	}
+	tests := []struct {
+		name      string
+		label     string
+		maxLength int
+		noRedact  bool
+		want      string
+		wantTrunc bool
+	}{
+		{name: "documented value is kept", label: "PYTHON", maxLength: 100, want: "PYTHON"},
+		{name: "empty is unknown", label: "", maxLength: 100, want: "unknown"},
+		{name: "credential is redacted", label: credential, maxLength: 100, want: redacted, wantTrunc: true},
+		{name: "credential is redacted under an unlimited maxLength", label: credential, maxLength: -1, want: redacted, wantTrunc: true},
+		{name: "credential is kept when redaction is off", label: credential, maxLength: 100, noRedact: true, want: credential},
+		{name: "at the cap is kept", label: atCap, maxLength: 100000, want: atCap},
+		{name: "over the cap is cut", label: overCap, maxLength: 100000, want: atCap + truncationSuffix, wantTrunc: true},
+		{name: "over the cap is cut when redaction is off", label: overCap, maxLength: 100000, noRedact: true, want: atCap + truncationSuffix, wantTrunc: true},
+		{name: "multi-byte is cut by runes", label: wideAtCap + "ñ", maxLength: 100000, want: wideAtCap + truncationSuffix, wantTrunc: true},
+		{name: "over the cap is kept whole under an unlimited maxLength", label: overCap, maxLength: -1, want: overCap},
+	}
+	for _, b := range builders {
+		for _, k := range kinds {
+			for _, tt := range tests {
+				t.Run(b.name+"/"+k.name+"/"+tt.name, func(t *testing.T) {
+					got, truncated := b.render(&genai.Content{Parts: []*genai.Part{k.part(tt.label)}}, tt.maxLength, !tt.noRedact)
+					if want := k.prefix + tt.want + "): x"; got != want || truncated != tt.wantTrunc {
+						t.Errorf("got (%q, %v), want (%q, %v)", got, truncated, want, tt.wantTrunc)
+					}
+				})
+			}
+		}
+	}
+
+	t.Run("LLM_RESPONSE row redacts a credential in both labels", func(t *testing.T) {
+		p, requests, mCtx := setupTestPluginWithConfig(t, func(c *Config) { c.MaxContentLen = 100000 })
+		content := &genai.Content{Role: "model", Parts: []*genai.Part{kinds[0].part(credential), kinds[1].part(credential)}}
+		if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: content}, nil); err != nil {
+			t.Fatalf("AfterModelCallback error: %v", err)
+		}
+		p.AfterRunCallback()(mCtx)
+		row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventLLMResponse)
+		want := "Executable code (" + redacted + "): x | Code execution result (" + redacted + "): x"
+		if got, _ := jsonObjectColumn(t, row, columnContent)["response"].(string); got != want {
+			t.Errorf("LLM_RESPONSE content.response = %q, want %q", got, want)
+		}
+	})
+}
+
 func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
+	runInParallel(t)
 	atCap := strings.Repeat("n", 256)
 	overCap := strings.Repeat("n", 257)
 	overCapCall := strings.Repeat("c", 257)
@@ -3825,6 +3951,7 @@ func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
 }
 
 func TestFormatContentParts_RedactionAndPreservation(t *testing.T) {
+	runInParallel(t)
 	t.Run("function response with URL and query parameter preserves trailing query params", func(t *testing.T) {
 		content := &genai.Content{
 			Parts: []*genai.Part{
@@ -3839,7 +3966,7 @@ func TestFormatContentParts_RedactionAndPreservation(t *testing.T) {
 			},
 		}
 
-		parts := FormatContentParts(content, 1000)
+		parts, _ := formatContentParts(content, 1000, true)
 		if len(parts) != 1 {
 			t.Fatalf("len(parts) = %d, want 1", len(parts))
 		}
@@ -3877,7 +4004,7 @@ func TestFormatContentParts_RedactionAndPreservation(t *testing.T) {
 			},
 		}
 
-		parts := FormatContentParts(content, 1000)
+		parts, _ := formatContentParts(content, 1000, true)
 		if len(parts) != 1 {
 			t.Fatalf("len(parts) = %d, want 1", len(parts))
 		}
@@ -3924,6 +4051,7 @@ func partAttributes(t *testing.T, entry map[string]any) any {
 }
 
 func TestFormatContentParts_StructuredParts(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name string
 		part *genai.Part
@@ -3987,6 +4115,7 @@ func TestFormatContentParts_StructuredParts(t *testing.T) {
 }
 
 func TestPartsCollector_PartAttributesRedactSensitiveKeys(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name   string
 		redact bool
@@ -4021,6 +4150,7 @@ func TestPartsCollector_PartAttributesRedactSensitiveKeys(t *testing.T) {
 
 // TestPartsCollector_TruncatedFlag checks which parts make the row truncated.
 func TestPartsCollector_TruncatedFlag(t *testing.T) {
+	runInParallel(t)
 	const maxLen = 30
 	long := strings.Repeat("x", 50)
 	tests := []struct {
@@ -4059,9 +4189,10 @@ func TestPartsCollector_TruncatedFlag(t *testing.T) {
 }
 
 func TestFormatContentParts_EmptyParts(t *testing.T) {
+	runInParallel(t)
 	content := &genai.Content{Parts: []*genai.Part{nil, {}, {Text: ""}, {InlineData: nil}}}
 
-	got := FormatContentParts(content, 100)
+	got, _ := formatContentParts(content, 100, true)
 
 	// Every part keeps its index, whether or not there is anything to log.
 	want := []map[string]any{
@@ -4071,11 +4202,12 @@ func TestFormatContentParts_EmptyParts(t *testing.T) {
 		{"mime_type": "text/plain", "part_attributes": "{}", "part_index": 3, "storage_mode": "INLINE"},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("FormatContentParts() mismatch (-want +got):\n%s", diff)
+		t.Errorf("formatContentParts() mismatch (-want +got):\n%s", diff)
 	}
 }
 
 func TestPartsCollector_InlineDataWithoutMIMEType(t *testing.T) {
+	runInParallel(t)
 	content := singlePart(&genai.Part{InlineData: &genai.Blob{Data: []byte{1}}})
 	// Without offloading, a missing MIME type is written as it is.
 	want := []map[string]any{{
@@ -4087,9 +4219,10 @@ func TestPartsCollector_InlineDataWithoutMIMEType(t *testing.T) {
 		"part_index": 0, "storage_mode": "INLINE", "mime_type": "application/octet-stream", "text": "[BINARY DATA]",
 	}}
 
-	t.Run("exported function", func(t *testing.T) {
-		if diff := cmp.Diff(want, FormatContentParts(content, 100)); diff != "" {
-			t.Errorf("FormatContentParts() mismatch (-want +got):\n%s", diff)
+	t.Run("formatContentParts", func(t *testing.T) {
+		got, _ := formatContentParts(content, 100, true)
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("formatContentParts() mismatch (-want +got):\n%s", diff)
 		}
 	})
 	t.Run("offloading off", func(t *testing.T) {
@@ -4134,6 +4267,7 @@ func TestPartsCollector_InlineDataWithoutMIMEType(t *testing.T) {
 // TestPartsCollector_Offloading is the decision table of what is queued for
 // upload and what stays in the row.
 func TestPartsCollector_Offloading(t *testing.T) {
+	runInParallel(t)
 	const inlineLimit = 10
 	on := partsOptions{maxLen: 100, offload: true, inlineLimit: inlineLimit}
 	textEntry := func(text string) map[string]any {
@@ -4257,6 +4391,7 @@ func TestPartsCollector_Offloading(t *testing.T) {
 }
 
 func TestPartsCollector_FileDataObjectRefs(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name         string
 		offload      bool
@@ -4326,6 +4461,7 @@ func TestPartsCollector_FileDataObjectRefs(t *testing.T) {
 // entry and its message correctly when there are several messages, and
 // entries that are not uploaded.
 func TestPartsCollector_SlotsAndOrdinals(t *testing.T) {
+	runInParallel(t)
 	png := func(b byte) *genai.Part {
 		return &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{b}}}
 	}
@@ -4359,6 +4495,7 @@ func TestPartsCollector_SlotsAndOrdinals(t *testing.T) {
 }
 
 func TestPartsCollector_QueuedDataIsACopy(t *testing.T) {
+	runInParallel(t)
 	blob := []byte{1, 2, 3}
 	part := &genai.Part{InlineData: &genai.Blob{MIMEType: "image/png", Data: blob}}
 	c := collectParts(partsOptions{maxLen: 100, offload: true, inlineLimit: 10}, singlePart(part))
@@ -4375,6 +4512,7 @@ func TestPartsCollector_QueuedDataIsACopy(t *testing.T) {
 }
 
 func TestPartsCollector_TextAndStructuredRedaction(t *testing.T) {
+	runInParallel(t)
 	secretJSON := `{"api_key":"sk-secret-key-999","msg":"` + strings.Repeat("x", 40) + `"}`
 	codeJSON := `{"password":"pw-secret-123"}`
 
@@ -4416,6 +4554,7 @@ func TestPartsCollector_TextAndStructuredRedaction(t *testing.T) {
 }
 
 func TestNormalizeFunctionResponse_PythonSnakeCaseParity(t *testing.T) {
+	runInParallel(t)
 	fr := &genai.FunctionResponse{
 		ID:           "call-1",
 		Name:         "lookup_doc",
@@ -4502,6 +4641,7 @@ func TestNormalizeFunctionResponse_PythonSnakeCaseParity(t *testing.T) {
 // payload: UTF-8 data is redacted and truncated as text, and binary data is
 // replaced by a placeholder.
 func TestNormalizeFunctionResponse_InlineMediaDataIsSanitized(t *testing.T) {
+	runInParallel(t)
 	const (
 		credentialText = "db password: hunter2\napi_key=SECRET123\nAuthorization: Bearer abc.def.ghi\n{\"token\": \"TOKENVALUE\"}"
 		keyedJSON      = `{"password": "p4ssw0rd", "user": "alice"}`
@@ -4585,6 +4725,7 @@ func TestNormalizeFunctionResponse_InlineMediaDataIsSanitized(t *testing.T) {
 }
 
 func TestPartsCollector_QueuedTextDoesNotMarkTruncated(t *testing.T) {
+	runInParallel(t)
 	longText := strings.Repeat("a", 50)
 	c := collectParts(partsOptions{maxLen: 20, offload: true, inlineLimit: 100}, singlePart(&genai.Part{Text: longText}))
 	if len(c.pending) != 1 {
@@ -4610,6 +4751,7 @@ func TestPartsCollector_QueuedTextDoesNotMarkTruncated(t *testing.T) {
 }
 
 func TestContentSummary_PartWithTextAndFileDataPrecedence(t *testing.T) {
+	runInParallel(t)
 	c := &genai.Content{
 		Role: "user",
 		Parts: []*genai.Part{
@@ -4626,6 +4768,7 @@ func TestContentSummary_PartWithTextAndFileDataPrecedence(t *testing.T) {
 }
 
 func TestContentSummary_ContentDeniedFailedUploadTruncatedPinsIsTruncated(t *testing.T) {
+	runInParallel(t)
 	req := &model.LLMRequest{
 		Contents: []*genai.Content{
 			{
@@ -4674,6 +4817,7 @@ func TestContentSummary_ContentDeniedFailedUploadTruncatedPinsIsTruncated(t *tes
 // limited at all: invalid UTF-8 must not reach a BigQuery string column, and
 // in a JSON document encoding/json would replace it byte by byte instead.
 func TestJSONFormatter_InvalidUTF8(t *testing.T) {
+	runInParallel(t)
 	// The two invalid bytes are one run.
 	const in, want = "ok\xff\xfe tail", "ok\uFFFD tail"
 	// cut is want cut to its first four runes.
@@ -4818,7 +4962,7 @@ func TestJSONFormatter_InvalidUTF8(t *testing.T) {
 		}
 	})
 
-	t.Run("FormatContentParts", func(t *testing.T) {
+	t.Run("formatContentParts", func(t *testing.T) {
 		content := &genai.Content{Parts: []*genai.Part{
 			{Text: in},
 			{FunctionCall: &genai.FunctionCall{Name: "find\xff", Args: map[string]any{"q": in}}},
@@ -4827,12 +4971,7 @@ func TestJSONFormatter_InvalidUTF8(t *testing.T) {
 		}}
 		for _, tt := range limits {
 			for _, redact := range []bool{true, false} {
-				var parts []map[string]any
-				if redact {
-					parts = FormatContentParts(content, tt.maxLength)
-				} else {
-					parts, _ = formatContentParts(content, tt.maxLength, false)
-				}
+				parts, _ := formatContentParts(content, tt.maxLength, redact)
 				if len(parts) != 4 {
 					t.Fatalf("%s: formatContentParts(redact=%v) returned %d parts, want 4", tt.name, redact, len(parts))
 				}
@@ -5118,6 +5257,7 @@ func (c CredsUserinfo) MarshalJSON() ([]byte, error) {
 // that a struct of a credential-named type without a marshaler is written by
 // its exported fields.
 func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
+	t.Parallel()
 	const secret = "SYNTHETIC_SECRET_8642"
 	type (
 		Token        string
@@ -5163,6 +5303,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 	key := APIKey(&s)
 
 	t.Run("values", func(t *testing.T) {
+		runInParallel(t)
 		var marshalerCalled atomic.Bool
 		ptrTextCred := credentialTextKey{&marshalerCalled, secret}
 		valTextCred := credentialTextValueKey{&marshalerCalled, secret}
@@ -5294,18 +5435,19 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			{"embedded neutral marshaler", struct{ time.Time }{time.Unix(0, 0).UTC()}, `"1970-01-01T00:00:00Z"`, false},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				got, truncated, err := SmartTruncate(tt.in, 1000)
+				got, truncated, err := smartTruncate(tt.in, 1000, true)
 				if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-					t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+					t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 				}
 				if marshalerCalled.Load() {
-					t.Errorf("SmartTruncate(%T) called a credential marshaler", tt.in)
+					t.Errorf("smartTruncate(%T) called a credential marshaler", tt.in)
 				}
 			})
 		}
 	})
 
 	t.Run("values with redaction off", func(t *testing.T) {
+		runInParallel(t)
 		var offCalled atomic.Bool
 		for _, in := range []any{
 			Token(secret),
@@ -5344,6 +5486,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 	})
 
 	t.Run("redacted values count against the node budget", func(t *testing.T) {
+		t.Parallel()
 		userinfo := url.UserPassword("user", secret)
 		fillAPIKeys := func(n int) any {
 			s := make([]APIKey, n)
@@ -5384,54 +5527,58 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			{"[]*url.Userinfo", fillUserinfos},
 		} {
 			t.Run(tt.name+"/over_budget", func(t *testing.T) {
-				got, truncated, err := SmartTruncate(tt.make(maxSanitizeNodes+10), 100)
+				runInParallel(t)
+				got, truncated, err := smartTruncate(tt.make(maxSanitizeNodes+10), 100, true)
 				if err != nil || !truncated {
-					t.Fatalf("SmartTruncate(%s over budget) = (truncated %v, %v), want truncated", tt.name, truncated, err)
+					t.Fatalf("smartTruncate(%s over budget) = (truncated %v, %v), want truncated", tt.name, truncated, err)
 				}
 				var parsed []any
 				if err := json.Unmarshal(got, &parsed); err != nil {
 					t.Fatalf("json.Unmarshal(%s over budget) error: %v", tt.name, err)
 				}
 				if len(parsed) != maxSanitizeNodes || parsed[len(parsed)-1] != sanitizeBudgetPlaceholder {
-					t.Errorf("SmartTruncate(%s over budget) wrote %d items ending in %v, want %d ending in %s", tt.name, len(parsed), parsed[len(parsed)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
+					t.Errorf("smartTruncate(%s over budget) wrote %d items ending in %v, want %d ending in %s", tt.name, len(parsed), parsed[len(parsed)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
 				}
 			})
 
 			t.Run(tt.name+"/exact_budget", func(t *testing.T) {
+				runInParallel(t)
 				const wantLen = maxSanitizeNodes - 1
-				got, truncated, err := SmartTruncate(tt.make(wantLen), 100)
+				got, truncated, err := smartTruncate(tt.make(wantLen), 100, true)
 				if err != nil || !truncated {
-					t.Fatalf("SmartTruncate(%s exact budget) = (truncated %v, %v), want truncated", tt.name, truncated, err)
+					t.Fatalf("smartTruncate(%s exact budget) = (truncated %v, %v), want truncated", tt.name, truncated, err)
 				}
 				var parsed []any
 				if err := json.Unmarshal(got, &parsed); err != nil {
 					t.Fatalf("json.Unmarshal(%s exact budget) error: %v", tt.name, err)
 				}
 				if len(parsed) != wantLen || parsed[len(parsed)-1] != redactedValue {
-					t.Errorf("SmartTruncate(%s exact budget) wrote %d items ending in %v, want %d ending in %s", tt.name, len(parsed), parsed[len(parsed)-1], wantLen, redactedValue)
+					t.Errorf("smartTruncate(%s exact budget) wrote %d items ending in %v, want %d ending in %s", tt.name, len(parsed), parsed[len(parsed)-1], wantLen, redactedValue)
 				}
 			})
 		}
 
 		t.Run("map[Token]string/over_budget", func(t *testing.T) {
+			runInParallel(t)
 			m := make(map[Token]string, maxSanitizeNodes+10)
 			for i := range maxSanitizeNodes + 10 {
 				m[Token(fmt.Sprintf("%s_%d", secret, i))] = "v"
 			}
-			got, truncated, err := SmartTruncate(m, 100)
+			got, truncated, err := smartTruncate(m, 100, true)
 			if err != nil || !truncated {
-				t.Fatalf("SmartTruncate(map[Token]string) = (truncated %v, %v), want truncated", truncated, err)
+				t.Fatalf("smartTruncate(map[Token]string) = (truncated %v, %v), want truncated", truncated, err)
 			}
 			var parsed map[string]any
 			if err := json.Unmarshal(got, &parsed); err != nil {
 				t.Fatalf("json.Unmarshal(map[Token]string) error: %v", err)
 			}
 			if parsed[sanitizeBudgetPlaceholder] != sanitizeBudgetPlaceholder {
-				t.Errorf("SmartTruncate(map[Token]string) = %v, want %s entry", parsed, sanitizeBudgetPlaceholder)
+				t.Errorf("smartTruncate(map[Token]string) = %v, want %s entry", parsed, sanitizeBudgetPlaceholder)
 			}
 		})
 
 		t.Run("map[Token]*self/over_budget", func(t *testing.T) {
+			runInParallel(t)
 			// Values are skipped without walking when the credential key
 			// redacts whole; charging both key and skipped value stops the loop
 			// at maxSanitizeNodes.
@@ -5442,9 +5589,9 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			for i := range maxSanitizeNodes + 10 {
 				h.M[Token(fmt.Sprintf("%s_%d", secret, i))] = h
 			}
-			got, truncated, err := SmartTruncate(h, 100)
+			got, truncated, err := smartTruncate(h, 100, true)
 			if err != nil || !truncated {
-				t.Fatalf("SmartTruncate(self-referential map over budget) = (truncated %v, %v), want truncated", truncated, err)
+				t.Fatalf("smartTruncate(self-referential map over budget) = (truncated %v, %v), want truncated", truncated, err)
 			}
 			var parsed struct {
 				M map[string]any
@@ -5453,11 +5600,12 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 				t.Fatalf("json.Unmarshal(self-referential map over budget) error: %v", err)
 			}
 			if parsed.M[sanitizeBudgetPlaceholder] != sanitizeBudgetPlaceholder || parsed.M[redactedValue] != redactedValue {
-				t.Errorf("SmartTruncate(self-referential map over budget) M = %v, want %s and %s entries", parsed.M, redactedValue, sanitizeBudgetPlaceholder)
+				t.Errorf("smartTruncate(self-referential map over budget) M = %v, want %s and %s entries", parsed.M, redactedValue, sanitizeBudgetPlaceholder)
 			}
 		})
 
 		t.Run("map[Token]*self/exact_budget", func(t *testing.T) {
+			runInParallel(t)
 			type selfHolder struct {
 				M map[Token]*selfHolder
 			}
@@ -5467,9 +5615,9 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			for i := range wantKeys {
 				h.M[Token(fmt.Sprintf("%s_%d", secret, i))] = h
 			}
-			got, truncated, err := SmartTruncate(h, 100)
+			got, truncated, err := smartTruncate(h, 100, true)
 			if err != nil || !truncated {
-				t.Fatalf("SmartTruncate(self-referential map exact budget) = (truncated %v, %v), want truncated", truncated, err)
+				t.Fatalf("smartTruncate(self-referential map exact budget) = (truncated %v, %v), want truncated", truncated, err)
 			}
 			var parsed struct {
 				M map[string]any
@@ -5478,25 +5626,26 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 				t.Fatalf("json.Unmarshal(self-referential map exact budget) error: %v", err)
 			}
 			if len(parsed.M) != 1 || parsed.M[redactedValue] != redactedValue {
-				t.Errorf("SmartTruncate(self-referential map exact budget) M = %v, want only %s", parsed.M, redactedValue)
+				t.Errorf("smartTruncate(self-referential map exact budget) M = %v, want only %s", parsed.M, redactedValue)
 			}
 
 			// One extra entry pushes the walk past maxSanitizeNodes.
 			h.M[Token(fmt.Sprintf("%s_%d", secret, wantKeys))] = h
-			gotOver, truncatedOver, err := SmartTruncate(h, 100)
+			gotOver, truncatedOver, err := smartTruncate(h, 100, true)
 			if err != nil || !truncatedOver {
-				t.Fatalf("SmartTruncate(self-referential map exact+1 budget) = (truncated %v, %v), want truncated", truncatedOver, err)
+				t.Fatalf("smartTruncate(self-referential map exact+1 budget) = (truncated %v, %v), want truncated", truncatedOver, err)
 			}
 			parsed.M = nil
 			if err := json.Unmarshal(gotOver, &parsed); err != nil {
 				t.Fatalf("json.Unmarshal(self-referential map exact+1 budget) error: %v", err)
 			}
 			if parsed.M[sanitizeBudgetPlaceholder] != sanitizeBudgetPlaceholder || parsed.M[redactedValue] != redactedValue {
-				t.Errorf("SmartTruncate(self-referential map exact+1 budget) M = %v, want %s and %s entries", parsed.M, redactedValue, sanitizeBudgetPlaceholder)
+				t.Errorf("smartTruncate(self-referential map exact+1 budget) M = %v, want %s and %s entries", parsed.M, redactedValue, sanitizeBudgetPlaceholder)
 			}
 		})
 
 		t.Run("map[Token]string/two_node_budget", func(t *testing.T) {
+			runInParallel(t)
 			// With 2 nodes total, node 1 is the map and node 2 is the whole-redacted
 			// key, so the skipped value exhausts the budget and writes the budget
 			// placeholder instead of [REDACTED].
@@ -5527,6 +5676,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 		})
 
 		t.Run("pointers_at_max_depth/over_budget", func(t *testing.T) {
+			runInParallel(t)
 			n := 1
 			ptrs := make([]*int, maxSanitizeNodes+10)
 			for i := range ptrs {
@@ -5536,9 +5686,9 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			for range maxSanitizeDepth - 1 {
 				nested = []any{nested}
 			}
-			got, truncated, err := SmartTruncate(nested, 100)
+			got, truncated, err := smartTruncate(nested, 100, true)
 			if err != nil || !truncated {
-				t.Fatalf("SmartTruncate(pointers at max depth) = (truncated %v, %v), want truncated", truncated, err)
+				t.Fatalf("smartTruncate(pointers at max depth) = (truncated %v, %v), want truncated", truncated, err)
 			}
 			var cur any
 			if err := json.Unmarshal(got, &cur); err != nil {
@@ -5557,11 +5707,12 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			}
 			const wantInnerLen = maxSanitizeNodes - maxSanitizeDepth + 1
 			if len(inner) != wantInnerLen || inner[len(inner)-1] != sanitizeBudgetPlaceholder {
-				t.Errorf("SmartTruncate(pointers at max depth) wrote %d items ending in %v, want %d ending in %s", len(inner), inner[len(inner)-1], wantInnerLen, sanitizeBudgetPlaceholder)
+				t.Errorf("smartTruncate(pointers at max depth) wrote %d items ending in %v, want %d ending in %s", len(inner), inner[len(inner)-1], wantInnerLen, sanitizeBudgetPlaceholder)
 			}
 		})
 
 		t.Run("nil_pointer_at_max_depth", func(t *testing.T) {
+			runInParallel(t)
 			nestAtMaxDepth := func(leaf any) any {
 				cur := leaf
 				for range maxSanitizeDepth {
@@ -5586,28 +5737,29 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			}
 			// A nil neutral pointer at max depth writes null without marking
 			// the row truncated, matching a nil interface at the same depth.
-			got, truncated, err := SmartTruncate(nestAtMaxDepth((*int)(nil)), 100)
+			got, truncated, err := smartTruncate(nestAtMaxDepth((*int)(nil)), 100, true)
 			if err != nil || truncated {
-				t.Fatalf("SmartTruncate(nil *int at max depth) = (truncated %v, %v), want (false, nil)", truncated, err)
+				t.Fatalf("smartTruncate(nil *int at max depth) = (truncated %v, %v), want (false, nil)", truncated, err)
 			}
 			if leaf := unwrap(t, got); leaf != nil {
-				t.Errorf("SmartTruncate(nil *int at max depth) leaf = %v, want nil", leaf)
+				t.Errorf("smartTruncate(nil *int at max depth) leaf = %v, want nil", leaf)
 			}
 			// Credential pointers at max depth still redact from their static
 			// type without calling IsNil.
 			for _, credNil := range []any{APIKey(nil), (*Token)(nil), (*url.Userinfo)(nil)} {
-				got, truncated, err = SmartTruncate(nestAtMaxDepth(credNil), 100)
+				got, truncated, err = smartTruncate(nestAtMaxDepth(credNil), 100, true)
 				if err != nil || !truncated {
-					t.Fatalf("SmartTruncate(%T at max depth) = (truncated %v, %v), want (true, nil)", credNil, truncated, err)
+					t.Fatalf("smartTruncate(%T at max depth) = (truncated %v, %v), want (true, nil)", credNil, truncated, err)
 				}
 				if leaf := unwrap(t, got); leaf != redactedValue {
-					t.Errorf("SmartTruncate(%T at max depth) leaf = %v, want %s", credNil, leaf, redactedValue)
+					t.Errorf("smartTruncate(%T at max depth) leaf = %v, want %s", credNil, leaf, redactedValue)
 				}
 			}
 		})
 	})
 
 	t.Run("map keys", func(t *testing.T) {
+		runInParallel(t)
 		type (
 			SessionToken struct{ credentialTextKey }
 			IDToken      struct{ credentialTextValueKey }
@@ -5664,15 +5816,15 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			{"nil key in an interface", map[any]string{nil: "v"}, `{"null":"v"}`, false},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				got, truncated, err := SmartTruncate(tt.in, 1000)
+				got, truncated, err := smartTruncate(tt.in, 1000, true)
 				if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-					t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+					t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 				}
 				if keyCalled.Load() {
-					t.Errorf("SmartTruncate(%T) called the MarshalText method of a key", tt.in)
+					t.Errorf("smartTruncate(%T) called the MarshalText method of a key", tt.in)
 				}
 				if valCalled.Load() {
-					t.Errorf("SmartTruncate(%T) called the MarshalJSON method of a redacted key's value", tt.in)
+					t.Errorf("smartTruncate(%T) called the MarshalJSON method of a redacted key's value", tt.in)
 				}
 			})
 		}
@@ -5692,6 +5844,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 	})
 
 	t.Run("plain credential struct without marshaler", func(t *testing.T) {
+		runInParallel(t)
 		// A credential-named struct without a MarshalJSON or MarshalText method is
 		// walked field by field rather than redacted whole: an exported field with
 		// a neutral name and type is emitted unless its own field name, static
@@ -5745,15 +5898,16 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				got, truncated, err := SmartTruncate(tt.in, 1000)
+				got, truncated, err := smartTruncate(tt.in, 1000, true)
 				if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-					t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+					t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 				}
 			})
 		}
 	})
 
 	t.Run("url.Userinfo", func(t *testing.T) {
+		runInParallel(t)
 		type definedUserinfo url.Userinfo
 		checkCredentialNamed(t, false, reflect.TypeFor[url.Userinfo](), reflect.TypeFor[definedUserinfo]())
 		u := url.UserPassword("alice", secret)
@@ -5794,9 +5948,9 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			{"defined type over url.Userinfo", definedUserinfo(*u), `"[REDACTED]"`, true, `{}`, false},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				got, truncated, err := SmartTruncate(tt.in, 1000)
+				got, truncated, err := smartTruncate(tt.in, 1000, true)
 				if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-					t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+					t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 				}
 				got, truncated, err = smartTruncate(tt.in, 1000, false)
 				if err != nil || string(got) != tt.wantOff || truncated != tt.wantOffTrunc {
@@ -5811,21 +5965,22 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 			{Scheme: "https", Host: "example.com", Path: "/v1"},
 			{Scheme: "https", User: u, Host: "example.com", Path: "/v1"},
 		} {
-			got, truncated, err := SmartTruncate(in, 1000)
+			got, truncated, err := smartTruncate(in, 1000, true)
 			if err != nil || !truncated {
-				t.Fatalf("SmartTruncate(*url.URL) = (%s, %v, %v), want truncated", got, truncated, err)
+				t.Fatalf("smartTruncate(*url.URL) = (%s, %v, %v), want truncated", got, truncated, err)
 			}
 			var parsed map[string]any
 			if err := json.Unmarshal(got, &parsed); err != nil {
 				t.Fatalf("json.Unmarshal(%s) error: %v", got, err)
 			}
 			if parsed["User"] != redactedValue || parsed["Host"] != "example.com" || parsed["Path"] != "/v1" {
-				t.Errorf("SmartTruncate(*url.URL) = %v, want User=%q, Host=example.com, Path=/v1", parsed, redactedValue)
+				t.Errorf("smartTruncate(*url.URL) = %v, want User=%q, Host=example.com, Path=/v1", parsed, redactedValue)
 			}
 		}
 	})
 
 	t.Run("opaque errors stay empty objects", func(t *testing.T) {
+		runInParallel(t)
 		for _, redact := range []bool{true, false} {
 			got, truncated, err := smartTruncate(errors.New(secret), 1000, redact)
 			if err != nil || string(got) != `{}` || truncated {
@@ -5835,6 +5990,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 	})
 
 	t.Run("implementer boxes the address of an addressable value", func(t *testing.T) {
+		runInParallel(t)
 		// Boxing the value itself would copy it, which reads its count
 		// while another goroutine may update it.
 		h := &struct{ M countingMarshaler }{}
@@ -5861,6 +6017,7 @@ func TestJSONFormatter_CredentialNamedTypes(t *testing.T) {
 // credentials, fields that hold no credential, and every field with redaction
 // off keep their omit options.
 func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
+	runInParallel(t)
 	const secret = "SYNTHETIC_SECRET_9753"
 	type (
 		Token        uint64
@@ -5908,12 +6065,12 @@ func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
 				E:  struct{ encoding.TextMarshaler }{credentialText{secret}},
 			},
 		} {
-			got, truncated, err := SmartTruncate(in, 1000)
+			got, truncated, err := smartTruncate(in, 1000, true)
 			if err != nil || string(got) != want || !truncated {
-				t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, true, nil)", in, got, truncated, err, want)
+				t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, true, nil)", in, got, truncated, err, want)
 			}
 			if called.Load() {
-				t.Errorf("SmartTruncate(%T) called generic credential marshaler", in)
+				t.Errorf("smartTruncate(%T) called generic credential marshaler", in)
 			}
 		}
 		// Redaction off omits the empty fields as encoding/json does.
@@ -5957,9 +6114,9 @@ func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
 			{"empty string fields", texts{}, `{}`},
 		} {
 			t.Run(tt.name, func(t *testing.T) {
-				got, _, err := SmartTruncate(tt.in, 1000)
+				got, _, err := smartTruncate(tt.in, 1000, true)
 				if err != nil || string(got) != tt.want {
-					t.Errorf("SmartTruncate(%T) = (%s, %v), want %s", tt.in, got, err, tt.want)
+					t.Errorf("smartTruncate(%T) = (%s, %v), want %s", tt.in, got, err, tt.want)
 				}
 			})
 		}
@@ -6012,8 +6169,8 @@ func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
 			{"zero", &holder{}, `{"big":{"Password":"[REDACTED]"},"gen_keys":["[REDACTED]","[REDACTED]"],"gen_locked":{"id":""},"guarded":{"Note":"","Secret":"[REDACTED]"},"ifaces":["[REDACTED]"],"inner":{"T":"[REDACTED]"},"keys":["[REDACTED]","[REDACTED]"],"locked":{"id":""},"nested":[{"Token":"[REDACTED]"}],"user_ptr":{"U":"[REDACTED]"}}`},
 			{"set", set, `{"big":{"Password":"[REDACTED]"},"gen_keys":["[REDACTED]","[REDACTED]"],"gen_locked":{"id":"id-2"},"guarded":{"Note":"n","Secret":"[REDACTED]"},"ifaces":["[REDACTED]"],"inner":{"T":"[REDACTED]"},"keys":["[REDACTED]","[REDACTED]"],"locked":{"id":"id-1"},"meta":{"N":3},"nested":[{"Token":"[REDACTED]"}],"user_ptr":{"U":"[REDACTED]"},"when":"1970-01-01T00:00:00Z"}`},
 		} {
-			if got, _, err := SmartTruncate(tt.in, 10000); err != nil || string(got) != tt.want {
-				t.Errorf("%s: SmartTruncate(*holder) = (%s, %v), want %s", tt.name, got, err, tt.want)
+			if got, _, err := smartTruncate(tt.in, 10000, true); err != nil || string(got) != tt.want {
+				t.Errorf("%s: smartTruncate(*holder) = (%s, %v), want %s", tt.name, got, err, tt.want)
 			}
 		}
 		// Redaction off omits the zero fields as encoding/json does.
@@ -6028,7 +6185,7 @@ func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
 }
 
 // TestJSONFormatter_ConcurrentCredentialStructNoRace checks that, under
-// redaction, SmartTruncate reads none of the credentials of a struct while
+// redaction, smartTruncate reads none of the credentials of a struct while
 // another goroutine updates them atomically or under a lock: neither a field
 // of url.Userinfo or of a type named for a credential (including untagged
 // named or unnamed pointer fields and pointer slice elements rotated via
@@ -6040,6 +6197,7 @@ func TestJSONFormatter_OmitEmptyAndOmitZeroGuards(t *testing.T) {
 // never zero or nil, so that the output is the same whether or not they are
 // read.
 func TestJSONFormatter_ConcurrentCredentialStructNoRace(t *testing.T) {
+	runInParallel(t)
 	type (
 		Token        uint64
 		APIKey       *string
@@ -6153,14 +6311,15 @@ func TestJSONFormatter_ConcurrentCredentialStructNoRace(t *testing.T) {
 		h.userMu.Unlock()
 	}, func() {
 		for range 1000 {
-			if got, _, err := SmartTruncate(h, 10000); err != nil || string(got) != want {
-				t.Fatalf("SmartTruncate(*holder) = (%s, %v), want %s", got, err, want)
+			if got, _, err := smartTruncate(h, 10000, true); err != nil || string(got) != want {
+				t.Fatalf("smartTruncate(*holder) = (%s, %v), want %s", got, err, want)
 			}
 		}
 	})
 }
 
 func TestJSONFormatter_EmbeddedRedactsWholeNoShadow(t *testing.T) {
+	runInParallel(t)
 	const secret = "SYNTHETIC_SECRET_4321"
 	u := url.UserPassword("alice", secret)
 	var marshalerCalled atomic.Bool
@@ -6300,12 +6459,12 @@ func TestJSONFormatter_EmbeddedRedactsWholeNoShadow(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, truncated, err := SmartTruncate(tt.in, 1000)
+			got, truncated, err := smartTruncate(tt.in, 1000, true)
 			if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-				t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+				t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 			}
 			if marshalerCalled.Load() {
-				t.Errorf("SmartTruncate(%T) called embedded credential marshaler", tt.in)
+				t.Errorf("smartTruncate(%T) called embedded credential marshaler", tt.in)
 			}
 			gotOff, truncOff, err := smartTruncate(tt.in, 1000, false)
 			if err != nil || string(gotOff) != tt.wantOff || truncOff != tt.wantOffTrunc {
@@ -6332,6 +6491,7 @@ func TestJSONFormatter_EmbeddedRedactsWholeNoShadow(t *testing.T) {
 }
 
 func TestJSONFormatter_CredentialByteSlice(t *testing.T) {
+	runInParallel(t)
 	type (
 		Token      byte
 		Passphrase []byte
@@ -6395,9 +6555,9 @@ func TestJSONFormatter_CredentialByteSlice(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, truncated, err := SmartTruncate(tt.in, 1000)
+			got, truncated, err := smartTruncate(tt.in, 1000, true)
 			if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-				t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+				t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 			}
 			gotOff, truncOff, err := smartTruncate(tt.in, 1000, false)
 			if err != nil || string(gotOff) != tt.wantOff || truncOff != tt.wantOffTrunc {
@@ -6406,20 +6566,21 @@ func TestJSONFormatter_CredentialByteSlice(t *testing.T) {
 		})
 	}
 
-	gotBudget, truncBudget, err := SmartTruncate(make([]Token, maxSanitizeNodes+10), 100)
+	gotBudget, truncBudget, err := smartTruncate(make([]Token, maxSanitizeNodes+10), 100, true)
 	if err != nil || !truncBudget {
-		t.Fatalf("SmartTruncate([]Token over budget) = (truncated %v, %v), want truncated", truncBudget, err)
+		t.Fatalf("smartTruncate([]Token over budget) = (truncated %v, %v), want truncated", truncBudget, err)
 	}
 	var parsed []any
 	if err := json.Unmarshal(gotBudget, &parsed); err != nil {
 		t.Fatalf("json.Unmarshal([]Token over budget) error: %v", err)
 	}
 	if len(parsed) != maxSanitizeNodes || parsed[len(parsed)-1] != sanitizeBudgetPlaceholder {
-		t.Errorf("SmartTruncate([]Token over budget) wrote %d items ending in %v, want %d ending in %s", len(parsed), parsed[len(parsed)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
+		t.Errorf("smartTruncate([]Token over budget) wrote %d items ending in %v, want %d ending in %s", len(parsed), parsed[len(parsed)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
 	}
 }
 
 func TestJSONFormatter_PlainCredentialStructMapKeys(t *testing.T) {
+	runInParallel(t)
 	const secret = "SYNTHETIC_SECRET_7531"
 	type (
 		Secret struct {
@@ -6452,12 +6613,12 @@ func TestJSONFormatter_PlainCredentialStructMapKeys(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			valCalled.Store(false)
-			got, truncated, err := SmartTruncate(tt.in, 1000)
+			got, truncated, err := smartTruncate(tt.in, 1000, true)
 			if want := `{"[REDACTED]":"[REDACTED]"}`; err != nil || string(got) != want || !truncated {
-				t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, true, nil)", tt.in, got, truncated, err, want)
+				t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, true, nil)", tt.in, got, truncated, err, want)
 			}
 			if valCalled.Load() {
-				t.Errorf("SmartTruncate(%T) called MarshalJSON on map value under plain credential struct key", tt.in)
+				t.Errorf("smartTruncate(%T) called MarshalJSON on map value under plain credential struct key", tt.in)
 			}
 		})
 	}
@@ -6489,13 +6650,13 @@ func TestJSONFormatter_PlainCredentialStructMapKeys(t *testing.T) {
 	// Non-credential plain struct keys and recursive pointer keys remain [UNSUPPORTED_KEY] and walk values.
 	var neutralCalled atomic.Bool
 	neutralProbe := labelValueProbe{called: &neutralCalled, raw: "kept"}
-	gotNeutral, truncNeutral, err := SmartTruncate(map[LabelStruct]labelValueProbe{{ID: "k"}: neutralProbe}, 1000)
+	gotNeutral, truncNeutral, err := smartTruncate(map[LabelStruct]labelValueProbe{{ID: "k"}: neutralProbe}, 1000, true)
 	if want := `{"[UNSUPPORTED_KEY]":"kept"}`; err != nil || string(gotNeutral) != want || !truncNeutral || !neutralCalled.Load() {
-		t.Errorf("SmartTruncate(map[LabelStruct]labelValueProbe) = (%s, %v, called=%v, %v), want (%s, true, true, nil)", gotNeutral, truncNeutral, neutralCalled.Load(), err, want)
+		t.Errorf("smartTruncate(map[LabelStruct]labelValueProbe) = (%s, %v, called=%v, %v), want (%s, true, true, nil)", gotNeutral, truncNeutral, neutralCalled.Load(), err, want)
 	}
-	gotRec, truncRec, err := SmartTruncate(map[selfPtr]string{nil: "kept"}, 1000)
+	gotRec, truncRec, err := smartTruncate(map[selfPtr]string{nil: "kept"}, 1000, true)
 	if want := `{"[UNSUPPORTED_KEY]":"kept"}`; err != nil || string(gotRec) != want || !truncRec {
-		t.Errorf("SmartTruncate(map[selfPtr]string) = (%s, %v, %v), want (%s, true, nil)", gotRec, truncRec, err, want)
+		t.Errorf("smartTruncate(map[selfPtr]string) = (%s, %v, %v), want (%s, true, nil)", gotRec, truncRec, err, want)
 	}
 	neutralCalled.Store(false)
 	gotOff, truncOff, err := smartTruncate(map[Secret]labelValueProbe{sec: neutralProbe}, 1000, false)
@@ -6523,8 +6684,8 @@ func TestJSONFormatter_DefinedUserinfoTypes(t *testing.T) {
 	if notU.username != "alice" || notU.password != secret || !notU.passwordSet {
 		t.Fatalf("unexpected NotUserinfo fixture: %+v", notU)
 	}
-	if got, truncated, err := SmartTruncate(notU, 1000); err != nil || string(got) != `{}` || truncated {
-		t.Errorf("SmartTruncate(NotUserinfo) = (%s, %v, %v), want ({}, false, nil)", got, truncated, err)
+	if got, truncated, err := smartTruncate(notU, 1000, true); err != nil || string(got) != `{}` || truncated {
+		t.Errorf("smartTruncate(NotUserinfo) = (%s, %v, %v), want ({}, false, nil)", got, truncated, err)
 	}
 
 	u := url.UserPassword("alice", secret)
@@ -6613,15 +6774,15 @@ func TestJSONFormatter_DefinedUserinfoTypes(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			credsUserinfoMarshalCalled.Store(false)
 			valCalled.Store(false)
-			got, truncated, err := SmartTruncate(tt.in, 1000)
+			got, truncated, err := smartTruncate(tt.in, 1000, true)
 			if err != nil || string(got) != tt.want || truncated != tt.wantTrunc {
-				t.Errorf("SmartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
+				t.Errorf("smartTruncate(%T) = (%s, %v, %v), want (%s, %v, nil)", tt.in, got, truncated, err, tt.want, tt.wantTrunc)
 			}
 			if credsUserinfoMarshalCalled.Load() {
-				t.Errorf("SmartTruncate(%T) called CredsUserinfo.MarshalJSON", tt.in)
+				t.Errorf("smartTruncate(%T) called CredsUserinfo.MarshalJSON", tt.in)
 			}
 			if valCalled.Load() {
-				t.Errorf("SmartTruncate(%T) called value MarshalJSON under CredsUserinfo map key", tt.in)
+				t.Errorf("smartTruncate(%T) called value MarshalJSON under CredsUserinfo map key", tt.in)
 			}
 			gotOff, truncOff, err := smartTruncate(tt.in, 1000, false)
 			if err != nil || string(gotOff) != tt.wantOff || truncOff != tt.wantOffTrunc {
@@ -6641,12 +6802,12 @@ func TestJSONFormatter_DefinedUserinfoTypes(t *testing.T) {
 	}
 	zeroHolder := &omitZeroHolder{}
 	credsUserinfoMarshalCalled.Store(false)
-	gotZero, truncZero, err := SmartTruncate(zeroHolder, 1000)
+	gotZero, truncZero, err := smartTruncate(zeroHolder, 1000, true)
 	if want := `{"Ptr":"[REDACTED]","inner":{"C":"[REDACTED]"}}`; err != nil || string(gotZero) != want || !truncZero {
-		t.Errorf("SmartTruncate(zero omitZeroHolder) = (%s, %v, %v), want (%s, true, nil)", gotZero, truncZero, err, want)
+		t.Errorf("smartTruncate(zero omitZeroHolder) = (%s, %v, %v), want (%s, true, nil)", gotZero, truncZero, err, want)
 	}
 	if credsUserinfoMarshalCalled.Load() {
-		t.Errorf("SmartTruncate(zero omitZeroHolder) called CredsUserinfo.MarshalJSON")
+		t.Errorf("smartTruncate(zero omitZeroHolder) called CredsUserinfo.MarshalJSON")
 	}
 	if gotOff, _, err := smartTruncate(zeroHolder, 1000, false); err != nil || string(gotOff) != `{"Ptr":null}` {
 		t.Errorf("smartTruncate(zero omitZeroHolder, redact off) = (%s, %v), want {\"Ptr\":null}", gotOff, err)
@@ -6670,23 +6831,24 @@ func TestJSONFormatter_DefinedUserinfoTypes(t *testing.T) {
 		live.Inner.mu.Unlock()
 	}, func() {
 		for range 300 {
-			if got, _, err := SmartTruncate(live, 1000); err != nil || string(got) != wantLive {
-				t.Fatalf("SmartTruncate(live omitZeroHolder) = (%s, %v), want %s", got, err, wantLive)
+			if got, _, err := smartTruncate(live, 1000, true); err != nil || string(got) != wantLive {
+				t.Fatalf("smartTruncate(live omitZeroHolder) = (%s, %v), want %s", got, err, wantLive)
 			}
 		}
 	})
 	if credsUserinfoMarshalCalled.Load() {
-		t.Errorf("SmartTruncate(live omitZeroHolder) called CredsUserinfo.MarshalJSON")
+		t.Errorf("smartTruncate(live omitZeroHolder) called CredsUserinfo.MarshalJSON")
 	}
 }
 
 func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
+	runInParallel(t)
 	// A small circular pointer still emits [CIRCULAR_REFERENCE] with truncated=false.
 	node := &cyclicNode{Name: "a"}
 	node.Next = node
-	gotSingle, truncSingle, err := SmartTruncate(node, 1000)
+	gotSingle, truncSingle, err := smartTruncate(node, 1000, true)
 	if want := `{"Name":"a","Next":"[CIRCULAR_REFERENCE]"}`; err != nil || string(gotSingle) != want || truncSingle {
-		t.Fatalf("SmartTruncate(single pointer cycle) = (%s, %v, %v), want (%s, false, nil)", gotSingle, truncSingle, err, want)
+		t.Fatalf("smartTruncate(single pointer cycle) = (%s, %v, %v), want (%s, false, nil)", gotSingle, truncSingle, err, want)
 	}
 
 	type selfPtrList struct {
@@ -6699,9 +6861,9 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	for i := range exact.Ptrs {
 		exact.Ptrs[i] = exact
 	}
-	gotExact, truncExact, err := SmartTruncate(exact, 100)
+	gotExact, truncExact, err := smartTruncate(exact, 100, true)
 	if err != nil || truncExact {
-		t.Fatalf("SmartTruncate(exact circular pointers) = (truncated %v, %v), want (false, nil)", truncExact, err)
+		t.Fatalf("smartTruncate(exact circular pointers) = (truncated %v, %v), want (false, nil)", truncExact, err)
 	}
 	var parsedExact struct {
 		Ptrs []any
@@ -6710,7 +6872,7 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 		t.Fatalf("json.Unmarshal(exact circular pointers) error: %v", err)
 	}
 	if len(parsedExact.Ptrs) != exactRefs || parsedExact.Ptrs[len(parsedExact.Ptrs)-1] != circularRefPlaceholder {
-		t.Errorf("SmartTruncate(exact circular pointers) wrote %d items ending in %v, want %d ending in %s", len(parsedExact.Ptrs), parsedExact.Ptrs[len(parsedExact.Ptrs)-1], exactRefs, circularRefPlaceholder)
+		t.Errorf("smartTruncate(exact circular pointers) wrote %d items ending in %v, want %d ending in %s", len(parsedExact.Ptrs), parsedExact.Ptrs[len(parsedExact.Ptrs)-1], exactRefs, circularRefPlaceholder)
 	}
 
 	// Over budget: a slice of maxSanitizeNodes + 10 self-pointers stops at maxSanitizeNodes.
@@ -6718,9 +6880,9 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	for i := range over.Ptrs {
 		over.Ptrs[i] = over
 	}
-	gotOver, truncOver, err := SmartTruncate(over, 100)
+	gotOver, truncOver, err := smartTruncate(over, 100, true)
 	if err != nil || !truncOver {
-		t.Fatalf("SmartTruncate(over-budget circular pointers) = (truncated %v, %v), want (true, nil)", truncOver, err)
+		t.Fatalf("smartTruncate(over-budget circular pointers) = (truncated %v, %v), want (true, nil)", truncOver, err)
 	}
 	var parsedOver struct {
 		Ptrs []any
@@ -6730,7 +6892,7 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	}
 	const wantOverLen = maxSanitizeNodes - 1
 	if len(parsedOver.Ptrs) != wantOverLen || parsedOver.Ptrs[0] != circularRefPlaceholder || parsedOver.Ptrs[len(parsedOver.Ptrs)-1] != sanitizeBudgetPlaceholder {
-		t.Errorf("SmartTruncate(over-budget circular pointers) wrote %d items (first=%v, last=%v), want %d (first=%s, last=%s)", len(parsedOver.Ptrs), parsedOver.Ptrs[0], parsedOver.Ptrs[len(parsedOver.Ptrs)-1], wantOverLen, circularRefPlaceholder, sanitizeBudgetPlaceholder)
+		t.Errorf("smartTruncate(over-budget circular pointers) wrote %d items (first=%v, last=%v), want %d (first=%s, last=%s)", len(parsedOver.Ptrs), parsedOver.Ptrs[0], parsedOver.Ptrs[len(parsedOver.Ptrs)-1], wantOverLen, circularRefPlaceholder, sanitizeBudgetPlaceholder)
 	}
 
 	// Slice and map cycles are likewise bounded by maxSanitizeNodes.
@@ -6738,16 +6900,16 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	for i := range cyclicSlices {
 		cyclicSlices[i] = cyclicSlices
 	}
-	gotSliceCycle, truncSliceCycle, err := SmartTruncate(cyclicSlices, 100)
+	gotSliceCycle, truncSliceCycle, err := smartTruncate(cyclicSlices, 100, true)
 	if err != nil || !truncSliceCycle {
-		t.Fatalf("SmartTruncate(over-budget slice cycles) = (truncated %v, %v), want (true, nil)", truncSliceCycle, err)
+		t.Fatalf("smartTruncate(over-budget slice cycles) = (truncated %v, %v), want (true, nil)", truncSliceCycle, err)
 	}
 	var parsedSlices []any
 	if err := json.Unmarshal(gotSliceCycle, &parsedSlices); err != nil {
 		t.Fatalf("json.Unmarshal(over-budget slice cycles) error: %v", err)
 	}
 	if len(parsedSlices) != maxSanitizeNodes || parsedSlices[0] != circularRefPlaceholder || parsedSlices[len(parsedSlices)-1] != sanitizeBudgetPlaceholder {
-		t.Errorf("SmartTruncate(over-budget slice cycles) wrote %d items ending in %v, want %d ending in %s", len(parsedSlices), parsedSlices[len(parsedSlices)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
+		t.Errorf("smartTruncate(over-budget slice cycles) wrote %d items ending in %v, want %d ending in %s", len(parsedSlices), parsedSlices[len(parsedSlices)-1], maxSanitizeNodes, sanitizeBudgetPlaceholder)
 	}
 
 	cyclicMaps := make([]any, maxSanitizeNodes+10)
@@ -6755,9 +6917,9 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	for i := range cyclicMaps {
 		cyclicMaps[i] = rootMap
 	}
-	gotMapCycle, truncMapCycle, err := SmartTruncate(rootMap, 100)
+	gotMapCycle, truncMapCycle, err := smartTruncate(rootMap, 100, true)
 	if err != nil || !truncMapCycle {
-		t.Fatalf("SmartTruncate(over-budget map cycles) = (truncated %v, %v), want (true, nil)", truncMapCycle, err)
+		t.Fatalf("smartTruncate(over-budget map cycles) = (truncated %v, %v), want (true, nil)", truncMapCycle, err)
 	}
 	var parsedMap map[string][]any
 	if err := json.Unmarshal(gotMapCycle, &parsedMap); err != nil {
@@ -6765,11 +6927,12 @@ func TestJSONFormatter_CircularReferenceBudget(t *testing.T) {
 	}
 	items := parsedMap["items"]
 	if len(items) != maxSanitizeNodes-1 || items[0] != circularRefPlaceholder || items[len(items)-1] != sanitizeBudgetPlaceholder {
-		t.Errorf("SmartTruncate(over-budget map cycles) wrote %d items ending in %v, want %d ending in %s", len(items), items[len(items)-1], maxSanitizeNodes-1, sanitizeBudgetPlaceholder)
+		t.Errorf("smartTruncate(over-budget map cycles) wrote %d items ending in %v, want %d ending in %s", len(items), items[len(items)-1], maxSanitizeNodes-1, sanitizeBudgetPlaceholder)
 	}
 }
 
 func TestJSONFormatter_CollidingMapKeys(t *testing.T) {
+	runInParallel(t)
 	for _, tt := range []struct {
 		name      string
 		in        any
@@ -6807,14 +6970,37 @@ func TestJSONFormatter_CollidingMapKeys(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			gotOn, truncOn, err := SmartTruncate(tt.in, 1000)
+			gotOn, truncOn, err := smartTruncate(tt.in, 1000, true)
 			if err != nil || string(gotOn) != tt.wantOn || truncOn != tt.wantTrunc {
-				t.Errorf("SmartTruncate(%s) = (%s, %v, %v), want (%s, %v, nil)", tt.name, gotOn, truncOn, err, tt.wantOn, tt.wantTrunc)
+				t.Errorf("smartTruncate(%s) = (%s, %v, %v), want (%s, %v, nil)", tt.name, gotOn, truncOn, err, tt.wantOn, tt.wantTrunc)
 			}
 			gotOff, truncOff, err := smartTruncate(tt.in, 1000, false)
 			if err != nil || string(gotOff) != tt.wantOff || truncOff != tt.wantTrunc {
 				t.Errorf("smartTruncate(%s, redact off) = (%s, %v, %v), want (%s, %v, nil)", tt.name, gotOff, truncOff, err, tt.wantOff, tt.wantTrunc)
 			}
 		})
+	}
+}
+
+func TestJSONFormatter_DeclaredSensitiveTypeMapKey(t *testing.T) {
+	runInParallel(t)
+	type SyntaxToken int
+
+	gotMapOn, truncMapOn, err := smartTruncate(map[SyntaxToken]int{1: 12, 2: 9}, 1000, true)
+	if err != nil || string(gotMapOn) != `{"[REDACTED]":"[REDACTED]"}` || !truncMapOn {
+		t.Errorf("smartTruncate(map[SyntaxToken]int{1: 12, 2: 9}) = (%s, %v, %v), want (%s, true, nil)", gotMapOn, truncMapOn, err, `{"[REDACTED]":"[REDACTED]"}`)
+	}
+	gotMapOff, truncMapOff, err := smartTruncate(map[SyntaxToken]int{1: 12, 2: 9}, 1000, false)
+	if err != nil || string(gotMapOff) != `{"1":12,"2":9}` || truncMapOff {
+		t.Errorf("smartTruncate(map[SyntaxToken]int{1: 12, 2: 9}, redact off) = (%s, %v, %v), want (%s, false, nil)", gotMapOff, truncMapOff, err, `{"1":12,"2":9}`)
+	}
+
+	gotValOn, truncValOn, err := smartTruncate(SyntaxToken(7), 1000, true)
+	if err != nil || string(gotValOn) != `"[REDACTED]"` || !truncValOn {
+		t.Errorf("smartTruncate(SyntaxToken(7)) = (%s, %v, %v), want (%s, true, nil)", gotValOn, truncValOn, err, `"[REDACTED]"`)
+	}
+	gotValOff, truncValOff, err := smartTruncate(SyntaxToken(7), 1000, false)
+	if err != nil || string(gotValOff) != `7` || truncValOff {
+		t.Errorf("smartTruncate(SyntaxToken(7), redact off) = (%s, %v, %v), want (7, false, nil)", gotValOff, truncValOff, err)
 	}
 }

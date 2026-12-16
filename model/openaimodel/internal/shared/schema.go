@@ -18,8 +18,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -102,10 +103,43 @@ func preserveSchemaNumbers(val any) any {
 // deliberately. Its _enforce_strict_openai_schema rewrites an object only when
 // the schema already carries a properties key, which leaves one without to fail
 // the same request.
+//
+// When the root schema itself is a $ref into $defs (for example recursive model
+// schemas produced by JSON schema generators), the referenced definition is
+// inlined at the root instead of stripping $defs alongside $ref, because OpenAI
+// rejects a root $ref and $defs still need to remain available for nested refs.
 func EnforceStrictOpenAISchema(val any) {
 	schema, ok := val.(map[string]any)
 	if !ok {
 		return
+	}
+
+	// Inline a $ref pointing into sibling $defs (for example recursive schemas
+	// whose root is {"$ref": "#/$defs/...", "$defs": {...}}), keeping root
+	// keys and stopping on cyclic or unresolvable references.
+	if defsMap, ok := schema["$defs"].(map[string]any); ok {
+		seen := map[string]bool{}
+		for {
+			refStr, ok := schema["$ref"].(string)
+			if !ok {
+				break
+			}
+			name, ok := strings.CutPrefix(refStr, "#/$defs/")
+			if !ok || seen[name] {
+				break
+			}
+			target, ok := defsMap[name].(map[string]any)
+			if !ok {
+				break
+			}
+			seen[name] = true
+			delete(schema, "$ref")
+			for k, v := range target {
+				if _, exists := schema[k]; !exists {
+					schema[k] = cloneSchemaValue(v)
+				}
+			}
+		}
 	}
 
 	if _, hasRef := schema["$ref"]; hasRef {
@@ -118,7 +152,7 @@ func EnforceStrictOpenAISchema(val any) {
 	}
 
 	t, hasType := schema["type"]
-	isObj := hasType && t == "object"
+	isObj := hasType && isObjectType(t)
 	propsMap, _ := schema["properties"].(map[string]any)
 
 	if isObj {
@@ -127,12 +161,11 @@ func EnforceStrictOpenAISchema(val any) {
 			schema["properties"] = propsMap
 		}
 		schema["additionalProperties"] = false
-		req := make([]string, 0, len(propsMap))
-		for k := range propsMap {
-			req = append(req, k)
-		}
-		sort.Strings(req)
-		schema["required"] = req
+		// Strict mode rejects "required": null, so an empty propsMap must
+		// still yield a non-nil slice.
+		required := slices.AppendSeq(make([]string, 0, len(propsMap)), maps.Keys(propsMap))
+		slices.Sort(required)
+		schema["required"] = required
 	}
 
 	if defsVal, ok := schema["$defs"]; ok {
@@ -161,6 +194,44 @@ func EnforceStrictOpenAISchema(val any) {
 		if _, isMap := itemsVal.(map[string]any); isMap {
 			EnforceStrictOpenAISchema(itemsVal)
 		}
+	}
+}
+
+func isObjectType(t any) bool {
+	if s, ok := t.(string); ok {
+		return s == "object"
+	}
+	if arr, ok := t.([]any); ok {
+		return slices.Contains(arr, any("object"))
+	}
+	if arr, ok := t.([]string); ok {
+		return slices.Contains(arr, "object")
+	}
+	return false
+}
+
+func cloneSchemaValue(val any) any {
+	switch v := val.(type) {
+	case map[string]any:
+		cloned := make(map[string]any, len(v))
+		for k, child := range v {
+			cloned[k] = cloneSchemaValue(child)
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(v))
+		for i, child := range v {
+			cloned[i] = cloneSchemaValue(child)
+		}
+		return cloned
+	case []string:
+		return slices.Clone(v)
+	case json.RawMessage:
+		return slices.Clone(v)
+	case []byte:
+		return slices.Clone(v)
+	default:
+		return v
 	}
 }
 

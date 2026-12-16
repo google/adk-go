@@ -92,8 +92,8 @@ func WithA2AHeaders(h map[string]string) RemoteAgentOption {
 
 // WithMCPHTTPClient sets the HTTP client used to reach the MCP server. It
 // overrides the default (an Application Default Credentials client for
-// *.googleapis.com endpoints, else [http.DefaultClient]). The default has no
-// timeout; bound egress on the client's Transport rather than via
+// https://*.googleapis.com endpoints, else [http.DefaultClient]). The default
+// has no timeout; bound egress on the client's Transport rather than via
 // http.Client.Timeout, which is a deadline over the whole request and would
 // truncate streaming responses.
 func WithMCPHTTPClient(c *http.Client) MCPToolsetOption {
@@ -122,15 +122,26 @@ func (c *Client) egressClient(rawURL string, ec egressConfig) *http.Client {
 	return clientWithHeaders(base, ec.headers)
 }
 
-// isGoogleAPI reports whether rawURL points at a Google API endpoint. It mirrors
-// adk-python's _is_google_api.
+// isGoogleAPI reports whether a request to rawURL goes, over TLS, to a DNS name
+// under googleapis.com. It follows adk-python's is_googleapis_url and is
+// stricter in one way: the host may hold only the characters of a DNS name.
+// That leaves out an IP address, whose IPv6 zone can end in the suffix while
+// the address is anyone's. A URL with userinfo is rejected, because HTTP
+// clients disagree on which host it names.
 func isGoogleAPI(rawURL string) bool {
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || u.Scheme != "https" || u.User != nil {
 		return false
 	}
+	const suffix = ".googleapis.com"
 	host := u.Hostname()
-	return host == "googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
+	for i := range len(host) {
+		if c := host[i]; !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	i := len(host) - len(suffix)
+	return i >= 0 && strings.EqualFold(host[i:], suffix)
 }
 
 // clientWithHeaders returns a client that adds or overwrites the given static
@@ -175,7 +186,10 @@ const defaultA2AProtocolVersion = "0.3.0"
 // sub-agent. name is the full agent resource name.
 //
 // The agent card is taken from the registry's embedded card when present, and
-// otherwise synthesized from the agent's discrete fields. Egress auth is left to
+// otherwise synthesized from the agent's discrete fields. An embedded card may
+// use either the A2A 1.0 shape or the 0.3 shape: a 0.3 card
+// names its endpoint in a top-level url, with preferredTransport and
+// additionalInterfaces, instead of supportedInterfaces. Egress auth is left to
 // the caller: pass [WithA2AHTTPClient] (and/or [WithA2AHeaders]) to authenticate
 // requests to the remote agent.
 func (c *Client) RemoteAgent(ctx context.Context, name string, opts ...RemoteAgentOption) (agent.Agent, error) {
@@ -224,20 +238,15 @@ func a2aClientFactory(httpClient *http.Client) *a2aclient.Factory {
 // synthesizing one. resourceName is used as a fallback name.
 func agentCard(info *Agent, resourceName string) (card *a2a.AgentCard, name string, err error) {
 	if info.Card != nil && info.Card.Type == cardTypeA2AAgentCard && len(info.Card.Content) > 0 {
-		var embedded a2a.AgentCard
-		if err := json.Unmarshal(info.Card.Content, &embedded); err != nil {
-			return nil, "", fmt.Errorf("agentregistry: decoding embedded agent card for %q: %w", resourceName, err)
-		}
-		// Fail fast: an interface-less card would otherwise only error at the
-		// first invocation, deep in the a2a client, without the resource name.
-		if len(embedded.SupportedInterfaces) == 0 {
-			return nil, "", fmt.Errorf("agentregistry: embedded agent card for %q has no supported interfaces", resourceName)
+		embedded, err := parseEmbeddedCard(info.Card.Content, resourceName)
+		if err != nil {
+			return nil, "", err
 		}
 		agentName := cleanName(embedded.Name)
 		if agentName == "" {
 			return nil, "", fmt.Errorf("agentregistry: embedded agent card for %q has an empty name", resourceName)
 		}
-		return &embedded, agentName, nil
+		return embedded, agentName, nil
 	}
 
 	url, version, transport, ok := connectionURI(info.Protocols, nil, protocolTypeA2AAgent, "")
@@ -279,6 +288,69 @@ func agentCard(info *Agent, resourceName string) (card *a2a.AgentCard, name stri
 	return card, agentName, nil
 }
 
+// parseEmbeddedCard decodes the agent card a registry record embeds. Content
+// that decodes as an A2A 1.0 card with at least one supportedInterfaces entry
+// is used as decoded. Anything else is read through the A2A 0.3 compatibility
+// parser, as adk-python does (_compat.parse_agent_card): a 0.3 card carries its
+// endpoint in a top-level url, so it decodes as a 1.0 card with no interface,
+// and a card with 0.3-form securitySchemes does not decode as 1.0 at all. The
+// compatibility parser also accepts 1.0 fields, so such a card keeps its
+// supportedInterfaces. Unlike adk-python, a clean 1.0 card skips that parser,
+// which would map 0.3-only fields such as supportsAuthenticatedExtendedCard
+// onto it.
+//
+// When neither reading yields an interface, the error is the 1.0 decode error
+// if there was one, and a no-interfaces error otherwise. Errors from the 0.3
+// parser are dropped: some echo the offending card JSON, which can carry
+// customer content.
+func parseEmbeddedCard(content []byte, resourceName string) (*a2a.AgentCard, error) {
+	var card a2a.AgentCard
+	decodeErr := json.Unmarshal(content, &card)
+	if decodeErr == nil && len(card.SupportedInterfaces) > 0 {
+		return &card, nil
+	}
+	if legacy := parseLegacyCard(content); legacy != nil {
+		return legacy, nil
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("agentregistry: decoding embedded agent card for %q: %w", resourceName, decodeErr)
+	}
+	// Fail fast: an interface-less card would otherwise only error at the
+	// first invocation, deep in the a2a client, without the resource name.
+	return nil, fmt.Errorf("agentregistry: embedded agent card for %q has no supported interfaces", resourceName)
+}
+
+// parseLegacyCard reads content with the a2av0 compatibility parser, which
+// takes 0.3 fields and 1.0 fields alike, preferring the 1.0 field when a card
+// has both, and returns the card in the 1.0 shape.
+// It returns nil when the parser fails or the card has no interface.
+func parseLegacyCard(content []byte) *a2a.AgentCard {
+	// The 0.3 card schema makes preferredTransport default to JSONRPC, but the
+	// a2av0 parser builds the interface for the top-level url only when the
+	// field is set, so a url-only card would convert to no interface.
+	var probe struct {
+		URL                string `json:"url"`
+		PreferredTransport string `json:"preferredTransport"`
+	}
+	if json.Unmarshal(content, &probe) == nil && probe.URL != "" && probe.PreferredTransport == "" {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(content, &raw); err != nil {
+			return nil
+		}
+		raw["preferredTransport"] = json.RawMessage(`"` + a2a.TransportProtocolJSONRPC + `"`)
+		patched, err := json.Marshal(raw)
+		if err != nil {
+			return nil
+		}
+		content = patched
+	}
+	card, err := a2av0.NewAgentCardParser()(content)
+	if err != nil || len(card.SupportedInterfaces) == 0 {
+		return nil
+	}
+	return card
+}
+
 func toA2ASkills(skills []Skill) []a2a.AgentSkill {
 	if len(skills) == 0 {
 		return nil
@@ -300,9 +372,9 @@ func toA2ASkills(skills []Skill) []a2a.AgentSkill {
 // streamable-HTTP MCP connection. name is the full MCP server resource name.
 //
 // The endpoint is resolved preferring the JSONRPC binding, then HTTP_JSON. By
-// default, requests to *.googleapis.com endpoints are authenticated with the
-// registry's Application Default Credentials; use [WithMCPHTTPClient] and/or
-// [WithMCPHeaders] to override or augment egress.
+// default, requests to https://*.googleapis.com endpoints are authenticated
+// with the registry's Application Default Credentials; use [WithMCPHTTPClient]
+// and/or [WithMCPHeaders] to override or augment egress.
 //
 // Callers must close the returned toolset as described in [mcptoolset.New].
 func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolsetOption) (tool.Toolset, error) {

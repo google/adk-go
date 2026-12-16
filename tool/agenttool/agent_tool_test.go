@@ -17,6 +17,7 @@ package agenttool_test
 import (
 	"iter"
 	"log"
+	"maps"
 	"strings"
 	"testing"
 
@@ -391,6 +392,76 @@ func TestAgentTool_Run_CodeParts(t *testing.T) {
 			}
 			if !cmp.Equal(got, tt.want) {
 				t.Error("Run returned an unexpected tool result")
+			}
+		})
+	}
+}
+
+func TestAgentTool_Run_StructuredOutputCodeParts(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"ok": {Type: genai.TypeBoolean}},
+		Required:   []string{"ok"},
+	}
+	tests := []struct {
+		name  string
+		parts []*genai.Part
+		want  map[string]any
+	}{
+		{
+			name: "executable_code",
+			parts: []*genai.Part{
+				{ExecutableCode: &genai.ExecutableCode{Code: "print(1)", Language: genai.LanguagePython}},
+				{Text: `{"ok":true}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "execution_result",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "1\n", Outcome: genai.OutcomeOK}},
+				{Text: `{"ok":true}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "split_json",
+			parts: []*genai.Part{
+				{Text: `{"ok":tr`},
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "1\n", Outcome: genai.OutcomeOK}},
+				{Text: `ue}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "code_only",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "{\"ok\":true}\n", Outcome: genai.OutcomeOK}},
+			},
+			want: map[string]any{"result": ""},
+		},
+		{
+			name: "execution_result_with_whitespace_only_text",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "{\"ok\":true}\n", Outcome: genai.OutcomeOK}},
+				{Text: "\n"},
+			},
+			want: map[string]any{"result": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			llm := &testutil.MockModel{
+				Responses: []*genai.Content{{Role: genai.RoleModel, Parts: tt.parts}},
+			}
+			child := createAgentWithModel(t, nil, outputSchema, llm)
+			wrapped := agenttool.New(child, nil).(toolinternal.FunctionTool)
+			got, err := wrapped.Run(createToolContext(t, child), map[string]any{"request": "calculate"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("Run() result diff (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1045,5 +1116,55 @@ func TestAgentTool_Run_SkipSummarizationNotSetOnInvalidArgs(t *testing.T) {
 				t.Error("SkipSummarization = true after invalid arguments, want false so the parent model can retry")
 			}
 		})
+	}
+}
+
+func TestAgentTool_Run_ForwardsTempState(t *testing.T) {
+	var gotState map[string]any
+	child, err := agent.New(agent.Config{
+		Name: "state_reader",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				gotState = maps.Collect(ctx.Session().State().All())
+				event := session.NewEvent(ctx, ctx.InvocationID())
+				event.Author = "state_reader"
+				event.Content = genai.NewContentFromText("done", genai.RoleModel)
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	toolCtx := createToolContext(t, child)
+	for k, v := range map[string]any{
+		"app:theme":     "dark",
+		"user:locale":   "en",
+		"topic":         "go",
+		"temp:scratch":  "secret",
+		"_adk_internal": "skip",
+	} {
+		if err := toolCtx.State().Set(k, v); err != nil {
+			t.Fatalf("State().Set(%q) error = %v", k, err)
+		}
+	}
+
+	toolImpl, ok := agenttool.New(child, nil).(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+	if _, err := toolImpl.Run(toolCtx, map[string]any{"request": "check state"}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	wantState := map[string]any{
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+		"temp:scratch": "secret",
+	}
+	if diff := cmp.Diff(wantState, gotState); diff != "" {
+		t.Errorf("sub-agent state mismatch (-want +got):\n%s", diff)
 	}
 }

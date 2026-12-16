@@ -45,6 +45,8 @@ import (
 // the 'originalFunctionCall' or block it and return an error.
 const FunctionCallName = "adk_request_confirmation"
 
+// BEGIN_GENERATED_CODE: ToolConfirmation
+
 // ToolConfirmation represents the state and details of a user confirmation request
 // for a tool execution.
 type ToolConfirmation struct {
@@ -62,6 +64,8 @@ type ToolConfirmation struct {
 	// The structure of the Payload is application-specific.
 	Payload any `json:"payload"`
 }
+
+// END_GENERATED_CODE: ToolConfirmation
 
 // OriginalCallFrom retrieves the underlying, original function call from a tool confirmation wrapper.
 //

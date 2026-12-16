@@ -13,6 +13,14 @@
 // limitations under the License.
 
 // Package sequentialagent provides an agent that runs its sub-agents in a sequence.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with a
+// linear chain of [google.golang.org/adk/v2/workflow] edges instead (for
+// example, wrap each agent with [google.golang.org/adk/v2/workflow.NewAgentNode]
+// and connect them with [google.golang.org/adk/v2/workflow.Chain] starting from
+// [google.golang.org/adk/v2/workflow.Start]). Workflow agents cannot yet run
+// live, so [google.golang.org/adk/v2/runner.Runner.RunLive] rejects them while
+// it accepts a SequentialAgent.
 package sequentialagent
 
 import (
@@ -55,6 +63,10 @@ func (s *seqAgent) FindAgent(name string) agent.Agent {
 // SequentialAgent executes its sub-agents once, in the order they are listed.
 // Use the SequentialAgent when you want the execution to occur in a fixed,
 // strict order.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// [google.golang.org/adk/v2/workflow.Chain] instead. Workflow agents cannot
+// yet run live, see the package documentation.
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("SequentialAgent doesn't allow custom Run implementations")
@@ -80,6 +92,8 @@ func New(cfg Config) (agent.Agent, error) {
 }
 
 // Config defines the configuration for a SequentialAgent.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.Config] instead.
 type Config struct {
 	// Basic agent setup.
 	AgentConfig agent.Config
@@ -98,7 +112,7 @@ func (a *sequentialAgent) Run(ctx agent.InvocationContext) iter.Seq2[*session.Ev
 			subAgents = subAgents[indexes[0]:]
 		}
 		for _, subAgent := range subAgents {
-			for event, err := range subAgent.Run(ctx) {
+			for event, err := range subAgent.Run(utils.PassErrRelay(ctx, subAgent)) {
 				// A failed sub-agent ends the sequence, as in adk-python: later
 				// sub-agents would run without the output they depend on.
 				if !yield(event, err) || err != nil {
@@ -117,30 +131,42 @@ type sequentialLiveSession struct {
 
 func (s *sequentialLiveSession) Send(req agent.LiveRequest) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+	closed, activeSess := s.closed, s.activeSess
+	s.mu.Unlock()
+	if closed {
 		return fmt.Errorf("session is closed")
 	}
-	if s.activeSess == nil {
+	if activeSess == nil {
 		return fmt.Errorf("no active sub-agent live session")
 	}
-	return s.activeSess.Send(req)
+	return activeSess.Send(req)
 }
 
 func (s *sequentialLiveSession) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closed = true
-	if s.activeSess != nil {
-		return s.activeSess.Close()
+	activeSess := s.activeSess
+	s.mu.Unlock()
+	if activeSess != nil {
+		return activeSess.Close()
 	}
 	return nil
 }
 
-func (s *sequentialLiveSession) setActiveSession(sess agent.LiveSession) {
+func (s *sequentialLiveSession) isClosed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *sequentialLiveSession) setActiveSession(sess agent.LiveSession) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	s.activeSess = sess
+	return true
 }
 
 func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
@@ -169,6 +195,9 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 	var injectSubAgents func(agents []agent.Agent)
 	injectSubAgents = func(agents []agent.Agent) {
 		for _, subAgent := range agents {
+			if llmAgent, ok := subAgent.(llminternal.Agent); ok && llminternal.Reveal(llmAgent).OutputArtifact != "" {
+				continue
+			}
 			if visited[subAgent] {
 				continue
 			}
@@ -211,6 +240,9 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 
 	wrappedIter := func(yield func(*session.Event, error) bool) {
 		for _, subAgent := range subAgents {
+			if seqSess.isClosed() {
+				return
+			}
 			liveAgent, ok := subAgent.(liveRunner)
 			if !ok {
 				if !yield(nil, fmt.Errorf("sub-agent %s does not support Live Run", subAgent.Name())) {
@@ -228,15 +260,15 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 				return
 			}
 
-			seqSess.setActiveSession(subSess)
-
-			for ev, err := range innerIter {
-				// A failed sub-agent ends the sequence, as in Run.
-				if !yield(ev, err) || err != nil {
-					if err := subSess.Close(); err != nil {
-						log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
+			if seqSess.setActiveSession(subSess) {
+				for ev, err := range innerIter {
+					// A failed sub-agent ends the sequence, as in Run.
+					if !yield(ev, err) || err != nil {
+						if err := subSess.Close(); err != nil {
+							log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
+						}
+						return
 					}
-					return
 				}
 			}
 			if err := subSess.Close(); err != nil {
