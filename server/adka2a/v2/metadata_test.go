@@ -161,3 +161,50 @@ func TestMetadataTwoWayConversion(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessA2AMeta_TaskArtifactUpdate(t *testing.T) {
+	t.Run("restores actions from artifact metadata when event metadata is nil", func(t *testing.T) {
+		event := &session.Event{}
+		err := processA2AMeta(&a2a.TaskArtifactUpdateEvent{
+			Metadata: nil,
+			Artifact: &a2a.Artifact{
+				ID:       "a1",
+				Metadata: map[string]any{metadataEscalateKey: true},
+			},
+		}, event)
+		if err != nil {
+			t.Fatalf("processA2AMeta() error = %v", err)
+		}
+		if !event.Actions.Escalate {
+			t.Errorf("event.Actions.Escalate = false, want true")
+		}
+	})
+
+	t.Run("does not mutate caller event metadata map", func(t *testing.T) {
+		eventMeta := map[string]any{"caller_key": "val"}
+		event := &session.Event{}
+		err := processA2AMeta(&a2a.TaskArtifactUpdateEvent{
+			Metadata: eventMeta,
+			Artifact: &a2a.Artifact{
+				ID:       "a1",
+				Metadata: map[string]any{metadataEscalateKey: true},
+			},
+		}, event)
+		if err != nil {
+			t.Fatalf("processA2AMeta() error = %v", err)
+		}
+		if !event.Actions.Escalate {
+			t.Errorf("event.Actions.Escalate = false, want true")
+		}
+		if _, leaked := eventMeta[metadataEscalateKey]; leaked {
+			t.Errorf("processA2AMeta mutated caller Metadata map: %v", eventMeta)
+		}
+	})
+
+	t.Run("nil artifact does not panic", func(t *testing.T) {
+		event := &session.Event{}
+		if err := processA2AMeta(&a2a.TaskArtifactUpdateEvent{Artifact: nil}, event); err != nil {
+			t.Fatalf("processA2AMeta() error = %v", err)
+		}
+	})
+}

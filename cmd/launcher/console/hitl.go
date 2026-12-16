@@ -61,15 +61,7 @@ func collectPendingInterrupts(events []*session.Event) []pendingInterrupt {
 		for _, id := range ev.LongRunningToolIDs {
 			lr[id] = struct{}{}
 		}
-		c := ev.Content
-		if c == nil {
-			continue
-		}
-		for _, p := range c.Parts {
-			fc := p.FunctionCall
-			if fc == nil {
-				continue
-			}
+		for fc := range ev.FunctionCalls() {
 			if _, isInterrupt := lr[fc.ID]; !isInterrupt {
 				continue
 			}

@@ -16,6 +16,7 @@ package console
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -121,11 +122,14 @@ func (in *consoleInput) close() error {
 func (in *consoleInput) readLines(reader *bufio.Reader) {
 	for {
 		line, err := reader.ReadString('\n')
+		// A final line without a newline is still delivered (#2198).
+		if len(line) > 0 && (err == nil || errors.Is(err, io.EOF)) {
+			in.lines <- line
+		}
 		if err != nil {
 			in.errs <- err
 			return
 		}
-		in.lines <- line
 	}
 }
 
