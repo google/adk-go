@@ -16,8 +16,8 @@ package session_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/platform"
@@ -916,27 +917,16 @@ func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
 	inputState["topic"] = "mutated"
 	inputState["injected"] = "bad"
 
+	wantState := map[string]any{
+		"app:theme":   "dark",
+		"user:locale": "en",
+		"topic":       "go",
+	}
 	checkState := func(t *testing.T, label string, st session.ReadonlyState) {
 		t.Helper()
-		if val, err := st.Get("temp:scratch"); !errors.Is(err, session.ErrStateKeyNotExist) {
-			t.Errorf("%s: Get(temp:scratch) = (%v, %v), want ErrStateKeyNotExist", label, val, err)
-		}
-		if val, err := st.Get("injected"); !errors.Is(err, session.ErrStateKeyNotExist) {
-			t.Errorf("%s: Get(injected) = (%v, %v), want ErrStateKeyNotExist", label, val, err)
-		}
-		for k, want := range map[string]any{
-			"app:theme":   "dark",
-			"user:locale": "en",
-			"topic":       "go",
-		} {
-			got, err := st.Get(k)
-			if err != nil {
-				t.Errorf("%s: Get(%q) error = %v, want %v", label, k, err, want)
-				continue
-			}
-			if got != want {
-				t.Errorf("%s: Get(%q) = %v, want %v", label, k, got, want)
-			}
+		gotState := maps.Collect(st.All())
+		if diff := cmp.Diff(wantState, gotState); diff != "" {
+			t.Errorf("%s: State() mismatch (-want +got):\n%s", label, diff)
 		}
 	}
 
