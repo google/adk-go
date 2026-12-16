@@ -101,6 +101,26 @@ func TestRequestBodyObjectRequired(t *testing.T) {
 	}
 }
 
+func TestRequestBodyFormEncoding(t *testing.T) {
+	op := `{
+  "requestBody": {"content": {"application/x-www-form-urlencoded": {
+    "schema": {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}, "name": {"type": "string"}}},
+    "encoding": {"tags": {"style": "pipeDelimited", "explode": false}}
+  }}}
+}`
+	params := parseOp(t, op, false)
+	got := map[string]*apiParameter{}
+	for _, p := range params {
+		got[p.originalName] = p
+	}
+	if tags := got["tags"]; tags == nil || tags.style != "pipeDelimited" || tags.explode == nil || *tags.explode {
+		t.Errorf("tags = %+v, want style pipeDelimited and explode false", tags)
+	}
+	if name := got["name"]; name == nil || name.style != "" || name.explode != nil {
+		t.Errorf("name = %+v, want no encoding", name)
+	}
+}
+
 func TestRequestBodyArray(t *testing.T) {
 	op := `{
   "requestBody": {"content": {"application/json": {"schema": {"type": "array", "items": {"type": "object", "properties": {

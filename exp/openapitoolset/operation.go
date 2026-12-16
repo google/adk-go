@@ -34,8 +34,9 @@ type apiParameter struct {
 	// schema is the argument's JSON schema as it appears in the declaration.
 	schema   map[string]any
 	required bool
-	// style and explode are a query parameter's OpenAPI serialization, left
-	// at "" and nil for the location's default.
+	// style and explode are the OpenAPI serialization of a query parameter,
+	// or of a property of an application/x-www-form-urlencoded body (from the
+	// media type's encoding), left at "" and nil for the default.
 	style   string
 	explode *bool
 }
@@ -195,7 +196,12 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool) ([]*apiPa
 			if ps == nil {
 				ps = map[string]any{}
 			}
-			params = append(params, newAPIParameter(name, "body", ps, required[name], preserveNames))
+			param := newAPIParameter(name, "body", ps, required[name], preserveNames)
+			if enc := media.Encoding[name]; enc != nil {
+				param.style = enc.Style
+				param.explode = enc.Explode
+			}
+			params = append(params, param)
 		}
 		return params, info, nil
 	case "array":

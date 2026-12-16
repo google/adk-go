@@ -341,6 +341,47 @@ func TestPrepareRequestFormData(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestFormDataSerialization(t *testing.T) {
+	explodeFalse := false
+	params := []*apiParameter{
+		{originalName: "name", pyName: "name", location: "body"},
+		{originalName: "nick", pyName: "nick", location: "body"},
+		{originalName: "tags", pyName: "tags", location: "body"},
+		{originalName: "csv", pyName: "csv", location: "body", explode: &explodeFalse},
+		{originalName: "pipes", pyName: "pipes", location: "body", style: "pipeDelimited"},
+		{originalName: "meta", pyName: "meta", location: "body"},
+		{originalName: "filter", pyName: "filter", location: "body", style: "deepObject"},
+	}
+	tool := testTool(sampleEndpoint, params,
+		&requestBodyInfo{mediaType: "application/x-www-form-urlencoded", object: true})
+	tests := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"scalars", map[string]any{"name": "Rex", "tags": true}, "name=Rex&tags=true"},
+		{"nil is blank", map[string]any{"name": "Rex", "nick": nil}, "name=Rex&nick="},
+		{"array repeats key", map[string]any{"tags": []any{"a", "b"}}, "tags=a&tags=b"},
+		{"empty array omitted", map[string]any{"name": "Rex", "tags": []any{}}, "name=Rex"},
+		{"explode false joins", map[string]any{"csv": []any{"a", "b"}}, "csv=a%2Cb"},
+		{"pipeDelimited", map[string]any{"pipes": []any{"a", "b"}}, "pipes=a%7Cb"},
+		{"object spreads", map[string]any{"meta": map[string]any{"k": "v", "n": 1.0}}, "k=v&n=1"},
+		{"object cannot overwrite a field", map[string]any{"name": "Rex", "meta": map[string]any{"name": "Mallory", "k": "v"}}, "k=v&name=Rex"},
+		{"deepObject", map[string]any{"filter": map[string]any{"k": "v"}}, "filter%5Bk%5D=v"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := tool.prepareRequest(tc.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(req.body); got != tc.want {
+				t.Errorf("body = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPrepareRequestMultipart(t *testing.T) {
 	tool := testTool(sampleEndpoint,
 		[]*apiParameter{{originalName: "file1", pyName: "file1", location: "body"}},

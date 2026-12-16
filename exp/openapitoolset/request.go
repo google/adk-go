@@ -287,7 +287,7 @@ func (t *RESTAPITool) buildBody(req *preparedRequest, args map[string]any) error
 		req.body = encoded
 		req.contentType = mediaType
 	case mediaType == "application/x-www-form-urlencoded":
-		form, err := formValues(bodyData)
+		form, err := t.formValues(bodyData)
 		if err != nil {
 			return err
 		}
@@ -479,8 +479,8 @@ func paramStringForPath(v any) (s string, empty bool) {
 func paramString(v any) string {
 	switch v := v.(type) {
 	case nil:
-		// Python str(None). Path, query, header and cookie values skip nil
-		// before they get here, so only a nil form field reaches it.
+		// Python str(None). Path, query, header, cookie and form values skip
+		// nil before they get here, and so do nil items of a list or object.
 		return "None"
 	case bool:
 		if v {
@@ -551,15 +551,42 @@ func percentEncode(s string) string {
 	return b.String()
 }
 
-// formValues builds form fields from an object body.
-func formValues(bodyData any) (url.Values, error) {
+// formValues builds the fields of an application/x-www-form-urlencoded body
+// from an object body. Each property is serialized as a query parameter of
+// its encoding's style and explode would be (OpenAPI Encoding Object), so by
+// default an array repeats its key (tags=a&tags=b), an object spreads into
+// its properties, and an empty array or object is left out. A nil property
+// is sent with an empty value, as adk-python's httpx does, rather than
+// Python's "None".
+func (t *RESTAPITool) formValues(bodyData any) (url.Values, error) {
 	obj, ok := bodyData.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("form body must be an object, got %T", bodyData)
 	}
+	byName := map[string]*apiParameter{}
+	for _, p := range t.params {
+		if p.location == "body" {
+			byName[p.originalName] = p
+		}
+	}
 	form := url.Values{}
 	for _, k := range slices.Sorted(mapKeys(obj)) {
-		form.Set(k, paramString(obj[k]))
+		v := obj[k]
+		if v == nil {
+			form.Add(k, "")
+			continue
+		}
+		p := byName[k]
+		if p == nil {
+			p = &apiParameter{originalName: k}
+		}
+		for _, entry := range serializeQueryParam(p, v) {
+			// An exploded object must not write another property's field.
+			if entry.key != k && byName[entry.key] != nil {
+				continue
+			}
+			form[entry.key] = append(form[entry.key], entry.values...)
+		}
 	}
 	return form, nil
 }
