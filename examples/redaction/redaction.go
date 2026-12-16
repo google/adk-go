@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -265,7 +266,8 @@ func rewriteValue(v any, f func(string) string) any {
 		return v
 	default:
 		// Other typed values, such as a tool's []map[string]string result, are
-		// rewritten through their JSON form.
+		// rewritten through their JSON form. A value with nothing to redact is
+		// returned as it was, so an int next to a redacted value stays an int.
 		b, err := json.Marshal(v)
 		if err != nil {
 			return v
@@ -274,6 +276,9 @@ func rewriteValue(v any, f func(string) string) any {
 		if err := json.Unmarshal(b, &j); err != nil {
 			return v
 		}
-		return rewriteValue(j, f)
+		if out := rewriteValue(j, f); !reflect.DeepEqual(out, j) {
+			return out
+		}
+		return v
 	}
 }

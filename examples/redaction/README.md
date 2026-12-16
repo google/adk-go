@@ -127,10 +127,13 @@ model, and runs offline.
   and state delta of every partial event. The client receives the reply once,
   redacted, when the final event arrives.
 - **Strings in content and state deltas are redacted.** Typed values inside tool
-  arguments, tool results and state deltas are rewritten through their JSON form,
-  so they come back as JSON-decoded types. That covers a `[]map[string]string`
-  result and the `*genai.FunctionCall` in a confirmation request. A value
+  arguments, tool results and state deltas are rewritten through their JSON form.
+  That covers a `[]map[string]string` result and the `*genai.FunctionCall` in a
+  confirmation request. A typed value that holds a match comes back as
+  JSON-decoded types, and one with nothing to redact keeps its Go type. A value
   `encoding/json` cannot marshal is left as it is. These are not rewritten:
+  - A `[]byte` value, which JSON encodes as base64, so the pattern never sees
+    the original text.
   - Attachments in `InlineData` parts. With `SaveInputBlobsAsArtifacts` they are
     written to the artifact service as they arrived.
   - An agent's `OutputArtifact`, which is saved before the plugin sees the event.
@@ -138,10 +141,11 @@ model, and runs offline.
   - Other event fields, such as grounding and citation metadata,
     `CustomMetadata`, `ErrorMessage`, `Output` and
     `Actions.RequestedToolConfirmations`.
-- **`temp:` state holds the placeholder too.** The plugin redacts `temp:` keys
-  like any other, because the caller receives the event before the session drops
-  them. The session still copies the delta into live state, so a later tool in
-  the same turn reads the placeholder from a `temp:` key.
+- **State holds the placeholder, within the turn too.** The session copies the
+  redacted state delta into live state, so a later tool in the same turn reads
+  the placeholder from any key the plugin redacted. That includes `temp:` keys,
+  which the plugin redacts like any other because the caller receives the event
+  before the session drops them.
 - **A confirmed tool gets the placeholder.** A tool with `RequireConfirmation`
   runs in the run that answers the confirmation, after the first run's originals
   are gone, so it receives the placeholder instead of the value.

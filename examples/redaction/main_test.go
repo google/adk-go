@@ -567,6 +567,37 @@ func TestRestoreSystemInstruction(t *testing.T) {
 	red.restore(key, &model.LLMRequest{}) // a request without Config must not panic
 }
 
+// TestRewriteKeepsUnchangedTypes checks that a typed value with nothing to
+// redact keeps its Go type when another value in the same payload is redacted.
+func TestRewriteKeepsUnchangedTypes(t *testing.T) {
+	red := newRedactor(ssnPattern)
+	got, changed := red.redactMap(invocationKey{invocationID: "inv"}, map[string]any{
+		"count": 3,
+		"ids":   []int{1, 2},
+		"raw":   []byte(ssn), // JSON encodes []byte as base64, so it is not redacted
+		"ssns":  []map[string]string{{"ssn": ssn}},
+	})
+	if !changed {
+		t.Fatal("redactMap reported no change")
+	}
+	if n, ok := got["count"].(int); !ok || n != 3 {
+		t.Errorf("count = %#v, want int 3", got["count"])
+	}
+	if ids, ok := got["ids"].([]int); !ok || len(ids) != 2 {
+		t.Errorf("ids = %#v, want []int{1, 2}", got["ids"])
+	}
+	if raw, ok := got["raw"].([]byte); !ok || string(raw) != ssn {
+		t.Errorf("raw = %#v, want the []byte unchanged", got["raw"])
+	}
+	b, err := json.Marshal(got["ssns"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), ssn) {
+		t.Errorf("ssns = %s, want the SSN redacted", b)
+	}
+}
+
 func TestRedactionConcurrentAndSessionIsolation(t *testing.T) {
 	red := newRedactor(ssnPattern)
 	p, err := red.plugin()
