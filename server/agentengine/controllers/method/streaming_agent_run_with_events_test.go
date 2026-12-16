@@ -26,6 +26,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -175,6 +177,7 @@ func (s getErrorService) Get(context.Context, *session.GetRequest) (*session.Get
 func TestEnsureBackendSession_GetError(t *testing.T) {
 	const resourceName = "projects/111111111111/locations/global/collections/default_collection/engines/test-engine/sessions/12345678901234567890"
 	errBackend := errors.New("backend unavailable")
+	errDenied := status.Error(codes.PermissionDenied, "permission denied")
 
 	tests := []struct {
 		name      string
@@ -187,6 +190,17 @@ func TestEnsureBackendSession_GetError(t *testing.T) {
 			sessionID: "backend-session",
 			getErr:    errBackend,
 			wantErr:   errBackend,
+		},
+		{
+			name:      "other status code is returned",
+			sessionID: "backend-session",
+			getErr:    fmt.Errorf("error fetching session: %w", errDenied),
+			wantErr:   errDenied,
+		},
+		{
+			name:      "invalid session name starts a new one",
+			sessionID: "nonExistent",
+			getErr:    fmt.Errorf("error fetching session: %w", status.Error(codes.InvalidArgument, "Invalid Session resource name.")),
 		},
 		{
 			name:      "missing session starts a new one",

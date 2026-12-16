@@ -25,6 +25,8 @@ import (
 	"strings"
 
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"google.golang.org/adk/v2/agent"
@@ -167,7 +169,8 @@ func decodeStreamingAgentRunWithEventsRequest(req *models.StreamingAgentRunWithE
 // backend session ID. This method treats the incoming session_id as either a
 // backend ADK session ID returned by a previous response, or an external
 // first-turn resource that needs a newly-created backend session. A failure to
-// look up any other ID, apart from session.ErrNotFound, is returned.
+// look up any other ID is returned, unless it reports the session as missing
+// (session.ErrNotFound) or the ID as invalid (INVALID_ARGUMENT).
 func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Context, req *models.StreamingAgentRunWithEventsRunRequest, requestedSessionID string) error {
 	if requestedSessionID == "" {
 		return nil
@@ -190,12 +193,12 @@ func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Co
 		req.SessionID = getResp.Session.ID()
 		return nil
 	}
-	// Creating a session after a failure other than session.ErrNotFound would
-	// leave the caller's history behind without telling them. A resource name
-	// gets a new session on any failure: a backend may reject it rather than
-	// report it missing, and it names no backend session whose history could be
-	// lost.
-	if err != nil && !errors.Is(err, session.ErrNotFound) && !strings.HasPrefix(requestedSessionID, "projects/") {
+	// Creating a session after any other failure would leave the caller's history
+	// behind without telling them. Vertex AI answers a malformed session name with
+	// INVALID_ARGUMENT. A resource name gets a new session on any failure: a
+	// backend may reject it locally, and it names no backend session whose history
+	// could be lost.
+	if err != nil && !errors.Is(err, session.ErrNotFound) && status.Code(err) != codes.InvalidArgument && !strings.HasPrefix(requestedSessionID, "projects/") {
 		return fmt.Errorf("sessionService.Get() failed: %w", err)
 	}
 
