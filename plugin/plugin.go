@@ -18,10 +18,13 @@
 package plugin
 
 import (
+	"context"
+
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -210,9 +213,16 @@ type AfterRunCallback func(agent.InvocationContext)
 //
 // A panicking callback is recovered so the remaining callbacks still run and
 // the original error is still yielded, matching adk-python's
-// on_agent_error_callback. A cancellation or deadline error is not reported
-// when the invocation's own context is done, matching adk-python's handling of
-// task cancellation; timeouts raised inside the run are reported. Callbacks may
+// on_agent_error_callback. An error is compared against the failing agent's
+// own context: when that context is done, a cancellation or deadline error is
+// not reported, matching adk-python's handling of task cancellation — and that
+// covers a deadline a parent agent or a workflow node imposed on it, since
+// that deadline lives on the agent's own context. The context's cancellation
+// cause, or any error wrapping it, is suppressed too, because errors.Is
+// cannot tell an echo of the cancellation from an unrelated failure that
+// wraps it; a caller that cancels with a cause should use an error value it
+// owns. Errors that escape while the agent's context is still live are
+// reported. Callbacks may
 // be invoked concurrently by parallel sub-agents and must be safe for
 // concurrent use. An error from a sub-agent is reported once for each ancestor
 // as it propagates, matching adk-python; callbacks that count failures should
@@ -222,3 +232,35 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
+
+// pluginLister decouples package plugin from internal/plugininternal to avoid
+// an import cycle. Unlike adk-python, which exposes
+// invocation_context.plugin_manager directly (invocation_context.py:224), Go
+// keeps PluginManager internal and exposes the active plugins through ctx so
+// agent.InvocationContext stays backward-compatible.
+type pluginLister interface {
+	Plugins() []*Plugin
+}
+
+// FromContext returns a shallow copy of the plugins active on the runner
+// driving ctx, in registration order. It returns nil if ctx is nil or carries
+// no plugins.
+//
+// Custom agents that run models or tools outside ADK's built-in LLM loop can
+// pass an [agent.InvocationContext], an [agent.Context], or any context derived
+// from them to FromContext and invoke callbacks (such as model and tool hooks)
+// on the runner's plugins without requiring callers to register plugins
+// separately.
+//
+// FromContext is safe for concurrent use. The runner owns the returned plugins'
+// lifecycle; callers must not call [Plugin.Close] on them.
+func FromContext(ctx context.Context) []*Plugin {
+	if ctx == nil {
+		return nil
+	}
+	pm, ok := ctx.Value(plugincontext.PluginManagerCtxKey).(pluginLister)
+	if !ok {
+		return nil
+	}
+	return pm.Plugins()
+}

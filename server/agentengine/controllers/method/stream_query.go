@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
@@ -85,6 +86,10 @@ func (s *streamQueryHandler) streamJSONL(ctx context.Context, rw http.ResponseWr
 		}
 	}
 
+	if err := requireUserID(req.Input.UserID); err != nil {
+		return err
+	}
+
 	events, err := s.run(ctx, &req, &req.Input.Message, s.config)
 	if err != nil {
 		err = fmt.Errorf("s.run() failed: %w", err)
@@ -98,7 +103,6 @@ func (s *streamQueryHandler) streamJSONL(ctx context.Context, rw http.ResponseWr
 	// from this moment on we must not return error. Instead, it should be handled by using helper.EmitJSONError
 
 	for event, err := range events {
-		log.Printf("Processing event: %+v err: %+v\n", event, err) //nolint:forbidigo // pre-slog call site
 		if err != nil {
 			// A compaction failure is bookkeeping, not the turn. The events are
 			// already persisted and the agent has already answered, so emitting
@@ -121,12 +125,13 @@ func (s *streamQueryHandler) streamJSONL(ctx context.Context, rw http.ResponseWr
 		if event == nil {
 			continue
 		}
-		if event.LLMResponse.Content == nil {
-			continue
-		}
 
-		err = helper.EmitJSON(rw, *event)
+		err = helper.EmitJSON(rw, *helper.EventForStream(event))
 		if err != nil {
+			if errors.Is(err, helper.ErrEventEncoding) {
+				// An error frame would end iteration in Agent Engine clients.
+				continue
+			}
 			e := fmt.Errorf("helper.EmitJSON() failed: %w", err)
 			log.Print(e.Error()) //nolint:forbidigo // pre-slog call site
 			e = helper.EmitJSONError(rw, e)
@@ -216,6 +221,7 @@ func (s *streamQueryHandler) run(ctx context.Context, req *models.StreamQueryReq
 		return nil, fmt.Errorf("failed to create runner: %w", err)
 	}
 
+	message = fileuriinternal.CheckContent(ctx, message, config.FileURIPolicy.CheckPart)
 	return r.Run(ctx, req.Input.UserID, req.Input.SessionID, message, agent.RunConfig{
 		StreamingMode: agent.StreamingModeSSE,
 	}), nil

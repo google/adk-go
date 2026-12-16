@@ -21,11 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/url"
 	"regexp"
-	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -39,770 +36,405 @@ const (
 	redactedSensitiveTextPlaceholder = "[REDACTED_SENSITIVE_TEXT]"
 	formattingFailedPlaceholder      = "[FORMATTER_FAILED]"
 	unparseableJSONPlaceholder       = "[UNPARSEABLE_JSON_BLOB]"
-)
 
-const (
 	maxInspectableJSONTextBytes  = 4_000_000 // adk-python _MAX_JSON_INSPECT_CHARS
 	maxCanonicalUnescapePasses   = 4
 	maxQuotedFragmentsPerInspect = 64
+	maxRedactionPasses           = 4
+	maxBasicCredentialBytes      = 16 * 1024
+	maxNestedKeyLen              = 128
+	maxRewriteGrowth             = 8
+	maxRewriteSlack              = 4096
+
+	regexpSpace        = "\t\n\f\r "
+	delimSpace         = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\v\f\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f \x7f"
+	closingPunctuation = `}])"'\:.`
 )
-
-// sensitiveKeys holds normalized (lowercase, "-" replaced by "_") map keys
-// whose values are always redacted. It is the adk-python list plus
-// "api_key_secret", "api_key_string", "auth_code", "aws_secret_access_key",
-// "aws_session_token", "bearer", "code_verifier", "credential", "credentials",
-// "passphrase", "secret_access_key", "session_token", "x_auth_token" and
-// "x_goog_api_key". A value under "credential" or "credentials" in a map, in
-// JSON text, in a Python dict or in a Go struct printed with %+v is redacted
-// as a whole, so that no field of a credentials envelope, such as the AWS STS
-// result {"Credentials": {"AccessKeyId": ..., "SecretAccessKey": ...,
-// "SessionToken": ...}}, is logged, whatever its name. In YAML or other
-// key: value text, the fields under "credentials:" are not redacted as a
-// whole: each is redacted only if its own name is sensitive (see
-// nestsSensitiveKey). isSensitiveKey and the text patterns also match these
-// names without separators, as in the camelCase apiKey or the Go field name
-// APIKey.
-var sensitiveKeys = map[string]struct{}{
-	"access_token":          {},
-	"api_key":               {},
-	"api_key_secret":        {},
-	"api_key_string":        {},
-	"auth_code":             {},
-	"authorization":         {},
-	"aws_secret_access_key": {},
-	"aws_session_token":     {},
-	"bearer":                {},
-	"client_secret":         {},
-	"code_verifier":         {},
-	"credential":            {},
-	"credentials":           {},
-	"google_access_id":      {},
-	"id_token":              {},
-	"passphrase":            {},
-	"password":              {},
-	"private_key":           {},
-	"proxy_authorization":   {},
-	"refresh_token":         {},
-	"secret":                {},
-	"secret_access_key":     {},
-	"session_token":         {},
-	"sig":                   {},
-	"signature":             {},
-	"token":                 {},
-	"x_amz_credential":      {},
-	"x_amz_signature":       {},
-	"x_api_key":             {},
-	"x_auth_token":          {},
-	"x_goog_api_key":        {},
-	"x_goog_credential":     {},
-	"x_goog_security_token": {},
-	"x_goog_signature":      {},
-}
-
-// sensitiveKeyNames holds the names in sensitiveKeys with "_" removed, the
-// form in which isSensitiveKey compares keys.
-var sensitiveKeyNames = func() map[string]struct{} {
-	names := make(map[string]struct{}, len(sensitiveKeys))
-	for k := range sensitiveKeys {
-		names[removeKeySeparators(k)] = struct{}{}
-	}
-	return names
-}()
 
 var (
-	uriTokenRe   = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.-]*://[^\s"'<>]+`)
-	authHeaderRe = regexp.MustCompile(`(?im)\b((?:proxy[-_])?authorization|x[-_]api[-_]key|api[-_]key)[ \t]*:[ \t]*[^\r\n]*`)
-	// bearerTokenRe matches a bearer token. A bearer token (RFC 6750) never
-	// contains quotes, ")" or "]", so the bare value stops there and keeps
-	// the surrounding JSON or prose intact.
-	bearerTokenRe = regexp.MustCompile(`(?i)\b(bearer)\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[[^\]\r\n\s]+\][^\s,;)"']*|[^\s,;)"'\]]+)`)
-	// basicTokenRe matches a candidate basic credential, which
-	// redactBasicCredential redacts only if it is valid base64.
-	basicTokenRe      = regexp.MustCompile(`(?i)\b(basic)\s+([A-Za-z0-9+/]+={0,2})`)
-	jsonKeyValTokenRe = regexp.MustCompile(`(?i)"[\s\p{Z}]*(` + sensitiveKeyRegex() + `)[\s\p{Z}]*"\s*:\s*(` + sensitiveValueRegex(`\s,}`) + `)`)
-	// textKeyValTokenRe matches key=value and key: value pairs. As in
-	// adk-python, the key may be quoted (Python dict reprs use single
-	// quotes); it may also be quoted with escaped quotes, as in JSON text
-	// formatted with %q. Unlike adk-python's, a bare value does not stop at
-	// "}", so a value such as "ab}rest" is redacted as a whole;
-	// redactTextKeyValue leaves out the "}" and "]" that end the value and
-	// close a bracket opened before the key, as in the %+v output
-	// {APIKey:...}.
-	textKeyValTokenRe   = regexp.MustCompile(`(?i)\b(` + bareSensitiveKeyRegex() + `)((?:\\?["'])?)[\s[:cntrl:]]*([=:])[\s[:cntrl:]]*(` + sensitiveValueRegex(`\s,;&`) + `)`)
-	textKeyValTokenAtRe = regexp.MustCompile(`(?i)^(` + bareSensitiveKeyRegex() + `)((?:\\?["'])?)[\s[:cntrl:]]*([=:])[\s[:cntrl:]]*(` + sensitiveValueRegex(`\s,;&`) + `)`)
-	// nestedKeyNameRe matches a value that is itself a fixed sensitive key
-	// name (see nestsSensitiveKey): the name, possibly after a quote,
-	// which may be escaped, and a "user:" or "app:" state prefix, as
-	// isSensitiveKey reads it. The submatch is the key name.
-	nestedKeyNameRe = regexp.MustCompile(`(?i)^(?:\\?["'])?(?:` + regexp.QuoteMeta(session.KeyPrefixUser) + `|` + regexp.QuoteMeta(session.KeyPrefixApp) + `)?(` + fixedSensitiveKeyRegex() + `)$`)
-	// compoundKeyNameRe matches a value that is a "temp:" key name or only
-	// ends in a sensitive key name (see nestsSensitiveKey): the name,
-	// possibly after a quote, which may be escaped, and optional words
-	// before it that end in a character other than a letter, a digit or
-	// "_", such as the "user:" of user:temp:foo, the "X-Amz-Security-" of
-	// X-Amz-Security-Token, the "spring.datasource." of
-	// spring.datasource.password or the "db/" of db/password, but also the
-	// "dev-SECRET-" of dev-SECRET-password. The submatch is the key name.
-	compoundKeyNameRe = regexp.MustCompile(`(?i)^(?:\\?["'])?(?:[^\s"'\\]*[^\w\s"'\\])?(` + bareSensitiveKeyRegex() + `)$`)
-	// quotedValueRe matches a quoted value (see quotedValueRegex) at the
-	// start of a text.
-	quotedValueRe = regexp.MustCompile(`^(?:` + quotedValueRegex() + `)`)
-	// quotedSensitiveKeyRe detects a quoted sensitive key that is followed by
-	// a key-value delimiter. A quoted sensitive word in prose, such as
-	// `What does "token" mean?`, is not a key.
-	quotedSensitiveKeyRe = regexp.MustCompile(`(?i)["'][\s\p{Z}]*(` + sensitiveKeyRegex() + `)[\s\p{Z}]*["'][\s\p{Z}]*[:=]`)
+	authHeaderRe    = regexp.MustCompile(`(?im)\b((?:proxy[_-])?author[i\x{0130}]zat[i\x{0130}]on|x[_-]ap[i\x{0130}][_-]key|ap[i\x{0130}][_-]key)[ \t]*:[ \t]*[^\s\r\n][^\r\n]*`)
+	authHeaderKeyRe = regexp.MustCompile(`(?i)\b(?:(?:proxy[_-])?author[i\x{0130}]zat[i\x{0130}]on|x[_-]ap[i\x{0130}][_-]key|ap[i\x{0130}][_-]key)[ \t]*:`)
+	bearerTokenRe   = regexp.MustCompile(`(?i)\b(bearer)\s+("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[[^\]\r\n\s]+\][^\s,;)"']*|[^\s,;)"'\]]+)`)
+	basicTokenRe    = regexp.MustCompile(`(?i)\b(basic)\s+([A-Za-z0-9+/]+={0,2})`)
+
+	// jsonKeyPrefixRe stops right at ":" so FindAllStringSubmatchIndex never
+	// consumes adjacent keys; Go-side isValidJSONPatternKey filters candidates.
+	jsonKeyPrefixRe   = regexp.MustCompile(`"[\s\p{Z}]*([^"'\s\r\n,}](?:[^"'\r\n,}]*?[^"'\s\r\n,}])?)[\s\p{Z}]*"\s*:`)
+	textKeyEndRe      = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z_])(` + bareCandidateKeyRegex() + `)$`)
+	nestedKeyNameRe   = regexp.MustCompile(`(?i)^(?:\\?["'])?(?:(?:` + regexp.QuoteMeta(session.KeyPrefixUser) + `|` + regexp.QuoteMeta(session.KeyPrefixApp) + `)*)(` + fixedSensitiveKeyRegex() + `)$`)
+	compoundKeyNameRe = regexp.MustCompile(`(?i)^(?:\\?["'])?(?:[^\s\\]*[^\w\s\\])?(` + bareCandidateKeyRegex() + `)$`)
+	quotedValueRe     = regexp.MustCompile(`^(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|` + escapedQuotedRegex(`"`) + `|` + escapedQuotedRegex(`'`) + `)`)
 )
 
-// patternWords holds words of which every match of authHeaderRe,
-// bearerTokenRe, basicTokenRe, jsonKeyValTokenRe, textKeyValTokenRe and
-// quotedSensitiveKeyRe contains at least one, once the text is folded by
-// foldPatternText: the sensitive key names without separators (which include
-// "authorization", "apikey" and "bearer"), the "temp:" prefix and the "basic"
-// scheme. A name that contains another, such as "accesstoken", which contains
-// "token", is left out, since the text then contains the shorter name too.
-var patternWords = func() []string {
-	words := append([]string{"basic", session.KeyPrefixTemp}, slices.Collect(maps.Keys(sensitiveKeyNames))...)
-	minimal := slices.DeleteFunc(slices.Clone(words), func(w string) bool {
-		return slices.ContainsFunc(words, func(other string) bool {
-			return other != w && strings.Contains(w, other)
-		})
-	})
-	slices.Sort(minimal)
-	return minimal
-}()
-
-// mayMatchTextPatterns reports whether s contains one of patternWords,
-// ignoring case. When it does not, none of the credential text patterns can
-// match s, so the regular expressions, which are slow on long text, need
-// not run over it.
-func mayMatchTextPatterns(s string) bool {
-	folded := foldPatternText(s)
-	for _, w := range patternWords {
-		if strings.Contains(folded, w) {
-			return true
-		}
-	}
-	return false
-}
-
-// foldPatternText lowercases the ASCII letters of s and removes "-" and "_",
-// as the patterns accept key names with either separator or none (api_key,
-// api-key, apiKey). It also replaces the two non-ASCII letters that (?i)
-// matches against ASCII ones, U+017F (long s) and U+212A (Kelvin sign), with
-// "s" and "k".
-func foldPatternText(s string) string {
-	b := make([]byte, 0, len(s))
-	for i := 0; i < len(s); {
-		c := s[i]
-		if c < utf8.RuneSelf {
-			switch {
-			case 'A' <= c && c <= 'Z':
-				b = append(b, c+'a'-'A')
-			case c != '-' && c != '_':
-				b = append(b, c)
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(s[i:])
-		switch r {
-		case '\u017f':
-			b = append(b, 's')
-		case '\u212a':
-			b = append(b, 'k')
-		default:
-			b = append(b, s[i:i+size]...)
-		}
-		i += size
-	}
-	return string(b)
-}
-
-// hasQuotedSensitiveKey reports whether quotedSensitiveKeyRe matches s.
-func hasQuotedSensitiveKey(s string) bool {
-	return mayMatchTextPatterns(s) && quotedSensitiveKeyRe.MatchString(s)
-}
-
-// sensitiveValueRegex returns the pattern for the value that follows a
-// sensitive key: a double- or single-quoted string, a string quoted with
-// escaped quotes (\" or \'), or a run of characters other than those in
-// bareStop. For key=value text, bareStop is `\s,;&`, adk-python's class
-// without "}", so that a value such as "abc)rest", "ab}rest" or "//rest" is
-// redacted as a whole.
-func sensitiveValueRegex(bareStop string) string {
-	return quotedValueRegex() + `|[^` + bareStop + `]+`
-}
-
-// quotedValueRegex returns the pattern for a quoted value: a double- or
-// single-quoted string, or a string quoted with escaped quotes (\" or \').
-func quotedValueRegex() string {
-	return `"(?:[^"\\]|\\.)*"` +
-		`|'(?:[^'\\]|\\.)*'` +
-		`|` + escapedQuotedRegex(`"`) +
-		`|` + escapedQuotedRegex(`'`)
-}
-
-// escapedQuotedRegex returns the pattern for a string delimited by \q, as
-// produced by quoting JSON text again (for example with %q). Inside it, a
-// doubled backslash starts an escape of the inner text (\\\" is an escaped
-// quote within the value), so the string ends only at an unpaired \q.
 func escapedQuotedRegex(q string) string {
 	return `\\` + q + `(?:\\\\(?:\\\\|\\` + q + `|[^\\` + q + `])|\\[^\\` + q + `]|[^\\` + q + `])*\\` + q
 }
 
-// sensitiveKeyRegex returns an alternation of the sensitive key names for
-// keys read inside quotes, where a "temp:" key name may contain "=" and ":".
-func sensitiveKeyRegex() string {
-	return `temp:[^"'\s\r\n,}]+|` + fixedSensitiveKeyRegex()
-}
-
-// bareSensitiveKeyRegex returns an alternation of the sensitive key names for
-// unquoted key=value and key: value text. A "temp:" key name ends before the
-// first "=" or ":", so neither the assignment delimiter nor an "=" or ":"
-// inside the value can be read as part of the key and leave the value
-// unredacted. Unlike adk-python's temp:[A-Za-z0-9_.-]+, any other key
-// character, such as "/", is accepted, so "temp:cache/val=..." is redacted too.
-func bareSensitiveKeyRegex() string {
-	return `temp:[^=:"'\s\r\n,}]+|` + fixedSensitiveKeyRegex()
-}
-
-// fixedSensitiveKeyRegex returns an alternation of the names in sensitiveKeys,
-// in which each "_" may also be written as "-" or left out, so that api_key,
-// api-key, apiKey and APIKey all match.
-func fixedSensitiveKeyRegex() string {
-	parts := make([]string, 0, len(sensitiveKeys))
-	for _, k := range slices.Sorted(maps.Keys(sensitiveKeys)) {
-		parts = append(parts, strings.ReplaceAll(regexp.QuoteMeta(k), "_", "[_-]?"))
-	}
-	return strings.Join(parts, "|")
-}
-
-func normalizeKey(k string) string {
-	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(k)), "-", "_")
-}
-
-// removeKeySeparators returns k without its "_" and "-" separators.
-func removeKeySeparators(k string) string {
-	return strings.Map(func(r rune) rune {
-		if r == '_' || r == '-' {
-			return -1
-		}
-		return r
-	}, k)
-}
-
-// isSensitiveKey reports whether the value stored under k must be redacted:
-// k names a credential, or it is a session "temp:" key, which holds
-// invocation-scoped scratch data. Credential names are compared ignoring
-// case, the "_" and "-" separators, and a "user:" or "app:" state prefix, so
-// that api_key, api-key, apiKey, the Go field name APIKey and the state key
-// user:api_key all match.
-func isSensitiveKey(k string) bool {
-	n := strings.ToLower(strings.TrimSpace(k))
-	if strings.HasPrefix(n, session.KeyPrefixTemp) {
-		return true
-	}
-	if rest, ok := strings.CutPrefix(n, session.KeyPrefixUser); ok {
-		n = rest
-	} else {
-		n = strings.TrimPrefix(n, session.KeyPrefixApp)
-	}
-	_, ok := sensitiveKeyNames[removeKeySeparators(strings.TrimSpace(n))]
-	return ok
-}
-
-// canonicalizeCredentialMarker decodes nested ASCII \u, \x and percent
-// escapes, and escaped quotes (\" and \'), in one pass. The result is used
-// for detection only: callers keep the original text unless the canonical
-// form exposes a credential construct.
-func canonicalizeCredentialMarker(s string) string {
-	if !strings.ContainsAny(s, `\%`) {
-		// Every escape starts with "\" or "%".
-		return s
-	}
-	var output []rune
-	for _, r := range s {
-		output = append(output, r)
-		for {
-			escapeStart := -1
-			var digits string
-			n := len(output)
-			if n >= 6 && output[n-6] == '\\' && (output[n-5] == 'u' || output[n-5] == 'U') &&
-				isHexRune(output[n-4]) && isHexRune(output[n-3]) && isHexRune(output[n-2]) && isHexRune(output[n-1]) {
-				escapeStart = n - 6
-				digits = string(output[n-4:])
-			} else if n >= 4 && output[n-4] == '\\' && (output[n-3] == 'x' || output[n-3] == 'X') &&
-				isHexRune(output[n-2]) && isHexRune(output[n-1]) {
-				escapeStart = n - 4
-				digits = string(output[n-2:])
-			} else if n >= 3 && output[n-3] == '%' &&
-				isHexRune(output[n-2]) && isHexRune(output[n-1]) {
-				escapeStart = n - 3
-				digits = string(output[n-2:])
-			} else if n >= 2 && output[n-2] == '\\' && (output[n-1] == '"' || output[n-1] == '\'') {
-				output = append(output[:n-2], output[n-1])
-				continue
-			}
-			if escapeStart < 0 {
-				break
-			}
-			decoded, err := strconv.ParseUint(digits, 16, 32)
-			if err != nil || decoded > 0x7F {
-				break
-			}
-			output = append(output[:escapeStart], rune(decoded))
-		}
-	}
-	return string(output)
-}
-
-func isHexRune(r rune) bool {
-	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
-}
-
-// sanitizeURI redacts credentials carried in a URI. A URI with user
-// information, or one that cannot be parsed, is replaced as a whole. Path
-// segments matching a sensitive key name redact both that segment and the
-// following value segment. Values of sensitive query parameters or fragment
-// key-value pairs, and of the "key" parameter used for API keys, are replaced
-// with "[REDACTED]". As in adk-python, every other path segment, query key and
-// value, and the fragment are scrubbed with the text patterns, so credentials
-// in a nested URL (?next=https://host/cb?access_token=...), a fragment
-// (#/cb?access_token=...) or a segment (/token:...) are redacted too. The bool
-// result reports whether the URI was changed.
-func sanitizeURI(raw string) (string, bool) {
-	if raw == "" {
-		return raw, false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil {
-		return redactedURIPlaceholder, true
-	}
-	pathChanged := false
-	if escapedPath := u.EscapedPath(); escapedPath != "" {
-		if sanitizedPath, unescapedPath, ok := sanitizePathSegments(escapedPath); ok {
-			u.Path = unescapedPath
-			u.RawPath = sanitizedPath
-			pathChanged = true
-		}
-	}
-	queryChanged := false
-	if u.RawQuery != "" {
-		u.RawQuery, queryChanged = sanitizeQueryPairs(u.RawQuery, false)
-	}
-	fragmentChanged := false
-	if u.Fragment != "" {
-		rawFragment := u.EscapedFragment()
-		if sanitizedFrag, ok := sanitizeQueryPairs(rawFragment, true); ok {
-			if unescaped, err := url.PathUnescape(sanitizedFrag); err == nil {
-				u.Fragment = unescaped
-			} else {
-				u.Fragment = sanitizedFrag
-			}
-			u.RawFragment = sanitizedFrag
-			fragmentChanged = true
-		}
-		if safeFragment, ok := redactURIComponent(u.Fragment); ok {
-			u.Fragment = safeFragment
-			u.RawFragment = ""
-			fragmentChanged = true
-		}
-	}
-	if !pathChanged && !queryChanged && !fragmentChanged {
-		return raw, false
-	}
-	return u.String(), true
-}
-
-func sanitizePathSegments(escapedPath string) (escaped, unescaped string, changed bool) {
-	segments := strings.Split(escapedPath, "/")
-	escapedRedacted := url.QueryEscape(redactedValue)
-	redactNext := false
-	for i, rawSeg := range segments {
-		if rawSeg == "" {
-			continue
-		}
-		seg := canonicalizeCredentialMarker(rawSeg)
-		if redactNext {
-			segments[i] = escapedRedacted
-			changed = true
-			redactNext = false
-			continue
-		}
-		if isSensitiveKey(seg) {
-			segments[i] = escapedRedacted
-			changed = true
-			redactNext = true
-			continue
-		}
-		if rawKey, value, hasEq := strings.Cut(seg, "="); hasEq {
-			canonKey := canonicalizeCredentialMarker(rawKey)
-			if isSensitiveKey(canonKey) || normalizeKey(canonKey) == "key" {
-				if isRedactedMarker(value) {
-					// Already redacted, as when redacted text is
-					// scrubbed again.
-					continue
-				}
-				if rawLeft, _, hasRawEq := strings.Cut(rawSeg, "="); hasRawEq {
-					segments[i] = rawLeft + "=" + escapedRedacted
-				} else {
-					segments[i] = url.PathEscape(canonKey) + "=" + escapedRedacted
-				}
-				changed = true
-				continue
-			}
-		}
-		decoded, err := url.PathUnescape(rawSeg)
-		if err != nil {
-			decoded = rawSeg
-		}
-		if safeSeg, ok := redactURIComponent(decoded); ok {
-			segments[i] = url.PathEscape(safeSeg)
-			changed = true
-		}
-	}
-	if !changed {
-		return escapedPath, "", false
-	}
-	escaped = strings.Join(segments, "/")
-	unescaped, err := url.PathUnescape(escaped)
-	if err != nil {
-		unescaped = escaped
-	}
-	return escaped, unescaped, true
-}
-
-// sanitizeQueryPairs redacts the values of sensitive keys in raw, a query
-// string or a fragment of "&"-separated pairs. For a fragment
-// (requireEquals), pairs without "=" are skipped and the caller scrubs the
-// whole fragment as text; for a query, the key and value of every other pair
-// are scrubbed as text.
-func sanitizeQueryPairs(raw string, requireEquals bool) (string, bool) {
-	pairs := strings.Split(raw, "&")
-	changed := false
-	for i, pair := range pairs {
-		rawKey, rawValue, hasEq := strings.Cut(pair, "=")
-		if requireEquals && !hasEq {
-			continue
-		}
-		key := canonicalizeCredentialMarker(rawKey)
-		if isSensitiveKey(key) || normalizeKey(key) == "key" {
-			if hasEq && isRedactedMarker(rawValue) {
-				// Already redacted, as when redacted text is scrubbed
-				// again: re-encoding "[REDACTED]" is not a change.
-				continue
-			}
-			pairs[i] = rawKey + "=" + url.QueryEscape(redactedValue)
-			changed = true
-			continue
-		}
-		if requireEquals {
-			continue
-		}
-		safeKey, keyChanged := redactQueryComponent(rawKey)
-		safeValue, valueChanged := redactQueryComponent(rawValue)
-		if keyChanged || valueChanged {
-			pairs[i] = safeKey
-			if hasEq {
-				pairs[i] += "=" + safeValue
-			}
-			changed = true
-		}
-	}
-	if !changed {
-		return raw, false
-	}
-	return strings.Join(pairs, "&"), true
-}
-
-// redactQueryComponent scrubs one escaped query key or value as text and
-// returns it escaped again.
-func redactQueryComponent(raw string) (string, bool) {
-	decoded, err := url.QueryUnescape(raw)
-	if err != nil {
-		decoded = raw
-	}
-	safe, changed := redactURIComponent(decoded)
-	if !changed {
-		return raw, false
-	}
-	return url.QueryEscape(safe), true
-}
-
-// redactURIComponent scrubs one decoded URI component (a path segment, a
-// query key or value, or the fragment) with the text patterns, as adk-python
-// does, and fails closed when decoding an escape in it exposes a credential
-// pattern. A URL nested in the component is not parsed again, which keeps
-// the work linear; its key-value pairs are still matched as text.
-func redactURIComponent(s string) (string, bool) {
-	if s == "" || isKnownSentinel(s) {
-		return s, false
-	}
-	scrubbed := scrubTextPatterns(s)
-	if exposesEncodedPattern(scrubbed, scrubTextPatterns) {
-		return redactedSensitiveTextPlaceholder, true
-	}
-	return scrubbed, scrubbed != s
-}
-
 func trimBOMAndSpace(s string) string {
-	return strings.TrimFunc(s, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '\ufeff'
-	})
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' })
 }
 
 func isKnownSentinel(s string) bool {
 	switch s {
-	case redactedValue,
-		redactedURIPlaceholder,
-		redactedSensitiveTextPlaceholder,
-		formattingFailedPlaceholder,
-		unparseableJSONPlaceholder,
-		inlineDataText,
-		binaryDataPlaceholder,
-		circularRefPlaceholder,
-		maxDepthPlaceholder,
-		sanitizeBudgetPlaceholder,
-		unsupportedKeyPlaceholder,
-		unsupportedObjPlaceholder:
+	case redactedValue, redactedURIPlaceholder, redactedSensitiveTextPlaceholder,
+		formattingFailedPlaceholder, unparseableJSONPlaceholder, inlineDataText,
+		binaryDataPlaceholder, circularRefPlaceholder, maxDepthPlaceholder,
+		sanitizeBudgetPlaceholder, unsupportedKeyPlaceholder, unsupportedObjPlaceholder:
 		return true
-	default:
+	}
+	return false
+}
+
+// runFixedPoint repeats step while its output changes and still starts with
+// "{", "[", or "\"", up to maxRedactionPasses times, failing closed to
+// "[REDACTED_SENSITIVE_TEXT]" if it does not settle.
+//
+// Pass 2 is required when Pass 1 re-serializes nested JSON (with keys sorted)
+// and text scrubbing then breaks the inner JSON leaf while leaving the outer
+// container valid; for example:
+//
+//	{"k":"{\"zz_a\":\"access_token='\",\"b_sec\":\"SECRETZQ\",\"c_close\":\"'\",\"z\":\"{\\\"DB_PASSWORD\\\":\\\"p\\\"}\"}"}
+//
+// Pass 2 fails the corrupted inner leaf closed to "[UNPARSEABLE_JSON_BLOB]"
+// instead of leaving "SECRETZQ" exposed. It also ensures idempotency when
+// Pass 1 scrubs a URI inside a JSON string to "[REDACTED_SENSITIVE_URI] ...",
+// such as {"log":"https://u:p@h/a \"token\":\"SECRET\""}.
+func runFixedPoint(in string, step func(s string, laterPass bool) (out string, lost, settled bool)) (string, bool) {
+	out, lost, settled := step(in, false)
+	for cur, pass := in, 1; !settled && out != cur; pass++ {
+		if t := trimBOMAndSpace(out); t != "" && t[0] != '{' && t[0] != '[' && t[0] != '"' {
+			break
+		}
+		if pass == maxRedactionPasses {
+			return redactedSensitiveTextPlaceholder, true
+		}
+		next, nextLost, nextSettled := step(out, true)
+		if next == out {
+			break
+		}
+		cur = out
+		out = next
+		lost = lost || nextLost
+		settled = nextSettled
+	}
+	return out, lost
+}
+
+func redactStringValue(str string, depth int, budget *nodeBudget) (string, bool) {
+	return redactTextEntry(str, depth, budget, false)
+}
+
+func sanitizeRawText(raw string) (string, bool) {
+	return redactTextEntry(raw, 0, nil, true)
+}
+
+// redactTextEntry runs JSON-aware redaction followed by text-pattern scrubbing
+// until fixed point. sanitizeRawText sets checkHarmlessOnFirstPass so malformed
+// JSON-like prose (such as "[INFO] ready") stays readable on pass 1, whereas
+// redactStringValue (used by smartTruncate) fails malformed "{"/"["/"\"" strings
+// closed on pass 1 and only relaxes that check on later passes over output that
+// pass 1 already scrubbed.
+func redactTextEntry(in string, depth int, budget *nodeBudget, checkHarmlessOnFirstPass bool) (string, bool) {
+	return runFixedPoint(in, func(s string, laterPass bool) (string, bool, bool) {
+		b := budget
+		if b == nil || laterPass {
+			b = &nodeBudget{remaining: maxSanitizeNodes}
+		}
+		redacted, changed, lost := redactJSONTextPass(s, depth, laterPass, b)
+		if !changed {
+			if scrubbed := scrubErrorText(s); scrubbed != s {
+				return scrubbed, true, false
+			}
+			return s, false, true
+		}
+		if redacted == unparseableJSONPlaceholder {
+			if (checkHarmlessOnFirstPass || laterPass) && isPositivelyHarmlessProse(s, trimBOMAndSpace(s), laterPass) {
+				return s, false, true
+			}
+			return redacted, lost, true
+		}
+		if scrubbed := scrubErrorText(redacted); scrubbed != redacted {
+			if startsWithJSONContainer(s) && !json.Valid([]byte(scrubbed)) {
+				return redactedSensitiveTextPlaceholder, true, true
+			}
+			return scrubbed, true, false
+		}
+		return redacted, lost, !lost
+	})
+}
+
+// redactErrorMessage scrubs credentials from an error string before it is
+// written to error_message. Valid JSON documents are redacted by key and then
+// scrubbed leaf-by-leaf via scrubErrorJSONStrings so a header in one string
+// leaf does not erase sibling JSON fields.
+func redactErrorMessage(msg string) string {
+	out, _ := runFixedPoint(msg, func(s string, laterPass bool) (string, bool, bool) {
+		if s == "" || isKnownSentinel(s) {
+			return s, false, true
+		}
+		budget := &nodeBudget{remaining: maxSanitizeNodes}
+		trimmed := trimBOMAndSpace(s)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			if decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, budget); err == nil && !exceeded {
+				redacted, valChanged, valLost := redactJSONValue(decoded, 1, laterPass, true, budget)
+				scrubbed, strChanged := scrubErrorJSONStrings(redacted, 1)
+				if valChanged || sawDup || valLost || strChanged {
+					b, err := json.Marshal(scrubbed)
+					if err != nil {
+						return unparseableJSONPlaceholder, true, true
+					}
+					return string(b), true, !strChanged && !valLost
+				}
+				return s, false, true
+			}
+			if hasAnyCredentialMarker(trimmed) || hasEncodedCredentialMarker(trimmed) || hasCandidateQuotedSensitiveKey(trimmed, 0, false) {
+				return unparseableJSONPlaceholder, true, true
+			}
+		} else if strings.HasPrefix(trimmed, `"`) {
+			if redacted, ok, _ := redactJSONTextPass(s, 0, laterPass, budget); ok {
+				if redacted == unparseableJSONPlaceholder && isPositivelyHarmlessProse(s, trimmed, laterPass) {
+					return s, false, true
+				}
+				scrubbed := scrubErrorText(redacted)
+				return scrubbed, true, scrubbed == redacted
+			}
+		}
+		scrubbed := scrubErrorText(s)
+		return scrubbed, scrubbed != s, scrubbed == s
+	})
+	return out
+}
+
+func startsWithJSONContainer(s string) bool {
+	t := trimBOMAndSpace(s)
+	return strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[")
+}
+
+func hasQuotedSensitiveKey(s string, skipRedacted bool) bool {
+	if !mayMatchTextPatterns(s) || !strings.ContainsAny(s, "\"'") || !strings.ContainsAny(s, ":=") {
 		return false
 	}
+	for i, prev := 0, -1; i < len(s); i++ {
+		if s[i] != '"' && s[i] != '\'' {
+			continue
+		}
+		if prev >= 0 && isValidJSONPatternKey(trimBOMAndSpace(s[prev+1:i])) && followedByKeyDelimiter(s[i+1:], skipRedacted) {
+			return true
+		}
+		prev = i
+	}
+	return false
 }
 
-// sanitizeRawText inspects raw user or model text parts for JSON-encoded
-// credentials while preserving positively identified harmless prose (such as
-// markdown links "[docs](https://...)", log tags "[INFO] ready", or template
-// text "{{template}} rendered") when it is not valid JSON and contains no
-// raw or encoded credential markers.
-func sanitizeRawText(raw string) (string, bool) {
-	budget := &nodeBudget{remaining: maxSanitizeNodes}
-	sanitized, changed, lost := redactJSONTextWithBudget(raw, 0, budget)
-	if !changed {
-		scrubbed := scrubErrorText(raw)
-		if scrubbed != raw {
-			return scrubbed, true
-		}
-		return raw, false
-	}
-	if sanitized != unparseableJSONPlaceholder {
-		scrubbed := scrubErrorText(sanitized)
-		if scrubbed != sanitized {
-			return scrubbed, true
-		}
-		return sanitized, lost
-	}
-	trimmed := trimBOMAndSpace(raw)
-	if isPositivelyHarmlessProse(raw, trimmed) {
-		return raw, false
-	}
-	return sanitized, lost
-}
-
-func hasCandidateQuotedSensitiveKey(s string, depth int) bool {
+func hasCandidateQuotedSensitiveKey(s string, depth int, skipRedacted bool) bool {
 	if depth > 4 || s == "" {
 		return false
 	}
 	if len(s) > maxInspectableJSONTextBytes {
 		s = s[:maxInspectableJSONTextBytes]
 	}
-	if hasQuotedSensitiveKey(s) {
+	if hasQuotedSensitiveKey(s, skipRedacted) {
 		return true
 	}
-	if canon := canonicalizeCredentialMarker(s); canon != s && hasQuotedSensitiveKey(canon) {
+	if canon := canonicalizeCredentialMarker(s); canon != s && hasQuotedSensitiveKey(canon, skipRedacted && !strings.ContainsAny(canon, "{[")) {
 		return true
 	}
-
-	inQuote := false
-	quoteChar := byte(0)
-	start := 0
-	escaped := false
-
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if !inQuote {
+	var quoteChar byte
+	start, escaped := 0, false
+	for i, b := range []byte(s) {
+		if quoteChar == 0 {
 			if b == '"' || b == '\'' {
-				inQuote = true
-				quoteChar = b
-				start = i
-				escaped = false
+				quoteChar, start, escaped = b, i, false
 			}
-		} else {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if b == '\\' {
-				escaped = true
-				continue
-			}
-			if b == quoteChar {
-				inQuote = false
-				rawCandidate := s[start+1 : i]
-				var candidate string
-				if quoteChar == '"' {
-					var unquoted string
-					if err := json.Unmarshal([]byte(s[start:i+1]), &unquoted); err == nil {
-						candidate = unquoted
-					} else {
-						candidate = canonicalizeCredentialMarker(rawCandidate)
-					}
-				} else {
-					candidate = canonicalizeCredentialMarker(rawCandidate)
-				}
-				if isSensitiveKey(candidate) || isSensitiveKey(canonicalizeCredentialMarker(candidate)) {
-					if followedByKeyDelimiter(s[i+1:]) {
-						return true
-					}
-				}
-				if strings.ContainsAny(candidate, `"'`) {
-					if hasCandidateQuotedSensitiveKey(candidate, depth+1) {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
-}
-
-// followedByKeyDelimiter reports whether rest, the text after a quoted
-// string, starts with a key-value delimiter (":" or "=") after optional
-// whitespace.
-func followedByKeyDelimiter(rest string) bool {
-	for _, r := range rest {
-		if unicode.IsSpace(r) || unicode.In(r, unicode.Z) {
 			continue
 		}
-		return r == ':' || r == '='
+		if escaped || b == '\\' {
+			escaped = !escaped
+			continue
+		}
+		if b != quoteChar {
+			continue
+		}
+		q, candidate := quoteChar, canonicalizeCredentialMarker(s[start+1:i])
+		quoteChar = 0
+		if q == '"' {
+			var unquoted string
+			if json.Unmarshal([]byte(s[start:i+1]), &unquoted) == nil {
+				candidate = unquoted
+			}
+		}
+		if (isSensitiveKey(candidate) || isSensitiveKey(canonicalizeCredentialMarker(candidate))) && followedByKeyDelimiter(s[i+1:], skipRedacted) {
+			return true
+		}
+		if strings.ContainsAny(candidate, `"'`) && hasCandidateQuotedSensitiveKey(candidate, depth+1, skipRedacted && !strings.ContainsAny(candidate, "{[")) {
+			return true
+		}
 	}
 	return false
 }
 
-func hasCredentialPattern(s string) bool {
-	if scrubErrorText(s) != s {
-		return true
+func followedByKeyDelimiter(rest string, skipRedacted bool) bool {
+	sawObfuscated := false
+	for i, r := range rest {
+		if r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.In(r, unicode.Z, unicode.Cf) {
+			sawObfuscated = sawObfuscated || (r != ' ' && r != '\t' && r != '\n' && r != '\r' && r != '\f')
+			continue
+		}
+		return (r == ':' || r == '=') && (sawObfuscated || !skipRedacted || !isRedactedPlaceholderPrefix(rest[i+1:], true))
 	}
-	if hasCandidateQuotedSensitiveKey(s, 0) {
-		return true
-	}
-	return hasQuotedSensitiveKey(canonicalizeCredentialMarker(s))
+	return false
 }
 
-func isPositivelyHarmlessProse(raw, trimmed string) bool {
-	if len(raw) > maxInspectableJSONTextBytes {
-		return false
+func stripLeadingClosers(s, chars string) string {
+	for len(s) > 0 {
+		if strings.IndexByte(chars, s[0]) >= 0 {
+			s = s[1:]
+		} else if len(s) >= 2 && s[0] == '\\' && (s[1] == '"' || s[1] == '\'') {
+			s = s[2:]
+		} else {
+			break
+		}
 	}
-	// An escaped quote can hide a quoted credential key from the pattern
-	// checks below; other backslashes (paths, regexes) are harmless.
-	if strings.Contains(raw, `\"`) {
-		return false
-	}
-	if hasCredentialPattern(raw) || hasEncodedCredentialMarker(raw) || hasCandidateQuotedSensitiveKey(raw, 0) {
-		return false
-	}
-	// Bracket- or brace-led text that failed JSON parsing and carries no
-	// credential pattern is prose (e.g. `[INFO] user clicked "Submit"`).
-	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
-		return true
-	}
-	// Quote-led text is prose on the same basis (e.g. `"Hello," she said
-	// [laughing]. "Bye."` or `"What does [this] mean?"`), unless a quoted
-	// string in it decodes to a credential: the text may be a JSON string
-	// literal, whose escapes the checks above do not all decode.
-	return strings.HasPrefix(trimmed, `"`) && !hasJSONEscapedCredential(raw)
+	return s
 }
 
-// hasJSONEscapedCredential reports whether the text between two consecutive
-// quotes in s, read as a JSON string, holds a credential pattern once
-// decoded. canonicalizeCredentialMarker leaves JSON escapes such as \t alone,
-// so "Bearer\tSECRET" hides a bearer token from the checks on the raw text.
-// Each pair of consecutive quotes is tried, whichever quote opens a string;
-// s must not contain an escaped quote, so the work stays linear in len(s).
+func isRedactedPlaceholderPrefix(s string, allowLeadingSpace bool) bool {
+	if allowLeadingSpace {
+		s = strings.TrimLeftFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.In(r, unicode.Z) })
+	}
+	for _, q := range []string{`\"`, `\'`, `"`, `'`, ""} {
+		if !allowLeadingSpace && q != "" {
+			continue
+		}
+		tail, ok := strings.CutPrefix(s, q+redactedValue+q)
+		if !ok {
+			continue
+		}
+		if !allowLeadingSpace {
+			tail = stripLeadingClosers(tail, `"'`)
+		}
+		if tail == "" || strings.IndexByte(regexpSpace, tail[0]) >= 0 || strings.IndexByte(",;&", tail[0]) >= 0 {
+			return true
+		}
+		if tail[0] == ':' {
+			return strings.TrimLeftFunc(tail[1:], func(r rune) bool { return r <= 0x20 || r == 0x7f || unicode.IsSpace(r) || unicode.In(r, unicode.Z) }) == ""
+		}
+		if strings.IndexByte("}].)", tail[0]) >= 0 {
+			tail = stripLeadingClosers(tail, `}].)"'`)
+			return tail == "" || strings.IndexByte(regexpSpace, tail[0]) >= 0 || strings.IndexByte(",;&", tail[0]) >= 0
+		}
+	}
+	return false
+}
+
+func hasUnescapedQuoteEscape(s string) bool {
+	bs := 0
+	for i := range len(s) {
+		if s[i] == '\\' {
+			bs++
+		} else if s[i] == '"' && bs%2 == 1 {
+			return true
+		} else {
+			bs = 0
+		}
+	}
+	return false
+}
+
+func isBalancedAlreadyRedactedProse(raw string) bool {
+	quotes := 0
+	for i, c := range []byte(raw) {
+		switch {
+		case c == '"':
+			quotes++
+		case c == '{', c == '[' && !isRedactedPlaceholderPrefix(raw[i:], false),
+			c == '\\' && i+1 < len(raw) && (raw[i+1] == '"' || raw[i+1] == '\''):
+			return false
+		}
+	}
+	return quotes%2 == 0
+}
+
+// isPositivelyHarmlessProse reports whether malformed "{", "[", or "\""-led
+// text is safe to return verbatim instead of "[UNPARSEABLE_JSON_BLOB]". It
+// requires the text to be within maxInspectableJSONTextBytes and free of
+// unescaped quote escapes, text/encoded/JSON-escaped credentials, and quoted
+// sensitive keys (except already-redacted values in balanced quote-led output
+// produced by an earlier pass).
+func isPositivelyHarmlessProse(raw, trimmed string, laterPass bool) bool {
+	if len(raw) > maxInspectableJSONTextBytes || hasUnescapedQuoteEscape(raw) ||
+		(laterPass && strings.HasPrefix(trimmed, `"`) && startsLikeEncodedContainer(trimmed)) ||
+		scrubErrorText(raw) != raw || hasEncodedCredentialMarker(raw) {
+		return false
+	}
+	allowRedacted := laterPass && strings.HasPrefix(trimmed, `"`) && isBalancedAlreadyRedactedProse(raw)
+	if hasCandidateQuotedSensitiveKey(raw, 0, allowRedacted) {
+		return false
+	}
+	canon := canonicalizeCredentialMarker(raw)
+	if hasQuotedSensitiveKey(canon, allowRedacted && (canon == raw || !strings.ContainsAny(canon, "{["))) {
+		return false
+	}
+	return (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, `"`)) && !hasJSONEscapedCredential(raw)
+}
+
 func hasJSONEscapedCredential(s string) bool {
 	if !strings.Contains(s, `\`) {
 		return false
 	}
-	open := strings.IndexByte(s, '"')
-	for open >= 0 {
+	for open := strings.IndexByte(s, '"'); open >= 0; {
 		n := strings.IndexByte(s[open+1:], '"')
 		if n < 0 {
 			return false
 		}
 		closing := open + 1 + n
-		if quoted := s[open : closing+1]; strings.Contains(quoted, `\`) {
-			var decoded string
-			if json.Unmarshal([]byte(quoted), &decoded) == nil && hasAnyCredentialMarker(decoded) {
-				return true
-			}
+		var decoded string
+		if q := s[open : closing+1]; strings.Contains(q, `\`) && json.Unmarshal([]byte(q), &decoded) == nil && hasAnyCredentialMarker(decoded) {
+			return true
 		}
 		open = closing
 	}
 	return false
 }
 
-// redactJSONTextWithBudget inspects s if it is a JSON object, array, or
-// JSON-encoded string literal, recursively redacting values under sensitive
-// keys. When a JSON-like blob cannot be parsed or exceeds maxSanitizeDepth or
-// budget, it fails closed and reports contentLost = true.
-func redactJSONTextWithBudget(s string, depth int, budget *nodeBudget) (sanitized string, changed, contentLost bool) {
+func rewritesTooLong(in string, out []byte) bool {
+	return len(out) > maxInspectableJSONTextBytes || len(out) > maxRewriteGrowth*len(in)+maxRewriteSlack
+}
+
+func startsWithRedactedURI(s string) bool {
+	rest, ok := strings.CutPrefix(s, redactedURIPlaceholder)
+	return ok && (rest == "" || strings.IndexByte(regexpSpace, rest[0]) >= 0 || strings.IndexByte("\"'<>.,;:)]}", rest[0]) >= 0)
+}
+
+func hasRedactableContainerText(s, whole string, laterPass bool) bool {
+	if !strings.ContainsAny(s, "{[") {
+		return false
+	}
+	if !laterPass || !isBalancedAlreadyRedactedProse(whole) || hasCandidateQuotedSensitiveKey(whole, 0, true) {
+		return true
+	}
+	for i, c := range []byte(s) {
+		if c == '{' || (c == '[' && !isRedactedPlaceholderPrefix(s[i:], false)) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactJSONTextPass parses and redacts a "{", "[", or "\""-led string under
+// depth and node-budget limits, failing closed to a placeholder on malformed
+// or oversized inputs. laterPass indicates s came from an earlier redaction
+// pass of the same call, allowing "[REDACTED_SENSITIVE_URI]"-led text and
+// balanced already-redacted fragments to settle without failing closed.
+func redactJSONTextPass(s string, depth int, laterPass bool, budget *nodeBudget) (sanitized string, changed, contentLost bool) {
 	trimmed := trimBOMAndSpace(s)
-	if trimmed == "" || isKnownSentinel(trimmed) {
+	if trimmed == "" || isKnownSentinel(trimmed) || strings.IndexByte(`{["`, trimmed[0]) < 0 {
 		return s, false, false
 	}
-	if strings.HasPrefix(trimmed, `"`) {
-		if depth >= maxSanitizeDepth {
-			return maxDepthPlaceholder, true, true
-		}
-		if budget != nil && !budget.take() {
-			return sanitizeBudgetPlaceholder, true, true
-		}
-		if len(trimmed) > maxInspectableJSONTextBytes {
+	if laterPass && trimmed[0] != '"' && startsWithRedactedURI(trimmed) {
+		if hasAnyCredentialMarker(trimmed) || hasEncodedCredentialMarker(trimmed) || hasCandidateQuotedSensitiveKey(trimmed, 0, false) || !isPositivelyHarmlessProse(s, trimmed, true) {
 			return unparseableJSONPlaceholder, true, true
 		}
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		var decoded string
-		if err := dec.Decode(&decoded); err != nil {
-			afterQuote := trimBOMAndSpace(trimmed[1:])
-			if strings.HasPrefix(afterQuote, "{") || strings.HasPrefix(afterQuote, "[") ||
-				strings.HasPrefix(afterQuote, `\`) || strings.HasPrefix(afterQuote, `"`) ||
-				hasAnyCredentialMarker(trimmed) {
-				return unparseableJSONPlaceholder, true, true
-			}
-			return s, false, false
-		}
-		suffix := trimmed[dec.InputOffset():]
-		trimmedSuffix := trimBOMAndSpace(suffix)
-		if trimmedSuffix != "" {
-			if strings.ContainsAny(suffix, "{[") || strings.HasPrefix(trimmedSuffix, `\`) ||
-				hasAnyCredentialMarker(suffix) || inspectQuotedFragments(suffix, depth+1, budget) {
-				return unparseableJSONPlaceholder, true, true
-			}
-		}
-		trimmedInner := trimBOMAndSpace(decoded)
-		var innerSanitized string
-		var innerChanged, innerLost bool
-		switch {
-		case strings.HasPrefix(trimmedInner, "{") || strings.HasPrefix(trimmedInner, "[") || strings.HasPrefix(trimmedInner, `"`):
-			innerSanitized, innerChanged, innerLost = redactJSONTextWithBudget(decoded, depth+1, budget)
-		case strings.ContainsAny(decoded, "{[") || hasAnyCredentialMarker(decoded) || inspectQuotedFragments(decoded, depth+1, budget):
-			return unparseableJSONPlaceholder, true, true
-		}
-		if innerChanged && (innerSanitized == unparseableJSONPlaceholder || innerSanitized == maxDepthPlaceholder || innerSanitized == sanitizeBudgetPlaceholder) {
-			return innerSanitized, true, true
-		}
-		if !innerChanged {
-			return s, false, false
-		}
-		b, err := json.Marshal(innerSanitized)
-		if err != nil {
-			return unparseableJSONPlaceholder, true, true
-		}
-		return string(b) + suffix, true, innerLost
-	}
-
-	if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
 		return s, false, false
 	}
 	if depth >= maxSanitizeDepth {
@@ -814,49 +446,73 @@ func redactJSONTextWithBudget(s string, depth int, budget *nodeBudget) (sanitize
 	if len(trimmed) > maxInspectableJSONTextBytes {
 		return unparseableJSONPlaceholder, true, true
 	}
-	decoded, sawDuplicateKey, budgetExceeded, err := unmarshalJSONStrictWithBudget([]byte(trimmed), budget)
-	if budgetExceeded {
+	if trimmed[0] == '"' {
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		var decoded string
+		if err := dec.Decode(&decoded); err != nil {
+			if startsLikeEncodedContainer(trimmed) || hasAnyCredentialMarker(trimmed) {
+				return unparseableJSONPlaceholder, true, true
+			}
+			return s, false, false
+		}
+		suffix := trimmed[dec.InputOffset():]
+		if ts := trimBOMAndSpace(suffix); ts != "" && (hasRedactableContainerText(suffix, trimmed, laterPass) ||
+			strings.HasPrefix(ts, `\`) || hasAnyCredentialMarker(suffix) || inspectQuotedFragments(suffix, depth+1, laterPass, budget)) {
+			return unparseableJSONPlaceholder, true, true
+		}
+		trimmedInner := trimBOMAndSpace(decoded)
+		var innerSan string
+		var innerChanged, innerLost bool
+		if trimmedInner != "" && strings.IndexByte(`{["`, trimmedInner[0]) >= 0 {
+			innerSan, innerChanged, innerLost = redactJSONTextPass(decoded, depth+1, laterPass, budget)
+		} else if hasRedactableContainerText(decoded, decoded, laterPass) || hasAnyCredentialMarker(decoded) || inspectQuotedFragments(decoded, depth+1, laterPass, budget) {
+			return unparseableJSONPlaceholder, true, true
+		}
+		if innerChanged && isKnownSentinel(innerSan) && innerSan != redactedValue {
+			return innerSan, true, true
+		}
+		if !innerChanged {
+			return s, false, false
+		}
+		b, err := json.Marshal(innerSan)
+		if err != nil || rewritesTooLong(trimmed[:dec.InputOffset()], b) {
+			return unparseableJSONPlaceholder, true, true
+		}
+		return string(b) + suffix, true, innerLost
+	}
+	decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, budget)
+	if exceeded {
 		return sanitizeBudgetPlaceholder, true, true
 	}
 	if err != nil {
 		return unparseableJSONPlaceholder, true, true
 	}
-	redacted, valChanged, valLost := redactJSONValue(decoded, depth+1, budget)
-	if str, ok := redacted.(string); ok && str == sanitizeBudgetPlaceholder {
-		return sanitizeBudgetPlaceholder, true, true
+	redacted, valChanged, valLost := redactJSONValue(decoded, depth+1, laterPass, false, budget)
+	if str, ok := redacted.(string); ok && (str == sanitizeBudgetPlaceholder || (str == redactedSensitiveTextPlaceholder && valLost)) {
+		return str, true, true
 	}
-	if !valChanged && !sawDuplicateKey && !valLost {
+	if !valChanged && !sawDup && !valLost {
 		return s, false, false
 	}
 	b, err := json.Marshal(redacted)
-	if err != nil {
+	if err != nil || rewritesTooLong(trimmed, b) {
 		return unparseableJSONPlaceholder, true, true
 	}
 	return string(b), true, valLost
 }
 
-// inspectQuotedFragments reports whether a quoted fragment of s decodes to
-// text that needs redaction, or could not be decoded and starts like an
-// encoded container. The callers have already scanned all of s for
-// credential markers, so the work here stays linear in len(s).
-func inspectQuotedFragments(s string, depth int, budget *nodeBudget) bool {
+// inspectQuotedFragments reports whether any quoted JSON string inside s
+// requires redaction, fails closed, or exceeds maxQuotedFragmentsPerInspect.
+// failedUntil caches failed decode spans so unclosed quotes stay O(n).
+func inspectQuotedFragments(s string, depth int, laterPass bool, budget *nodeBudget) bool {
 	if depth >= maxSanitizeDepth {
 		return true
 	}
-	fragments := 0
-	// A quote before failedUntil was read as an escaped quote by a decode
-	// that started at an earlier quote and failed at failedUntil. A decode
-	// starting at it would fail at the same point, so it is not repeated.
-	failedUntil := 0
-	for i := 0; i < len(s); i++ {
+	for i, fragments, failedUntil := 0, 0, 0; i < len(s); i++ {
 		if s[i] != '"' {
 			continue
 		}
-		fragments++
-		if fragments > maxQuotedFragmentsPerInspect {
-			return true
-		}
-		if budget != nil && !budget.take() {
+		if fragments++; fragments > maxQuotedFragmentsPerInspect || (budget != nil && !budget.take()) {
 			return true
 		}
 		sub := s[i:]
@@ -870,12 +526,9 @@ func inspectQuotedFragments(s string, depth int, budget *nodeBudget) bool {
 		var decoded string
 		if err := dec.Decode(&decoded); err != nil {
 			var syntaxErr *json.SyntaxError
-			switch {
-			case errors.Is(err, io.ErrUnexpectedEOF):
+			if errors.Is(err, io.ErrUnexpectedEOF) {
 				failedUntil = len(s)
-			case errors.As(err, &syntaxErr) && syntaxErr.Offset > 1:
-				// Offset counts the byte that caused the error, which may
-				// itself be a quote that starts a decodable fragment.
+			} else if errors.As(err, &syntaxErr) && syntaxErr.Offset > 1 {
 				failedUntil = i + int(syntaxErr.Offset) - 1
 			}
 			if startsLikeEncodedContainer(sub) {
@@ -883,28 +536,47 @@ func inspectQuotedFragments(s string, depth int, budget *nodeBudget) bool {
 			}
 			continue
 		}
-		if _, changed, lost := redactJSONTextWithBudget(sub[:dec.InputOffset()], depth+1, budget); changed || lost {
+		if _, changed, lost := redactJSONTextPass(sub[:dec.InputOffset()], depth+1, laterPass, budget); changed || lost {
 			return true
 		}
-		if int(dec.InputOffset()) > 1 {
-			i += int(dec.InputOffset()) - 1
+		if n := int(dec.InputOffset()); n > 1 {
+			i += n - 1
 		}
 	}
 	return false
 }
 
-// startsLikeEncodedContainer reports whether s, a quoted fragment that could
-// not be decoded, starts like an encoded JSON container. Like adk-python, it
-// looks only at the first character after the quote.
 func startsLikeEncodedContainer(s string) bool {
-	afterQuote := strings.TrimLeftFunc(s[1:], func(r rune) bool {
-		return unicode.IsSpace(r) || r == '\ufeff'
-	})
-	return strings.HasPrefix(afterQuote, "{") || strings.HasPrefix(afterQuote, "[") ||
-		strings.HasPrefix(afterQuote, `\`) || strings.HasPrefix(afterQuote, `"`)
+	after := strings.TrimLeftFunc(s[1:], func(r rune) bool { return unicode.IsSpace(r) || r == '\ufeff' })
+	if strings.HasPrefix(after, "[") && isRedactedPlaceholderPrefix(after, false) {
+		return false
+	}
+	return len(after) > 0 && strings.IndexByte(`{[\"`, after[0]) >= 0
 }
 
-func redactJSONValue(v any, depth int, budget *nodeBudget) (out any, changed, contentLost bool) {
+func budgetTruncatedMap(outMap map[string]any, lastKey string, hasLastKey bool) (any, bool, bool) {
+	if len(outMap) == 0 {
+		return sanitizeBudgetPlaceholder, true, true
+	}
+	if hasLastKey {
+		delete(outMap, lastKey)
+	}
+	outMap[sanitizeBudgetPlaceholder] = sanitizeBudgetPlaceholder
+	return outMap, true, true
+}
+
+// redactJSONValue redacts the values of sensitive keys in a decoded JSON value
+// and the JSON text held in its strings.
+//
+// In v0.1.0, compound sensitive keys were not recognized as JSON keys, so a
+// header pattern inside a compound key's string value ran to end-of-line during
+// the whole-text scrub. To preserve that v0.1.0 redaction floor on text entry
+// points (keepSiblings=false), a non-base sensitive key whose string holds a
+// header or Bearer marker, or any string child that collapses to
+// "[REDACTED_SENSITIVE_TEXT]", replaces the whole document with
+// "[REDACTED_SENSITIVE_TEXT]". redactErrorMessage sets keepSiblings=true and
+// scrubs each string independently so sibling fields remain readable.
+func redactJSONValue(v any, depth int, laterPass, keepSiblings bool, budget *nodeBudget) (out any, changed, contentLost bool) {
 	if depth >= maxSanitizeDepth {
 		return maxDepthPlaceholder, true, true
 	}
@@ -914,28 +586,41 @@ func redactJSONValue(v any, depth int, budget *nodeBudget) (out any, changed, co
 	switch x := v.(type) {
 	case map[string]any:
 		outMap := make(map[string]any, min(len(x), maxContainerAlloc))
+		var lastKey string
+		var hasLastKey bool
 		for k, val := range x {
 			if budget != nil && budget.remaining <= 0 {
-				outMap[sanitizeBudgetPlaceholder] = sanitizeBudgetPlaceholder
-				return outMap, true, true
+				return budgetTruncatedMap(outMap, lastKey, hasLastKey)
 			}
 			if isSensitiveKey(k) {
 				if budget != nil && !budget.take() {
-					outMap[sanitizeBudgetPlaceholder] = sanitizeBudgetPlaceholder
-					return outMap, true, true
+					return budgetTruncatedMap(outMap, lastKey, hasLastKey)
 				}
-				if str, ok := val.(string); !ok || str != redactedValue {
+				if str, ok := val.(string); ok {
+					if !keepSiblings && !isBaseSensitiveKey(k, true) && hasCrossFieldRunOnValue(str) {
+						return redactedSensitiveTextPlaceholder, true, true
+					}
+					changed = changed || str != redactedValue
+				} else {
 					changed = true
 				}
 				outMap[k] = redactedValue
+				lastKey = k
+				hasLastKey = true
 				continue
 			}
-			newVal, c, lost := redactJSONValue(val, depth+1, budget)
-			if str, ok := newVal.(string); ok && str == sanitizeBudgetPlaceholder && budget != nil && budget.remaining <= 0 {
-				outMap[sanitizeBudgetPlaceholder] = sanitizeBudgetPlaceholder
-				return outMap, true, true
+			newVal, c, lost := redactJSONValue(val, depth+1, laterPass, keepSiblings, budget)
+			if str, ok := newVal.(string); ok {
+				if !keepSiblings && str == redactedSensitiveTextPlaceholder && lost {
+					return redactedSensitiveTextPlaceholder, true, true
+				}
+				if str == sanitizeBudgetPlaceholder && budget != nil && budget.remaining <= 0 {
+					return budgetTruncatedMap(outMap, lastKey, hasLastKey)
+				}
 			}
 			outMap[k] = newVal
+			lastKey = k
+			hasLastKey = true
 			changed = changed || c
 			contentLost = contentLost || lost
 		}
@@ -944,36 +629,45 @@ func redactJSONValue(v any, depth int, budget *nodeBudget) (out any, changed, co
 		outSlice := make([]any, 0, min(len(x), maxContainerAlloc))
 		for _, val := range x {
 			if budget != nil && budget.remaining <= 0 {
-				outSlice = append(outSlice, sanitizeBudgetPlaceholder)
+				if len(outSlice) == 0 {
+					return sanitizeBudgetPlaceholder, true, true
+				}
+				outSlice[len(outSlice)-1] = sanitizeBudgetPlaceholder
 				return outSlice, true, true
 			}
-			newVal, c, lost := redactJSONValue(val, depth+1, budget)
+			newVal, c, lost := redactJSONValue(val, depth+1, laterPass, keepSiblings, budget)
+			if str, ok := newVal.(string); ok && !keepSiblings && str == redactedSensitiveTextPlaceholder && lost {
+				return redactedSensitiveTextPlaceholder, true, true
+			}
 			outSlice = append(outSlice, newVal)
 			changed = changed || c
 			contentLost = contentLost || lost
 			if str, ok := newVal.(string); ok && str == sanitizeBudgetPlaceholder && budget != nil && budget.remaining <= 0 {
-				return outSlice, true, true
+				if len(outSlice) <= 1 {
+					return sanitizeBudgetPlaceholder, true, true
+				}
+				outSlice[len(outSlice)-2] = sanitizeBudgetPlaceholder
+				return outSlice[:len(outSlice)-1], true, true
 			}
 		}
 		return outSlice, changed, contentLost
 	case string:
-		return redactJSONTextWithBudget(x, depth+1, budget)
+		return redactJSONTextPass(x, depth+1, laterPass, budget)
 	default:
 		return v, false, false
 	}
 }
 
-func unmarshalJSONStrictWithBudget(b []byte, budget *nodeBudget) (val any, sawDuplicateKey, budgetExceeded bool, err error) {
-	dec := json.NewDecoder(strings.NewReader(string(b)))
+func unmarshalJSONStrictWithBudget(s string, budget *nodeBudget) (val any, sawDup, exceeded bool, err error) {
+	dec := json.NewDecoder(strings.NewReader(s))
 	dec.UseNumber()
-	val, sawDuplicateKey, budgetExceeded, err = decodeJSONValue(dec, 0, budget)
-	if err != nil || budgetExceeded {
-		return nil, false, budgetExceeded, err
+	if val, sawDup, exceeded, err = decodeJSONValue(dec, 0, budget); err != nil || exceeded {
+		return nil, false, exceeded, err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, false, false, errors.New("unexpected data after JSON value")
 	}
-	return val, sawDuplicateKey, false, nil
+	return val, sawDup, false, nil
 }
 
 func decodeJSONValue(dec *json.Decoder, depth int, budget *nodeBudget) (any, bool, bool, error) {
@@ -991,10 +685,8 @@ func decodeJSONValue(dec *json.Decoder, depth int, budget *nodeBudget) (any, boo
 	if !ok {
 		return tok, false, false, nil
 	}
-	switch delim {
-	case '{':
-		m := make(map[string]any)
-		sawDup := false
+	if delim == '{' {
+		m, sawDup := make(map[string]any), false
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -1008,80 +700,29 @@ func decodeJSONValue(dec *json.Decoder, depth int, budget *nodeBudget) (any, boo
 			if err != nil || exceeded {
 				return nil, false, exceeded, err
 			}
-			if _, exists := m[key]; exists {
-				sawDup = true
-			}
-			sawDup = sawDup || childDup
-			m[key] = val
+			_, exists := m[key]
+			sawDup, m[key] = sawDup || childDup || exists, val
 		}
-		endTok, err := dec.Token()
-		if err != nil || endTok != json.Delim('}') {
+		if endTok, err := dec.Token(); err != nil || endTok != json.Delim('}') {
 			return nil, false, false, errors.New("unclosed JSON object")
 		}
 		return m, sawDup, false, nil
-	case '[':
-		var s []any
-		sawDup := false
+	}
+	if delim == '[' {
+		s, sawDup := []any{}, false
 		for dec.More() {
 			val, childDup, exceeded, err := decodeJSONValue(dec, depth+1, budget)
 			if err != nil || exceeded {
 				return nil, false, exceeded, err
 			}
-			sawDup = sawDup || childDup
-			s = append(s, val)
+			sawDup, s = sawDup || childDup, append(s, val)
 		}
-		endTok, err := dec.Token()
-		if err != nil || endTok != json.Delim(']') {
+		if endTok, err := dec.Token(); err != nil || endTok != json.Delim(']') {
 			return nil, false, false, errors.New("unclosed JSON array")
 		}
-		if s == nil {
-			s = []any{}
-		}
 		return s, sawDup, false, nil
-	default:
-		return nil, false, false, errors.New("unexpected JSON delimiter")
 	}
-}
-
-// redactErrorMessage scrubs credentials from an error string before it is
-// written to error_message: full or embedded JSON values, URIs with query,
-// path or userinfo credentials, Authorization/API-key headers, Bearer/Basic
-// authorization tokens, and sensitive key=value or key: value pairs.
-func redactErrorMessage(msg string) string {
-	if msg == "" || isKnownSentinel(msg) {
-		return msg
-	}
-	budget := &nodeBudget{remaining: maxSanitizeNodes}
-	trimmed := trimBOMAndSpace(msg)
-	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
-		if decoded, sawDuplicateKey, exceeded, err := unmarshalJSONStrictWithBudget([]byte(trimmed), budget); err == nil && !exceeded {
-			redacted, valChanged, valLost := redactJSONValue(decoded, 1, budget)
-			scrubbed, strChanged := scrubErrorJSONStrings(redacted, 1)
-			if valChanged || sawDuplicateKey || valLost || strChanged {
-				if b, err := json.Marshal(scrubbed); err == nil {
-					return string(b)
-				}
-			}
-			return msg
-		}
-		// Malformed JSON document: if it contains any sensitive key pattern or credential marker,
-		// fail closed rather than falling through to partial regex rewriting.
-		if hasAnyCredentialMarker(trimmed) || hasEncodedCredentialMarker(trimmed) || hasCandidateQuotedSensitiveKey(trimmed, 0) {
-			return unparseableJSONPlaceholder
-		}
-		return scrubErrorText(msg)
-	}
-	if strings.HasPrefix(trimmed, `"`) {
-		if redacted, ok, _ := redactJSONTextWithBudget(msg, 0, budget); ok {
-			// As in sanitizeRawText, quote-led prose that only failed JSON
-			// parsing is kept.
-			if redacted == unparseableJSONPlaceholder && isPositivelyHarmlessProse(msg, trimmed) {
-				return msg
-			}
-			return scrubErrorText(redacted)
-		}
-	}
-	return scrubErrorText(msg)
+	return nil, false, false, errors.New("unexpected JSON delimiter")
 }
 
 func scrubErrorJSONStrings(v any, depth int) (any, bool) {
@@ -1090,21 +731,17 @@ func scrubErrorJSONStrings(v any, depth int) (any, bool) {
 	}
 	switch x := v.(type) {
 	case map[string]any:
-		changed := false
-		out := make(map[string]any, len(x))
+		changed, out := false, make(map[string]any, len(x))
 		for k, val := range x {
 			newVal, c := scrubErrorJSONStrings(val, depth+1)
-			out[k] = newVal
-			changed = changed || c
+			out[k], changed = newVal, changed || c
 		}
 		return out, changed
 	case []any:
-		changed := false
-		out := make([]any, len(x))
+		changed, out := false, make([]any, len(x))
 		for i, val := range x {
 			newVal, c := scrubErrorJSONStrings(val, depth+1)
-			out[i] = newVal
-			changed = changed || c
+			out[i], changed = newVal, changed || c
 		}
 		return out, changed
 	case string:
@@ -1118,22 +755,56 @@ func scrubErrorJSONStrings(v any, depth int) (any, bool) {
 	}
 }
 
+func hasCrossFieldRunOnValue(str string) bool {
+	if !mayMatchTextPatterns(str) {
+		return false
+	}
+	if authHeaderKeyRe.MatchString(str) {
+		return true
+	}
+	canon := canonicalizeCredentialMarker(str)
+	return authHeaderKeyRe.MatchString(canon) || (strings.ContainsAny(canon, `"'`) && strings.Contains(strings.ToLower(canon), "bearer"))
+}
+
+// scrubErrorText runs scrubErrorTokens until it reaches a fixed point (up to
+// maxRedactionPasses times, failing closed to "[REDACTED_SENSITIVE_TEXT]") and
+// fails closed if encoded or backslash-escaped credentials survive.
+//
+// The loop is required when Pass 1's key=value pass collapses a multiline
+// header onto one line (for example, "Authorization:\n  Bearer SECRET123" ->
+// "Authorization:[REDACTED] [REDACTED]", or "api_key:\n  SECRET123\nregion: us"
+// -> "api_key:[REDACTED]\nregion: us") so Pass 2's header pattern normalizes it
+// to "Authorization: [REDACTED]" / "api_key: [REDACTED]\nregion: us".
+//
+// The asciiOnly backslash retry preserves v0.1.0 fail-closed behavior when a
+// double-escaped Unicode format rune sits next to a URI token, as in:
+// `{"s":"https\\ufeff://h/a;Bearer+SECRETZQ+token=x"}`.
 func scrubErrorText(msg string) string {
 	scrubbed := scrubErrorTokens(msg)
-	if hasEncodedCredentialMarker(scrubbed) || hasBackslashEscapedCredential(msg, scrubbed) {
+	if exposesEncodedPattern(scrubbed, scrubErrorTokens) || hasBackslashEscapedCredentialWith(msg, scrubbed, canonicalizeCredentialMarker) ||
+		(scrubbed != msg && strings.Contains(msg, `\\u`) && hasBackslashEscapedCredentialWith(msg, scrubbed, func(s string) string {
+			return canonicalizeCredentialMarkerWith(s, true)
+		})) {
 		return redactedSensitiveTextPlaceholder
+	}
+	for prev, pass := msg, 1; scrubbed != prev; pass++ {
+		if pass == maxRedactionPasses {
+			return redactedSensitiveTextPlaceholder
+		}
+		prev = scrubbed
+		scrubbed = scrubErrorTokens(scrubbed)
 	}
 	return scrubbed
 }
 
-// keptLiterals returns the non-redacted literal slices left in scrubbed after
-// removing redaction placeholders, in order.
+// keptLiterals splits scrubbed around redaction placeholders to obtain the
+// non-redacted fragments that must still appear in order after unescaping.
 func keptLiterals(scrubbed string) []string {
 	parts := []string{scrubbed}
 	for _, sentinel := range []string{redactedURIPlaceholder, redactedValue, url.QueryEscape(redactedValue)} {
 		var next []string
 		for _, part := range parts {
-			for _, piece := range strings.Split(part, sentinel) {
+			for piece := range strings.SplitSeq(part, sentinel) {
 				if piece != "" {
 					next = append(next, piece)
 				}
@@ -1144,54 +815,47 @@ func keptLiterals(scrubbed string) []string {
 	return parts
 }
 
-// keptInOrder reports whether every part appears in s in order.
 func keptInOrder(parts []string, s string) bool {
-	rest := s
 	for _, part := range parts {
-		i := strings.Index(rest, part)
+		i := strings.Index(s, part)
 		if i < 0 {
 			return false
 		}
-		rest = rest[i+len(part):]
+		s = s[i+len(part):]
 	}
 	return true
 }
 
-func unescapeCredentialStep(s string) string {
+func unescapeCredentialStep(s string, canonFn func(string) string) string {
 	if strings.Contains(s, `\`) {
 		s = unescapeBackslashControls(s)
 	}
 	if strings.ContainsAny(s, "%xXuU") {
-		s = canonicalizeCredentialMarker(s)
+		s = canonFn(s)
 	}
 	return s
 }
 
-// hasBackslashEscapedCredential reports whether unescaping standard backslash
-// escapes (\b, \f, \n, \r, \t, \/, \", \' and \\), or canonicalizing percent,
-// \x or \u escapes, exposes a credential that scrubErrorTokens or
-// hasEncodedCredentialMarker catches, including when scrubErrorTokens on raw
-// consumed an escape inside an earlier value and left a following secret in
-// scrubbed. Each pass decodes a run of backslashes in one step (see
-// unescapeBackslashControls), so passes are needed only where percent, \x or
-// \u escapes and backslash escapes nest inside each other; up to
-// 2*maxCanonicalUnescapePasses are run, failing closed if escapes still change
-// past that depth.
-func hasBackslashEscapedCredential(raw, scrubbed string) bool {
+// hasBackslashEscapedCredentialWith reports whether iteratively unescaping
+// backslash controls and percent/\x/\u sequences (up to
+// 2*maxCanonicalUnescapePasses passes, failing closed if escapes keep changing)
+// exposes a credential missed by scrubErrorTokens, or breaks the in-order
+// survival of scrubbed's non-redacted literals. Preserved from v0.1.0 for
+// inputs such as `Bearer\tsecret`, `password=\"SECRET\\\ax monkey=ok tail\"`,
+// and `{"s":"https\\ufeff://h/a;Bearer+SECRETZQ+token=x"}`.
+func hasBackslashEscapedCredentialWith(raw, scrubbed string, canonFn func(string) string) bool {
 	var parts []string
 	curRaw, curScrubbed := raw, scrubbed
 	for range 2 * maxCanonicalUnescapePasses {
 		if !strings.ContainsAny(curRaw, `\%`) {
 			return false
 		}
-		nextRaw := unescapeCredentialStep(curRaw)
+		nextRaw := unescapeCredentialStep(curRaw, canonFn)
 		if nextRaw == curRaw {
 			return false
 		}
 		if curScrubbed == curRaw {
-			// Nothing was redacted, so the scrubbed text decodes to nextRaw
-			// too and one scrub of it answers both checks below.
-			if scrubErrorTokens(nextRaw) != nextRaw || hasEncodedCredentialMarker(nextRaw) {
+			if scrubErrorTokens(nextRaw) != nextRaw || exposesEncodedPattern(nextRaw, scrubErrorTokens) {
 				return true
 			}
 			curRaw, curScrubbed = nextRaw, nextRaw
@@ -1200,31 +864,32 @@ func hasBackslashEscapedCredential(raw, scrubbed string) bool {
 		if parts == nil {
 			parts = keptLiterals(curScrubbed)
 		}
-		nextScrubbed := unescapeCredentialStep(curScrubbed)
+		nextScrubbed := unescapeCredentialStep(curScrubbed, canonFn)
 		for j, part := range parts {
-			parts[j] = unescapeCredentialStep(part)
+			parts[j] = unescapeCredentialStep(part, canonFn)
 		}
-		if scrubErrorTokens(nextScrubbed) != nextScrubbed || hasEncodedCredentialMarker(nextScrubbed) {
-			return true
-		}
-		if !keptInOrder(parts, scrubErrorTokens(nextRaw)) {
+		if scrubErrorTokens(nextScrubbed) != nextScrubbed || exposesEncodedPattern(nextScrubbed, scrubErrorTokens) || !keptInOrder(parts, scrubErrorTokens(nextRaw)) {
 			return true
 		}
 		curRaw, curScrubbed = nextRaw, nextScrubbed
 	}
-	return unescapeCredentialStep(curRaw) != curRaw
+	return unescapeCredentialStep(curRaw, canonFn) != curRaw
 }
 
-// unescapeBackslashControls decodes the standard backslash escapes in s. A
-// run of backslashes, which each level of nested escaping doubles, is decoded
-// in one step as the escape its last backslash starts, so that the depth of
-// the nesting does not set the number of passes.
+var backslashControlEscapes = [128]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', '/': '/', '"': '"', '\'': '\''}
+
 func unescapeBackslashControls(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] != '\\' {
-			b.WriteByte(s[i])
+			n := strings.IndexByte(s[i:], '\\')
+			if n < 0 {
+				b.WriteString(s[i:])
+				break
+			}
+			b.WriteString(s[i : i+n])
+			i += n - 1
 			continue
 		}
 		j := i + 1
@@ -1235,20 +900,9 @@ func unescapeBackslashControls(s string) string {
 			b.WriteByte('\\')
 			break
 		}
-		switch c := s[j]; c {
-		case 'b':
-			b.WriteByte('\b')
-		case 'f':
-			b.WriteByte('\f')
-		case 'n':
-			b.WriteByte('\n')
-		case 'r':
-			b.WriteByte('\r')
-		case 't':
-			b.WriteByte('\t')
-		case '/', '"', '\'':
-			b.WriteByte(c)
-		default:
+		if c := s[j]; c < 128 && backslashControlEscapes[c] != 0 {
+			b.WriteByte(backslashControlEscapes[c])
+		} else {
 			b.WriteByte('\\')
 			b.WriteByte(c)
 		}
@@ -1257,86 +911,46 @@ func unescapeBackslashControls(s string) string {
 	return b.String()
 }
 
-func scrubErrorTokens(msg string) string {
-	if strings.Contains(msg, "://") {
-		msg = uriTokenRe.ReplaceAllStringFunc(msg, func(token string) string {
-			trimmed := trimTrailingPunctuation(token)
-			suffix := token[len(trimmed):]
-			sanitized, changed := sanitizeURI(trimmed)
-			if !changed {
-				return token
-			}
-			return sanitized + suffix
-		})
-	}
-	return scrubTextPatterns(msg)
-}
+func scrubErrorTokens(msg string) string { return scrubTextPatterns(scrubURITokens(msg)) }
 
-// trimTrailingPunctuation strips the punctuation that may follow a URI or a
-// value in text, such as a closing parenthesis or a full stop, from s. A "]"
-// that closes a redaction placeholder, as in access_token=[REDACTED], is
-// kept, so that scrubbing redacted text again changes nothing.
-func trimTrailingPunctuation(s string) string {
-	trimmed := strings.TrimRight(s, ".,;:)]}")
-	// A placeholder holds no trimmed punctuation, so at most its closing
-	// "]" was trimmed.
-	if withBracket := s[:min(len(trimmed)+1, len(s))]; strings.HasSuffix(withBracket, "]") {
-		if open := strings.LastIndexByte(trimmed, '['); open >= 0 && isKnownSentinel(withBracket[open:]) {
-			return withBracket
-		}
-	}
-	return trimmed
-}
-
-// scrubTextPatterns redacts Authorization and API-key headers, bearer and
-// basic credentials, and the values of sensitive key-value pairs in s.
 func scrubTextPatterns(s string) string {
-	if !mayMatchTextPatterns(s) {
+	folded, ok := foldForTextPatterns(s)
+	if !ok {
 		return s
 	}
-	s = authHeaderRe.ReplaceAllString(s, "${1}: "+redactedValue)
-	s = replaceMatches(s, bearerTokenRe, redactBearerToken)
-	s = replaceMatches(s, basicTokenRe, redactBasicCredential)
-	s = replaceMatches(s, jsonKeyValTokenRe, redactJSONKeyValue)
-	var brackets openBrackets
-	return replaceMatchesFunc(s, findKeyValToken, func(s string, loc []int) (string, int) {
-		return redactTextKeyValue(s, loc, &brackets)
-	})
-}
-
-func findKeyValToken(s string) []int {
-	if loc := textKeyValTokenAtRe.FindStringSubmatchIndex(s); loc != nil {
-		return loc
+	if strings.Contains(s, ":") && (strings.Contains(folded, "author") || strings.Contains(folded, "apikey")) {
+		s = authHeaderRe.ReplaceAllString(s, "${1}: "+redactedValue)
 	}
-	return textKeyValTokenRe.FindStringSubmatchIndex(s)
+	if strings.Contains(folded, "bearer") {
+		s = replaceSinglePass(s, bearerTokenRe, redactBearerToken)
+	}
+	if strings.Contains(folded, "basic") {
+		s = replaceSinglePass(s, basicTokenRe, redactBasicCredential)
+	}
+	if q := strings.IndexByte(s, '"'); q >= 0 && strings.IndexByte(s[q+1:], ':') >= 0 {
+		s = redactJSONPatternPairs(s)
+	}
+	if strings.ContainsAny(s, ":=") {
+		s = redactTextPatternPairs(s)
+	}
+	return s
 }
 
-// replaceMatches replaces each match of re in s with the text returned by
-// repl, which receives the submatch indexes of the match and also returns
-// where the replaced text ends; it may extend past the match. The search
-// resumes there, so the replaced spans never overlap.
-func replaceMatches(s string, re *regexp.Regexp, repl func(s string, loc []int) (string, int)) string {
-	return replaceMatchesFunc(s, re.FindStringSubmatchIndex, repl)
-}
-
-func replaceMatchesFunc(s string, find func(string) []int, repl func(s string, loc []int) (string, int)) string {
+func replaceSinglePass(s string, re *regexp.Regexp, repl func(s string, loc []int) string) string {
+	matches := re.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
 	var b strings.Builder
-	last, pos := 0, 0
-	for pos < len(s) {
-		loc := find(s[pos:])
-		if loc == nil {
-			break
-		}
-		for i, v := range loc {
-			if v >= 0 {
-				loc[i] = v + pos
+	last := 0
+	for _, loc := range matches {
+		if loc[0] >= last {
+			if out := repl(s, loc); out != s[loc[0]:loc[1]] {
+				b.WriteString(s[last:loc[0]])
+				b.WriteString(out)
+				last = loc[1]
 			}
 		}
-		replacement, end := repl(s, loc)
-		b.WriteString(s[last:loc[0]])
-		b.WriteString(replacement)
-		last = end
-		pos = max(end, loc[0]+1)
 	}
 	if last == 0 {
 		return s
@@ -1345,313 +959,662 @@ func replaceMatchesFunc(s string, find func(string) []int, repl func(s string, l
 	return b.String()
 }
 
-// redactBearerToken replaces a bearerTokenRe match. As in adk-python, "bearer
-// of" followed by a space is prose ("the bearer of bad news"), not a token.
-func redactBearerToken(s string, loc []int) (string, int) {
-	end := loc[5]
-	value := s[loc[4]:end]
+func redactBearerToken(s string, loc []int) string {
 	if rest := s[loc[4]:]; len(rest) >= 2 && strings.EqualFold(rest[:2], "of") {
 		if r, _ := utf8.DecodeRuneInString(rest[2:]); len(rest) == 2 || unicode.IsSpace(r) {
-			return s[loc[0]:end], end
+			return s[loc[0]:loc[5]]
 		}
 	}
-	if inner, _ := unquoteValue(value); isRedactedValue(inner) {
-		return s[loc[0]:end], end
+	if inner, _ := unquoteValue(s[loc[4]:loc[5]]); isRedactedValue(inner) {
+		return s[loc[0]:loc[5]]
 	}
-	return s[loc[2]:loc[3]] + " " + redactedValue, end
+	return s[loc[2]:loc[3]] + " " + redactedValue
 }
 
-// maxBasicCredentialBytes is adk-python's _MAX_BASIC_AUTH_TOKEN_CHARS.
-const maxBasicCredentialBytes = 16 * 1024
-
-// redactBasicCredential replaces a basicTokenRe match when it holds a basic
-// credential, using adk-python's test: the base64 token must not run on
-// into more base64 characters and must decode, and it must be padded or
-// decode to "user:password". An over-long token is always redacted. Prose
-// such as "a basic HTTP server" or "basic auth" is kept.
-func redactBasicCredential(s string, loc []int) (string, int) {
-	end := loc[5]
-	encoded := s[loc[4]:end]
-	if end < len(s) && isBase64Byte(s[end]) {
-		return s[loc[0]:end], end
+func redactBasicCredential(s string, loc []int) string {
+	encoded := s[loc[4]:loc[5]]
+	if loc[5] < len(s) && isBase64Byte(s[loc[5]]) {
+		return s[loc[0]:loc[5]]
 	}
 	if len(encoded) <= maxBasicCredentialBytes {
-		decoded, err := base64.StdEncoding.DecodeString(encoded)
-		if err != nil || (!strings.Contains(encoded, "=") && !bytes.Contains(decoded, []byte(":"))) {
-			return s[loc[0]:end], end
+		if decoded, err := base64.StdEncoding.DecodeString(encoded); err != nil || (!strings.Contains(encoded, "=") && !bytes.Contains(decoded, []byte(":"))) {
+			return s[loc[0]:loc[5]]
 		}
 	}
-	return s[loc[2]:loc[3]] + " " + redactedValue, end
+	return s[loc[2]:loc[3]] + " " + redactedValue
 }
 
 func isBase64Byte(c byte) bool {
 	return 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '+' || c == '/' || c == '='
 }
 
-// redactJSONKeyValue replaces a jsonKeyValTokenRe match with
-// "key":"[REDACTED]".
-func redactJSONKeyValue(s string, loc []int) (string, int) {
-	end := sensitiveValueEnd(s, loc[4], loc[5])
-	if inner, _ := unquoteValue(s[loc[4]:end]); isRedactedValue(inner) {
-		return s[loc[0]:end], end
+func skipSpace(s string, i int, space string) int {
+	for i < len(s) && strings.IndexByte(space, s[i]) >= 0 {
+		i++
 	}
-	return `"` + s[loc[2]:loc[3]] + `":"` + redactedValue + `"`, end
+	return i
 }
 
-// redactTextKeyValue replaces a textKeyValTokenRe match, keeping the key, its
-// quote, the delimiter and the quotes around the value. A value that is itself
-// a sensitive key, as in the YAML "credentials:\n  token: ...", is left in
-// place, so that the pair it starts is matched and redacted on its own (see
-// nestsSensitiveKey). A value that only ends in a key name, as in
-// "password=dev-SECRET-password: dial tcp ...", is redacted together with the
-// value of the pair it starts (see nestedPairEnd). A quoted value ends at its
-// closing quote. A value that opens a JSON object or array is extended as in
-// sensitiveValueEnd. A bare value runs on past any "}" or "]" in it and is
-// redacted as a whole, except for the "}" and "]" at its end that close a
-// bracket opened before the key, and the punctuation after them (see
-// trimEnclosingClosers), as in the %+v output {APIKey:...} or
-// [{APIKey:...}]. brackets counts the brackets opened before the key.
-func redactTextKeyValue(s string, loc []int, brackets *openBrackets) (string, int) {
-	open := brackets.before(s, loc[0])
-	start, end := loc[8], loc[9]
-	switch kind, pair := nestsSensitiveKey(s, start, end, startsLine(s, loc[7], start)); kind {
-	case nestedKey:
-		return s[loc[0]:start], start
-	case valueEndingInKeyName:
-		_, quote := unquoteValue(s[start:end])
-		end = nestedPairEnd(s, pair, open)
+func bareValueEnd(s string, start int, stop string, cache *int) int {
+	if cache != nil && start < *cache {
+		return *cache
+	}
+	end := start
+	for end < len(s) && strings.IndexByte(stop, s[end]) < 0 {
+		end++
+	}
+	if cache != nil {
+		*cache = end
+	}
+	return end
+}
+
+// matchValueToken returns the end offset of a quoted or bare value at valStart,
+// extending past a closing quote when glued to word bytes.
+func matchValueToken(s string, valStart int, bareStop string) int {
+	return matchValueTokenCached(s, valStart, bareStop, nil)
+}
+
+func matchValueTokenCached(s string, valStart int, bareStop string, bareCache *int) int {
+	if valStart < len(s) && (s[valStart] == '"' || s[valStart] == '\'' || s[valStart] == '\\') {
+		if q := quotedValueRe.FindString(s[valStart:]); q != "" {
+			if quotedValueEnds(s[valStart:], len(q)) {
+				return valStart + len(q)
+			}
+			return bareValueEnd(s, valStart+len(q), bareStop, bareCache)
+		}
+	}
+	return bareValueEnd(s, valStart, bareStop, bareCache)
+}
+
+func redactJSONPatternPairs(s string) string {
+	matches := jsonKeyPrefixRe.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	last, coveredEnd := 0, 0
+	for i, loc := range matches {
+		if loc[0] < coveredEnd {
+			continue
+		}
+		trimmedKey := trimBOMAndSpace(s[loc[2]:loc[3]])
+		if !isValidJSONPatternKey(trimmedKey) {
+			continue
+		}
+		valStart := skipSpace(s, loc[1], regexpSpace)
+		if valStart >= len(s) {
+			continue
+		}
+		valEnd := sensitiveValueEnd(s, valStart, matchValueToken(s, valStart, regexpSpace+",}"))
+		if valEnd == valStart {
+			continue
+		}
+		lineStart := strings.ContainsAny(s[loc[1]:valStart], "\r\n")
+		if i+1 < len(matches) && matches[i+1][0] == valStart {
+			if nextKey := trimBOMAndSpace(s[matches[i+1][2]:matches[i+1][3]]); isValidJSONPatternKey(nextKey) {
+				if lineStart && !hasStackedTempColon(nextKey) && (!isBaseSensitiveKey(trimmedKey, false) || isBaseSensitiveKey(nextKey, false)) {
+					continue
+				}
+				if nv := skipSpace(s, matches[i+1][1], regexpSpace); nv < len(s) {
+					valEnd = max(valEnd, sensitiveValueEnd(s, nv, matchValueToken(s, nv, regexpSpace+",}")))
+				}
+			}
+		} else if s[valStart] != '{' && s[valStart] != '[' {
+			if kind, _ := nestsSensitiveKeyInMatches(s, valStart, valEnd, lineStart && !isBaseSensitiveKey(trimmedKey, false), nil, 0); kind == nestedKey {
+				continue
+			} else if kind == valueEndingInKeyName {
+				valEnd = extendOverlappingTextPair(s, valStart, valEnd)
+			}
+			bareEnd := 0
+			for j := i + 1; j < len(matches) && matches[j][0] < valEnd && valEnd < len(s); j++ {
+				if !isValidJSONPatternKey(trimBOMAndSpace(s[matches[j][2]:matches[j][3]])) {
+					continue
+				}
+				nv := skipSpace(s, matches[j][1], regexpSpace)
+				if nv >= len(s) {
+					continue
+				}
+				if s[nv] == '{' || s[nv] == '[' {
+					cEnd := sensitiveValueEnd(s, nv, nv)
+					tokEnd := bareValueEnd(s, nv, regexpSpace+",}", &bareEnd)
+					valEnd = max(valEnd, cEnd, tokEnd)
+					for j+1 < len(matches) && matches[j+1][0] < cEnd {
+						j++
+					}
+					continue
+				}
+				if s[nv] == '"' || s[nv] == '\'' || s[nv] == '\\' {
+					valEnd = max(valEnd, matchValueTokenCached(s, nv, regexpSpace+",}", &bareEnd))
+					continue
+				}
+				if nv < bareEnd {
+					continue
+				}
+				valEnd = max(valEnd, bareValueEnd(s, nv, regexpSpace+",}", &bareEnd))
+			}
+		}
+		if inner, q := unquoteValue(s[valStart:valEnd]); isRedactedValue(inner) {
+			coveredEnd = valEnd
+			continue
+		} else if q != "" && !isBaseSensitiveKey(trimmedKey, false) && hasCrossFieldRunOnValue(inner) {
+			return redactedSensitiveTextPlaceholder
+		} else if hasUnbalancedEscapedQuote(s[valStart:valEnd]) {
+			return redactedSensitiveTextPlaceholder
+		}
+		b.WriteString(s[last:loc[0]])
+		b.WriteString(`"` + trimmedKey + `":"` + redactedValue + `"`)
+		last = valEnd
+		coveredEnd = valEnd
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// hasUnbalancedEscapedQuote reports whether a single JSON value token starting
+// with a backslash holds an escaped+bare quote mix, such as:
+//
+//	"password":\''' S3CR3T
+//
+// that would unbalance quotes if redacted in place.
+func hasUnbalancedEscapedQuote(v string) bool {
+	if len(v) < 2 || v[0] != '\\' {
+		return false
+	}
+	var sqEsc, sqBare, dqEsc, dqBare, bs int
+	for i := range len(v) {
+		switch v[i] {
+		case '\\':
+			bs++
+		case '\'':
+			if bs%2 == 1 {
+				sqEsc++
+			} else {
+				sqBare++
+			}
+			bs = 0
+		case '"':
+			if bs%2 == 1 {
+				dqEsc++
+			} else {
+				dqBare++
+			}
+			bs = 0
+		default:
+			bs = 0
+		}
+	}
+	return (sqEsc >= 1 && sqBare >= 1 && sqEsc+sqBare >= 3) || sqBare >= 3 ||
+		(dqEsc >= 1 && dqBare >= 1 && dqEsc+dqBare >= 3) || dqBare >= 3
+}
+
+type textKeyMatch struct {
+	start, keyEnd, quoteEnd, end int
+}
+
+func prevKeyRuneSize(s string, pos, floor int) int {
+	if pos <= floor {
+		return 0
+	}
+	if c := s[pos-1]; c < utf8.RuneSelf {
+		if isWordByte(c) || c == '.' || c == '-' {
+			return 1
+		}
+		return 0
+	}
+	r, sz := utf8.DecodeLastRuneInString(s[floor:pos])
+	if r == '\u0130' || r == '\u017f' || r == '\u212a' {
+		return sz
+	}
+	return 0
+}
+
+// textKeyPrefixSpans finds candidate bare key=value and key: value prefixes by
+// jumping straight to "=" and ":" delimiters via strings.IndexAny and walking
+// back over the key name, rather than stepping a 36-key Unicode-folded RE2
+// expression across every byte of large logs (which is much slower on
+// multi-hundred-KB inputs, especially under -race). It also anchors "."- and
+// "-"-prefixed temp: keys (such as "state.temp:x=V", "--temp:scratch=V", and
+// `log: "x": " state.temp:x"="<value>"`) at "temp:". Callers filter the
+// returned spans with sensitiveKeyStart.
+func textKeyPrefixSpans(s string) []textKeyMatch {
+	var out []textKeyMatch
+	for from, floor := 0, 0; from < len(s); {
+		rel := strings.IndexAny(s[from:], "=:")
+		if rel < 0 {
+			break
+		}
+		delim := from + rel
+		quoteEnd := delim
+		for quoteEnd > floor && strings.IndexByte(delimSpace, s[quoteEnd-1]) >= 0 {
+			quoteEnd--
+		}
+		keyEnd := quoteEnd
+		if keyEnd > floor && (s[keyEnd-1] == '"' || s[keyEnd-1] == '\'') {
+			keyEnd--
+			if keyEnd > floor && s[keyEnd-1] == '\\' {
+				keyEnd--
+			}
+		}
+		start := keyEnd
+		for start > floor {
+			sz := prevKeyRuneSize(s, start, floor)
+			if sz == 0 {
+				break
+			}
+			start -= sz
+		}
+		if start == keyEnd {
+			from = delim + 1
+			floor = delim + 1
+			continue
+		}
+		if s[delim] == ':' && quoteEnd == delim && keyEnd == delim && keyEnd-start >= 4 &&
+			hasFoldPrefix(s[keyEnd-4:keyEnd], "temp") && (keyEnd-start == 4 || s[keyEnd-5] == '.' || s[keyEnd-5] == '-') {
+			tempStart := keyEnd - 4
+			kEnd := delim + 1
+			for kEnd < len(s) && strings.IndexByte("=:\"' \t\r\n\f,}", s[kEnd]) < 0 {
+				kEnd++
+			}
+			if kEnd > delim+1 {
+				qEnd := kEnd
+				if qEnd < len(s) && (s[qEnd] == '"' || s[qEnd] == '\'') {
+					qEnd++
+				} else if qEnd+1 < len(s) && s[qEnd] == '\\' && (s[qEnd+1] == '"' || s[qEnd+1] == '\'') {
+					qEnd += 2
+				}
+				d := skipSpace(s, qEnd, delimSpace)
+				if d < len(s) && (s[d] == '=' || s[d] == ':') {
+					out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
+					from = d + 1
+					floor = d + 1
+					continue
+				}
+			}
+		}
+		out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		from = delim + 1
+		floor = delim + 1
+	}
+	return out
+}
+
+func extendOverlappingTextPair(s string, valStart, valEnd int) int {
+	for _, m := range textKeyPrefixSpans(s[valStart:min(len(s), valEnd+maxNestedKeyLen)]) {
+		if valStart+m.start >= valEnd {
+			break
+		}
+		if sensitiveKeyStart(s, valStart+m.start, valStart+m.keyEnd) >= 0 {
+			nv := skipSpace(s, valStart+m.end, delimSpace)
+			if nv >= len(s) {
+				return nv
+			}
+			return max(valEnd, sensitiveValueEnd(s, nv, matchValueToken(s, nv, regexpSpace+",;&")))
+		}
+	}
+	return valEnd
+}
+
+// isPathPrefixedDottedKey skips bare Go *os.PathError filenames such as
+// "open /etc/ssl/private.key: no such file" while still redacting assignments.
+func isPathPrefixedDottedKey(s string, floor, keyStart, keyEnd int, delim byte, valStart int) bool {
+	k := s[keyStart:keyEnd]
+	if delim != ':' || hasFoldPrefix(k, session.KeyPrefixTemp) {
+		return false
+	}
+	if dot := strings.LastIndexByte(k, '.'); dot <= 0 || !strings.EqualFold(k[dot+1:], "key") {
+		return false
+	}
+	if valStart < len(s) && (strings.IndexByte(`"'{[`, s[valStart]) >= 0 ||
+		(s[valStart] == '\\' && valStart+1 < len(s) && (s[valStart+1] == '"' || s[valStart+1] == '\''))) {
+		return false
+	}
+	if keyStart > 0 && (s[keyStart-1] == '/' || s[keyStart-1] == '\\') {
+		return !(s[keyStart-1] == '/' && keyStart >= 3 && s[keyStart-3:keyStart] == "://")
+	}
+	wEnd := keyStart
+	for wEnd > floor && (s[wEnd-1] == ' ' || s[wEnd-1] == '\t') {
+		wEnd--
+	}
+	wStart := wEnd
+	for wStart > floor && ('a' <= s[wStart-1] && s[wStart-1] <= 'z' || 'A' <= s[wStart-1] && s[wStart-1] <= 'Z') {
+		wStart--
+	}
+	if wEnd == keyStart || wStart == wEnd || (wStart > floor && (isWordByte(s[wStart-1]) || strings.IndexByte(`.-/\`, s[wStart-1]) >= 0)) {
+		return false
+	}
+	switch strings.ToLower(s[wStart:wEnd]) {
+	case "open", "openat", "create", "stat", "lstat", "fstat", "read", "write", "readfile",
+		"writefile", "readlink", "remove", "removeall", "rename", "chmod", "chown", "lchown",
+		"chtimes", "truncate", "mkdir", "mkdirall", "rmdir", "chdir", "readdir", "symlink", "link", "load", "parse":
+		return true
+	}
+	return false
+}
+
+func redactTextPatternPairs(s string) string {
+	matches := textKeyPrefixSpans(s)
+	if len(matches) == 0 {
+		return s
+	}
+	var b strings.Builder
+	var brackets openBrackets
+	last, coveredEnd := 0, 0
+	for i, loc := range matches {
+		keyStart := sensitiveKeyStart(s, loc.start, loc.keyEnd)
+		if keyStart < 0 || keyStart < coveredEnd {
+			continue
+		}
+		valStart := skipSpace(s, loc.end, delimSpace)
+		if valStart >= len(s) || isPathPrefixedDottedKey(s, last, keyStart, loc.keyEnd, s[loc.end-1], valStart) {
+			continue
+		}
+		valEnd := matchValueToken(s, valStart, regexpSpace+",;&")
+		if valEnd == valStart {
+			continue
+		}
+		open := brackets.before(s, keyStart)
+		kind, pairIdx := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, i+1)
+		if kind == nestedKey {
+			continue
+		}
+		var end int
+		if kind == valueEndingInKeyName {
+			end, _, _ = nestedPairEndInMatches(s, pairIdx, valEnd, open, matches, nil, nil)
+		} else {
+			end = textValueEnd(s, valStart, valEnd, open)
+			_, valQuote := unquoteValue(s[valStart:valEnd])
+			cEnd0 := sensitiveValueEnd(s, valStart, valStart)
+			isContainer := valStart < len(s) && (s[valStart] == '{' || (s[valStart] == '[' && !isRedactedPlaceholderPrefix(s[valStart:], false)))
+			// Also scan pairs glued after a container value (such as
+			// "dbPassword={abc}/password: V") so the trailing pair is redacted too.
+			if valQuote != "" || (isContainer && end > cEnd0) {
+				bareCache, checkedBareEnd := 0, 0
+				for j := i + 1; j < len(matches) && matches[j].start < end && end < len(s); j++ {
+					if (isContainer && matches[j].start < cEnd0) || sensitiveKeyStart(s, matches[j].start, matches[j].keyEnd) < 0 || !valueStartsAt(s, matches[j].end) {
+						continue
+					}
+					if nv := skipSpace(s, matches[j].end, delimSpace); nv < checkedBareEnd && checkedBareEnd-nv > maxNestedKeyLen &&
+						strings.IndexByte(`{["'\`, s[nv]) < 0 {
+						continue
+					}
+					ext, lastIdx, cEnd := nestedPairEndInMatches(s, j, end, open, matches, &bareCache, &checkedBareEnd)
+					if ext > end {
+						end = ext
+					}
+					if lastIdx > j {
+						j = lastIdx
+					}
+					for cEnd > 0 && j+1 < len(matches) && matches[j+1].start < cEnd {
+						j++
+					}
+				}
+			}
+		}
 		brackets.skip(end)
-		return s[loc[2]:loc[3]] + s[loc[4]:loc[5]] + s[loc[6]:loc[7]] + quote + redactedValue + quote, end
+		if end == valStart {
+			continue
+		}
+		valSpan := s[valStart:end]
+		if kind == valueEndingInKeyName {
+			valSpan = s[valStart:valEnd]
+		}
+		inner, quote := unquoteValue(valSpan)
+		if kind != valueEndingInKeyName && isRedactedValue(inner) {
+			coveredEnd = end
+			continue
+		}
+		b.WriteString(s[last:keyStart])
+		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + quote + redactedValue + quote)
+		last = end
+		coveredEnd = end
 	}
-	end = textValueEnd(s, start, end, open)
-	brackets.skip(end)
-	if end == start {
-		// Only closing brackets follow the delimiter, as in {Password:}.
-		return s[loc[0]:end], end
+	if last == 0 {
+		return s
 	}
-	inner, quote := unquoteValue(s[start:end])
-	if isRedactedValue(inner) {
-		return s[loc[0]:end], end
-	}
-	return s[loc[2]:loc[3]] + s[loc[4]:loc[5]] + s[loc[6]:loc[7]] + quote + redactedValue + quote, end
+	b.WriteString(s[last:])
+	return b.String()
 }
 
-// textValueEnd returns the end of the value matched at s[start:end] after a
-// key: a quoted value ends at its closing quote, a value that opens a JSON
-// object or array is extended as in sensitiveValueEnd, and a bare value ends
-// before the "}" and "]" at its end that close a bracket opened before the
-// key, and the punctuation after them (see trimEnclosingClosers). open is the
-// number of brackets opened before the key.
+type nestedKeyKind int
+
+const (
+	notNestedKey nestedKeyKind = iota
+	nestedKey
+	valueEndingInKeyName
+)
+
+// nestsSensitiveKeyInMatches classifies whether s[start:end] (at most
+// maxNestedKeyLen bytes and not a "{" or "[" container) introduces another
+// sensitive key with a non-empty value after it.
+//
+// It returns nestedKey when the inner pair should be redacted on its own while
+// keeping the outer key (for example, "credentials:\n  password: SECRET"), and
+// valueEndingInKeyName when a same-line value ends in a sensitive key name (for
+// example, "password=dev-SECRET-password: dial tcp") so both pairs are redacted
+// together.
+func nestsSensitiveKeyInMatches(s string, start, end int, lineStart bool, matches []textKeyMatch, nextIdx int) (nestedKeyKind, int) {
+	if end-start > maxNestedKeyLen || s[start] == '{' || (s[start] == '[' && !strings.HasPrefix(s[start:], redactedValue)) {
+		return notNestedKey, -1
+	}
+	v := s[start:end]
+	if inner, quote := unquoteValue(v); quote != "" {
+		if rest := strings.TrimLeft(s[end:], delimSpace); rest == "" || (rest[0] != ':' && rest[0] != '=') || !valueStartsAt(rest, 1) {
+			return notNestedKey, -1
+		}
+		return classifyNestedCandidate(inner, start+len(quote), len(inner), lineStart, matches, nextIdx)
+	}
+	if lineStart {
+		// Require a real pre-indexed match without trailing Unicode space so
+		// inputs like "password:\ntoken\u00a0:SECRET" do not drop the outer pair.
+		if eq := strings.IndexAny(v, ":="); eq > 0 && eq < len(v)-1 && !hasFoldPrefix(v, session.KeyPrefixTemp) &&
+			!hasTrailingUnicodeSpace(v[:eq]) && isSensitiveKey(v[:eq]) && valueStartsAt(s, start+eq+1) {
+			if matches == nil {
+				return nestedKey, -1
+			}
+			for j := max(0, nextIdx-1); j < len(matches) && matches[j].start <= start+eq; j++ {
+				if matches[j].keyEnd == start+eq && matches[j].start >= start {
+					return nestedKey, j
+				}
+			}
+		}
+	}
+	if strings.HasSuffix(v, ":") || strings.HasSuffix(v, "=") {
+		if valueStartsAt(s, end) {
+			// Pass len(v)-1 so a delimSpace byte inside a temp: key (such as
+			// "password=temp:a\v: V") still resolves its pre-indexed match.
+			if kind, idx := classifyNestedCandidate(strings.TrimRight(v[:len(v)-1], delimSpace), start, len(v)-1, lineStart, matches, nextIdx); kind != notNestedKey {
+				return kind, idx
+			}
+		}
+	}
+	if rest := strings.TrimLeft(s[end:], delimSpace); rest != "" && (rest[0] == ':' || rest[0] == '=') {
+		if valueStartsAt(rest, 1) {
+			if kind, idx := classifyNestedCandidate(v, start, len(v), lineStart, matches, nextIdx); kind != notNestedKey {
+				return kind, idx
+			}
+		}
+	}
+	if q := strings.IndexAny(v, "\"'\\{["); q > 0 && (v[q-1] == ':' || v[q-1] == '=') {
+		isContainer := v[q] == '{' || (v[q] == '[' && !isRedactedPlaceholderPrefix(s[start+q:], false))
+		if (isContainer || len(quotedValueRe.FindString(s[start+q:])) > end-start-q) && valueStartsAt(s, start+q) {
+			if kind, idx := classifyNestedCandidate(v[:q-1], start, q-1, lineStart, matches, nextIdx); kind != notNestedKey {
+				return kind, idx
+			}
+		}
+	}
+	if i := strings.LastIndexAny(v, ":="); i > 0 {
+		if inner, _ := unquoteValue(trimTrailingPunctuation(v[i+1:])); isRedactedValue(inner) {
+			return classifyNestedCandidate(v[:i], start, i, lineStart, matches, nextIdx)
+		}
+	}
+	return notNestedKey, -1
+}
+
+// classifyNestedCandidate resolves a candidate key name found inside another
+// sensitive key's value into nestedKey, valueEndingInKeyName, or notNestedKey,
+// and returns its index in matches (or -1 if not pre-indexed). Exact keys
+// always classify as nestedKey; compound keys classify as nestedKey only when
+// lineStart is true (as in YAML blocks) and as valueEndingInKeyName inline.
+func classifyNestedCandidate(name string, at, rawLen int, lineStart bool, matches []textKeyMatch, nextIdx int) (nestedKeyKind, int) {
+	if strings.Contains(name, `\`) && !strings.HasPrefix(name, `\"`) && !strings.HasPrefix(name, `\'`) {
+		return notNestedKey, -1
+	}
+	unquoted, offset := name, 0
+	for _, q := range []string{`\"`, `\'`, `"`, `'`} {
+		if strings.HasPrefix(unquoted, q) {
+			unquoted, offset = unquoted[len(q):], len(q)
+			break
+		}
+	}
+	idx := -1
+	for j := max(0, nextIdx-1); j < len(matches) && matches[j].start <= at+rawLen; j++ {
+		if (matches[j].keyEnd == at+len(name) || matches[j].keyEnd == at+rawLen) && matches[j].start >= at+offset {
+			idx = j
+			break
+		}
+	}
+	if _, ok := sensitiveKeys[unquoted]; ok || nestedKeyNameRe.MatchString(name) {
+		return nestedKey, idx
+	}
+	if hasStackedTempColon(unquoted) {
+		return valueEndingInKeyName, idx
+	}
+	if isSensitiveKey(unquoted) {
+		if lineStart {
+			return nestedKey, idx
+		}
+		return valueEndingInKeyName, idx
+	}
+	m := compoundKeyNameRe.FindStringSubmatchIndex(name)
+	if m == nil || sensitiveKeyStart(name[m[2]:m[3]], 0, m[3]-m[2]) < 0 {
+		return notNestedKey, -1
+	}
+	if lineStart && (strings.HasPrefix(name[offset:], name[m[2]:m[3]]) || isBaseSensitiveKey(name[m[2]:m[3]], false)) {
+		return nestedKey, idx
+	}
+	return valueEndingInKeyName, idx
+}
+
+// hasTrailingUnicodeSpace reports whether s ends with a non-ASCII space or
+// format rune (such as U+00A0 or U+3000 in "password:\ntoken\u00a0:SECRET").
+func hasTrailingUnicodeSpace(s string) bool {
+	if s == "" || s[len(s)-1] < utf8.RuneSelf {
+		return false
+	}
+	r, _ := utf8.DecodeLastRuneInString(s)
+	return unicode.IsSpace(r) || unicode.In(r, unicode.Z, unicode.Cf)
+}
+
+// nestedPairEndInMatches follows a chain of nested sensitive keys starting at
+// matches[idx] and returns the terminal value end offset, the last match index
+// visited (so callers do not re-walk the chain), and the container end offset
+// when the terminal value starts with "{" or "[". When bareCache and
+// checkedBareEnd are non-nil (quoted-value scan), repeated bare scans and
+// dominated closer trims are skipped in O(1).
+func nestedPairEndInMatches(s string, idx, fallback, open int, matches []textKeyMatch, bareCache, checkedBareEnd *int) (end, lastIdx, containerEnd int) {
+	if idx < 0 || idx >= len(matches) {
+		return fallback, idx, 0
+	}
+	lastIdx = idx
+	for idx >= 0 && idx < len(matches) {
+		lastIdx = idx
+		loc := matches[idx]
+		valStart := skipSpace(s, loc.end, delimSpace)
+		if valStart >= len(s) {
+			return valStart, lastIdx, 0
+		}
+		valEnd := matchValueTokenCached(s, valStart, regexpSpace+",;&", bareCache)
+		if valEnd == valStart {
+			return valStart, lastIdx, 0
+		}
+		kind, next := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, idx+1)
+		if kind == notNestedKey || next <= idx {
+			if s[valStart] == '{' || s[valStart] == '[' {
+				containerEnd = sensitiveValueEnd(s, valStart, valStart)
+				// Follow a sensitive pair glued directly after the container
+				// (such as "password=temp:a:b: [x]token: SECRET" or
+				// "password=x_password: {a}/token: SECRET").
+				if valEnd > containerEnd {
+					chained := false
+					for j := idx + 1; j < len(matches) && matches[j].start < valEnd; j++ {
+						if matches[j].start >= containerEnd && sensitiveKeyStart(s, matches[j].start, matches[j].keyEnd) >= 0 && valueStartsAt(s, matches[j].end) {
+							idx, chained = j, true
+							break
+						}
+					}
+					if chained {
+						continue
+					}
+				}
+				if bareCache != nil {
+					if max(valEnd, containerEnd) <= fallback {
+						return fallback, lastIdx, containerEnd
+					}
+					if checkedBareEnd != nil && valEnd > containerEnd && containerEnd < *checkedBareEnd && valEnd == *checkedBareEnd {
+						return fallback, lastIdx, containerEnd
+					}
+				}
+				end = containerEnd + len(trimEnclosingClosers(s[containerEnd:max(valEnd, containerEnd)], open))
+				if checkedBareEnd != nil && valEnd > *checkedBareEnd {
+					*checkedBareEnd = valEnd
+				}
+				return end, lastIdx, containerEnd
+			}
+			if bareCache != nil && valEnd <= fallback {
+				return fallback, lastIdx, 0
+			}
+			end = textValueEnd(s, valStart, valEnd, open)
+			if checkedBareEnd != nil && valEnd > *checkedBareEnd && valEnd-valStart > maxNestedKeyLen && strings.IndexByte(`"'\`, s[valStart]) < 0 {
+				*checkedBareEnd = valEnd
+			}
+			return end, lastIdx, 0
+		}
+		idx = next
+	}
+	return fallback, lastIdx, 0
+}
+
 func textValueEnd(s string, start, end, open int) int {
 	if _, quote := unquoteValue(s[start:end]); quote != "" {
 		return end
 	}
-	// rest is where the text after a JSON object or array value starts.
 	rest := sensitiveValueEnd(s, start, start)
 	return rest + len(trimEnclosingClosers(s[rest:max(end, rest)], open))
 }
 
-// startsLine reports whether the value at s[start:] starts a line, that is,
-// whether the whitespace between it and the end of the delimiter before it,
-// at delim, holds a line break.
-func startsLine(s string, delim, start int) bool {
-	return strings.ContainsAny(s[delim:start], "\r\n")
-}
-
-// maxNestedKeyLen is the length of the longest value that nestsSensitiveKey
-// may take for a key. A longer value is redacted, so that it is not matched
-// again from each key in it.
-const maxNestedKeyLen = 128
-
-// nestedKeyKind tells how redactTextKeyValue treats a value that may be the
-// name of a nested key-value pair (see nestsSensitiveKey).
-type nestedKeyKind int
-
-const (
-	// notNestedKey is a value, which is redacted.
-	notNestedKey nestedKeyKind = iota
-	// nestedKey is a sensitive key, which is left in place, so that the
-	// pair that it starts is matched and redacted on its own.
-	nestedKey
-	// valueEndingInKeyName is a value that only ends in a sensitive key
-	// name, which is redacted together with the value of the pair that it
-	// starts.
-	valueEndingInKeyName
-)
-
-// nestsSensitiveKey tells whether the value matched at s[start:end] is a
-// sensitive key rather than a value, as in the YAML "credentials:\n  token:
-// ..." or the text "credentials: token = ...", and if so returns nestedKey
-// and where the key name in the value starts. That is the case only when
-// the whole value is a sensitive key name that ends with a delimiter or is
-// followed by one, and a value follows the delimiter, so that the pair that
-// the name starts is matched and redacted on its own; a quoted name must be
-// followed by a delimiter. A value made of such a name and a delimiter
-// followed by the start of a quoted value that runs on past it, as in
-// credentials: password="a b", is a key too. So is a value made of such a
-// name, a delimiter and a redacted value, as in "token:[REDACTED]", so that
-// scrubbing redacted text again changes nothing. Any other value, such as
-// the quoted 'token: abc def', abc-token:def, or an abc-token: with no value
-// after it, is not a key (notNestedKey), and neither is a value that opens a
-// JSON object or array, so that a credentials envelope written that way is
-// redacted as a whole. Only the value, if it is at most maxNestedKeyLen bytes
-// long, and the whitespace, the delimiter and the start of the next value
-// after it, up to the next whitespace, ",", ";" or "&", or to the character
-// after the closing quote of a quoted value that starts in the value or after
-// it, are read.
-//
-// The name is a sensitive key name when it is itself one (see
-// nestedKeyNameRe). A name that only ends in one (see compoundKeyNameRe),
-// such as X-Amz-Security-Token or db/password, is one only when the value
-// starts a line, as a nested key does in YAML: lineStart reports that. On
-// the line of the key before it, such a value may just as well be a
-// credential that ends in a key name, as in the Go error
-// "password=dev-SECRET-password: dial tcp ...", so nestsSensitiveKey then
-// returns valueEndingInKeyName, and where the key name in it starts, so that
-// the value is redacted together with the value of the pair it starts.
-func nestsSensitiveKey(s string, start, end int, lineStart bool) (nestedKeyKind, int) {
-	if end-start > maxNestedKeyLen || s[start] == '{' || s[start] == '[' {
-		return notNestedKey, 0
-	}
-	v := s[start:end]
-	if inner, quote := unquoteValue(v); quote != "" {
-		if !valueFollowsDelimiter(s, end) {
-			return notNestedKey, 0
+// hasNonEmptyTextValue reports whether s contains at least one byte before any
+// optional text-value stop byte (whitespace, ",", ";", "&") that is neither
+// delimiter whitespace nor closingPunctuation.
+func hasNonEmptyTextValue(s string, stopOnTextStop bool) bool {
+	for _, c := range []byte(s) {
+		if stopOnTextStop && (strings.IndexByte(regexpSpace, c) >= 0 || c == ',' || c == ';' || c == '&') {
+			return false
 		}
-		return nestedKeyName(inner, start+len(quote), lineStart)
-	}
-	if strings.HasSuffix(v, ":") || strings.HasSuffix(v, "=") {
-		if !valueStartsAt(s, end) {
-			return notNestedKey, 0
-		}
-		return nestedKeyName(v[:len(v)-1], start, lineStart)
-	}
-	if followedByDelimiter(s, end) {
-		if !valueFollowsDelimiter(s, end) {
-			return notNestedKey, 0
-		}
-		return nestedKeyName(v, start, lineStart)
-	}
-	// A name and a delimiter followed by a quoted value that holds
-	// whitespace, ",", ";" or "&", as in credentials: password="a b", where
-	// the value matched ends inside the quoted value.
-	if q := strings.IndexAny(v, `"'\`); q > 0 && (v[q-1] == ':' || v[q-1] == '=') &&
-		len(quotedValueRe.FindString(s[start+q:])) > end-start-q && valueStartsAt(s, start+q) {
-		if kind, pair := nestedKeyName(v[:q-1], start, lineStart); kind != notNestedKey {
-			return kind, pair
+		if strings.IndexByte(delimSpace, c) < 0 && strings.IndexByte(closingPunctuation, c) < 0 {
+			return true
 		}
 	}
-	// A pair that an earlier pass redacted, as in "token:[REDACTED]", or
-	// token:"[REDACTED]"} in the %+v output of a struct.
-	i := strings.LastIndexAny(v, ":=")
-	if i <= 0 {
-		return notNestedKey, 0
-	}
-	if inner, _ := unquoteValue(trimTrailingPunctuation(v[i+1:])); !isRedactedValue(inner) {
-		return notNestedKey, 0
-	}
-	return nestedKeyName(v[:i], start, lineStart)
+	return false
 }
 
-// nestedKeyName classifies a value that may start a nested pair (see
-// nestsSensitiveKey): name is the name of that pair, which begins at offset
-// at of the text, and lineStart reports whether the value starts a line.
-// Unless the value is notNestedKey, nestedKeyName also returns where the
-// sensitive key name in name, and so the pair that it starts, begins in the
-// text.
-func nestedKeyName(name string, at int, lineStart bool) (nestedKeyKind, int) {
-	if _, ok := sensitiveKeys[name]; ok {
-		return nestedKey, at
-	}
-	if m := nestedKeyNameRe.FindStringSubmatchIndex(name); m != nil {
-		return nestedKey, at + m[2]
-	}
-	m := compoundKeyNameRe.FindStringSubmatchIndex(name)
-	switch {
-	case m == nil:
-		return notNestedKey, 0
-	case lineStart:
-		return nestedKey, at + m[2]
-	default:
-		return valueEndingInKeyName, at + m[2]
-	}
-}
-
-// nestedPairEnd returns where the text to redact with a value that only ends
-// in a key name ends (see nestsSensitiveKey), given pair, where the pair that
-// the key name starts begins in s: at the end of the value of that pair, or,
-// if that value is itself the name of a pair, as in "password=a-token: token:
-// x", at the end of the value of that pair, and so on. open is the number of
-// brackets opened before the key of the value.
-func nestedPairEnd(s string, pair, open int) int {
-	for {
-		loc := textKeyValTokenAtRe.FindStringSubmatchIndex(s[pair:])
-		if loc == nil {
-			// Not reached: nestsSensitiveKey has read a delimiter and a
-			// value after the key name.
-			return pair
-		}
-		start, end := pair+loc[8], pair+loc[9]
-		kind, next := nestsSensitiveKey(s, start, end, startsLine(s, pair+loc[7], start))
-		if kind == notNestedKey {
-			return textValueEnd(s, start, end, open)
-		}
-		pair = next
-	}
-}
-
-// regexpSpace holds the bytes that \s matches in a regular expression such
-// as textKeyValTokenRe.
-const regexpSpace = "\t\n\f\r "
-
-// delimSpace holds the bytes that [\s[:cntrl:]] matches around delimiters in
-// textKeyValTokenRe.
-const delimSpace = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\v\f\r\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f \x7f"
-
-// followedByDelimiter reports whether a key-value delimiter, ":" or "=",
-// follows s[:i], possibly after whitespace.
-func followedByDelimiter(s string, i int) bool {
-	rest := strings.TrimLeft(s[i:], delimSpace)
-	return rest != "" && (rest[0] == ':' || rest[0] == '=')
-}
-
-// valueFollowsDelimiter reports whether a key-value delimiter follows s[:i],
-// possibly after whitespace, and a value starts after the delimiter (see
-// valueStartsAt).
-func valueFollowsDelimiter(s string, i int) bool {
-	rest := strings.TrimLeft(s[i:], delimSpace)
-	return rest != "" && (rest[0] == ':' || rest[0] == '=') && valueStartsAt(rest, 1)
-}
-
-// valueStartsAt reports whether a value that can be redacted starts in s at
-// i, possibly after whitespace. The value read is a quoted value (see
-// quotedValueRegex) that ends there (see quotedValueEnds), which runs on
-// past any whitespace in it to its closing quote, or else the first run of
-// bytes, up to the next whitespace, ",", ";" or "&". It must hold a byte
-// other than whitespace and the closing brackets, quotes and punctuation
-// that may end a value (see trimEnclosingClosers), unlike the "}" that
-// closes the struct in the text {Password:abc-token: }, the unclosed quote
-// in {Password:abc-token: "} or the empty quotes in {Password:abc-token: ""}.
+// valueStartsAt reports whether a redactable value starts at s[i] (after
+// optional whitespace), containing at least one byte outside delimSpace and
+// closingPunctuation (so "{Password:abc-token: }" and empty quotes return false).
 func valueStartsAt(s string, i int) bool {
 	rest := strings.TrimLeft(s[i:], delimSpace)
-	if rest != "" && (rest[0] == '"' || rest[0] == '\'' || rest[0] == '\\') {
+	if rest != "" && strings.IndexByte(`"'\`, rest[0]) >= 0 {
 		if q := quotedValueRe.FindString(rest); q != "" && quotedValueEnds(rest, len(q)) {
-			rest, _ = unquoteValue(q)
-			return strings.Trim(rest, delimSpace+closingPunctuation) != ""
+			inner, _ := unquoteValue(q)
+			return hasNonEmptyTextValue(inner, false)
 		}
 	}
-	if n := strings.IndexAny(rest, regexpSpace+",;&"); n >= 0 {
-		rest = rest[:n]
-	}
-	return strings.Trim(rest, delimSpace+closingPunctuation) != ""
+	return hasNonEmptyTextValue(rest, true)
 }
 
-// quotedValueEnds reports whether the quoted value s[:n] at the start of s
-// ends there: s ends after it, or goes on with a character that is not a
-// letter, a digit, "_" or the quote that the value starts with. Otherwise
-// its quotes close one string and open the next rather than enclose a
-// value, as do the quotes around " for user " in the text
-// "password=abc-token: " for user "bob"".
 func quotedValueEnds(s string, n int) bool {
 	after := s[n:]
 	if after == "" {
@@ -1665,14 +1628,11 @@ func quotedValueEnds(s string, n int) bool {
 	return !strings.HasPrefix(after, quote)
 }
 
-// openBrackets counts the brackets, "{" or "[", that are open in a text read
-// from its start. A closing bracket with none open is ignored.
-type openBrackets struct {
-	pos   int // s[:pos] has been read or skipped
-	depth int
-}
+// openBrackets tracks unmatched "{" and "[" depth monotonically across a
+// string so trimEnclosingClosers knows how many trailing closers belong to
+// surrounding containers rather than the redacted value.
+type openBrackets struct{ pos, depth int }
 
-// before reads s up to i and returns the number of brackets open there.
 func (b *openBrackets) before(s string, i int) int {
 	for ; b.pos < i; b.pos++ {
 		switch s[b.pos] {
@@ -1685,22 +1645,11 @@ func (b *openBrackets) before(s string, i int) int {
 	return b.depth
 }
 
-// skip moves past s[:i] without reading it, as for a redacted value, so that
-// scrubbing redacted text again changes nothing.
-func (b *openBrackets) skip(i int) {
-	b.pos = max(b.pos, i)
-}
+func (b *openBrackets) skip(i int) { b.pos = max(b.pos, i) }
 
-// closingPunctuation holds the closing brackets, closing quotes and
-// punctuation that may follow the text of a bare value, as in the %q output
-// "{APIKey:...}".
-const closingPunctuation = `}])"'\:.`
-
-// trimEnclosingClosers returns v, the text of a value, without the "}" and
-// "]" at its end that close brackets opened before it, at most open of them,
-// and without the punctuation after them, such as the closing quote in the
-// %q output "{APIKey:...}". A "}" or "]" followed by anything else, as in
-// "ab}rest", or one that closes a bracket opened in v, stays in v.
+// trimEnclosingClosers strips trailing "}" and "]" (and punctuation after them)
+// from v when they close brackets opened before v (at most open of them),
+// keeping brackets opened inside v or followed by non-punctuation bytes.
 func trimEnclosingClosers(v string, open int) string {
 	tail := len(strings.TrimRight(v, closingPunctuation))
 	var inner openBrackets
@@ -1711,30 +1660,20 @@ func trimEnclosingClosers(v string, open int) string {
 			closers = append(closers, i)
 		}
 	}
-	// The first depth closers close brackets opened in v; at most open of
-	// the others close brackets opened before it.
 	if j := max(depth, len(closers)-open); j < len(closers) {
 		return v[:closers[j]]
 	}
 	return v
 }
 
-// sensitiveValueEnd returns the end of the value matched at s[start:end]. A
-// value that opens a JSON object or array, such as the one in
-// {"token": {"value": "..."}}, is extended to its closing bracket, or to the
-// end of s if it is not closed, so that the fields nested in it are redacted
-// together with it. Brackets inside strings do not count, including strings
-// delimited by escaped quotes, as in JSON text formatted with %q.
+// sensitiveValueEnd returns the end of a "{" or "[" container value starting
+// at s[start] (respecting quoted and backslash-quoted strings), or len(s) if
+// unclosed; for non-container values it returns end unchanged.
 func sensitiveValueEnd(s string, start, end int) int {
-	if c := s[start]; c != '{' && c != '[' {
+	if start >= len(s) || (s[start] != '{' && s[start] != '[') {
 		return end
 	}
-	depth := 0
-	// quote is the quote of the string being skipped. escaped reports that
-	// the string was opened with an escaped quote (\" or \'); only the same
-	// escaped quote closes it (see escapedQuotedRegex).
-	var quote byte
-	escaped := false
+	depth, quote, escaped := 0, byte(0), false
 	for i := start; i < len(s); i++ {
 		c := s[i]
 		switch {
@@ -1747,8 +1686,6 @@ func sensitiveValueEnd(s string, start, end int) int {
 				quote, escaped = 0, false
 				i++
 			case '\\':
-				// An escape of the inner text. The escaped character may
-				// itself be escaped, as in \\\" or \\\\.
 				i += 2
 				if i < len(s) && s[i] == '\\' {
 					i++
@@ -1770,8 +1707,7 @@ func sensitiveValueEnd(s string, start, end int) int {
 		case c == '{' || c == '[':
 			depth++
 		case c == '}' || c == ']':
-			depth--
-			if depth == 0 {
+			if depth--; depth == 0 {
 				return max(end, i+1)
 			}
 		}
@@ -1779,8 +1715,6 @@ func sensitiveValueEnd(s string, start, end int) int {
 	return len(s)
 }
 
-// unquoteValue strips one pair of quotes (", ', \" or \') from a matched
-// value and returns the content and the quote.
 func unquoteValue(v string) (inner, quote string) {
 	for _, q := range []string{`\"`, `\'`, `"`, `'`} {
 		if len(v) >= 2*len(q) && strings.HasPrefix(v, q) && strings.HasSuffix(v, q) {
@@ -1790,61 +1724,42 @@ func unquoteValue(v string) (inner, quote string) {
 	return v, ""
 }
 
-// isRedactedMarker reports whether v, possibly percent-encoded, is a
-// placeholder written by an earlier redaction pass.
 func isRedactedMarker(v string) bool {
 	if isKnownSentinel(v) {
 		return true
 	}
-	if decoded, err := url.PathUnescape(v); err == nil && decoded != v {
-		return isKnownSentinel(decoded)
-	}
-	return false
+	decoded, err := url.PathUnescape(v)
+	return err == nil && decoded != v && isKnownSentinel(decoded)
 }
 
-// isRedactedValue reports whether v, a matched value without its quotes, is
-// a placeholder written by an earlier redaction pass, possibly followed by
-// punctuation that ends the sentence, as in "[REDACTED]." or "[REDACTED])".
-// Decoding a redacted URI can leave a placeholder next to such punctuation,
-// which is not part of a credential.
 func isRedactedValue(v string) bool {
 	return isRedactedMarker(v) || isRedactedMarker(trimTrailingPunctuation(v))
 }
 
-func hasEncodedCredentialMarker(msg string) bool {
-	return exposesEncodedPattern(msg, scrubErrorTokens)
-}
+func hasEncodedCredentialMarker(msg string) bool { return exposesEncodedPattern(msg, scrubErrorTokens) }
 
-// exposesEncodedPattern reports whether decoding the escapes in msg exposes a
-// pattern that scrub would redact.
 func exposesEncodedPattern(msg string, scrub func(string) string) bool {
 	if msg == "" || isKnownSentinel(msg) {
 		return false
 	}
-	cleaned := strings.ReplaceAll(msg, "%5BREDACTED%5D", redactedValue)
-	cleaned = strings.ReplaceAll(cleaned, "%5bredacted%5d", redactedValue)
+	cleaned := strings.ReplaceAll(strings.ReplaceAll(msg, "%5BREDACTED%5D", redactedValue), "%5bredacted%5d", redactedValue)
 	canon := canonicalizeCredentialMarker(cleaned)
-	if canon == cleaned {
-		return false
+	if canon != cleaned && scrub(canon) != canon {
+		return true
 	}
-	return scrub(canon) != canon
+	canonASCII := canonicalizeCredentialMarkerWith(cleaned, true)
+	return canonASCII != cleaned && canonASCII != canon && scrub(canonASCII) != canonASCII
 }
 
 func hasAnyCredentialMarker(s string) bool {
 	if s == "" {
 		return false
 	}
-	if scrubErrorText(s) != s {
-		return true
-	}
-	if hasCandidateQuotedSensitiveKey(s, 0) {
+	if scrubErrorText(s) != s || hasCandidateQuotedSensitiveKey(s, 0, false) {
 		return true
 	}
 	canon := canonicalizeCredentialMarker(s)
-	if hasQuotedSensitiveKey(canon) {
-		return true
-	}
-	return canon != s && scrubErrorTokens(canon) != canon
+	return hasQuotedSensitiveKey(canon, false) || (canon != s && scrubErrorTokens(canon) != canon)
 }
 
 // applyContentFormatter runs formatter on payload. It fails closed: if the

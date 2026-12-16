@@ -19,6 +19,8 @@ import (
 	"errors"
 	"iter"
 	"reflect"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,8 +172,7 @@ func TestReconstructRunState_LatestOutcome(t *testing.T) {
 }
 
 func TestReconstructRunState_PreviouslyResumedReentry(t *testing.T) {
-	rerun := true
-	c := NewFunctionNode("c", func(agent.Context, any) (string, error) { return "result", nil }, NodeConfig{RerunOnResume: &rerun})
+	c := NewFunctionNode("c", func(agent.Context, any) (string, error) { return "result", nil }, NodeConfig{RerunOnResume: new(true)})
 	wf, err := New("root", []Edge{{From: Start, To: c}})
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +199,409 @@ func TestReconstructRunState_PreviouslyResumedReentry(t *testing.T) {
 			}
 			if nodeState(t, state, "c").Status != want {
 				t.Fatal("previously resolved interrupt changed the latest node outcome")
+			}
+		})
+	}
+}
+
+// A re-entry node with several incoming edges must rerun with the input it
+// ran with. The scheduler records that on the node's pause and failure events.
+// History without the record resumes as it did before the record existed.
+func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
+	a, b, c, p := newDummyNode("a"), newDummyNode("b"), newDummyNode("c"), newDummyNode("p")
+	ask := NewFunctionNode("ask", func(agent.Context, any) (any, error) { return nil, nil }, NodeConfig{RerunOnResume: new(true)})
+	// The events are stamped the way the scheduler stamps them: the node
+	// path on every event, and on an output event the emitter's own path
+	// in OutputFor too.
+	nodeEvent := func(node string) *session.Event {
+		return &session.Event{NodeInfo: &session.NodeInfo{Path: node + "@1"}}
+	}
+	finished := func(node, output string, routes ...string) *session.Event {
+		ev := nodeEvent(node)
+		ev.Output, ev.Routes = output, routes
+		ev.NodeInfo.OutputFor = []string{ev.NodeInfo.Path}
+		return ev
+	}
+	routed := func(node string, routes ...string) *session.Event {
+		ev := nodeEvent(node)
+		ev.Routes = routes
+		return ev
+	}
+	failed := func(node string) *session.Event {
+		ev := nodeEvent(node)
+		ev.CustomMetadata = map[string]any{workflowNodeOutcomeKey: workflowNodeFailureOutcome}
+		return ev
+	}
+	raised := func(node, id string) *session.Event {
+		ev := nodeEvent(node)
+		ev.LongRunningToolIDs = []string{id}
+		return ev
+	}
+	answered := func(id string) *session.Event {
+		ev := &session.Event{Author: "user"}
+		ev.Content = genai.NewContentFromFunctionResponse(WorkflowInputFunctionCallName, map[string]any{"response": "approved"}, genai.RoleUser)
+		ev.Content.Parts[0].FunctionResponse.ID = id
+		return ev
+	}
+	// recorded adds the scheduler's trigger record for workflow "wf".
+	recorded := func(ev *session.Event, from string) *session.Event {
+		if ev.CustomMetadata == nil {
+			ev.CustomMetadata = map[string]any{}
+		}
+		ev.CustomMetadata[workflowNodeTriggerPrefix+"wf"] = from
+		return ev
+	}
+	// stored passes the event's metadata through JSON, as a database
+	// session service does.
+	stored := func(ev *session.Event) *session.Event {
+		data, err := json.Marshal(ev.CustomMetadata)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev.CustomMetadata = nil
+		if err := json.Unmarshal(data, &ev.CustomMetadata); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+	// routedElsewhere is the graph of the reported case: a comes first
+	// among the edges into ask but routes around it through b.
+	routedElsewhere := []Edge{
+		{From: Start, To: a},
+		{From: a, To: ask, Route: StringRoute("go")},
+		{From: a, To: b, Route: StringRoute("skip")},
+		{From: b, To: ask},
+	}
+	for _, tc := range []struct {
+		name    string
+		edges   []Edge
+		history []*session.Event
+		// pause is what ask itself recorded. By default it raised
+		// "approval", recorded as triggered by b, and got the answer.
+		pause       []*session.Event
+		wantStatus  NodeStatus
+		wantTrigger string
+		wantInput   any
+	}{
+		{
+			name:        "recorded_trigger",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// a has output and is declared first, but ask was triggered
+			// over its START edge and gets the workflow input.
+			name: "recorded_start",
+			edges: []Edge{
+				{From: Start, To: a},
+				{From: a, To: ask, Route: StringRoute("go")},
+				{From: a, To: b, Route: StringRoute("skip")},
+				{From: Start, To: ask},
+			},
+			history:     []*session.Event{finished("a", "A", "skip")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), Start.Name()), answered("approval")},
+			wantTrigger: Start.Name(),
+			wantInput:   "seed",
+		},
+		{
+			// b ran again after ask paused. ask gets the output b had
+			// when ask recorded its pause, not b's latest one.
+			name: "output_after_record",
+			edges: []Edge{
+				{From: Start, To: b},
+				{From: b, To: ask},
+				{From: ask, To: c, Route: StringRoute("again")},
+				{From: c, To: b, Route: Default},
+			},
+			history:     []*session.Event{finished("b", "B1")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), finished("b", "B2"), answered("approval")},
+			wantTrigger: "b",
+			wantInput:   "B1",
+		},
+		{
+			// The recorded node has no output before the record, so the
+			// input cannot be rebuilt and ask resumes the way history
+			// without records does.
+			name:        "recorded_node_without_output",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// The pause came from a dynamic child of ask. The scheduler
+			// records ask's trigger on it as well.
+			name:        "recorded_on_child_pause",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{recorded(raised("ask@1/child", "approval"), "b"), answered("approval")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// Two interrupts and only one answered: ask reruns with the
+			// answer it has and must get the same input again.
+			name:        "partial_resume",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), recorded(raised("ask", "second"), "b"), answered("approval")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// The rerun after the answer failed. The failure record
+			// carries the trigger for the retry.
+			name:        "failed_after_answer",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval"), recorded(failed("ask"), "b")},
+			wantStatus:  NodeFailed,
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// A database session service returns the metadata as plain
+			// JSON values.
+			name:        "recorded_after_json_round_trip",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{stored(recorded(raised("ask", "approval"), "b")), answered("approval")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// Only the latest pause counts. Here it has no record, so ask
+			// resumes the way history without records does.
+			name:    "latest_pause_without_record",
+			edges:   routedElsewhere,
+			history: []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause: []*session.Event{
+				recorded(raised("ask", "first"), "b"), answered("first"), finished("ask", "done"),
+				raised("ask", "approval"), answered("approval"),
+			},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// An empty interrupt ID pauses nothing, so its event does not
+			// replace the record of the real pause.
+			name:    "empty_interrupt_id",
+			edges:   routedElsewhere,
+			history: []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause: []*session.Event{
+				recorded(raised("ask", "approval"), "b"), raised("ask", ""), answered("approval"),
+			},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// The recorded node is still in the graph, with output, but its
+			// edge into ask is gone.
+			name: "recorded_node_not_a_predecessor",
+			edges: []Edge{
+				{From: Start, To: a},
+				{From: a, To: ask, Route: StringRoute("go")},
+				{From: a, To: b, Route: StringRoute("skip")},
+				{From: b, To: ask},
+				{From: b, To: c, Route: StringRoute("other")},
+			},
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B"), finished("c", "C")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "c"), answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// A record of an enclosing or nested workflow is not about
+			// this one.
+			name:    "record_of_another_workflow",
+			edges:   routedElsewhere,
+			history: []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause: func() []*session.Event {
+				ev := raised("ask", "approval")
+				ev.CustomMetadata = map[string]any{workflowNodeTriggerPrefix + "outer": "b"}
+				return []*session.Event{ev, answered("approval")}
+			}(),
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		// History written before the scheduler recorded triggers resumes
+		// as before: the first declared predecessor with output, else the
+		// workflow input over a START edge.
+		{
+			name:        "unrecorded_routed_elsewhere",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// A sibling that routed elsewhere finishes between b's output
+			// and b's own pause.
+			name: "unrecorded_sibling_before_predecessor_pause",
+			edges: []Edge{
+				{From: Start, To: c},
+				{From: Start, To: b},
+				{From: Start, To: p},
+				{From: c, To: ask},
+				{From: b, To: ask, Route: Default},
+				{From: p, To: b, Route: StringRoute("x")},
+			},
+			history:     []*session.Event{finished("c", "C"), finished("b", "B"), finished("p", "P", "done"), raised("b", "other")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval")},
+			wantTrigger: "c",
+			wantInput:   "C",
+		},
+		{
+			// The same before a failure outcome.
+			name: "unrecorded_sibling_before_predecessor_failure",
+			edges: []Edge{
+				{From: Start, To: a},
+				{From: Start, To: c},
+				{From: Start, To: ask},
+				{From: c, To: a, Route: StringRoute("back")},
+				{From: a, To: ask, Route: Default},
+			},
+			history:     []*session.Event{finished("a", "A1"), finished("c", "C", "on"), failed("a")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval")},
+			wantTrigger: Start.Name(),
+			wantInput:   "seed",
+		},
+		{
+			// A node on a Default self-loop emits its route on its own
+			// event.
+			name: "unrecorded_route_after_output_on_self_loop",
+			edges: []Edge{
+				{From: Start, To: a},
+				{From: Start, To: ask},
+				{From: a, To: a, Route: Default},
+				{From: a, To: ask, Route: StringRoute("go")},
+			},
+			history:     []*session.Event{finished("a", "A"), routed("a", "go")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// A sibling finishes between a node's output and its own
+			// route.
+			name: "unrecorded_sibling_before_predecessor_route",
+			edges: []Edge{
+				{From: Start, To: a},
+				{From: Start, To: c},
+				{From: Start, To: ask},
+				{From: a, To: ask, Route: StringRoute("go")},
+				{From: c, To: a, Route: StringRoute("back")},
+			},
+			history:     []*session.Event{finished("a", "A"), finished("c", "C", "on"), routed("a", "go")},
+			pause:       []*session.Event{raised("ask", "approval"), answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wf, err := New("wf", tc.edges)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seed := &session.Event{Author: "user"}
+			seed.Content = genai.NewContentFromText("seed", genai.RoleUser)
+			pause := tc.pause
+			if pause == nil {
+				pause = []*session.Event{recorded(raised("ask", "approval"), "b"), answered("approval")}
+			}
+			events := append(sliceEvents{seed}, tc.history...)
+			events = append(events, pause...)
+			for _, ev := range events {
+				if ev.InvocationID == "" {
+					ev.InvocationID = "current"
+				}
+			}
+
+			state, err := wf.ReconstructRunState(fakeSession{events: events}, "current")
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStatus := tc.wantStatus
+			if wantStatus == 0 {
+				wantStatus = NodePending
+			}
+			ns := nodeState(t, state, "ask")
+			if ns.Status != wantStatus || ns.TriggeredBy != tc.wantTrigger || !reflect.DeepEqual(ns.Input, tc.wantInput) {
+				t.Errorf("ask = status %v, triggered by %q with input %v, want status %v, triggered by %q with input %v",
+					ns.Status, ns.TriggeredBy, ns.Input, wantStatus, tc.wantTrigger, tc.wantInput)
+			}
+		})
+	}
+}
+
+// The scheduler records the node that triggered a node, keyed by the workflow
+// name, on the node's pause events and failure and cancellation records, and
+// nowhere else. A dynamic child's pause gets the record of the node it pauses.
+// Only the name is recorded: the input is not copied into the metadata.
+func TestScheduler_RecordsTrigger(t *testing.T) {
+	records := func(events []*session.Event) map[string]any {
+		got := map[string]any{}
+		for _, ev := range events {
+			for key, value := range ev.CustomMetadata {
+				if strings.HasPrefix(key, workflowNodeTriggerPrefix) {
+					got[key+" on "+ev.NodeInfo.Path] = value
+				}
+			}
+		}
+		return got
+	}
+	a := NewFunctionNode("a", func(agent.Context, any) (string, error) { return "A", nil }, NodeConfig{})
+	asks := func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		return ResumeOrRequestInput(ctx, emit, session.RequestInput{InterruptID: "approval"})
+	}
+	for _, tc := range []struct {
+		name  string
+		edges func() []Edge
+		want  map[string]any
+	}{
+		{
+			name: "pause",
+			edges: func() []Edge {
+				return []Edge{{From: Start, To: a}, {From: a, To: NewDynamicNode("ask", asks, NodeConfig{})}}
+			},
+			want: map[string]any{workflowNodeTriggerPrefix + "wf on wf@1/ask@1": "a"},
+		},
+		{
+			name: "dynamic_child_pause",
+			edges: func() []Edge {
+				child := NewDynamicNode("child", asks, NodeConfig{})
+				ask := NewDynamicNode("ask", func(ctx agent.Context, in any, _ func(*session.Event) error) (any, error) {
+					return RunNode[any](ctx, child, in)
+				}, NodeConfig{})
+				return []Edge{{From: Start, To: a}, {From: a, To: ask}}
+			},
+			want: map[string]any{workflowNodeTriggerPrefix + "wf on wf@1/ask@1/child@1": "a"},
+		},
+		{
+			name: "failure",
+			edges: func() []Edge {
+				f := NewFunctionNode("f", func(agent.Context, any) (any, error) { return nil, errors.New("scripted failure") }, NodeConfig{})
+				return []Edge{{From: Start, To: a}, {From: a, To: f}}
+			},
+			want: map[string]any{workflowNodeTriggerPrefix + "wf on wf@1/f@1": "a"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wf, err := New("wf", tc.edges())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var events []*session.Event
+			for ev, err := range wf.Run(newSeededMockCtx(t)) {
+				if err == nil {
+					events = append(events, ev)
+				}
+			}
+			if got := records(events); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("trigger records %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -254,6 +658,254 @@ func TestReconstructRunState_CancellationAfterInterrupt(t *testing.T) {
 				t.Fatal("cancellation confused an outstanding pause with failed re-entry")
 			}
 		})
+	}
+}
+
+// A re-entry node on a loop can pause once per visit. An answer belongs to
+// the activation that got it. Once history records that the activation
+// completed, the answer must not count for the next pause of the node.
+// Until then the node still needs it.
+func TestReconstructRunState_AnswerConsumedByCompletedActivation(t *testing.T) {
+	count := newDummyNode("count")
+	ask := NewFunctionNode("ask", func(agent.Context, any) (any, error) { return nil, nil }, NodeConfig{RerunOnResume: new(true)})
+	wf := mustNew(t, []Edge{
+		{From: Start, To: count},
+		{From: count, To: ask},
+		{From: ask, To: count, Route: StringRoute("again")},
+	})
+	// The events of ask are stamped the way the scheduler stamps them.
+	askEvent := func() *session.Event {
+		return &session.Event{NodeInfo: &session.NodeInfo{Path: "ask@1"}}
+	}
+	raised := func(id string) *session.Event {
+		ev := askEvent()
+		ev.LongRunningToolIDs = []string{id}
+		return ev
+	}
+	answered := func(id, payload string) *session.Event {
+		ev := &session.Event{Author: "user"}
+		ev.Content = genai.NewContentFromFunctionResponse(WorkflowInputFunctionCallName, map[string]any{"response": payload}, genai.RoleUser)
+		ev.Content.Parts[0].FunctionResponse.ID = id
+		return ev
+	}
+	output := func() *session.Event {
+		ev := askEvent()
+		ev.Output, ev.Routes = "again", []string{"again"}
+		ev.NodeInfo.OutputFor = []string{ev.NodeInfo.Path}
+		return ev
+	}
+	record := func(key string, value any) *session.Event {
+		ev := askEvent()
+		ev.CustomMetadata = map[string]any{key: value}
+		return ev
+	}
+	// completed is the record of a resumed activation that completed
+	// with output, and completedEmpty the one of an activation that
+	// completed without. failed is the record of a failed attempt.
+	completed := func() *session.Event { return record(workflowNodeResumeCompletedKey, true) }
+	completedEmpty := func() *session.Event { return record(workflowNodeCompletedKey, true) }
+	failed := func() *session.Event { return record(workflowNodeOutcomeKey, workflowNodeFailureOutcome) }
+	delegated := func() *session.Event {
+		ev := completedEmpty()
+		ev.CustomMetadata[workflowDelegatedOutputKey] = "again"
+		return ev
+	}
+	for _, tc := range []struct {
+		name           string
+		history        sliceEvents
+		wantStatus     NodeStatus
+		wantInterrupts []string
+		wantResumed    map[string]any
+		// wantNoOutput checks that history keeps no output of ask, the
+		// output it emitted having been cleared by an answer.
+		wantNoOutput bool
+	}{
+		{
+			name:           "second_pause_under_a_new_id",
+			history:        sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), completed(), raised("ask-2")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask-2"},
+		},
+		{
+			name:           "repeated_answer_to_the_first_pause",
+			history:        sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), completed(), raised("ask-2"), answered("ask-1", "again")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask-2"},
+		},
+		{
+			name:        "second_pause_answered",
+			history:     sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), completed(), raised("ask-2"), answered("ask-2", "stop")},
+			wantStatus:  NodePending,
+			wantResumed: map[string]any{"ask-2": "stop"},
+		},
+		{
+			name:           "second_pause_under_the_same_id",
+			history:        sliceEvents{raised("ask"), answered("ask", "again"), output(), completed(), raised("ask")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask"},
+		},
+		{
+			name:        "second_pause_under_the_same_id_answered",
+			history:     sliceEvents{raised("ask"), answered("ask", "again"), output(), completed(), raised("ask"), answered("ask", "stop")},
+			wantStatus:  NodePending,
+			wantResumed: map[string]any{"ask": "stop"},
+		},
+		{
+			// The first visit completed without output, which the
+			// scheduler records for every activation.
+			name:           "first_visit_completed_without_output",
+			history:        sliceEvents{raised("ask-1"), answered("ask-1", "again"), completedEmpty(), raised("ask-2")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask-2"},
+		},
+		{
+			// Output is not the end of the activation. Here the node
+			// emitted output and paused again in the same run, so the
+			// rerun needs the first answer. A loop stored before the
+			// scheduler wrote completion records looks the same and
+			// keeps the behavior it had.
+			name:           "output_then_second_pause",
+			history:        sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), raised("ask-2")},
+			wantStatus:     NodePending,
+			wantInterrupts: []string{"ask-2"},
+			wantResumed:    map[string]any{"ask-1": "again"},
+		},
+		{
+			name:        "output_then_second_pause_answered",
+			history:     sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), raised("ask-2"), answered("ask-2", "stop")},
+			wantStatus:  NodePending,
+			wantResumed: map[string]any{"ask-1": "again", "ask-2": "stop"},
+		},
+		{
+			// A failed re-entry is retried with the answer it had.
+			name:        "output_then_failure",
+			history:     sliceEvents{raised("ask-1"), answered("ask-1", "again"), output(), failed()},
+			wantStatus:  NodeFailed,
+			wantResumed: map[string]any{"ask-1": "again"},
+		},
+		{
+			// A dynamic node records its delegated output before the
+			// activation is over. That is not a completion yet.
+			name:        "delegated_output_then_failure",
+			history:     sliceEvents{raised("ask-1"), answered("ask-1", "again"), delegated(), failed()},
+			wantStatus:  NodeFailed,
+			wantResumed: map[string]any{"ask-1": "again"},
+		},
+		{
+			// A node that raises an ID again waits for a new answer,
+			// completed or not. Same as adk-python.
+			name:           "asked_again_before_completing",
+			history:        sliceEvents{raised("ask"), answered("ask", "again"), raised("ask")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask"},
+		},
+		{
+			name:        "asked_again_before_completing_answered",
+			history:     sliceEvents{raised("ask"), answered("ask", "again"), raised("ask"), answered("ask", "stop")},
+			wantStatus:  NodePending,
+			wantResumed: map[string]any{"ask": "stop"},
+		},
+		{
+			// The answer to a pause raised again is the first answer to
+			// that pause. Like any first answer it discards output the
+			// node emitted while it waited, in the scan and in the
+			// outputs kept for successors.
+			name:         "output_during_second_pause_under_the_same_id",
+			history:      sliceEvents{raised("ask"), answered("ask", "again"), output(), completed(), raised("ask"), output(), answered("ask", "stop")},
+			wantStatus:   NodePending,
+			wantResumed:  map[string]any{"ask": "stop"},
+			wantNoOutput: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := wf.ReconstructRunState(fakeSession{events: tc.history}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns := nodeState(t, state, "ask")
+			if ns.Status != tc.wantStatus || !reflect.DeepEqual(ns.Interrupts, tc.wantInterrupts) || !reflect.DeepEqual(ns.ResumedInputs, tc.wantResumed) {
+				t.Errorf("ask = status %v, interrupts %v, resumed inputs %v, want status %v, interrupts %v, resumed inputs %v",
+					ns.Status, ns.Interrupts, ns.ResumedInputs, tc.wantStatus, tc.wantInterrupts, tc.wantResumed)
+			}
+			if tc.wantNoOutput {
+				outputs, _ := collectNodeOutputs(tc.history, buildNodesByName(wf.graph), "", wf.name)
+				if out, ok := outputs["ask"]; ok {
+					t.Errorf("history keeps output %v of ask, want none", out)
+				}
+			}
+		})
+	}
+}
+
+// A resumed re-entry node that completes with output gets one record that
+// says so. Nodes that were not resumed get none, since nothing reads it there.
+func TestScheduler_ResumeCompletionRecord(t *testing.T) {
+	records := func(events []*session.Event) []string {
+		var paths []string
+		for _, ev := range events {
+			if ev.CustomMetadata[workflowNodeResumeCompletedKey] == true {
+				paths = append(paths, ev.NodeInfo.Path)
+			}
+		}
+		return paths
+	}
+	t.Run("not_resumed", func(t *testing.T) {
+		a := NewFunctionNode("a", func(agent.Context, any) (string, error) { return "A", nil }, NodeConfig{})
+		b := NewFunctionNode("b", func(agent.Context, string) (string, error) { return "B", nil }, NodeConfig{})
+		wf := mustNew(t, []Edge{{From: Start, To: a}, {From: a, To: b}})
+		if got := records(drain(t, wf.Run(newSeededMockCtx(t)))); len(got) != 0 {
+			t.Errorf("records on %v, want none", got)
+		}
+	})
+	t.Run("resumed", func(t *testing.T) {
+		ask := NewFunctionNode("ask", func(ctx agent.Context, _ any) (string, error) {
+			if _, ok := ctx.ResumedInput("approval"); !ok {
+				return "", errors.New("no answer")
+			}
+			return "done", nil
+		}, NodeConfig{RerunOnResume: new(true)})
+		next := NewFunctionNode("next", func(agent.Context, string) (string, error) { return "next", nil }, NodeConfig{})
+		wf := mustNew(t, []Edge{{From: Start, To: ask}, {From: ask, To: next}})
+		state := NewRunState()
+		state.Nodes["ask"] = &NodeState{Status: NodeWaiting, Interrupts: []string{"approval"}}
+		got := records(drain(t, wf.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{"approval": "yes"})))
+		if want := []string{"ask@1"}; !slices.Equal(got, want) {
+			t.Errorf("records on %v, want %v", got, want)
+		}
+	})
+}
+
+// A node that routes back to itself and to another node is queued behind
+// that node under a concurrency cap. Queueing it must not turn the run that
+// just completed into a failed one in history.
+func TestScheduler_SelfLoopUnderConcurrencyCapRecordsNoFailure(t *testing.T) {
+	visits := 0
+	loop := NewEmittingFunctionNode("loop", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		visits++
+		ev := session.NewEvent(ctx, ctx.InvocationID())
+		ev.Output = visits
+		if visits == 1 {
+			ev.Routes = []string{"again"}
+		}
+		return nil, emit(ev)
+	}, NodeConfig{})
+	side := NewFunctionNode("side", func(agent.Context, any) (any, error) { return nil, nil }, NodeConfig{})
+	wf, err := New("", []Edge{
+		{From: Start, To: loop},
+		{From: loop, To: side, Route: StringRoute("again")},
+		{From: loop, To: loop, Route: StringRoute("again")},
+	}, WithMaxConcurrency(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := drain(t, wf.Run(newSeededMockCtx(t)))
+	for _, ev := range events {
+		if outcome := workflowNodeOutcome(ev); outcome != "" {
+			t.Errorf("%s recorded as %s", ev.NodeInfo.Path, outcome)
+		}
+	}
+	if visits != 2 {
+		t.Errorf("loop ran %d times, want 2", visits)
 	}
 }
 
@@ -423,8 +1075,7 @@ func TestWorkflow_CancelledDynamicChildDoesNotReplayOutput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			path := "root@1"
-			resumeCtx := agent.PromoteWithDelta(ctx, &agent.CommonContextDelta{Path: &path})
+			resumeCtx := agent.PromoteWithDelta(ctx, &agent.CommonContextDelta{Path: new("root@1")})
 			var sawJoin bool
 			for ev, err := range wf.Resume(resumeCtx, state, map[string]any{"b": "approved"}) {
 				if err != nil {

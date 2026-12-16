@@ -356,7 +356,7 @@ func TestAgentTool_Run_CodeParts(t *testing.T) {
 				{Thought: true, CodeExecutionResult: &genai.CodeExecutionResult{Output: "hidden"}},
 				{Thought: true, ExecutableCode: &genai.ExecutableCode{Code: "hidden"}},
 			},
-			want: map[string]any{},
+			want: map[string]any{"result": ""},
 		},
 		{
 			name: "text and code precedence",
@@ -391,6 +391,76 @@ func TestAgentTool_Run_CodeParts(t *testing.T) {
 			}
 			if !cmp.Equal(got, tt.want) {
 				t.Error("Run returned an unexpected tool result")
+			}
+		})
+	}
+}
+
+func TestAgentTool_Run_StructuredOutputCodeParts(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"ok": {Type: genai.TypeBoolean}},
+		Required:   []string{"ok"},
+	}
+	tests := []struct {
+		name  string
+		parts []*genai.Part
+		want  map[string]any
+	}{
+		{
+			name: "executable_code",
+			parts: []*genai.Part{
+				{ExecutableCode: &genai.ExecutableCode{Code: "print(1)", Language: genai.LanguagePython}},
+				{Text: `{"ok":true}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "execution_result",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "1\n", Outcome: genai.OutcomeOK}},
+				{Text: `{"ok":true}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "split_json",
+			parts: []*genai.Part{
+				{Text: `{"ok":tr`},
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "1\n", Outcome: genai.OutcomeOK}},
+				{Text: `ue}`},
+			},
+			want: map[string]any{"ok": true},
+		},
+		{
+			name: "code_only",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "{\"ok\":true}\n", Outcome: genai.OutcomeOK}},
+			},
+			want: map[string]any{"result": ""},
+		},
+		{
+			name: "execution_result_with_whitespace_only_text",
+			parts: []*genai.Part{
+				{CodeExecutionResult: &genai.CodeExecutionResult{Output: "{\"ok\":true}\n", Outcome: genai.OutcomeOK}},
+				{Text: "\n"},
+			},
+			want: map[string]any{"result": ""},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			llm := &testutil.MockModel{
+				Responses: []*genai.Content{{Role: genai.RoleModel, Parts: tt.parts}},
+			}
+			child := createAgentWithModel(t, nil, outputSchema, llm)
+			wrapped := agenttool.New(child, nil).(toolinternal.FunctionTool)
+			got, err := wrapped.Run(createToolContext(t, child), map[string]any{"request": "calculate"})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("Run() result diff (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -455,7 +525,45 @@ func TestAgentTool_Run_AllThoughtPartsReturnsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run() failed unexpectedly: %v", err)
 	}
-	want := map[string]any{}
+	want := map[string]any{"result": ""}
+	if diff := cmp.Diff(want, result); diff != "" {
+		t.Errorf("Run() result diff (-want +got):\n%s", diff)
+	}
+}
+
+// A reply without text is an empty result even when the agent has an output
+// schema, where adk-python validates the empty text and raises.
+func TestAgentTool_Run_AllThoughtPartsReturnsEmpty_WithOutputSchema(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type:       "OBJECT",
+		Properties: map[string]*genai.Schema{"is_valid": {Type: "BOOLEAN"}},
+		Required:   []string{"is_valid"},
+	}
+	testLLM := &testutil.MockModel{
+		Responses: []*genai.Content{
+			{
+				Parts: []*genai.Part{
+					{Text: "Just thinking...", Thought: true},
+				},
+				Role: genai.RoleModel,
+			},
+		},
+		StreamResponsesCount: 1,
+	}
+
+	agent := createAgentWithModel(t, nil, outputSchema, testLLM)
+	agentTool := agenttool.New(agent, nil)
+	toolCtx := createToolContext(t, agent)
+	toolImpl, ok := agentTool.(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+
+	result, err := toolImpl.Run(toolCtx, map[string]any{"request": "think only"})
+	if err != nil {
+		t.Fatalf("Run() failed unexpectedly: %v", err)
+	}
+	want := map[string]any{"result": ""}
 	if diff := cmp.Diff(want, result); diff != "" {
 		t.Errorf("Run() result diff (-want +got):\n%s", diff)
 	}
@@ -520,7 +628,33 @@ func TestAgentTool_Run_EmptyModelResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run() failed unexpectedly: %v", err)
 	}
-	want := map[string]any{}
+	want := map[string]any{"result": ""}
+	if diff := cmp.Diff(want, result); diff != "" {
+		t.Errorf("Run() result diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestAgentTool_Run_NoContentReturnsEmptyResult(t *testing.T) {
+	child, err := agent.New(agent.Config{
+		Name: "silent",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				event := session.NewEvent(ctx, ctx.InvocationID())
+				event.Author = "silent"
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New failed: %v", err)
+	}
+	wrapped := agenttool.New(child, nil).(toolinternal.FunctionTool)
+
+	result, err := wrapped.Run(createToolContext(t, child), map[string]any{"request": "anything"})
+	if err != nil {
+		t.Fatalf("Run() failed unexpectedly: %v", err)
+	}
+	want := map[string]any{"result": ""}
 	if diff := cmp.Diff(want, result); diff != "" {
 		t.Errorf("Run() result diff (-want +got):\n%s", diff)
 	}
@@ -797,13 +931,13 @@ func TestAgentTool_Run_StreamedArgsAnsweredLongRunningCallSucceeds(t *testing.T)
 		Responses: []*genai.Content{
 			{
 				Role:  genai.RoleModel,
-				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "start_job", WillContinue: genai.Ptr(true)}}},
+				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "start_job", WillContinue: new(true)}}},
 			},
 			{
 				Role: genai.RoleModel,
 				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
-					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.amount", NumberValue: genai.Ptr(1.0)}},
-					WillContinue: genai.Ptr(false),
+					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.amount", NumberValue: new(1.0)}},
+					WillContinue: new(false),
 				}}},
 			},
 			genai.NewContentFromText("job started", genai.RoleModel),
@@ -850,13 +984,13 @@ func TestAgentTool_Run_StreamedArgsUnansweredLongRunningCallReturnsError(t *test
 		Responses: []*genai.Content{
 			{
 				Role:  genai.RoleModel,
-				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "start_job", WillContinue: genai.Ptr(true)}}},
+				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "start_job", WillContinue: new(true)}}},
 			},
 			{
 				Role: genai.RoleModel,
 				Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
-					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.amount", NumberValue: genai.Ptr(1.0)}},
-					WillContinue: genai.Ptr(false),
+					PartialArgs:  []*genai.PartialArg{{JsonPath: "$.amount", NumberValue: new(1.0)}},
+					WillContinue: new(false),
 				}}},
 			},
 		},

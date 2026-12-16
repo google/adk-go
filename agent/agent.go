@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"iter"
 
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/artifact"
@@ -120,7 +119,9 @@ type Artifacts interface {
 	Save(ctx context.Context, name string, data *genai.Part) (*artifact.SaveResponse, error)
 	List(context.Context) (*artifact.ListResponse, error)
 	Load(ctx context.Context, name string) (*artifact.LoadResponse, error)
-	LoadVersion(ctx context.Context, name string, version int) (*artifact.LoadResponse, error)
+	// LoadVersion loads the specified version of name, or the latest version
+	// when version is nil.
+	LoadVersion(ctx context.Context, name string, version *int64) (*artifact.LoadResponse, error)
 }
 
 // Memory interface provides methods to access agent memory across the
@@ -170,16 +171,7 @@ func (a *agent) SubAgents() []Agent {
 }
 
 func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
-	return func(yield func(*session.Event, error) bool) {
-		spanCtx, span := telemetry.StartNodeSpan(ctx, ctx, telemetry.OperationAgent{Agent: a})
-		yield, endSpan := telemetry.WrapYield(span, yield, func(span trace.Span, event *session.Event, err error) {
-			telemetry.TraceAgentResult(span, telemetry.TraceAgentResultParams{
-				ResponseEvent: event,
-				Error:         err,
-			})
-		})
-		defer endSpan()
-
+	return telemetry.InstrumentAgent(ctx, ctx, a, func(spanCtx context.Context, yield func(*session.Event, error) bool) {
 		var aa Agent = a
 		var newCtx context.Context = ctx.WithContext(spanCtx)
 
@@ -238,7 +230,7 @@ func (a *agent) Run(ctx InvocationContext) iter.Seq2[*session.Event, error] {
 		if event != nil || err != nil {
 			yield(event, err)
 		}
-	}
+	})
 }
 
 func (a *agent) internal() *agent {
@@ -343,11 +335,19 @@ func runBeforeAgentCallbacks(ctx InvocationContext) (*session.Event, error) {
 
 // runOnAgentErrorCallbacks notifies plugins that an error escaped the agent's
 // run. Notification only: the caller still yields err, so a callback cannot
-// recover from or replace the failure. A cancellation or deadline error is
-// reported unless the invocation's own context is done; timeouts raised inside
-// the run still reach the callback.
+// recover from or replace the failure. An error is compared against the
+// failing agent's own context: when that context is done, a cancellation or
+// deadline error is not reported — including a deadline a parent agent or a
+// workflow node imposed on it, since that deadline lives on the agent's own
+// context.
+//
+// The context's cancellation cause, or any error wrapping it, is suppressed
+// too, because errors.Is cannot tell an echo of the cancellation from an
+// unrelated failure that wraps it; a caller that cancels with a cause should
+// use an error value it owns. Errors that escape while the agent's context is
+// still live are reported.
 func runOnAgentErrorCallbacks(ctx InvocationContext, err error) {
-	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+	if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Cause(ctx))) {
 		return
 	}
 	pluginManager := pluginManagerFromContext(ctx)

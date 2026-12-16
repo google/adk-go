@@ -242,7 +242,7 @@ func TestContentsRequestProcessor_IncludeContents(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentsRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -291,7 +291,35 @@ func TestContentsRequestProcessor_IncludeContentsNone_IsolationScopePivot(t *tes
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("unscoped turn", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestContentsRequestProcessor_EndsOnModelTurn checks that contents ending on
+// a model turn are left as built: the continuation user turn is the Gemini
+// model's to append, as in adk-python, so plugins and other models do not see
+// it.
+func TestContentsRequestProcessor_EndsOnModelTurn(t *testing.T) {
+	t.Parallel()
+	events := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("q1", "user")}},
+		{Author: "testAgent", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("a1", "model")}},
+	}
+	testAgent := utils.Must(llmagent.New(llmagent.Config{Name: "testAgent", Model: &testModel{}}))
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:   testAgent,
+		Session: &fakeSession{events: events},
+	})
+
+	req := &model.LLMRequest{}
+	for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+		if err != nil {
+			t.Fatalf("ContentsRequestProcessor failed: %v", err)
+		}
+	}
+	want := []*genai.Content{genai.NewContentFromText("q1", "user"), genai.NewContentFromText("a1", "model")}
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -338,6 +366,71 @@ func TestContentsRequestProcessor_IncludeContentsNone_IgnoresSiblingBranchPivot(
 	want := []*genai.Content{genai.NewContentFromText("good morning", genai.RoleUser)}
 	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// An event with nothing for the model to read, such as another agent's reply
+// that carried only grounding metadata or an error, cannot start the current
+// turn: the user input before it must stay in the request, and the turn still
+// starts at that input rather than at the first event of the session.
+func TestContentsRequestProcessor_IncludeContentsNone_SkipsEmptyPivot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply model.LLMResponse
+	}{
+		{
+			name:  "grounding-only reply",
+			reply: model.LLMResponse{GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"X"}}},
+		},
+		{
+			name:  "error reply",
+			reply: model.LLMResponse{ErrorCode: "UNAVAILABLE", ErrorMessage: "model unavailable"},
+		},
+		{
+			name:  "reply with no parts",
+			reply: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find W", genai.RoleUser)},
+				},
+				{
+					Author:      "summarizer",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("W is found.", genai.RoleModel)},
+				},
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find X", genai.RoleUser)},
+				},
+				{Author: "researcher", LLMResponse: tc.reply},
+			}
+			summarizer := utils.Must(llmagent.New(llmagent.Config{
+				Name:            "summarizer",
+				Model:           &testModel{},
+				IncludeContents: llmagent.IncludeContentsNone,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:   summarizer,
+				Session: &fakeSession{events: events},
+			})
+
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+
+			want := []*genai.Content{genai.NewContentFromText("Find X", genai.RoleUser)}
+			if diff := cmp.Diff(want, req.Contents); diff != "" {
+				t.Errorf("ContentsRequestProcessor() contents mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -468,7 +561,229 @@ func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *tes
 					t.Fatalf("ContentsRequestProcessor() error = %v", err)
 				}
 			}
-			if diff := cmp.Diff(wantWithContinuation(tc.want), req.Contents); diff != "" {
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestContentsRequestProcessor_IncludeContentsNone_TransferredFromParent pins
+// that the parent's transfer_to_agent call and response do not start the
+// current turn of the agent it hands over to. Anchoring there would leave the
+// user's request out of that agent's prompt. Mirrors adk-python's
+// _is_direct_transfer in _get_current_turn_contents. With nothing earlier to
+// start the turn, the latest hand-over still starts it.
+func TestContentsRequestProcessor_IncludeContentsNone_TransferredFromParent(t *testing.T) {
+	t.Parallel()
+	const (
+		parentName = "coordinator"
+		agentName  = "geography"
+	)
+
+	question := genai.NewContentFromText("What is the capital of France?", genai.RoleUser)
+	transferCallPart := &genai.Part{
+		FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "transfer_to_agent", Args: map[string]any{"agent_name": agentName}},
+	}
+	transferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{transferCallPart}}
+	textThenTransferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Handing over."}, transferCallPart}}
+	transferResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-1", Name: "transfer_to_agent", Response: map[string]any{}},
+	}}}
+	ownCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-2", Name: "lookup", Args: map[string]any{"country": "France"}},
+	}}}
+	ownResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-2", Name: "lookup", Response: map[string]any{"capital": "Paris"}},
+	}}}
+
+	userEvent := &session.Event{Author: "user", LLMResponse: model.LLMResponse{Content: question}}
+	transferCallEvent := &session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: transferCall}}
+	transferResponseEvent := &session.Event{
+		Author:      parentName,
+		LLMResponse: model.LLMResponse{Content: transferResponse},
+		Actions:     session.EventActions{TransferToAgent: agentName},
+	}
+	// An earlier turn ahead of the request. It stays out of the prompt, so a
+	// test passes only if the turn starts at the request, not at the first
+	// event of the session.
+	earlierAnswerEvent := &session.Event{
+		Author:      agentName,
+		LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Madrid.", genai.RoleModel)},
+	}
+	earlierTurn := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("What is the capital of Spain?", genai.RoleUser)}},
+		earlierAnswerEvent,
+	}
+	ownTransferCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-4", Name: "transfer_to_agent", Args: map[string]any{"agent_name": "history"}},
+	}}}
+	ownTransferError := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-4", Name: "transfer_to_agent", Response: map[string]any{"error": "agent history not found"}},
+	}}}
+	// A custom tool that hands over by setting Actions.TransferToAgent, with
+	// a call and response named something other than transfer_to_agent.
+	handoffCall := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{ID: "call-3", Name: "handoff", Args: map[string]any{"to": agentName}},
+	}}}
+	handoffResponse := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+		FunctionResponse: &genai.FunctionResponse{ID: "call-3", Name: "handoff", Response: map[string]any{}},
+	}}}
+	// The transfer itself stays in the prompt, as context from another agent.
+	transferCallContext := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+		{Text: "For context:"},
+		{Text: `[coordinator] called tool ` + "`transfer_to_agent`" + ` with parameters: {"agent_name":"geography"}`},
+	}}
+	transferResponseContext := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+		{Text: "For context:"},
+		{Text: "[coordinator] `transfer_to_agent` tool returned result: {}"},
+	}}
+
+	withEarlierTurn := func(events ...*session.Event) []*session.Event {
+		return append(slices.Clone(earlierTurn), events...)
+	}
+
+	tests := []struct {
+		name   string
+		events []*session.Event
+		// placedSingleTurn runs the agent with IncludeContents unset at a
+		// placement bound to single_turn, as a graph node binds an LlmAgent
+		// that declares no mode. It builds the turn the same way as none.
+		placedSingleTurn bool
+		want             []*genai.Content
+	}{
+		{
+			name:   "transfer is the latest event",
+			events: withEarlierTurn(userEvent, transferCallEvent, transferResponseEvent),
+			want:   []*genai.Content{question, transferCallContext, transferResponseContext},
+		},
+		{
+			// The call is not the event's first part.
+			name: "parent writes text before the transfer call",
+			events: withEarlierTurn(
+				userEvent,
+				&session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: textThenTransferCall}},
+				transferResponseEvent,
+			),
+			want: []*genai.Content{
+				question,
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: "[coordinator] said: Handing over."},
+					{Text: `[coordinator] called tool ` + "`transfer_to_agent`" + ` with parameters: {"agent_name":"geography"}`},
+				}},
+				transferResponseContext,
+			},
+		},
+		{
+			// The transfer is no longer the latest event on the agent's next
+			// model call, after its own tool call.
+			name: "agent's own tool call after the transfer",
+			events: withEarlierTurn(
+				userEvent,
+				transferCallEvent,
+				transferResponseEvent,
+				&session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: ownCall}},
+				&session.Event{Author: agentName, LLMResponse: model.LLMResponse{Content: ownResponse}},
+			),
+			want: []*genai.Content{question, transferCallContext, transferResponseContext, ownCall, ownResponse},
+		},
+		{
+			// The session has no user event, so nothing ahead of the
+			// hand-over starts a turn. The turn starts at the latest
+			// hand-over, as before hand-overs were skipped, so the agent's
+			// own earlier answer stays out.
+			name:   "no user event in the session",
+			events: []*session.Event{earlierAnswerEvent, transferCallEvent, transferResponseEvent},
+			want:   []*genai.Content{transferResponseContext},
+		},
+		{
+			// A later hand-over the agent cannot see, here one whose only
+			// part is a thought that foreign conversion drops, is not the
+			// hand-over the turn falls back to. The checks that hide an
+			// event from the agent run before the skip.
+			name: "hand-over the agent cannot see after the hand-over",
+			events: []*session.Event{
+				earlierAnswerEvent, transferCallEvent, transferResponseEvent,
+				{
+					Author:      "router",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Routing elsewhere.", Thought: true}}}},
+					Actions:     session.EventActions{TransferToAgent: "history"},
+				},
+			},
+			want: []*genai.Content{transferResponseContext},
+		},
+		{
+			// The agent's own transfer_to_agent call never starts its turn,
+			// so the turn does not fall back to it either. Here the agent
+			// named an unknown agent and is called again with the error.
+			name: "agent's own failed transfer after the hand-over",
+			events: []*session.Event{
+				earlierAnswerEvent, transferCallEvent, transferResponseEvent,
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: ownTransferCall}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: ownTransferError}},
+			},
+			want: []*genai.Content{transferResponseContext, ownTransferCall, ownTransferError},
+		},
+		{
+			// The response is skipped through Actions.TransferToAgent alone.
+			// The call is not named transfer_to_agent, so it starts the turn,
+			// as in adk-python.
+			name: "custom tool hands over through Actions.TransferToAgent",
+			events: withEarlierTurn(
+				userEvent,
+				&session.Event{Author: parentName, LLMResponse: model.LLMResponse{Content: handoffCall}},
+				&session.Event{
+					Author:      parentName,
+					LLMResponse: model.LLMResponse{Content: handoffResponse},
+					Actions:     session.EventActions{TransferToAgent: agentName},
+				},
+			),
+			want: []*genai.Content{
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: `[coordinator] called tool ` + "`handoff`" + ` with parameters: {"to":"geography"}`},
+				}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{
+					{Text: "For context:"},
+					{Text: "[coordinator] `handoff` tool returned result: {}"},
+				}},
+			},
+		},
+		{
+			name:             "single_turn placement with IncludeContents unset",
+			events:           withEarlierTurn(userEvent, transferCallEvent, transferResponseEvent),
+			placedSingleTurn: true,
+			want:             []*genai.Content{question, transferCallContext, transferResponseContext},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			includeContents := llmagent.IncludeContentsNone
+			if tc.placedSingleTurn {
+				includeContents = ""
+			}
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name:            agentName,
+				Model:           &testModel{},
+				IncludeContents: includeContents,
+			}))
+			stdCtx := t.Context()
+			if tc.placedSingleTurn {
+				stdCtx = llminternal.WithBoundMode(stdCtx, agentName, stateOf(t, a), llminternal.ModeSingleTurn)
+			}
+			ctx := icontext.NewInvocationContext(stdCtx, icontext.InvocationContextParams{
+				Agent:   a,
+				Session: &fakeSession{events: tc.events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
 				t.Errorf("contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -516,7 +831,7 @@ func TestContentsRequestProcessor_StrictIsolationFilterExcludesForeignScope(t *t
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("my task brief", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -574,7 +889,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: string(argsJSON)}}},
 			genai.NewContentFromText("working on it", "model"),
 		}
-		if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+		if diff := cmp.Diff(want, req.Contents); diff != "" {
 			t.Errorf("contents mismatch (-want +got):\n%s", diff)
 		}
 	})
@@ -651,7 +966,7 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 		{Role: genai.RoleUser, Parts: userInput.Parts},
 		genai.NewContentFromText("ack", "model"),
 	}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -1067,6 +1382,41 @@ func TestContentsRequestProcessor(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "NilPartInUserEvent",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role:  "user",
+							Parts: []*genai.Part{nil, {Text: "Hello"}},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+			},
+		},
+		{
+			name: "AuthEventAfterNilPart",
+			events: []*session.Event{
+				{
+					Author: agentName,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "model",
+							Parts: []*genai.Part{
+								nil,
+								{FunctionCall: &genai.FunctionCall{Name: "adk_request_credential"}},
+							},
+						},
+					},
+				},
+			},
+			want: nil,
+		},
+		{
 			name: "TranscriptionAggregation",
 			events: []*session.Event{
 				{
@@ -1134,7 +1484,7 @@ func TestContentsRequestProcessor(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -1337,6 +1687,34 @@ func TestConvertForeignEvent(t *testing.T) {
 				Branch: "b",
 			},
 			want: nil,
+		},
+		{
+			name: "NilPartExcluded",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role:  "model",
+						Parts: []*genai.Part{nil, {Text: "the answer"}},
+					},
+				},
+				Branch: "b",
+			},
+			want: &session.Event{
+				Timestamp: now,
+				Author:    "user",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "user",
+						Parts: []*genai.Part{
+							{Text: "For context:"},
+							{Text: "[foreign] said: the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
 		},
 	}
 
@@ -1662,6 +2040,36 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
 				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Rearrangement with nil part in intermediate response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROInter}}}}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Rearrangement with nil part in final response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROFinal}}}}},
 			},
 			want: []*genai.Content{
 				genai.NewContentFromText("Run long process", "user"),
@@ -2282,7 +2690,7 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			}
 
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest.Contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -2359,15 +2767,3 @@ var (
 	_ session.Session = (*fakeSession)(nil)
 	_ session.Events  = (*fakeSession)(nil)
 )
-
-func wantWithContinuation(want []*genai.Content) []*genai.Content {
-	if len(want) > 0 {
-		if last := want[len(want)-1]; last != nil && last.Role != "user" {
-			res := make([]*genai.Content, len(want), len(want)+1)
-			copy(res, want)
-			res = append(res, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			return res
-		}
-	}
-	return want
-}

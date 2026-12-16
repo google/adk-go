@@ -19,6 +19,7 @@ package workflow
 import (
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -71,12 +72,7 @@ type Route interface {
 }
 
 func matchRoute(routeValue string, event *session.Event) bool {
-	for _, v := range event.Routes {
-		if v == routeValue {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(event.Routes, routeValue)
 }
 
 // StringRoute is a route defined by a string value.
@@ -312,7 +308,7 @@ func (w *Workflow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 			ancestors = ac.OutputForAncestors()
 		}
 		runID := "1"
-		var subScheduler agent.DynamicSubScheduler = nil
+		var subScheduler agent.DynamicSubScheduler
 		delta := &agent.CommonContextDelta{
 			Path:               &wfPath,
 			RunID:              &runID,
@@ -332,15 +328,13 @@ func (w *Workflow) RunNode(ctx agent.Context, input any) iter.Seq2[*session.Even
 	return func(yield func(*session.Event, error) bool) {
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
+		defer s.cleanup()
 		// Seed: schedule START with the supplied input.
 		startState := s.state.EnsureNode(Start.Name())
 		startState.Input = input
 		s.scheduleNode(Start, input, "", ctx.Branch())
 
 		s.run(yield, false)
-
-		// All goroutines have returned; ensure no leak.
-		s.wg.Wait()
 	}
 }
 

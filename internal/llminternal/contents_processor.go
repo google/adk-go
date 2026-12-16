@@ -19,9 +19,8 @@ import (
 	"fmt"
 	"iter"
 	"log"
-	"reflect"
+	"maps"
 	"slices"
-	"sort"
 
 	"google.golang.org/genai"
 
@@ -101,15 +100,12 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return
 		}
 		req.Contents = append(req.Contents, contents...)
-		// If the conversation history concludes on a model turn, inject a synthetic user
-		// continuation turn so the model keeps producing output rather than returning an
-		// empty response. (Mirrors maybeAppendUserContent in model/gemini and
-		// adk-python's _maybe_append_user_content.)
-		if len(req.Contents) > 0 {
-			if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-				req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			}
-		}
+		// A request that ends on a model turn is sent as built. The Gemini
+		// model (and Apigee, which delegates to it) appends a user
+		// continuation turn itself (model/gemini, maybeAppendUserContent), as
+		// adk-python does only inside its own model classes
+		// (models/base_llm.py _maybe_append_user_content), so plugins and other
+		// models see the contents ADK built.
 	}
 }
 
@@ -128,16 +124,13 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	// not on a tool sub-branch below it, in its isolation scope, and not
 	// excluded.
 	visible := func(ev *session.Event) bool {
-		content := utils.Content(ev)
 		// Skip events without content or generated neither by user nor
 		// by model, UNLESS they have transcriptions.
 		//
 		// Compaction events are exempt: they carry their summary on
 		// Actions.Compaction rather than on Content, and compaction.Apply
 		// below expands them into content.
-		if (content == nil || content.Role == "" || len(content.Parts) == 0) &&
-			ev.LLMResponse.InputTranscription == nil && ev.LLMResponse.OutputTranscription == nil &&
-			!compactioninternal.HasUsableSummary(ev) {
+		if isEmptyEvent(ev) {
 			// TODO: log a bad event with content but no Role is skipped
 			// Note: python checks here if content.Parts[0] is an empty string and skip if so.
 			// But unlike python that distinguishes None vs empty string, two cases are indistinguishable in Go.
@@ -204,8 +197,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	var accumulatedInputTranscription string
 	var accumulatedOutputTranscription string
 
-	for i := 0; i < len(filtered); i++ {
-		ev := filtered[i]
+	for i, ev := range filtered {
 		content := utils.Content(ev)
 		if content == nil || len(content.Parts) == 0 {
 			if ev.LLMResponse.InputTranscription != nil && ev.LLMResponse.InputTranscription.Text != "" {
@@ -267,14 +259,14 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 
 	var contents []*genai.Content
 	for _, ev := range filtered {
-		content := clone(utils.Content(ev))
+		content := copyContent(utils.Content(ev))
 		if content == nil {
 			continue
 		}
 
 		content.Parts = slices.DeleteFunc(content.Parts, func(p *genai.Part) bool {
 			// gemini 3 in streaming returns a last response with an empty part. We need to filter it out.
-			if p == nil || reflect.ValueOf(*p).IsZero() {
+			if p == nil || isZeroPart(p) {
 				return true
 			}
 			// The live audio cache records its blobs as artifact:// refs that
@@ -351,7 +343,7 @@ func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*sessi
 				orphanedIDs = append(orphanedIDs, part.FunctionResponse.ID)
 				cleaned := *part
 				cleaned.FunctionResponse = nil
-				if reflect.ValueOf(cleaned).IsZero() {
+				if isZeroPart(&cleaned) {
 					continue
 				}
 				part = &cleaned
@@ -670,11 +662,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 			// moves to the tail.
 			//
 			// Collect and sort the indices to process events in order.
-			var sortedIndices []int
-			for index := range responseEventIndicesSet {
-				sortedIndices = append(sortedIndices, index)
-			}
-			sort.Ints(sortedIndices)
+			sortedIndices := slices.Sorted(maps.Keys(responseEventIndicesSet))
 
 			// Collect the actual event objects to be merged.
 			eventsToMerge := make([]*session.Event, len(sortedIndices))
@@ -741,7 +729,7 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 	// 2. Create an index (map) of function_response parts by their ID
 	partIndicesInMergedEvent := make(map[string]int)
 	for idx, part := range partsInMergedEvent {
-		if part.FunctionResponse != nil {
+		if part != nil && part.FunctionResponse != nil {
 			functionCallID := part.FunctionResponse.ID
 			partIndicesInMergedEvent[functionCallID] = idx
 		}
@@ -755,7 +743,7 @@ func mergeFunctionResponseEvents(functionResponseEvents []*session.Event) (*sess
 
 		// 4. Update or Append parts
 		for _, part := range event.LLMResponse.Content.Parts {
-			if part.FunctionResponse != nil {
+			if part != nil && part.FunctionResponse != nil {
 				functionCallID := part.FunctionResponse.ID
 				// If we've seen this response ID before, replace it
 				if idx, found := partIndicesInMergedEvent[functionCallID]; found {
@@ -809,8 +797,9 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 	// Here a result counts only once it passes the branch and isolation-scope
 	// checks below, and call IDs come from every event.
 	unanswered := make(map[string]struct{})
-	for i := len(events) - 1; i >= 0; i-- {
-		event := events[i]
+	// The latest hand-over skipped as a turn start below, if any.
+	handover := -1
+	for i, event := range slices.Backward(events) {
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
 			delete(unanswered, call.ID)
 		}
@@ -844,24 +833,71 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		if len(unanswered) > 0 {
 			continue
 		}
+		// An event that gives the model nothing to read is left out of the
+		// contents, so it cannot start the turn either: it would slice out
+		// the input before it. This matches adk-python's
+		// _should_include_event_in_context gate for an event with no content,
+		// role or parts. An event whose parts are all empty still starts the
+		// turn here, because isEmptyEvent does not look inside the parts.
+		if isEmptyEvent(event) {
+			continue
+		}
 		// An event discarded by foreign conversion cannot start a visible
 		// turn: keep searching so it does not slice out the preceding input.
 		if isOtherAgentReply(agentName, event) && !compactioninternal.HasUsableSummary(event) && ConvertForeignEvent(event) == nil {
 			continue
 		}
-		if event.Author == "user" || isOtherAgentReply(agentName, event) {
-			return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
+		if event.Author != "user" && !isOtherAgentReply(agentName, event) {
+			continue
 		}
+		// A transfer_to_agent hand-over continues the turn of the request it
+		// hands over, so it stays in the prompt as context rather than
+		// starting the turn and slicing that request out. As in adk-python's
+		// _is_direct_transfer.
+		if isDirectTransfer(event) {
+			if handover < 0 {
+				handover = i
+			}
+			continue
+		}
+		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
+	}
+	// With no earlier turn start, the turn starts at the latest hand-over, the
+	// event it started at before hand-overs were skipped. Falling back to the
+	// whole session instead would show the agent its own earlier turns.
+	// adk-python returns [] here.
+	if handover >= 0 {
+		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[handover:], events, isSingleTurn, userContent)
 	}
 	// NOTE: in Python, it returns [] if there is no event authored by a user or another agent,
 	// but that may be a bug.
 	return buildContentsDefault(agentName, branch, isolationScope, events, isSingleTurn, userContent)
 }
 
+// isEmptyEvent reports whether ev gives the model nothing to read: no content
+// with a role and parts, no transcription and no usable compaction summary.
+func isEmptyEvent(ev *session.Event) bool {
+	content := utils.Content(ev)
+	return (content == nil || content.Role == "" || len(content.Parts) == 0) &&
+		ev.LLMResponse.InputTranscription == nil && ev.LLMResponse.OutputTranscription == nil &&
+		!compactioninternal.HasUsableSummary(ev)
+}
+
 // isSubmittedToolResult reports whether ev is a tool result the caller posted
 // back as a user-authored function response.
 func isSubmittedToolResult(ev *session.Event) bool {
 	return ev.Author == "user" && len(utils.FunctionResponses(utils.Content(ev))) > 0
+}
+
+// isDirectTransfer reports whether ev is a transfer_to_agent call or the
+// response that carries out the transfer.
+func isDirectTransfer(ev *session.Event) bool {
+	if ev.Actions.TransferToAgent != "" {
+		return true
+	}
+	return slices.ContainsFunc(utils.FunctionCalls(utils.Content(ev)), func(call *genai.FunctionCall) bool {
+		return call.Name == transferAgentName
+	})
 }
 
 func isOtherAgentReply(currentAgentName string, ev *session.Event) bool {
@@ -896,8 +932,8 @@ func answersOtherAgentCall(currentAgentName string, ev *session.Event, callAutho
 // This is to provide another agent's output as context to the current agent,
 // so that the current agent can continue to respond, such as summarizing
 // the previous agent's reply, etc.
-// Thought parts and standalone metadata are omitted. A non-empty event with no
-// remaining payload returns nil.
+// Thought parts, nil parts and standalone metadata are omitted. A non-empty
+// event with no remaining payload returns nil.
 func ConvertForeignEvent(ev *session.Event) *session.Event {
 	content := utils.Content(ev)
 	if content == nil || len(content.Parts) == 0 {
@@ -909,6 +945,9 @@ func ConvertForeignEvent(ev *session.Event) *session.Event {
 		Parts: []*genai.Part{{Text: "For context:"}},
 	}
 	for _, p := range content.Parts {
+		if p == nil {
+			continue
+		}
 		// Never replay another agent's private reasoning into the current
 		// agent's context. Matches adk-python's _present_other_agent_message,
 		// which drops thought parts as the first step of its per-part loop.
@@ -984,6 +1023,12 @@ func shouldExcludeEvent(ev *session.Event) bool {
 		return false
 	}
 	for _, p := range c.Parts {
+		// adk-python rejects a null part when decoding a request or building
+		// Content, but here a nil part can already be in the session, for
+		// example from an SDK caller.
+		if p == nil {
+			continue
+		}
 		if p.FunctionCall != nil {
 			switch p.FunctionCall.Name {
 			case requestEUCFunctionCallName, toolconfirmation.FunctionCallName:
@@ -1100,4 +1145,101 @@ func cloneEvent(e *session.Event) *session.Event {
 	}
 
 	return newEvent
+}
+
+// copyContent returns the same copy as clone(c): pointers, slices (with the
+// same length and capacity) and maps are fresh, while values held in
+// interface-typed fields, such as the entries of FunctionCall.Args, stay
+// shared. It copies Content and Part field by field and byte slices in one
+// block, and leaves the less common nested types to clone.
+func copyContent(c *genai.Content) *genai.Content {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	if c.Parts != nil {
+		out.Parts = make([]*genai.Part, len(c.Parts), cap(c.Parts))
+		for i, p := range c.Parts {
+			out.Parts[i] = copyPart(p)
+		}
+	}
+	return &out
+}
+
+func copyPart(p *genai.Part) *genai.Part {
+	if p == nil {
+		return nil
+	}
+	// Assign every field, then replace each one that refers to memory.
+	// TestCopyPartCoversEveryField fails when genai.Part gains such a field
+	// that is not replaced here.
+	out := *p
+	out.ThoughtSignature = cloneSlice(p.ThoughtSignature)
+	if p.InlineData != nil {
+		blob := *p.InlineData
+		blob.Data = cloneSlice(blob.Data)
+		out.InlineData = &blob
+	}
+	if p.FileData != nil {
+		fd := *p.FileData
+		out.FileData = &fd
+	}
+	if p.FunctionCall != nil {
+		fc := *p.FunctionCall
+		fc.Args = maps.Clone(fc.Args)
+		fc.PartialArgs = clone(fc.PartialArgs)
+		fc.WillContinue = clone(fc.WillContinue)
+		out.FunctionCall = &fc
+	}
+	if p.FunctionResponse != nil {
+		fr := *p.FunctionResponse
+		fr.Response = maps.Clone(fr.Response)
+		fr.Parts = clone(fr.Parts)
+		fr.WillContinue = clone(fr.WillContinue)
+		out.FunctionResponse = &fr
+	}
+	out.MediaResolution = clone(p.MediaResolution)
+	out.CodeExecutionResult = clone(p.CodeExecutionResult)
+	out.ExecutableCode = clone(p.ExecutableCode)
+	out.VideoMetadata = clone(p.VideoMetadata)
+	out.ToolCall = clone(p.ToolCall)
+	out.ToolResponse = clone(p.ToolResponse)
+	out.PartMetadata = maps.Clone(p.PartMetadata)
+	out.AudioTranscription = clone(p.AudioTranscription)
+	out.SpeechMetadata = clone(p.SpeechMetadata)
+	return &out
+}
+
+// cloneSlice copies s into a new slice of the same length and capacity, and
+// keeps nil and empty apart.
+func cloneSlice[S ~[]E, E any](s S) S {
+	if s == nil {
+		return nil
+	}
+	out := make(S, len(s), cap(s))
+	copy(out, s)
+	return out
+}
+
+// isZeroPart reports whether reflect.ValueOf(*p).IsZero() would, without
+// reflection. TestIsZeroPartCoversEveryField fails when genai.Part gains a
+// field this list does not name.
+func isZeroPart(p *genai.Part) bool {
+	return p.Text == "" &&
+		!p.Thought &&
+		p.ThoughtSignature == nil &&
+		p.InlineData == nil &&
+		p.FileData == nil &&
+		p.FunctionCall == nil &&
+		p.FunctionResponse == nil &&
+		p.ToolCall == nil &&
+		p.ToolResponse == nil &&
+		p.ExecutableCode == nil &&
+		p.CodeExecutionResult == nil &&
+		p.VideoMetadata == nil &&
+		p.MediaResolution == nil &&
+		p.AudioTranscription == nil &&
+		p.SpeechMetadata == nil &&
+		p.MediaProcessing == "" &&
+		p.PartMetadata == nil
 }
