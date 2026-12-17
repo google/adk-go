@@ -99,7 +99,7 @@ func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partC
 		return messageToEvent(ctx, v, partConverter)
 
 	case *a2a.TaskArtifactUpdateEvent:
-		if len(v.Artifact.Parts) == 0 {
+		if v.Artifact == nil || len(v.Artifact.Parts) == 0 {
 			return nil, nil
 		}
 		if IsPartial(v.Metadata) && v.LastChunk {
@@ -226,7 +226,7 @@ func artifactUpdateEventToEvent(ctx agent.InvocationContext, update *a2a.TaskArt
 	if ctx == nil {
 		return nil, fmt.Errorf("InvocationContext not provided")
 	}
-	if update == nil {
+	if update == nil || update.Artifact == nil {
 		return nil, nil
 	}
 
@@ -249,6 +249,9 @@ func taskToEvent(ctx agent.InvocationContext, task *a2a.Task, partConverter A2AP
 	var parts []*genai.Part
 	var longRunningToolIDs []string
 	for _, artifact := range task.Artifacts {
+		if artifact == nil {
+			continue
+		}
 		allParts, err := convertParts(ctx, task, artifact.Parts, partConverter)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert artifact parts: %w", err)

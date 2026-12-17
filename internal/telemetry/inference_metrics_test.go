@@ -74,6 +74,9 @@ var partFieldIsOutput = map[string]bool{
 	"CodeExecutionResult": false, // not among the output kinds a chunk counts
 	"AudioTranscription":  false, // describes audio carried in InlineData
 	"VideoMetadata":       false, // qualifies media in another field
+	"DocumentMetadata":    false, // qualifies media in another field
+	"SpreadsheetMetadata": false, // qualifies media in another field
+	"AudioMetadata":       false, // qualifies media in another field
 	"MediaResolution":     false, // qualifies media in another field
 	"MediaProcessing":     false, // qualifies media in another field
 	"SpeechMetadata":      false, // qualifies Text
