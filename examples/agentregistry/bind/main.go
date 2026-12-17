@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -41,13 +42,18 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
 	// Output here is a transcript, not a log: the timestamp prefix is noise.
 	log.SetFlags(0)
+	// run owns the toolset; log.Fatal inside it would skip the deferred close.
+	if err := run(context.Background()); err != nil {
+		log.Fatal(err)
+	}
+}
 
+func run(ctx context.Context) error {
 	project := os.Getenv("GOOGLE_CLOUD_PROJECT")
 	if project == "" {
-		log.Fatal("GOOGLE_CLOUD_PROJECT must be set")
+		return errors.New("GOOGLE_CLOUD_PROJECT must be set")
 	}
 	location := cmp.Or(os.Getenv("GOOGLE_CLOUD_LOCATION"), "global")
 	// Enabling the Cloud Logging API auto-registers a server declaring this tool,
@@ -60,24 +66,28 @@ func main() {
 		Location:  location,
 	})
 	if err != nil {
-		log.Fatalf("Failed to create the registry client: %v", err)
+		return fmt.Errorf("failed to create the registry client: %w", err)
 	}
 
 	server, err := pickProvider(ctx, client, want)
 	if err != nil {
 		// Name the location: GOOGLE_CLOUD_LOCATION also steers the catalog, so a
 		// region meant for the model reads as "nobody provides it".
-		log.Fatalf("Failed to find a provider for %q in projects/%s/locations/%s: %s", want, project, location, explain(err))
+		return fmt.Errorf("failed to find a provider for %q in projects/%s/locations/%s: %s", want, project, location, explain(err))
 	}
 	log.Printf("Tool %q is provided by %q (%s)", want, cmp.Or(server.DisplayName, server.Name), server.Name)
 
-	// Requests to *.googleapis.com endpoints reuse the registry's credentials;
-	// anything else gets http.DefaultClient, so pass WithMCPHTTPClient or
-	// WithMCPHeaders when it needs credentials. This resolves the endpoint only:
-	// the MCP session opens on the first model turn.
+	// Requests to https://*.googleapis.com endpoints reuse the registry's
+	// credentials; anything else gets http.DefaultClient, so pass
+	// WithMCPHTTPClient or WithMCPHeaders when it needs credentials. This
+	// resolves the endpoint only: the MCP session opens on the first model turn.
 	toolset, err := client.MCPToolset(ctx, server.Name)
 	if err != nil {
-		log.Fatalf("Failed to build a toolset for MCP server %q: %s", server.Name, explain(err))
+		return fmt.Errorf("failed to build a toolset for MCP server %q: %s", server.Name, explain(err))
+	}
+	// The toolset holds the MCP session once it opens; close it on the way out.
+	if c, ok := toolset.(io.Closer); ok {
+		defer func() { _ = c.Close() }()
 	}
 
 	// The empty config resolves the backend from the environment: a Gemini API
@@ -86,7 +96,7 @@ func main() {
 	// "-latest" aliases.
 	m, err := gemini.NewModel(ctx, "gemini-3.5-flash", &genai.ClientConfig{})
 	if err != nil {
-		log.Fatalf("Failed to create the model: %v", err)
+		return fmt.Errorf("failed to create the model: %w", err)
 	}
 
 	root, err := llmagent.New(llmagent.Config{
@@ -98,7 +108,7 @@ func main() {
 		Toolsets: []tool.Toolset{toolset},
 	})
 	if err != nil {
-		log.Fatalf("Failed to create the agent: %v", err)
+		return fmt.Errorf("failed to create the agent: %w", err)
 	}
 
 	config := &launcher.Config{
@@ -106,8 +116,9 @@ func main() {
 	}
 	l := full.NewLauncher()
 	if err := l.Execute(ctx, config, os.Args[1:]); err != nil {
-		log.Fatalf("Run failed: %v\n\n%s", err, l.CommandLineSyntax())
+		return fmt.Errorf("run failed: %w\n\n%s", err, l.CommandLineSyntax())
 	}
+	return nil
 }
 
 // explain renders a registry failure as something a human can act on. The
