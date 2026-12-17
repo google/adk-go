@@ -51,12 +51,31 @@ var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "opt
 // validated: like adk-python, the toolset accepts specs with mistakes in
 // parts it does not use, such as the invalid schema types [sanitizeType]
 // drops.
+//
+// A document whose "openapi" version kin-openapi does not know as 3.0, 3.1 or
+// 3.2 is an error, where adk-python reads any document as OpenAPI 3. A
+// Swagger 2.0 spec read that way has its parameter types, host and body
+// parameters dropped without a word, leaving tools with untyped arguments and
+// no server; a document with no version, such as one that is not a spec at
+// all, would give a toolset with no tools.
 func loadSpec(data []byte) (*openapi3.T, error) {
 	loader := openapi3.NewLoader()
 	loader.IncludeOrigin = true
 	loader.IsExternalRefsAllowed = false
-	return loader.LoadFromData(data)
+	doc, err := loader.LoadFromData(data)
+	if err != nil {
+		return nil, err
+	}
+	if !doc.IsOpenAPI30() && !doc.IsOpenAPI31OrLater() {
+		return nil, fmt.Errorf("%w: openapi version %q", errUnsupportedVersion, doc.OpenAPI)
+	}
+	return doc, nil
 }
+
+// errUnsupportedVersion is the error for a document whose "openapi" version
+// is not one kin-openapi reads: 3.0.x up to 3.0.4, 3.1.x up to 3.1.2, or
+// 3.2.x up to 3.2.1.
+var errUnsupportedVersion = errors.New("not a supported OpenAPI 3 document")
 
 // parseSpec turns an OpenAPI document into its operations. It is
 // adk-python's OpenApiSpecParser.parse: each method of each path is parsed,

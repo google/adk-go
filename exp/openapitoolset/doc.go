@@ -53,6 +53,11 @@
 //     reference that points at nothing is an error, where adk-python leaves it
 //     in place. A schema that refers back to one it is nested in is cut at the
 //     repeat and becomes the empty schema.
+//   - A document whose "openapi" version kin-openapi does not know as 3.0,
+//     3.1 or 3.2 is an error: a Swagger 2.0 spec, a document without a
+//     version, or a newer release kin-openapi does not list yet. adk-python
+//     reads any document as OpenAPI 3, which drops a Swagger spec's parameter
+//     types, host and body parameters.
 //   - Inlining the references of one operation may produce at most a fixed
 //     number of schema nodes, so a small spec whose schemas each refer to the
 //     next several times cannot exhaust memory; a spec over the cap is an

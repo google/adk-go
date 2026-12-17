@@ -16,6 +16,8 @@ package openapitoolset
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -89,6 +91,68 @@ func TestNewRejectsBothSpecAndMap(t *testing.T) {
 func TestNewRejectsNoSpec(t *testing.T) {
 	if _, err := New(Config{HTTPClient: http.DefaultClient}); err == nil {
 		t.Fatal("New succeeded, want error when neither Spec nor SpecMap is set")
+	}
+}
+
+func TestNewRejectsSwagger(t *testing.T) {
+	// A Swagger document has no "openapi" version, so the version check
+	// refuses it.
+	petstore, err := os.ReadFile("testdata/swagger2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := map[string]string{
+		"petstore json":    string(petstore),
+		"yaml":             "swagger: \"2.0\"\ninfo: {title: t, version: \"1\"}\nhost: api.example.com\npaths:\n  /pets:\n    get:\n      parameters: [{name: limit, in: query, type: integer}]\n      responses: {\"200\": {description: ok}}\n",
+		"unquoted version": "swagger: 2.0\ninfo: {title: t, version: \"1\"}\npaths: {}\n",
+		"no paths":         `{"swagger": "2.0", "info": {"title": "t", "version": "1"}}`,
+	}
+	for name, spec := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(Config{Spec: []byte(spec), HTTPClient: http.DefaultClient})
+			if !errors.Is(err, errUnsupportedVersion) {
+				t.Fatalf("New error = %v, want errUnsupportedVersion", err)
+			}
+		})
+	}
+	t.Run("spec map", func(t *testing.T) {
+		var m map[string]any
+		if err := json.Unmarshal(petstore, &m); err != nil {
+			t.Fatal(err)
+		}
+		_, err := New(Config{SpecMap: m, HTTPClient: http.DefaultClient})
+		if !errors.Is(err, errUnsupportedVersion) {
+			t.Fatalf("New error = %v, want errUnsupportedVersion", err)
+		}
+	})
+}
+
+func TestNewOpenAPIVersion(t *testing.T) {
+	spec := func(version string) string {
+		v := ""
+		if version != "" {
+			v = fmt.Sprintf(`"openapi": %q, `, version)
+		}
+		return `{` + v + `"info": {"title": "t", "version": "1"}, "paths": {"/x": {"get": {"operationId": "x", "responses": {"200": {"description": "ok"}}}}}}`
+	}
+	for _, version := range []string{"3.0.0", "3.0.4", "3.1.0", "3.1.2", "3.2.0"} {
+		if _, err := New(Config{Spec: []byte(spec(version)), HTTPClient: http.DefaultClient}); err != nil {
+			t.Errorf("openapi %q: New error = %v, want nil", version, err)
+		}
+	}
+	rejected := map[string]string{
+		"no version":   spec(""),
+		"not a spec":   "foo: bar\n",
+		"empty object": "{}",
+		"version 4":    spec("4.0.0"),
+		"version 2.0":  spec("2.0"),
+		"unknown 3.x":  spec("3.9.0"),
+	}
+	for name, s := range rejected {
+		_, err := New(Config{Spec: []byte(s), HTTPClient: http.DefaultClient})
+		if !errors.Is(err, errUnsupportedVersion) {
+			t.Errorf("%s: New error = %v, want errUnsupportedVersion", name, err)
+		}
 	}
 }
 
