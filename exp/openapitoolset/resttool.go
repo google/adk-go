@@ -206,10 +206,18 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 // declaration. A 2xx JSON object is returned as is; any other 2xx JSON value is
 // wrapped as {"result": value}; a non-JSON 2xx body is returned as {"text":
 // body}, and an empty one as {"text": body, "message": ...}. JSON numbers are
-// [json.Number] values, so that an integer above 2^53 is not rounded; call
-// its Int64 or Float64 method to use one in Go. An HTTP error status, a request that cannot be built, a transport
-// error, or a timeout is reported as {"error": ...} rather than a Go error, so
-// the model can read and react to it. Redirects are followed as the
+// [json.Number] values, so that an integer above 2^53 is not rounded; call its
+// Int64 or Float64 method to use one in Go.
+//
+// These are reported as {"error": ...} rather than a Go error, so the model
+// can read and react to them: an HTTP error status, a transport error, a
+// timeout, and arguments the request cannot be built from, such as a missing
+// or empty path parameter, a path parameter with a "." or ".." segment, or a
+// text body its declared charset cannot encode. A request that the tool's
+// endpoint or operation does not allow to be built is a Go error, as
+// adk-python raises it (rest_api_tool.py, call): an empty method, a path
+// placeholder no parameter fills, a base URL that does not parse, or a form or
+// multipart body whose schema is not an object. Redirects are followed as the
 // configured client's CheckRedirect decides.
 //
 // The tool does not authenticate the request; the operation's security
