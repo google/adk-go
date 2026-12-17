@@ -85,6 +85,18 @@ type toolsetAuthStep struct {
 	err             error
 }
 
+// pendingNames returns the names of authenticated toolsets awaiting credentials.
+func (s *toolsetAuthStep) pendingNames() []string {
+	if s == nil || len(s.pending) == 0 {
+		return nil
+	}
+	names := make([]string, len(s.pending))
+	for i, p := range s.pending {
+		names[i] = strings.TrimPrefix(p.functionCallID, toolsetAuthIDPrefix)
+	}
+	return names
+}
+
 // takeToolsetAuthStateDelta returns and clears durable session-state writes
 // recorded while resolving toolset credentials in the step.
 func (f *Flow) takeToolsetAuthStateDelta() map[string]any {
@@ -168,16 +180,23 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 		if cfg == nil {
 			continue
 		}
+		if step.err != nil {
+			if step.pendingToolsets == nil {
+				step.pendingToolsets = map[int]bool{}
+			}
+			step.pendingToolsets[tsIdx] = true
+			continue
+		}
 		cred, resolvedCfg, err := ResolveCredential(cctx, cfg)
 		if err != nil {
 			step.err = fmt.Errorf("toolset %q: %w", ts.Name(), err)
-			return step
+			continue
 		}
 		if cred != nil {
 			key, err := cfg.Key()
 			if err != nil {
 				step.err = fmt.Errorf("toolset %q: credential key: %w", ts.Name(), err)
-				return step
+				continue
 			}
 			resolved.Set(key, cred)
 			continue
