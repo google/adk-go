@@ -315,6 +315,9 @@ func readBody(resp *http.Response, maxBytes int64) ([]byte, error) {
 	return body, nil
 }
 
+// utf8BOM is the UTF-8 encoding of the byte order mark U+FEFF.
+var utf8BOM = []byte("\xef\xbb\xbf")
+
 // mapResponse turns an HTTP response into the tool's result.
 func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -340,7 +343,13 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	// Numbers are kept as json.Number, so an integer above 2^53, such as a
 	// 64-bit ID, reaches the model exact rather than rounded through float64,
 	// as Python's int keeps it in adk-python.
-	dec := json.NewDecoder(bytes.NewReader(body))
+	//
+	// A leading UTF-8 byte order mark is skipped: encoding/json rejects it,
+	// while Python's json.loads, which adk-python's httpx response.json()
+	// hands the raw bytes to, skips it, and RFC 8259 section 8.1 lets a parser
+	// ignore one. A body that is not JSON keeps its mark in "text", as httpx's
+	// response.text does.
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(body, utf8BOM)))
 	dec.UseNumber()
 	var decoded any
 	// return the whole body if decode returns an error or there is more after decode (junk after json)

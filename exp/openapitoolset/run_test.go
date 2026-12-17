@@ -179,6 +179,8 @@ func TestRunResponseCharset(t *testing.T) {
 		{"utf-8 text", "text/plain", []byte("José"), "José"},
 		{"declared latin-1", "text/plain; charset=ISO-8859-1", []byte("Jos\xe9"), "José"},
 		{"unknown charset", "text/plain; charset=bogus", []byte("José"), "José"},
+		// A byte order mark before JSON is skipped, as Python's json.loads does.
+		{"utf-8 bom json", "application/json", []byte("\xef\xbb\xbf{\"name\": \"José\"}"), "José"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,6 +197,17 @@ func TestRunResponseCharset(t *testing.T) {
 				t.Errorf("result = %v, want %q", res, tc.want)
 			}
 		})
+	}
+}
+
+func TestRunBOMTextKeepsMark(t *testing.T) {
+	// Only the JSON decoding skips the mark; text is returned as received.
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("\xef\xbb\xbfhello"))
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	if diff := cmp.Diff(map[string]any{"text": "\ufeffhello"}, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
 	}
 }
 
