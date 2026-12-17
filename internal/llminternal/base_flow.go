@@ -909,7 +909,7 @@ var errToolCallPanicked = errors.New("tool call panicked")
 
 func (f *Flow) executeFunctionCall(
 	toolCallCtx agent.InvocationContext,
-	span trace.Span,
+	span *telemetry.ExecuteToolSpan,
 	toolsDict map[string]tool.Tool,
 	toolNames []string,
 	fnCall *genai.FunctionCall,

@@ -1091,7 +1091,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			if spanErr == nil {
 				spanErr = telemetry.ErrWorkflowPanicked
 			}
-			telemetry.RecordError(span, spanErr)
+			span.RecordError(spanErr)
 			span.End()
 		}
 	}()
