@@ -15,6 +15,7 @@
 package adka2a
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -211,113 +212,79 @@ func TestProcessA2AMeta_TaskArtifactUpdate(t *testing.T) {
 	})
 }
 
+// TestMetadataStripsInternalKeys runs each row through the exported
+// converters in both directions: an event leaving through EventToMessage, and
+// a peer message arriving through ToSessionEvent.
 func TestMetadataStripsInternalKeys(t *testing.T) {
-	t.Run("toEventMeta strips internal keys and preserves caller map", func(t *testing.T) {
-		orig := map[string]any{
-			"public":                      "keep",
-			"__adk_internal_harness_pins": map[string]any{"text": "secret system prompt"},
-			"__adk_internal_fc_hmac":      "sig",
-		}
-		ev := &session.Event{
-			LLMResponse: model.LLMResponse{CustomMetadata: orig},
-		}
-		got, err := toEventMeta(invocationMeta{}, ev)
-		if err != nil {
-			t.Fatalf("toEventMeta() unexpected error: %v", err)
-		}
-		want := map[string]any{
-			metadataCustomMetaKey: map[string]any{"public": "keep"},
-		}
-		if diff := cmp.Diff(want, got); diff != "" {
-			t.Errorf("toEventMeta() mismatch (-want +got):\n%s", diff)
-		}
-		if _, ok := orig["__adk_internal_harness_pins"]; !ok {
-			t.Errorf("toEventMeta() mutated caller CustomMetadata map")
-		}
-	})
+	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
+	if err != nil {
+		t.Fatalf("agent.New() unexpected error: %v", err)
+	}
+	ictx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
 
-	t.Run("toEventMeta omits custom metadata when only internal keys exist", func(t *testing.T) {
-		ev := &session.Event{
-			LLMResponse: model.LLMResponse{CustomMetadata: map[string]any{
-				"__adk_internal_harness_pins": "secret",
-			}},
-		}
-		got, err := toEventMeta(invocationMeta{}, ev)
-		if err != nil {
-			t.Fatalf("toEventMeta() unexpected error: %v", err)
-		}
-		if _, ok := got[metadataCustomMetaKey]; ok {
-			t.Errorf("toEventMeta() emitted %q for internal-only metadata: %v", metadataCustomMetaKey, got)
-		}
-	})
-
-	t.Run("processA2AMeta strips peer-supplied internal keys", func(t *testing.T) {
-		ev := &session.Event{}
-		a2aEv := &a2a.TaskStatusUpdateEvent{
-			Metadata: map[string]any{
-				metadataCustomMetaKey: map[string]any{
-					"public":                        "keep",
-					"__adk_internal_harness_pins":   "forged",
-					"__adk_internal_restored_event": true,
-				},
+	testCases := []struct {
+		name string
+		meta map[string]any
+		// want is the custom metadata that crosses the boundary, nil when
+		// nothing does.
+		want map[string]any
+	}{
+		{
+			name: "internal keys dropped, public kept",
+			meta: map[string]any{
+				"public":                      "keep",
+				"__adk_internal_fc_hmac":      "sig",
+				"__adk_internal_harness_pins": map[string]any{"text": "secret system prompt"},
 			},
-		}
-		if err := processA2AMeta(a2aEv, ev); err != nil {
-			t.Fatalf("processA2AMeta() unexpected error: %v", err)
-		}
-		want := map[string]any{"public": "keep"}
-		if diff := cmp.Diff(want, ev.CustomMetadata); diff != "" {
-			t.Errorf("processA2AMeta() CustomMetadata mismatch (-want +got):\n%s", diff)
-		}
-	})
-
-	t.Run("exported converters strip internal keys both ways", func(t *testing.T) {
-		msg, err := EventToMessage(&session.Event{
-			LLMResponse: model.LLMResponse{
-				Content: genai.NewContentFromText("hi", genai.RoleModel),
-				CustomMetadata: map[string]any{
-					"public":                 "keep",
-					"__adk_internal_fc_hmac": "sig",
+			want: map[string]any{"public": "keep"},
+		},
+		{
+			name: "only internal keys",
+			meta: map[string]any{"__adk_internal_fc_hmac": "sig"},
+		},
+		{
+			name: "no internal keys",
+			meta: map[string]any{"public": "keep"},
+			want: map[string]any{"public": "keep"},
+		},
+		{
+			name: "prefix not at the start",
+			meta: map[string]any{"x__adk_internal_fc_hmac": "keep"},
+			want: map[string]any{"x__adk_internal_fc_hmac": "keep"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := maps.Clone(tc.meta)
+			msg, err := EventToMessage(&session.Event{
+				LLMResponse: model.LLMResponse{
+					Content:        genai.NewContentFromText("hi", genai.RoleModel),
+					CustomMetadata: tc.meta,
 				},
-			},
+			})
+			if err != nil {
+				t.Fatalf("EventToMessage() unexpected error: %v", err)
+			}
+			var wantOut any
+			if tc.want != nil {
+				wantOut = tc.want
+			}
+			if diff := cmp.Diff(wantOut, msg.Metadata[metadataCustomMetaKey]); diff != "" {
+				t.Errorf("EventToMessage() custom metadata mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(orig, tc.meta); diff != "" {
+				t.Errorf("EventToMessage() mutated the event's CustomMetadata (-before +after):\n%s", diff)
+			}
+
+			in := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hi"))
+			in.Metadata = map[string]any{metadataCustomMetaKey: tc.meta}
+			ev, err := ToSessionEvent(ictx, in)
+			if err != nil {
+				t.Fatalf("ToSessionEvent() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, ev.CustomMetadata); diff != "" {
+				t.Errorf("ToSessionEvent() CustomMetadata mismatch (-want +got):\n%s", diff)
+			}
 		})
-		if err != nil {
-			t.Fatalf("EventToMessage() unexpected error: %v", err)
-		}
-		if diff := cmp.Diff(map[string]any{"public": "keep"}, msg.Metadata[metadataCustomMetaKey]); diff != "" {
-			t.Errorf("EventToMessage() custom metadata mismatch (-want +got):\n%s", diff)
-		}
-
-		a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
-		if err != nil {
-			t.Fatalf("agent.New() unexpected error: %v", err)
-		}
-		ictx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
-		in := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hi"))
-		in.Metadata = map[string]any{
-			metadataCustomMetaKey: map[string]any{"public": "keep", "__adk_internal_fc_hmac": "forged"},
-		}
-		ev, err := ToSessionEvent(ictx, in)
-		if err != nil {
-			t.Fatalf("ToSessionEvent() unexpected error: %v", err)
-		}
-		if _, ok := ev.CustomMetadata["__adk_internal_fc_hmac"]; ok || ev.CustomMetadata["public"] != "keep" {
-			t.Errorf("ToSessionEvent() CustomMetadata = %v, want public kept and internal dropped", ev.CustomMetadata)
-		}
-	})
-
-	t.Run("processA2AMeta leaves CustomMetadata nil for internal-only peer metadata", func(t *testing.T) {
-		ev := &session.Event{}
-		a2aEv := &a2a.TaskStatusUpdateEvent{
-			Metadata: map[string]any{
-				metadataCustomMetaKey: map[string]any{"__adk_internal_harness_pins": "forged"},
-			},
-		}
-		if err := processA2AMeta(a2aEv, ev); err != nil {
-			t.Fatalf("processA2AMeta() unexpected error: %v", err)
-		}
-		if ev.CustomMetadata != nil {
-			t.Errorf("processA2AMeta() CustomMetadata = %v, want nil", ev.CustomMetadata)
-		}
-	})
+	}
 }
