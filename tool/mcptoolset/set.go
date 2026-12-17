@@ -23,6 +23,8 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -344,6 +346,72 @@ func redactRedirectTarget(err error) error {
 	return replaceLeaf(err, urlErr, refused)
 }
 
+// redactError removes what err can carry of a URL's query string or fragment,
+// where servers and SSO bounces put codes and tokens: a refused redirect's
+// Location, the URL of a request refused with a 401 or 403, and the URL of any
+// other *url.Error. Since go-sdk v1.9.0 the SDK refuses a redirect out of the
+// request's origin itself when the HTTP client sets no CheckRedirect. It
+// returns that refusal as a plain error, which net/http wraps in a *url.Error
+// carrying the Location, and on the standalone stream it formats that error
+// into the text of another.
+func redactError(err error) error {
+	err = stripStatusURL(redactRedirectTarget(err))
+	// Each round removes at least one '?' or '#' from the chain's URLs, so
+	// the loop ends.
+	for {
+		old, redacted := findURLQuery(err)
+		if old == nil {
+			return err
+		}
+		err = replaceLeaf(err, old, redacted)
+	}
+}
+
+// quotedURLQuery matches a URL with a query or a fragment, absolute or
+// starting with a slash, quoted as *url.Error prints it, capturing the part
+// before the query or fragment.
+var quotedURLQuery = regexp.MustCompile(`"((?:[a-zA-Z][a-zA-Z0-9+.-]*:|/)(?:[^"?#\\]|\\.)*)[?#](?:[^"\\]|\\.)*"`)
+
+// plainError is the type of an error made by errors.New, or by fmt.Errorf
+// without %w.
+var plainError = reflect.TypeOf(errors.New(""))
+
+// findURLQuery returns the first error in err's chain that carries a URL with
+// a query string or fragment, and its redacted replacement. That is either a
+// *url.Error, or a plain error whose text quotes such a URL because an error
+// carrying it was formatted with %v. Errors of other types are left alone, so
+// callers can still reach them with errors.As.
+func findURLQuery(err error) (old, redacted error) {
+	if urlErr, ok := err.(*url.Error); ok {
+		if i := strings.IndexAny(urlErr.URL, "?#"); i >= 0 {
+			return urlErr, &url.Error{Op: urlErr.Op, URL: urlErr.URL[:i], Err: urlErr.Err}
+		}
+	}
+	if reflect.TypeOf(err) == plainError && quotedURLQuery.MatchString(err.Error()) {
+		return err, errors.New(quotedURLQuery.ReplaceAllString(err.Error(), `"$1"`))
+	}
+	for _, e := range unwrapAll(err) {
+		if old, redacted := findURLQuery(e); old != nil {
+			return old, redacted
+		}
+	}
+	return nil, nil
+}
+
+// unwrapAll returns the errors err wraps directly, following both forms of
+// Unwrap.
+func unwrapAll(err error) []error {
+	switch u := err.(type) {
+	case interface{ Unwrap() []error }:
+		return u.Unwrap()
+	case interface{ Unwrap() error }:
+		if e := u.Unwrap(); e != nil {
+			return []error{e}
+		}
+	}
+	return nil
+}
+
 // replaceLeaf returns err with the wrapped error old replaced by new, keeping
 // the message of every layer above it and every other error those layers
 // wrap. It follows fmt.Errorf's %w chains, including one wrapping two errors,
@@ -352,15 +420,7 @@ func replaceLeaf(err, old, new error) error {
 	if err == old {
 		return new
 	}
-	var inner []error
-	switch u := err.(type) {
-	case interface{ Unwrap() []error }:
-		inner = u.Unwrap()
-	case interface{ Unwrap() error }:
-		if e := u.Unwrap(); e != nil {
-			inner = []error{e}
-		}
-	}
+	inner := unwrapAll(err)
 	msg := err.Error()
 	for i, e := range inner {
 		replaced := replaceLeaf(e, old, new)

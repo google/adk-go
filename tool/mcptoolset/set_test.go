@@ -1523,12 +1523,12 @@ func TestAuthRedirectPolicy(t *testing.T) {
 			wantErr:  "refusing redirect",
 		},
 		{
-			// Without Auth nothing is installed: net/http follows the hop
-			// and strips nothing, because nothing set Authorization.
-			name:          "cross host without Auth",
-			crossHost:     true,
-			noAuth:        true,
-			wantTargetHit: true,
+			// Without Auth the toolset installs no policy, and go-sdk's own
+			// refuses a hop out of the request's origin.
+			name:      "cross host without Auth",
+			crossHost: true,
+			noAuth:    true,
+			wantErr:   "redirect not followed",
 		},
 	}
 	for _, tc := range tests {
@@ -1722,14 +1722,103 @@ func TestAuthRedirectStandaloneStream(t *testing.T) {
 	}
 }
 
+// TestRedirectWithoutAuth covers go-sdk's own redirect policy, which applies
+// when there is no Auth and the HTTP client sets no CheckRedirect. A hop out
+// of the request's origin is refused on every request the SDK sends, and the
+// error must not carry the Location's query string, including where the SDK
+// formats the refusal into the text of another error.
+func TestRedirectWithoutAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// redirect reports whether the endpoint redirects r.
+		redirect  func(r *http.Request) bool
+		transport func(endpoint string) mcp.Transport
+	}{
+		{
+			name:     "streamable requests",
+			redirect: func(*http.Request) bool { return true },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.StreamableClientTransport{Endpoint: endpoint}
+			},
+		},
+		{
+			// The SDK retries the standalone stream's GET, then fails the
+			// session with the refusal formatted into its error's text.
+			name:     "streamable standalone stream",
+			redirect: func(r *http.Request) bool { return r.Method == http.MethodGet },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.StreamableClientTransport{Endpoint: endpoint, MaxRetries: 1}
+			},
+		},
+		{
+			name:     "SSE",
+			redirect: func(*http.Request) bool { return true },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.SSEClientTransport{Endpoint: endpoint}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var otherHits atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				otherHits.Add(1)
+			}))
+			defer other.Close()
+			mcpServer := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+			mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil)
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.redirect(r) {
+					// Shaped like an SSO bounce: the error must not echo it.
+					http.Redirect(w, r, other.URL+"/cb?code=SECRET-CODE&state=xyz", http.StatusTemporaryRedirect)
+					return
+				}
+				mcpHandler.ServeHTTP(w, r)
+			}))
+			defer endpoint.Close()
+
+			// httptest listens on 127.0.0.1; naming the endpoint localhost
+			// makes the hop to other leave the origin.
+			ts, err := mcptoolset.New(mcptoolset.Config{
+				Transport: tc.transport(strings.Replace(endpoint.URL, "127.0.0.1", "localhost", 1) + "/mcp"),
+			})
+			if err != nil {
+				t.Fatalf("mcptoolset.New() error = %v", err)
+			}
+			defer func() { _ = ts.(io.Closer).Close() }()
+			_, err = ts.Tools(icontext.NewReadonlyContext(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})))
+			if err == nil || !strings.Contains(err.Error(), "redirect not followed") {
+				t.Errorf("Tools() error = %v, want it to contain %q", err, "redirect not followed")
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
+				t.Errorf("Tools() error = %v, want it not to carry the Location's query string", err)
+			}
+			if n := otherHits.Load(); n != 0 {
+				t.Errorf("redirect target received %d requests, want none", n)
+			}
+		})
+	}
+}
+
 // TestAuthRedirectLocationStaysOut covers the exits from the toolset other
 // than a first call's error: Close, which sends a DELETE through the same
 // client, the log line a reconnect writes when the old session's Close
 // fails, a call on a session that is already up, and the error of a
 // reconnect that is itself redirected. A refused redirect on any of them
-// must not carry the server's Location.
+// must not carry the server's Location. Without Auth the refusal is go-sdk's
+// own.
 func TestAuthRedirectLocationStaysOut(t *testing.T) {
-	const token = "user-tok"
+	t.Run("Auth", func(t *testing.T) {
+		testRedirectLocationStaysOut(t, auth.StaticToken("user-tok"), "refusing redirect")
+	})
+	t.Run("no Auth", func(t *testing.T) {
+		testRedirectLocationStaysOut(t, nil, "redirect not followed")
+	})
+}
+
+// testRedirectLocationStaysOut runs TestAuthRedirectLocationStaysOut with
+// provider as Config.Auth, expecting refusal in the errors.
+func testRedirectLocationStaysOut(t *testing.T, provider auth.CredentialProvider, refusal string) {
 	var mu sync.Mutex
 	var otherHits int
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1780,7 +1869,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 	defer endpoint.Close()
 
 	t.Run("Close", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1788,7 +1877,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 			t.Fatalf("Tools() error = %v", err)
 		}
 		err = ts.(io.Closer).Close()
-		if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Errorf("Close() error = %v, want the refusal", err)
 		}
 		if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
@@ -1801,7 +1890,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		prev := log.Writer()
 		log.SetOutput(&logged)
 		defer log.SetOutput(prev)
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1821,7 +1910,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		}
 	})
 	t.Run("call on an established session", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1833,7 +1922,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		redirectPosts.Store(true)
 		defer redirectPosts.Store(false)
 		_, err = ts.Tools(icontext.NewReadonlyContext(inv))
-		if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Errorf("Tools() error = %v, want the refusal", err)
 		}
 		if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
@@ -1842,7 +1931,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 	})
 
 	t.Run("reconnect redirected to another host", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1858,7 +1947,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		}()
 		dropPosts.Store(true)
 		_, err = ts.Tools(icontext.NewReadonlyContext(inv))
-		for _, want := range []string{"reconnection also failed", "refusing redirect"} {
+		for _, want := range []string{"reconnection also failed", refusal} {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("Tools() error = %v, want it to contain %q", err, want)
 			}
