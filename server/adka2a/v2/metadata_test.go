@@ -15,12 +15,15 @@
 package adka2a
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -207,4 +210,81 @@ func TestProcessA2AMeta_TaskArtifactUpdate(t *testing.T) {
 			t.Fatalf("processA2AMeta() error = %v", err)
 		}
 	})
+}
+
+// TestMetadataStripsInternalKeys runs each row through the exported
+// converters in both directions: an event leaving through EventToMessage, and
+// a peer message arriving through ToSessionEvent.
+func TestMetadataStripsInternalKeys(t *testing.T) {
+	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
+	if err != nil {
+		t.Fatalf("agent.New() unexpected error: %v", err)
+	}
+	ictx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
+
+	testCases := []struct {
+		name string
+		meta map[string]any
+		// want is the custom metadata that crosses the boundary, nil when
+		// nothing does.
+		want map[string]any
+	}{
+		{
+			name: "internal keys dropped, public kept",
+			meta: map[string]any{
+				"public":                      "keep",
+				"__adk_internal_fc_hmac":      "sig",
+				"__adk_internal_harness_pins": map[string]any{"text": "secret system prompt"},
+			},
+			want: map[string]any{"public": "keep"},
+		},
+		{
+			name: "only internal keys",
+			meta: map[string]any{"__adk_internal_fc_hmac": "sig"},
+		},
+		{
+			name: "no internal keys",
+			meta: map[string]any{"public": "keep"},
+			want: map[string]any{"public": "keep"},
+		},
+		{
+			name: "prefix not at the start",
+			meta: map[string]any{"x__adk_internal_fc_hmac": "keep"},
+			want: map[string]any{"x__adk_internal_fc_hmac": "keep"},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := maps.Clone(tc.meta)
+			msg, err := EventToMessage(&session.Event{
+				LLMResponse: model.LLMResponse{
+					Content:        genai.NewContentFromText("hi", genai.RoleModel),
+					CustomMetadata: tc.meta,
+				},
+			})
+			if err != nil {
+				t.Fatalf("EventToMessage() unexpected error: %v", err)
+			}
+			var wantOut any
+			if tc.want != nil {
+				wantOut = tc.want
+			}
+			if diff := cmp.Diff(wantOut, msg.Metadata[metadataCustomMetaKey]); diff != "" {
+				t.Errorf("EventToMessage() custom metadata mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(orig, tc.meta); diff != "" {
+				t.Errorf("EventToMessage() mutated the event's CustomMetadata (-before +after):\n%s", diff)
+			}
+
+			in := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hi"))
+			in.Metadata = map[string]any{metadataCustomMetaKey: tc.meta}
+			ev, err := ToSessionEvent(ictx, in)
+			if err != nil {
+				t.Fatalf("ToSessionEvent() unexpected error: %v", err)
+			}
+			if diff := cmp.Diff(tc.want, ev.CustomMetadata); diff != "" {
+				t.Errorf("ToSessionEvent() CustomMetadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }
