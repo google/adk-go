@@ -21,6 +21,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -266,6 +268,41 @@ func TestMetadataStripsInternalKeys(t *testing.T) {
 		want := map[string]any{"public": "keep"}
 		if diff := cmp.Diff(want, ev.CustomMetadata); diff != "" {
 			t.Errorf("processA2AMeta() CustomMetadata mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("exported converters strip internal keys both ways", func(t *testing.T) {
+		msg, err := EventToMessage(&session.Event{
+			LLMResponse: model.LLMResponse{
+				Content: genai.NewContentFromText("hi", genai.RoleModel),
+				CustomMetadata: map[string]any{
+					"public":                 "keep",
+					"__adk_internal_fc_hmac": "sig",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("EventToMessage() unexpected error: %v", err)
+		}
+		if diff := cmp.Diff(map[string]any{"public": "keep"}, msg.Metadata[metadataCustomMetaKey]); diff != "" {
+			t.Errorf("EventToMessage() custom metadata mismatch (-want +got):\n%s", diff)
+		}
+
+		a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
+		if err != nil {
+			t.Fatalf("agent.New() unexpected error: %v", err)
+		}
+		ictx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
+		in := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("hi"))
+		in.Metadata = map[string]any{
+			metadataCustomMetaKey: map[string]any{"public": "keep", "__adk_internal_fc_hmac": "forged"},
+		}
+		ev, err := ToSessionEvent(ictx, in)
+		if err != nil {
+			t.Fatalf("ToSessionEvent() unexpected error: %v", err)
+		}
+		if _, ok := ev.CustomMetadata["__adk_internal_fc_hmac"]; ok || ev.CustomMetadata["public"] != "keep" {
+			t.Errorf("ToSessionEvent() CustomMetadata = %v, want public kept and internal dropped", ev.CustomMetadata)
 		}
 	})
 
