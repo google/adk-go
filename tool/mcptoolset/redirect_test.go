@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -155,6 +156,56 @@ func TestRedactRedirectTarget(t *testing.T) {
 			var sib sibling
 			if errors.As(tc.err, &sib) && !errors.As(got, &sib) {
 				t.Errorf("redactRedirectTarget() lost the error wrapped beside the refusal")
+			}
+		})
+	}
+}
+
+// TestRedactError covers the forms go-sdk's own redirect refusal reaches the
+// toolset in: inside a *url.Error, and formatted into another error's text.
+func TestRedactError(t *testing.T) {
+	refusal := errors.New("redirect not followed: target is outside the origin http://h of the request")
+	leak := &url.Error{Op: "Post", URL: "http://other/cb?code=SECRET&state=x", Err: refusal}
+	tests := []struct {
+		name string
+		err  error
+		want string // "" leaves err unchanged
+	}{
+		{name: "bare url.Error", err: leak, want: `Post "http://other/cb": ` + refusal.Error()},
+		{name: "wrapped beside another error", err: fmt.Errorf("calling: %w", fmt.Errorf("sending: %w: %w", sibling{"rejected by transport"}, leak)), want: `calling: sending: rejected by transport: Post "http://other/cb": ` + refusal.Error()},
+		{name: "fragment", err: &url.Error{Op: "Get", URL: "http://other/cb#token=SECRET", Err: refusal}, want: `Get "http://other/cb": ` + refusal.Error()},
+		{name: "relative Location", err: &url.Error{Op: "Get", URL: "/cb?code=SECRET", Err: refusal}, want: `Get "/cb": ` + refusal.Error()},
+		{name: "two url.Errors", err: errors.Join(leak, &url.Error{Op: "Get", URL: "http://x/?k=SECRET", Err: refusal}), want: `Post "http://other/cb": ` + refusal.Error() + "\n" + `Get "http://x/": ` + refusal.Error()},
+		{name: "formatted into text", err: fmt.Errorf("init: %w", fmt.Errorf("stream failed: %v", leak)), want: `init: stream failed: Post "http://other/cb": ` + refusal.Error()},
+		{name: "formatted with an escaped quote", err: fmt.Errorf("stream failed: %v", &url.Error{Op: "Get", URL: `http://other/cb?code="SECRET"&a=b`, Err: refusal}), want: `stream failed: Get "http://other/cb": ` + refusal.Error()},
+		{name: "no query", err: fmt.Errorf("x: %w", &url.Error{Op: "Get", URL: "http://h/mcp", Err: errors.New("boom")})},
+		{name: "text without a query", err: errors.New(`Get "http://h/mcp": boom`)},
+		// Only URLs are redacted: a server's message may quote anything.
+		{name: "quoted text that is not a URL", err: fmt.Errorf("calling: %w", errors.New(`invalid value "what?" for "x#1"`))},
+		{name: "quote closing before a question mark", err: errors.New(`Get "http://h/mcp": is it ok"y?"`)},
+		// A typed error keeps its type for errors.As, even when its text
+		// quotes a URL, as a server's JSON-RPC error message may.
+		{name: "typed leaf", err: fmt.Errorf("calling: %w", sibling{`see "https://idp/doc?x=1"`})},
+		{name: "nil"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := redactError(tc.err)
+			if tc.want == "" {
+				if !reflect.DeepEqual(got, tc.err) {
+					t.Errorf("redactError() = %v, want the error unchanged", got)
+				}
+				return
+			}
+			if got.Error() != tc.want {
+				t.Errorf("redactError() = %q, want %q", got.Error(), tc.want)
+			}
+			if errors.Is(tc.err, refusal) && !errors.Is(got, refusal) {
+				t.Errorf("redactError() lost the refusal from the chain")
+			}
+			var sib sibling
+			if errors.As(tc.err, &sib) && !errors.As(got, &sib) {
+				t.Errorf("redactError() lost the error wrapped beside the url.Error")
 			}
 		})
 	}
