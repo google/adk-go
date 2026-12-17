@@ -27,6 +27,7 @@ import (
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -238,7 +239,8 @@ func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLi
 // startInvokeWorkflowSpan starts an invoke_workflow span, marked nested inside another one.
 func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (context.Context, *InvocationSpan) {
 	fallbackStart := platform.Now(ctx)
-	nested := metrics.HasWorkflowScope(ctx)
+	parent := workflowscope.FromContext(ctx)
+	nested := parent != nil
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
 		genAIWorkflowName.String(name),
@@ -248,7 +250,8 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
-	spanCtx, scope := metrics.WithWorkflowScope(spanCtx, name)
+	scope := workflowscope.New(parent, name)
+	spanCtx = workflowscope.NewContext(spanCtx, scope)
 	spanCtx = metrics.ClearAgentScope(spanCtx)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},

@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 )
 
 func TestAgentScope(t *testing.T) {
@@ -217,13 +218,8 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "")
 		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
 
-		if HasWorkflowScope(t.Context()) {
-			t.Fatal("HasWorkflowScope(plain ctx) = true, want false")
-		}
-		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
-		if !HasWorkflowScope(wfCtx) {
-			t.Fatal("HasWorkflowScope(wfCtx) = false, want true")
-		}
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
 		aCtx, as := WithAgentScope(wfCtx)
 
 		CountInferenceCall(aCtx)
@@ -233,11 +229,11 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		if as.inferenceCalls.Load() != 1 || as.toolCalls.Load() != 1 {
 			t.Errorf("agent call counts = (%d, %d), want (1, 1)", as.inferenceCalls.Load(), as.toolCalls.Load())
 		}
-		if ws.inferenceCalls.Load() != 0 || ws.toolCalls.Load() != 0 {
+		if ws.InferenceCalls() != 0 || ws.ToolCalls() != 0 {
 			t.Errorf("workflow counts = (%d, %d), want (0, 0) when workflow disabled",
-				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+				ws.InferenceCalls(), ws.ToolCalls())
 		}
-		if _, reported := ws.tokens.Snapshot(); reported {
+		if _, reported := ws.Tokens(); reported {
 			t.Error("workflow tokens accumulated despite workflow/token_usage disabled")
 		}
 	})
@@ -246,7 +242,8 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "")
 		t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage")
 
-		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
 		aCtx, as := WithAgentScope(wfCtx)
 
 		CountInferenceCall(aCtx)
@@ -256,40 +253,39 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		if _, reported := as.tokens.Snapshot(); !reported {
 			t.Error("agent tokens not accumulated despite token_usage enabled")
 		}
-		if ws.inferenceCalls.Load() != 0 || ws.toolCalls.Load() != 0 {
+		if ws.InferenceCalls() != 0 || ws.ToolCalls() != 0 {
 			t.Errorf("workflow counts = (%d, %d), want (0, 0) when only token_usage enabled",
-				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+				ws.InferenceCalls(), ws.ToolCalls())
 		}
-		if _, reported := ws.tokens.Snapshot(); reported {
+		if _, reported := ws.Tokens(); reported {
 			t.Error("workflow tokens accumulated despite workflow disabled")
 		}
 	})
 
-	t.Run("workflow only accumulates counts but omits tokens on hot path and flush", func(t *testing.T) {
+	t.Run("workflow only accumulates counts but omits tokens on flush", func(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "")
 		t.Setenv(experimentalTelemetryFeaturesEnvVar, "workflow")
 		reader := setupTestMeter(t)
 
-		wfCtx, ws := WithWorkflowScope(t.Context(), "root")
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
 		aCtx, as := WithAgentScope(wfCtx)
 
 		CountInferenceCall(aCtx)
 		CountToolCall(aCtx)
 		accumulateTokens(aCtx, tokenusage.Usage{Input: 40, Output: 10})
 
-		if ws.inferenceCalls.Load() != 1 || ws.toolCalls.Load() != 1 {
+		if ws.InferenceCalls() != 1 || ws.ToolCalls() != 1 {
 			t.Errorf("workflow counts = (%d, %d), want (1, 1) when workflow enabled",
-				ws.inferenceCalls.Load(), ws.toolCalls.Load())
+				ws.InferenceCalls(), ws.ToolCalls())
 		}
 		if _, reported := as.tokens.Snapshot(); reported {
 			t.Error("agent tokens accumulated despite token_usage disabled")
 		}
-		if _, reported := ws.tokens.Snapshot(); reported {
+		if _, reported := ws.Tokens(); reported {
 			t.Error("workflow tokens accumulated despite token_usage disabled")
 		}
 
-		// Populate workflow tokens directly to pin the flush-time token_usage guard too.
-		ws.tokens.Add(tokenusage.Usage{Input: 40, Output: 10})
 		RecordInvokeWorkflow(wfCtx, InvokeWorkflowParams{WorkflowName: "root", Scope: ws, Duration: time.Second})
 
 		got := collectMetrics(t, reader)
@@ -308,8 +304,10 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "true")
 		reader := setupTestMeter(t)
 
-		outerCtx, outer := WithWorkflowScope(t.Context(), "outer")
-		innerCtx, inner := WithWorkflowScope(outerCtx, "inner")
+		outer := workflowscope.New(nil, "outer")
+		outerCtx := workflowscope.NewContext(t.Context(), outer)
+		inner := workflowscope.New(outer, "inner")
+		innerCtx := workflowscope.NewContext(outerCtx, inner)
 		agentCtx, agent := WithAgentScope(innerCtx)
 
 		CountInferenceCall(agentCtx)
@@ -324,7 +322,7 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		if pts := got["adk.experimental.invoke_agent.total_tokens"]; len(pts) != 1 || pts[0].Value != 50 {
 			t.Errorf("invoke_agent.total_tokens = %+v, want 50", pts)
 		}
-		// Duration omits nested when Nested=false, while experimental metrics still mark nested via Scope.parent.
+		// Duration omits nested when Nested=false, while experimental metrics still mark nested via Scope.Nested().
 		for _, p := range got["gen_ai.invoke_workflow.duration"] {
 			if p.Attrs[genAIWorkflowNested] != "" {
 				t.Errorf("invoke_workflow.duration unexpectedly set nested on %+v", p)

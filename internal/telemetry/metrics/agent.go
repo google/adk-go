@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry/experimental"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 )
 
 const invokeWorkflowOperationName = "invoke_workflow"
@@ -35,55 +36,6 @@ var (
 	genAIWorkflowNested          = attribute.Key("gen_ai.workflow.nested")
 	adkExperimentalRootAgentName = attribute.Key("adk.experimental.root_agent.name")
 )
-
-type workflowScopeKey struct{}
-
-// WorkflowScope holds inclusive totals for one active invoke_workflow span and
-// links to any enclosing workflow so nested activity rolls up to every
-// ancestor. Nested scopes inherit their root's feature snapshot. Safe for
-// concurrent use across parallel branches.
-type WorkflowScope struct {
-	parent         *WorkflowScope
-	rootAgentName  string
-	workflowName   string
-	features       experimental.Features
-	inferenceCalls atomic.Int64
-	toolCalls      atomic.Int64
-	tokens         tokenusage.Accumulator
-}
-
-func workflowScopeFromContext(ctx context.Context) *WorkflowScope {
-	s, _ := ctx.Value(workflowScopeKey{}).(*WorkflowScope)
-	return s
-}
-
-// HasWorkflowScope reports whether ctx is running inside an active workflow
-// scope.
-func HasWorkflowScope(ctx context.Context) bool {
-	return workflowScopeFromContext(ctx) != nil
-}
-
-// WithWorkflowScope attaches a fresh WorkflowScope to ctx, inheriting the
-// enclosing workflow's rootAgentName and experimental feature snapshot when
-// nested.
-func WithWorkflowScope(ctx context.Context, workflowName string) (context.Context, *WorkflowScope) {
-	enclosing := workflowScopeFromContext(ctx)
-	rootAgentName := workflowName
-	var features experimental.Features
-	if enclosing != nil {
-		rootAgentName = enclosing.rootAgentName
-		features = enclosing.features
-	} else {
-		features = experimental.Read()
-	}
-	scope := &WorkflowScope{
-		parent:        enclosing,
-		rootAgentName: rootAgentName,
-		workflowName:  workflowName,
-		features:      features,
-	}
-	return context.WithValue(ctx, workflowScopeKey{}, scope), scope
-}
 
 type agentScopeKey struct{}
 
@@ -98,12 +50,12 @@ type AgentScope struct {
 
 // WithAgentScope attaches a fresh AgentScope to ctx so direct inference, tool,
 // and token usage inside it are attributed to this agent invocation. When
-// running inside a WorkflowScope, it inherits that workflow's experimental
+// running inside a workflow scope, it inherits that workflow's experimental
 // feature snapshot so mid-turn env changes cannot split one run.
 func WithAgentScope(ctx context.Context) (context.Context, *AgentScope) {
 	var features experimental.Features
-	if ws := workflowScopeFromContext(ctx); ws != nil {
-		features = ws.features
+	if ws := workflowscope.FromContext(ctx); ws != nil {
+		features = ws.Features()
 	} else {
 		features = experimental.Read()
 	}
@@ -119,30 +71,22 @@ func ClearAgentScope(ctx context.Context) context.Context {
 
 // CountInferenceCall increments the direct inference call count on the active
 // AgentScope in ctx and, when experimental workflow metrics are enabled, every
-// enclosing WorkflowScope.
+// enclosing workflow scope.
 func CountInferenceCall(ctx context.Context) {
 	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok {
 		s.inferenceCalls.Add(1)
 	}
-	if ws := workflowScopeFromContext(ctx); ws != nil && ws.features.Has(experimental.Workflow) {
-		for ; ws != nil; ws = ws.parent {
-			ws.inferenceCalls.Add(1)
-		}
-	}
+	workflowscope.FromContext(ctx).AddInferenceCall()
 }
 
 // CountToolCall increments the direct tool call count on the active AgentScope
 // in ctx and, when experimental workflow metrics are enabled, every enclosing
-// WorkflowScope.
+// workflow scope.
 func CountToolCall(ctx context.Context) {
 	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok {
 		s.toolCalls.Add(1)
 	}
-	if ws := workflowScopeFromContext(ctx); ws != nil && ws.features.Has(experimental.Workflow) {
-		for ; ws != nil; ws = ws.parent {
-			ws.toolCalls.Add(1)
-		}
-	}
+	workflowscope.FromContext(ctx).AddToolCall()
 }
 
 func accumulateTokens(ctx context.Context, usage tokenusage.Usage) {
@@ -152,11 +96,7 @@ func accumulateTokens(ctx context.Context, usage tokenusage.Usage) {
 	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok && s.features.Has(experimental.TokenUsage) {
 		s.tokens.Add(usage)
 	}
-	if ws := workflowScopeFromContext(ctx); ws != nil && ws.features.Has(experimental.Workflow|experimental.TokenUsage) {
-		for ; ws != nil; ws = ws.parent {
-			ws.tokens.Add(usage)
-		}
-	}
+	workflowscope.FromContext(ctx).AddTokens(usage)
 }
 
 // ExecuteToolParams describes one completed tool execution for
@@ -229,16 +169,16 @@ func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 	}
 }
 
-func experimentalWorkflowAttrs(scope *WorkflowScope) []attribute.KeyValue {
+func experimentalWorkflowAttrs(scope *workflowscope.Scope) []attribute.KeyValue {
 	attrs := make([]attribute.KeyValue, 0, 3)
-	if scope.rootAgentName != "" {
-		attrs = append(attrs, adkExperimentalRootAgentName.String(scope.rootAgentName))
+	if root := scope.RootAgentName(); root != "" {
+		attrs = append(attrs, adkExperimentalRootAgentName.String(root))
 	}
-	if scope.workflowName != "" {
-		attrs = append(attrs, genAIWorkflowName.String(scope.workflowName))
+	if name := scope.WorkflowName(); name != "" {
+		attrs = append(attrs, genAIWorkflowName.String(name))
 	}
 	// Always mark nested workflows so outer rollups stay separable regardless of schema.
-	if scope.parent != nil {
+	if scope.Nested() {
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
 	return attrs
@@ -253,7 +193,7 @@ type InvokeWorkflowParams struct {
 	Nested bool
 	// Scope carries experimental workflow rollups; experimental metrics always
 	// mark nested from Scope's parent chain regardless of Nested.
-	Scope    *WorkflowScope
+	Scope    *workflowscope.Scope
 	Duration time.Duration
 	Err      error
 }
@@ -276,15 +216,13 @@ func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	i := inst()
 	i.invokeWorkflowDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
 
-	if params.Scope == nil || !params.Scope.features.Has(experimental.Workflow) {
+	if !params.Scope.Features().Has(experimental.Workflow) {
 		return
 	}
 	expOpt := metric.WithAttributes(experimentalWorkflowAttrs(params.Scope)...)
-	if params.Scope.features.Has(experimental.TokenUsage) {
-		if totals, ok := params.Scope.tokens.Snapshot(); ok {
-			i.invokeWorkflowTokens.record(ctx, totals, expOpt)
-		}
+	if totals, ok := params.Scope.Tokens(); ok {
+		i.invokeWorkflowTokens.record(ctx, totals, expOpt)
 	}
-	i.invokeWorkflowInferenceCalls.Record(ctx, params.Scope.inferenceCalls.Load(), expOpt)
-	i.invokeWorkflowToolCalls.Record(ctx, params.Scope.toolCalls.Load(), expOpt)
+	i.invokeWorkflowInferenceCalls.Record(ctx, params.Scope.InferenceCalls(), expOpt)
+	i.invokeWorkflowToolCalls.Record(ctx, params.Scope.ToolCalls(), expOpt)
 }
