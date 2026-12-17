@@ -15,14 +15,17 @@
 package openapitoolset
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"golang.org/x/net/html/charset"
@@ -272,47 +275,57 @@ func requestErrorMessage(err error) string {
 	return fmt.Sprintf("the request could not be completed: %v", err)
 }
 
+// readBody reads the body of resp, at most maxBytes of it when maxBytes is
+// positive, and returns it as UTF-8 text. The body is decoded from the charset
+// its Content-Type names, as httpx's Response.text does; one without a charset,
+// or with one that is UTF-8 or unknown, is returned as it was sent. The body is
+// not sniffed for an encoding, which would misread UTF-8 JSON as windows-1252.
+// An empty body is not an error.
 func readBody(resp *http.Response, maxBytes int64) ([]byte, error) {
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "text/plain; charset=utf-8"
-	}
-
-	var r io.Reader
-	r = resp.Body
+	var r io.Reader = resp.Body
 	if maxBytes > 0 {
 		r = io.LimitReader(r, maxBytes)
 	}
-	r, err := charset.NewReader(r, contentType)
-	if err != nil {
-		return nil, fmt.Errorf("cannot read body using the contentType: %w", err)
-	}
 	body, err := io.ReadAll(r)
-	return body, err
+	if err != nil {
+		return nil, err
+	}
+	_, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	label := strings.ToLower(strings.TrimSpace(params["charset"]))
+	if label == "" || label == "utf-8" || label == "utf8" {
+		return body, nil
+	}
+	enc, _ := charset.Lookup(label)
+	if enc == nil {
+		return body, nil
+	}
+	if decoded, err := enc.NewDecoder().Bytes(body); err == nil {
+		return decoded, nil
+	}
+	return body, nil
 }
 
 // mapResponse turns an HTTP response into the tool's result.
 func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, err := readBody(resp, maxErrorBodyBytes)
-		// body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
-		msg := ""
 		if err != nil {
-			msg = fmt.Sprintf("Status Code: %d, err: %s, body: %s", resp.StatusCode, err, string(body))
-		} else {
-			msg = fmt.Sprintf("Status Code: %d, %s", resp.StatusCode, string(body))
+			return t.errorResponse(fmt.Sprintf("Status Code: %d, the response body could not be read", resp.StatusCode)), nil
 		}
-		return t.errorResponse(msg), nil
-	}
-
-	contentType := resp.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "text/plain; charset=utf-8"
+		return t.errorResponse(fmt.Sprintf("Status Code: %d, %s", resp.StatusCode, body)), nil
 	}
 
 	body, err := readBody(resp, 0)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: read response for tool %q: %w", t.name, err)
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		// The call succeeded, so the note goes under "message", never
+		// "error", as in adk-python (rest_api_tool.py, call).
+		return map[string]any{
+			"text":    string(body),
+			"message": fmt.Sprintf("The response body was empty. Status Code: %d", resp.StatusCode),
+		}, nil
 	}
 	var decoded any
 	if err := json.Unmarshal(body, &decoded); err != nil {

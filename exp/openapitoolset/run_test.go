@@ -16,12 +16,15 @@ package openapitoolset
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // runTool runs t with args through the core run path, which needs only a
@@ -85,6 +88,82 @@ func TestRunSuccessNonJSONText(t *testing.T) {
 	res := runTool(t, tool, map[string]any{})
 	if res["text"] != "not json" {
 		t.Errorf("result = %v, want text", res)
+	}
+}
+
+func TestRunEmptySuccessBody(t *testing.T) {
+	tests := []struct {
+		name        string
+		status      int
+		contentType string
+		body        string
+	}{
+		{"204 no content", http.StatusNoContent, "", ""},
+		{"200 empty", http.StatusOK, "", ""},
+		{"200 empty json", http.StatusOK, "application/json", ""},
+		{"202 empty text", http.StatusAccepted, "text/plain", ""},
+		{"200 whitespace", http.StatusOK, "", "  \n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				if tc.contentType != "" {
+					w.Header().Set("Content-Type", tc.contentType)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}, nil)
+			res := runTool(t, tool, map[string]any{})
+			want := map[string]any{
+				"text":    tc.body,
+				"message": fmt.Sprintf("The response body was empty. Status Code: %d", tc.status),
+			}
+			if diff := cmp.Diff(want, res); diff != "" {
+				t.Errorf("result mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestRunResponseCharset(t *testing.T) {
+	tests := []struct {
+		name        string
+		contentType string
+		body        []byte
+		want        string
+	}{
+		// UTF-8 is not sniffed as windows-1252, however long the body.
+		{"long utf-8 json", "application/json", []byte(`{"pad": "` + strings.Repeat("a", 1100) + `", "name": "José"}`), "José"},
+		{"utf-8 text", "text/plain", []byte("José"), "José"},
+		{"declared latin-1", "text/plain; charset=ISO-8859-1", []byte("Jos\xe9"), "José"},
+		{"unknown charset", "text/plain; charset=bogus", []byte("José"), "José"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write(tc.body)
+			}, nil)
+			res := runTool(t, tool, map[string]any{})
+			got, _ := res["name"].(string)
+			if got == "" {
+				got, _ = res["text"].(string)
+			}
+			if got != tc.want {
+				t.Errorf("result = %v, want %q", res, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunHTTPFailureEmptyBody(t *testing.T) {
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	errMsg, _ := res["error"].(string)
+	if !strings.HasSuffix(errMsg, "Execution Error: Status Code: 404, ") {
+		t.Errorf("error = %q, want it to end with the status and the empty body", errMsg)
 	}
 }
 
