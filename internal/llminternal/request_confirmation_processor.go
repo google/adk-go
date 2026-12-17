@@ -245,7 +245,11 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 			if pendingNames := f.toolsetAuth.pendingNames(); len(pendingNames) > 0 {
 				for _, p := range parts {
 					if _, ok := toolsmap[p.FunctionCall.Name]; !ok {
-						yield(nil, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", ")))
+						if f.toolsetAuth.err != nil {
+							yield(nil, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s: %w", p.FunctionCall.Name, strings.Join(pendingNames, ", "), f.toolsetAuth.err))
+						} else {
+							yield(nil, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", ")))
+						}
 						return
 					}
 				}
