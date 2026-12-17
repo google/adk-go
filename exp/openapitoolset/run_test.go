@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -274,6 +276,38 @@ func TestRunResponseDeclaredTooLarge(t *testing.T) {
 	res := runTool(t, tool, map[string]any{})
 	if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "the response body is larger than") {
 		t.Errorf("result = %v, want the size limit error", res)
+	}
+}
+
+func TestRunInvalidCookieFailsClosed(t *testing.T) {
+	var called bool
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	t.Cleanup(srv.Close)
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: http.DefaultClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
+		Operation: map[string]any{"parameters": []any{
+			map[string]any{"name": "session", "in": "cookie", "schema": map[string]any{"type": "string"}},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// net/http logs the bytes it drops from a cookie to the standard logger.
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	res := runTool(t, tool, map[string]any{"session": "a;b=c"})
+	if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, `Cookie parameter "session"`) {
+		t.Errorf("error = %q, want the invalid cookie error", errMsg)
+	}
+	if called {
+		t.Error("an invalid cookie value must not issue an HTTP request")
+	}
+	if logged.Len() != 0 {
+		t.Errorf("standard logger got %q, want nothing", logged.String())
 	}
 }
 

@@ -576,6 +576,30 @@ func TestPrepareRequestPathParamKeepsSurroundingSpaces(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestCookieValue(t *testing.T) {
+	tool := testTool(sampleEndpoint,
+		[]*apiParameter{{originalName: "session", pyName: "session", location: "cookie"}}, nil)
+	for _, value := range []string{"abc123", "a b", "a,b", ""} {
+		req, err := tool.prepareRequest(map[string]any{"session": value})
+		if err != nil {
+			t.Errorf("%q: %v", value, err)
+		} else if req.cookies["session"] != value {
+			t.Errorf("%q: cookie = %q", value, req.cookies["session"])
+		}
+	}
+	for _, value := range []string{`a"b`, "a;b=c", `a\b`, "José", `"quoted"`, "a\tb"} {
+		_, err := tool.prepareRequest(map[string]any{"session": value})
+		invalid, ok := errors.AsType[*inputValidationError](err)
+		if !ok {
+			t.Errorf("%q: error = %v, want inputValidationError", value, err)
+			continue
+		}
+		if want := `Cookie parameter "session" contains characters a cookie cannot carry.`; invalid.Error() != want {
+			t.Errorf("%q: error = %q, want %q", value, invalid.Error(), want)
+		}
+	}
+}
+
 func TestPrepareRequestRequiredParamDefault(t *testing.T) {
 	tool := testTool(
 		Endpoint{BaseURL: "https://example.com", Path: "/users/{userId}/messages", Method: "get"},

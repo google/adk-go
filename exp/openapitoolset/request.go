@@ -133,7 +133,12 @@ func (t *RESTAPITool) prepareRequest(args map[string]any) (*preparedRequest, err
 			}
 		case "cookie":
 			if v != nil {
-				cookies[p.originalName] = paramString(v)
+				s := paramString(v)
+				if err := validCookieValue(s); err != nil {
+					return nil, &inputValidationError{fmt.Sprintf(
+						"Cookie parameter %q contains characters a cookie cannot carry.", p.pyName)}
+				}
+				cookies[p.originalName] = s
 			}
 		}
 	}
@@ -478,6 +483,17 @@ func paramStringForPath(v any) (s string, empty bool) {
 		return "", true
 	}
 	return s, false
+}
+
+// validCookieValue returns an error unless net/http can send value as a cookie
+// value as it is. net/http would drop a '"', ';', '\', control or non-ASCII
+// byte without a word to the caller, logging it to the process-wide logger,
+// and adk-python sends such a value raw, so that a ';' adds a cookie of the
+// model's choosing; it is refused instead. A space or comma is allowed, and
+// net/http quotes the value. The name is a fixed valid one, so only the value
+// is checked.
+func validCookieValue(value string) error {
+	return (&http.Cookie{Name: "c", Value: value}).Valid()
 }
 
 // paramString serializes a path, header, cookie or query value for the wire. It

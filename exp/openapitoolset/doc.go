@@ -64,6 +64,9 @@
 //     an error. adk-python has no such cap.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
+//   - A cookie parameter whose value has a '"', ';', '\', control or
+//     non-ASCII character is an error the model sees, where adk-python sends
+//     it raw and a ';' adds a cookie.
 //   - A 2xx response body larger than 10 MiB is not read; the model gets an
 //     error instead. adk-python reads the whole body.
 //   - Security schemes are not applied, where adk-python authenticates with
