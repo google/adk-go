@@ -176,6 +176,18 @@ func (i authenticatingInterceptor) Before(ctx context.Context, callCtx *a2asrv.C
 	return ctx, nil, nil
 }
 
+// approvalConverter is an A2APartConverter that builds the confirmation answer
+// itself, from an application's own {"approve": <confirmation ID>} data part,
+// and converts every other part as the executor would.
+func approvalConverter(ctx context.Context, _ a2a.Event, part *a2a.Part) (*genai.Part, error) {
+	if data, ok := part.Data().(map[string]any); ok {
+		if id, ok := data["approve"].(string); ok {
+			return confirmationAnswer(id, map[string]any{"confirmed": true}), nil
+		}
+	}
+	return ToGenAIPartWithPolicy(ctx, part, nil)
+}
+
 // TestExecutor_RejectUnauthenticatedToolConfirmations drives an A2A server and
 // client through a tool call that needs confirmation: the first message makes
 // the agent ask for confirmation, and the second answers it.
@@ -196,8 +208,11 @@ func TestExecutor_RejectUnauthenticatedToolConfirmations(t *testing.T) {
 		beforeExec  BeforeExecuteCallback
 		// newTask sends the answer as a new task in the same context, instead
 		// of continuing the task that asked for it.
-		newTask  bool
-		wantRuns int
+		newTask bool
+		// converter sends the answer in a form only approvalConverter
+		// understands, so the converter builds the confirmation answer.
+		converter bool
+		wantRuns  int
 	}{
 		{
 			name:     "disabled leaves answers unchanged",
@@ -225,6 +240,17 @@ func TestExecutor_RejectUnauthenticatedToolConfirmations(t *testing.T) {
 			reject:     true,
 			beforeExec: authenticateInCallback,
 			wantRuns:   1,
+		},
+		{
+			name:      "disabled honors an answer built by a custom converter",
+			converter: true,
+			wantRuns:  1,
+		},
+		{
+			name:      "enabled rejects an unauthenticated answer built by a custom converter",
+			reject:    true,
+			converter: true,
+			wantRuns:  0,
 		},
 	}
 
@@ -256,9 +282,14 @@ func TestExecutor_RejectUnauthenticatedToolConfirmations(t *testing.T) {
 				t.Fatalf("llmagent.New() error = %v", err)
 			}
 
+			var converter A2APartConverter
+			if tc.converter {
+				converter = approvalConverter
+			}
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig:                           runner.Config{AppName: "test_app", Agent: ag, SessionService: session.InMemoryService()},
 				BeforeExecuteCallback:                  tc.beforeExec,
+				A2APartConverter:                       converter,
 				RejectUnauthenticatedToolConfirmations: tc.reject,
 			})
 			var opts []a2asrv.RequestHandlerOption
@@ -301,9 +332,14 @@ func TestExecutor_RejectUnauthenticatedToolConfirmations(t *testing.T) {
 				t.Fatalf("input-required status carries no %s call", toolconfirmation.FunctionCallName)
 			}
 
-			answer, err := ToA2AParts([]*genai.Part{confirmationAnswer(confirmationID, map[string]any{"confirmed": true})}, nil)
-			if err != nil {
-				t.Fatalf("ToA2AParts() error = %v", err)
+			var answer []*a2a.Part
+			if tc.converter {
+				answer = []*a2a.Part{a2a.NewDataPart(map[string]any{"approve": confirmationID})}
+			} else {
+				answer, err = ToA2AParts([]*genai.Part{confirmationAnswer(confirmationID, map[string]any{"confirmed": true})}, nil)
+				if err != nil {
+					t.Fatalf("ToA2AParts() error = %v", err)
+				}
 			}
 			msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, answer...)
 			if tc.newTask {
