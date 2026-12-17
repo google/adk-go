@@ -18,7 +18,6 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -405,47 +404,5 @@ func TestRandomDogAPI(t *testing.T) {
 	want := map[string]any{"url": "https://random.dog/dog.mp4", "fileSizeBytes": json.Number("1024")}
 	if diff := cmp.Diff(want, results[0].Response); diff != "" {
 		t.Errorf("function response mismatch (-want +got):\n%s", diff)
-	}
-}
-
-// TestRandomDogLive calls the real https://random.dog/woof.json. It needs
-// network access, so it runs only when OPENAPI_EXAMPLE_LIVE=1.
-func TestRandomDogLive(t *testing.T) {
-	if os.Getenv("OPENAPI_EXAMPLE_LIVE") != "1" {
-		t.Skip("set OPENAPI_EXAMPLE_LIVE=1 to call https://random.dog")
-	}
-	b := newBackend(demoAPIKey)
-	srv := httptest.NewServer(b)
-	t.Cleanup(srv.Close)
-
-	m := &testutil.MockModel{Responses: []*genai.Content{
-		call("randomdog_get_random_dog", map[string]any{"include": []any{"mp4"}}),
-		text("Here is a dog video."),
-	}}
-	a, err := newAgent(m, srv.URL, randomDogURL, demoAPIKey)
-	if err != nil {
-		t.Fatalf("newAgent() error = %v", err)
-	}
-	r := testutil.NewTestAgentRunner(t, a)
-	parts, err := testutil.CollectParts(r.Run(t, "session", "Show me a random dog video."))
-	if err != nil {
-		t.Fatalf("Run() error = %v", err)
-	}
-	var resp map[string]any
-	for _, p := range parts {
-		if p.FunctionResponse != nil {
-			resp = p.FunctionResponse.Response
-		}
-	}
-	url, _ := resp["url"].(string)
-	if !strings.HasPrefix(url, randomDogURL+"/") || !strings.HasSuffix(url, ".mp4") {
-		t.Errorf("response = %v, want a random.dog .mp4 URL", resp)
-	}
-	n, _ := resp["fileSizeBytes"].(json.Number)
-	if size, _ := n.Int64(); size <= 0 {
-		t.Errorf("fileSizeBytes = %v, want > 0", resp["fileSizeBytes"])
-	}
-	if len(b.Requests()) != 0 {
-		t.Errorf("local backend got %d requests, want 0", len(b.Requests()))
 	}
 }

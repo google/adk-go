@@ -52,9 +52,4 @@ toolset at a backend that expects a different key and checks that the 401
 reaches the model as an error rather than ending the run.
 
 The random dog tests point the toolset at the local backend, which stands in
-for `/woof.json`. `TestRandomDogLive` calls the real API and is skipped unless
-`OPENAPI_EXAMPLE_LIVE=1` is set:
-
-```bash
-OPENAPI_EXAMPLE_LIVE=1 go test ./examples/openapi -run Live
-```
+for `/woof.json`, so the tests make no network calls.
