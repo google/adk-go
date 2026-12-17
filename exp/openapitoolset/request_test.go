@@ -305,6 +305,61 @@ func TestPrepareRequestStringBody(t *testing.T) {
 	}
 }
 
+func TestPrepareRequestBodyMediaTypeParameters(t *testing.T) {
+	objectParams := []*apiParameter{{originalName: "name", pyName: "name", location: "body"}}
+	stringParams := []*apiParameter{{originalName: "", pyName: "body", location: "body"}}
+	tests := []struct {
+		mediaType string
+		object    bool
+		value     any
+		want      string
+	}{
+		{"application/json; charset=utf-8", true, "José", `{"name":"José"}`},
+		{"Application/JSON", true, "José", `{"name":"José"}`},
+		{" application/json ", true, "José", `{"name":"José"}`},
+		{"application/vnd.api+json; charset=UTF-8", true, "José", `{"name":"José"}`},
+		{"application/json; charset", true, "José", `{"name":"José"}`},
+		{"application/json; a=1; a=2", true, "José", `{"name":"José"}`},
+		{"application/x-www-form-urlencoded; charset=utf-8", true, "José", "name=Jos%C3%A9"},
+		{"text/plain; charset=utf-8", false, "José", "José"},
+		{"Text/Plain", false, "José", "José"},
+		{"text/plain; charset=ISO-8859-1", false, "José", "Jos\xe9"},
+		{"application/octet-stream; charset=latin1", false, "é", "\xe9"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.mediaType, func(t *testing.T) {
+			params, args := stringParams, map[string]any{"body": tc.value}
+			if tc.object {
+				params, args = objectParams, map[string]any{"name": tc.value}
+			}
+			tool := testTool(sampleEndpoint, params, &requestBodyInfo{mediaType: tc.mediaType, object: tc.object})
+			req, err := tool.prepareRequest(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(req.body) != tc.want {
+				t.Errorf("body = %q, want %q", req.body, tc.want)
+			}
+			// The declared media type is sent as written.
+			if req.contentType != tc.mediaType {
+				t.Errorf("content type = %q, want %q", req.contentType, tc.mediaType)
+			}
+		})
+	}
+}
+
+func TestPrepareRequestTextBodyCharsetError(t *testing.T) {
+	for _, mediaType := range []string{"text/plain; charset=iso-8859-1", "text/plain; charset=us-ascii", "text/plain; charset=bogus"} {
+		tool := testTool(sampleEndpoint,
+			[]*apiParameter{{originalName: "", pyName: "body", location: "body"}},
+			&requestBodyInfo{mediaType: mediaType, object: false})
+		_, err := tool.prepareRequest(map[string]any{"body": "€"})
+		if _, ok := errors.AsType[*inputValidationError](err); !ok {
+			t.Errorf("%s: error = %v, want inputValidationError", mediaType, err)
+		}
+	}
+}
+
 func TestPrepareRequestOctetStream(t *testing.T) {
 	tool := testTool(sampleEndpoint,
 		[]*apiParameter{{originalName: "", pyName: "data", location: "body"}},

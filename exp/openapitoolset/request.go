@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -28,6 +29,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"golang.org/x/text/encoding/ianaindex"
 
 	"google.golang.org/adk/v2/internal/version"
 )
@@ -278,22 +281,23 @@ func (t *RESTAPITool) buildBody(req *preparedRequest, args map[string]any) error
 		}
 	}
 
+	base, params := parseMediaType(mediaType)
 	switch {
-	case mediaType == "application/json" || strings.HasSuffix(mediaType, "+json"):
+	case base == "application/json" || strings.HasSuffix(base, "+json"):
 		encoded, err := json.Marshal(bodyData)
 		if err != nil {
 			return fmt.Errorf("encode JSON body: %w", err)
 		}
 		req.body = encoded
 		req.contentType = mediaType
-	case mediaType == "application/x-www-form-urlencoded":
+	case base == "application/x-www-form-urlencoded":
 		form, err := t.formValues(bodyData)
 		if err != nil {
 			return err
 		}
 		req.body = []byte(form.Encode())
 		req.contentType = mediaType
-	case mediaType == "multipart/form-data":
+	case base == "multipart/form-data":
 		body, contentType, err := multipartBody(bodyData)
 		if err != nil {
 			return err
@@ -301,8 +305,12 @@ func (t *RESTAPITool) buildBody(req *preparedRequest, args map[string]any) error
 		req.body = body
 		req.contentType = contentType
 		req.multipart = true
-	case mediaType == "application/octet-stream" || mediaType == "text/plain":
-		req.body = rawBody(bodyData)
+	case base == "application/octet-stream" || base == "text/plain":
+		body, err := encodeRawBody(bodyData, params["charset"])
+		if err != nil {
+			return err
+		}
+		req.body = body
 		req.contentType = mediaType
 	default:
 		// An unhandled media type still sets the declared Content-Type, as
@@ -609,6 +617,44 @@ func multipartBody(bodyData any) ([]byte, string, error) {
 		return nil, "", fmt.Errorf("close multipart writer: %w", err)
 	}
 	return buf.Bytes(), w.FormDataContentType(), nil
+}
+
+// parseMediaType returns the base type of a media type, lowercased and
+// without its parameters, and the parameters. Matching on the base type lets
+// "application/json; charset=utf-8" or "Application/JSON" be encoded as JSON,
+// as in adk-python, which strips and lowercases the part before ";". A media
+// type whose parameters mime cannot parse still has its base type.
+func parseMediaType(mediaType string) (string, map[string]string) {
+	base, params, err := mime.ParseMediaType(mediaType)
+	if err != nil && base == "" {
+		base, _, _ = strings.Cut(mediaType, ";")
+		base = strings.ToLower(strings.TrimSpace(base))
+	}
+	return base, params
+}
+
+// encodeRawBody returns a text/plain or application/octet-stream body. A
+// string is encoded in the charset the media type names, as adk-python does
+// with str.encode, and is an input validation error when the charset is
+// unknown or cannot represent it; without a charset, or for UTF-8, it is sent
+// as is. Charsets are looked up by their IANA names, so "iso-8859-1" is
+// Latin-1 rather than the windows-1252 an HTML parser would use.
+func encodeRawBody(v any, charsetLabel string) ([]byte, error) {
+	s, ok := v.(string)
+	label := strings.ToLower(strings.TrimSpace(charsetLabel))
+	if !ok || label == "" || label == "utf-8" || label == "utf8" {
+		return rawBody(v), nil
+	}
+	invalid := &inputValidationError{fmt.Sprintf("Request body cannot be encoded as %q.", charsetLabel)}
+	enc, err := ianaindex.IANA.Encoding(label)
+	if err != nil || enc == nil {
+		return nil, invalid
+	}
+	b, err := enc.NewEncoder().Bytes([]byte(s))
+	if err != nil {
+		return nil, invalid
+	}
+	return b, nil
 }
 
 // rawBody returns the bytes of a scalar body value.
