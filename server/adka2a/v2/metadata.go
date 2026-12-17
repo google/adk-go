@@ -17,6 +17,7 @@ package adka2a
 import (
 	"context"
 	"maps"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -88,7 +89,7 @@ func toInvocationMeta(ctx context.Context, config RunnerConfig, reqCtx *a2asrv.E
 	}
 }
 
-func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
+func baseEventMeta(meta invocationMeta, event *session.Event) map[string]any {
 	result := make(map[string]any)
 	maps.Copy(result, meta.eventMeta)
 
@@ -102,6 +103,11 @@ func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, err
 		}
 	}
 
+	return result
+}
+
+func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, error) {
+	result := baseEventMeta(meta, event)
 	if err := addMeta(result, metadataCitationKey, event.CitationMetadata); err != nil {
 		return nil, err
 	}
@@ -163,12 +169,17 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 
 	event.CustomMetadata = ToCustomMetadata(taskInfo.TaskID, taskInfo.ContextID)
 	if um, ok := meta[metadataCustomMetaKey].(map[string]any); ok {
-		if event.CustomMetadata == nil {
-			event.CustomMetadata = make(map[string]any)
+		for k, v := range um {
+			// The A2A adapter assigns task IDs and other a2a:* metadata
+			// locally. BeforeRun origin is also local to the runner.
+			if strings.HasPrefix(k, ToADKMetaKey("")) || k == plugininternal.BeforeRunReplyKey {
+				continue
+			}
+			if event.CustomMetadata == nil {
+				event.CustomMetadata = make(map[string]any)
+			}
+			event.CustomMetadata[k] = v
 		}
-		maps.Copy(event.CustomMetadata, um)
-		// BeforeRun origin is local to the runner that created the event.
-		delete(event.CustomMetadata, plugininternal.BeforeRunReplyKey)
 	}
 
 	if ec, ok := meta[metadataErrorCodeKey].(string); ok {

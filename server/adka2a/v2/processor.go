@@ -23,6 +23,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/log"
 
+	"google.golang.org/adk/v2/internal/a2ainternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -48,6 +49,9 @@ type eventProcessor struct {
 
 	// failedCause records the raw error cause of a failure.
 	failedCause error
+
+	// failedDetailsRedacted controls whether to warn when the stored failure becomes final.
+	failedDetailsRedacted bool
 
 	// inputRequiredProcessor is used to postpone sending input-required in response to long-running function tool calls.
 	// inputRequiredProcessor.event will be sent as the final Task status update if failedEvent is nil.
@@ -84,36 +88,42 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 
 	p.updateTerminalActions(event)
 
-	eventMeta, err := toEventMeta(p.meta, event)
-	if err != nil {
-		return nil, err
-	}
+	resp := &event.LLMResponse
+	provenance := a2ainternal.FailureFor(ctx, event)
+	failed := hasFailure(event) || provenance != nil
+	redact := failed && !p.exposeErrorDetails && (provenance != nil || hasRemoteMetadata(event))
 
-	event, err = p.inputRequiredProcessor.process(ctx, event)
-	if err != nil {
-		return nil, fmt.Errorf("input required processing failed: %w", err)
-	}
-
-	parts, err := p.convertParts(ctx, event)
-	if err != nil {
-		return nil, err
-	}
-
-	resp := event.LLMResponse
-	if resp.ErrorCode != "" || resp.ErrorMessage != "" {
-		// TODO(yarolegovich): consider merging responses if multiple errors can be produced during an invocation
-		if p.failedEvent == nil {
-			// terminal event might add additional keys to its metadata when it's dispatched and these changes should
-			// not be reflected in this event's metadata
-			terminalEventMeta := maps.Clone(eventMeta)
-			err := errorFromResponse(&resp)
-			p.failedCause = err
-			// Matches adk-python (from_adk_event.py:127-132), which still relays
-			// model error responses (event.error_message) to the peer while redacting
-			// uncaught runner exceptions.
-			p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
-			p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
+	var eventMeta map[string]any
+	var err error
+	if redact {
+		eventMeta = redactedFailureMeta(p.meta, event)
+		event = redactedFailureView(event, provenance)
+	} else {
+		eventMeta, err = toEventMeta(p.meta, event)
+		if err != nil {
+			return nil, err
 		}
+		event, err = p.inputRequiredProcessor.process(ctx, event)
+		if err != nil {
+			return nil, fmt.Errorf("input required processing failed: %w", err)
+		}
+	}
+
+	parts, err := p.convertParts(ctx, event, redact, provenance)
+	if err != nil {
+		return nil, err
+	}
+
+	if failed && p.failedEvent == nil {
+		// TODO(yarolegovich): consider merging responses if multiple errors can be produced during an invocation
+		// Clone metadata so dispatching the terminal event cannot modify the artifact metadata.
+		terminalEventMeta := maps.Clone(eventMeta)
+		p.failedCause = errorFromResponse(resp)
+		p.failedDetailsRedacted = redact
+		// Match adk-python's local model error handling (from_adk_event.py:127-132).
+		// Relayed failures honor the exposure setting because peer error text crosses a trust boundary.
+		p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, p.failedCause, terminalEventMeta, !redact)
+		p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
 	}
 
 	if len(parts) == 0 {
@@ -154,13 +164,54 @@ func (p *eventProcessor) makeTaskFailedEvent(ctx context.Context, cause error, e
 	}
 	meta := p.meta.eventMeta
 	if event != nil {
-		if eventMeta, err := toEventMeta(p.meta, event); err != nil {
+		relay := a2ainternal.FailureFor(ctx, event) != nil || (hasFailure(event) && hasRemoteMetadata(event))
+		if relay && !p.exposeErrorDetails {
+			meta = redactedFailureMeta(p.meta, event)
+		} else if eventMeta, err := toEventMeta(p.meta, event); err != nil {
 			log.Warn(ctx, "failed to convert event metadata for task failed event", "cause", err)
 		} else {
 			meta = eventMeta
 		}
 	}
 	return toTaskFailedUpdateEvent(p.reqCtx, cause, meta, p.exposeErrorDetails)
+}
+
+func hasRemoteMetadata(event *session.Event) bool {
+	// Application-produced events can carry the local correlation metadata
+	// without using the protocol converters. Their parts are unclassified.
+	taskID, _ := GetA2ATaskInfo(event)
+	_, hasResponse := event.CustomMetadata[ToADKMetaKey("response")]
+	return taskID != "" || hasResponse
+}
+
+func redactedFailureMeta(meta invocationMeta, event *session.Event) map[string]any {
+	// Keep local correlation data. Do not attempt to scrub arbitrary peer-
+	// provided metadata, which may also contain failure details.
+	result := baseEventMeta(meta, event)
+	if taskMeta := ToCustomMetadata(GetA2ATaskInfo(event)); taskMeta != nil {
+		result[metadataCustomMetaKey] = taskMeta
+	}
+	return result
+}
+
+func redactedFailureView(event *session.Event, provenance *a2ainternal.Failure) *session.Event {
+	out := *event
+	out.ErrorCode, out.ErrorMessage = "", ""
+	out.CustomMetadata = ToCustomMetadata(GetA2ATaskInfo(event))
+	out.CitationMetadata, out.GroundingMetadata, out.UsageMetadata = nil, nil, nil
+	out.Content = nil
+	if event.Content == nil || provenance == nil {
+		return &out
+	}
+	content := *event.Content
+	content.Parts = nil
+	for _, part := range event.Content.Parts {
+		if provenance.ArtifactParts[part] || provenance.StructuredParts[part] {
+			content.Parts = append(content.Parts, part)
+		}
+	}
+	out.Content = &content
+	return &out
 }
 
 func (p *eventProcessor) updateTerminalActions(event *session.Event) {
@@ -170,21 +221,32 @@ func (p *eventProcessor) updateTerminalActions(event *session.Event) {
 	}
 }
 
-func (p *eventProcessor) convertParts(ctx context.Context, event *session.Event) ([]*a2a.Part, error) {
+func (p *eventProcessor) convertParts(ctx context.Context, event *session.Event, redacted bool, provenance *a2ainternal.Failure) ([]*a2a.Part, error) {
 	if event.Content == nil || len(event.Content.Parts) == 0 {
 		return nil, nil
 	}
 	parts := event.Content.Parts
-	if p.partConverter == nil {
+	if !redacted && p.partConverter == nil {
 		return ToA2AParts(parts, event.LongRunningToolIDs)
 	}
 	converted := make([]*a2a.Part, 0, len(parts))
 	for _, part := range parts {
-		cp, err := p.partConverter(ctx, event, part)
+		var cp *a2a.Part
+		var err error
+		if p.partConverter == nil {
+			cp, err = ToA2APart(part, event.LongRunningToolIDs)
+		} else {
+			cp, err = p.partConverter(ctx, event, part)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if cp == nil {
+			continue
+		}
+		if redacted && !provenance.ArtifactParts[part] && cp.Data() == nil {
+			// Status details authorized as structured data must remain data
+			// after the outgoing converter.
 			continue
 		}
 		converted = append(converted, cp)
@@ -209,7 +271,11 @@ func toTaskFailedUpdateEvent(task a2a.TaskInfoProvider, cause error, meta map[st
 
 func errorFromResponse(resp *model.LLMResponse) error {
 	if resp.ErrorCode == "" {
-		return fmt.Errorf("llm error response: %q", resp.ErrorMessage)
+		msg := resp.ErrorMessage
+		if msg == "" {
+			msg = "a2a task failed"
+		}
+		return fmt.Errorf("llm error response: %q", msg)
 	}
 	return fmt.Errorf("llm error response (code %s): %q", resp.ErrorCode, resp.ErrorMessage)
 }

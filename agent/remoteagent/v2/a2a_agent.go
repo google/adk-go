@@ -35,6 +35,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/auth"
+	"google.golang.org/adk/v2/internal/a2ainternal"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
 	"google.golang.org/adk/v2/internal/googlemtls"
@@ -51,6 +52,9 @@ import (
 type BeforeA2ARequestCallback func(ctx agent.Context, req *a2a.SendMessageRequest) (*session.Event, error)
 
 // A2AEventConverter can be used to provide a custom implementation of A2A event transformation logic.
+// A converter owns the meaning of its result, including any intentional replacement
+// of a peer failure with a successful local response. Use adka2a.ToSessionEvent or
+// adka2a.ToSessionEventWithParts to preserve part provenance when relaying a failure.
 type A2AEventConverter func(ctx agent.InvocationContext, req *a2a.SendMessageRequest, event a2a.Event, err error) (*session.Event, error)
 
 // AfterA2ARequestCallback is called after receiving a response from the remote agent and converting it to a session.Event.
@@ -662,6 +666,7 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 			}
 
 			if event != nil { // an event might be skipped
+				event = withFailureProvenance(ctx, event)
 				for _, toEmit := range processor.aggregatePartial(ctx, a2aEvent, event) {
 					// aggregatePartial may synthesize a brand-new non-partial
 					// event from buffered partial chunks (the reassembled
@@ -677,7 +682,7 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 							toEmit = cbResp
 						}
 					}
-					if !yield(toEmit, nil) {
+					if !yield(withFailureProvenance(ctx, toEmit), nil) {
 						return false
 					}
 				}
@@ -697,6 +702,23 @@ func (a *a2aAgent) run(ctx agent.InvocationContext, cfg A2AConfig) iter.Seq2[*se
 			}
 		}
 	}
+}
+
+// Custom converters and after-request callbacks can produce failure events
+// without identifying which parts are ordinary output.
+func withFailureProvenance(ctx context.Context, event *session.Event) *session.Event {
+	if (event.ErrorCode == "" && event.ErrorMessage == "") || a2ainternal.FailureFor(ctx, event) != nil {
+		return event
+	}
+	if event.ID == "" && a2ainternal.IsTrackingFailure(ctx) {
+		// Use the same ID source as the session service, so the event can
+		// still be recognized if the runner or workflow shallow-copies it.
+		marked := *event
+		marked.ID = platform.NewUUID(ctx)
+		event = &marked
+	}
+	a2ainternal.TrackFailure(ctx, event, &a2ainternal.Failure{})
+	return event
 }
 
 // cleanupTimeout bounds the cleanup CancelTask, credential resolution included.

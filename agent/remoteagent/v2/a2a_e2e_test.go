@@ -1029,7 +1029,7 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 			},
 		},
 	}))
-	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerRun, false)
+	executorB := newAgentExecutor(modelAgent, nil, adka2a.OutputArtifactPerRun, true)
 	serverB := startA2AServer(executorB)
 	defer serverB.Close()
 
@@ -1052,6 +1052,15 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 			t.Fatalf("client.SendStreamingMessage() error = %v", err)
 		}
 		taskID = event.TaskInfo().TaskID
+		if status, ok := event.(*a2a.TaskStatusUpdateEvent); ok && status.Status.State == a2a.TaskStateFailed {
+			data, err := json.Marshal(status.Metadata)
+			if err != nil {
+				t.Fatalf("marshal failed status metadata: %v", err)
+			}
+			if strings.Contains(string(data), errorMessage) {
+				t.Error("failed status metadata contains the downstream error")
+			}
+		}
 	}
 
 	// Check A2A Task state
@@ -1065,8 +1074,8 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 	if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
 		t.Fatalf("task status message = %v, want 1 part", task.Status.Message)
 	}
-	if got := task.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("task status message = %q, want %q", got, `llm error response: "agent run failed"`)
+	if got := task.Status.Message.Parts[0].Text(); got != "agent run failed" {
+		t.Errorf("task status message = %q, want %q", got, "agent run failed")
 	}
 	if len(task.Artifacts) != 1 || len(adka2a.WithoutPartialArtifacts(task.Artifacts)) != 0 {
 		t.Fatalf("task artifacts = %v, want single partial artifact", task.Artifacts)
@@ -1088,8 +1097,12 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 	if events.Len() != 2 {
 		t.Fatalf("got event count = %d, want 2", events.Len())
 	}
-	if got := events.At(1).ErrorMessage; got != "agent run failed" {
-		t.Fatalf("got event error message = %q, want %q", got, "agent run failed")
+	failedEvent := events.At(1)
+	if got, want := failedEvent.ErrorMessage, "agent run failed: "+errorMessage; got != want {
+		t.Fatal("stored session event lost the downstream error")
+	}
+	if failedEvent.CustomMetadata[adka2a.ToADKMetaKey("response")] == nil {
+		t.Error("stored session event lost the downstream response snapshot")
 	}
 }
 
@@ -1464,7 +1477,7 @@ func TestA2AMultiHopInputRequiredCancellation(t *testing.T) {
 }
 
 func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
-	// Server B with structured error serialization logic
+	// Server B returns a structured error alongside a text part without ADK metadata.
 	structuredErr := a2a.NewDataPart(map[string]any{"error_type": "auth_required"})
 	serverB := startA2AServer(adka2a.NewExecutor(adka2a.ExecutorConfig{
 		RunnerConfig: runner.Config{
@@ -1479,8 +1492,10 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 			})),
 			SessionService: session.InMemoryService(),
 		},
+		ExposeErrorDetails: true,
 		AfterExecuteCallback: func(ctx adka2a.ExecutorContext, finalEvent *a2a.TaskStatusUpdateEvent, err error) error {
 			if errors.Is(err, a2a.ErrUnauthorized) {
+				finalEvent.Status.Message.Parts[0].Metadata = nil
 				finalEvent.Status.Message.Parts = append(finalEvent.Status.Message.Parts, structuredErr)
 			}
 			return nil
@@ -1488,27 +1503,60 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 	}))
 	defer serverB.Close()
 
-	// Server A, default configuration
 	remoteAgent := newA2ARemoteAgent(t, "broken-remote", serverB)
-	rootAgent := newRootAgent("root", remoteAgent)
-	executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
-	serverA := startA2AServer(executorA)
-	defer serverA.Close()
+	for _, tc := range []struct {
+		name   string
+		expose bool
+	}{
+		{name: "redacted by default"},
+		{name: "exposed when configured", expose: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootAgent := newRootAgent("root", remoteAgent)
+			executorA := adka2a.NewExecutor(adka2a.ExecutorConfig{
+				RunnerConfig: runner.Config{
+					AppName:        rootAgent.Name(),
+					Agent:          rootAgent,
+					SessionService: session.InMemoryService(),
+				},
+				RunConfig:          agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+				ExposeErrorDetails: tc.expose,
+			})
+			serverA := startA2AServer(executorA)
+			defer serverA.Close()
 
-	// Send message
-	clientA := newA2AClient(t, serverA)
-	msg1 := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello"))
-	task1 := mustSendMessage(t, clientA, msg1)
-	if task1.Status.State != a2a.TaskStateFailed {
-		t.Fatalf("task1.Status.State = %q, want %q", task1.Status.State, a2a.TaskStateFailed)
-	}
-	if len(task1.Status.Message.Parts) != 2 {
-		t.Fatalf("len(task1.Status.Message.Parts) = %d, want len([error text, extra parts]) = 2", len(task1.Status.Message.Parts))
-	}
-	if got := task1.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, `llm error response: "agent run failed"`)
-	}
-	if diff := cmp.Diff(task1.Status.Message.Parts[1].Data(), structuredErr.Data()); diff != "" {
-		t.Fatalf("wrong structured error part (-want,+got):\n%s", diff)
+			clientA := newA2AClient(t, serverA)
+			msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello"))
+			task := mustSendMessage(t, clientA, msg)
+			if task.Status.State != a2a.TaskStateFailed {
+				t.Fatalf("task.Status.State = %q, want %q", task.Status.State, a2a.TaskStateFailed)
+			}
+			if task.Status.Message == nil || len(task.Status.Message.Parts) == 0 {
+				t.Fatal("failed task has no status message parts")
+			}
+			parts := task.Status.Message.Parts
+			wantText, wantParts := "agent run failed", 2
+			if tc.expose {
+				wantText, wantParts = fmt.Sprintf("llm error response: %q", "agent run failed: "+a2a.ErrUnauthorized.Error()), 3
+			}
+			if got := parts[0].Text(); got != wantText {
+				t.Errorf("status error text = %q, want %q", got, wantText)
+			}
+			if len(parts) != wantParts {
+				t.Errorf("status has %d parts, want %d", len(parts), wantParts)
+			}
+			if diff := cmp.Diff(structuredErr.Data(), parts[len(parts)-1].Data()); diff != "" {
+				t.Errorf("wrong structured error part (-want,+got):\n%s", diff)
+			}
+			if !tc.expose {
+				for _, artifact := range task.Artifacts {
+					for _, part := range artifact.Parts {
+						if strings.Contains(part.Text(), a2a.ErrUnauthorized.Error()) {
+							t.Error("artifact contains the downstream error")
+						}
+					}
+				}
+			}
+		})
 	}
 }

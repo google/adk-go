@@ -25,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/a2ainternal"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -532,4 +533,30 @@ func callContent(ids ...string) *genai.Content {
 		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}})
 	}
 	return content
+}
+
+func TestA2AAgentRunProcessorKeepsFailureSeparate(t *testing.T) {
+	processor := newRunProcessor(A2AConfig{}, nil)
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	update := a2a.NewArtifactEvent(task, a2a.NewTextPart("report output"))
+	update.Append, update.LastChunk = true, true
+	ordinaryPart := genai.NewPartFromText("report output")
+	base := &session.Event{LLMResponse: model.LLMResponse{
+		ErrorMessage: "report incomplete",
+		Content:      genai.NewContentFromParts([]*genai.Part{ordinaryPart}, genai.RoleModel),
+	}}
+	ctx := a2ainternal.WithFailureTracking(t.Context())
+	marked := withFailureProvenance(ctx, base)
+	if a2ainternal.FailureFor(ctx, marked) == nil || a2ainternal.FailureFor(ctx, base) != nil {
+		t.Fatal("want a relayed failure marker on the outbound copy only")
+	}
+	if marked.ErrorMessage != base.ErrorMessage || marked.Content != base.Content {
+		t.Fatal("marking a failure should preserve the original local response")
+	}
+	if got := processor.aggregatePartial(icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{}), update, marked); len(got) != 1 || got[0] != marked {
+		t.Fatal("failed artifact must not be aggregated as a successful response")
+	}
+	if len(processor.aggregations) != 0 {
+		t.Fatal("failed artifact unexpectedly entered the aggregation buffer")
+	}
 }

@@ -23,6 +23,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/a2ainternal"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -116,6 +117,7 @@ func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partC
 		if err := processA2AMeta(v, event); err != nil {
 			return nil, fmt.Errorf("metadata processing failed: %w", err)
 		}
+		markRelayedFailure(ctx, event, event.Content.Parts, nil)
 		if partial, ok := v.Metadata[metadataPartialKey].(bool); ok {
 			event.Partial = partial
 		} else {
@@ -147,6 +149,10 @@ func ToSessionEventWithParts(ctx agent.InvocationContext, event a2a.Event, partC
 		}
 		if err := processA2AMeta(v, event); err != nil {
 			return nil, fmt.Errorf("metadata processing failed: %w", err)
+		}
+		// Status text is not ordinary output when the update represents a failure.
+		if a2ainternal.FailureFor(ctx, event) == nil {
+			markRelayedFailure(ctx, event, nil, nil)
 		}
 		for _, p := range event.Content.Parts {
 			if p.Text != "" {
@@ -200,23 +206,19 @@ func messageToEvent(ctx agent.InvocationContext, msg *a2a.Message, partConverter
 		return nil, nil
 	}
 
-	var parts []*genai.Part
-	for _, part := range msg.Parts {
-		genaiPart, err := partConverter(ctx, msg, part)
-		if err != nil {
-			return nil, fmt.Errorf("failed to convert message part: %w", err)
-		}
-		if genaiPart != nil {
-			parts = append(parts, genaiPart)
-		}
+	converted, err := convertParts(ctx, msg, msg.Parts, partConverter)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert message part: %w", err)
 	}
-
 	event := NewRemoteAgentEvent(ctx)
-	if len(parts) > 0 {
+	if parts := filterNilParts(converted); len(parts) > 0 {
 		event.Content = genai.NewContentFromParts(parts, toGenAIRole(msg.Role))
 	}
 	if err := processA2AMeta(msg, event); err != nil {
 		return nil, fmt.Errorf("metadata processing failed: %w", err)
+	}
+	if hasFailure(event) {
+		markRelayedFailure(ctx, event, nil, structuredStatusParts(msg.Parts, converted))
 	}
 	event.TurnComplete = true
 	return event, nil
@@ -269,6 +271,7 @@ func taskToEvent(ctx agent.InvocationContext, task *a2a.Task, partConverter A2AP
 	if err != nil {
 		return nil, err
 	}
+	artifactParts := parts
 	parts = append(parts, convertedStatusMsg.parts...)
 	longRunningToolIDs = append(longRunningToolIDs, convertedStatusMsg.longRunningToolIDs...)
 
@@ -293,6 +296,7 @@ func taskToEvent(ctx agent.InvocationContext, task *a2a.Task, partConverter A2AP
 	if err := processA2AMeta(task, event); err != nil {
 		return nil, fmt.Errorf("metadata processing failed: %w", err)
 	}
+	markRelayedFailure(ctx, event, artifactParts, convertedStatusMsg.structuredParts)
 	// A completed, failed or canceled task is the remote agent's final response,
 	// even when its artifacts replay the peer's tool calls, as an ADK peer's do.
 	// Those function call and response parts would otherwise make
@@ -337,6 +341,7 @@ func finalTaskStatusUpdateToEvent(ctx agent.InvocationContext, update *a2a.TaskS
 	if err := processA2AMeta(update, event); err != nil {
 		return nil, fmt.Errorf("metadata processing failed: %w", err)
 	}
+	markRelayedFailure(ctx, event, nil, convertedStatusMsg.structuredParts)
 	event.TurnComplete = true
 	return event, nil
 }
@@ -409,6 +414,7 @@ func filterNilParts(parts []*genai.Part) []*genai.Part {
 type convertedStatusMessage struct {
 	errorMessage       string
 	parts              []*genai.Part
+	structuredParts    []*genai.Part
 	longRunningToolIDs []string
 }
 
@@ -431,9 +437,49 @@ func convertStatusMessage(ctx agent.InvocationContext, event a2a.Event, status a
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert status message parts: %w", err)
 	}
+	var structured []*genai.Part
+	code, _ := event.Meta()[metadataErrorCodeKey].(string)
+	if status.State == a2a.TaskStateFailed || code != "" {
+		structured = structuredStatusParts(parts, convertedParts)
+	}
 	return &convertedStatusMessage{
 		errorMessage:       errMessage,
+		structuredParts:    structured,
 		parts:              filterNilParts(convertedParts),
 		longRunningToolIDs: getLongRunningToolIDs(parts, convertedParts),
 	}, nil
+}
+
+func hasFailure(event *session.Event) bool {
+	return event.ErrorCode != "" || event.ErrorMessage != ""
+}
+
+func structuredStatusParts(source []*a2a.Part, converted []*genai.Part) []*genai.Part {
+	var result []*genai.Part
+	for i, part := range source {
+		if part.Data() != nil && converted[i] != nil && converted[i].Text == "" {
+			result = append(result, converted[i])
+		}
+	}
+	return result
+}
+
+func markRelayedFailure(ctx context.Context, event *session.Event, artifactParts, structuredParts []*genai.Part) {
+	if !hasFailure(event) {
+		return
+	}
+	provenance := &a2ainternal.Failure{}
+	if len(artifactParts) > 0 {
+		provenance.ArtifactParts = make(map[*genai.Part]bool, len(artifactParts))
+		for _, part := range artifactParts {
+			provenance.ArtifactParts[part] = true
+		}
+	}
+	if len(structuredParts) > 0 {
+		provenance.StructuredParts = make(map[*genai.Part]bool, len(structuredParts))
+		for _, part := range structuredParts {
+			provenance.StructuredParts[part] = true
+		}
+	}
+	a2ainternal.TrackFailure(ctx, event, provenance)
 }

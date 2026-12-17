@@ -24,6 +24,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/a2ainternal"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/server/adka2a/v2"
@@ -106,6 +107,14 @@ func (p *a2aAgentRunProcessor) aggregatePartial(ctx agent.InvocationContext, a2a
 
 	update, ok := a2aEvent.(*a2a.TaskArtifactUpdateEvent)
 	if !ok { // do not aggregate status updates
+		return []*session.Event{event}
+	}
+	// Reassembling a failed event as a successful artifact would lose its
+	// redaction policy. A failed artifact update is emitted on its own.
+	if a2ainternal.FailureFor(ctx, event) != nil {
+		if !update.Append {
+			p.removeAggregation(update.Artifact.ID)
+		}
 		return []*session.Event{event}
 	}
 
