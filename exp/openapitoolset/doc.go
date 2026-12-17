@@ -15,8 +15,8 @@
 // Package openapitoolset turns an OpenAPI 3 spec into tools: a [Toolset] with
 // one [RESTAPITool] per operation, which an agent offers to its model like any
 // other tools. It is a port of adk-python's OpenAPIToolset and RestApiTool, and
-// names the tools and their arguments the same way, so a spec gives the model
-// the same function declarations in both.
+// names the tools and their arguments the same way, except as listed below, so
+// a spec gives the model the same function declarations in both.
 //
 // This package is experimental; its API and behavior may change or be removed
 // in a later version without notice.
@@ -68,6 +68,9 @@
 //     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted
 //     order, where a Python dict keeps the order it was built in.
+//   - An argument whose snake_case name is a Python keyword, such as "from"
+//     or "class", keeps that name, where adk-python prefixes it with
+//     "param_". The names are map keys here, not Python identifiers.
 //   - The properties of a declaration's parameter schema are a Go map, so
 //     they are written in sorted order rather than in the order of the spec.
 //   - The prefix of [Config.ToolNamePrefix] is applied by [Toolset.Tools].
