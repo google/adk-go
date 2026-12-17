@@ -16,6 +16,7 @@ package vertexai
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -176,6 +177,9 @@ func TestNilGuards(t *testing.T) {
 		}
 	})
 
+	// Protobuf decoding allocates an empty RetrieveMemoriesResponse and normalizes
+	// nil repeated entries to {Memory: nil}, so {Memory: nil} exercises the reachable
+	// nil-memory guard while r == nil and m == nil in searchMemory remain defensive.
 	t.Run("SearchMemory skips nil retrieved memory entries", func(t *testing.T) {
 		t.Parallel()
 		bank := &fakeMemoryBank{
@@ -290,10 +294,12 @@ func TestAddSessionToMemory_LastUpdateTimeTypes(t *testing.T) {
 func TestAddSessionToMemory_TimestampErrorsOmitState(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, value string
+		name  string
+		value any
 	}{
 		{name: "malformed", value: "session-state-marker"},
 		{name: "out-of-range month", value: "2026-13-04T05:06:07Z"},
+		{name: "unsupported type", value: 987654321},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -311,8 +317,8 @@ func TestAddSessionToMemory_TimestampErrorsOmitState(t *testing.T) {
 			if err == nil {
 				t.Fatal("AddSessionToMemory() error = nil, want error")
 			}
-			if strings.Contains(err.Error(), tc.value) {
-				t.Errorf("error %q leaks session state value %q", err.Error(), tc.value)
+			if strings.Contains(err.Error(), fmt.Sprint(tc.value)) {
+				t.Error("error leaks session state value")
 			}
 			if bank.lastGenReq != nil {
 				t.Error("invalid timestamp reached GenerateMemories")
