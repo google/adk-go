@@ -32,7 +32,6 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/toolcall"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
-	"google.golang.org/adk/v2/session/compaction"
 )
 
 const (
@@ -40,13 +39,6 @@ const (
 	userID  = "test_user"
 	prompt  = "hello"
 )
-
-type scenarioSetup struct {
-	root       agent.Agent
-	runCfg     agent.RunConfig
-	compaction *compaction.Config
-	seedEvents []*session.Event
-}
 
 // Run drives s through one user turn of a real Runner, backed by an in-memory
 // session service, and returns the first error the run yields. Failing to set
@@ -56,35 +48,33 @@ type scenarioSetup struct {
 func Run(t *testing.T, s testcasedata.Scenario) error {
 	t.Helper()
 	ctx := t.Context()
-	setup := build(t, s)
-
-	sessSvc := session.InMemoryService()
-	r, err := runner.New(runner.Config{
-		AppName:        appName,
-		Agent:          setup.root,
-		SessionService: sessSvc,
-		Compaction:     setup.compaction,
-	})
-	if err != nil {
-		t.Fatalf("runner.New: %v", err)
-	}
-	sess, err := sessSvc.Create(ctx, &session.CreateRequest{AppName: appName, UserID: userID})
-	if err != nil {
-		t.Fatalf("session create: %v", err)
-	}
-	for _, ev := range setup.seedEvents {
-		if err := sessSvc.AppendEvent(ctx, sess.Session, ev); err != nil {
-			t.Fatalf("seed event append: %v", err)
-		}
-	}
+	r, sess, cfg := build(t, s)
 
 	msg := genai.NewContentFromText(prompt, genai.RoleUser)
-	for _, runErr := range r.Run(ctx, userID, sess.Session.ID(), msg, setup.runCfg) {
+	for _, runErr := range r.Run(ctx, userID, sess.ID(), msg, cfg) {
 		if runErr != nil {
 			return runErr
 		}
 	}
 	return nil
+}
+
+func newDefaultRunner(t *testing.T, root agent.Agent) (*runner.Runner, session.Session) {
+	t.Helper()
+	sessSvc := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:        appName,
+		Agent:          root,
+		SessionService: sessSvc,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	sess, err := sessSvc.Create(t.Context(), &session.CreateRequest{AppName: appName, UserID: userID})
+	if err != nil {
+		t.Fatalf("session create: %v", err)
+	}
+	return r, sess.Session
 }
 
 // Token usage the mock model reports, with counts from adk-python's
@@ -135,21 +125,25 @@ func Cases() []testcasedata.Case {
 	return slices.Concat(toolcall.Matrix(), streaming.Matrix(), delegation.Matrix(), dynamicworkflow.Matrix(), compactiondata.Matrix())
 }
 
-// build returns the scenario setup s runs.
-func build(t *testing.T, s testcasedata.Scenario) scenarioSetup {
+// build returns the runner, session, and run config s drives.
+func build(t *testing.T, s testcasedata.Scenario) (*runner.Runner, session.Session, agent.RunConfig) {
 	t.Helper()
 	switch s := s.(type) {
 	case toolcall.Scenario:
-		return scenarioSetup{root: newToolCall(t, s)}
+		r, sess := newDefaultRunner(t, newToolCall(t, s))
+		return r, sess, agent.RunConfig{}
 	case streaming.Scenario:
-		return scenarioSetup{root: newStreaming(t), runCfg: agent.RunConfig{StreamingMode: agent.StreamingModeSSE}}
+		r, sess := newDefaultRunner(t, newStreaming(t))
+		return r, sess, agent.RunConfig{StreamingMode: agent.StreamingModeSSE}
 	case delegation.Scenario:
-		return scenarioSetup{root: newDelegation(t)}
+		r, sess := newDefaultRunner(t, newDelegation(t))
+		return r, sess, agent.RunConfig{}
 	case dynamicworkflow.Scenario:
-		return scenarioSetup{root: newDynamicWorkflow(t, s)}
+		r, sess := newDefaultRunner(t, newDynamicWorkflow(t, s))
+		return r, sess, agent.RunConfig{}
 	case compactiondata.Scenario:
 		return newCompactionScenario(t, s)
 	}
 	t.Fatalf("no scaffolding for scenario %T", s)
-	return scenarioSetup{}
+	return nil, nil, agent.RunConfig{}
 }

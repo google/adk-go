@@ -33,24 +33,11 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcaseimpl"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/telemetry/telemetrytest"
 )
 
 var update = flag.Bool("update", false, "re-record testdata/<test_id>.json from this run")
-
-const (
-	captureContentEnvVar = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
-	// adkTelemetrySchemaVersionOptIn selects the telemetry format. Every case is
-	// recorded under each value, including before ADK reads the variable, so
-	// the change that starts reading it shows which telemetry changed and
-	// that the legacy format did not.
-	adkTelemetrySchemaVersionOptIn = "ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN"
-)
-
-const (
-	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
-	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
-)
 
 func goldenPath(c testcasedata.Case) string {
 	return filepath.Join("testdata", c.ID()+".json")
@@ -60,8 +47,8 @@ func goldenPath(c testcasedata.Case) string {
 // records it emits to the recorded golden.
 func TestTelemetrySchema(t *testing.T) {
 	// Seed experimental env vars so non-experimental cases pin record()'s env isolation.
-	t.Setenv(experimentalTelemetryEnvVar, "true")
-	t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage,workflow,compaction")
+	t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
+	t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "token_usage,workflow,compaction")
 	for _, tc := range testcaseimpl.Cases() {
 		t.Run(tc.ID(), func(t *testing.T) {
 			got := record(t, tc)
@@ -101,14 +88,14 @@ func record(t *testing.T, tc testcasedata.Case) *telemetrytest.Digest {
 	// Registered before t.Setenv, so it runs after the environment is
 	// restored and leaves the package state as the next test expects.
 	t.Cleanup(telemetry.ApplyEnv)
-	t.Setenv(captureContentEnvVar, string(tc.Capture))
-	t.Setenv(adkTelemetrySchemaVersionOptIn, string(tc.SchemaVersion))
+	t.Setenv(telemetryenv.CaptureMessageContent, string(tc.Capture))
+	t.Setenv(telemetryenv.SchemaVersionOptIn, string(tc.SchemaVersion))
 	expVal := ""
 	if tc.Experimental {
 		expVal = "true"
 	}
-	t.Setenv(experimentalTelemetryEnvVar, expVal)
-	t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+	t.Setenv(telemetryenv.ExperimentalTelemetry, expVal)
+	t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 	telemetry.ApplyEnv()
 
 	spanExp := tracetest.NewInMemoryExporter()

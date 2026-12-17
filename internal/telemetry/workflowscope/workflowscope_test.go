@@ -21,12 +21,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"google.golang.org/adk/v2/internal/telemetry/experimental"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
-)
-
-const (
-	telemetryEnvVar = "ADK_EXPERIMENTAL_TELEMETRY"
-	featuresEnvVar  = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
 )
 
 func TestNilScope(t *testing.T) {
@@ -75,11 +71,11 @@ func TestContextRoundTrip(t *testing.T) {
 
 func TestInheritanceAndGating(t *testing.T) {
 	t.Run("disabled skips hot-path accumulation and nested inherits off snapshot", func(t *testing.T) {
-		t.Setenv(telemetryEnvVar, "")
-		t.Setenv(featuresEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 
 		root := New(nil, "root")
-		t.Setenv(telemetryEnvVar, "true") // mid-turn flip must not affect nested scope
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true") // mid-turn flip must not affect nested scope
 		child := New(root, "child")
 
 		if root.Nested() {
@@ -109,8 +105,8 @@ func TestInheritanceAndGating(t *testing.T) {
 	})
 
 	t.Run("token_usage only skips workflow counts and tokens", func(t *testing.T) {
-		t.Setenv(telemetryEnvVar, "")
-		t.Setenv(featuresEnvVar, "token_usage")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "token_usage")
 
 		s := New(nil, "root")
 		s.AddInferenceCall()
@@ -131,8 +127,8 @@ func TestInheritanceAndGating(t *testing.T) {
 	})
 
 	t.Run("workflow only accumulates counts but skips tokens on write and read", func(t *testing.T) {
-		t.Setenv(telemetryEnvVar, "")
-		t.Setenv(featuresEnvVar, "workflow")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow")
 
 		s := New(nil, "root")
 		s.AddInferenceCall()
@@ -154,8 +150,8 @@ func TestInheritanceAndGating(t *testing.T) {
 	})
 
 	t.Run("compaction only skips workflow compactions", func(t *testing.T) {
-		t.Setenv(telemetryEnvVar, "")
-		t.Setenv(featuresEnvVar, "compaction")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "compaction")
 
 		s := New(nil, "root")
 		s.AddCompaction()
@@ -165,7 +161,7 @@ func TestInheritanceAndGating(t *testing.T) {
 	})
 
 	t.Run("enabled rolls up concurrently across three nested scopes and ignores unreported usage", func(t *testing.T) {
-		t.Setenv(telemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 
 		root := New(nil, "outer")
 		mid := New(root, "mid")

@@ -24,6 +24,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
@@ -103,15 +104,10 @@ func TestRecordAgentToolAndWorkflowMetrics(t *testing.T) {
 	}
 }
 
-const (
-	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
-	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
-)
-
 func TestAgentScopeTokenGating(t *testing.T) {
 	t.Run("disabled token_usage skips token accumulation on hot path", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 
 		aCtx, as := WithAgentScope(t.Context())
 		CountInferenceCall(aCtx)
@@ -127,8 +123,8 @@ func TestAgentScopeTokenGating(t *testing.T) {
 	})
 
 	t.Run("disabled token_usage omits tokens at flush even if populated", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 		reader := setupTestMeter(t)
 
 		aCtx, as := WithAgentScope(t.Context())
@@ -142,8 +138,8 @@ func TestAgentScopeTokenGating(t *testing.T) {
 	})
 
 	t.Run("nil scope records duration without panicking or emitting token histograms", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 		reader := setupTestMeter(t)
 
 		RecordInvokeAgent(t.Context(), InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Duration: time.Second})
@@ -158,8 +154,8 @@ func TestAgentScopeTokenGating(t *testing.T) {
 	})
 
 	t.Run("enabled token_usage ignores unreported usage and handles output-only and concurrent adds", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "token_usage")
 		reader := setupTestMeter(t)
 
 		// Concurrent adds, unreported usage guard, and ClearAgentScope isolation.
@@ -215,8 +211,8 @@ func TestAgentScopeTokenGating(t *testing.T) {
 
 func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 	t.Run("disabled features skip workflow accumulation on hot path", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 
 		ws := workflowscope.New(nil, "root")
 		wfCtx := workflowscope.NewContext(t.Context(), ws)
@@ -240,8 +236,8 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 	})
 
 	t.Run("token_usage only skips workflow counts and tokens on hot path", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "token_usage")
 
 		ws := workflowscope.New(nil, "root")
 		wfCtx := workflowscope.NewContext(t.Context(), ws)
@@ -264,8 +260,8 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 	})
 
 	t.Run("workflow only accumulates counts but omits tokens on flush", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "workflow")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow")
 		reader := setupTestMeter(t)
 
 		ws := workflowscope.New(nil, "root")
@@ -302,7 +298,7 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 	})
 
 	t.Run("enabled features roll up across nested workflow scopes", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		reader := setupTestMeter(t)
 
 		outer := workflowscope.New(nil, "outer")

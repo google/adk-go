@@ -26,6 +26,7 @@ import (
 	compactiondata "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/compaction"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/toolcall"
 	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/workflow"
@@ -38,7 +39,7 @@ const (
 	compactionUnreachableTokens = 1_000_000
 )
 
-func newCompactionScenario(t *testing.T, s compactiondata.Scenario) scenarioSetup {
+func newCompactionScenario(t *testing.T, s compactiondata.Scenario) (*runner.Runner, session.Session, agent.RunConfig) {
 	t.Helper()
 
 	summarizerModel := &testutil.MockModel{
@@ -103,11 +104,26 @@ func newCompactionScenario(t *testing.T, s compactiondata.Scenario) scenarioSetu
 		}
 	}
 
-	return scenarioSetup{
-		root:       root,
-		compaction: cfg,
-		seedEvents: seededCompactionHistory(t),
+	sessSvc := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:        appName,
+		Agent:          root,
+		SessionService: sessSvc,
+		Compaction:     cfg,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
 	}
+	sess, err := sessSvc.Create(t.Context(), &session.CreateRequest{AppName: appName, UserID: userID})
+	if err != nil {
+		t.Fatalf("session create: %v", err)
+	}
+	for _, ev := range seededCompactionHistory(t) {
+		if err := sessSvc.AppendEvent(t.Context(), sess.Session, ev); err != nil {
+			t.Fatalf("seed event append: %v", err)
+		}
+	}
+	return r, sess.Session, agent.RunConfig{}
 }
 
 func seededCompactionHistory(t *testing.T) []*session.Event {

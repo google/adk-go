@@ -31,6 +31,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -948,9 +949,9 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("ADK_EXPERIMENTAL_TELEMETRY", "")
-			t.Setenv("ADK_EXPERIMENTAL_TELEMETRY_FEATURES", "workflow,compaction")
-			t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+			t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+			t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow,compaction")
+			t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
 			_ = spanRecorder(t)
 			reader := sdkmetric.NewManualReader()
 			telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))

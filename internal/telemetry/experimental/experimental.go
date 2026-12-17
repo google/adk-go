@@ -19,11 +19,8 @@ package experimental
 import (
 	"os"
 	"strings"
-)
 
-const (
-	telemetryEnvVar = "ADK_EXPERIMENTAL_TELEMETRY"
-	featuresEnvVar  = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 )
 
 // Features is a bitmask of enabled experimental telemetry features.
@@ -58,11 +55,11 @@ func evalsToTrue(s string) bool {
 // names are ignored silently because ADK library code has no process-wide
 // logger (unlike adk-python, which logs a warning).
 func Read() Features {
-	if evalsToTrue(os.Getenv(telemetryEnvVar)) {
+	if evalsToTrue(os.Getenv(telemetryenv.ExperimentalTelemetry)) {
 		return all
 	}
 	var enabled Features
-	for part := range strings.SplitSeq(os.Getenv(featuresEnvVar), ",") {
+	for part := range strings.SplitSeq(os.Getenv(telemetryenv.ExperimentalTelemetryFeatures), ",") {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "token_usage":
 			enabled |= TokenUsage
