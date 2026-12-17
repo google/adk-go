@@ -31,7 +31,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/authhandler"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/authtool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -295,13 +294,13 @@ func TestCredentialManager_DiscoveryAuthorizationCodeAndToolAuthConfig(t *testin
 	}
 }
 
-// Verifies B3 discovery failure semantics: failed discovery returns a
-// *authhandler.ConfigError with the expected text, makes zero service calls,
-// causes authtool.New execution to return that error, and retries on a later
-// call once metadata recovers; parent ctx cancellation returns a wrapped
-// context.Canceled that is not a *authhandler.ConfigError.
+// Verifies discovery failure semantics: failed discovery returns an error
+// wrapping authtool.ErrInvalidConfig with the expected text, makes zero service
+// calls, causes authtool.New execution to return that error, and retries on a
+// later call once metadata recovers; parent ctx cancellation returns a wrapped
+// context.Canceled that does not wrap authtool.ErrInvalidConfig.
 func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
-	const wantErrText = "OAuth scheme info is missing, and auto-discovery has failed to fill them in."
+	const wantErrText = "OAuth scheme info is missing, and auto-discovery has failed to fill them in"
 
 	t.Run("failure retries after recovery", func(t *testing.T) {
 		tokSrv := newTokenServer(t)
@@ -316,11 +315,11 @@ func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
 		if cred != nil || err == nil {
 			t.Fatalf("GetAuthCredential() = %+v, %v, want nil and error", cred, err)
 		}
-		if _, ok := errors.AsType[*authhandler.ConfigError](err); !ok {
-			t.Errorf("GetAuthCredential() error type = %T, want *authhandler.ConfigError", err)
+		if !errors.Is(err, authtool.ErrInvalidConfig) {
+			t.Errorf("GetAuthCredential() error = %v, want errors.Is(_, ErrInvalidConfig)", err)
 		}
-		if err.Error() != wantErrText {
-			t.Errorf("GetAuthCredential() error = %q, want %q", err.Error(), wantErrText)
+		if !strings.Contains(err.Error(), wantErrText) {
+			t.Errorf("GetAuthCredential() error = %q, want substring %q", err.Error(), wantErrText)
 		}
 		if loads, saves := svc.counts(); loads != 0 || saves != 0 {
 			t.Errorf("service calls = %d loads, %d saves, want 0, 0", loads, saves)
@@ -329,7 +328,7 @@ func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
 			t.Errorf("AuthConfig() after failed discovery changed from original cfg")
 		}
 
-		// authtool.New surfaces the same *authhandler.ConfigError without calling handler or emitting a request.
+		// authtool.New surfaces the same ErrInvalidConfig without calling handler or emitting a request.
 		var rec toolRecorder
 		tl, err := authtool.New(authtool.Config{
 			Config:     functiontool.Config{Name: "fetch", Description: "Fetches data."},
@@ -342,10 +341,10 @@ func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
 			t.Fatalf("authtool.New() error = %v", err)
 		}
 		toolCtx := newToolContext(t, svc)
-		if got, err := toolRun(t, tl, toolCtx, map[string]any{}); got != nil || err == nil || err.Error() != wantErrText {
-			t.Fatalf("toolRun() = %v, %v, want nil and %q", got, err, wantErrText)
-		} else if _, ok := errors.AsType[*authhandler.ConfigError](err); !ok {
-			t.Errorf("toolRun() error type = %T, want *authhandler.ConfigError", err)
+		if got, err := toolRun(t, tl, toolCtx, map[string]any{}); got != nil || err == nil || !strings.Contains(err.Error(), wantErrText) {
+			t.Fatalf("toolRun() = %v, %v, want nil and error containing %q", got, err, wantErrText)
+		} else if !errors.Is(err, authtool.ErrInvalidConfig) {
+			t.Errorf("toolRun() error = %v, want errors.Is(_, ErrInvalidConfig)", err)
 		}
 		if len(rec.all()) != 0 {
 			t.Errorf("handler ran %d times on discovery failure, want 0", len(rec.all()))
@@ -387,8 +386,8 @@ func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
 		if cred != nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("GetAuthCredential() = %+v, %v, want nil and context.Canceled", cred, err)
 		}
-		if _, ok := errors.AsType[*authhandler.ConfigError](err); ok {
-			t.Errorf("canceled GetAuthCredential() returned *authhandler.ConfigError: %v", err)
+		if errors.Is(err, authtool.ErrInvalidConfig) {
+			t.Errorf("canceled GetAuthCredential() wrapped ErrInvalidConfig: %v", err)
 		}
 		if m.AuthConfig() != cfg {
 			t.Errorf("AuthConfig() after canceled discovery changed from original cfg")
@@ -422,7 +421,7 @@ func TestCredentialManager_DiscoveryConcurrentUsersAndAuthConfigRace(t *testing.
 			ctx.userID = userID
 			cred, err := m.GetAuthCredential(ctx)
 			if err != nil || accessToken(cred) != "cc-access" {
-				errs <- fmt.Errorf("%s GetAuthCredential() = %s, %v", userID, accessToken(cred), err)
+				errs <- fmt.Errorf("%s GetAuthCredential() = %s, %w", userID, accessToken(cred), err)
 			}
 		}()
 		go func() {
@@ -436,7 +435,7 @@ func TestCredentialManager_DiscoveryConcurrentUsersAndAuthConfigRace(t *testing.
 			reqCtx := newToolContext(t, nil)
 			reqCtx.userID = userID
 			if err := m.RequestCredential(reqCtx); err != nil && !strings.Contains(err.Error(), "no OAuth2 flow declares an authorization endpoint") {
-				errs <- fmt.Errorf("%s RequestCredential() error = %v", userID, err)
+				errs <- fmt.Errorf("%s RequestCredential() error = %w", userID, err)
 			}
 		}()
 		go func() {
@@ -606,12 +605,9 @@ func TestCredentialManager_DiscoveryRefreshesExpiringStoredCredential(t *testing
 		ExpiresAt:    fixedNow.Unix() + 20,
 	}))
 
-	m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-	if err != nil {
-		t.Fatalf("NewCredentialManager() error = %v", err)
-	}
+	m := newManager(t, cfg)
 
-	cred, err := m.GetAuthCredential(newToolContext(t, svc))
+	cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 	if err != nil {
 		t.Fatalf("GetAuthCredential() error = %v", err)
 	}

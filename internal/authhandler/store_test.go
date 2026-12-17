@@ -15,8 +15,13 @@
 package authhandler_test
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -365,5 +370,84 @@ func TestStoreAuthResponseKeepsTheAnswerOfASchemeWithAnEmptyTokenURL(t *testing.
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("stored credential mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestGetAuthResponseCancelledWhileWaitingForExchangeLock(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	released := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(released)
+
+	tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"at-1","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokSrv.Close)
+
+	cfg := &toolauth.Config{
+		AuthScheme: toolauth.Scheme{
+			Type: toolauth.SchemeTypeOAuth2,
+			Flows: &toolauth.OAuthFlows{
+				AuthorizationCode: &toolauth.OAuthFlow{
+					AuthorizationURL: "https://idp.example/authorize",
+					TokenURL:         tokSrv.URL,
+				},
+			},
+		},
+		RawAuthCredential: &toolauth.Credential{
+			AuthType: toolauth.CredentialTypeOAuth2,
+			OAuth2:   &toolauth.OAuth2Auth{ClientID: "app-123", ClientSecret: "sec"},
+		},
+		CredentialKey: "adk_oauth",
+	}
+	state := newState(t)
+	if _, err := authhandler.StoreAuthResponse(state, oauthRequest(), oauthAnswerWith(map[string]any{
+		"clientId": "app-123",
+		"authCode": "4/0Ab",
+	})); err != nil {
+		t.Fatalf("StoreAuthResponse() error = %v", err)
+	}
+
+	type result struct {
+		cred *toolauth.Credential
+		err  error
+	}
+	first := make(chan result, 1)
+	go func() {
+		cred, err := authhandler.GetAuthResponse(t.Context(), state, cfg)
+		first <- result{cred, err}
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first GetAuthResponse never reached token endpoint")
+	}
+
+	waitCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	second := make(chan result, 1)
+	go func() {
+		cred, err := authhandler.GetAuthResponse(waitCtx, state, cfg)
+		second <- result{cred, err}
+	}()
+	select {
+	case r := <-second:
+		if r.cred != nil || !errors.Is(r.err, context.DeadlineExceeded) {
+			t.Errorf("second GetAuthResponse = %+v, %v; want nil and context.DeadlineExceeded", r.cred, r.err)
+		}
+	case <-time.After(time.Second):
+		t.Error("second GetAuthResponse still blocked after its context expired")
+	}
+
+	released()
+	r := <-first
+	if r.err != nil || r.cred == nil || r.cred.OAuth2 == nil || r.cred.OAuth2.AccessToken != "at-1" {
+		t.Errorf("first GetAuthResponse = %+v, %v; want access token at-1", r.cred, r.err)
 	}
 }

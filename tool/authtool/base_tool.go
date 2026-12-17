@@ -46,11 +46,14 @@ type BaseHandler interface {
 // The tool gets the credential, asks the user for it and returns errors as the
 // tool [New] builds does, then calls handler.
 //
-// NewBaseTool returns (nil, err) when a schema of cfg does not resolve, when
-// cfg sets RequireConfirmation or RequireConfirmationProvider (wrap the tool's
-// toolset with [tool.WithConfirmation] instead), and in the cases [New]
-// describes for ResponseForAuthRequired and AuthConfig.
+// NewBaseTool returns (nil, err) when handler is nil, when a schema of cfg does
+// not resolve, when cfg sets RequireConfirmation or RequireConfirmationProvider
+// (wrap the tool's toolset with [tool.WithConfirmation] instead), and in the
+// cases [New] describes for ResponseForAuthRequired and AuthConfig.
 func NewBaseTool(cfg Config, handler BaseHandler) (tool.Tool, error) {
+	if handler == nil {
+		return nil, fmt.Errorf("authtool: tool %q: handler must not be nil: %w", cfg.Name, functiontool.ErrInvalidArgument)
+	}
 	if cfg.RequireConfirmation || cfg.RequireConfirmationProvider != nil {
 		return nil, fmt.Errorf("authtool: tool %q: NewBaseTool does not support RequireConfirmation or RequireConfirmationProvider: %w", cfg.Name, functiontool.ErrInvalidArgument)
 	}

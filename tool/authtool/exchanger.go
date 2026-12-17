@@ -18,13 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/clientcredentials"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/authhandler"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
 
@@ -44,9 +44,7 @@ type CredentialExchanger interface {
 //
 // Its zero value is ready to use. [NewCredentialManager] registers it for
 // OAuth2 and OpenID Connect credentials.
-type OAuth2CredentialExchanger struct {
-	clock func() time.Time
-}
+type OAuth2CredentialExchanger struct{}
 
 // Exchange trades the credential at the scheme's endpoint.
 //
@@ -111,11 +109,7 @@ func (e OAuth2CredentialExchanger) Exchange(ctx agent.Context, cfg *toolauth.Con
 	if err != nil {
 		return cred, false, fmt.Errorf("authtool: OAuth2 %s grant: %w", grant, authhandler.TokenError(err))
 	}
-	now := time.Now()
-	if e.clock != nil {
-		now = e.clock()
-	}
-	return authhandler.WithTokens(cred, tok, now), true, nil
+	return authhandler.WithTokens(cred, tok, platform.Now(ctx)), true, nil
 }
 
 // grantType returns the grant s is redeemed with, or "" when s is neither

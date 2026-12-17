@@ -976,7 +976,7 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			}
 		})
 
-		t.Run("HTTP googleapis host", func(t *testing.T) {
+		t.Run("HTTP googleapis host is rejected without invoking clientcert.Source", func(t *testing.T) {
 			var sourceCalls atomic.Int32
 			stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
 				sourceCalls.Add(1)
@@ -984,7 +984,9 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 					return &clientCert, nil
 				}, nil
 			})
+			var serverHits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				serverHits.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"issuer":"http://auth.googleapis.com","authorization_endpoint":"http://auth.googleapis.com/auth","token_endpoint":"http://auth.googleapis.com/token"}`)
 			}))
@@ -999,11 +1001,14 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			t.Cleanup(tr.CloseIdleConnections)
 			ctx := context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Transport: tr})
 
-			if _, err := DiscoverAuthServerMetadata(ctx, "http://auth.googleapis.com"); err != nil {
-				t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+			if _, err := DiscoverAuthServerMetadata(ctx, "http://auth.googleapis.com"); !errors.Is(err, ErrDiscoveryFailed) {
+				t.Fatalf("DiscoverAuthServerMetadata() error = %v, want ErrDiscoveryFailed", err)
 			}
 			if sourceCalls.Load() != 0 {
 				t.Errorf("clientcert.Source calls = %d, want 0", sourceCalls.Load())
+			}
+			if serverHits.Load() != 0 {
+				t.Errorf("HTTP server hits = %d, want 0", serverHits.Load())
 			}
 		})
 

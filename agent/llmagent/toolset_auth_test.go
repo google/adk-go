@@ -2091,6 +2091,111 @@ func TestToolsetAuth_PlantedFunctionCallIDDoesNotExecuteTool(t *testing.T) {
 	}
 }
 
+type tsaStrictAuthToolset struct {
+	name      string
+	cfg       *toolauth.Config
+	key       string
+	listCalls atomic.Int32
+}
+
+func (s *tsaStrictAuthToolset) Name() string { return s.name }
+
+func (s *tsaStrictAuthToolset) AuthConfig() *toolauth.Config { return s.cfg }
+
+func (s *tsaStrictAuthToolset) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	s.listCalls.Add(1)
+	if agent.ResolvedCredential(ctx, s.key) == nil {
+		return nil, errors.New("401 unauthorized: toolset requires credential before listing")
+	}
+	return nil, nil
+}
+
+func TestToolsetAuth_RerunSkipsUnauthenticatedToolsetListing(t *testing.T) {
+	var confirmedRuns atomic.Int32
+	gated, err := functiontool.New(functiontool.Config{
+		Name:                "gated_op",
+		Description:         "Needs confirmation.",
+		RequireConfirmation: true,
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		confirmedRuns.Add(1)
+		return map[string]any{"status": "ran"}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	strictTS := &tsaStrictAuthToolset{
+		name: "strict_calendar",
+		key:  "strict-key",
+		cfg:  &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "strict-key"},
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("gated_op", map[string]any{}, genai.RoleModel),
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	root := tsaAgent(t, llmagent.Config{
+		Name:     "assistant",
+		Model:    llm,
+		Tools:    []tool.Tool{gated},
+		Toolsets: []tool.Toolset{strictTS},
+	})
+	svc := session.InMemoryService()
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	// No credential service: bearer token stored in temp: state is gone on the
+	// next invocation, so strictTS has no credential when confirmation resumes.
+	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	// Turn 1: strictTS asks for its credential.
+	turn1, err := tsaRunAll(t, r, genai.NewContentFromText("run gated_op", genai.RoleUser))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	// Turn 2: user provides bearer token; model calls gated_op -> asks for confirmation.
+	turn2, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn1))
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	var confirmID string
+	for _, ev := range turn2 {
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
+				confirmID = p.FunctionCall.ID
+			}
+		}
+	}
+	if confirmID == "" {
+		t.Fatalf("turn 2 asked for no confirmation: %v", tsaTranscript(t, turn2))
+	}
+	listsBeforeResume := strictTS.listCalls.Load()
+
+	// Turn 3: user confirms gated_op in a new invocation where strictTS lacks a credential.
+	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
+	}}}}
+	turn3, err := tsaRunAll(t, r, confirmMsg)
+	if err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	if got := strictTS.listCalls.Load(); got != listsBeforeResume {
+		t.Errorf("strictTS.Tools called %d times during unauthenticated resume, want 0 new calls", got-listsBeforeResume)
+	}
+	if got := confirmedRuns.Load(); got != 1 {
+		t.Errorf("gated_op ran %d times, want 1", got)
+	}
+	var reqIDs []string
+	for _, call := range tsaRequests(turn3) {
+		reqIDs = append(reqIDs, tsaRequestArgs(t, call).FunctionCallID)
+	}
+	if diff := cmp.Diff([]string{"_adk_toolset_auth_strict_calendar"}, reqIDs); diff != "" {
+		t.Errorf("turn 3 credential requests mismatch (-want +got):\n%s", diff)
+	}
+}
+
 type tsaLiveModel struct{ client *genai.Client }
 
 func (*tsaLiveModel) Name() string { return "live-model" }

@@ -454,8 +454,8 @@ func TestNew_ErrorsPropagate(t *testing.T) {
 		}
 
 		got, err := toolRun(t, tl, newToolContext(t, nil), map[string]any{})
-		if got != nil || err == nil || err.Error() != "raw_auth_credential is required for auth_scheme type oauth2" {
-			t.Errorf("Run() = %v, %v; want nil and the manager's error", got, err)
+		if got != nil || !errors.Is(err, authtool.ErrInvalidConfig) || !strings.Contains(err.Error(), "raw_auth_credential is required for auth_scheme type oauth2") {
+			t.Errorf("Run() = %v, %v; want nil and ErrInvalidConfig", got, err)
 		}
 		if n := len(rec.all()); n != 0 {
 			t.Errorf("handler ran %d times, want 0", n)
@@ -1226,7 +1226,7 @@ func TestNew_PreservesToolContextWrapperAndSupportsStrictContextMock(t *testing.
 			Config: functiontool.Config{Name: "direct_op"},
 		}, func(ctx agent.Context, _ noArgs, cred *toolauth.Credential, authErr error) (string, error) {
 			if cred != nil || authErr != nil {
-				return "", fmt.Errorf("got cred=%v authErr=%v, want nil", cred, authErr)
+				return "", fmt.Errorf("got cred=%v authErr=%w, want nil", cred, authErr)
 			}
 			return "direct-ok", nil
 		})
@@ -1248,7 +1248,7 @@ type noopBaseHandler struct{}
 
 func (noopBaseHandler) Call(_ agent.Context, _ any, cred *toolauth.Credential, authErr error) (map[string]any, error) {
 	if cred != nil || authErr != nil {
-		return nil, fmt.Errorf("got cred=%v authErr=%v, want nil", cred, authErr)
+		return nil, fmt.Errorf("got cred=%v authErr=%w, want nil", cred, authErr)
 	}
 	return map[string]any{"ok": true}, nil
 }
