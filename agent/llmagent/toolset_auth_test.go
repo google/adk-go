@@ -2196,6 +2196,193 @@ func TestToolsetAuth_RerunSkipsUnauthenticatedToolsetListing(t *testing.T) {
 	}
 }
 
+type tsaStrictAuthToolsetWithTools struct {
+	name      string
+	cfg       func(call int) *toolauth.Config
+	key       string
+	tools     []tool.Tool
+	cfgCalls  atomic.Int32
+	listCalls atomic.Int32
+}
+
+func (s *tsaStrictAuthToolsetWithTools) Name() string { return s.name }
+
+func (s *tsaStrictAuthToolsetWithTools) AuthConfig() *toolauth.Config {
+	return s.cfg(int(s.cfgCalls.Add(1)))
+}
+
+func (s *tsaStrictAuthToolsetWithTools) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
+	s.listCalls.Add(1)
+	if agent.ResolvedCredential(ctx, s.key) == nil {
+		return nil, errors.New("401 unauthorized: toolset requires credential before listing")
+	}
+	return s.tools, nil
+}
+
+func TestToolsetAuth_ConfirmedToolOwnedByPendingToolsetReturnsError(t *testing.T) {
+	var confirmedRuns atomic.Int32
+	gated, err := functiontool.New(functiontool.Config{
+		Name:                "gated_op",
+		Description:         "Needs confirmation.",
+		RequireConfirmation: true,
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		confirmedRuns.Add(1)
+		return map[string]any{"status": "ran"}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	strictTS := &tsaStrictAuthToolsetWithTools{
+		name:  "strict_calendar",
+		key:   "strict-key",
+		tools: []tool.Tool{gated},
+		cfg: func(int) *toolauth.Config {
+			return &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "strict-key"}
+		},
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("gated_op", map[string]any{}, genai.RoleModel),
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	root := tsaAgent(t, llmagent.Config{
+		Name:     "assistant",
+		Model:    llm,
+		Toolsets: []tool.Toolset{strictTS},
+	})
+	svc := session.InMemoryService()
+	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	turn1, err := tsaRunAll(t, r, genai.NewContentFromText("run gated_op", genai.RoleUser))
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	turn2, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn1))
+	if err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	var confirmID string
+	for _, ev := range turn2 {
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
+				confirmID = p.FunctionCall.ID
+			}
+		}
+	}
+	if confirmID == "" {
+		t.Fatalf("turn 2 asked for no confirmation: %v", tsaTranscript(t, turn2))
+	}
+	listsBeforeResume := strictTS.listCalls.Load()
+
+	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
+	}}}}
+	turn3, err := tsaRunAll(t, r, confirmMsg)
+	if err == nil || !strings.Contains(err.Error(), "gated_op") || !strings.Contains(err.Error(), "strict_calendar") {
+		t.Fatalf("turn 3 error = %v (events: %v); want error naming gated_op and strict_calendar", err, tsaTranscript(t, turn3))
+	}
+	if got := strictTS.listCalls.Load(); got != listsBeforeResume {
+		t.Errorf("strictTS.Tools called %d times during unauthenticated resume, want 0 new calls", got-listsBeforeResume)
+	}
+	if got := confirmedRuns.Load(); got != 0 {
+		t.Errorf("gated_op ran %d times, want 0", got)
+	}
+	for _, ev := range turn3 {
+		for _, p := range ev.Content.Parts {
+			if p.FunctionResponse != nil && p.FunctionResponse.Name == "gated_op" {
+				t.Errorf("unexpected FunctionResponse persisted for gated_op: %v", p.FunctionResponse.Response)
+			}
+		}
+	}
+}
+
+func TestToolsetAuth_EarlyCredentialErrorSkipsLaterUnauthenticatedToolset(t *testing.T) {
+	var confirmedRuns atomic.Int32
+	gated, err := functiontool.New(functiontool.Config{
+		Name:                "gated_op",
+		Description:         "Needs confirmation.",
+		RequireConfirmation: true,
+	}, func(agent.Context, struct{}) (map[string]any, error) {
+		confirmedRuns.Add(1)
+		return map[string]any{"status": "ran"}, nil
+	})
+	if err != nil {
+		t.Fatalf("functiontool.New: %v", err)
+	}
+
+	failingTS := &tsaAuthToolset{
+		tsaToolset: &tsaToolset{name: "failing_ts", tools: func(agent.ReadonlyContext) []tool.Tool { return nil }},
+		config: func(call int) *toolauth.Config {
+			if call == 1 {
+				return tsaAPIKeyConfig("fail-key", "k-1")
+			}
+			return tsaOAuthConfig("fail-key", "app", "https://idp.example/token")
+		},
+	}
+	strictTS := &tsaStrictAuthToolsetWithTools{
+		name: "strict_ts",
+		key:  "strict-key",
+		cfg: func(call int) *toolauth.Config {
+			if call == 1 {
+				return tsaAPIKeyConfig("strict-key", "k-2")
+			}
+			return &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "strict-key"}
+		},
+	}
+	llm := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromFunctionCall("gated_op", map[string]any{}, genai.RoleModel),
+		genai.NewContentFromText("done", genai.RoleModel),
+	}}
+	errDown := errors.New("credential service down")
+	root := tsaAgent(t, llmagent.Config{
+		Name:     "assistant",
+		Model:    llm,
+		Tools:    []tool.Tool{gated},
+		Toolsets: []tool.Toolset{failingTS, strictTS},
+	})
+	tr := newTsaRunner(t, root, tsaFailingService{err: errDown})
+
+	turn1, err := tr.say("run gated_op")
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	var confirmID string
+	for _, ev := range turn1 {
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
+				confirmID = p.FunctionCall.ID
+			}
+		}
+	}
+	if confirmID == "" {
+		t.Fatalf("turn 1 asked for no confirmation: %v", tsaTranscript(t, turn1))
+	}
+	listsBeforeResume := strictTS.listCalls.Load()
+
+	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
+	}}}}
+	turn2, err := tsaRunAll(t, tr.r, confirmMsg)
+	if !errors.Is(err, errDown) {
+		t.Fatalf("turn 2 error = %v; want errDown", err)
+	}
+	if got := strictTS.listCalls.Load(); got != listsBeforeResume {
+		t.Errorf("strictTS.Tools called %d times after earlier toolset error, want 0 new calls", got-listsBeforeResume)
+	}
+	if got := confirmedRuns.Load(); got != 1 {
+		t.Errorf("gated_op ran %d times, want 1", got)
+	}
+	if diff := cmp.Diff([]string{`assistant: response gated_op {"status":"ran"}`}, tsaTranscript(t, turn2)); diff != "" {
+		t.Errorf("turn 2 events mismatch (-want +got):\n%s", diff)
+	}
+}
+
 type tsaLiveModel struct{ client *genai.Client }
 
 func (*tsaLiveModel) Name() string { return "live-model" }

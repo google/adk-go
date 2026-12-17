@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -239,6 +240,14 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 				toolsmap = make(map[string]tool.Tool, len(f.Tools))
 				for _, t := range f.Tools {
 					toolsmap[t.Name()] = t
+				}
+			}
+			if pendingNames := f.toolsetAuth.pendingNames(); len(pendingNames) > 0 {
+				for _, p := range parts {
+					if _, ok := toolsmap[p.FunctionCall.Name]; !ok {
+						yield(nil, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", ")))
+						return
+					}
 				}
 			}
 			ev, err := f.handleFunctionCalls(ctx, toolsmap, &model.LLMResponse{
