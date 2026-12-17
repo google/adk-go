@@ -72,44 +72,57 @@ func (okModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Se
 }
 
 // TestAgentRunAfterGraphWithSlowStdioServer pins that drawing the graph while
-// a stdio MCP server is still starting leaves the toolset usable. If the graph
-// canceled the listing, the MCP SDK would kill the server's process, and
-// mcptoolset, which cannot start that process again, would fail every later
-// run of the agent with "exec: Stdout already set".
+// a stdio MCP server is still starting does not cancel or kill the server at
+// toolsetWaitBudget, so both raw CommandTransport and non-reconnectable
+// wrapped transports (such as *mcp.LoggingTransport) finish starting and work
+// on later agent runs and graphs.
 func TestAgentRunAfterGraphWithSlowStdioServer(t *testing.T) {
-	shortenToolsetWait(t, 100*time.Millisecond)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSlowStdioServerHelper$")
-	cmd.Env = append(os.Environ(), slowStdioServerEnv+"=1")
-	ts, err := mcptoolset.New(mcptoolset.Config{Transport: &mcp.CommandTransport{Command: cmd}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ts.(io.Closer).Close() })
-	root, err := llmagent.New(llmagent.Config{Name: "root", Model: okModel{}, Toolsets: []tool.Toolset{ts}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, tc := range []struct {
+		name string
+		wrap func(mcp.Transport) mcp.Transport
+	}{
+		{name: "command", wrap: func(tr mcp.Transport) mcp.Transport { return tr }},
+		{name: "logging", wrap: func(tr mcp.Transport) mcp.Transport {
+			return &mcp.LoggingTransport{Transport: tr, Writer: io.Discard}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shortenToolsetWait(t, 100*time.Millisecond)
+			shortenToolsetListTimeout(t, 5*time.Second)
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSlowStdioServerHelper$")
+			cmd.Env = append(os.Environ(), slowStdioServerEnv+"=1")
+			ts, err := mcptoolset.New(mcptoolset.Config{Transport: tc.wrap(&mcp.CommandTransport{Command: cmd})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ts.(io.Closer).Close() })
+			root, err := llmagent.New(llmagent.Config{Name: "root", Model: okModel{}, Toolsets: []tool.Toolset{ts}})
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	// The dev UI requests the graph when the app is opened, before any run.
-	dot := buildGraphWithin(t, context.Background(), root, 10*time.Second)
-	if parseGraph(t, dot).IsNode("lookup") {
-		t.Fatalf("drew lookup before the server answered; the test needs a server slower than the graph's budget\n%s", dot)
-	}
+			// The dev UI requests the graph when the app is opened, before any run.
+			dot := buildGraphWithin(t, context.Background(), root, 10*time.Second)
+			if parseGraph(t, dot).IsNode("lookup") {
+				t.Fatalf("drew lookup before the server answered; the test needs a server slower than the graph's budget\n%s", dot)
+			}
 
-	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, err := range r.Run(context.Background(), "user", "s1", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
-		if err != nil {
-			t.Fatalf("agent run after the graph: %v", err)
-		}
-	}
+			r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, err := range r.Run(context.Background(), "user", "s1", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("agent run after the graph: %v", err)
+				}
+			}
 
-	// The listing the graph started has finished, so the next graph has the
-	// server's tool.
-	if dot := buildGraphWithin(t, context.Background(), root, 10*time.Second); lookupEdge(t, parseGraph(t, dot), "root", "lookup") == nil {
-		t.Errorf("missing edge root -> lookup once the server answered\n%s", dot)
+			// The listing the graph started has finished, so the next graph has the
+			// server's tool.
+			if dot := buildGraphWithin(t, context.Background(), root, 10*time.Second); lookupEdge(t, parseGraph(t, dot), "root", "lookup") == nil {
+				t.Errorf("missing edge root -> lookup once the server answered\n%s", dot)
+			}
+		})
 	}
 }
 
@@ -126,6 +139,7 @@ func TestAgentRunAfterGraphWithStalledServer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shortenToolsetWait(t, 100*time.Millisecond)
+			shortenToolsetListTimeout(t, 200*time.Millisecond)
 			srv := mcp.NewServer(&mcp.Implementation{Name: "stall", Version: "v0"}, nil)
 			mcp.AddTool(srv, &mcp.Tool{Name: "lookup"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct{}, error) {
 				return &mcp.CallToolResult{}, struct{}{}, nil

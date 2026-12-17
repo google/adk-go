@@ -21,7 +21,6 @@ import (
 	"iter"
 	"log/slog"
 	"reflect"
-	"sync"
 	"time"
 
 	"google.golang.org/genai"
@@ -34,23 +33,24 @@ import (
 )
 
 // toolsetWaitBudget is how long a graph waits for its toolsets to list their
-// tools, counted from the start of the graph, and how long a background
-// listing is allowed to run before its context is canceled. Every toolset in
+// tools before returning without any toolset still in flight. Every toolset in
 // the tree starts listing at once, so each gets the whole budget. A toolset
 // still listing when it runs out is left out of that graph and logged.
 //
-// Each listing runs on its own goroutine so the graph never waits past
-// toolsetWaitBudget for a toolset's shutdown (for a stdio MCP server that
-// ignores SIGTERM, the MCP SDK waits 5s after closing stdin and another 5s
-// after SIGTERM before killing the process, which would otherwise add up to 10s
-// and reach the web launcher's 15s write timeout). When the listing's budget
-// runs out, canceling its context frees any MCP session lock held during
-// connect so later agent runs and Close do not block forever, while mcptoolset's
-// reconnectable CommandTransport allows a slow stdio server to connect on the
-// next run.
+// Each listing runs on its own goroutine under context.WithoutCancel(ctx) with
+// toolsetListTimeout rather than toolsetWaitBudget: a slow server (such as npx
+// or uvx downloading on first start) is not killed by a 5s graph request and
+// finishes opening its session for later runs and graphs, while a server that
+// never answers is still canceled after toolsetListTimeout so any MCP session
+// lock is freed and Close does not block indefinitely. Running on a separate
+// goroutine also keeps the graph from waiting past toolsetWaitBudget for a
+// toolset's shutdown, well under the web launcher's 15s write timeout.
 //
-// It is a variable so tests can shorten it.
-var toolsetWaitBudget = 5 * time.Second
+// Both are variables so tests can shorten them.
+var (
+	toolsetWaitBudget  = 5 * time.Second
+	toolsetListTimeout = 30 * time.Second
+)
 
 // errStillListing is recorded for a toolset that was still listing its tools
 // when the graph stopped waiting for it.
@@ -77,16 +77,6 @@ type unkeyableListing struct {
 	listing *toolsetListing
 }
 
-var (
-	runningMu sync.Mutex
-	// running holds the listings that have not returned yet, so a graph built
-	// while one is running waits for it instead of starting another. Without
-	// it, an MCP server that never answers would leave one more goroutine
-	// behind on every graph request. A listing is removed once it returns.
-	running          = map[toolsetUse]*toolsetListing{}
-	runningUnkeyable []unkeyableListing
-)
-
 // keyable reports whether use can be a map key. A toolset or agent of an
 // uncomparable type, such as a struct holding a slice, would panic as one.
 func (use toolsetUse) keyable() (ok bool) {
@@ -105,44 +95,14 @@ func sameToolsetUse(a, b toolsetUse) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func deleteUnkeyableListing(use toolsetUse) {
-	for i, entry := range runningUnkeyable {
-		if sameToolsetUse(entry.use, use) {
-			runningUnkeyable = append(runningUnkeyable[:i], runningUnkeyable[i+1:]...)
-			return
-		}
-	}
-}
-
-// listTools returns the listing of use's tools, joining the one already running
-// for use, if any, or starting one.
-//
-// The listing runs on its own goroutine under a context that keeps ctx's values
-// with a toolsetWaitBudget deadline rather than ctx's cancellation, so a client
-// disconnect does not abort a shared listing early, while a stalled server still
-// unblocks within toolsetWaitBudget. See [toolsetWaitBudget].
+// listTools starts listing use's tools on a goroutine bounded by
+// toolsetListTimeout rather than ctx's cancellation or toolsetWaitBudget, so a
+// client disconnect or a fast graph response does not abort a slow-starting
+// toolset, while a server that never answers is still canceled after
+// toolsetListTimeout.
 func listTools(ctx context.Context, use toolsetUse) *toolsetListing {
-	shared := use.keyable()
-	runningMu.Lock()
-	defer runningMu.Unlock()
-	if shared {
-		if l, ok := running[use]; ok {
-			return l
-		}
-	} else {
-		for _, entry := range runningUnkeyable {
-			if sameToolsetUse(entry.use, use) {
-				return entry.listing
-			}
-		}
-	}
 	l := &toolsetListing{done: make(chan struct{})}
-	if shared {
-		running[use] = l
-	} else {
-		runningUnkeyable = append(runningUnkeyable, unkeyableListing{use: use, listing: l})
-	}
-	listBase, cancelList := context.WithTimeout(context.WithoutCancel(ctx), toolsetWaitBudget)
+	listBase, cancelList := context.WithTimeout(context.WithoutCancel(ctx), toolsetListTimeout)
 	listCtx := newGraphContext(listBase, use.agent)
 	go func() {
 		defer cancelList()
@@ -152,19 +112,9 @@ func listTools(ctx context.Context, use toolsetUse) *toolsetListing {
 			if r := recover(); r != nil {
 				l.tools, l.err = nil, &toolsetPanicError{value: r}
 			}
-			runningMu.Lock()
-			if shared {
-				delete(running, use)
-			} else {
-				deleteUnkeyableListing(use)
-			}
-			runningMu.Unlock()
 			close(l.done)
 		}()
 		l.tools, l.err = use.toolset.Tools(listCtx)
-		if l.err != nil && errors.Is(listBase.Err(), context.DeadlineExceeded) && errors.Is(l.err, context.DeadlineExceeded) {
-			l.err = errStillListing
-		}
 	}()
 	return l
 }
@@ -234,30 +184,21 @@ func (l *toolsetLister) start(root agent.Agent) {
 // then.
 func (l *toolsetLister) tools(a agent.Agent, toolset tool.Toolset) ([]tool.Tool, error) {
 	use := toolsetUse{agent: a, toolset: toolset}
-	listing, _ := l.findStarted(use)
-	for retried := false; ; {
-		if listing == nil {
-			listing = listTools(l.ctx, use)
-		}
-		select {
-		case <-listing.done:
-			// A prior graph's timed-out listing can still be tearing down when
-			// this graph begins; retry once it exits if our budget remains.
-			if !retried && errors.Is(listing.err, errStillListing) && l.waiting.Err() == nil {
-				retried = true
-				listing = nil
-				continue
-			}
-			return listing.tools, listing.err
-		case <-l.waiting.Done():
-		}
-		// Both can be ready at once, and select picks either.
-		select {
-		case <-listing.done:
-			return listing.tools, listing.err
-		default:
-			return nil, errStillListing
-		}
+	listing, ok := l.findStarted(use)
+	if !ok {
+		listing = listTools(l.ctx, use)
+	}
+	select {
+	case <-listing.done:
+		return listing.tools, listing.err
+	case <-l.waiting.Done():
+	}
+	// Both can be ready at once, and select picks either.
+	select {
+	case <-listing.done:
+		return listing.tools, listing.err
+	default:
+		return nil, errStillListing
 	}
 }
 

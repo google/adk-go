@@ -424,10 +424,10 @@ func buildGraph(toolsets *toolsetLister, graph, parentGraph *gographviz.Graph, i
 			}
 			tsTools, tsErr := toolsets.tools(agent, toolset)
 			if tsErr != nil {
-				// A toolset that needs a run (per-user auth, for example), an
-				// unreachable server or one still starting cannot list its tools
-				// here. Skip it, as adk-python does, so the rest of the graph
-				// still renders.
+				// Unlike adk-python (which awaits canonical_tools() without a timeout or
+				// error handling), skip a toolset that fails, panics, or exceeds
+				// toolsetWaitBudget so one broken or slow toolset does not fail the
+				// graph or hit the web launcher's 15s write timeout.
 				logSkippedToolset(toolsets.ctx, agent, toolset, tsErr)
 				continue
 			}
