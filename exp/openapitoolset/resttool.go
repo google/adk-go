@@ -352,9 +352,10 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(bytes.TrimPrefix(body, utf8BOM)))
 	dec.UseNumber()
 	var decoded any
-	// return the whole body if decode returns an error or there is more after decode (junk after json)
 	if err := dec.Decode(&decoded); err != nil || dec.More() {
-		// A 2xx body that is not JSON is handed back as text, as adk-python does.
+		// A 2xx body that is not JSON, or has data after the JSON value, is
+		// handed back as text, as adk-python does: json.loads rejects
+		// trailing data, while a Decoder would stop after the first value.
 		return map[string]any{"text": string(body)}, nil
 	}
 	if obj, ok := decoded.(map[string]any); ok {
