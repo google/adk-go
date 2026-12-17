@@ -338,7 +338,7 @@ func followUpAfterServerDrop(t *testing.T) {
 		t.Fatalf("live stream ended early with error type %T", result.err)
 	case fr := <-followUps:
 		if fr.ID != "call_1" || fr.Name != "lookup" {
-			t.Fatalf("conn 2 follow-up = %s/%s, want call_1/lookup", fr.ID, fr.Name)
+			t.Fatal("reconnected follow-up has the wrong call ID or tool name")
 		}
 		if fr.Response["error"] != streamingToolInternalError("lookup") {
 			t.Fatal("conn 2 error did not match the sanitized internal error")
@@ -408,7 +408,6 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = sess.Close() }()
 	events := make(chan *session.Event, 16)
 	go func() {
 		for ev, err := range seq {
@@ -426,6 +425,7 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 	stop := make(chan struct{})
 	defer func() {
 		close(stop)
+		_ = sess.Close() // Unblock writers already waiting inside Send.
 		writes.Wait()
 	}()
 	for range 4 {
@@ -523,11 +523,8 @@ func (m *blockedPendingMarshal) MarshalJSON() ([]byte, error) {
 }
 
 func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
-	for _, reconnect := range []bool{false, true} {
-		name := "write acknowledgment"
-		if reconnect {
-			name = "sender retirement"
-		}
+	for _, name := range []string{"write acknowledgment", "sender retirement", "cancel during retirement"} {
+		reconnect := name != "write acknowledgment"
 		t.Run(name, func(t *testing.T) {
 			const toolCall = `{"toolCall":{"functionCalls":[{"id":"call_1","name":"lookup","args":{}}]}}`
 			release := make(chan struct{})
@@ -579,8 +576,17 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 			}
 			f := newReconnectFlow(client, testLiveReconnectPolicy(4, 10))
 			f.Tools = []tool.Tool{lookup}
+			publishedCall := make(chan *genai.FunctionCall, 1)
 			f.AfterToolCallbacks = []AfterToolCallback{
 				func(_ agent.Context, _ tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
+					// Simulate a plugin rewriting the published call after the
+					// tool starts but before the pending event is constructed.
+					select {
+					case call := <-publishedCall:
+						call.ID = "edited_call"
+					case <-time.After(3 * time.Second):
+						t.Error("missing function call event")
+					}
 					result["blocked_write"] = pending
 					return result, err
 				},
@@ -592,12 +598,40 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 				t.Fatalf("start live flow: error type %T", err)
 			}
 			defer func() { _ = sess.Close() }()
-			done := startDrain(seq)
+			published := make(chan *genai.FunctionResponse, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for ev, err := range seq {
+					if err != nil || ev == nil || ev.LLMResponse.Content == nil {
+						continue
+					}
+					for _, part := range ev.LLMResponse.Content.Parts {
+						if part.FunctionCall != nil {
+							publishedCall <- part.FunctionCall
+						}
+						if part.FunctionResponse != nil {
+							published <- part.FunctionResponse
+						}
+					}
+				}
+			}()
 			close(sessReady)
 			select {
 			case <-pending.started:
 			case <-time.After(3 * time.Second):
 				t.Fatal("pending response never reached the sender")
+			}
+			// An event callback may rewrite the exposed response in place
+			// while the sender is blocked. It must not change the gate ID.
+			select {
+			case response := <-published:
+				if response.ID != "call_1" {
+					t.Error("published call mutation changed the pending response ID")
+				}
+				response.ID = "rewritten"
+			case <-time.After(3 * time.Second):
+				t.Fatal("missing pending event")
 			}
 			if reconnect {
 				dropFirst()
@@ -617,6 +651,15 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 				if sess.(*liveSessionImpl).waitPendingSent(waitCtx, "call_1") {
 					t.Fatal("follow-up released while its pending response was still being written")
 				}
+			}
+			if name == "cancel during retirement" {
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+					t.Fatal("canceled session still waiting for a blocked sender")
+				}
+				return
 			}
 			releasePending()
 			select {

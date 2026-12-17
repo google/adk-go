@@ -18,7 +18,10 @@ package toolerror
 // BeforeHandler preserves argument-validation and confirmation errors for the
 // model without treating unclassified custom-tool errors as safe to disclose.
 // Unwrap retains sentinel matching for direct RunStream callers.
-type BeforeHandler struct{ Err error }
+type BeforeHandler struct {
+	ToolName, CallID string
+	Err              error
+}
 
 func (e *BeforeHandler) Error() string { return e.Err.Error() }
 func (e *BeforeHandler) Unwrap() error { return e.Err }

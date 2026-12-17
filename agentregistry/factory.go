@@ -114,6 +114,17 @@ func (c *Client) egressClient(rawURL string, ec egressConfig) *http.Client {
 	base := ec.httpClient
 	if base == nil {
 		if isGoogleAPI(rawURL) {
+			// Reusing the registry's client differs in two ways from
+			// adk-python, whose MCP egress adds Authorization and
+			// Content-Type but never x-goog-user-project (_get_auth_headers).
+			// The client's transport also sends X-Goog-User-Project when
+			// GOOGLE_CLOUD_QUOTA_PROJECT or the credentials name a quota
+			// project, as every client built on the Google API transport does.
+			// And the headers that transport sets, Authorization among them,
+			// win over WithMCPHeaders, which clientWithHeaders sets before the
+			// transport runs. adk-python lets a registry-level header provider
+			// replace the bearer; Go has no such provider, and a caller
+			// replaces the credentials with WithMCPHTTPClient instead.
 			base = c.httpClient
 		} else {
 			base = http.DefaultClient

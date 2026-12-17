@@ -294,6 +294,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			// This is needed for the code executor to trigger another loop according to
 			// adk-python src/google/adk/flows/llm_flows/base_llm_flow.py BaseLlmFlow._postprocess_async.
 			if resp.Content == nil && resp.ErrorCode == "" && !resp.Interrupted && resp.GroundingMetadata == nil {
+				resp.dropped = true
 				continue
 			}
 
@@ -451,7 +452,7 @@ func toolsetPreprocess(ctx agent.InvocationContext, req *model.LLMRequest) error
 }
 
 func newResponseWithEventID(ctx context.Context, resp *model.LLMResponse) *responseWithEventID {
-	return &responseWithEventID{resp, platform.NewUUID(ctx)}
+	return &responseWithEventID{LLMResponse: resp, eventID: platform.NewUUID(ctx)}
 }
 
 func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, stateDelta map[string]any, artifactDelta map[string]int64) iter.Seq2[*responseWithEventID, error] {
@@ -507,10 +508,8 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 					yield(nil, err)
 					return
 				}
-				resp = &responseWithEventID{
-					LLMResponse: cbResp,
-					eventID:     resp.eventID,
-				}
+				resp.LLMResponse = cbResp
+				resp.recovered = true
 				err = cbErr
 			}
 			// Function call ID is optional in genai API and some models do not use the field.
@@ -525,10 +524,9 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 			}
 
 			if callbackResp != nil {
-				resp := &responseWithEventID{
-					LLMResponse: inheritModelFields(resp.LLMResponse, callbackResp),
-					eventID:     resp.eventID,
-				}
+				// generateContent decides whether the event id ends from this
+				// value once yield returns, so store the emitted response on it.
+				resp.LLMResponse = keepCacheMetadata(resp.LLMResponse, callbackResp)
 				if !yield(resp, nil) {
 					return
 				}
@@ -548,60 +546,32 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 	}
 }
 
-// inheritModelFields carries fields that describe the model call, rather than
-// the response content, from a response onto the after-model callback's
-// replacement for it.
+// keepCacheMetadata carries CacheMetadata from original onto replacement when
+// replacement leaves it unset.
 //
-// A callback that rebuilds the response, for example to scrub its text, is
-// still answering the same model call. If the replacement drops Partial, every
-// streamed delta looks final: SSE clients render each delta as a complete
-// turn and the runner persists each one as a separate session event. If it
-// drops TurnComplete, clients never see the turn end. If it drops
-// UsageMetadata, the call disappears from token accounting, and context
-// caching, which sizes a cache from the previous prompt's token count, never
-// creates one. If it drops CacheMetadata, the session loses track of the cache
-// the call used: the next turn creates another instead of reusing it.
-//
-// Partial and TurnComplete are plain bools, so an unset value cannot be told
-// apart from an explicit false; a delta is never final while the stream
-// continues, so a partial original keeps its replacement partial, and a
-// response that ended the turn keeps its replacement ending it. UsageMetadata
-// and CacheMetadata set on the replacement are respected. The replacement is
-// copied rather than modified, and returned as is when nothing needs filling.
-//
-// adk-python carries the first three fields but not the cache state
-// (flows/llm_flows/core/_finalizer.py, _inherit_unset_model_fields), so a
-// callback that replaces every reply leaves it caching nothing.
-func inheritModelFields(original, replacement *model.LLMResponse) *model.LLMResponse {
-	if original == nil {
-		return replacement
-	}
-	inheritPartial := original.Partial && !replacement.Partial
-	inheritTurnComplete := original.TurnComplete && !replacement.TurnComplete
-	inheritUsage := original.UsageMetadata != nil && replacement.UsageMetadata == nil
-	inheritCache := original.CacheMetadata != nil && replacement.CacheMetadata == nil
-	if !inheritPartial && !inheritTurnComplete && !inheritUsage && !inheritCache {
+// CacheMetadata tracks the session's active context cache; without it, a
+// callback that rewrites or fills in a reply causes the runner to delete or
+// recreate the cache on the next turn. It copies replacement rather than
+// mutating it, and returns replacement as is when nothing needs copying.
+func keepCacheMetadata(original, replacement *model.LLMResponse) *model.LLMResponse {
+	if original == nil || original.CacheMetadata == nil || replacement.CacheMetadata != nil {
 		return replacement
 	}
 	merged := *replacement
-	if inheritPartial {
-		merged.Partial = true
-	}
-	if inheritTurnComplete {
-		merged.TurnComplete = true
-	}
-	if inheritUsage {
-		merged.UsageMetadata = original.UsageMetadata
-	}
-	if inheritCache {
-		merged.CacheMetadata = original.CacheMetadata
-	}
+	merged.CacheMetadata = original.CacheMetadata
 	return &merged
 }
 
+// responseWithEventID pairs a response with the id of the event it belongs to.
+// callLLM updates LLMResponse on callback replacements and sets recovered when
+// an on-model-error callback supplies a response; runOneStep sets dropped when
+// it skips an empty response. generateContent reads these fields after yield
+// returns to decide whether the event id ends.
 type responseWithEventID struct {
 	*model.LLMResponse
-	eventID string
+	eventID   string
+	recovered bool
+	dropped   bool
 }
 
 // generateContent wraps the LLM call with tracing and logging.
@@ -621,10 +591,12 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 		ctx := ctx.WithContext(spanCtx)
 		return func(yield func(*responseWithEventID, error) bool) {
 			// The partial chunks of a streamed response share one event id with
-			// the response that completes them. A complete response ends the id,
-			// and so does an error, because an on-model-error callback may turn
-			// it into a saved event. A new id is drawn when the next response
-			// arrives, never ahead of one.
+			// the response that completes them. An unrecovered error or an
+			// emitted complete response ends the id; a dropped empty response
+			// keeps it open. Whether the response was recovered, dropped, or
+			// left partial is read after yield returns, because on-model-error
+			// and after-model callbacks can replace it. A new id is drawn when
+			// the next response arrives, never ahead of one.
 			var eventID string
 			for resp, err := range m.GenerateContent(ctx, req, useStream) {
 				if resp == nil && err == nil {
@@ -634,11 +606,13 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 				if eventID == "" {
 					eventID = platform.NewUUID(ctx)
 				}
-				if !yield(&responseWithEventID{resp, eventID}, err) {
+				emitted := &responseWithEventID{LLMResponse: resp, eventID: eventID}
+				if !yield(emitted, err) {
 					return
 				}
-				// resp is non-nil whenever err is nil; the empty case is skipped above.
-				if err != nil || !resp.Partial {
+				// emitted.LLMResponse is non-nil whenever err is nil or
+				// emitted.recovered is true; the empty case is skipped above.
+				if (err != nil && !emitted.recovered) || (!emitted.dropped && !emitted.Partial) {
 					eventID = ""
 				}
 			}
@@ -906,147 +880,22 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 	for i, fnCall := range fnCalls {
 		tasks[i] = func(taskCtx context.Context) {
 			sctx, span := telemetry.StartExecuteToolSpan(taskCtx, telemetry.StartExecuteToolSpanParams{
-				ToolName: fnCall.Name,
-				Args:     fnCall.Args,
+				ToolName:  fnCall.Name,
+				Args:      fnCall.Args,
+				AgentName: ctx.Agent().Name(),
+				Tool:      toolsDict[fnCall.Name],
 			})
-			defer span.End()
-			toolCallCtx := ctx.WithContext(sctx)
-			var confirmation *toolconfirmation.ToolConfirmation
-			if toolConfirmations != nil {
-				confirmation = toolConfirmations[fnCall.ID]
-			}
-			toolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
-			// The callbacks and the tool may edit the arguments; the function
-			// call event keeps the ones the model sent. A call without args
-			// reaches them as an empty map, so a tool that returns its args, as
-			// set_model_response does, returns an object rather than nil.
-			args := cloneArgs(fnCall.Args)
-
-			var result map[string]any
-			var curTool tool.Tool
-			if fnCall.Name == "stop_streaming" {
-				funcToStop, _ := fnCall.Args["function_name"].(string)
-				var status string
-				if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
-					status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
-				} else {
-					status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
+			completed := false
+			defer func() {
+				if !completed {
+					telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+						Error: errToolCallPanicked,
+					})
 				}
-				result = map[string]any{"status": status}
-			} else {
-				var found bool
-				curTool, found = toolsDict[fnCall.Name]
-				if !found {
-					// Before-tool callbacks may answer a call to a tool that does not
-					// exist. Their answer then goes through the on-tool-error and
-					// after-tool callbacks, as for a tool that exists.
-					missing := &fakeTool{name: fnCall.Name}
-					var err error
-					result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
-					if result != nil || err != nil {
-						result = f.finishToolCall(toolCtx, missing, args, result, err)
-					} else {
-						// Nothing answered and no tool runs, so the after-tool
-						// callbacks are skipped.
-						lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
-						result, err = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
-						switch {
-						case err == lookupErr: // No on-tool-error callback answered.
-							result = toolNotFoundResponse(fnCall.Name, toolNames)
-						case err != nil:
-							errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
-							result = map[string]any{"error": errText}
-						}
-					}
-				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					result = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
-				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
-					err := newToolNotFoundError(fnCall.Name, toolNames)
-					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
-					if err != nil {
-						errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
-						result = map[string]any{"error": errText}
-					}
-				} else {
-					result = f.callTool(toolCtx, funcTool, args)
-				}
-			}
-
-			if result == nil {
-				if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
-					return
-				}
-				if curTool != nil && curTool.IsLongRunning() {
-					return
-				}
-				result = map[string]any{"result": nil}
-			}
-
-			parts := []*genai.Part{
-				{
-					FunctionResponse: &genai.FunctionResponse{
-						ID:       fnCall.ID,
-						Name:     fnCall.Name,
-						Response: result,
-					},
-				},
-			}
-			// SkipSummarization causes the parent agent loop to terminate on this
-			// event (see session.Event.IsFinalResponse) without the LLM ever
-			// seeing the function response. Since most UIs don't render function
-			// response parts, attach the result as a visible text part so it
-			// isn't silently dropped from the terminal event.
-			//
-			// This only applies to tools that opt in via
-			// SkipSummarizationResultDisplayer (agenttool): SkipSummarization is
-			// also set by tools whose result is an internal detail never meant
-			// for display - e.g. a pending tool confirmation (see
-			// RequestedToolConfirmations above) or a UI/widget tool's
-			// acknowledgement - and those must not have their result leaked into
-			// a visible text part.
-			if actions := toolCtx.Actions(); actions.SkipSummarization {
-				if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
-					if text, ok := displayableToolResultText(result); ok {
-						parts = append(parts, &genai.Part{Text: text})
-					}
-				}
-			}
-
-			ev := session.NewEvent(ctx, ctx.InvocationID())
-			ev.LLMResponse = model.LLMResponse{
-				Content: &genai.Content{
-					Role:  "user",
-					Parts: parts,
-				},
-			}
-			ev.Author = ctx.Agent().Name()
-			ev.Branch = ctx.Branch()
-			ev.Actions = *toolCtx.Actions()
-			// A tool handler holds this EventActions for the whole call, and
-			// everything on it lands on the persisted event. Compaction is the
-			// framework's to write: see session.EventActions.Compaction.
-			ev.Actions.Compaction = nil
-
-			traceTool := curTool
-			if traceTool == nil {
-				traceTool = &fakeTool{name: fnCall.Name}
-			}
-			var toolErr error
-			resultErr := result["error"]
-			if resultErr != nil {
-				if err, ok := resultErr.(error); ok {
-					toolErr = err
-				} else if errStr, ok := resultErr.(string); ok {
-					toolErr = errors.New(errStr)
-				}
-			}
-			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
-				Description:   traceTool.Description(),
-				ResponseEvent: ev,
-				Error:         toolErr,
-			})
-
-			fnResponseEvents[i] = ev
+				span.End()
+			}()
+			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess)
+			completed = true
 		}
 	}
 	platform.RunTasks(ctx, tasks)
@@ -1055,6 +904,166 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 		return mergedEvent, err
 	}
 	return mergedEvent, nil
+}
+
+var errToolCallPanicked = errors.New("tool call panicked")
+
+func (f *Flow) executeFunctionCall(
+	toolCallCtx agent.InvocationContext,
+	span *telemetry.ExecuteToolSpan,
+	toolsDict map[string]tool.Tool,
+	toolNames []string,
+	fnCall *genai.FunctionCall,
+	toolConfirmations map[string]*toolconfirmation.ToolConfirmation,
+	liveSess *liveSessionImpl,
+) *session.Event {
+	var confirmation *toolconfirmation.ToolConfirmation
+	if toolConfirmations != nil {
+		confirmation = toolConfirmations[fnCall.ID]
+	}
+	toolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
+	// The callbacks and the tool may edit the arguments; the function
+	// call event keeps the ones the model sent. A call without args
+	// reaches them as an empty map, so a tool that returns its args, as
+	// set_model_response does, returns an object rather than nil.
+	args := cloneArgs(fnCall.Args)
+
+	var result map[string]any
+	// toolRunErr preserves the original Go error behind result["error"] so
+	// telemetry sees its real type and can distinguish cancellation.
+	var toolRunErr error
+	var curTool tool.Tool
+	if fnCall.Name == "stop_streaming" {
+		funcToStop, _ := fnCall.Args["function_name"].(string)
+		var status string
+		if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
+			status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
+		} else {
+			status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
+		}
+		result = map[string]any{"status": status}
+	} else {
+		var found bool
+		curTool, found = toolsDict[fnCall.Name]
+		if !found {
+			// Before-tool callbacks may answer a call to a tool that does not
+			// exist. Their answer then goes through the on-tool-error and
+			// after-tool callbacks, as for a tool that exists.
+			missing := &fakeTool{name: fnCall.Name}
+			var err error
+			result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
+			if result != nil || err != nil {
+				result, toolRunErr = f.finishToolCall(toolCtx, missing, args, result, err)
+			} else {
+				// Nothing answered and no tool runs, so the after-tool
+				// callbacks are skipped.
+				lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
+				result, err = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
+				switch {
+				case err == lookupErr: // No on-tool-error callback answered.
+					result, toolRunErr = toolNotFoundResponse(fnCall.Name, toolNames), err
+				case err != nil:
+					errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+					result, toolRunErr = map[string]any{"error": errText}, err
+				}
+			}
+		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
+			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
+		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
+			err := newToolNotFoundError(fnCall.Name, toolNames)
+			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
+			if err != nil {
+				errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+				result, toolRunErr = map[string]any{"error": errText}, err
+			}
+		} else {
+			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+		}
+	}
+
+	if result == nil {
+		if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
+			return nil
+		}
+		if curTool != nil && curTool.IsLongRunning() {
+			return nil
+		}
+		result = map[string]any{"result": nil}
+	}
+
+	parts := []*genai.Part{
+		{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:       fnCall.ID,
+				Name:     fnCall.Name,
+				Response: result,
+			},
+		},
+	}
+	// SkipSummarization causes the parent agent loop to terminate on this
+	// event (see session.Event.IsFinalResponse) without the LLM ever
+	// seeing the function response. Since most UIs don't render function
+	// response parts, attach the result as a visible text part so it
+	// isn't silently dropped from the terminal event.
+	//
+	// This only applies to tools that opt in via
+	// SkipSummarizationResultDisplayer (agenttool): SkipSummarization is
+	// also set by tools whose result is an internal detail never meant
+	// for display - e.g. a pending tool confirmation (see
+	// RequestedToolConfirmations above) or a UI/widget tool's
+	// acknowledgement - and those must not have their result leaked into
+	// a visible text part.
+	if actions := toolCtx.Actions(); actions.SkipSummarization {
+		if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
+			if text, ok := displayableToolResultText(result); ok {
+				parts = append(parts, &genai.Part{Text: text})
+			}
+		}
+	}
+
+	ev := session.NewEvent(toolCallCtx, toolCallCtx.InvocationID())
+	ev.LLMResponse = model.LLMResponse{
+		Content: &genai.Content{
+			Role:  "user",
+			Parts: parts,
+		},
+	}
+	ev.Author = toolCallCtx.Agent().Name()
+	ev.Branch = toolCallCtx.Branch()
+	ev.Actions = *toolCtx.Actions()
+	// A tool handler holds this EventActions for the whole call, and
+	// everything on it lands on the persisted event. Compaction is the
+	// framework's to write: see session.EventActions.Compaction.
+	ev.Actions.Compaction = nil
+
+	traceTool := curTool
+	if traceTool == nil {
+		traceTool = &fakeTool{name: fnCall.Name}
+	}
+	toolErr := toolRunErr
+	resultErr := result["error"]
+	if toolErr == nil && resultErr != nil {
+		if err, ok := resultErr.(error); ok {
+			toolErr = err
+		} else if errStr, ok := resultErr.(string); ok {
+			toolErr = errors.New(errStr)
+		}
+	}
+	// A HITL confirmation pause is expected control flow, not a tool failure.
+	if errors.Is(toolErr, tool.ErrConfirmationRequired) {
+		toolErr = nil
+	}
+	// A recovered panic's own text holds the panic value and the stack.
+	if p, ok := errors.AsType[*toolinternal.PanicError](toolErr); ok {
+		toolErr = p.Redacted()
+	}
+	telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+		Description:   traceTool.Description(),
+		ResponseEvent: ev,
+		Error:         toolErr,
+	})
+
+	return ev
 }
 
 func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any, err error) (map[string]any, error) {
@@ -1136,7 +1145,9 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+// callTool runs the tool and its callbacks, returning the function response
+// map and the underlying error if result["error"] was produced from one.
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
@@ -1146,7 +1157,7 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
-func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) map[string]any {
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) (map[string]any, error) {
 	// A streaming tool goes through the same callback pipeline as a plain
 	// function tool, in live mode and outside it, as it does in adk-python.
 	// A callback that answers the call or fails it keeps the stream from starting.
@@ -1195,14 +1206,14 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
 		cancel()
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
-		return map[string]any{"error": errText}
+		return map[string]any{"error": errText}, cbErr
 	}
 	// A stop_streaming call in the same batch can run while the after-tool
-	// callbacks do. It finds this call registered, cancels it and reports
+	// callbacks do. It finds this tool registered, cancels it and reports
 	// success, so the stream must not start once they return.
 	if cancelCtx.Err() != nil {
 		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
-		return response
+		return response, nil
 	}
 	liveSess.expectPendingSent(callID)
 	go func() {
@@ -1229,7 +1240,7 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 					Role: "user",
 					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
 						ID: callID, Name: streamTool.Name(),
-						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), err)},
+						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), callID, err)},
 					}}},
 				}
 				// A failed send means the session is already closing.
@@ -1250,19 +1261,19 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 			}
 		}
 	}()
-	return response
+	return response, nil
 }
 
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
-// function response for the model.
-func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+// function response for the model along with any remaining error.
+func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
 	if err != nil {
 		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
+		return map[string]any{"error": errText}, err
 	}
-	return response
+	return response, nil
 }
 
 // finishToolCallResult is finishToolCall without the final step of turning an
@@ -1383,8 +1394,8 @@ func (f *Flow) invokeOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool,
 // streamingToolErrorMessage preserves schema validation and confirmation
 // messages; other live failures use the same generic response as adk-python.
 // Unlike Python, Go does not log raw failures because tools may return private data.
-func streamingToolErrorMessage(toolName string, err error) string {
-	if before, ok := err.(*toolerror.BeforeHandler); ok {
+func streamingToolErrorMessage(toolName, callID string, err error) string {
+	if before, ok := err.(*toolerror.BeforeHandler); ok && before.ToolName == toolName && before.CallID == callID {
 		return before.Error()
 	}
 	return streamingToolInternalError(toolName)

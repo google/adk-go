@@ -117,7 +117,7 @@ func liveFrameworkErrorMessage(t *testing.T, lookup tool.Tool, input map[string]
 		if err == nil {
 			t.Fatal("expected preflight or handler error")
 		}
-		return streamingToolErrorMessage(lookup.Name(), err)
+		return streamingToolErrorMessage(lookup.Name(), "call_1", err)
 	}
 	t.Fatal("missing streaming error")
 	return ""
@@ -206,7 +206,8 @@ func TestLiveConfirmationWrapperErrorClassification(t *testing.T) {
 }
 
 // A caller can capture a framework error without importing its internal type.
-func TestStreamingHandlerReyieldedFrameworkError(t *testing.T) {
+func captureConfirmationError(t *testing.T, callID string) error {
+	t.Helper()
 	type args struct{}
 	source, err := functiontool.NewStreaming(functiontool.Config{Name: "source", RequireConfirmation: true}, func(agent.Context, args) iter.Seq2[string, error] {
 		return func(func(string, error) bool) { t.Error("unapproved source handler ran") }
@@ -219,28 +220,57 @@ func TestStreamingHandlerReyieldedFrameworkError(t *testing.T) {
 		RunStream(agent.Context, any) iter.Seq2[string, error]
 	})
 	var captured error
-	for _, err := range stream.RunStream(agent.NewToolContext(ctx, "source_call", &session.EventActions{}, nil), map[string]any{}) {
+	for _, err := range stream.RunStream(agent.NewToolContext(ctx, callID, &session.EventActions{}, nil), map[string]any{}) {
 		captured = err
 	}
 	if !errors.Is(captured, tool.ErrConfirmationRequired) {
 		t.Fatal("did not capture framework error")
 	}
-	lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"}, func(agent.Context, args) iter.Seq2[string, error] {
+	return captured
+}
+
+func TestCustomStreamReyieldedConfirmation(t *testing.T) {
+	for _, tc := range []struct{ name, callID string }{
+		{"lookup", "call_1"},  // Same ID, different tool.
+		{"source", "earlier"}, // Same tool, different call.
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := &failingCustomStream{Tool: &mockFunctionTool{name: tc.name}, failure: captureConfirmationError(t, tc.callID)}
+			result := liveToolFailure(t, stream, map[string]any{}, nil)
+			if result.Response["error"] != streamingToolInternalError(tc.name) {
+				t.Fatal("forwarded another call's confirmation")
+			}
+		})
+	}
+}
+
+func TestStreamingHandlerReyieldedFrameworkError(t *testing.T) {
+	type args struct{}
+	captured := captureConfirmationError(t, "call_1")
+	lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "source"}, func(agent.Context, args) iter.Seq2[string, error] {
 		return func(yield func(string, error) bool) { yield("", captured) }
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockAgent{name: "a"}})
+	stream := lookup.(interface {
+		RunStream(agent.Context, any) iter.Seq2[string, error]
+	})
+	var wrapped error
+	for _, err := range stream.RunStream(agent.NewToolContext(ctx, "call_1", &session.EventActions{}, nil), map[string]any{}) {
+		wrapped = err
+	}
+	if !errors.Is(wrapped, captured) || wrapped.Error() != captured.Error() {
+		t.Fatal("handler wrapper lost the original error or changed its text")
+	}
 	result := liveToolFailure(t, lookup, map[string]any{}, nil)
-	if result.Response["error"] != streamingToolInternalError("lookup") {
+	if result.Response["error"] != streamingToolInternalError("source") {
 		t.Fatal("live handler re-yielded a trusted framework error")
 	}
 }
 
-// A handler's own error still matches errors.Is after RunStream. The live text
-// check cannot catch a wrap that keeps Error() but drops Unwrap, since %v would
-// produce the same string.
-func TestStreamingHandlerErrorMatchesErrorsIs(t *testing.T) {
+func TestStreamingHandlerPreservesOrdinaryError(t *testing.T) {
 	type args struct {
 		Value string `json:"value"`
 	}
@@ -258,6 +288,9 @@ func TestStreamingHandlerErrorMatchesErrorsIs(t *testing.T) {
 	var got error
 	for _, err := range stream.RunStream(agent.NewToolContext(ctx, "call_1", &session.EventActions{}, nil), map[string]any{"value": "v"}) {
 		got = err
+	}
+	if got != sentinel {
+		t.Fatal("ordinary handler error was replaced")
 	}
 	if !errors.Is(got, sentinel) {
 		t.Fatal("handler error no longer matches the original sentinel")

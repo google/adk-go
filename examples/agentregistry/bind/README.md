@@ -15,7 +15,7 @@ Two facts about real catalogs fall out of that, and the sample handles both:
 - **A capability may have no provider.** Then there is nothing to bind and the sample says so.
 - **A capability may have several.** Tool names are not unique across servers — in a stock project both `run.googleapis.com` and `agentregistry.googleapis.com` declare `list_services`, meaning entirely different things. The sample takes the first and names the others rather than guessing silently. Choosing between them is policy (a trusted publisher, an allowlist), so it belongs in your application, not here — and a generic tool name is the real smell.
 
-Egress auth stays free along the way: an MCP server on `*.googleapis.com` inherits the credentials the registry client already holds, so nothing in this sample builds an OAuth client.
+Egress auth stays free along the way: an MCP server on `https://*.googleapis.com` inherits the credentials the registry client already holds, so nothing in this sample builds an OAuth client.
 
 ## Workflow
 
@@ -46,7 +46,7 @@ sequenceDiagram
 
 1. Scan the catalog for every server whose declared `Tools` include the wanted name.
 2. Take the first, logging any others so a surprising pick is visible.
-3. `MCPToolset` the winner, hand it to `llmagent.New`, serve through the launcher. That resolves the endpoint; the MCP session opens on the first model turn.
+3. `MCPToolset` the winner, hand it to `llmagent.New`, serve through the launcher. That resolves the endpoint; the MCP session opens on the first model turn, and `run` closes the toolset when it returns.
 
 The live tool set comes from the MCP server itself once connected — the catalog metadata can lag behind it, and is only used to *choose*.
 
@@ -116,7 +116,7 @@ names the location it searched, because that is the other way this fails — a
 
 ```text
 $ REGISTRY_TOOL=send_carrier_pigeon go run ./examples/agentregistry/bind/ console
-Failed to find a provider for "send_carrier_pigeon" in projects/my-project/locations/global:
+failed to find a provider for "send_carrier_pigeon" in projects/my-project/locations/global:
 no registered MCP server declares this tool; run the discover sample to see what is available
 ```
 

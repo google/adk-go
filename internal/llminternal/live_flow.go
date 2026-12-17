@@ -400,13 +400,11 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							// Reported, not acted on here: the loop owns the gate.
 							// Claimed only by the write that this target names, so
 							// a write of other content leaves it for its own.
-							if target := reportTarget.Load(); target == req.Content {
-								if reportTarget.CompareAndSwap(target, nil) {
-									select {
-									case written <- req.Content:
-									case <-connCtx.Done():
-										return
-									}
+							if reportTarget.CompareAndSwap(req.Content, nil) {
+								select {
+								case written <- req.Content:
+								case <-connCtx.Done():
+									return
 								}
 							}
 						}
@@ -476,15 +474,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 
 			for !reconnect {
-				// A connection error outranks everything else this loop can
-				// do. The reader parks an error on errChan the moment Recv
-				// fails, but a select picks among ready cases at random, so
-				// without this the loop could hand pendingSend to a sender
-				// whose socket is already gone, or act on the write it
-				// reports, before it sees the error. Either would open the
-				// gate on a dead connection and let that sender take the
-				// follow-up. Check here first, every iteration, so the error
-				// is handled before any case below is armed or read.
+				// Handle an already queued error before offering the sender
+				// more work. A single select could choose a pending write
+				// even when the reader has already reported a disconnect.
 				select {
 				case ce := <-errChan:
 					if !handleConnError(ce) {
@@ -524,7 +516,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					}
 					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 					var tools map[string]tool.Tool
+					var calls *model.LLMResponse
 					if len(fnCalls) > 0 {
+						// Keep call IDs stable across publication and tool callbacks.
+						snapshot := ev.LLMResponse
+						snapshot.Content = copyContent(snapshot.Content)
+						calls = &snapshot
 						tools = make(map[string]tool.Tool, len(f.Tools))
 						for _, t := range f.Tools {
 							tools[t.Name()] = t
@@ -566,22 +563,25 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						reconnectAttempts = 0
 						currentBackoff = policy.initialBackoff
 					}
-					if len(fnCalls) > 0 {
-						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &ev.LLMResponse, sess)
+					if calls != nil {
+						respEv, err := f.handleLiveFunctionCalls(ctx, tools, calls, sess)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()
 							return
 						}
 						if respEv != nil {
+							// Event callbacks may rewrite response IDs in place. Keep
+							// the sender and its acknowledgment on the original IDs.
+							responseContent := copyContent(respEv.LLMResponse.Content)
 							if !sess.pushEvent(respEv) {
 								cleanup()
 								return
 							}
 							// Check if task_completed was invoked.
 							var isTaskCompleted bool
-							if respEv.LLMResponse.Content != nil {
-								for _, part := range respEv.LLMResponse.Content.Parts {
+							if responseContent != nil {
+								for _, part := range responseContent.Parts {
 									if part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
 										isTaskCompleted = true
 										break
@@ -597,7 +597,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							// goroutine, the connection's only writer, and name it
 							// as the one to report once written, before the sender
 							// can take it.
-							pendingSend = respEv.LLMResponse.Content
+							pendingSend = responseContent
 							handedOff = false
 							reportTarget.Store(pendingSend)
 						}
@@ -637,7 +637,14 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// parked on inputCh and written to the closed socket, where Send
 			// reports nil and the follow-up is lost. A pending response the
 			// sender did write already opened its gate.
-			<-senderDone
+			select {
+			case <-senderDone:
+			case <-ctx.Done():
+				sess.setFinalError(ctx.Err())
+				return
+			case <-sess.done:
+				return
+			}
 			sess.markPendingSent(pendingSend)
 
 			if !reconnect {

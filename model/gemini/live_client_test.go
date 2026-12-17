@@ -477,8 +477,8 @@ func TestLiveClient_PreservesHTTPOptionsAndDoesNotMutateCallerConfig(t *testing.
 	if got := h.headers.Values("User-Agent"); len(got) != 1 || got[0] != adk {
 		t.Errorf("handshake User-Agent = %q, want [%q]", got, adk)
 	}
-	if got := h.headers.Values("X-Goog-Api-Client"); len(got) != 1 || got[0] != adk+" my-app/1.0" {
-		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q]", got, adk+" my-app/1.0")
+	if got := h.headers.Values("X-Goog-Api-Client"); !isLiveAPIClient(got, adk+" my-app/1.0") {
+		t.Errorf("handshake X-Goog-Api-Client = %q, want [%q, \"google-genai-sdk/...\"]", got, adk+" my-app/1.0")
 	}
 	if got := h.headers.Values("X-Key"); len(got) != 1 || got[0] != "k" {
 		t.Errorf("handshake X-Key = %q, want [\"k\"]", got)

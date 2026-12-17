@@ -226,6 +226,40 @@ func TestPartsDataPartConversionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPartsNonObjectDataPartRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		data any
+	}{
+		{name: "array", data: []any{"a", "b"}},
+		{name: "string", data: "hello"},
+		{name: "number", data: float64(42)},
+		{name: "boolean", data: true},
+		{name: "null", data: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a2aPart := a2a.NewDataPart(tc.data)
+
+			genaiParts, err := ToGenAIParts([]*a2a.Part{a2aPart})
+			if err != nil {
+				t.Fatalf("ToGenAIParts() error = %v, want nil", err)
+			}
+			if len(genaiParts) != 1 {
+				t.Fatalf("ToGenAIParts() returned %d parts, want 1", len(genaiParts))
+			}
+
+			got, err := ToA2AParts(genaiParts, nil)
+			if err != nil {
+				t.Fatalf("ToA2AParts() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff([]*a2a.Part{a2aPart}, got); diff != "" {
+				t.Fatalf("ToA2AParts() wrong result (+got,-want)\ndiff = %s", diff)
+			}
+		})
+	}
+}
+
 func TestToGenAIPartsEmptyText(t *testing.T) {
 	thought := a2a.NewTextPart("")
 	thought.SetMeta(ToA2AMetaKey("thought"), true)

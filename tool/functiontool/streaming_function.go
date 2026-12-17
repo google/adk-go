@@ -155,15 +155,18 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 			}
 		}()
 
+		failBeforeHandler := func(err error) {
+			yield("", &toolerror.BeforeHandler{ToolName: f.Name(), CallID: ctx.FunctionCallID(), Err: err})
+		}
 		m, ok := args.(map[string]any)
 		if !ok {
-			yield("", &toolerror.BeforeHandler{Err: fmt.Errorf("unexpected args type, got: %T", args)})
+			failBeforeHandler(fmt.Errorf("unexpected args type, got: %T", args))
 			return
 		}
 		input, validationFailed, err := typeutil.ConvertWithValidationResult[map[string]any, TArgs](m, f.inputSchema)
 		if err != nil {
 			if validationFailed {
-				yield("", &toolerror.BeforeHandler{Err: err})
+				failBeforeHandler(err)
 			} else {
 				yield("", &handlerError{err: err})
 			}
@@ -172,7 +175,7 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 
 		if confirmation := ctx.ToolConfirmation(); confirmation != nil {
 			if !confirmation.Confirmed {
-				yield("", &toolerror.BeforeHandler{Err: fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected)})
+				failBeforeHandler(fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected))
 				return
 			}
 		} else {
@@ -187,17 +190,19 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 					fmt.Sprintf("Please approve or reject the tool call %s() by responding with a FunctionResponse with an expected ToolConfirmation payload.",
 						f.Name()), nil)
 				if err != nil {
-					yield("", &toolerror.BeforeHandler{Err: err})
+					failBeforeHandler(err)
 					return
 				}
 				ctx.Actions().SkipSummarization = true
-				yield("", &toolerror.BeforeHandler{Err: fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired)})
+				failBeforeHandler(fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired))
 				return
 			}
 		}
 
 		for res, err := range f.handler(ctx, input) {
-			if err != nil {
+			// A handler may return a captured preflight error. Only that
+			// marker needs hiding; keep ordinary errors intact for callbacks.
+			if _, marked := err.(*toolerror.BeforeHandler); marked {
 				err = &handlerError{err: err}
 			}
 			if !yield(res, err) {
