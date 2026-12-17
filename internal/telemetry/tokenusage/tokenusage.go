@@ -13,11 +13,12 @@
 // limitations under the License.
 
 // Package tokenusage works out the tokens one model call spent, the way the
-// client inference metrics report them.
+// client inference metrics report them, and accumulates them across calls.
 package tokenusage
 
 import (
 	"slices"
+	"sync"
 
 	"google.golang.org/genai"
 
@@ -42,11 +43,53 @@ type Usage struct {
 	CacheReadDetails []*genai.ModalityTokenCount
 }
 
+// Total returns Input plus Output rather than the model-reported total so it
+// always agrees with the two directions.
+func (u Usage) Total() int64 {
+	return u.Input + u.Output
+}
+
 // Reported reports whether this usage carries any input or output tokens.
 // Because genai.GenerateContentResponseUsageMetadata uses plain int32 fields,
 // explicit zeros are indistinguishable from omitted counts.
 func (u Usage) Reported() bool {
 	return u.Input != 0 || u.Output != 0
+}
+
+// Add folds another call's scalar token counts into u. Per-modality details
+// describe a single call and are left unchanged.
+func (u *Usage) Add(other Usage) {
+	u.Input += other.Input
+	u.Output += other.Output
+	u.CacheRead += other.CacheRead
+	u.CacheWrite += other.CacheWrite
+	u.Reasoning += other.Reasoning
+	u.ToolInput += other.ToolInput
+}
+
+// Accumulator sums reported token usage across concurrent calls in one scope.
+// The zero value is ready to use and safe for concurrent use.
+type Accumulator struct {
+	mu     sync.Mutex
+	totals Usage
+}
+
+// Add folds u into the running totals when u reports input or output tokens.
+func (a *Accumulator) Add(u Usage) {
+	if !u.Reported() {
+		return
+	}
+	a.mu.Lock()
+	a.totals.Add(u)
+	a.mu.Unlock()
+}
+
+// Snapshot returns the accumulated token totals and reports whether any call
+// reported usage.
+func (a *Accumulator) Snapshot() (Usage, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.totals, a.totals.Reported()
 }
 
 func fromMetadata(u *genai.GenerateContentResponseUsageMetadata) Usage {

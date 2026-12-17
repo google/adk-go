@@ -102,6 +102,11 @@ func TestRecordAgentToolAndWorkflowMetrics(t *testing.T) {
 	}
 }
 
+const (
+	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
+	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
+)
+
 func TestAgentScopeTokenGating(t *testing.T) {
 	t.Run("disabled token_usage skips token accumulation on hot path", func(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "")
@@ -115,7 +120,7 @@ func TestAgentScopeTokenGating(t *testing.T) {
 		if as.inferenceCalls.Load() != 1 || as.toolCalls.Load() != 1 {
 			t.Errorf("agent call counts = (%d, %d), want (1, 1)", as.inferenceCalls.Load(), as.toolCalls.Load())
 		}
-		if _, reported := as.tokens.snapshot(); reported {
+		if _, reported := as.tokens.Snapshot(); reported {
 			t.Error("agent tokens accumulated despite token_usage disabled")
 		}
 	})
@@ -126,7 +131,7 @@ func TestAgentScopeTokenGating(t *testing.T) {
 		reader := setupTestMeter(t)
 
 		aCtx, as := WithAgentScope(t.Context())
-		as.tokens.add(tokenusage.Usage{Input: 10, Output: 5})
+		as.tokens.Add(tokenusage.Usage{Input: 10, Output: 5})
 		RecordInvokeAgent(aCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: as, Duration: time.Second})
 
 		got := collectMetrics(t, reader)

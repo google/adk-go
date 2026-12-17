@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package runner
+package functionaltest_test
 
 import (
 	"context"
@@ -23,6 +23,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -30,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -107,61 +110,78 @@ func findRunnerPoint(t *testing.T, pts []runnerMetricPoint, wantAttrs map[string
 	return runnerMetricPoint{}
 }
 
+func drainRun(t *testing.T, seq iter.Seq2[*session.Event, error]) {
+	t.Helper()
+	for _, err := range seq {
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+	}
+}
+
 func TestExperimentalMetrics_ParallelAgent(t *testing.T) {
-	t.Run("parallel agent records branch token points without pure-delegator point", func(t *testing.T) {
-		t.Setenv("ADK_EXPERIMENTAL_TELEMETRY", "true")
-		t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
-		newInvocationTraceExporter(t)
-		reader := sdkmetric.NewManualReader()
-		telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	t.Setenv("ADK_EXPERIMENTAL_TELEMETRY", "true")
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(tracetest.NewInMemoryExporter())))
+	reader := sdkmetric.NewManualReader()
+	telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 
-		branch := func(name string, in, out int32) agent.Agent {
-			return mustTraceValue(llmagent.New(llmagent.Config{
-				Name: name,
-				Model: &expMetricsModel{
-					responses: []*genai.Content{genai.NewContentFromText(name, genai.RoleModel)},
-					usage: []*genai.GenerateContentResponseUsageMetadata{
-						{PromptTokenCount: in, CandidatesTokenCount: out},
-					},
+	branch := func(name string, in, out int32) agent.Agent {
+		a, err := llmagent.New(llmagent.Config{
+			Name: name,
+			Model: &expMetricsModel{
+				responses: []*genai.Content{genai.NewContentFromText(name, genai.RoleModel)},
+				usage: []*genai.GenerateContentResponseUsageMetadata{
+					{PromptTokenCount: in, CandidatesTokenCount: out},
 				},
-			}))
-		}
-		par := mustTraceValue(parallelagent.New(parallelagent.Config{
-			AgentConfig: agent.Config{
-				Name:      "fanout",
-				SubAgents: []agent.Agent{branch("b1", 40, 10), branch("b2", 60, 15)},
 			},
-		}))
-		r := mustTraceValue(New(Config{
-			AppName:           "app",
-			Agent:             par,
-			SessionService:    session.InMemoryService(),
-			AutoCreateSession: true,
-		}))
-		drain(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}))
-
-		got := collectIntHistograms(t, reader)
-		agentIn := got["adk.experimental.invoke_agent.input_tokens"]
-		if len(agentIn) != 2 {
-			t.Fatalf("invoke_agent.input_tokens = %+v, want 2 points (pure delegator fanout omitted)", agentIn)
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if p := findRunnerPoint(t, agentIn, map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 40 {
-			t.Errorf("b1 input_tokens = %d, want 40", p.Sum)
-		}
-		if p := findRunnerPoint(t, agentIn, map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 60 {
-			t.Errorf("b2 input_tokens = %d, want 60", p.Sum)
-		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.output_tokens"], map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 10 {
-			t.Errorf("b1 output_tokens = %d, want 10", p.Sum)
-		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.output_tokens"], map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 15 {
-			t.Errorf("b2 output_tokens = %d, want 15", p.Sum)
-		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.total_tokens"], map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 50 {
-			t.Errorf("b1 total_tokens = %d, want 50", p.Sum)
-		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.total_tokens"], map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 75 {
-			t.Errorf("b2 total_tokens = %d, want 75", p.Sum)
-		}
+		return a
+	}
+	par, err := parallelagent.New(parallelagent.Config{
+		AgentConfig: agent.Config{
+			Name:      "fanout",
+			SubAgents: []agent.Agent{branch("b1", 40, 10), branch("b2", 60, 15)},
+		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             par,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainRun(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}))
+
+	got := collectIntHistograms(t, reader)
+	agentIn := got["adk.experimental.invoke_agent.input_tokens"]
+	if len(agentIn) != 2 {
+		t.Fatalf("invoke_agent.input_tokens = %+v, want 2 points (pure delegator fanout omitted)", agentIn)
+	}
+	if p := findRunnerPoint(t, agentIn, map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 40 {
+		t.Errorf("b1 input_tokens = %d, want 40", p.Sum)
+	}
+	if p := findRunnerPoint(t, agentIn, map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 60 {
+		t.Errorf("b2 input_tokens = %d, want 60", p.Sum)
+	}
+	if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.output_tokens"], map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 10 {
+		t.Errorf("b1 output_tokens = %d, want 10", p.Sum)
+	}
+	if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.output_tokens"], map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 15 {
+		t.Errorf("b2 output_tokens = %d, want 15", p.Sum)
+	}
+	if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.total_tokens"], map[string]string{"gen_ai.agent.name": "b1"}); p.Sum != 50 {
+		t.Errorf("b1 total_tokens = %d, want 50", p.Sum)
+	}
+	if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.total_tokens"], map[string]string{"gen_ai.agent.name": "b2"}); p.Sum != 75 {
+		t.Errorf("b2 total_tokens = %d, want 75", p.Sum)
+	}
 }

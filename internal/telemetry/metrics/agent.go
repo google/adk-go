@@ -16,7 +16,6 @@ package metrics
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 
+	"google.golang.org/adk/v2/internal/telemetry/experimental"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 )
@@ -35,40 +35,6 @@ var (
 	genAIWorkflowNested = attribute.Key("gen_ai.workflow.nested")
 )
 
-// tokenTotals holds the five token counters rolled up by experimental metrics.
-type tokenTotals struct {
-	input     int64
-	output    int64
-	cacheRead int64
-	reasoning int64
-	toolInput int64
-}
-
-func (t tokenTotals) total() int64   { return t.input + t.output }
-func (t tokenTotals) reported() bool { return t.input != 0 || t.output != 0 }
-
-// tokenAccumulator sums reported token usage across concurrent calls in one scope.
-type tokenAccumulator struct {
-	mu     sync.Mutex
-	totals tokenTotals
-}
-
-func (a *tokenAccumulator) add(u tokenusage.Usage) {
-	a.mu.Lock()
-	a.totals.input += u.Input
-	a.totals.output += u.Output
-	a.totals.cacheRead += u.CacheRead
-	a.totals.reasoning += u.Reasoning
-	a.totals.toolInput += u.ToolInput
-	a.mu.Unlock()
-}
-
-func (a *tokenAccumulator) snapshot() (tokenTotals, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.totals, a.totals.reported()
-}
-
 type agentScopeKey struct{}
 
 // AgentScope holds direct inference, tool, and token accumulators for one
@@ -76,14 +42,14 @@ type agentScopeKey struct{}
 type AgentScope struct {
 	inferenceCalls atomic.Int64
 	toolCalls      atomic.Int64
-	tokens         tokenAccumulator
-	features       experimentalFeatures
+	tokens         tokenusage.Accumulator
+	features       experimental.Features
 }
 
 // WithAgentScope attaches a fresh AgentScope to ctx so direct inference, tool,
 // and token usage inside it are attributed to this agent invocation.
 func WithAgentScope(ctx context.Context) (context.Context, *AgentScope) {
-	scope := &AgentScope{features: readExperimentalFeatures()}
+	scope := &AgentScope{features: experimental.Read()}
 	return context.WithValue(ctx, agentScopeKey{}, scope), scope
 }
 
@@ -113,8 +79,8 @@ func accumulateTokens(ctx context.Context, usage tokenusage.Usage) {
 	if !usage.Reported() {
 		return
 	}
-	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok && s.features.has(featureTokenUsage) {
-		s.tokens.add(usage)
+	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok && s.features.Has(experimental.TokenUsage) {
+		s.tokens.Add(usage)
 	}
 }
 
@@ -177,8 +143,8 @@ func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 	}
 	i.invokeAgentDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
 
-	if params.Scope != nil && params.Scope.features.has(featureTokenUsage) {
-		if totals, ok := params.Scope.tokens.snapshot(); ok {
+	if params.Scope != nil && params.Scope.features.Has(experimental.TokenUsage) {
+		if totals, ok := params.Scope.tokens.Snapshot(); ok {
 			var tokenAttrs []attribute.KeyValue
 			if params.AgentName != "" {
 				tokenAttrs = append(tokenAttrs, semconv.GenAIAgentName(params.AgentName))

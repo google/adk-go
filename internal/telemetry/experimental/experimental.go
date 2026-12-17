@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package metrics
+// Package experimental resolves opt-in environment gates for ADK experimental
+// telemetry features.
+package experimental
 
 import (
 	"os"
@@ -20,19 +22,21 @@ import (
 )
 
 const (
-	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
-	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
+	telemetryEnvVar = "ADK_EXPERIMENTAL_TELEMETRY"
+	featuresEnvVar  = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
 )
 
-type experimentalFeatures uint8
+// Features is a bitmask of enabled experimental telemetry features.
+type Features uint8
 
 const (
-	featureTokenUsage experimentalFeatures = 1 << iota
-	featureAll                             = ^experimentalFeatures(0)
+	// TokenUsage gates experimental per-agent token rollup metrics.
+	TokenUsage Features = 1 << iota
+	all                 = ^Features(0)
 )
 
-// has reports whether every feature bit in required is enabled.
-func (f experimentalFeatures) has(required experimentalFeatures) bool {
+// Has reports whether every feature bit in required is enabled.
+func (f Features) Has(required Features) bool {
 	return f&required == required
 }
 
@@ -41,20 +45,20 @@ func evalsToTrue(s string) bool {
 	return u == "1" || u == "true"
 }
 
-// readExperimentalFeatures resolves ADK_EXPERIMENTAL_TELEMETRY and
+// Read resolves ADK_EXPERIMENTAL_TELEMETRY and
 // ADK_EXPERIMENTAL_TELEMETRY_FEATURES. A truthy blanket opt-in enables every
 // feature; otherwise only named features in the CSV are enabled. Unrecognized
 // names are ignored silently because ADK library code has no process-wide
 // logger (unlike adk-python, which logs a warning).
-func readExperimentalFeatures() experimentalFeatures {
-	if evalsToTrue(os.Getenv(experimentalTelemetryEnvVar)) {
-		return featureAll
+func Read() Features {
+	if evalsToTrue(os.Getenv(telemetryEnvVar)) {
+		return all
 	}
-	var enabled experimentalFeatures
-	for part := range strings.SplitSeq(os.Getenv(experimentalTelemetryFeaturesEnvVar), ",") {
+	var enabled Features
+	for part := range strings.SplitSeq(os.Getenv(featuresEnvVar), ",") {
 		switch strings.ToLower(strings.TrimSpace(part)) {
 		case "token_usage":
-			enabled |= featureTokenUsage
+			enabled |= TokenUsage
 		}
 	}
 	return enabled

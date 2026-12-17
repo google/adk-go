@@ -28,6 +28,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/version"
 )
 
@@ -46,8 +47,6 @@ var (
 	experimentalInputTokenBuckets  = []float64{0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576}
 	experimentalOutputTokenBuckets = []float64{0, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072}
 )
-
-const perInvocationDesc = "one agent invocation"
 
 type tokenHistograms struct {
 	input           metric.Int64Histogram
@@ -87,13 +86,13 @@ func newTokenHistograms(m metric.Meter, prefix, scopeDesc string) tokenHistogram
 	}
 }
 
-func (h *tokenHistograms) record(ctx context.Context, totals tokenTotals, opt metric.MeasurementOption) {
-	h.input.Record(ctx, totals.input, opt)
-	h.output.Record(ctx, totals.output, opt)
-	h.total.Record(ctx, totals.total(), opt)
-	h.cacheReadInput.Record(ctx, totals.cacheRead, opt)
-	h.reasoningOutput.Record(ctx, totals.reasoning, opt)
-	h.toolInput.Record(ctx, totals.toolInput, opt)
+func (h *tokenHistograms) record(ctx context.Context, totals tokenusage.Usage, opt metric.MeasurementOption) {
+	h.input.Record(ctx, totals.Input, opt)
+	h.output.Record(ctx, totals.Output, opt)
+	h.total.Record(ctx, totals.Total(), opt)
+	h.cacheReadInput.Record(ctx, totals.CacheRead, opt)
+	h.reasoningOutput.Record(ctx, totals.Reasoning, opt)
+	h.toolInput.Record(ctx, totals.ToolInput, opt)
 }
 
 // defaultInstruments are created on the global provider at package
@@ -192,7 +191,7 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("{tool_call}"),
 			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
 			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
-		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", perInvocationDesc),
+		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
 	}
 }
 
