@@ -58,10 +58,12 @@
 //     version, or a newer release kin-openapi does not list yet. adk-python
 //     reads any document as OpenAPI 3, which drops a Swagger spec's parameter
 //     types, host and body parameters.
-//   - Inlining the references of one operation may produce at most a fixed
-//     number of schema nodes, so a small spec whose schemas each refer to the
-//     next several times cannot exhaust memory; a spec over the cap is an
-//     error. adk-python has no such cap.
+//   - Inlining the references of one argument's schema may produce at most a
+//     fixed number of schema nodes, so a small spec whose schemas each refer
+//     to the next several times cannot exhaust memory; a spec over the cap is
+//     an error. adk-python has no such cap.
+//   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
+//     where adk-python inlines them.
 //   - Security schemes are not applied, where adk-python authenticates with
 //     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted

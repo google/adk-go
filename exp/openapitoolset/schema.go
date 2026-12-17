@@ -110,7 +110,7 @@ func schemaMap(s *openapi3.SchemaRef) (map[string]any, error) {
 var errFalseSchema = errors.New("uses an unsatisfiable false schema")
 
 // maxExpandedNodes caps how many nodes inlining the references of one schema
-// or operation may produce. A schema reached through several references is
+// may produce. A schema reached through several references is
 // copied once for each, so a few kilobytes of schemas that each refer to the
 // next twice expand to 2^depth copies: 18 levels allocate gigabytes. Real
 // specs stay far below the cap, and a spec from an untrusted source cannot

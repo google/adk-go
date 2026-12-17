@@ -229,14 +229,14 @@ func TestToolAccessors(t *testing.T) {
 	if first["name"] != "calendarId" || first["in"] != "path" || first["required"] != true {
 		t.Errorf("parameters[0] = %v, want the calendarId path parameter", first)
 	}
-	// A path-level parameter is a $ref in the spec; it is inlined.
+	// A path-level parameter is a $ref in the spec, and stays one.
 	last, _ := params[7].(map[string]any)
-	if _, isRef := last["$ref"]; isRef || last["name"] != "userIp" {
-		t.Errorf("parameters[7] = %v, want the inlined userIp parameter", last)
+	if last["$ref"] != "#/components/parameters/userIp" {
+		t.Errorf("parameters[7] = %v, want the userIp $ref", last)
 	}
 	schema := op["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)["schema"].(map[string]any)
-	if _, isRef := schema["$ref"]; isRef || schema["type"] != "object" {
-		t.Errorf("response schema = %v, want the inlined Calendar schema", schema)
+	if schema["$ref"] != "#/components/schemas/Calendar" {
+		t.Errorf("response schema = %v, want the Calendar $ref", schema)
 	}
 
 	op["operationId"] = "changed"

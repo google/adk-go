@@ -169,11 +169,15 @@ func (t *RESTAPITool) Endpoint() Endpoint {
 
 // Operation returns the OpenAPI Operation object the tool was made from, as
 // decoded from JSON. For a tool of a [Toolset], the path's parameters are
-// merged into it, an operationId derived from the path and method is filled
-// in when the spec has none, and local $ref references are inlined, cut
-// where they refer back to a value they are nested in. For a tool made with
-// [NewRESTAPITool] it is RESTAPIToolConfig.Operation as kin-openapi reads
-// it. Each call returns a new map, which the caller may modify.
+// merged into it and an operationId derived from the path and method is
+// filled in when the spec has none. Local references are left as the spec
+// writes them, {"$ref": "#/..."} objects to resolve against the spec.
+// adk-python inlines them by walking the raw document, which misses some
+// references, rewrites a literal {"$ref": ...} inside an example or a
+// default, and grows exponentially on schemas that reuse each other. For a
+// tool made with [NewRESTAPITool] it is RESTAPIToolConfig.Operation as
+// kin-openapi reads it. Each call returns a new map, which the caller may
+// modify.
 func (t *RESTAPITool) Operation() map[string]any {
 	out := map[string]any{}
 	if len(t.operation) > 0 {

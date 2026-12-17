@@ -739,18 +739,47 @@ func TestNewAcceptsSharedRefsUnderCap(t *testing.T) {
 	}
 }
 
-func TestResolvedOperationJSONRejectsExponentialExpansion(t *testing.T) {
-	// Each schema refers to the next twice; this is the path behind
-	// Operation(), separate from the declaration's schema conversion.
-	root := map[string]any{}
-	schemas := map[string]any{"S30": map[string]any{"type": "string"}}
+func TestNewKeepsOperationRefs(t *testing.T) {
+	// A response schema reused twice per level would expand to 2^30 copies
+	// if inlined; Operation leaves the references in place, so New is fast.
+	var b strings.Builder
+	b.WriteString(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"get": {"operationId": "x",
+    "parameters": [{"$ref": "#/components/parameters/q"}],
+    "x-meta": {"$ref": "#/components/schemas/S30"},
+    "responses": {"200": {"description": "ok", "content": {"application/json": {
+      "schema": {"$ref": "#/components/schemas/S0"},
+      "example": {"doc": {"$ref": "#/components/schemas/S30"}}}}}}}}},
+  "components": {"parameters": {"q": {"name": "q", "in": "query", "schema": {"type": "integer"}}},
+    "schemas": {`)
 	for i := range 30 {
-		next := map[string]any{"$ref": fmt.Sprintf("#/components/schemas/S%d", i+1)}
-		schemas[fmt.Sprintf("S%d", i)] = map[string]any{"properties": map[string]any{"a": next, "b": next}}
+		fmt.Fprintf(&b, `"S%d": {"type": "object", "properties": {"a": {"$ref": "#/components/schemas/S%d"}, "b": {"$ref": "#/components/schemas/S%d"}}}, `, i, i+1, i+1)
 	}
-	root["components"] = map[string]any{"schemas": schemas}
-	_, err := resolvedOperationJSON([]byte(`{"schema": {"$ref": "#/components/schemas/S0"}}`), root)
-	if !errors.Is(err, errSpecTooLarge) {
-		t.Fatalf("resolvedOperationJSON error = %v, want errSpecTooLarge", err)
+	b.WriteString(`"S30": {"type": "string"}}}}`)
+
+	start := time.Now()
+	ts, err := New(Config{Spec: []byte(b.String()), HTTPClient: http.DefaultClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("New took %v, want it not to expand the response schema", d)
+	}
+	tool, _ := ts.Tool("x")
+	op := tool.Operation()
+	content := op["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)["application/json"].(map[string]any)
+	for name, got := range map[string]any{
+		"parameter":       op["parameters"].([]any)[0],
+		"response schema": content["schema"],
+		"example":         content["example"].(map[string]any)["doc"],
+		"extension":       op["x-meta"],
+	} {
+		if _, isRef := got.(map[string]any)["$ref"]; !isRef {
+			t.Errorf("%s = %v, want the $ref as written", name, got)
+		}
+	}
+	// The declaration still has the referenced parameter's schema.
+	if diff := cmp.Diff(map[string]any{"q": map[string]any{"type": "integer", "description": ""}}, tool.parameters["properties"]); diff != "" {
+		t.Errorf("declaration properties mismatch (-want +got):\n%s", diff)
 	}
 }

@@ -82,8 +82,9 @@ type Toolset struct {
 // kin-openapi's [openapi3.Loader]. It fails when cfg.HTTPClient is not set,
 // when the spec is not an OpenAPI 3.0, 3.1 or 3.2 document in JSON or YAML
 // (a Swagger 2.0 document, or one without an "openapi" version, included),
-// uses a reference to another document or one that points at nothing, has an operation that cannot be parsed, or has one whose inlined
-// references exceed a fixed size (see [Config.Spec]).
+// uses a reference to another document or one that points at nothing, has an
+// operation that cannot be parsed, or has an argument whose schema, with its
+// references inlined, exceeds a fixed size.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,
