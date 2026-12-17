@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
@@ -25,6 +26,8 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
@@ -155,6 +158,93 @@ func TestEnsureBackendSession_ReuseReturnedBackendSession(t *testing.T) {
 	gets := recorder.Gets()
 	if len(gets) != 1 || !gets[0].ExcludeEvents {
 		t.Errorf("session reads = %+v, want one read with ExcludeEvents", gets)
+	}
+}
+
+// getErrorService fails every Get with err, or finds no session if err is nil.
+type getErrorService struct {
+	session.Service
+	err error
+}
+
+func (s getErrorService) Get(context.Context, *session.GetRequest) (*session.GetResponse, error) {
+	if s.err == nil {
+		return &session.GetResponse{}, nil
+	}
+	return nil, s.err
+}
+
+func TestEnsureBackendSession_GetError(t *testing.T) {
+	const resourceName = "projects/111111111111/locations/global/collections/default_collection/engines/test-engine/sessions/12345678901234567890"
+	errBackend := errors.New("backend unavailable")
+	errDenied := status.Error(codes.PermissionDenied, "permission denied")
+
+	tests := []struct {
+		name      string
+		sessionID string
+		getErr    error
+		wantErr   error
+	}{
+		{
+			name:      "failed lookup is returned",
+			sessionID: "backend-session",
+			getErr:    errBackend,
+			wantErr:   errBackend,
+		},
+		{
+			name:      "other status code is returned",
+			sessionID: "backend-session",
+			getErr:    fmt.Errorf("error fetching session: %w", errDenied),
+			wantErr:   errDenied,
+		},
+		{
+			name:      "invalid session name starts a new one",
+			sessionID: "nonExistent",
+			getErr:    fmt.Errorf("error fetching session: %w", status.Error(codes.InvalidArgument, "Invalid Session resource name.")),
+		},
+		{
+			name:      "missing session starts a new one",
+			sessionID: "backend-session",
+			getErr:    fmt.Errorf("%w: backend-session", session.ErrNotFound),
+		},
+		{
+			name:      "no session and no error starts a new one",
+			sessionID: "backend-session",
+		},
+		{
+			// A backend may reject the resource name of a first turn rather
+			// than report it missing.
+			name:      "rejected resource name starts a new one",
+			sessionID: resourceName,
+			getErr:    errors.New("invalid session id"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sessions := session.InMemoryService()
+			handler := NewStreamingAgentRunWithEventsHandler(&launcher.Config{SessionService: getErrorService{Service: sessions, err: tc.getErr}}, "app", "streaming_agent_run_with_events", "async_stream")
+			req := &models.StreamingAgentRunWithEventsRunRequest{UserID: "test-user", SessionID: tc.sessionID}
+
+			err := handler.ensureBackendSession(t.Context(), req, tc.sessionID)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ensureBackendSession() error = %v, want %v", err, tc.wantErr)
+			}
+
+			list, err := sessions.List(t.Context(), &session.ListRequest{AppName: "app", UserID: "test-user"})
+			if err != nil {
+				t.Fatalf("List() failed: %v", err)
+			}
+			if tc.wantErr != nil {
+				if len(list.Sessions) != 0 || req.SessionID != tc.sessionID {
+					t.Errorf("created %d sessions and set SessionID %q, want none and %q", len(list.Sessions), req.SessionID, tc.sessionID)
+				}
+				return
+			}
+			if len(list.Sessions) != 1 || req.SessionID != list.Sessions[0].ID() {
+				t.Errorf("stored %d sessions and set SessionID %q, want the one new session", len(list.Sessions), req.SessionID)
+			}
+		})
 	}
 }
 

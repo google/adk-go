@@ -25,6 +25,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
@@ -32,8 +34,14 @@ import (
 // ErrConfirmationRequired indicates that the tool requires confirmation.
 var ErrConfirmationRequired = errors.New("requires confirmation, please approve or reject")
 
-// ErrConfirmationRejected indicated that the tool call confirmation rejected.
-var ErrConfirmationRejected = errors.New("call is rejected")
+// ErrConfirmationRejected indicates that the tool call confirmation was rejected.
+var ErrConfirmationRejected error = confirmationRejectedError{}
+
+type confirmationRejectedError struct{}
+
+func (confirmationRejectedError) Error() string { return "call is rejected" }
+
+func (confirmationRejectedError) TelemetryErrorType() errortype.Code { return errortype.ToolError }
 
 // Tool defines the interface for a callable tool.
 type Tool interface {
@@ -266,6 +274,12 @@ func (t *confirmationTool) Run(ctx agent.Context, args any) (map[string]any, err
 	return t.runnableTool.Run(ctx, args)
 }
 
+var _ tooltype.Reporter = (*confirmationTool)(nil)
+
+func (t *confirmationTool) GenAIToolType() tooltype.Type {
+	return tooltype.Resolve(t.runnableTool)
+}
+
 // confirmationStreamingTool is the streaming counterpart of confirmationTool.
 // It embeds the streamingRunnableTool interface rather than the concrete tool so
 // that only the streaming surface is promoted: a tool that also has a Run method
@@ -311,4 +325,10 @@ func (t *confirmationStreamingTool) RunStream(ctx agent.Context, args any) iter.
 			}
 		}
 	}
+}
+
+var _ tooltype.Reporter = (*confirmationStreamingTool)(nil)
+
+func (t *confirmationStreamingTool) GenAIToolType() tooltype.Type {
+	return tooltype.Resolve(t.streamingRunnableTool)
 }
