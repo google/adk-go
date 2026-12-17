@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package provides an example of an agent whose tools are generated from two
-// OpenAPI specs: a one-operation weather API, an authenticated pet store, and
-// the public random.dog API.
+// Package main provides an example of an agent whose tools are generated from
+// three OpenAPI specs: a one-operation weather API, an authenticated pet store,
+// and the public random.dog API.
 package main
 
 import (
