@@ -19,6 +19,8 @@ import (
 	"fmt"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
@@ -60,16 +62,19 @@ func LoadSkill(source skill.Source) (tool.Tool, error) {
 
 func loadSkill(ctx agent.Context, args LoadSkillArgs, source skill.Source) (*LoadSkillResult, error) {
 	if args.Name == "" {
-		return nil, fmt.Errorf("skill name is required to load a skill")
+		return nil, metrics.WithErrorType(fmt.Errorf("skill name is required to load a skill"), errTypeInvalidArguments)
 	}
+	scope := toolscope.FromContext(ctx)
+	scope.TrackSkillLoad(args.Name)
 	frontmatter, err := source.LoadFrontmatter(ctx, args.Name)
 	if err != nil {
-		return nil, fmt.Errorf("load frontmatter for skill %q: %w", args.Name, err)
+		return nil, wrapSkillError(fmt.Errorf("load frontmatter for skill %q: %w", args.Name, err))
 	}
 	instructions, err := source.LoadInstructions(ctx, args.Name)
 	if err != nil {
-		return nil, fmt.Errorf("load instructions for skill %q: %w", args.Name, err)
+		return nil, wrapSkillError(fmt.Errorf("load instructions for skill %q: %w", args.Name, err))
 	}
+	scope.ConfirmSkillLoad(frontmatter.Name, frontmatter.Description)
 	return &LoadSkillResult{
 		SkillName:    args.Name,
 		Instructions: instructions,

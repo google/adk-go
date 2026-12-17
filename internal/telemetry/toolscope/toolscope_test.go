@@ -1,0 +1,119 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package toolscope
+
+import (
+	"sync"
+	"testing"
+
+	"github.com/google/go-cmp/cmp"
+)
+
+func TestNilScope(t *testing.T) {
+	var s *Scope
+	s.TrackSkillLoad("weather-report")
+	s.ConfirmSkillLoad("weather-report", "desc")
+	s.TrackSkillResourceLoad("weather-report", "references/units.md")
+
+	if diff := cmp.Diff(Skill{}, s.Skill()); diff != "" {
+		t.Errorf("Skill() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestContextRoundTripAndShadowing(t *testing.T) {
+	if got := FromContext(t.Context()); got != nil {
+		t.Fatalf("FromContext(plain) = %v, want nil", got)
+	}
+	s := New()
+	ctx := NewContext(t.Context(), s)
+	if got := FromContext(ctx); got != s {
+		t.Fatalf("FromContext(ctx) = %p, want %p", got, s)
+	}
+	cleared := NewContext(ctx, nil)
+	if got := FromContext(cleared); got != nil {
+		t.Fatalf("FromContext(cleared) = %v, want nil", got)
+	}
+}
+
+func TestSkillLoadTracking(t *testing.T) {
+	s := New()
+	if got := s.Skill(); got.Kind != SkillKindNone {
+		t.Fatalf("initial Skill().Kind = %v, want SkillKindNone", got.Kind)
+	}
+
+	// ConfirmSkillLoad before TrackSkillLoad is a no-op.
+	s.ConfirmSkillLoad("ignored", "ignored")
+	if diff := cmp.Diff(Skill{}, s.Skill()); diff != "" {
+		t.Errorf("untracked ConfirmSkillLoad mutated scope (-want +got):\n%s", diff)
+	}
+
+	s.TrackSkillLoad("alias")
+	if diff := cmp.Diff(Skill{Kind: SkillKindLoad, Name: "alias"}, s.Skill()); diff != "" {
+		t.Errorf("after TrackSkillLoad mismatch (-want +got):\n%s", diff)
+	}
+
+	// Empty canonical name keeps the initially tracked name.
+	s.ConfirmSkillLoad("", "Formats weather.")
+	want := Skill{
+		Kind:        SkillKindLoad,
+		Name:        "alias",
+		Description: "Formats weather.",
+	}
+	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+		t.Errorf("after ConfirmSkillLoad(empty name) mismatch (-want +got):\n%s", diff)
+	}
+
+	// Non-empty canonical name updates Name.
+	s.ConfirmSkillLoad("canonical", "Updated.")
+	want = Skill{
+		Kind:        SkillKindLoad,
+		Name:        "canonical",
+		Description: "Updated.",
+	}
+	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+		t.Errorf("after ConfirmSkillLoad(canonical) mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestSkillResourceLoadTracking(t *testing.T) {
+	s := New()
+	s.TrackSkillResourceLoad("weather-report", "references/units.md")
+	// ConfirmSkillLoad does not mutate a SkillKindResourceLoad.
+	s.ConfirmSkillLoad("wrong", "wrong")
+	want := Skill{
+		Kind:         SkillKindResourceLoad,
+		Name:         "weather-report",
+		ResourcePath: "references/units.md",
+	}
+	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+		t.Errorf("after TrackSkillResourceLoad mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestConcurrentAccess(t *testing.T) {
+	s := New()
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			s.TrackSkillLoad("weather-report")
+			s.ConfirmSkillLoad("weather-report", "desc")
+			_ = s.Skill()
+		})
+	}
+	wg.Wait()
+	if got := s.Skill(); got.Kind != SkillKindLoad || got.Name != "weather-report" {
+		t.Errorf("unexpected final skill state: %+v", got)
+	}
+}

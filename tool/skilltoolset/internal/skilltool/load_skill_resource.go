@@ -19,6 +19,8 @@ import (
 	"io"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
@@ -54,14 +56,15 @@ func LoadSkillResource(source skill.Source) (tool.Tool, error) {
 
 func loadSkillResource(ctx agent.Context, args LoadSkillResourceArgs, source skill.Source) (*LoadSkillResourceResult, error) {
 	if args.SkillName == "" {
-		return nil, fmt.Errorf("skill name is required to load a resource")
+		return nil, metrics.WithErrorType(fmt.Errorf("skill name is required to load a resource"), errTypeInvalidArguments)
 	}
 	if args.ResourcePath == "" {
-		return nil, fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName)
+		return nil, metrics.WithErrorType(fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName), errTypeInvalidArguments)
 	}
+	toolscope.FromContext(ctx).TrackSkillResourceLoad(args.SkillName, args.ResourcePath)
 	reader, err := source.LoadResource(ctx, args.SkillName, args.ResourcePath)
 	if err != nil {
-		return nil, fmt.Errorf("load resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err)
+		return nil, wrapSkillError(fmt.Errorf("load resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err))
 	}
 	defer func() {
 		_ = reader.Close()
