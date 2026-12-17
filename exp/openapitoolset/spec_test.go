@@ -18,7 +18,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -291,15 +295,57 @@ func TestParseSpecDescription(t *testing.T) {
 }
 
 func TestParseExternalRefError(t *testing.T) {
-	spec := `{
+	// A reference to another document must be refused before it is fetched
+	// or read, so that a spec cannot make New reach the network or the disk.
+	const marker = "EXTERNAL DOCUMENT CONTENT"
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"x": {"type": "string", "description": %q}}`, marker)
+	}))
+	t.Cleanup(srv.Close)
+	file := filepath.Join(t.TempDir(), "external.json")
+	if err := os.WriteFile(file, fmt.Appendf(nil, `{"x": {"type": "string", "description": %q}}`, marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := map[string]string{
+		"http URL":      srv.URL + "/external.json#/x",
+		"file URL":      "file://" + filepath.ToSlash(file) + "#/x",
+		"absolute path": filepath.ToSlash(file) + "#/x",
+		"relative path": "external_file.json#/x",
+	}
+	for name, ref := range tests {
+		t.Run(name, func(t *testing.T) {
+			spec := fmt.Sprintf(`{
   "openapi": "3.1.0",
   "info": {"title": "x", "version": "1"},
-  "paths": {"/external": {"get": {"parameters": [{"name": "a", "in": "query", "schema": {"$ref": "external_file.json#/x"}}], "responses": {"200": {"description": "ok"}}}}}
-}`
-	if _, err := loadSpec([]byte(spec)); err == nil {
-		t.Fatal("loadSpec succeeded, want error for external reference")
-	} else if !strings.Contains(err.Error(), "external") {
-		t.Errorf("error = %v, want it to mention external references", err)
+  "paths": {"/external": {"get": {"parameters": [{"name": "a", "in": "query", "schema": {"$ref": %q}}], "responses": {"200": {"description": "ok"}}}}}
+}`, ref)
+			requests.Store(0)
+			for _, load := range []struct {
+				name string
+				run  func() error
+			}{
+				{"loadSpec", func() error { _, err := loadSpec([]byte(spec)); return err }},
+				{"New", func() error {
+					_, err := New(Config{Spec: []byte(spec), HTTPClient: http.DefaultClient})
+					return err
+				}},
+			} {
+				err := load.run()
+				if err == nil || !strings.Contains(err.Error(), "disallowed external reference") {
+					t.Errorf("%s error = %v, want a disallowed external reference error", load.name, err)
+				}
+				if err != nil && strings.Contains(err.Error(), marker) {
+					t.Errorf("%s error = %v, want no content of the external document", load.name, err)
+				}
+			}
+			if n := requests.Load(); n != 0 {
+				t.Errorf("server got %d requests, want 0", n)
+			}
+		})
 	}
 }
 
