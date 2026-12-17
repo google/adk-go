@@ -26,8 +26,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/genai"
@@ -39,49 +37,6 @@ import (
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
-
-func setupTestMeter(t *testing.T) *sdkmetric.ManualReader {
-	t.Helper()
-	reader := sdkmetric.NewManualReader()
-	OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-	return reader
-}
-
-type metricPoint struct {
-	Attrs map[attribute.Key]string
-	Value float64
-	Count uint64
-}
-
-func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]metricPoint {
-	t.Helper()
-	var rm metricdata.ResourceMetrics
-	if err := reader.Collect(context.WithoutCancel(t.Context()), &rm); err != nil {
-		t.Fatal(err)
-	}
-	out := map[string][]metricPoint{}
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			switch d := m.Data.(type) {
-			case metricdata.Histogram[float64]:
-				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), p.Sum, p.Count})
-				}
-			case metricdata.Histogram[int64]:
-				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Sum), p.Count})
-				}
-			case metricdata.Sum[int64]:
-				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Value), 0})
-				}
-			default:
-				t.Fatalf("%s: unexpected data type %T", m.Name, m.Data)
-			}
-		}
-	}
-	return out
-}
 
 type stubTool struct {
 	typ tooltype.Type

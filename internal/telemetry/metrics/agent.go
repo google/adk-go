@@ -50,7 +50,7 @@ func WithAgentScope(ctx context.Context) (context.Context, *AgentScope) {
 }
 
 // ClearAgentScope removes any enclosing AgentScope from ctx so nested workflows
-// do not attribute calls to an outer agent.
+// and nested runners do not attribute calls to an outer agent.
 func ClearAgentScope(ctx context.Context) context.Context {
 	return context.WithValue(ctx, agentScopeKey{}, nil)
 }

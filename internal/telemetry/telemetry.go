@@ -44,6 +44,7 @@ import (
 )
 
 const (
+	// systemName matches meterName in internal/telemetry/metrics/metrics.go.
 	systemName = "gcp.vertex.agent"
 
 	executeToolName = "execute_tool"

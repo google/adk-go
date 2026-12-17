@@ -30,6 +30,7 @@ import (
 	"google.golang.org/adk/v2/internal/version"
 )
 
+// meterName matches systemName in internal/telemetry/telemetry.go.
 const meterName = "gcp.vertex.agent"
 
 var (
@@ -160,7 +161,8 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 }
 
 // ErrorType returns the semconv error.type attribute for err, preferring an
-// API status code when err wraps a genai.APIError.
+// API status code when err wraps a genai.APIError. Mirrors ADK Python:
+// https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
 func ErrorType(err error) attribute.KeyValue {
 	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
