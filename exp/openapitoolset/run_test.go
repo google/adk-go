@@ -16,6 +16,7 @@ package openapitoolset
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,6 +68,47 @@ func TestRunSuccessObject(t *testing.T) {
 	res := runTool(t, tool, map[string]any{})
 	if res["result"] != "success" {
 		t.Errorf("result = %v, want success", res)
+	}
+}
+
+func TestRunKeepsLargeIntegers(t *testing.T) {
+	const body = `{"id": 1730000000000000001, "neg": -9007199254740993, "small": 42, "f": 1.5, "nested": {"ids": [9007199254740993, 1]}}`
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	if got := res["id"]; got != json.Number("1730000000000000001") {
+		t.Errorf("id = %#v, want json.Number 1730000000000000001", got)
+	}
+	// The result is sent to the model as JSON, where every digit must survive.
+	got, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"f":1.5,"id":1730000000000000001,"neg":-9007199254740993,"nested":{"ids":[9007199254740993,1]},"small":42}`
+	if string(got) != want {
+		t.Errorf("result JSON = %s, want %s", got, want)
+	}
+}
+
+func TestRunJSONWithTrailingDataIsText(t *testing.T) {
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"a": 1} junk`)
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	if diff := cmp.Diff(map[string]any{"text": `{"a": 1} junk`}, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunArrayKeepsLargeIntegers(t *testing.T) {
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `[1730000000000000001]`)
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	if diff := cmp.Diff(map[string]any{"result": []any{json.Number("1730000000000000001")}}, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
 	}
 }
 

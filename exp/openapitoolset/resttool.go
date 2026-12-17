@@ -205,7 +205,9 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 // args are the tool-call arguments, keyed by the argument names in the
 // declaration. A 2xx JSON object is returned as is; any other 2xx JSON value is
 // wrapped as {"result": value}; a non-JSON 2xx body is returned as {"text":
-// body}. An HTTP error status, a request that cannot be built, a transport
+// body}, and an empty one as {"text": body, "message": ...}. JSON numbers are
+// [json.Number] values, so that an integer above 2^53 is not rounded; call
+// its Int64 or Float64 method to use one in Go. An HTTP error status, a request that cannot be built, a transport
 // error, or a timeout is reported as {"error": ...} rather than a Go error, so
 // the model can read and react to it. Redirects are followed as the
 // configured client's CheckRedirect decides.
@@ -327,8 +329,14 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 			"message": fmt.Sprintf("The response body was empty. Status Code: %d", resp.StatusCode),
 		}, nil
 	}
+	// Numbers are kept as json.Number, so an integer above 2^53, such as a
+	// 64-bit ID, reaches the model exact rather than rounded through float64,
+	// as Python's int keeps it in adk-python.
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	var decoded any
-	if err := json.Unmarshal(body, &decoded); err != nil {
+	// return the whole body if decode returns an error or there is more after decode (junk after json)
+	if err := dec.Decode(&decoded); err != nil || dec.More() {
 		// A 2xx body that is not JSON is handed back as text, as adk-python does.
 		return map[string]any{"text": string(body)}, nil
 	}
