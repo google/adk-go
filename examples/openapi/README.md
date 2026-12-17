@@ -19,7 +19,10 @@ calls the public https://random.dog API.
 
 Each toolset gets a `ToolNamePrefix`, so the APIs can share one agent. The
 toolset does not authenticate requests, so the pet store toolset is given a
-`HeaderProvider` that sets the `X-API-Key` header on every request.
+`HeaderProvider` that sets the `X-API-Key` header on every request. The shared
+HTTP client does not follow redirects, as adk-python does not, so the key is
+never forwarded to the host a redirect points at; the 3xx reaches the model as
+an error.
 
 ## How it works
 

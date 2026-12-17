@@ -100,8 +100,17 @@ func main() {
 // store tools send their requests to baseURL, a local backend, and the random
 // dog tool to dogURL. The pet store tools send apiKey in the X-API-Key header.
 func newAgent(m model.LLM, baseURL, dogURL, apiKey string) (agent.Agent, error) {
-	// One client serves every toolset, so they share its connections.
-	client := &http.Client{Timeout: time.Minute}
+	// One client serves every toolset, so they share its connections. It does
+	// not follow redirects, as adk-python does not: a redirect to another
+	// host would carry the pet store's X-API-Key there, since Go strips only
+	// Authorization and Cookie headers on a redirect. The 3xx reaches the
+	// model as an error instead.
+	client := &http.Client{
+		Timeout: time.Minute,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	weather, err := openapitoolset.New(openapitoolset.Config{
 		HTTPClient:     client,
 		Spec:           withBaseURL(weatherSpec, baseURL),

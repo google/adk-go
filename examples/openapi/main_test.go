@@ -17,6 +17,7 @@ package main
 import (
 	"encoding/json"
 	"maps"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -358,6 +359,50 @@ func TestPetStoreRejectsWrongKey(t *testing.T) {
 	}
 	if reqs := b.Requests(); len(reqs) != 1 || reqs[0].APIKey != demoAPIKey {
 		t.Errorf("backend requests = %+v, want one carrying X-API-Key %q", reqs, demoAPIKey)
+	}
+}
+
+// TestPetStoreRedirectNotFollowed checks that the example's client does not
+// follow a redirect, so the X-API-Key header never reaches the host it points
+// at, and that the 302 reaches the model as a readable error.
+func TestPetStoreRedirectNotFollowed(t *testing.T) {
+	var leaked []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked = append(leaked, r.Header.Get("X-API-Key"))
+	}))
+	t.Cleanup(other.Close)
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
+	}))
+	t.Cleanup(store.Close)
+
+	m := &testutil.MockModel{Responses: []*genai.Content{
+		call("petstore_list_pets", map[string]any{}),
+		text("The pet store moved."),
+	}}
+	a, err := newAgent(m, store.URL, store.URL, demoAPIKey)
+	if err != nil {
+		t.Fatalf("newAgent() error = %v", err)
+	}
+	r := testutil.NewTestAgentRunner(t, a)
+	parts, err := testutil.CollectParts(r.Run(t, "session", "Which pets are for sale?"))
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	var resp *genai.FunctionResponse
+	for _, p := range parts {
+		if p.FunctionResponse != nil {
+			resp = p.FunctionResponse
+		}
+	}
+	if resp == nil {
+		t.Fatal("no function response")
+	}
+	if e, _ := resp.Response["error"].(string); !strings.Contains(e, "Status Code: 302") {
+		t.Errorf("response = %v, want a 302 error", resp.Response)
+	}
+	if len(leaked) != 0 {
+		t.Errorf("redirect target got %d requests (X-API-Key %q), want none", len(leaked), leaked)
 	}
 }
 
