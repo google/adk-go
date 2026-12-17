@@ -867,11 +867,23 @@ func (s *scheduler) completionEvent(name string, nr *nodeRun, inventory failureI
 		// A failed attempt can still recover through retries or a parent
 		// fallback. ErrorCode would terminate AgentTool/A2A consumers.
 		ev.CustomMetadata[workflowNodeOutcomeKey] = outcome
+		s.recordTrigger(ev.CustomMetadata, name)
 		recordFailedChildPaths(ev.CustomMetadata, inventory)
 	} else {
 		ev.CustomMetadata[completedKey] = true
 	}
 	return ev
+}
+
+// recordTrigger stores in metadata the node that triggered the node's
+// current activation (see workflowNodeTriggerPrefix). It stores the name
+// only: metadata reaches A2A clients, and the input may not.
+func (s *scheduler) recordTrigger(metadata map[string]any, name string) {
+	ns := s.state.Nodes[name]
+	if ns == nil {
+		return
+	}
+	metadata[workflowNodeTriggerPrefix+s.workflowName] = ns.TriggeredBy
 }
 
 // finalize errors if more than one terminal node (no outgoing edges,
@@ -951,6 +963,11 @@ func (s *scheduler) handleEvent(it eventItem) {
 	// Before the descendant short-circuit so dynamic children are
 	// covered too.
 	s.stampEvent(it.ev, nr.branch)
+	// A dynamic child's pause pauses the node too, so it gets the
+	// node's record as well. stampEvent has already cloned the metadata.
+	if !s.graph.isRootWrapper && raisesInterrupt(it.ev) {
+		s.recordTrigger(it.ev.CustomMetadata, it.nodeName)
+	}
 	expectedPath := nr.nodePath
 	if expectedPath == "" {
 		expectedPath = it.nodeName
