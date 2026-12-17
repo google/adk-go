@@ -17,6 +17,7 @@ package adka2a
 import (
 	"context"
 	"maps"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -25,6 +26,25 @@ import (
 	"google.golang.org/adk/v2/internal/plugininternal"
 	"google.golang.org/adk/v2/session"
 )
+
+const internalMetadataPrefix = "__adk_internal_"
+
+func withoutInternalMetadata(meta map[string]any) map[string]any {
+	if len(meta) == 0 {
+		return nil
+	}
+	filtered := make(map[string]any, len(meta))
+	for k, v := range meta {
+		if strings.HasPrefix(k, internalMetadataPrefix) {
+			continue
+		}
+		filtered[k] = v
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	return filtered
+}
 
 var (
 	customMetaTaskIDKey    = ToADKMetaKey("task_id")
@@ -111,8 +131,8 @@ func toEventMeta(meta invocationMeta, event *session.Event) (map[string]any, err
 	if err := addMeta(result, metadataUsageKey, event.UsageMetadata); err != nil {
 		return nil, err
 	}
-	if event.CustomMetadata != nil {
-		result[metadataCustomMetaKey] = event.CustomMetadata
+	if publicMeta := withoutInternalMetadata(event.CustomMetadata); len(publicMeta) > 0 {
+		result[metadataCustomMetaKey] = publicMeta
 	}
 	if event.LLMResponse.ErrorCode != "" {
 		result[metadataErrorCodeKey] = event.LLMResponse.ErrorCode
@@ -163,12 +183,14 @@ func processA2AMeta(a2aEvent a2a.Event, event *session.Event) error {
 
 	event.CustomMetadata = ToCustomMetadata(taskInfo.TaskID, taskInfo.ContextID)
 	if um, ok := meta[metadataCustomMetaKey].(map[string]any); ok {
-		if event.CustomMetadata == nil {
-			event.CustomMetadata = make(map[string]any)
+		if publicMeta := withoutInternalMetadata(um); len(publicMeta) > 0 {
+			if event.CustomMetadata == nil {
+				event.CustomMetadata = make(map[string]any)
+			}
+			maps.Copy(event.CustomMetadata, publicMeta)
+			// BeforeRun origin is local to the runner that created the event.
+			delete(event.CustomMetadata, plugininternal.BeforeRunReplyKey)
 		}
-		maps.Copy(event.CustomMetadata, um)
-		// BeforeRun origin is local to the runner that created the event.
-		delete(event.CustomMetadata, plugininternal.BeforeRunReplyKey)
 	}
 
 	if ec, ok := meta[metadataErrorCodeKey].(string); ok {
