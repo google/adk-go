@@ -64,6 +64,8 @@
 //     an error. adk-python has no such cap.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
+//   - A 2xx response body larger than 10 MiB is not read; the model gets an
+//     error instead. adk-python reads the whole body.
 //   - Security schemes are not applied, where adk-python authenticates with
 //     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted

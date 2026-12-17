@@ -41,6 +41,12 @@ import (
 // error returned to the model.
 const maxErrorBodyBytes = 64 << 10
 
+// maxResponseBytes caps how much of a 2xx response body a tool reads. A
+// larger body is refused with an error the model sees, rather than held in
+// memory and handed to the model, whose context could not take it anyway.
+// adk-python reads the whole body.
+const maxResponseBytes = 10 << 20
+
 // Endpoint is where a REST API tool sends its request: Method to the URL
 // BaseURL followed by Path. Path is the OpenAPI path template, whose {name}
 // segments are filled in from the path parameters.
@@ -215,7 +221,8 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 //
 // These are reported as {"error": ...} rather than a Go error, so the model
 // can read and react to them: an HTTP error status, a transport error, a
-// timeout, and arguments the request cannot be built from, such as a missing
+// timeout, a 2xx response body larger than 10 MiB, and arguments the request
+// cannot be built from, such as a missing
 // or empty path parameter, a path parameter with a "." or ".." segment, or a
 // text body its declared charset cannot encode. A request that the tool's
 // endpoint or operation does not allow to be built is a Go error, as
@@ -295,28 +302,33 @@ func requestErrorMessage(err error) string {
 // or with one that is UTF-8 or unknown, is returned as it was sent. The body is
 // not sniffed for an encoding, which would misread UTF-8 JSON as windows-1252.
 // An empty body is not an error.
-func readBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+func readBody(resp *http.Response, maxBytes int64) (body []byte, truncated bool, err error) {
 	var r io.Reader = resp.Body
 	if maxBytes > 0 {
-		r = io.LimitReader(r, maxBytes)
+		// One byte more than the limit tells a body of exactly maxBytes
+		// from a longer one.
+		r = io.LimitReader(r, maxBytes+1)
 	}
-	body, err := io.ReadAll(r)
+	body, err = io.ReadAll(r)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if maxBytes > 0 && int64(len(body)) > maxBytes {
+		body, truncated = body[:maxBytes], true
 	}
 	_, params, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	label := strings.ToLower(strings.TrimSpace(params["charset"]))
 	if label == "" || label == "utf-8" || label == "utf8" {
-		return body, nil
+		return body, truncated, nil
 	}
 	enc, _ := charset.Lookup(label)
 	if enc == nil {
-		return body, nil
+		return body, truncated, nil
 	}
 	if decoded, err := enc.NewDecoder().Bytes(body); err == nil {
-		return decoded, nil
+		return decoded, truncated, nil
 	}
-	return body, nil
+	return body, truncated, nil
 }
 
 // utf8BOM is the UTF-8 encoding of the byte order mark U+FEFF.
@@ -325,16 +337,30 @@ var utf8BOM = []byte("\xef\xbb\xbf")
 // mapResponse turns an HTTP response into the tool's result.
 func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, err := readBody(resp, maxErrorBodyBytes)
+		// An error body is cut at the cap rather than refused: its start is
+		// what tells the model what went wrong.
+		body, _, err := readBody(resp, maxErrorBodyBytes)
 		if err != nil {
 			return t.errorResponse(fmt.Sprintf("Status Code: %d, the response body could not be read", resp.StatusCode)), nil
 		}
 		return t.errorResponse(fmt.Sprintf("Status Code: %d, %s", resp.StatusCode, body)), nil
 	}
 
-	body, err := readBody(resp, 0)
+	// A body over the limit is refused rather than cut: a cut JSON body does
+	// not decode, and the model could not use one that size anyway. A
+	// declared length over the limit is refused before anything is read.
+	tooLarge := t.errorResponse(fmt.Sprintf(
+		"Status Code: %d, the response body is larger than the %d bytes the tool reads.",
+		resp.StatusCode, maxResponseBytes))
+	if resp.ContentLength > maxResponseBytes {
+		return tooLarge, nil
+	}
+	body, truncated, err := readBody(resp, maxResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: read response for tool %q: %w", t.name, err)
+	}
+	if truncated {
+		return tooLarge, nil
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		// The call succeeded, so the note goes under "message", never

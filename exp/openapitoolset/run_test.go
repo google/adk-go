@@ -15,12 +15,16 @@
 package openapitoolset
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +212,68 @@ func TestRunBOMTextKeepsMark(t *testing.T) {
 	res := runTool(t, tool, map[string]any{})
 	if diff := cmp.Diff(map[string]any{"text": "\ufeffhello"}, res); diff != "" {
 		t.Errorf("result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunResponseSizeLimit(t *testing.T) {
+	tests := []struct {
+		name string
+		size int
+		// stream sends the body without a Content-Length, so the limit is
+		// found while reading rather than from the header.
+		stream  bool
+		refused bool
+	}{
+		{"at the limit", maxResponseBytes, false, false},
+		{"at the limit, streamed", maxResponseBytes, true, false},
+		{"over the limit", maxResponseBytes + 1, false, true},
+		{"over the limit, streamed", maxResponseBytes + 1, true, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				if !tc.stream {
+					w.Header().Set("Content-Length", strconv.Itoa(tc.size))
+				}
+				chunk := bytes.Repeat([]byte("x"), 1<<16)
+				for left := tc.size; left > 0; left -= len(chunk) {
+					_, _ = w.Write(chunk[:min(left, len(chunk))])
+					if tc.stream {
+						w.(http.Flusher).Flush()
+					}
+				}
+			}, nil)
+			res := runTool(t, tool, map[string]any{})
+			errMsg, refused := res["error"].(string)
+			if refused != tc.refused {
+				t.Fatalf("refused = %v, want %v (result keys %v)", refused, tc.refused, slices.Collect(maps.Keys(res)))
+			}
+			if !refused {
+				if got := len(res["text"].(string)); got != tc.size {
+					t.Errorf("text length = %d, want %d", got, tc.size)
+				}
+				return
+			}
+			if !strings.HasSuffix(errMsg, "Status Code: 200, the response body is larger than the 10485760 bytes the tool reads.") {
+				t.Errorf("error = %.200q, want the size limit error", errMsg)
+			}
+		})
+	}
+}
+
+func TestRunResponseDeclaredTooLarge(t *testing.T) {
+	// A Content-Length over the limit is refused before the body is read,
+	// so a server that declares a huge body and never sends it does not hold
+	// the call until the client times out.
+	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(maxResponseBytes+1))
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+	}, nil)
+	res := runTool(t, tool, map[string]any{})
+	if errMsg, _ := res["error"].(string); !strings.Contains(errMsg, "the response body is larger than") {
+		t.Errorf("result = %v, want the size limit error", res)
 	}
 }
 
