@@ -56,6 +56,8 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/protobuf/proto"
+
+	"google.golang.org/adk/v2/telemetry/internal/requestdriven"
 )
 
 const (
@@ -822,10 +824,10 @@ func TestGcpExportersAgentEngine(t *testing.T) {
 	if len(cfg.metricReaders) != 1 {
 		t.Fatalf("got %d metric readers, want 1", len(cfg.metricReaders))
 	}
-	if _, ok := cfg.metricReaders[0].(*requestDrivenMetricReader); !ok {
-		t.Fatalf("got metric reader %T, want *requestDrivenMetricReader on Agent Engine", cfg.metricReaders[0])
+	if _, ok := cfg.metricReaders[0].(*requestdriven.MetricReader); !ok {
+		t.Fatalf("got metric reader %T, want *requestdriven.MetricReader on Agent Engine", cfg.metricReaders[0])
 	}
-	// GCP span exporter + metricsFlushingSpanProcessor.
+	// GCP span exporter + requestdriven span processor.
 	if len(cfg.spanProcessors) != 2 {
 		t.Fatalf("got %d span processors, want 2", len(cfg.spanProcessors))
 	}
@@ -881,6 +883,24 @@ func TestGcpExportersAgentEngine(t *testing.T) {
 	}
 	if got := len(metricHeaders()); got != 1 {
 		t.Errorf("got %d metric requests after Shutdown, want still 1", got)
+	}
+}
+
+func TestProvidersHTTPMiddlewarePassThrough(t *testing.T) {
+	var innerCalled bool
+	inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		innerCalled = true
+		w.WriteHeader(http.StatusAccepted)
+	})
+	var nilProviders *Providers
+	if got := nilProviders.HTTPMiddleware(inner); got == nil {
+		t.Fatal("nil Providers.HTTPMiddleware returned nil")
+	}
+	inactive := &Providers{}
+	rec := httptest.NewRecorder()
+	inactive.HTTPMiddleware(inner).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+	if !innerCalled || rec.Code != http.StatusAccepted {
+		t.Errorf("innerCalled=%v, status=%d, want true, 202", innerCalled, rec.Code)
 	}
 }
 
@@ -1395,6 +1415,18 @@ func TestConfigureExporters(t *testing.T) {
 			wantLogProcessors:  0,
 			wantMetricReaders:  1,
 			wantRequestMetrics: true,
+		},
+		{
+			name:          "Agent Engine whitespace-only ID ignored",
+			agentEngineID: "   ",
+			opts: []Option{
+				WithOtelToCloud(true),
+				WithGoogleCredentials(&google.Credentials{ProjectID: "test-project"}),
+			},
+			wantSpanProcessors: 1,
+			wantLogProcessors:  0,
+			wantMetricReaders:  1,
+			wantRequestMetrics: false,
 		},
 		{
 			name:          "Agent Engine with otel_to_cloud and WithTracerProvider",

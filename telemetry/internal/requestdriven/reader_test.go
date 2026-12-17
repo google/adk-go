@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package requestdriven
 
 import (
 	"bytes"
@@ -158,12 +158,12 @@ type requestWindow struct {
 	start, end float64
 }
 
-// requestDrivenHarness drives requestDrivenMetricReader deterministically with
-// a fake clock and inline collects, mirroring ADK Python's _Harness.
-type requestDrivenHarness struct {
+// readerHarness drives MetricReader deterministically with a fake clock and
+// inline collects, mirroring ADK Python's _Harness.
+type readerHarness struct {
 	clock    *fakeClock
 	exporter *clockedExporter
-	reader   *requestDrivenMetricReader
+	reader   *MetricReader
 	mp       *sdkmetric.MeterProvider
 	open     map[string]float64
 	windows  []requestWindow
@@ -174,18 +174,19 @@ type testReporter interface {
 	Errorf(format string, args ...any)
 }
 
-func newRequestDrivenHarness(t testReporter, period, floor time.Duration) *requestDrivenHarness {
+func newReaderHarness(t testReporter, period, floor time.Duration) *readerHarness {
 	if h, ok := t.(interface{ Helper() }); ok {
 		h.Helper()
 	}
 	clock := &fakeClock{}
 	exp := &clockedExporter{clock: clock}
-	reader := newRequestDrivenMetricReader(
+	reader := newMetricReader(
 		context.Background(),
 		exp,
-		withRequestDrivenPeriod(period),
-		withRequestDrivenFloor(floor),
-		withRequestDrivenClock(clock.now),
+		floor,
+		withPeriod(period),
+		withFloor(floor),
+		withClock(clock.now),
 	)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	// Record one cumulative measurement so every collect has data to export.
@@ -194,7 +195,7 @@ func newRequestDrivenHarness(t testReporter, period, floor time.Duration) *reque
 		t.Fatalf("Int64Counter() failed: %v", err)
 	}
 	counter.Add(context.Background(), 1)
-	return &requestDrivenHarness{
+	return &readerHarness{
 		clock:    clock,
 		exporter: exp,
 		reader:   reader,
@@ -203,19 +204,19 @@ func newRequestDrivenHarness(t testReporter, period, floor time.Duration) *reque
 	}
 }
 
-func (h *requestDrivenHarness) at(sec float64) *requestDrivenHarness {
+func (h *readerHarness) at(sec float64) *readerHarness {
 	h.clock.set(sec)
 	return h
 }
 
-func (h *requestDrivenHarness) start(rid string) {
+func (h *readerHarness) start(rid string) {
 	h.open[rid] = h.clock.seconds()
 	if h.reader.noteRequestStart() {
 		h.reader.collectNow()
 	}
 }
 
-func (h *requestDrivenHarness) end(rid string) {
+func (h *readerHarness) end(rid string) {
 	start := h.open[rid]
 	delete(h.open, rid)
 	h.windows = append(h.windows, requestWindow{start: start, end: h.clock.seconds()})
@@ -224,17 +225,17 @@ func (h *requestDrivenHarness) end(rid string) {
 	}
 }
 
-func (h *requestDrivenHarness) generateContent() {
+func (h *readerHarness) generateContent() {
 	if h.reader.noteGenerateContentStart() {
 		h.reader.collectNow()
 	}
 }
 
-func (h *requestDrivenHarness) collects() []float64 {
+func (h *readerHarness) collects() []float64 {
 	return h.exporter.recordedTimes()
 }
 
-func (h *requestDrivenHarness) close(t testReporter) {
+func (h *readerHarness) close(t testReporter) {
 	if helper, ok := t.(interface{ Helper() }); ok {
 		helper.Helper()
 	}
@@ -243,15 +244,15 @@ func (h *requestDrivenHarness) close(t testReporter) {
 	}
 }
 
-func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
+func TestMetricReaderScenarios(t *testing.T) {
 	scenarios := []struct {
 		name         string
-		run          func(h *requestDrivenHarness)
+		run          func(h *readerHarness)
 		wantCollects []float64
 	}{
 		{
 			name: "baseline_drain",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(5).end("r1")
 			},
@@ -259,7 +260,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "overlap_batched",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(1).start("r2")
 				h.at(2).start("r3")
@@ -271,7 +272,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "guidepost_consumed_by_drain",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(12).end("r1")
 			},
@@ -279,7 +280,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "guidepost_fires_at_start",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(2).start("r2")
 				h.at(4).start("r3")
@@ -295,7 +296,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 			// Crossing multiple guideposts before a collect advances the grid
 			// strictly past now, not just by one period.
 			name: "guidepost_grid_skips_missed_periods",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(25).end("r1")   // crosses 10 and 20; drain advances nextDue to 30.
 				h.at(25).start("r2") // new busy period.
@@ -309,7 +310,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "guidepost_muted",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(9).end("r1")
 				h.at(9).start("r2")
@@ -323,7 +324,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 			// A muted guidepost advances the grid by a full period so a later
 			// overlapping start past the floor does not fire early.
 			name: "guidepost_muted_advances_grid",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(9).end("r1")
 				h.at(9).start("r2")
@@ -337,7 +338,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "generate_content_backstop",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(5).generateContent()
 				h.at(10).generateContent()
@@ -352,7 +353,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 			// First inference span of a short request must not preempt the
 			// end-of-request drain that carries its metrics.
 			name: "short_first_request_not_preempted",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(2).generateContent()
 				h.at(4).end("r1")
@@ -363,7 +364,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 			// Regression guard: a collect in a prior busy period followed by a
 			// long idle gap must not make a fresh short request look overdue.
 			name: "short_request_after_idle_gap_not_preempted",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(5).end("r1")
 				h.at(100).start("r2")
@@ -374,7 +375,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 		},
 		{
 			name: "subfloor_skip",
-			run: func(h *requestDrivenHarness) {
+			run: func(h *readerHarness) {
 				h.at(0).start("r1")
 				h.at(5).end("r1")
 				h.at(6).start("r2")
@@ -388,7 +389,7 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 
 	for _, tc := range scenarios {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newRequestDrivenHarness(t, testScenarioPeriod, testScenarioFloor)
+			h := newReaderHarness(t, testScenarioPeriod, testScenarioFloor)
 			defer h.close(t)
 
 			tc.run(h)
@@ -416,9 +417,35 @@ func TestRequestDrivenMetricReaderScenarios(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderEnvDuration(t *testing.T) {
+func TestMetricReaderDefaults(t *testing.T) {
+	t.Setenv(envMetricsFloorMS, "")
+	t.Setenv(envOTelMetricExportInterval, "")
+	t.Setenv(envOTelMetricExportTimeout, "")
+
+	exp := &clockedExporter{}
+	rDefault := NewMetricReader(t.Context(), exp, 0)
+	t.Cleanup(func() { _ = rDefault.Shutdown(context.Background()) })
+	// Pin literal Cloud Monitoring floor and OTel defaults rather than the constants.
+	if rDefault.floor != 5*time.Second {
+		t.Errorf("default floor = %v, want 5s", rDefault.floor)
+	}
+	if rDefault.period != 60*time.Second {
+		t.Errorf("default period = %v, want 60s", rDefault.period)
+	}
+	if rDefault.exportTimeout != 30*time.Second {
+		t.Errorf("default exportTimeout = %v, want 30s", rDefault.exportTimeout)
+	}
+
+	rCustom := NewMetricReader(t.Context(), exp, 7*time.Second)
+	t.Cleanup(func() { _ = rCustom.Shutdown(context.Background()) })
+	if rCustom.floor != 7*time.Second {
+		t.Errorf("custom minFloor = %v, want 7s", rCustom.floor)
+	}
+}
+
+func TestMetricReaderEnvDuration(t *testing.T) {
 	const envKey = envMetricsFloorMS
-	fallback := gcpMetricExportInterval
+	const fallback = 5 * time.Second
 
 	tests := []struct {
 		name        string
@@ -462,15 +489,16 @@ func TestRequestDrivenMetricReaderEnvDuration(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderEmptyCollectionDoesNotStampFloor(t *testing.T) {
+func TestMetricReaderEmptyCollectionDoesNotStampFloor(t *testing.T) {
 	clock := &fakeClock{}
 	exp := &clockedExporter{clock: clock}
-	reader := newRequestDrivenMetricReader(
+	reader := newMetricReader(
 		t.Context(),
 		exp,
-		withRequestDrivenPeriod(10*time.Second),
-		withRequestDrivenFloor(5*time.Second),
-		withRequestDrivenClock(clock.now),
+		5*time.Second,
+		withPeriod(10*time.Second),
+		withFloor(5*time.Second),
+		withClock(clock.now),
 	)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() {
@@ -509,10 +537,10 @@ func TestRequestDrivenMetricReaderEmptyCollectionDoesNotStampFloor(t *testing.T)
 	}
 }
 
-func TestRequestDrivenMetricReaderForceFlushAndShutdown(t *testing.T) {
+func TestMetricReaderForceFlushAndShutdown(t *testing.T) {
 	ctx := t.Context()
 	exp := &clockedExporter{}
-	reader := newRequestDrivenMetricReader(ctx, exp)
+	reader := NewMetricReader(ctx, exp, 0)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	counter, err := mp.Meter("test").Int64Counter("c")
 	if err != nil {
@@ -568,7 +596,7 @@ func TestRequestDrivenMetricReaderForceFlushAndShutdown(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) {
+func TestMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) {
 	t.Run("drains in-flight collect", func(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
@@ -579,7 +607,7 @@ func TestRequestDrivenMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) 
 				return nil
 			},
 		}
-		reader := newRequestDrivenMetricReader(t.Context(), exp)
+		reader := NewMetricReader(t.Context(), exp, 0)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 		counter, err := mp.Meter("test").Int64Counter("c")
 		if err != nil {
@@ -622,7 +650,7 @@ func TestRequestDrivenMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) 
 				return ctx.Err()
 			},
 		}
-		reader := newRequestDrivenMetricReader(t.Context(), exp)
+		reader := NewMetricReader(t.Context(), exp, 0)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 		counter, err := mp.Meter("test").Int64Counter("c")
 		if err != nil {
@@ -654,7 +682,7 @@ func TestRequestDrivenMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) 
 	})
 }
 
-func TestRequestDrivenMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {
+func TestMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {
 	var failMode atomic.Int32 // 1 = error, 2 = panic, 0 = ok
 	clock := &fakeClock{}
 	exp := &clockedExporter{
@@ -675,11 +703,12 @@ func TestRequestDrivenMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {
 	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) { handled.Add(1) }))
 	t.Cleanup(func() { otel.SetErrorHandler(orig) })
 
-	reader := newRequestDrivenMetricReader(
+	reader := newMetricReader(
 		t.Context(),
 		exp,
-		withRequestDrivenFloor(5*time.Second),
-		withRequestDrivenClock(clock.now),
+		5*time.Second,
+		withFloor(5*time.Second),
+		withClock(clock.now),
 	)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() {
@@ -728,7 +757,7 @@ func TestRequestDrivenMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {
 	}
 }
 
-func TestMetricsFlushingSpanProcessor(t *testing.T) {
+func TestSpanProcessor(t *testing.T) {
 	clock := &fakeClock{}
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -744,15 +773,16 @@ func TestMetricsFlushingSpanProcessor(t *testing.T) {
 			return nil
 		},
 	}
-	reader := newRequestDrivenMetricReader(
+	reader := newMetricReader(
 		t.Context(),
 		exp,
-		withRequestDrivenPeriod(10*time.Second),
-		withRequestDrivenFloor(3*time.Second),
-		withRequestDrivenClock(clock.now),
+		3*time.Second,
+		withPeriod(10*time.Second),
+		withFloor(3*time.Second),
+		withClock(clock.now),
 	)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(&metricsFlushingSpanProcessor{reader: reader}))
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(reader.SpanProcessor()))
 	t.Cleanup(func() {
 		unblock()
 		if err := tp.Shutdown(context.Background()); err != nil {
@@ -805,25 +835,7 @@ func TestMetricsFlushingSpanProcessor(t *testing.T) {
 	}
 }
 
-func TestProvidersHTTPMiddleware(t *testing.T) {
-	t.Run("nil or inactive is pass-through", func(t *testing.T) {
-		var innerCalled bool
-		inner := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			innerCalled = true
-			w.WriteHeader(http.StatusAccepted)
-		})
-		var nilProviders *Providers
-		if got := nilProviders.HTTPMiddleware(inner); got == nil {
-			t.Fatal("nil Providers.HTTPMiddleware returned nil")
-		}
-		inactive := &Providers{}
-		rec := httptest.NewRecorder()
-		inactive.HTTPMiddleware(inner).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
-		if !innerCalled || rec.Code != http.StatusAccepted {
-			t.Errorf("innerCalled=%v, status=%d, want true, 202", innerCalled, rec.Code)
-		}
-	})
-
+func TestHTTPMiddleware(t *testing.T) {
 	t.Run("drains after response writes and before middleware returns", func(t *testing.T) {
 		clock := &fakeClock{}
 		exportStarted := make(chan struct{})
@@ -837,17 +849,17 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 				return nil
 			},
 		}
-		reader := newRequestDrivenMetricReader(
+		reader := newMetricReader(
 			t.Context(),
 			exp,
-			withRequestDrivenFloor(5*time.Second),
-			withRequestDrivenClock(clock.now),
+			5*time.Second,
+			withFloor(5*time.Second),
+			withClock(clock.now),
 		)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		p := &Providers{MeterProvider: mp, requestMetrics: reader}
 		t.Cleanup(func() {
 			unblockExport()
-			if err := p.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() failed: %v", err)
 			}
 		})
@@ -857,7 +869,7 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 		}
 
 		bodyWritten := make(chan struct{})
-		handler := p.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if _, ok := w.(http.Flusher); !ok {
 				t.Error("middleware wrapped ResponseWriter and hid http.Flusher")
 			}
@@ -911,19 +923,19 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 				return nil
 			},
 		}
-		reader := newRequestDrivenMetricReader(
+		reader := newMetricReader(
 			t.Context(),
 			exp,
-			withRequestDrivenPeriod(10*time.Second),
-			withRequestDrivenFloor(3*time.Second),
-			withRequestDrivenClock(clock.now),
+			3*time.Second,
+			withPeriod(10*time.Second),
+			withFloor(3*time.Second),
+			withClock(clock.now),
 		)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		p := &Providers{MeterProvider: mp, requestMetrics: reader}
 		t.Cleanup(func() {
 			unblockExport()
 			unblockR1()
-			if err := p.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() failed: %v", err)
 			}
 		})
@@ -936,7 +948,7 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 		// Request 1 stays open across the guidepost at t=10.
 		r1Entered := make(chan struct{})
 		r2Entered := make(chan struct{})
-		handler := p.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/r1" {
 				close(r1Entered)
 				<-releaseR1
@@ -994,17 +1006,17 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 				return nil
 			},
 		}
-		reader := newRequestDrivenMetricReader(
+		reader := newMetricReader(
 			t.Context(),
 			exp,
-			withRequestDrivenFloor(5*time.Second),
-			withRequestDrivenClock(clock.now),
+			5*time.Second,
+			withFloor(5*time.Second),
+			withClock(clock.now),
 		)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		p := &Providers{MeterProvider: mp, requestMetrics: reader}
 		t.Cleanup(func() {
 			unblockExport()
-			if err := p.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() failed: %v", err)
 			}
 		})
@@ -1015,7 +1027,7 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 
 		// Plain Write without explicit Flush (typical JSON handler).
 		const payload = `{"status":"ok"}`
-		srv := httptest.NewServer(p.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			counter.Add(r.Context(), 1)
 			clock.set(6)
 			_, _ = w.Write([]byte(payload))
@@ -1025,7 +1037,9 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 			srv.Close()
 		})
 
-		resp, err := srv.Client().Get(srv.URL)
+		client := *srv.Client()
+		client.Timeout = 2 * time.Second
+		resp, err := client.Get(srv.URL)
 		if err != nil {
 			t.Fatalf("GET failed: %v", err)
 		}
@@ -1075,16 +1089,16 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 	t.Run("hijacked connection skips flush and still drains without panicking", func(t *testing.T) {
 		clock := &fakeClock{}
 		exp := &clockedExporter{clock: clock}
-		reader := newRequestDrivenMetricReader(
+		reader := newMetricReader(
 			t.Context(),
 			exp,
-			withRequestDrivenFloor(5*time.Second),
-			withRequestDrivenClock(clock.now),
+			5*time.Second,
+			withFloor(5*time.Second),
+			withClock(clock.now),
 		)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		p := &Providers{MeterProvider: mp, requestMetrics: reader}
 		t.Cleanup(func() {
-			if err := p.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() failed: %v", err)
 			}
 		})
@@ -1096,7 +1110,7 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 		var errLogMu sync.Mutex
 		var errLog bytes.Buffer
 		served := make(chan struct{})
-		mw := p.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mw := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			counter.Add(r.Context(), 1)
 			clock.set(6)
 			h, ok := w.(http.Hijacker)
@@ -1148,16 +1162,16 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 	t.Run("handler panic still balances in_flight and drains", func(t *testing.T) {
 		clock := &fakeClock{}
 		exp := &clockedExporter{clock: clock}
-		reader := newRequestDrivenMetricReader(
+		reader := newMetricReader(
 			t.Context(),
 			exp,
-			withRequestDrivenFloor(5*time.Second),
-			withRequestDrivenClock(clock.now),
+			5*time.Second,
+			withFloor(5*time.Second),
+			withClock(clock.now),
 		)
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		p := &Providers{MeterProvider: mp, requestMetrics: reader}
 		t.Cleanup(func() {
-			if err := p.Shutdown(context.Background()); err != nil {
+			if err := mp.Shutdown(context.Background()); err != nil {
 				t.Errorf("Shutdown() failed: %v", err)
 			}
 		})
@@ -1167,7 +1181,7 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 		}
 		counter.Add(t.Context(), 1)
 
-		handler := p.HTTPMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		handler := reader.HTTPMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 			clock.set(6)
 			panic("handler boom")
 		}))
@@ -1192,25 +1206,28 @@ func TestProvidersHTTPMiddleware(t *testing.T) {
 	})
 }
 
-func TestRequestDrivenMetricReaderConcurrentExportSerialization(t *testing.T) {
+func TestMetricReaderConcurrentExportSerialization(t *testing.T) {
 	exp := &clockedExporter{
 		exportFn: func(context.Context, *metricdata.ResourceMetrics) error {
 			time.Sleep(time.Millisecond)
 			return nil
 		},
 	}
-	reader := newRequestDrivenMetricReader(
+	reader := newMetricReader(
 		t.Context(),
 		exp,
-		withRequestDrivenPeriod(5*time.Millisecond),
-		withRequestDrivenFloor(time.Millisecond),
+		time.Millisecond,
+		withPeriod(5*time.Millisecond),
+		withFloor(time.Millisecond),
 	)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(&metricsFlushingSpanProcessor{reader: reader}))
-	p := &Providers{TracerProvider: tp, MeterProvider: mp, requestMetrics: reader}
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(reader.SpanProcessor()))
 	t.Cleanup(func() {
-		if err := p.Shutdown(context.Background()); err != nil {
-			t.Errorf("Shutdown() failed: %v", err)
+		if err := tp.Shutdown(context.Background()); err != nil {
+			t.Errorf("TracerProvider.Shutdown() failed: %v", err)
+		}
+		if err := mp.Shutdown(context.Background()); err != nil {
+			t.Errorf("MeterProvider.Shutdown() failed: %v", err)
 		}
 	})
 	counter, err := mp.Meter("test").Int64Counter("c")
@@ -1219,7 +1236,7 @@ func TestRequestDrivenMetricReaderConcurrentExportSerialization(t *testing.T) {
 	}
 	tracer := tp.Tracer("test")
 
-	handler := p.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, sp := tracer.Start(r.Context(), "generate_content model", trace.WithAttributes(attribute.String("k", "v")))
 		counter.Add(r.Context(), 1)
 		time.Sleep(3 * time.Millisecond)
@@ -1251,14 +1268,14 @@ func TestRequestDrivenMetricReaderConcurrentExportSerialization(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderCollectingGuard(t *testing.T) {
+func TestMetricReaderCollectingGuard(t *testing.T) {
 	tests := []struct {
 		name  string
-		drive func(t *testing.T, r *requestDrivenMetricReader, clock *fakeClock) bool
+		drive func(t *testing.T, r *MetricReader, clock *fakeClock) bool
 	}{
 		{
 			name: "noteRequestStart skipped while collecting",
-			drive: func(t *testing.T, r *requestDrivenMetricReader, clock *fakeClock) bool {
+			drive: func(t *testing.T, r *MetricReader, clock *fakeClock) bool {
 				clock.set(0)
 				r.noteRequestStart()
 				clock.set(11)
@@ -1271,7 +1288,7 @@ func TestRequestDrivenMetricReaderCollectingGuard(t *testing.T) {
 		},
 		{
 			name: "noteRequestEnd skipped while collecting",
-			drive: func(t *testing.T, r *requestDrivenMetricReader, clock *fakeClock) bool {
+			drive: func(t *testing.T, r *MetricReader, clock *fakeClock) bool {
 				clock.set(0)
 				r.noteRequestStart()
 				clock.set(11)
@@ -1286,7 +1303,7 @@ func TestRequestDrivenMetricReaderCollectingGuard(t *testing.T) {
 		},
 		{
 			name: "noteGenerateContentStart skipped while collecting",
-			drive: func(t *testing.T, r *requestDrivenMetricReader, clock *fakeClock) bool {
+			drive: func(t *testing.T, r *MetricReader, clock *fakeClock) bool {
 				clock.set(0)
 				r.noteRequestStart()
 				clock.set(20)
@@ -1303,12 +1320,13 @@ func TestRequestDrivenMetricReaderCollectingGuard(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := &fakeClock{}
 			exp := &clockedExporter{clock: clock}
-			reader := newRequestDrivenMetricReader(
+			reader := newMetricReader(
 				t.Context(),
 				exp,
-				withRequestDrivenPeriod(10*time.Second),
-				withRequestDrivenFloor(3*time.Second),
-				withRequestDrivenClock(clock.now),
+				3*time.Second,
+				withPeriod(10*time.Second),
+				withFloor(3*time.Second),
+				withClock(clock.now),
 			)
 			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 			t.Cleanup(func() {
@@ -1339,11 +1357,11 @@ func TestRequestDrivenMetricReaderCollectingGuard(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderGenerateContentRespectsFloor(t *testing.T) {
+func TestMetricReaderGenerateContentRespectsFloor(t *testing.T) {
 	// Misconfigured small period (2s -> 1.5x = 3s) below floor (5s): overdue15
 	// triggers at t=6.5 (3.5s after busy start), but floorOK must still block it
 	// because only 3.5s (< 5s floor) elapsed since the collect at t=3.
-	h := newRequestDrivenHarness(t, 2*time.Second, 5*time.Second)
+	h := newReaderHarness(t, 2*time.Second, 5*time.Second)
 	defer h.close(t)
 
 	h.at(0).start("r1")
@@ -1357,7 +1375,7 @@ func TestRequestDrivenMetricReaderGenerateContentRespectsFloor(t *testing.T) {
 	}
 }
 
-func TestRequestDrivenMetricReaderSerializesForceFlushWithAsyncCollect(t *testing.T) {
+func TestMetricReaderSerializesForceFlushWithAsyncCollect(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -1371,7 +1389,7 @@ func TestRequestDrivenMetricReaderSerializesForceFlushWithAsyncCollect(t *testin
 			return nil
 		},
 	}
-	reader := newRequestDrivenMetricReader(t.Context(), exp)
+	reader := NewMetricReader(t.Context(), exp, 0)
 	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	t.Cleanup(func() {
 		unblock()

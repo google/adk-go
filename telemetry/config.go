@@ -20,6 +20,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/oauth2/google"
+
+	"google.golang.org/adk/v2/telemetry/internal/requestdriven"
 )
 
 type config struct {
@@ -59,7 +61,7 @@ type config struct {
 	meterProvider *sdkmetric.MeterProvider
 
 	// requestMetrics is set when export runs through the request-driven reader.
-	requestMetrics *requestDrivenMetricReader
+	requestMetrics *requestdriven.MetricReader
 }
 
 // Option configures adk telemetry.

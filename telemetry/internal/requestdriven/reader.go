@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+// Package requestdriven provides a request-driven, sleepless OpenTelemetry
+// metric reader for request-billed runtimes where CPU is throttled between
+// HTTP requests (such as Vertex AI Agent Engine and Cloud Run).
+package requestdriven
 
 import (
 	"bufio"
@@ -36,40 +39,36 @@ import (
 )
 
 const (
-	envAgentEngineID            = "GOOGLE_CLOUD_AGENT_ENGINE_ID"
 	envMetricsFloorMS           = "GOOGLE_CLOUD_AGENT_ENGINE_METRICS_COLLECTION_INTERVAL_FLOOR_MS"
 	envOTelMetricExportInterval = "OTEL_METRIC_EXPORT_INTERVAL"
 	envOTelMetricExportTimeout  = "OTEL_METRIC_EXPORT_TIMEOUT"
 
-	defaultRequestDrivenPeriod        = 60 * time.Second
-	defaultRequestDrivenExportTimeout = 30 * time.Second
+	defaultPeriod        = 60 * time.Second
+	defaultFloor         = 5 * time.Second
+	defaultExportTimeout = 30 * time.Second
 )
 
 var generateContentOperation = semconv.GenAIOperationNameGenerateContent.Value.AsString()
 
-func isAgentEngine() bool {
-	return strings.TrimSpace(os.Getenv(envAgentEngineID)) != ""
-}
+type option func(*readerConfig)
 
-type requestDrivenOption func(*requestDrivenConfig)
-
-type requestDrivenConfig struct {
+type readerConfig struct {
 	period        time.Duration
 	floor         time.Duration
 	exportTimeout time.Duration
 	now           func() time.Time
 }
 
-func withRequestDrivenPeriod(d time.Duration) requestDrivenOption {
-	return func(c *requestDrivenConfig) { c.period = d }
+func withPeriod(d time.Duration) option {
+	return func(c *readerConfig) { c.period = d }
 }
 
-func withRequestDrivenFloor(d time.Duration) requestDrivenOption {
-	return func(c *requestDrivenConfig) { c.floor = d }
+func withFloor(d time.Duration) option {
+	return func(c *readerConfig) { c.floor = d }
 }
 
-func withRequestDrivenClock(now func() time.Time) requestDrivenOption {
-	return func(c *requestDrivenConfig) { c.now = now }
+func withClock(now func() time.Time) option {
+	return func(c *readerConfig) { c.now = now }
 }
 
 // envDurationMS reads a positive millisecond float from name. Stricter than
@@ -97,21 +96,21 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 	return d
 }
 
-// requestDrivenMetricReader is a request-driven, sleepless OpenTelemetry metric
-// reader (paired with [Providers.HTTPMiddleware] and metricsFlushingSpanProcessor)
-// that exports metrics from an agent running on Vertex AI Agent Runtime
-// (request-based billing) without adding payload latency to requests and
-// dropping data only in a rare, well-defined tail case.
+// MetricReader is a request-driven, sleepless OpenTelemetry metric reader
+// (paired with [MetricReader.HTTPMiddleware] and [MetricReader.SpanProcessor])
+// that exports metrics from an agent running on a request-billed runtime (such
+// as Vertex AI Agent Engine or Cloud Run) without adding payload latency to
+// requests and dropping data only in a rare, well-defined tail case.
 //
 // This is a Go port of ADK Python's telemetry/_agent_engine_metric_exporter.py
 // (and its request-lifecycle middleware in telemetry/_agent_engine.py).
 //
 // # The problem
 //
-// Agent Runtime throttles CPU the instant a request finishes (request-based
-// billing). A standard periodic metric reader exports from a background ticker
-// goroutine; between requests that goroutine gets no CPU, so periodic exports
-// are starved and metric points are dropped.
+// Request-billed runtimes throttle CPU the instant a request finishes. A
+// standard periodic metric reader exports from a background ticker goroutine;
+// between requests that goroutine gets no CPU, so periodic exports are starved
+// and metric points are dropped.
 //
 // # The residual loss case
 //
@@ -188,15 +187,18 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // Each committed collect runs in an on-demand goroutine serialized by exportMu,
 // and all scheduling state is guarded by mu. Start and generate_content
 // collects are fire-and-forget. The drain collect is the only awaited path:
-// httpMiddleware flushes buffered response bytes (unless the handler panicked
+// HTTPMiddleware flushes buffered response bytes (unless the handler panicked
 // or hijacked the connection) and waits for the export before ServeHTTP
 // returns, so clients receive the body immediately while net/http keeps the
 // connection open and CPU allocated.
 //
-// Besides the tail loss case above, overriding ADK's TracerProvider with
-// [WithTracerProvider] leaves Point 4 inactive because the span processor
-// cannot be attached to a caller-owned provider; both are rare and accepted.
-type requestDrivenMetricReader struct {
+// Besides the tail loss case above, omitting [MetricReader.SpanProcessor] from
+// the active TracerProvider leaves Point 4 inactive; both are rare and
+// accepted.
+type MetricReader struct {
+	// Embedded only to satisfy sdkmetric.Reader's unexported methods; do not
+	// call Collect directly (drive exports via HTTPMiddleware, SpanProcessor,
+	// or ForceFlush so the floor invariant holds).
 	*sdkmetric.ManualReader
 
 	exporter      sdkmetric.Exporter
@@ -224,11 +226,23 @@ type requestDrivenMetricReader struct {
 	shutdownOnce sync.Once
 }
 
-func newRequestDrivenMetricReader(ctx context.Context, exporter sdkmetric.Exporter, opts ...requestDrivenOption) *requestDrivenMetricReader {
-	cfg := requestDrivenConfig{
-		period:        envDurationMS(envOTelMetricExportInterval, defaultRequestDrivenPeriod),
-		floor:         envDurationMS(envMetricsFloorMS, gcpMetricExportInterval),
-		exportTimeout: envDurationMS(envOTelMetricExportTimeout, defaultRequestDrivenExportTimeout),
+// NewMetricReader creates a request-driven [MetricReader] wrapping exporter.
+// Export period, timeout, and floor spacing are read from
+// OTEL_METRIC_EXPORT_INTERVAL (default 60s), OTEL_METRIC_EXPORT_TIMEOUT
+// (default 30s), and GOOGLE_CLOUD_AGENT_ENGINE_METRICS_COLLECTION_INTERVAL_FLOOR_MS
+// (defaulting to minFloor when > 0, else 5s).
+func NewMetricReader(ctx context.Context, exporter sdkmetric.Exporter, minFloor time.Duration) *MetricReader {
+	if minFloor <= 0 {
+		minFloor = defaultFloor
+	}
+	return newMetricReader(ctx, exporter, minFloor)
+}
+
+func newMetricReader(ctx context.Context, exporter sdkmetric.Exporter, minFloor time.Duration, opts ...option) *MetricReader {
+	cfg := readerConfig{
+		period:        envDurationMS(envOTelMetricExportInterval, defaultPeriod),
+		floor:         envDurationMS(envMetricsFloorMS, minFloor),
+		exportTimeout: envDurationMS(envOTelMetricExportTimeout, defaultExportTimeout),
 		now:           time.Now,
 	}
 	for _, opt := range opts {
@@ -241,7 +255,7 @@ func newRequestDrivenMetricReader(ctx context.Context, exporter sdkmetric.Export
 	)
 	baseCtx, baseCancel := context.WithCancel(context.WithoutCancel(ctx))
 
-	return &requestDrivenMetricReader{
+	return &MetricReader{
 		ManualReader:  manual,
 		exporter:      exporter,
 		period:        cfg.period,
@@ -254,11 +268,11 @@ func newRequestDrivenMetricReader(ctx context.Context, exporter sdkmetric.Export
 	}
 }
 
-func (r *requestDrivenMetricReader) due(now time.Time) bool {
+func (r *MetricReader) due(now time.Time) bool {
 	return !now.Before(r.nextDue)
 }
 
-func (r *requestDrivenMetricReader) floorOK(now time.Time) bool {
+func (r *MetricReader) floorOK(now time.Time) bool {
 	return r.lastCollect.IsZero() || now.Sub(r.lastCollect) >= r.floor
 }
 
@@ -266,7 +280,7 @@ func (r *requestDrivenMetricReader) floorOK(now time.Time) bool {
 // without a collect. Measuring from busyStart keeps a short request after a
 // long idle gap from firing a premature generate_content collect that would
 // mute its end-of-request drain.
-func (r *requestDrivenMetricReader) overdue15(now time.Time) bool {
+func (r *MetricReader) overdue15(now time.Time) bool {
 	if r.busyStart.IsZero() {
 		return false
 	}
@@ -279,7 +293,7 @@ func (r *requestDrivenMetricReader) overdue15(now time.Time) bool {
 
 // arm commits to a collect and advances the guidepost grid strictly past now.
 // lastCollect is stamped only when the export actually runs.
-func (r *requestDrivenMetricReader) arm(now time.Time) {
+func (r *MetricReader) arm(now time.Time) {
 	r.collecting = true
 	if !now.Before(r.nextDue) {
 		missed := now.Sub(r.nextDue)/r.period + 1
@@ -289,7 +303,7 @@ func (r *requestDrivenMetricReader) arm(now time.Time) {
 
 // noteRequestStart records a request entering and reports whether to trigger a
 // fire-and-forget guidepost collect (overlapping requests past nextDue).
-func (r *requestDrivenMetricReader) noteRequestStart() bool {
+func (r *MetricReader) noteRequestStart() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -315,7 +329,7 @@ func (r *requestDrivenMetricReader) noteRequestStart() bool {
 
 // noteRequestEnd records a request completing and reports whether to run a
 // drain collect before the HTTP response closes.
-func (r *requestDrivenMetricReader) noteRequestEnd() bool {
+func (r *MetricReader) noteRequestEnd() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -333,7 +347,7 @@ func (r *requestDrivenMetricReader) noteRequestEnd() bool {
 
 // noteGenerateContentStart reports whether a long-running request should run a
 // backstop collect on a generate_content span start.
-func (r *requestDrivenMetricReader) noteGenerateContentStart() bool {
+func (r *MetricReader) noteGenerateContentStart() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -345,7 +359,7 @@ func (r *requestDrivenMetricReader) noteGenerateContentStart() bool {
 	return false
 }
 
-func (r *requestDrivenMetricReader) collectNow() {
+func (r *MetricReader) collectNow() {
 	defer func() {
 		if p := recover(); p != nil {
 			otel.Handle(fmt.Errorf("request-driven metric collect panicked: %v", p))
@@ -362,7 +376,7 @@ func (r *requestDrivenMetricReader) collectNow() {
 	}
 }
 
-func (r *requestDrivenMetricReader) collectAndExport(ctx context.Context) error {
+func (r *MetricReader) collectAndExport(ctx context.Context) error {
 	r.exportMu.Lock()
 	defer r.exportMu.Unlock()
 
@@ -386,7 +400,7 @@ func (r *requestDrivenMetricReader) collectAndExport(ctx context.Context) error 
 
 // submitCollect runs a committed collect asynchronously and returns a channel
 // closed when it finishes, or nil if the reader is shutting down.
-func (r *requestDrivenMetricReader) submitCollect() <-chan struct{} {
+func (r *MetricReader) submitCollect() <-chan struct{} {
 	r.mu.Lock()
 	if r.shutdown {
 		r.collecting = false
@@ -408,7 +422,7 @@ func (r *requestDrivenMetricReader) submitCollect() <-chan struct{} {
 // ForceFlush synchronously collects and exports recorded metrics. Unlike
 // adk-python, it stamps lastCollect when data is exported so a subsequent
 // request drain still honors the minimum write interval.
-func (r *requestDrivenMetricReader) ForceFlush(ctx context.Context) error {
+func (r *MetricReader) ForceFlush(ctx context.Context) error {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, r.exportTimeout)
@@ -424,7 +438,7 @@ func (r *requestDrivenMetricReader) ForceFlush(ctx context.Context) error {
 
 // Shutdown drains any in-flight collect and shuts down the reader and exporter
 // without triggering an extra final export.
-func (r *requestDrivenMetricReader) Shutdown(ctx context.Context) error {
+func (r *MetricReader) Shutdown(ctx context.Context) error {
 	err := sdkmetric.ErrReaderShutdown
 	r.shutdownOnce.Do(func() {
 		r.mu.Lock()
@@ -485,11 +499,11 @@ func (w *hijackObservingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-// httpMiddleware drives request-start and request-end collection around next.
+// HTTPMiddleware drives request-start and request-end collection around next.
 // It flushes buffered response bytes before awaiting the drain so clients
 // receive the payload without waiting on export, while net/http holds the
 // response open until ServeHTTP returns (keeping CPU allocated).
-func (r *requestDrivenMetricReader) httpMiddleware(next http.Handler) http.Handler {
+func (r *MetricReader) HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if r.noteRequestStart() {
 			r.submitCollect()
@@ -511,8 +525,14 @@ func (r *requestDrivenMetricReader) httpMiddleware(next http.Handler) http.Handl
 	})
 }
 
+// SpanProcessor returns a [sdktrace.SpanProcessor] that triggers asynchronous
+// backstop collects on generate_content span starts during long requests.
+func (r *MetricReader) SpanProcessor() sdktrace.SpanProcessor {
+	return &metricsFlushingSpanProcessor{reader: r}
+}
+
 type metricsFlushingSpanProcessor struct {
-	reader *requestDrivenMetricReader
+	reader *MetricReader
 }
 
 func (p *metricsFlushingSpanProcessor) OnStart(_ context.Context, s sdktrace.ReadWriteSpan) {

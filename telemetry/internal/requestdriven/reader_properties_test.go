@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package requestdriven
 
 import (
 	"cmp"
@@ -27,7 +27,7 @@ import (
 	"pgregory.net/rapid"
 )
 
-// Property-based tests for requestDrivenMetricReader (I1, I2 & I4), ported from
+// Property-based tests for MetricReader (I1, I2 & I4), ported from
 // ADK Python's test_agent_engine_metric_exporter_properties.py.
 //
 //	I1 -- export only while serving: every collect lands inside some
@@ -154,7 +154,7 @@ func simulateWorkload(t *rapid.T, p workloadParams) simResult {
 		return cmp.Compare(a.order, b.order)
 	})
 
-	h := newRequestDrivenHarness(t, time.Duration(propPeriod)*time.Second, time.Duration(propFloor)*time.Second)
+	h := newReaderHarness(t, time.Duration(propPeriod)*time.Second, time.Duration(propFloor)*time.Second)
 	defer h.close(t)
 
 	var collects []simCollect
@@ -343,9 +343,9 @@ func renderTimeline(sim simResult, focusT float64, msg string, width int) string
 	return strings.Join(lines, "\n")
 }
 
-// TestRequestDrivenMetricReaderHardInvariants checks I1, I2, and I4 over
-// synthetic workloads (pass -rapid.checks=300 to match adk-python's count).
-func TestRequestDrivenMetricReaderHardInvariants(t *testing.T) {
+// TestMetricReaderHardInvariants checks I1, I2, and I4 over synthetic workloads
+// (pass -rapid.checks=300 to match adk-python's count).
+func TestMetricReaderHardInvariants(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		p := drawWorkloadParams(rt)
 		sim := simulateWorkload(rt, p)

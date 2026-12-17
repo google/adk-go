@@ -35,6 +35,8 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"google.golang.org/adk/v2/telemetry/internal/requestdriven"
 )
 
 // Providers wraps all telemetry providers and provides [Shutdown] function.
@@ -46,7 +48,7 @@ type Providers struct {
 	// MeterProvider is the configured MeterProvider or nil.
 	MeterProvider *sdkmetric.MeterProvider
 
-	requestMetrics *requestDrivenMetricReader
+	requestMetrics *requestdriven.MetricReader
 }
 
 // Shutdown shuts down underlying OTel providers.
@@ -97,7 +99,7 @@ func (t *Providers) HTTPMiddleware(next http.Handler) http.Handler {
 	if t == nil || t.requestMetrics == nil {
 		return next
 	}
-	return t.requestMetrics.httpMiddleware(next)
+	return t.requestMetrics.HTTPMiddleware(next)
 }
 
 // New initializes telemetry providers: TraceProvider, LogProvider, and MeterProvider.
