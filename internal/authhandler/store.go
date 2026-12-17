@@ -29,7 +29,7 @@ import (
 )
 
 type exchangeLock struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
@@ -38,26 +38,34 @@ var (
 	exchangeLocks   = map[[sha256.Size]byte]*exchangeLock{}
 )
 
-func lockExchange(key string, o *toolauth.OAuth2Auth) func() {
+func lockExchange(ctx context.Context, key string, o *toolauth.OAuth2Auth) (func(), error) {
 	k := sha256.Sum256([]byte(key + "\x00" + o.AuthResponseURI + "\x00" + o.AuthCode))
 	exchangeLocksMu.Lock()
 	l := exchangeLocks[k]
 	if l == nil {
-		l = &exchangeLock{}
+		l = &exchangeLock{held: make(chan struct{}, 1)}
 		exchangeLocks[k] = l
 	}
 	l.refs++
 	exchangeLocksMu.Unlock()
 
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
+	release := func() {
 		exchangeLocksMu.Lock()
 		l.refs--
 		if l.refs == 0 {
 			delete(exchangeLocks, k)
 		}
 		exchangeLocksMu.Unlock()
+	}
+	select {
+	case l.held <- struct{}{}:
+		return func() {
+			<-l.held
+			release()
+		}, nil
+	case <-ctx.Done():
+		release()
+		return nil, fmt.Errorf("authhandler: wait for token exchange: %w", ctx.Err())
 	}
 }
 
@@ -191,7 +199,10 @@ func GetAuthResponse(ctx context.Context, state session.State, cfg *toolauth.Con
 	if !needsExchange(&cfg.AuthScheme, cred) {
 		return cred, err
 	}
-	unlock := lockExchange(key, cred.OAuth2)
+	unlock, err := lockExchange(ctx, key, cred.OAuth2)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	stateKey, cred, err := readConfiguredCredential(state, cfg, key)
 	if !needsExchange(&cfg.AuthScheme, cred) {

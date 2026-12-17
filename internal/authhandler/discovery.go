@@ -175,6 +175,9 @@ func wellKnownEndpoints(issuerURL string) ([]string, bool) {
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
 		return nil, false
 	}
+	if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		return nil, false
+	}
 	baseURL := u.Scheme + "://" + u.Host
 	path := u.EscapedPath()
 	if path != "" && path != "/" {
@@ -188,6 +191,14 @@ func wellKnownEndpoints(issuerURL string) ([]string, bool) {
 		baseURL + "/.well-known/oauth-authorization-server",
 		baseURL + "/.well-known/openid-configuration",
 	}, true
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func fetchMetadataEndpoint(ctx context.Context, client *http.Client, endpoint, expectedIssuer string, timeout time.Duration) (*AuthServerMetadata, error) {

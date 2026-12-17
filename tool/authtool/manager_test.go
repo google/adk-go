@@ -31,7 +31,6 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/authhandler"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/authtool"
 	"google.golang.org/adk/v2/tool/toolauth"
@@ -69,7 +68,7 @@ func (e *countingExchanger) count() int {
 
 func newManager(t *testing.T, cfg *toolauth.Config) *authtool.CredentialManager {
 	t.Helper()
-	m, err := authtool.NewCredentialManager(cfg, nil)
+	m, err := authtool.NewCredentialManager(cfg)
 	if err != nil {
 		t.Fatalf("NewCredentialManager() error = %v", err)
 	}
@@ -113,7 +112,7 @@ func TestNewCredentialManager_ZeroConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m, err := authtool.NewCredentialManager(tt.cfg, nil)
+			m, err := authtool.NewCredentialManager(tt.cfg)
 			if gotErr := err != nil; gotErr != tt.wantErr {
 				t.Fatalf("NewCredentialManager() error = %v, want error %v", err, tt.wantErr)
 			}
@@ -167,7 +166,7 @@ func TestGetAuthCredential_Validation(t *testing.T) {
 		{
 			name: "missing token URL",
 			cfg:  noTokenURL(codeConfig("").RawAuthCredential),
-			want: "OAuth scheme info is missing, and auto-discovery has failed to fill them in.",
+			want: "OAuth scheme info is missing, and auto-discovery has failed to fill them in",
 		},
 		{
 			name: "missing raw credential wins over missing token URL",
@@ -179,8 +178,8 @@ func TestGetAuthCredential_Validation(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := newFakeService()
 			cred, err := newManager(t, tt.cfg).GetAuthCredential(newToolContext(t, svc))
-			if err == nil || err.Error() != tt.want {
-				t.Fatalf("GetAuthCredential() error = %v, want %q", err, tt.want)
+			if err == nil || !errors.Is(err, authtool.ErrInvalidConfig) || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("GetAuthCredential() error = %v, want ErrInvalidConfig containing %q", err, tt.want)
 			}
 			if cred != nil {
 				t.Errorf("GetAuthCredential() credential = %+v, want nil", cred)
@@ -224,7 +223,7 @@ func TestGetAuthCredential_UnsupportedInputs(t *testing.T) {
 		{
 			name:          "discovery from an issuer URL",
 			cfg:           withIssuer,
-			want:          "OAuth scheme info is missing, and auto-discovery has failed to fill them in.",
+			want:          "OAuth scheme info is missing, and auto-discovery has failed to fill them in",
 			wantConfigErr: true,
 		},
 		{
@@ -240,8 +239,8 @@ func TestGetAuthCredential_UnsupportedInputs(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("GetAuthCredential() error = %v, want it to contain %q", err, tt.want)
 			}
-			if _, isCfgErr := errors.AsType[*authhandler.ConfigError](err); isCfgErr != tt.wantConfigErr {
-				t.Errorf("GetAuthCredential() ConfigError = %v, want %v (err = %v)", isCfgErr, tt.wantConfigErr, err)
+			if isCfgErr := errors.Is(err, authtool.ErrInvalidConfig); isCfgErr != tt.wantConfigErr {
+				t.Errorf("GetAuthCredential() ErrInvalidConfig = %v, want %v (err = %v)", isCfgErr, tt.wantConfigErr, err)
 			}
 			if cred != nil {
 				t.Errorf("GetAuthCredential() credential = %+v, want nil", cred)
@@ -617,12 +616,9 @@ func TestGetAuthCredential_RefreshNearExpiry(t *testing.T) {
 				ClientID: "client-1", ClientSecret: "secret-1",
 				AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: tt.expiresAt, ExpiresIn: tt.expiresIn,
 			}))
-			m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-			if err != nil {
-				t.Fatalf("NewCredentialManager() error = %v", err)
-			}
+			m := newManager(t, cfg)
 
-			cred, err := m.GetAuthCredential(newToolContext(t, svc))
+			cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 			if err != nil {
 				t.Fatalf("GetAuthCredential() error = %v", err)
 			}
@@ -655,11 +651,8 @@ func TestGetAuthCredential_RefreshNearExpiry(t *testing.T) {
 		svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
 			ClientID: "client-1", ClientSecret: "secret-1", AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: now - 3600,
 		}))
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
-		cred, err := m.GetAuthCredential(newToolContext(t, svc))
+		m := newManager(t, cfg)
+		cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 		if err != nil || accessToken(cred) != "cc-access" || cred.OAuth2.RefreshToken != "r-old" {
 			t.Fatalf("GetAuthCredential() = %s, %v, want cc-access with refresh token r-old", accessToken(cred), err)
 		}
@@ -690,12 +683,9 @@ func TestGetAuthCredential_FailedRefreshKeepsStale(t *testing.T) {
 				ClientID: "client-1", ClientSecret: "secret-1",
 				AccessToken: "stale-access", RefreshToken: tt.refreshToken, ExpiresAt: fixedNow.Unix() - 3600,
 			}))
-			m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-			if err != nil {
-				t.Fatalf("NewCredentialManager() error = %v", err)
-			}
+			m := newManager(t, cfg)
 
-			cred, err := m.GetAuthCredential(newToolContext(t, svc))
+			cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 			if err == nil || accessToken(cred) != "stale-access" {
 				t.Fatalf("GetAuthCredential() = %s, %v, want stale-access and an error", accessToken(cred), err)
 			}
@@ -1012,7 +1002,7 @@ func TestGetAuthCredential_StoredCodeWithOtherState(t *testing.T) {
 // fails the call with the same error instead of going on with an unexchanged
 // credential.
 func TestGetAuthCredential_MissingURLOfEachFlow(t *testing.T) {
-	const want = "OAuth scheme info is missing, and auto-discovery has failed to fill them in."
+	const want = "OAuth scheme info is missing, and auto-discovery has failed to fill them in"
 	tests := []struct {
 		name  string
 		flows toolauth.OAuthFlows
@@ -1029,8 +1019,8 @@ func TestGetAuthCredential_MissingURLOfEachFlow(t *testing.T) {
 			cfg := ccConfig("https://idp.example/token")
 			cfg.AuthScheme.Flows = &tt.flows
 			cred, err := newManager(t, cfg).GetAuthCredential(newToolContext(t, newFakeService()))
-			if err == nil || err.Error() != want || cred != nil {
-				t.Errorf("GetAuthCredential() = %v, %v, want nil and %q", cred, err, want)
+			if err == nil || !errors.Is(err, authtool.ErrInvalidConfig) || !strings.Contains(err.Error(), want) || cred != nil {
+				t.Errorf("GetAuthCredential() = %v, %v, want nil and ErrInvalidConfig containing %q", cred, err, want)
 			}
 		})
 	}
@@ -1054,11 +1044,8 @@ func TestGetAuthCredential_RefreshesOpenIDConnectCredential(t *testing.T) {
 	svc.put(t, cfg, &toolauth.Credential{AuthType: toolauth.CredentialTypeOpenIDConnect, OAuth2: &toolauth.OAuth2Auth{
 		ClientID: "client-1", ClientSecret: "secret-1", AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: fixedNow.Unix() - 3600,
 	}})
-	m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-	if err != nil {
-		t.Fatalf("NewCredentialManager() error = %v", err)
-	}
-	cred, err := m.GetAuthCredential(newToolContext(t, svc))
+	m := newManager(t, cfg)
+	cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 	if err != nil || accessToken(cred) != "cc-access" {
 		t.Fatalf("GetAuthCredential() = %s, %v, want cc-access, nil", accessToken(cred), err)
 	}
@@ -1075,11 +1062,8 @@ func TestGetAuthCredential_RefreshWithoutClientIDKeepsStale(t *testing.T) {
 	cfg := codeConfig(ts.URL)
 	svc := newFakeService()
 	svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: fixedNow.Unix() - 3600}))
-	m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-	if err != nil {
-		t.Fatalf("NewCredentialManager() error = %v", err)
-	}
-	cred, err := m.GetAuthCredential(newToolContext(t, svc))
+	m := newManager(t, cfg)
+	cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 	if err == nil || accessToken(cred) != "stale-access" {
 		t.Fatalf("GetAuthCredential() = %s, %v, want stale-access and an error", accessToken(cred), err)
 	}
@@ -1231,12 +1215,10 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 			AccessToken: "stale-access", RefreshToken: "r-old", ExpiresAt: fixedNow.Unix() - 10,
 		}))
 		cur := fixedNow
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
+		clock := func() time.Time { return cur }
+		m := newManager(t, cfg)
 
-		cred, err := m.GetAuthCredential(newToolContext(t, svc))
+		cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock))
 		if err != nil {
 			t.Fatalf("first GetAuthCredential() error = %v", err)
 		}
@@ -1248,7 +1230,7 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 		}
 
 		cur = cur.Add(time.Second)
-		cred2, err := m.GetAuthCredential(newToolContext(t, svc))
+		cred2, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock))
 		if err != nil {
 			t.Fatalf("second GetAuthCredential() error = %v", err)
 		}
@@ -1267,12 +1249,10 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 		cfg := ccConfig(ts.URL)
 		svc := newFakeService()
 		cur := pastStart
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
+		clock := func() time.Time { return cur }
+		m := newManager(t, cfg)
 
-		cred, err := m.GetAuthCredential(newToolContext(t, svc))
+		cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock))
 		if err != nil {
 			t.Fatalf("first GetAuthCredential() error = %v", err)
 		}
@@ -1281,7 +1261,7 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 		}
 
 		cur = cur.Add(2 * time.Hour)
-		if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+		if _, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock)); err != nil {
 			t.Fatalf("second GetAuthCredential() error = %v", err)
 		}
 		if n := len(ts.seen()); n != 2 {
@@ -1294,11 +1274,9 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 		cfg := codeConfig(ts.URL)
 		svc := newFakeService()
 		cur := fixedNow
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
-		ctx := newToolContext(t, svc)
+		clock := func() time.Time { return cur }
+		m := newManager(t, cfg)
+		ctx := newToolContextWithClock(t, svc, clock)
 		if err := ctx.State().Set("temp:key-1", oauthCred(toolauth.OAuth2Auth{
 			AuthCode:    "code-1",
 			RedirectURI: "https://app.example/cb",
@@ -1315,7 +1293,7 @@ func TestCredentialManager_InjectedClockStampsExpiresAt(t *testing.T) {
 		}
 
 		cur = cur.Add(time.Second)
-		if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+		if _, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock)); err != nil {
 			t.Fatalf("second GetAuthCredential() error = %v", err)
 		}
 		if n := len(ts.seen()); n != 1 {
@@ -1417,12 +1395,10 @@ func TestCredentialManager_ExpiresInBounds(t *testing.T) {
 			cfg := ccConfig(srv.URL)
 			svc := newFakeService()
 			cur := fixedNow
-			m, err := authtool.NewCredentialManager(cfg, func() time.Time { return cur })
-			if err != nil {
-				t.Fatalf("NewCredentialManager() error = %v", err)
-			}
+			clock := func() time.Time { return cur }
+			m := newManager(t, cfg)
 
-			cred, err := m.GetAuthCredential(newToolContext(t, svc))
+			cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock))
 			if err != nil {
 				t.Fatalf("first GetAuthCredential() error = %v", err)
 			}
@@ -1434,7 +1410,7 @@ func TestCredentialManager_ExpiresInBounds(t *testing.T) {
 			}
 
 			cur = cur.Add(time.Second)
-			if _, err := m.GetAuthCredential(newToolContext(t, svc)); err != nil {
+			if _, err := m.GetAuthCredential(newToolContextWithClock(t, svc, clock)); err != nil {
 				t.Fatalf("second GetAuthCredential() error = %v", err)
 			}
 			mu.Lock()

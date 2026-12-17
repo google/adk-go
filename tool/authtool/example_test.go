@@ -192,7 +192,7 @@ func ExampleNewCredentialManager() {
 			},
 		},
 	}
-	manager, err := authtool.NewCredentialManager(cfg, nil)
+	manager, err := authtool.NewCredentialManager(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func ExampleCredentialManager_AuthConfig() {
 			},
 		},
 	}
-	manager, err := authtool.NewCredentialManager(cfg, nil)
+	manager, err := authtool.NewCredentialManager(cfg)
 	if err != nil {
 		log.Fatal(err)
 	}

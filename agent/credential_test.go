@@ -215,7 +215,7 @@ func TestCredentialCallsReturnServiceErrorUnchanged(t *testing.T) {
 		for _, op := range credentialOps {
 			t.Run(op.name, func(t *testing.T) {
 				got, err := op.call(c.ctx, credentialConfig())
-				if err != errBoom {
+				if !errors.Is(err, errBoom) || err.Error() != errBoom.Error() {
 					t.Errorf("%s error = %v, want the service's error %v unchanged", op.name, err, errBoom)
 				}
 				if got != nil {

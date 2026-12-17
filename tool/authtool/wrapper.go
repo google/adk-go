@@ -67,7 +67,7 @@ func newAuthTool(inner innerTool, cfg Config) (tool.Tool, error) {
 	if cfg.AuthConfig == nil || reflect.ValueOf(cfg.AuthConfig.AuthScheme).IsZero() {
 		return t, nil
 	}
-	m, err := NewCredentialManager(cfg.AuthConfig, nil)
+	m, err := NewCredentialManager(cfg.AuthConfig)
 	if err != nil {
 		return nil, fmt.Errorf("authtool: tool %q: %w", inner.Name(), err)
 	}

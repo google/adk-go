@@ -24,12 +24,16 @@ import (
 	"time"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/exp/authflow"
 	"google.golang.org/adk/v2/internal/authhandler"
 	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
+
+// ErrInvalidConfig reports an auth config that is invalid, names an unsupported
+// scheme, or failed OAuth2 metadata discovery.
+var ErrInvalidConfig = errors.New("authtool: invalid auth config")
 
 // CredentialManager orchestrates the credential lifecycle: it loads the
 // credential a [toolauth.Config] describes, exchanges it for tokens,
@@ -43,8 +47,7 @@ import (
 // process, so that two tools sharing one config redeem a code or request a
 // token only once.
 type CredentialManager struct {
-	cfg   *toolauth.Config
-	clock func() time.Time
+	cfg *toolauth.Config
 
 	mu         sync.RWMutex // guards exchangers and resolved
 	exchangers map[toolauth.CredentialType]CredentialExchanger
@@ -58,22 +61,18 @@ type CredentialManager struct {
 // zero Scheme has none. The manager keeps cfg and never writes to it, so cfg
 // can be shared by many tools and users; the caller must not change it
 // afterwards. The manager starts with an [OAuth2CredentialExchanger]
-// registered for OAuth2 and OpenID Connect credentials. clock is the time the
-// manager decides token expiry by; nil means [time.Now].
-func NewCredentialManager(cfg *toolauth.Config, clock func() time.Time) (*CredentialManager, error) {
+// registered for OAuth2 and OpenID Connect credentials. Token expiry uses
+// [platform.Now] on the call context.
+func NewCredentialManager(cfg *toolauth.Config) (*CredentialManager, error) {
 	if cfg == nil {
 		return nil, errors.New("authtool: NewCredentialManager needs an auth config")
 	}
 	if cfg.AuthScheme.Type == "" {
 		return nil, errors.New("authtool: NewCredentialManager needs an auth scheme with a type")
 	}
-	if clock == nil {
-		clock = time.Now
-	}
-	oauth2Exchanger := OAuth2CredentialExchanger{clock: clock}
+	oauth2Exchanger := OAuth2CredentialExchanger{}
 	return &CredentialManager{
-		cfg:   cfg,
-		clock: clock,
+		cfg: cfg,
 		exchangers: map[toolauth.CredentialType]CredentialExchanger{
 			toolauth.CredentialTypeOAuth2:        oauth2Exchanger,
 			toolauth.CredentialTypeOpenIDConnect: oauth2Exchanger,
@@ -121,8 +120,8 @@ func (m *CredentialManager) RegisterCredentialExchanger(credType toolauth.Creden
 // a deep copy of the config's raw credential. Any other credential comes from
 // the first of: the runner's credential service (ignoring a stored OAuth2 or
 // OpenID Connect credential that still holds an unredeemed authorization code),
-// the user's answer to an earlier request ([authflow.GetAuthResponse], which
-// redeems an OAuth2 authorization code), and, for the client-credentials grant,
+// the user's answer to an earlier request (which redeems an OAuth2
+// authorization code), and, for the client-credentials grant,
 // a copy of the raw credential. An exchanger registered for the credential's
 // type then exchanges it; a credential that was not exchanged is refreshed when
 // its token expires less than 60 seconds from now. On a client-credentials
@@ -136,8 +135,8 @@ func (m *CredentialManager) RegisterCredentialExchanger(credType toolauth.Creden
 // by a distinct auth response from session state if one is present and carries
 // a different refresh token. Any OAuth2 or OpenID Connect credential that still
 // has an empty access token together with an authorization code or redirect URI
-// (including after a non-canceled code-exchange or state-check failure in
-// [authflow.GetAuthResponse]) is discarded without saving. A surviving
+// (including after a non-canceled code-exchange or state-check failure when
+// reading the auth response) is discarded without saving. A surviving
 // credential that came from the user's answer, was exchanged, or was refreshed
 // is saved in the credential service, through a copy of the config, so the
 // config itself never holds a user's credential. Without a credential service,
@@ -162,7 +161,7 @@ func (m *CredentialManager) RegisterCredentialExchanger(credType toolauth.Creden
 // the credential as it was before, unexchanged or stale.
 func (m *CredentialManager) GetAuthCredential(ctx agent.Context) (*toolauth.Credential, error) {
 	if !knownSchemeType(m.cfg.AuthScheme.Type) {
-		return nil, &authhandler.ConfigError{Err: errors.New("custom auth scheme is not supported")}
+		return nil, fmt.Errorf("%w: custom auth scheme is not supported", ErrInvalidConfig)
 	}
 	key, err := m.cfg.Key()
 	if err != nil {
@@ -263,12 +262,12 @@ func (m *CredentialManager) GetAuthCredential(ctx agent.Context) (*toolauth.Cred
 }
 
 // loadAuthResponse loads and redeems the invocation's auth response. When
-// authflow.GetAuthResponse fails without caller cancellation and session state
+// reading the auth response fails without caller cancellation and session state
 // still holds an unredeemed OAuth2 or OpenID Connect authorization code, it
 // discards the code and returns (nil, nil) so the caller asks the user to
 // authorize again.
 func (m *CredentialManager) loadAuthResponse(ctx agent.Context, cfg *toolauth.Config, key string) (*toolauth.Credential, error) {
-	answered, err := authhandler.GetAuthResponse(authhandler.WithClock(ctx, m.clock), ctx.State(), cfg)
+	answered, err := authhandler.GetAuthResponse(authhandler.WithClock(ctx, func() time.Time { return platform.Now(ctx) }), ctx.State(), cfg)
 	if err == nil {
 		return answered, nil
 	}
@@ -286,12 +285,13 @@ func (m *CredentialManager) loadAuthResponse(ctx agent.Context, cfg *toolauth.Co
 // refresh token or one rejected with invalid_grant re-exchanges a copy of
 // cfg.RawAuthCredential.
 func (m *CredentialManager) refreshCredential(ctx agent.Context, cfg *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
+	now := platform.Now(ctx)
 	isClientCreds := cfg.RawAuthCredential != nil && usesClientCredentials(&cfg.AuthScheme)
 	if isClientCreds &&
 		(cred.AuthType == toolauth.CredentialTypeOAuth2 || cred.AuthType == toolauth.CredentialTypeOpenIDConnect) &&
 		cred.OAuth2 != nil &&
 		cred.OAuth2.RefreshToken == "" &&
-		refreshNeeded(cred.OAuth2, m.clock()) {
+		refreshNeeded(cred.OAuth2, now) {
 		newCred, didExchange, exchangeErr := m.exchange(ctx, cfg, cfg.RawAuthCredential.Clone())
 		if newCred == nil {
 			return nil, false, exchangeErr
@@ -305,7 +305,7 @@ func (m *CredentialManager) refreshCredential(ctx agent.Context, cfg *toolauth.C
 		return cred, false, exchangeErr
 	}
 
-	refreshedCred, refreshed, refreshErr := refresh(ctx, &cfg.AuthScheme, cred, m.clock())
+	refreshedCred, refreshed, refreshErr := refresh(ctx, &cfg.AuthScheme, cred, now)
 	if !errors.Is(refreshErr, errCredentialRevoked) {
 		return refreshedCred, refreshed, refreshErr
 	}
@@ -467,10 +467,10 @@ func (m *CredentialManager) save(ctx agent.Context, cfg *toolauth.Config, cred *
 //
 // It records the request on the response of the tool call ctx belongs to using
 // [CredentialManager.AuthConfig] (carrying any discovered OAuth2 flow URLs and
-// the pinned pre-discovery credential key), as [authflow.RequestCredential]
-// does, and returns an error when ctx has no function call ID.
+// the pinned pre-discovery credential key), and returns an error when ctx has
+// no function call ID.
 func (m *CredentialManager) RequestCredential(ctx agent.Context) error {
-	return authflow.RequestCredential(ctx, m.AuthConfig())
+	return authhandler.RecordAuthRequest(ctx.FunctionCallID(), ctx.Actions(), m.AuthConfig())
 }
 
 func knownSchemeType(t toolauth.SchemeType) bool {
@@ -484,16 +484,16 @@ func knownSchemeType(t toolauth.SchemeType) bool {
 // resolveConfig validates m.cfg, discovers missing OAuth2 flow URLs from
 // Scheme.IssuerURL into a cached immutable copy when needed, and refuses
 // unsupported service-account credentials. Errors for invalid configs or failed
-// discovery are *authhandler.ConfigError; parent context cancellation and
-// service-account refusals are not.
+// discovery wrap [ErrInvalidConfig]; parent context cancellation and
+// service-account refusals do not.
 func (m *CredentialManager) resolveConfig(ctx agent.Context, key string) (*toolauth.Config, error) {
 	scheme, raw := &m.cfg.AuthScheme, m.cfg.RawAuthCredential
 	if raw == nil && (scheme.Type == toolauth.SchemeTypeOAuth2 || scheme.Type == toolauth.SchemeTypeOpenIDConnect) {
-		return nil, &authhandler.ConfigError{Err: fmt.Errorf("raw_auth_credential is required for auth_scheme type %s", scheme.Type)}
+		return nil, fmt.Errorf("%w: raw_auth_credential is required for auth_scheme type %s", ErrInvalidConfig, scheme.Type)
 	}
 	if raw != nil && raw.OAuth2 == nil &&
 		(raw.AuthType == toolauth.CredentialTypeOAuth2 || raw.AuthType == toolauth.CredentialTypeOpenIDConnect) {
-		return nil, &authhandler.ConfigError{Err: fmt.Errorf("auth_config.raw_credential.oauth2 required for credential type %s", raw.AuthType)}
+		return nil, fmt.Errorf("%w: auth_config.raw_credential.oauth2 required for credential type %s", ErrInvalidConfig, raw.AuthType)
 	}
 
 	cfg := m.cfg
@@ -504,12 +504,12 @@ func (m *CredentialManager) resolveConfig(ctx agent.Context, key string) (*toola
 		cfg = resolved
 	} else if missingOAuthInfo(scheme) {
 		if scheme.IssuerURL == "" {
-			return nil, &authhandler.ConfigError{Err: errors.New("OAuth scheme info is missing, and auto-discovery has failed to fill them in.")} //nolint:staticcheck // ST1005: callers see the text in the config error, and tests compare it
+			return nil, fmt.Errorf("%w: OAuth scheme info is missing, and auto-discovery has failed to fill them in", ErrInvalidConfig)
 		}
 		meta, err := authhandler.DiscoverAuthServerMetadata(ctx, scheme.IssuerURL)
 		if err != nil {
 			if errors.Is(err, authhandler.ErrDiscoveryFailed) {
-				return nil, &authhandler.ConfigError{Err: errors.New("OAuth scheme info is missing, and auto-discovery has failed to fill them in.")} //nolint:staticcheck // ST1005: callers see the text in the config error, and tests compare it
+				return nil, fmt.Errorf("%w: OAuth scheme info is missing, and auto-discovery has failed to fill them in", ErrInvalidConfig)
 			}
 			return nil, err
 		}
@@ -557,6 +557,8 @@ func usesClientCredentials(s *toolauth.Scheme) bool {
 		return s.Flows != nil && s.Flows.ClientCredentials != nil
 	case toolauth.SchemeTypeOpenIDConnect:
 		return slices.Contains(s.GrantTypesSupported, string(toolauth.OAuthGrantTypeClientCredentials))
+	case toolauth.SchemeTypeAPIKey, toolauth.SchemeTypeHTTP:
+		return false
 	}
 	return false
 }

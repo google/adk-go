@@ -63,16 +63,7 @@ func RequestCredential(ctx agent.Context, cfg *toolauth.Config) error {
 	if id == "" {
 		return errors.New("authflow: RequestCredential needs the context of a tool call")
 	}
-	req, err := authhandler.GenerateAuthRequest(cfg)
-	if err != nil {
-		return err
-	}
-	actions := ctx.Actions()
-	if actions.RequestedAuthConfigs == nil {
-		actions.RequestedAuthConfigs = map[string]toolauth.Config{}
-	}
-	actions.RequestedAuthConfigs[id] = *req
-	return nil
+	return authhandler.RecordAuthRequest(id, ctx.Actions(), cfg)
 }
 
 // GetAuthResponse returns the credential the user's answer to an earlier

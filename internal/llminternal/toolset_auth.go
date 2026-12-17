@@ -75,12 +75,14 @@ func toolsetAuthProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f 
 }
 
 // toolsetAuthStep holds the outcome of resolving toolset credentials in one
-// step: a request for each toolset with no credential, durable session-state
-// writes made by a session-state credential service, or the stopping error.
+// step: a request for each toolset with no credential, the indices of toolsets
+// whose credential is pending, durable session-state writes made by a
+// session-state credential service, or the stopping error.
 type toolsetAuthStep struct {
-	pending    []authRequest
-	stateDelta map[string]any
-	err        error
+	pending         []authRequest
+	pendingToolsets map[int]bool
+	stateDelta      map[string]any
+	err             error
 }
 
 // takeToolsetAuthStateDelta returns and clears durable session-state writes
@@ -125,11 +127,12 @@ func (f *Flow) resolveToolsetCredentials(ctx agent.InvocationContext) *toolsetAu
 }
 
 // listToolsForRerun lists the agent's tools for a call the user's answer
-// reruns, once this step's toolset credentials are resolved, so that a
-// toolset lists the tools it offers with its credential.
+// reruns, once this step's toolset credentials are resolved, skipping any
+// authenticated toolset whose credential is still pending so it is not listed
+// before toolsetAuthProcessor emits its credential request.
 func (f *Flow) listToolsForRerun(ctx agent.InvocationContext) error {
-	f.resolveToolsetCredentials(ctx)
-	return f.listTools(ctx)
+	step := f.resolveToolsetCredentials(ctx)
+	return f.listTools(ctx, step.pendingToolsets)
 }
 
 // resolveToolsetAuth resolves the credential of each authenticated toolset of
@@ -156,7 +159,7 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 	}()
 	resolved := icredentialservice.ResolvedFrom(ctx)
 	index := map[string]int{}
-	for _, ts := range Reveal(llmAgent).Toolsets {
+	for tsIdx, ts := range Reveal(llmAgent).Toolsets {
 		a, ok := ts.(tool.AuthenticatedToolset)
 		if !ok {
 			continue
@@ -179,6 +182,10 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 			resolved.Set(key, cred)
 			continue
 		}
+		if step.pendingToolsets == nil {
+			step.pendingToolsets = map[int]bool{}
+		}
+		step.pendingToolsets[tsIdx] = true
 		id := toolsetAuthIDPrefix + ts.Name()
 		if i, ok := index[id]; ok {
 			step.pending[i].cfg = *resolvedCfg
@@ -194,15 +201,15 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 // credential manager's effective auth config (carrying any OAuth2 flow URLs
 // populated by metadata discovery and the pinned pre-discovery credential key),
 // or (nil, effectiveCfg, nil) when the user has to provide a credential. A
-// config the manager reports as invalid or unsupported with an
-// *authhandler.ConfigError also returns (nil, effectiveCfg, nil), so that the
-// user is asked for the credential. A credential that comes with an error of a
-// failed exchange or refresh is returned without the error. Every other error
-// is returned as (nil, nil, err), including the manager's refusal of a config
-// with no scheme type and parent context cancellation during discovery,
+// config the manager reports as invalid or unsupported with
+// [authtool.ErrInvalidConfig] also returns (nil, effectiveCfg, nil), so that
+// the user is asked for the credential. A credential that comes with an error
+// of a failed exchange or refresh is returned without the error. Every other
+// error is returned as (nil, nil, err), including the manager's refusal of a
+// config with no scheme type and parent context cancellation during discovery,
 // exchange, or refresh.
 func ResolveCredential(ctx agent.Context, cfg *toolauth.Config) (*toolauth.Credential, *toolauth.Config, error) {
-	m, err := authtool.NewCredentialManager(cfg, nil)
+	m, err := authtool.NewCredentialManager(cfg)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -210,7 +217,7 @@ func ResolveCredential(ctx agent.Context, cfg *toolauth.Config) (*toolauth.Crede
 	if cred != nil {
 		return cred, m.AuthConfig(), nil
 	}
-	if _, ok := errors.AsType[*authhandler.ConfigError](err); ok {
+	if errors.Is(err, authtool.ErrInvalidConfig) {
 		return nil, m.AuthConfig(), nil
 	}
 	if err != nil {

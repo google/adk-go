@@ -207,3 +207,12 @@ func TestNewBaseTool_DeclaresItselfAndKeepsNilResult(t *testing.T) {
 		t.Errorf("Run() = %#v, %v, want nil and no error", got, err)
 	}
 }
+
+func TestNewBaseTool_RejectsNilHandler(t *testing.T) {
+	tl, err := authtool.NewBaseTool(authtool.Config{
+		Config: functiontool.Config{Name: "custom", Description: "d"},
+	}, nil)
+	if tl != nil || err == nil {
+		t.Fatalf("NewBaseTool(cfg, nil) = %v, %v; want nil and an error", tl, err)
+	}
+}

@@ -228,12 +228,9 @@ func TestGetAuthCredential_RefreshErrorClassification(t *testing.T) {
 
 			svc := newFakeService()
 			svc.put(t, cfg, stored)
-			m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-			if err != nil {
-				t.Fatalf("NewCredentialManager() error = %v", err)
-			}
+			m := newManager(t, cfg)
 
-			cred, err := m.GetAuthCredential(newToolContext(t, svc))
+			cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
 			if tt.wantRevoked {
 				if cred != nil || err != nil {
 					t.Fatalf("GetAuthCredential() = %s, %v, want nil, nil", accessToken(cred), err)
@@ -439,12 +436,9 @@ func TestGetAuthCredential_RevocationFallbackEdges(t *testing.T) {
 		putAuthResponse(t, ctx, *oauthCred(toolauth.OAuth2Auth{
 			AccessToken: "valid-access", ExpiresAt: fixedNow.Unix() + 3600,
 		}))
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
+		m := newManager(t, cfg)
 
-		cred, err := m.GetAuthCredential(ctx)
+		cred, err := m.GetAuthCredential(ctx.withClock(func() time.Time { return fixedNow }))
 		if err != nil || accessToken(cred) != "valid-access" {
 			t.Fatalf("GetAuthCredential() = %s, %v, want valid-access, nil", accessToken(cred), err)
 		}
@@ -555,10 +549,7 @@ func TestGetAuthCredential_RevocationFallbackEdges(t *testing.T) {
 			AccessToken: "valid-fallback", ExpiresAt: fixedNow.Unix() + 3600,
 		}))
 
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
+		m := newManager(t, cfg)
 		calls := 0
 		m.RegisterCredentialExchanger(toolauth.CredentialTypeOAuth2, funcExchanger{
 			fn: func(_ agent.Context, _ *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
@@ -570,7 +561,7 @@ func TestGetAuthCredential_RevocationFallbackEdges(t *testing.T) {
 			},
 		})
 
-		cred, err := m.GetAuthCredential(ctx)
+		cred, err := m.GetAuthCredential(ctx.withClock(func() time.Time { return fixedNow }))
 		if err != nil || accessToken(cred) != "valid-fallback" {
 			t.Fatalf("GetAuthCredential() = %s, %v, want valid-fallback, nil", accessToken(cred), err)
 		}
@@ -662,10 +653,7 @@ func TestGetAuthCredential_RevocationFallbackEdges(t *testing.T) {
 			AccessToken: "fallback-access", RefreshToken: "r-other", ExpiresAt: fixedNow.Unix() + 3600,
 		}))
 		errSoft := errors.New("fallback soft warning")
-		m, err := authtool.NewCredentialManager(cfg, func() time.Time { return fixedNow })
-		if err != nil {
-			t.Fatalf("NewCredentialManager() error = %v", err)
-		}
+		m := newManager(t, cfg)
 		calls := 0
 		m.RegisterCredentialExchanger(toolauth.CredentialTypeOAuth2, funcExchanger{
 			fn: func(_ agent.Context, _ *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
@@ -680,7 +668,7 @@ func TestGetAuthCredential_RevocationFallbackEdges(t *testing.T) {
 			},
 		})
 
-		cred, err := m.GetAuthCredential(ctx)
+		cred, err := m.GetAuthCredential(ctx.withClock(func() time.Time { return fixedNow }))
 		if !errors.Is(err, errSoft) || accessToken(cred) != "exchanged-short" {
 			t.Fatalf("GetAuthCredential() = %s, %v, want exchanged-short and errSoft", accessToken(cred), err)
 		}

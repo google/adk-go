@@ -27,6 +27,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/credentialservice"
 	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
@@ -58,6 +59,17 @@ type fakeToolContext struct {
 func newToolContext(t *testing.T, svc credentialservice.Service) *fakeToolContext {
 	t.Helper()
 	return newToolContextFrom(t, t.Context(), svc)
+}
+
+// newToolContextWithClock returns a tool context using clock via platform.WithTimeProvider.
+func newToolContextWithClock(t *testing.T, svc credentialservice.Service, clock func() time.Time) *fakeToolContext {
+	t.Helper()
+	return newToolContextFrom(t, platform.WithTimeProvider(t.Context(), clock), svc)
+}
+
+func (f *fakeToolContext) withClock(clock func() time.Time) *fakeToolContext {
+	f.Context = platform.WithTimeProvider(f.Context, clock)
+	return f
 }
 
 // newToolContextFrom is newToolContext over parent, for a test that cancels
