@@ -151,12 +151,32 @@ func TestErrorType(t *testing.T) {
 		{"api error", apiErr, "429"},
 		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
 		{"other error", errors.New("boom"), "*errors.errorString"},
+		{"explicit error type", WithErrorType(errors.New("not found"), "SKILL_NOT_FOUND"), "SKILL_NOT_FOUND"},
+		{"wrapped explicit error type", fmt.Errorf("outer: %w", WithErrorType(errors.New("not found"), "RESOURCE_NOT_FOUND")), "RESOURCE_NOT_FOUND"},
+		{"explicit error type wins over APIError", WithErrorType(genai.APIError{Code: 404, Message: "missing"}, "SKILL_NOT_FOUND"), "SKILL_NOT_FOUND"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := ErrorType(tc.err).Value.AsString(); got != tc.want {
 				t.Errorf("ErrorType() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWithErrorType(t *testing.T) {
+	sentinel := errors.New("not found")
+	if got := WithErrorType(nil, "SKILL_NOT_FOUND"); got != nil {
+		t.Fatalf("WithErrorType(nil, ...) = %v, want nil", got)
+	}
+	if got := WithErrorType(sentinel, ""); got != sentinel {
+		t.Fatalf("WithErrorType(err, \"\") = %v, want original err", got)
+	}
+	wrapped := fmt.Errorf("outer: %w", WithErrorType(fmt.Errorf("inner: %w", sentinel), "SKILL_NOT_FOUND"))
+	if !errors.Is(wrapped, sentinel) {
+		t.Fatalf("errors.Is(%v, sentinel) = false, want true", wrapped)
+	}
+	if got, want := wrapped.Error(), "outer: inner: not found"; got != want {
+		t.Errorf("Error() = %q, want %q", got, want)
 	}
 }
 

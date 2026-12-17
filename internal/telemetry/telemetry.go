@@ -36,6 +36,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/internal/version"
@@ -301,13 +302,14 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
-// ExecuteToolSpan tracks an active execute_tool span and records
-// gen_ai.execute_tool.duration when ended.
+// ExecuteToolSpan tracks an active execute_tool span, applies any attached
+// skill span telemetry, and records gen_ai.execute_tool.duration when ended.
 type ExecuteToolSpan struct {
 	timed     timedSpan
 	toolName  string
 	toolType  tooltype.Type
 	agentName string
+	scope     *toolscope.Scope
 }
 
 // RecordError records a non-canceled error on the span and notes the first
@@ -316,9 +318,11 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End ends the span, counts the tool call against the enclosing agent and
-// workflow scopes, and records gen_ai.execute_tool.duration.
+// End applies any attached skill span telemetry, ends the span, counts the
+// tool call against the enclosing agent and workflow scopes, and records
+// gen_ai.execute_tool.duration.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	applySkillSpanTelemetry(s.timed.span, s.toolName, s.scope.Skill())
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)
 		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
@@ -359,11 +363,14 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
+	scope := toolscope.New()
+	spanCtx = toolscope.NewContext(spanCtx, scope)
 	return spanCtx, &ExecuteToolSpan{
 		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		toolName:  toolName,
 		toolType:  typ,
 		agentName: params.AgentName,
+		scope:     scope,
 	}
 }
 

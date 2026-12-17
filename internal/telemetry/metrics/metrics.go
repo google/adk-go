@@ -232,10 +232,31 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 	t.Cleanup(func() { instrumentsOverride.Store(original) })
 }
 
+type typedError struct {
+	err  error
+	code string
+}
+
+func (e *typedError) Error() string { return e.err.Error() }
+func (e *typedError) Unwrap() error { return e.err }
+
+// WithErrorType annotates err with a low-cardinality error.type value while
+// preserving its message and unwrap chain.
+func WithErrorType(err error, code string) error {
+	if err == nil || code == "" {
+		return err
+	}
+	return &typedError{err: err, code: code}
+}
+
 // ErrorType returns the semconv error.type attribute for err, preferring an
-// API status code when err wraps a genai.APIError. Mirrors ADK Python:
+// explicit error type annotation, then an API status code when err wraps a
+// genai.APIError, else the Go error type name. Mirrors ADK Python:
 // https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
 func ErrorType(err error) attribute.KeyValue {
+	if typed, ok := errors.AsType[*typedError](err); ok {
+		return semconv.ErrorTypeKey.String(typed.code)
+	}
 	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
 	}
