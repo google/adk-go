@@ -130,6 +130,7 @@ func withoutThoughtSignature(part *genai.Part) (*genai.Part, bool) {
 	rest.DocumentMetadata = nil
 	rest.SpreadsheetMetadata = nil
 	rest.AudioMetadata = nil
+	rest.ImageMetadata = nil
 	if reflect.ValueOf(rest).IsZero() {
 		return nil, false
 	}
