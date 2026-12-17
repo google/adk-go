@@ -17,10 +17,12 @@ package agentregistry
 import (
 	"encoding/json"
 	"iter"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -44,6 +46,13 @@ import (
 // record without protocolVersion defaults to 0.3.0 and must speak A2A 0.3 on
 // the wire, as must an explicit 0.3.0 record, while an explicit 1.0 record
 // speaks 1.0.
+//
+// An embedded card in the 0.3 shape (a top-level url instead of
+// supportedInterfaces) is read through the a2av0 parser. Each such case serves
+// the agent from an a2av0 handler, so the reply arriving at all pins the
+// interface the conversion built: a url without preferredTransport must become
+// a JSONRPC interface at 0.3, because a 1.0 transport, or the wrong binding, is
+// refused by that server.
 func TestRemoteAgent_E2E(t *testing.T) {
 	const reply = "hello from the remote agent"
 
@@ -75,6 +84,48 @@ func TestRemoteAgent_E2E(t *testing.T) {
 			version: a2av0.Version,
 			record: func(serverURL string) Agent {
 				return embeddedRecord(t, serverURL, a2a.TransportProtocolHTTPJSON, a2av0.Version)
+			},
+		},
+		{
+			name:    "embedded 0.3 card with only a url defaults to JSONRPC 0.3",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{"url": serverURL})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with preferredTransport over HTTP_JSON",
+			binding: a2a.TransportProtocolHTTPJSON,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"url":                serverURL,
+					"preferredTransport": "HTTP+JSON",
+					"protocolVersion":    "0.3.0",
+				})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with only additionalInterfaces",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"additionalInterfaces": []map[string]string{{"url": serverURL, "transport": "JSONRPC"}},
+				})
+			},
+		},
+		{
+			name:    "embedded 0.3 card with securitySchemes",
+			binding: a2a.TransportProtocolJSONRPC,
+			version: a2av0.Version,
+			record: func(serverURL string) Agent {
+				return embedded03Record(t, map[string]any{
+					"url":             serverURL,
+					"securitySchemes": map[string]any{"bearer": map[string]string{"type": "http", "scheme": "bearer"}},
+					"security":        []map[string][]string{{"bearer": {}}},
+				})
 			},
 		},
 		{
@@ -203,6 +254,115 @@ func TestRemoteAgent_OnTheWire(t *testing.T) {
 	}
 }
 
+// TestRemoteAgent_Egress pins which HTTP client carries A2A traffic: never the
+// registry's own client, whose credentials would otherwise reach a third-party
+// agent (adk-python test_get_remote_a2a_agent_without_binding, :1870), and the
+// caller's client when one is given (test_get_remote_a2a_agent_with_httpx_client,
+// :941).
+func TestRemoteAgent_Egress(t *testing.T) {
+	const name = "projects/p/locations/l/agents/echo"
+
+	// startServer runs a canned A2A server behind a registry record and
+	// returns the registry server and a function reporting how many requests
+	// the A2A server received, and how many of them carried an Authorization
+	// header.
+	startServer := func(t *testing.T) (regSrv *httptest.Server, counts func() (requests, withAuth int)) {
+		t.Helper()
+		var (
+			mu                 sync.Mutex
+			requests, withAuth int
+		)
+		a2aURL := startCannedA2AServer(t, a2a.TransportProtocolJSONRPC, a2a.Version, "pong", func(r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			requests++
+			if _, ok := r.Header["Authorization"]; ok {
+				withAuth++
+			}
+		})
+		regSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewEncoder(w).Encode(discreteRecord(a2aURL, bindingJSONRPC, string(a2a.Version))); err != nil {
+				t.Errorf("encoding registry record: %v", err)
+			}
+		}))
+		t.Cleanup(regSrv.Close)
+		return regSrv, func() (int, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return requests, withAuth
+		}
+	}
+
+	t.Run("no option keeps the registry client's credentials off A2A traffic", func(t *testing.T) {
+		regSrv, counts := startServer(t)
+		c := newTestClient(regSrv)
+		c.httpClient = &http.Client{Transport: &bearerTransport{token: "registry-token"}}
+
+		remote, err := c.RemoteAgent(t.Context(), name)
+		if err != nil {
+			t.Fatalf("RemoteAgent() error = %v", err)
+		}
+		if got := runAndCollectText(t, remote, "ping"); !strings.Contains(got, "pong") {
+			t.Errorf("remote agent response = %q, want it to contain %q", got, "pong")
+		}
+
+		requests, withAuth := counts()
+		if requests == 0 {
+			t.Fatal("the A2A server received no request")
+		}
+		if withAuth != 0 {
+			t.Errorf("%d of %d A2A requests carried an Authorization header, want none", withAuth, requests)
+		}
+	})
+
+	t.Run("WithA2AHTTPClient carries the traffic", func(t *testing.T) {
+		regSrv, counts := startServer(t)
+		rec := &recordingTransport{}
+
+		remote, err := newTestClient(regSrv).RemoteAgent(t.Context(), name, WithA2AHTTPClient(&http.Client{Transport: rec}))
+		if err != nil {
+			t.Fatalf("RemoteAgent() error = %v", err)
+		}
+		if got := runAndCollectText(t, remote, "ping"); !strings.Contains(got, "pong") {
+			t.Errorf("remote agent response = %q, want it to contain %q", got, "pong")
+		}
+
+		requests, _ := counts()
+		if got := rec.requests(); requests == 0 || got != requests {
+			t.Errorf("the caller's client sent %d requests and the A2A server received %d, want the same nonzero count", got, requests)
+		}
+	})
+}
+
+// bearerTransport adds an Authorization header, as the registry's
+// authenticated client does, and forwards the request to base.
+type bearerTransport struct {
+	base  http.RoundTripper // nil means http.DefaultTransport
+	token string
+}
+
+func (b *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	return base.RoundTrip(req)
+}
+
+// recordingTransport counts the requests it forwards to http.DefaultTransport.
+type recordingTransport struct {
+	n atomic.Int64
+}
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.n.Add(1)
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (r *recordingTransport) requests() int { return int(r.n.Load()) }
+
 // embeddedRecord is a registry record that carries an A2A_AGENT_CARD with a
 // single streaming-capable interface at serverURL, so the client takes the
 // streaming path.
@@ -220,6 +380,33 @@ func embeddedRecord(t *testing.T, serverURL string, binding a2a.TransportProtoco
 	})
 	if err != nil {
 		t.Fatalf("marshaling embedded card: %v", err)
+	}
+	return Agent{
+		DisplayName: "Echo",
+		Description: "echoes a canned reply",
+		Card:        &Card{Type: cardTypeA2AAgentCard, Content: card},
+	}
+}
+
+// embedded03Record is a registry record that carries an A2A_AGENT_CARD in the
+// 0.3 shape: a streaming-capable card whose endpoint members (url,
+// preferredTransport, additionalInterfaces, and so on) come from fields, and
+// that has no supportedInterfaces.
+func embedded03Record(t *testing.T, fields map[string]any) Agent {
+	t.Helper()
+	body := map[string]any{
+		"name":               "Echo",
+		"description":        "echoes a canned reply",
+		"version":            "1",
+		"skills":             []any{},
+		"capabilities":       map[string]any{"streaming": true},
+		"defaultInputModes":  []string{"text"},
+		"defaultOutputModes": []string{"text"},
+	}
+	maps.Copy(body, fields)
+	card, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshaling embedded 0.3 card: %v", err)
 	}
 	return Agent{
 		DisplayName: "Echo",

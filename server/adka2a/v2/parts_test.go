@@ -25,10 +25,14 @@ import (
 )
 
 func TestPartsTwoWayConversion(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
 	testCases := []struct {
-		name                   string
-		a2aPart                *a2a.Part
-		genaiPart              *genai.Part
+		name      string
+		a2aPart   *a2a.Part
+		genaiPart *genai.Part
+		// genaiFromA2A is what ToGenAIParts returns for a2aPart, when it
+		// differs from genaiPart.
+		genaiFromA2A           *genai.Part
 		longRunningFunctionIDs []string
 	}{
 		{
@@ -48,13 +52,16 @@ func TestPartsTwoWayConversion(t *testing.T) {
 		{
 			name: "file uri",
 			a2aPart: func() *a2a.Part {
-				p := a2a.NewFileURLPart("ftp://cat.com", "image/jpeg")
+				p := a2a.NewFileURLPart("https://cat.example.com/cat.jpeg", "image/jpeg")
 				p.Filename = "cat.jpeg"
 				return p
 			}(),
 			genaiPart: &genai.Part{
-				FileData: &genai.FileData{FileURI: "ftp://cat.com", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
+				FileData: &genai.FileData{FileURI: "https://cat.example.com/cat.jpeg", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
 			},
+			// The default file URI policy denies the URI, which AllowAll
+			// would admit.
+			genaiFromA2A: genai.NewPartFromText(`[File reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
 		},
 		{
 			name: "file bytes",
@@ -187,7 +194,11 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			if err != nil {
 				t.Errorf("toGenAIParts() error = %v, want nil", err)
 			}
-			if diff := cmp.Diff([]*genai.Part{tc.genaiPart}, toGenAI); diff != "" {
+			wantGenAI := tc.genaiPart
+			if tc.genaiFromA2A != nil {
+				wantGenAI = tc.genaiFromA2A
+			}
+			if diff := cmp.Diff([]*genai.Part{wantGenAI}, toGenAI); diff != "" {
 				t.Errorf("toGenAIParts() wrong result (+got,-want)\ngot = %v\nwant = %v\ndiff = %s", toA2A, tc.a2aPart, diff)
 			}
 		})
@@ -212,6 +223,40 @@ func TestPartsDataPartConversionRoundTrip(t *testing.T) {
 	}
 	if diff := cmp.Diff([]*a2a.Part{a2aPart}, gotbackA2A); diff != "" {
 		t.Fatalf("toA2AParts() wrong result (+got,-want)\ngot = %v\nwant = %v\ndiff = %s", gotbackA2A, a2aPart, diff)
+	}
+}
+
+func TestPartsNonObjectDataPartRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		data any
+	}{
+		{name: "array", data: []any{"a", "b"}},
+		{name: "string", data: "hello"},
+		{name: "number", data: float64(42)},
+		{name: "boolean", data: true},
+		{name: "null", data: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a2aPart := a2a.NewDataPart(tc.data)
+
+			genaiParts, err := ToGenAIParts([]*a2a.Part{a2aPart})
+			if err != nil {
+				t.Fatalf("ToGenAIParts() error = %v, want nil", err)
+			}
+			if len(genaiParts) != 1 {
+				t.Fatalf("ToGenAIParts() returned %d parts, want 1", len(genaiParts))
+			}
+
+			got, err := ToA2AParts(genaiParts, nil)
+			if err != nil {
+				t.Fatalf("ToA2AParts() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff([]*a2a.Part{a2aPart}, got); diff != "" {
+				t.Fatalf("ToA2AParts() wrong result (+got,-want)\ndiff = %s", diff)
+			}
+		})
 	}
 }
 
