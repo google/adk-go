@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -2329,12 +2330,12 @@ func TestFirestoreService_Get_OrdersTiedTimestampsByRevision(t *testing.T) {
 	}
 }
 
-// adk-python stores an event's "timestamp" field as its float time rounded
-// half to even (firestore_session_service.py:705 in 2.16.0), while the float
-// in event_data decodes rounded half away from zero, so for about one event
-// in eight the two differ by a microsecond. The values below are such a pair,
-// as google-adk 2.16.0 writes them. Get returns the field, the value After
-// is compared against, so resuming from an event's timestamp returns it.
+// adk-python stores an event's "timestamp" field as datetime.fromtimestamp of
+// its float time (firestore_session_service.py:706 in 2.16.0). The values
+// below are a float that session.Event decodes a microsecond later than
+// Python does, and the field google-adk 2.16.0 writes for it. Decoded that
+// way, the event would be after the field After is compared against, and
+// resuming from its Timestamp would skip it.
 func TestFirestoreService_Get_PythonEventTimestampMatchesAfter(t *testing.T) {
 	ctx := t.Context()
 	svc, srv := newTestService(t, Config{})
@@ -2369,6 +2370,103 @@ func TestFirestoreService_Get_PythonEventTimestampMatchesAfter(t *testing.T) {
 	}
 	if got := get(events[0].Timestamp); len(got) != 1 {
 		t.Errorf("Get(After: the event's Timestamp) returned %d events, want 1", len(got))
+	}
+}
+
+// adk-python sets a compaction's range from the float times of the events it
+// summarizes (apps/llm_event_summarizer.py:168 in 2.16.1) and treats an event
+// at either end as covered. The documents below are what google-adk 2.16.1
+// stores for two events and a compaction of both, each event at a float that
+// session.Event decodes a microsecond later than Python does. Read back, the
+// range must still start and end at those events, so building the prompt
+// replaces them with the summary.
+func TestFirestoreService_Get_PythonCompactionCoversItsEvents(t *testing.T) {
+	ctx := t.Context()
+	svc, srv := newTestService(t, Config{})
+
+	srv.putDoc("adk-session/app/users/user/sessions/py-sess", map[string]*pb.Value{
+		"id":       {ValueType: &pb.Value_StringValue{StringValue: "py-sess"}},
+		"appName":  {ValueType: &pb.Value_StringValue{StringValue: "app"}},
+		"userId":   {ValueType: &pb.Value_StringValue{StringValue: "user"}},
+		"state":    {ValueType: &pb.Value_StringValue{StringValue: "{}"}},
+		"revision": {ValueType: &pb.Value_IntegerValue{IntegerValue: 3}},
+	})
+	for _, doc := range []struct {
+		id, eventData string
+		field         time.Time
+	}{
+		{
+			id:        "py-a",
+			eventData: `{"content":{"parts":[{"text":"first"}],"role":"user"},"id":"py-a","invocation_id":"inv-1","author":"user","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{}},"node_info":{"path":""},"timestamp":1765134364.2441125}`,
+			field:     time.Date(2025, 12, 7, 19, 6, 4, 244112000, time.UTC),
+		},
+		{
+			id:        "py-b",
+			eventData: `{"content":{"parts":[{"text":"second"}],"role":"model"},"id":"py-b","invocation_id":"inv-1","author":"agent","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{}},"node_info":{"path":""},"timestamp":1765134365.2441125}`,
+			field:     time.Date(2025, 12, 7, 19, 6, 5, 244112000, time.UTC),
+		},
+		{
+			id:        "py-c",
+			eventData: `{"id":"py-c","invocation_id":"inv-2","author":"user","actions":{"state_delta":{},"artifact_delta":{},"requested_auth_configs":{},"requested_tool_confirmations":{},"compaction":{"start_timestamp":1765134364.2441125,"end_timestamp":1765134365.2441125,"compacted_content":{"parts":[{"text":"summary"}],"role":"model"}}},"node_info":{"path":""},"timestamp":1765134366.0}`,
+			field:     time.Date(2025, 12, 7, 19, 6, 6, 0, time.UTC),
+		},
+	} {
+		srv.putDoc("adk-session/app/users/user/sessions/py-sess/events/"+doc.id, map[string]*pb.Value{
+			"event_data": {ValueType: &pb.Value_StringValue{StringValue: doc.eventData}},
+			"timestamp":  {ValueType: &pb.Value_TimestampValue{TimestampValue: timestamppb.New(doc.field)}},
+			"appName":    {ValueType: &pb.Value_StringValue{StringValue: "app"}},
+			"userId":     {ValueType: &pb.Value_StringValue{StringValue: "user"}},
+		})
+	}
+
+	resp, err := svc.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: "py-sess"})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	events := slices.Collect(resp.Session.Events().All())
+	if len(events) != 3 || events[2].Actions.Compaction == nil {
+		t.Fatalf("Get() returned %d events, want py-a, py-b and the compaction py-c", len(events))
+	}
+	c := events[2].Actions.Compaction
+	if !c.StartTimestamp.Equal(events[0].Timestamp) || !c.EndTimestamp.Equal(events[1].Timestamp) {
+		t.Errorf("compaction range = [%v, %v], want the events' times [%v, %v]", c.StartTimestamp, c.EndTimestamp, events[0].Timestamp, events[1].Timestamp)
+	}
+	var texts []string
+	for _, ev := range compactioninternal.Apply(events) {
+		if ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				texts = append(texts, p.Text)
+			}
+		}
+	}
+	if diff := cmp.Diff([]string{"summary"}, texts); diff != "" {
+		t.Errorf("prompt after compaction mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestPythonEpochSeconds(t *testing.T) {
+	// Each want is the microsecond Python 3.13's
+	// datetime.fromtimestamp(secs, tz=timezone.utc) gives.
+	for _, tc := range []struct {
+		name string
+		secs float64
+		want int64 // microseconds since the epoch
+	}{
+		{name: "half_microsecond_rounds_down_to_even", secs: 1765134364.0078125, want: 1765134364007812},
+		{name: "half_microsecond_rounds_up_to_even", secs: 1765134364.0234375, want: 1765134364023438},
+		{name: "scaled_epoch_lands_on_half", secs: 1765134364.2441125, want: 1765134364244112},
+		{name: "fraction_rounded_on_its_own", secs: 1765134364.2441134, want: 1765134364244113},
+		{name: "carries_into_next_second", secs: 1765134364.9999995, want: 1765134365000000},
+		{name: "whole_second", secs: 1765134364, want: 1765134364000000},
+		{name: "negative", secs: -1.5000005, want: -1500001},
+		{name: "negative_tie_rounds_to_zero", secs: -5e-07, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := time.UnixMicro(tc.want).UTC()
+			if got := pythonEpochSeconds(tc.secs); !got.Equal(want) || got.Location() != time.UTC {
+				t.Errorf("pythonEpochSeconds(%v) = %v, want %v", tc.secs, got, want)
+			}
+		})
 	}
 }
 

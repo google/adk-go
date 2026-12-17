@@ -616,7 +616,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	}
 
 	if appName == "" || userID == "" || sessionID == "" {
-		return fmt.Errorf("appName, userId, and sessionId are required")
+		return newStatusError(errors.New("appName, userId, and sessionId are required"), http.StatusBadRequest)
 	}
 
 	// Before the upgrade, so a refusal is an ordinary HTTP response the client
