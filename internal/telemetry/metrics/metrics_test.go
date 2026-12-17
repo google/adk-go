@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package metrics
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/version"
 )
@@ -103,8 +108,72 @@ func TestInstruments(t *testing.T) {
 	}
 }
 
-// setupTestMeter makes metrics record into a fresh provider until the test
-// ends, and returns the reader that collects them.
+func TestErrorType(t *testing.T) {
+	apiErr := genai.APIError{Code: 429}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"api error", apiErr, "429"},
+		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
+		{"other error", errors.New("boom"), "*errors.errorString"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ErrorType(tc.err).Value.AsString(); got != tc.want {
+				t.Errorf("ErrorType() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOverrideMeterConcurrentWithUse(t *testing.T) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			inst().inferenceDuration.Record(context.Background(), 1)
+		}
+	})
+	for range 100 {
+		t.Run("override", func(t *testing.T) {
+			OverrideMeterForTesting(t, metricnoop.NewMeterProvider())
+		})
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestOverrideMeterRestoresPrevious(t *testing.T) {
+	outerMP, innerMP := sdkmetric.NewMeterProvider(), sdkmetric.NewMeterProvider()
+	var outerInst, innerInst *instruments
+	t.Run("outer", func(t *testing.T) {
+		OverrideMeterForTesting(t, outerMP)
+		outerInst = inst()
+		if outerInst == &defaultInstruments {
+			t.Fatal("outer override did not replace defaultInstruments")
+		}
+		t.Run("inner", func(t *testing.T) {
+			OverrideMeterForTesting(t, innerMP)
+			innerInst = inst()
+			if innerInst == outerInst || innerInst == &defaultInstruments {
+				t.Fatal("inner override did not install a distinct instrument set")
+			}
+		})
+		if inst() != outerInst {
+			t.Error("after inner test: inst() was not restored to outer instrument set")
+		}
+	})
+	if inst() != &defaultInstruments {
+		t.Error("after outer test: inst() was not restored to defaultInstruments")
+	}
+}
+
 func setupTestMeter(t *testing.T) *sdkmetric.ManualReader {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
@@ -112,15 +181,12 @@ func setupTestMeter(t *testing.T) *sdkmetric.ManualReader {
 	return reader
 }
 
-// metricPoint is one collected data point: a counter's total, or a
-// histogram's sum and count.
 type metricPoint struct {
 	Attrs map[attribute.Key]string
 	Value float64
 	Count uint64
 }
 
-// collectMetrics returns every data point the reader holds, by metric name.
 func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]metricPoint {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -133,15 +199,15 @@ func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]m
 			switch d := m.Data.(type) {
 			case metricdata.Histogram[float64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), p.Sum, p.Count})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), p.Sum, p.Count})
 				}
 			case metricdata.Histogram[int64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Sum), p.Count})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), float64(p.Sum), p.Count})
 				}
 			case metricdata.Sum[int64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Value), 0})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), float64(p.Value), 0})
 				}
 			default:
 				t.Fatalf("%s: unexpected data type %T", m.Name, m.Data)
@@ -149,4 +215,12 @@ func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]m
 		}
 	}
 	return out
+}
+
+func attrsToMap(attrs []attribute.KeyValue) map[attribute.Key]string {
+	m := make(map[attribute.Key]string, len(attrs))
+	for _, attr := range attrs {
+		m[attr.Key] = attr.Value.Emit()
+	}
+	return m
 }
