@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"slices"
 
 	"google.golang.org/genai"
@@ -154,10 +155,18 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 	// as success, so a panicking summarizer would look like a healthy one that
 	// happened to produce nothing. Mark it, record it as an exception so an
 	// alert keyed on exception.type sees it, and let the panic continue.
+	//
+	// The summarizer runs on full conversation history, so its panic value may
+	// carry user or model data. Unlike adk-python's compaction.py, which
+	// records the exception directly, Go follows its span content policy.
+	// Record a redacted error under every configuration to keep the status,
+	// error.type and exception event intact,
+	// and leave the value and the goroutine stack to RecordPanic, which records
+	// them only when content capture on spans allows it.
 	defer func() {
 		if r := recover(); r != nil {
-			err := fmt.Errorf("summarizer panicked: %v", r)
-			telemetry.RecordError(span, err)
+			telemetry.RecordPanic(span, fmt.Errorf("summarizer panicked: %v\nstack: %s", r, debug.Stack()))
+			telemetry.RecordError(span, fmt.Errorf("summarizer panicked"))
 			span.End()
 			finished = true
 			panic(r)

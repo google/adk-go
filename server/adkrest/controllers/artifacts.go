@@ -152,6 +152,10 @@ func (c *ArtifactsAPIController) LoadArtifactHandler(rw http.ResponseWriter, req
 		}
 		loadReq.Version = new(versionInt)
 	}
+	if err := loadReq.Validate(); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	resp, err := c.artifactService.Load(req.Context(), loadReq)
 	if err != nil {
@@ -245,6 +249,10 @@ func (c *ArtifactsAPIController) LoadArtifactVersionHandler(rw http.ResponseWrit
 		FileName:  artifactName,
 		Version:   new(versionInt),
 	}
+	if err := loadReq.Validate(); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	resp, err := c.artifactService.Load(req.Context(), loadReq)
 	if err != nil {
@@ -281,12 +289,17 @@ func (c *ArtifactsAPIController) DeleteArtifactHandler(rw http.ResponseWriter, r
 		http.Error(rw, "artifact_name parameter is required", http.StatusBadRequest)
 		return
 	}
-	err = c.artifactService.Delete(req.Context(), &artifact.DeleteRequest{
+	deleteReq := &artifact.DeleteRequest{
 		AppName:   sessionID.AppName,
 		UserID:    sessionID.UserID,
 		SessionID: sessionID.ID,
 		FileName:  artifactName,
-	})
+	}
+	if err := deleteReq.Validate(); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	err = c.artifactService.Delete(req.Context(), deleteReq)
 	if err != nil {
 		writeArtifactError(rw, err)
 		return

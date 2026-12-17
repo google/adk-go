@@ -38,6 +38,7 @@ var schemaMapKeywords = map[string]bool{
 	"$defs":             true,
 	"definitions":       true,
 	"dependencies":      true,
+	"dependentRequired": true,
 	"dependentSchemas":  true,
 	"properties":        true,
 	"patternProperties": true,
@@ -93,7 +94,8 @@ func canonicalizeValue(v any, schemaMap bool) ([]byte, error) {
 				// Literal objects can contain keys named "required" or "type";
 				// their arrays remain ordered. json.Marshal still sorts map keys.
 				valBytes, err = json.Marshal(val[k])
-			} else if arr, ok := val[k].([]any); ok && unorderedArrayKeywords[k] {
+			} else if arr, ok := val[k].([]any); ok && (schemaMap || unorderedArrayKeywords[k]) {
+				// Direct array values in schema maps are property dependency sets.
 				valBytes, err = canonicalizeUnorderedArray(arr)
 			} else {
 				valBytes, err = canonicalizeValue(val[k], !schemaMap && schemaMapKeywords[k])

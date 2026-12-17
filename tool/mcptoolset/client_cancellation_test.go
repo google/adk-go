@@ -67,7 +67,7 @@ func TestSessionWaitCancellation(t *testing.T) {
 					c := newConnectionRefresher(nil, transport)
 					acquire := c.getSession
 					if refresh {
-						acquire = c.refreshConnection
+						acquire = func(ctx context.Context) (*mcp.ClientSession, error) { return c.refreshConnection(ctx, nil) }
 					}
 					ownerCtx, ownerCancel := context.WithTimeout(t.Context(), 5*time.Second)
 					defer ownerCancel()
@@ -133,14 +133,20 @@ func TestSessionWaitCancellation(t *testing.T) {
 					}()
 					// A canceled call must not disturb the cached session, even when the
 					// lock is free, including through the refresh path's Ping/Close sequence.
-					if _, err := acquire(waiterCtx); !errors.Is(err, wantErr) {
+					again := acquire
+					if refresh {
+						again = func(ctx context.Context) (*mcp.ClientSession, error) { return c.refreshConnection(ctx, ownerSession) }
+					}
+					if _, err := again(waiterCtx); !errors.Is(err, wantErr) {
 						t.Errorf("already canceled call error=%v", err)
 					}
 					session, err := c.getSession(t.Context())
 					if err != nil {
 						t.Fatal(err)
 					}
-					if err := session.Ping(t.Context(), nil); err != nil {
+					// Not Ping: the in-memory transport negotiates protocol
+					// version 2026-07-28, which has no ping.
+					if _, err := session.ListTools(t.Context(), nil); err != nil {
 						t.Fatal("owner session no longer usable")
 					}
 					if transport.calls.Load() != 1 {

@@ -100,15 +100,12 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return
 		}
 		req.Contents = append(req.Contents, contents...)
-		// If the conversation history concludes on a model turn, inject a synthetic user
-		// continuation turn so the model keeps producing output rather than returning an
-		// empty response. (Mirrors maybeAppendUserContent in model/gemini and
-		// adk-python's _maybe_append_user_content.)
-		if len(req.Contents) > 0 {
-			if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-				req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			}
-		}
+		// A request that ends on a model turn is sent as built. The Gemini
+		// model (and Apigee, which delegates to it) appends a user
+		// continuation turn itself (model/gemini, maybeAppendUserContent), as
+		// adk-python does only inside its own model classes
+		// (models/base_llm.py _maybe_append_user_content), so plugins and other
+		// models see the contents ADK built.
 	}
 }
 
@@ -1205,6 +1202,9 @@ func copyPart(p *genai.Part) *genai.Part {
 	out.CodeExecutionResult = clone(p.CodeExecutionResult)
 	out.ExecutableCode = clone(p.ExecutableCode)
 	out.VideoMetadata = clone(p.VideoMetadata)
+	out.DocumentMetadata = clone(p.DocumentMetadata)
+	out.SpreadsheetMetadata = clone(p.SpreadsheetMetadata)
+	out.AudioMetadata = clone(p.AudioMetadata)
 	out.ToolCall = clone(p.ToolCall)
 	out.ToolResponse = clone(p.ToolResponse)
 	out.PartMetadata = maps.Clone(p.PartMetadata)
@@ -1240,6 +1240,9 @@ func isZeroPart(p *genai.Part) bool {
 		p.ExecutableCode == nil &&
 		p.CodeExecutionResult == nil &&
 		p.VideoMetadata == nil &&
+		p.DocumentMetadata == nil &&
+		p.SpreadsheetMetadata == nil &&
+		p.AudioMetadata == nil &&
 		p.MediaResolution == nil &&
 		p.AudioTranscription == nil &&
 		p.SpeechMetadata == nil &&
