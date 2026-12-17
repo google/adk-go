@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/adk/v2/agent"
@@ -81,20 +82,28 @@ func toolsetAuthProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f 
 type toolsetAuthStep struct {
 	pending         []authRequest
 	pendingToolsets map[int]bool
+	unlistedNames   []string
 	stateDelta      map[string]any
 	err             error
 }
 
-// pendingNames returns the names of authenticated toolsets awaiting credentials.
+func (s *toolsetAuthStep) markUnlisted(tsIdx int, name string) {
+	if s.pendingToolsets == nil {
+		s.pendingToolsets = map[int]bool{}
+	}
+	s.pendingToolsets[tsIdx] = true
+	if !slices.Contains(s.unlistedNames, name) {
+		s.unlistedNames = append(s.unlistedNames, name)
+	}
+}
+
+// pendingNames returns the names of authenticated toolsets skipped on rerun
+// because they have no resolved credential.
 func (s *toolsetAuthStep) pendingNames() []string {
-	if s == nil || len(s.pending) == 0 {
+	if s == nil {
 		return nil
 	}
-	names := make([]string, len(s.pending))
-	for i, p := range s.pending {
-		names[i] = strings.TrimPrefix(p.functionCallID, toolsetAuthIDPrefix)
-	}
-	return names
+	return s.unlistedNames
 }
 
 // takeToolsetAuthStateDelta returns and clears durable session-state writes
@@ -181,10 +190,7 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 			continue
 		}
 		if step.err != nil {
-			if step.pendingToolsets == nil {
-				step.pendingToolsets = map[int]bool{}
-			}
-			step.pendingToolsets[tsIdx] = true
+			step.markUnlisted(tsIdx, ts.Name())
 			continue
 		}
 		cred, resolvedCfg, err := ResolveCredential(cctx, cfg)
@@ -201,10 +207,7 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 			resolved.Set(key, cred)
 			continue
 		}
-		if step.pendingToolsets == nil {
-			step.pendingToolsets = map[int]bool{}
-		}
-		step.pendingToolsets[tsIdx] = true
+		step.markUnlisted(tsIdx, ts.Name())
 		id := toolsetAuthIDPrefix + ts.Name()
 		if i, ok := index[id]; ok {
 			step.pending[i].cfg = *resolvedCfg
