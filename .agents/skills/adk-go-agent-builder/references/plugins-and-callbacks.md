@@ -30,9 +30,8 @@ one agent.
   plugins list too, so the order of `Plugins` matters.
 - Returning `nil, nil` means "carry on". It is the only way to observe without
   changing anything.
-- **`BeforeAgentCallback` is the exception.** An error from it is reported to
-  the caller of `Run`, but the agent still runs. To block an agent, return
-  content.
+- **`BeforeAgentCallback` errors are reported to the caller of `Run`.** To
+  block an agent, return content.
 
 What a returned value does, per hook:
 
@@ -99,14 +98,19 @@ receives the placeholder, not the value.
 
 With `StreamingModeSSE` a value can be split across partial events, and
 streamed function call arguments arrive in `PartialArgs`, so a rule applied to
-each partial misses it. Drop the content of partial events in
+each partial misses it. Drop the content and state delta of partial events in
 `OnEventCallback`. The caller then receives the reply once, redacted, in the
 final event.
 
 Rewrite typed values through their JSON form, not only strings, `map[string]any`
 and `[]any`. The original call in a confirmation request is a
 `*genai.FunctionCall`, and a tool result can hold typed values such as a
-`[]map[string]string`.
+`[]map[string]string`. Return a value with nothing to redact unchanged, so it
+keeps its Go type.
+
+State holds the placeholder within the turn too. The session copies the
+redacted state delta into live state, so a later tool in the same turn reads
+the placeholder from any key the plugin redacted, `temp:` keys included.
 
 See `examples/redaction`, whose test checks each of those properties, and whose
 README Notes list the limits below in more detail.
@@ -118,14 +122,23 @@ your application uses:
   results, when message content capture is on
 - the `agentanalytics` plugin, which logs user messages, events and model
   requests
-- `Runner.RunLive`, which stores live user messages and transcriptions without
-  calling `OnUserMessageCallback`, and runs no model hooks
+- a state delta passed with `runner.WithStateDelta`, as the REST server does
+  for a request's `stateDelta`. It is put on the user event, which no plugin
+  callback rewrites
+- `Runner.RunLive`, which stores live user messages without calling
+  `OnUserMessageCallback` and runs no model hooks. Its transcriptions pass
+  through `OnEventCallback`, in `InputTranscription` and `OutputTranscription`
+  rather than in the content
 - attachments (`InlineData` parts). With `RunConfig.SaveInputBlobsAsArtifacts`
   the runner writes them to the artifact service after `OnUserMessageCallback`
   returns, so strip or replace them there if they must not be saved
+- `[]byte` values, which JSON encodes as base64, so a pattern never sees the
+  original text
 - an agent's `OutputArtifact`, which is saved before `OnEventCallback` sees the
   event
-- non-text part fields such as `ExecutableCode` or `CodeExecutionResult`
+- non-text part fields such as `ExecutableCode` or `CodeExecutionResult`, and
+  other event fields such as grounding metadata, `CustomMetadata`,
+  `ErrorMessage`, `Output` and `Actions.RequestedToolConfirmations`
 
 Keeping originals in memory also needs a bound. `AfterRunCallback` does not run
 for a run that fails while storing the user message, or whose caller stops
@@ -136,32 +149,34 @@ entries stay behind. Expire entries with a TTL or a size limit.
 
 - **Callbacks can run concurrently.** Tool calls from one model response run in
   parallel by default, and parallel sub-agents run at the same time. Guard any
-  state a callback shares, and key per-invocation data by
-  `ctx.InvocationID()`. A `Run` that answers a paused call reuses the paused
-  invocation's ID, so data keyed by it must not assume one `Run` per ID.
+  state a callback shares, and key per-invocation data by session and
+  invocation ID, as `examples/redaction` does, so one session cannot read or
+  delete another's data.
+  A `Run` that answers a paused call reuses the paused invocation's ID, so
+  data keyed by it must not assume one `Run` per ID.
 - **A tool error is not a run error.** A tool that returns an error reaches the
   model as an `{"error": ...}` result, and the run continues. Use
   `OnToolErrorCallback` to replace that result. `tool.ErrConfirmationRequired`
   and `tool.ErrConfirmationRejected` reach it too, so pass those through with
   `nil, nil`, as `retryandreflect` does, or the model sees your replacement
   instead of the rejection.
-- **Plugin order decides who sees what.** Because the first non-nil return
-  wins, a plugin that replaces a message or an event hides it from every later
-  plugin's `OnUserMessageCallback` or `OnEventCallback`, both the original and
-  the replacement. Register plugins that only observe and return `nil`, such
-  as `loggingplugin` and `agentanalytics`, before one that replaces, such as
-  redaction. They lose no callbacks there, but they see raw values, so scrub
-  their output with their own options (`agentanalytics` has `ContentFormatter`
-  and `PayloadColumnDenylist`). A plugin that returns a replacement goes after
-  redaction, or it skips it.
+- **Only plugins that return replacements need ordering.** Because the first
+  non-nil return wins, a plugin that replaces a message or an event hides it
+  from every later plugin's `OnUserMessageCallback` or `OnEventCallback`, both
+  the original and the replacement. A plugin that only observes and returns
+  `nil`, such as `loggingplugin` or `agentanalytics`, never skips a later one,
+  so it can go first. It then sees raw values, so scrub its output with its own
+  options (`agentanalytics` has `ContentFormatter` and
+  `PayloadColumnDenylist`). Among plugins that return replacements, put the
+  one that must always run, such as redaction, first.
 - **`AfterAgentCallback` does not run** when the caller stops iterating or the
   invocation ends early. For cleanup, prefer the plugin's `AfterRunCallback`.
   It runs once the user's message is stored, including when the caller stops
   iterating or `BeforeRunCallback` ends the run. It does not run when storing
   the message fails, for example when `OnUserMessageCallback` returns an
   error, or when the caller stops at the user event yielded by
-  `runner.WithYieldUserMessage`. So don't leave state behind in
-  `OnUserMessageCallback` that only `AfterRunCallback` removes.
+  `runner.WithYieldUserMessage`. So state that only `AfterRunCallback`
+  removes needs a bound, such as a TTL or a size limit.
 
 ## Built-in plugins
 
