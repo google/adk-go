@@ -358,6 +358,31 @@ func TestRunResponseDeclaredTooLarge(t *testing.T) {
 	}
 }
 
+// TestRunHeadLargeContentLength checks that a HEAD response, whose
+// Content-Length is the size of the body a GET would return, is not refused
+// by the size limit but reported as the empty body it has.
+func TestRunHeadLargeContentLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: testClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/file", Method: "head"},
+		Operation:  map[string]any{"operationId": "head_file", "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := runTool(t, tool, map[string]any{})
+	want := map[string]any{"text": "", "message": "The response body was empty. Status Code: 200"}
+	if diff := cmp.Diff(want, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestRunInvalidCookieFailsClosed(t *testing.T) {
 	var called bool
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
