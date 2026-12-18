@@ -51,6 +51,14 @@ func TestWithMCPToolNamePrefixOption(t *testing.T) {
 			}
 		})
 	}
+	t.Run("leaves earlier options set", func(t *testing.T) {
+		hc := &http.Client{}
+		ec := applyMCPToolsetOptions([]MCPToolsetOption{WithMCPHTTPClient(hc), WithMCPHeaders(map[string]string{"X": "y"}), WithMCPToolNamePrefix(true)})
+		if ec.httpClient != hc || ec.headers["X"] != "y" || !ec.toolNamePrefix {
+			t.Errorf("applyMCPToolsetOptions() = {httpClient set: %t, headers: %d, toolNamePrefix: %t}, want the client, 1 header and true",
+				ec.httpClient == hc, len(ec.headers), ec.toolNamePrefix)
+		}
+	})
 }
 
 // TestMCPToolset_ToolNamePrefix pins the exposed tool names, which adk-python
@@ -117,10 +125,10 @@ func TestMCPToolset_ToolNamePrefix(t *testing.T) {
 				if err == nil {
 					t.Fatal("MCPToolset() error = nil, want an error for a name that cleans to nothing")
 				}
-				if !strings.Contains(err.Error(), resourceName) {
-					t.Errorf("MCPToolset() error does not name the resource %q", resourceName)
+				if !strings.Contains(err.Error(), resourceName) || !strings.Contains(err.Error(), "tool name prefix") {
+					t.Errorf("MCPToolset() error does not name the resource %q and the tool name prefix", resourceName)
 				}
-				if strings.TrimSpace(*tc.displayName) != "" && strings.Contains(err.Error(), *tc.displayName) {
+				if tc.displayName != nil && *tc.displayName != "" && strings.Contains(err.Error(), *tc.displayName) {
 					t.Error("MCPToolset() error contains the display name")
 				}
 				return

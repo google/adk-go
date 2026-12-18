@@ -44,7 +44,7 @@
 // [Client.MCPToolset] resolves a registered MCP server into a toolset; close it
 // as [google.golang.org/adk/v2/tool/mcptoolset.New] describes. Its tools keep
 // their server-side names unless [WithMCPToolNamePrefix] is on, which exposes
-// them as "<server name>_<tool>", as adk-python does by default.
+// them as "<server name>_<tool>", as adk-python does.
 //
 // # Authentication to resolved endpoints
 //

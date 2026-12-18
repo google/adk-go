@@ -130,8 +130,8 @@ func WithMCPHeaders(h map[string]string) MCPToolsetOption {
 // Two tools with the same exposed name make every model request fail with a
 // duplicate tool error. Different prefixes can still meet: server "a" with
 // tool "b_c" and server "a_b" with tool "c" both expose "a_b_c". Names are not
-// length-checked, and models cap function names: Gemini at 128 characters,
-// OpenAI at 64. A resource name used as the prefix is long.
+// length-checked, and models cap function names (OpenAI, for example, at 64
+// characters). A resource name used as the prefix is long.
 //
 // adk-python always prefixes. Where this option differs from it:
 //   - It is off by default in v2, because turning it on renames existing
