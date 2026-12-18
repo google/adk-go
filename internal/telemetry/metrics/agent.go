@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/experimental"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 )
@@ -35,32 +36,36 @@ const invokeWorkflowOperationName = "invoke_workflow"
 var (
 	genAIWorkflowName            = attribute.Key("gen_ai.workflow.name")
 	genAIWorkflowNested          = attribute.Key("gen_ai.workflow.nested")
+	genAISkillName               = attribute.Key("gen_ai.skill.name")
 	adkExperimentalRootAgentName = attribute.Key("adk.experimental.root_agent.name")
 )
 
 type agentScopeKey struct{}
 
-// AgentScope holds direct inference, tool, and token accumulators for one
-// active invoke_agent span. Safe for concurrent use across parallel tool calls.
+// AgentScope holds direct inference, tool, skill-load, and token accumulators
+// for one active invoke_agent span. Safe for concurrent use across parallel
+// tool calls.
 type AgentScope struct {
 	inferenceCalls atomic.Int64
 	toolCalls      atomic.Int64
+	skillLoads     atomic.Int64
 	tokens         tokenusage.Accumulator
 	features       experimental.Features
 }
 
+func workflowOrEnvFeatures(ctx context.Context) experimental.Features {
+	if ws := workflowscope.FromContext(ctx); ws != nil {
+		return ws.Features()
+	}
+	return experimental.Read()
+}
+
 // WithAgentScope attaches a fresh AgentScope to ctx so direct inference, tool,
-// and token usage inside it are attributed to this agent invocation. When
-// running inside a workflow scope, it inherits that workflow's experimental
+// skill-load, and token usage inside it are attributed to this agent invocation.
+// When running inside a workflow scope, it inherits that workflow's experimental
 // feature snapshot so mid-turn env changes cannot split one run.
 func WithAgentScope(ctx context.Context) (context.Context, *AgentScope) {
-	var features experimental.Features
-	if ws := workflowscope.FromContext(ctx); ws != nil {
-		features = ws.Features()
-	} else {
-		features = experimental.Read()
-	}
-	scope := &AgentScope{features: features}
+	scope := &AgentScope{features: workflowOrEnvFeatures(ctx)}
 	return context.WithValue(ctx, agentScopeKey{}, scope), scope
 }
 
@@ -88,6 +93,43 @@ func CountToolCall(ctx context.Context) {
 		s.toolCalls.Add(1)
 	}
 	workflowscope.FromContext(ctx).AddToolCall()
+}
+
+// CountSkillLoad increments the direct skill load count on the active
+// AgentScope in ctx (when experimental skill metrics are enabled) and every
+// enclosing workflow scope (when workflow and skill metrics are enabled).
+func CountSkillLoad(ctx context.Context) {
+	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok && s.features.Has(experimental.Skills) {
+		s.skillLoads.Add(1)
+	}
+	workflowscope.FromContext(ctx).AddSkillLoad()
+}
+
+func activeExperimentalFeatures(ctx context.Context) experimental.Features {
+	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok {
+		return s.features
+	}
+	return workflowOrEnvFeatures(ctx)
+}
+
+// RecordSkillLoad increments adk.experimental.skill.loads when experimental
+// skill metrics are enabled. Unconfirmed loads record "<hallucinated>" via
+// [toolscope.MaybeHallucinated.Bounded] to keep metric cardinality bounded
+// (including canceled loads, which omit error.type per ADK Go's cancellation
+// convention).
+func RecordSkillLoad(ctx context.Context, agentName string, skillName toolscope.MaybeHallucinated, err error) {
+	if !activeExperimentalFeatures(ctx).Has(experimental.Skills) {
+		return
+	}
+	attrs := make([]attribute.KeyValue, 0, 3)
+	if agentName != "" {
+		attrs = append(attrs, semconv.GenAIAgentName(agentName))
+	}
+	attrs = append(attrs, genAISkillName.String(skillName.Bounded()))
+	if err != nil {
+		attrs = append(attrs, errortype.Attribute(err))
+	}
+	inst().skillLoads.Add(ctx, 1, metric.WithAttributes(attrs...))
 }
 
 func accumulateTokens(ctx context.Context, usage tokenusage.Usage) {
@@ -137,7 +179,10 @@ type InvokeAgentParams struct {
 
 // RecordInvokeAgent records gen_ai.invoke_agent.duration,
 // gen_ai.invoke_agent.{inference_calls,tool_calls} when enabled, and
-// experimental per-agent token histograms when opted in.
+// experimental per-agent token and skill-load histograms when opted in.
+// Pure-delegating agents (EmitsCallCounts == false) omit invoke_agent.skill.loads
+// to match gen_ai.invoke_agent.{inference_calls,tool_calls}, diverging from
+// adk-python which emits 0 for every agent.
 func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 	attrs := []attribute.KeyValue{semconv.GenAIOperationNameInvokeAgent}
 	if params.AgentName != "" {
@@ -159,15 +204,24 @@ func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 	}
 	i.invokeAgentDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
 
-	if params.Scope != nil && params.Scope.features.Has(experimental.TokenUsage) {
+	if params.Scope == nil {
+		return
+	}
+	if params.Scope.features.Has(experimental.TokenUsage) {
 		if totals, ok := params.Scope.tokens.Snapshot(); ok {
-			var tokenAttrs []attribute.KeyValue
-			if params.AgentName != "" {
-				tokenAttrs = append(tokenAttrs, semconv.GenAIAgentName(params.AgentName))
-			}
-			i.invokeAgentTokens.record(ctx, totals, metric.WithAttributes(tokenAttrs...))
+			i.invokeAgentTokens.record(ctx, totals, agentNameOpt(params.AgentName))
 		}
 	}
+	if params.EmitsCallCounts && params.Scope.features.Has(experimental.Skills) {
+		i.invokeAgentSkillLoads.Record(ctx, params.Scope.skillLoads.Load(), agentNameOpt(params.AgentName))
+	}
+}
+
+func agentNameOpt(agentName string) metric.MeasurementOption {
+	if agentName == "" {
+		return metric.WithAttributes()
+	}
+	return metric.WithAttributes(semconv.GenAIAgentName(agentName))
 }
 
 func experimentalWorkflowAttrs(scope *workflowscope.Scope) []attribute.KeyValue {
@@ -204,8 +258,8 @@ type InvokeWorkflowParams struct {
 }
 
 // RecordInvokeWorkflow records gen_ai.invoke_workflow.duration and, when opted
-// in via Scope, experimental per-workflow token, call-count, and compaction
-// rollups.
+// in via Scope, experimental per-workflow token, call-count, compaction, and
+// skill-load rollups.
 func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
@@ -233,5 +287,8 @@ func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	i.invokeWorkflowToolCalls.Record(ctx, params.Scope.ToolCalls(), expOpt)
 	if params.EmitCompactions && params.Scope.Features().Has(experimental.Compaction) {
 		i.invokeWorkflowCompactions.Record(ctx, params.Scope.Compactions(), expOpt)
+	}
+	if params.Scope.Features().Has(experimental.Skills) {
+		i.invokeWorkflowSkillLoads.Record(ctx, params.Scope.SkillLoads(), expOpt)
 	}
 }
