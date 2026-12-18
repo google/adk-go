@@ -116,9 +116,11 @@ func New(cfg Config) (*Plugin, error) {
 // exception on it whatever the content-capture setting is, the panic value and
 // the stack only when capture is enabled, and the remaining plugins still run.
 // The span's status is left alone, because the run has already delivered its
-// answer and the span may belong to an enclosing agenttool call. OnAgentErrorCallback is notification-only
-// and also lets the remaining plugins run; a panic there is recorded on the
-// span with the panic value in it, whatever the content-capture setting is.
+// answer and the span may belong to an enclosing agenttool call.
+//
+// OnAgentErrorCallback is notification-only and also lets the remaining
+// plugins run; a panic there is recorded on the span with the panic value in
+// it, whatever the content-capture setting is.
 type Plugin struct {
 	name string
 

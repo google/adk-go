@@ -609,21 +609,39 @@ func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
 		}))
 
-		var recovered any
+		// A panicking BeforeRunCallback no longer unwinds the caller of
+		// RunLive: the plugin manager turns it into an error that names the
+		// plugin and the callback, and RunLive returns that. What this test
+		// pins is unchanged — the invocation span reports the setup failure.
+		var runErr error
 		func() {
-			defer func() { recovered = recover() }()
-			_, _, _ = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.Fatalf("a panicking BeforeRunCallback unwound the caller of RunLive: %v", rec)
+				}
+			}()
+			_, _, runErr = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
 		}()
-		if recovered != "SECRET_SETUP_PANIC" {
-			t.Fatalf("recovered = %v, want %q", recovered, "SECRET_SETUP_PANIC")
+		if runErr == nil {
+			t.Fatal("RunLive returned no error for a panicking BeforeRunCallback")
+		}
+		for _, want := range []string{`plugin "panicking"`, "BeforeRunCallback"} {
+			if !strings.Contains(runErr.Error(), want) {
+				t.Errorf("the error does not mention %q:\n%v", want, runErr)
+			}
+		}
+		// The panic value belongs on the span, not in an error that REST
+		// /run_sse clients and the model read back as text.
+		if strings.Contains(runErr.Error(), "SECRET_SETUP_PANIC") {
+			t.Errorf("the error carries the panic value, want it redacted:\n%v", runErr)
 		}
 
 		sp := invocationSpan(t, exp)
 		if sp.Status.Code != codes.Error {
 			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
 		}
-		if sp.Status.Description != telemetry.ErrWorkflowPanicked.Error() {
-			t.Errorf("span description = %q, want %q", sp.Status.Description, telemetry.ErrWorkflowPanicked.Error())
+		if sp.Status.Description != runErr.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, runErr.Error())
 		}
 		var errorType string
 		for _, attr := range sp.Attributes {
@@ -633,7 +651,7 @@ func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 		}
 		wantType := ""
 		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
-			wantType = "*errors.errorString"
+			wantType = "*toolinternal.PanicError"
 		}
 		if errorType != wantType {
 			t.Errorf("span error.type = %q, want %q", errorType, wantType)
