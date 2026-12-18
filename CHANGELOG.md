@@ -3,6 +3,16 @@
 ## [2.11.0](https://github.com/google/adk-go/compare/v2.10.0...v2.11.0) (2026-12-18)
 
 
+### Security
+
+* **gcsartifact:** escape app name, user ID, session ID and filename in Cloud Storage object names, so artifacts of different apps, users or sessions can no longer share an object name ([GHSA-v8g9-9ph5-xcxr](https://github.com/google/adk-go/security/advisories/GHSA-v8g9-9ph5-xcxr)) ([@KookaS](https://github.com/KookaS)) ([df61cf5](https://github.com/google/adk-go/commit/df61cf5ee9ab9e633707a60a3df7895a50ba3e3f))
+  * `NewService` keeps its signature and is deprecated. It now writes escaped names and still reads objects stored under the old layout.
+  * New `New` reads and writes escaped names only. Switch to it once the bucket is migrated.
+  * New deprecated `NewWithLegacyReadWrite` keeps writing the old layout, for buckets that instances on older releases or other ADK languages still read during a rolling upgrade.
+  * Buckets where no app name, user ID, session ID or filename contains `/` or `~` need no migration. Otherwise see [MIGRATION.md](https://github.com/google/adk-go/blob/v2.11.0/artifact/gcsartifact/MIGRATION.md).
+  * Users on v2.9.x or v2.10.x should upgrade to this release, which has no breaking changes over either.
+
+
 ### Features
 
 * **adka2a:** add an option to reject tool confirmations from unauthenticated callers ([#2847](https://github.com/google/adk-go/issues/2847)) ([@baptmont](https://github.com/baptmont)) ([adddb7f](https://github.com/google/adk-go/commit/adddb7f923555b5d11b2e3745e74bb6d26325daf)), refs [#2846](https://github.com/google/adk-go/issues/2846)
