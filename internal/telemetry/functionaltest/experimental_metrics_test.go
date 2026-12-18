@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -128,8 +129,8 @@ func drainRun(t *testing.T, seq iter.Seq2[*session.Event, error]) {
 
 func setupExperimentalTelemetry(t *testing.T) *sdkmetric.ManualReader {
 	t.Helper()
-	t.Setenv("ADK_EXPERIMENTAL_TELEMETRY", "true")
-	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
+	t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
 	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(tracetest.NewInMemoryExporter())))
 	reader := sdkmetric.NewManualReader()
 	telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
@@ -294,7 +295,7 @@ func TestExperimentalMetrics_RunnerCompaction(t *testing.T) {
 		for _, schema := range []string{"otel_semconv_1_44", "otel_semconv_1_36"} {
 			t.Run(schema, func(t *testing.T) {
 				reader := setupExperimentalTelemetry(t)
-				t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schema)
+				t.Setenv(telemetryenv.SchemaVersionOptIn, schema)
 
 				node, err := workflow.NewAgentNode(newAssistant(t), workflow.NodeConfig{})
 				if err != nil {

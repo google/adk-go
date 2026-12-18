@@ -29,12 +29,8 @@ import (
 	"google.golang.org/genai"
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/model"
-)
-
-const (
-	experimentalTelemetryEnvVar         = "ADK_EXPERIMENTAL_TELEMETRY"
-	experimentalTelemetryFeaturesEnvVar = "ADK_EXPERIMENTAL_TELEMETRY_FEATURES"
 )
 
 var adkExperimentalRootAgentName = attribute.Key("adk.experimental.root_agent.name")
@@ -158,8 +154,8 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(experimentalTelemetryEnvVar, tc.blanket)
-			t.Setenv(experimentalTelemetryFeaturesEnvVar, tc.features)
+			t.Setenv(telemetryenv.ExperimentalTelemetry, tc.blanket)
+			t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, tc.features)
 			t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 			setupTestTracer(t)
 			reader := setupTestMeter(t)
@@ -197,8 +193,8 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 
 func TestExperimentalAgentTokenRollup(t *testing.T) {
 	t.Run("sums multiple calls and derives total", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "token_usage")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "token_usage")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
 
@@ -249,7 +245,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 	})
 
 	t.Run("records genuine zero subset buckets when usage is reported", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
 
@@ -277,7 +273,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 	})
 
 	t.Run("omits token metrics when no usage reported or pure delegator", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
 
@@ -308,8 +304,8 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 	})
 
 	t.Run("mid-turn env flip does not change gating for active workflow", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "")
-		t.Setenv(experimentalTelemetryFeaturesEnvVar, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
@@ -319,7 +315,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 		wfCtx, wfSpan := StartInvocationSpan(t.Context(), root, "s1")
 
 		// Flip env on mid-turn; root workflow already snapshotted off.
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 
 		agentCtx, agentSpan := startAgentSpan(wfCtx, ictx, root)
 		runMockInference(agentCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, CandidatesTokenCount: 5}, nil)
@@ -337,7 +333,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 	})
 
 	t.Run("omits empty agent and workflow names", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
 
@@ -359,7 +355,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 	})
 
 	t.Run("flushes tokens on agent error without error.type and isolates nested LLM agents", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
@@ -402,7 +398,7 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 
 func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 	t.Run("three-level nested workflows roll up inclusively and propagate root_agent.name", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
@@ -542,7 +538,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 	})
 
 	t.Run("nested StartInvocationSpan clears caller agent scope and rolls into outer workflow", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
@@ -591,7 +587,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 	})
 
 	t.Run("legacy schema emits agent tokens and marks nested experimental workflows", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, otelSemconv136)
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
@@ -635,7 +631,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 	})
 
 	t.Run("concurrent accumulation is race-free", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
 		reader := setupTestMeter(t)
