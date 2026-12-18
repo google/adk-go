@@ -197,7 +197,7 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 			}
 		}
 
-		if IsGemini3xLive(c.modelName) || isGemini35LiveTranslate(c.modelName) {
+		if IsGemini3xLive(c.modelName) || isGeminiLiveTranslate(c.modelName) {
 			if strings.HasPrefix(v.MIMEType, "image/") {
 				return c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 					Video: v,

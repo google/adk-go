@@ -101,6 +101,11 @@ func TestLiveConnectionRoutesInputByModel(t *testing.T) {
 		{"3.1 text", gemini, "gemini-3.1-flash-live-preview", text, `{"realtimeInput":{"text":"hi"}}`},
 		{"3.1 audio on Vertex AI", vertex, "gemini-3.1-flash-live-preview", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
 		{"3.1 text on Vertex AI", vertex, "gemini-3.1-flash-live-preview", text, `{"realtimeInput":{"text":"hi"}}`},
+		{"unnumbered audio", gemini, "gemini-flash-live-latest", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"unnumbered image", gemini, "gemini-flash-live-latest", image, `{"realtimeInput":{"video":{"data":"Ag==","mimeType":"image/jpeg"}}}`},
+		{"unnumbered text", gemini, "gemini-flash-live-latest", text, `{"realtimeInput":{"text":"hi"}}`},
+		{"unnumbered live translate audio", gemini, "gemini-live-translate-latest", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"unnumbered live translate text", gemini, "gemini-live-translate-latest", text, `{"clientContent":{"turns":[{"parts":[{"text":"hi"}],"role":"user"}],"turnComplete":true}}`},
 	}
 
 	for _, tc := range testCases {
