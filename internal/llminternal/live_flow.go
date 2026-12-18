@@ -177,54 +177,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 		}
 
-		reqConfig := nreq.Config
-		if reqConfig == nil {
-			reqConfig = &genai.GenerateContentConfig{}
-		}
-
-		// ThinkingConfig is not forwarded because shared-config agents may target
-		// live models that do not support thinking budgets.
-		liveConnectConfig := &genai.LiveConnectConfig{
-			ResponseModalities:       live.ResponseModalities,
-			SpeechConfig:             live.SpeechConfig,
-			SystemInstruction:        reqConfig.SystemInstruction,
-			Tools:                    reqConfig.Tools,
-			SessionResumption:        live.SessionResumption,
-			InputAudioTranscription:  live.InputAudioTranscription,
-			OutputAudioTranscription: live.OutputAudioTranscription,
-			RealtimeInputConfig:      live.RealtimeInputConfig,
-			ContextWindowCompression: live.ContextWindowCompression,
-			AvatarConfig:             live.AvatarConfig,
-			TranslationConfig:        live.TranslationConfig,
-			Temperature:              reqConfig.Temperature,
-			TopP:                     reqConfig.TopP,
-			TopK:                     reqConfig.TopK,
-			MaxOutputTokens:          reqConfig.MaxOutputTokens,
-			Seed:                     reqConfig.Seed,
-			MediaResolution:          reqConfig.MediaResolution,
-			SafetySettings:           reqConfig.SafetySettings,
-		}
-		// Leave affective dialog and proactivity unset for the models
-		// IsGemini3xLive matches. Affective dialog is not supported on them,
-		// and proactive audio is either always on (Gemini 3.8 Live, where
-		// sending proactive_audio: false is an error) or not supported
-		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both. The exception is a Live model
-		// whose name has no version number: it is newer than 3.x and, as in
-		// adk-python's flows/llm_flows/basic.py, keeps the proactivity
-		// settings other than proactive audio.
-		modelName := f.Model.Name()
-		switch {
-		case !googlellm.IsGemini3xLive(modelName):
-			liveConnectConfig.EnableAffectiveDialog = live.EnableAffectiveDialog
-			liveConnectConfig.Proactivity = live.Proactivity
-		case googlellm.IsUnnumberedGeminiLive(modelName) && live.Proactivity != nil:
-			proactivity := *live.Proactivity
-			proactivity.ProactiveAudio = nil
-			if proactivity != (genai.ProactivityConfig{}) {
-				liveConnectConfig.Proactivity = &proactivity
-			}
-		}
+		liveConnectConfig := buildLiveConnectConfig(f.Model.Name(), nreq.Config, live)
+		isVertexAI := googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
 		reconnector := newLiveReconnector(f.reconnect)
@@ -232,16 +186,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 
 		for {
 			if isIContext {
-				handle := iCtx.LiveSessionResumptionHandle()
-				if handle != "" {
-					if liveConnectConfig.SessionResumption == nil {
-						liveConnectConfig.SessionResumption = &genai.SessionResumptionConfig{}
-					}
-					liveConnectConfig.SessionResumption.Handle = handle
-					if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
-						liveConnectConfig.SessionResumption.Transparent = true
-					}
-				}
+				liveConnectConfig.SessionResumption = resumptionConfig(liveConnectConfig.SessionResumption, iCtx.LiveSessionResumptionHandle(), isVertexAI)
 			}
 			// TODO(kdroste): refactor underlying context
 			connCtx, cancelConn := context.WithCancel(ctx)
@@ -547,4 +492,71 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	}()
 
 	return sess, sess.recvIter(), nil
+}
+
+func buildLiveConnectConfig(modelName string, reqConfig *genai.GenerateContentConfig, liveRunConfig *agent.LiveRunConfig) *genai.LiveConnectConfig {
+	if reqConfig == nil {
+		reqConfig = &genai.GenerateContentConfig{}
+	}
+	// ThinkingConfig is not forwarded because shared-config agents may target
+	// live models that do not support thinking budgets.
+	cfg := &genai.LiveConnectConfig{
+		ResponseModalities:       liveRunConfig.ResponseModalities,
+		SpeechConfig:             liveRunConfig.SpeechConfig,
+		SystemInstruction:        reqConfig.SystemInstruction,
+		Tools:                    reqConfig.Tools,
+		SessionResumption:        liveRunConfig.SessionResumption,
+		InputAudioTranscription:  liveRunConfig.InputAudioTranscription,
+		OutputAudioTranscription: liveRunConfig.OutputAudioTranscription,
+		RealtimeInputConfig:      liveRunConfig.RealtimeInputConfig,
+		ContextWindowCompression: liveRunConfig.ContextWindowCompression,
+		AvatarConfig:             liveRunConfig.AvatarConfig,
+		TranslationConfig:        liveRunConfig.TranslationConfig,
+		Temperature:              reqConfig.Temperature,
+		TopP:                     reqConfig.TopP,
+		TopK:                     reqConfig.TopK,
+		MaxOutputTokens:          reqConfig.MaxOutputTokens,
+		Seed:                     reqConfig.Seed,
+		MediaResolution:          reqConfig.MediaResolution,
+		SafetySettings:           reqConfig.SafetySettings,
+	}
+	// Leave affective dialog and proactivity unset for the models
+	// IsGemini3xLive matches. Affective dialog is not supported on them,
+	// and proactive audio is either always on (Gemini 3.8 Live, where
+	// sending proactive_audio: false is an error) or not supported
+	// (Gemini 3.1 Flash Live). Live Translate is excluded by
+	// IsGemini3xLive and still gets both. The exception is a Live model
+	// whose name has no version number: it is newer than 3.x and, as in
+	// adk-python's flows/llm_flows/basic.py, keeps the proactivity
+	// settings other than proactive audio.
+	switch {
+	case !googlellm.IsGemini3xLive(modelName):
+		cfg.EnableAffectiveDialog = liveRunConfig.EnableAffectiveDialog
+		cfg.Proactivity = liveRunConfig.Proactivity
+	case googlellm.IsUnnumberedGeminiLive(modelName) && liveRunConfig.Proactivity != nil:
+		proactivity := *liveRunConfig.Proactivity
+		proactivity.ProactiveAudio = nil
+		if proactivity != (genai.ProactivityConfig{}) {
+			cfg.Proactivity = &proactivity
+		}
+	}
+	return cfg
+}
+
+// resumptionConfig returns a copy of existing with handle applied (and
+// Transparent enabled on Vertex AI), or existing unchanged when handle is empty
+// (preserving any existing handle).
+func resumptionConfig(existing *genai.SessionResumptionConfig, handle string, isVertexAI bool) *genai.SessionResumptionConfig {
+	if handle == "" {
+		return existing
+	}
+	cfg := &genai.SessionResumptionConfig{}
+	if existing != nil {
+		*cfg = *existing
+	}
+	cfg.Handle = handle
+	if isVertexAI {
+		cfg.Transparent = true
+	}
+	return cfg
 }
