@@ -324,8 +324,14 @@ func TestSessionRetirementCancelsElicitation(t *testing.T) {
 				}
 			})
 			server.AddTool(&mcp.Tool{Name: "ask", InputSchema: json.RawMessage(`{"type":"object"}`)},
-				func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					_, err := request.Session.Elicit(ctx, &mcp.ElicitParams{
+				func(handlerCtx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					// If the client's cancellation notification is lost, this
+					// handler waits in Elicit forever and httpServer.Close waits
+					// for it. End the handler with the test.
+					handlerCtx, cancelHandler := context.WithCancel(handlerCtx)
+					defer cancelHandler()
+					defer context.AfterFunc(ctx, cancelHandler)()
+					_, err := request.Session.Elicit(handlerCtx, &mcp.ElicitParams{
 						Mode: "url", Message: "Please respond", URL: "https://example.com/consent", ElicitationID: "consent-1",
 					})
 					return &mcp.CallToolResult{}, err
