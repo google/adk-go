@@ -203,10 +203,21 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// and proactive audio is either always on (Gemini 3.8 Live, where
 		// sending proactive_audio: false is an error) or not supported
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both.
-		if !googlellm.IsGemini3xLive(f.Model.Name()) {
+		// IsGemini3xLive and still gets both. The exception is a Live model
+		// whose name has no version number: it is newer than 3.x and, as in
+		// adk-python's flows/llm_flows/basic.py, keeps the proactivity
+		// settings other than proactive audio.
+		modelName := f.Model.Name()
+		switch {
+		case !googlellm.IsGemini3xLive(modelName):
 			liveConnectConfig.EnableAffectiveDialog = live.EnableAffectiveDialog
 			liveConnectConfig.Proactivity = live.Proactivity
+		case googlellm.IsUnnumberedGeminiLive(modelName) && live.Proactivity != nil:
+			proactivity := *live.Proactivity
+			proactivity.ProactiveAudio = nil
+			if proactivity != (genai.ProactivityConfig{}) {
+				liveConnectConfig.Proactivity = &proactivity
+			}
 		}
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
