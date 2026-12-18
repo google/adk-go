@@ -492,7 +492,7 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 			byModality := func(split map[string]float64) []metricPoint {
 				var out []metricPoint
 				for modality, n := range split {
-					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, genAITokenModality.String(modality)), Value: n})
+					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, attribute.String("gen_ai.token.modality", modality)), Value: n})
 				}
 				return out
 			}
