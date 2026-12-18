@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.12.0](https://github.com/google/adk-go/compare/v1.11.0...v1.12.0) (2026-12-18)
+
+
+### Security
+
+* **gcsartifact:** escape app name, user ID, session ID and filename in Cloud Storage object names, so artifacts of different apps, users or sessions can no longer share an object name ([GHSA-v8g9-9ph5-xcxr](https://github.com/google/adk-go/security/advisories/GHSA-v8g9-9ph5-xcxr)) ([@KookaS](https://github.com/KookaS)) ([7581571](https://github.com/google/adk-go/commit/7581571c2bdfb81c98760490fa372fb72684f6de))
+  * `NewService` keeps its signature and is deprecated. It now writes escaped names and still reads objects stored under the old layout.
+  * New `New` reads and writes escaped names only. Switch to it once the bucket is migrated.
+  * New deprecated `NewWithLegacyReadWrite` keeps writing the old layout, for buckets that instances on older releases or other ADK languages still read during a rolling upgrade.
+  * Buckets where no app name, user ID, session ID or filename contains `/` or `~` need no migration. Otherwise see [MIGRATION.md](https://github.com/google/adk-go/blob/v1.12.0/artifact/gcsartifact/MIGRATION.md).
+
+
+### Bug Fixes
+
+* **triggers:** backport retry only on a 429 written as a status ([#2912](https://github.com/google/adk-go/issues/2912)) ([#2949](https://github.com/google/adk-go/issues/2949)) (@KookaS) ([0f2f428](https://github.com/google/adk-go/commit/0f2f428238c672dbdb5f31b3ad96cb4123fb7a28))
+
 ## [1.11.0](https://github.com/google/adk-go/compare/v1.10.0...v1.11.0) (2026-12-11)
 
 
