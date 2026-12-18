@@ -177,7 +177,8 @@ func collectLiveSetupFields(v any, out map[string]any) {
 // TestRunLiveSendsLiveRunConfigFields checks that RealtimeInputConfig,
 // EnableAffectiveDialog and Proactivity from LiveRunConfig reach the setup
 // message, and that the last two are left out for the models IsGemini3xLive
-// matches.
+// matches, except that a Live model whose name has no version number keeps the
+// proactivity settings other than proactive audio.
 func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 	live := func() *agent.LiveRunConfig {
 		return &agent.LiveRunConfig{
@@ -227,6 +228,23 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 			model: "projects/p/locations/us-central1/publishers/google/models/gemini-3.1-flash-live-preview",
 			live:  live(),
 			want:  map[string]any{"realtimeInputConfig": wantRealtime},
+		},
+		{
+			// A name with no version number counts as newer than 3.x.
+			name:  "unnumbered live",
+			model: "gemini-flash-live-latest",
+			live:  live(),
+			want:  map[string]any{"realtimeInputConfig": wantRealtime},
+		},
+		{
+			name:  "unnumbered live translate",
+			model: "gemini-live-translate-latest",
+			live:  live(),
+			want: map[string]any{
+				"realtimeInputConfig":   wantRealtime,
+				"enableAffectiveDialog": true,
+				"proactivity":           map[string]any{"proactiveAudio": true},
+			},
 		},
 		{
 			// Live Translate is not treated as a 3.x Live model.
@@ -286,6 +304,32 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 			model: "gemini-live-2.5-flash-preview",
 			live:  &agent.LiveRunConfig{},
 			want:  map[string]any{},
+		},
+		{
+			name:  "unnumbered live without proactivity",
+			model: "gemini-flash-live-latest",
+			live:  &agent.LiveRunConfig{EnableAffectiveDialog: new(true)},
+			want:  map[string]any{},
+		},
+		// A Live model whose name has no version number drops only proactive
+		// audio, while Gemini 3.x Live drops the whole proactivity config.
+		{
+			name:  "unnumbered live keeps proactive video",
+			model: "gemini-flash-live-latest",
+			live: &agent.LiveRunConfig{
+				EnableAffectiveDialog: new(true),
+				Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true), ProactiveVideo: new(true)},
+			},
+			want: map[string]any{"proactivity": map[string]any{"proactiveVideo": true}},
+		},
+		{
+			name:  "gemini 3.x live drops proactive video",
+			model: "gemini-3.1-flash-live-preview",
+			live: &agent.LiveRunConfig{
+				EnableAffectiveDialog: new(true),
+				Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true), ProactiveVideo: new(true)},
+			},
+			want: map[string]any{},
 		},
 	}
 	for _, tc := range tests {

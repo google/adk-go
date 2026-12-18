@@ -21,21 +21,21 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
@@ -44,6 +44,7 @@ import (
 )
 
 const (
+	// systemName matches meterName in internal/telemetry/metrics/metrics.go.
 	systemName = "gcp.vertex.agent"
 
 	executeToolName = "execute_tool"
@@ -318,8 +319,14 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 // records gen_ai.execute_tool.duration.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
 	if d, err, ok := s.timed.end(options...); ok {
-		countToolCall(s.timed.ctx)
-		recordExecuteToolDuration(s.timed.ctx, s.toolName, s.toolType, s.agentName, d, err)
+		metrics.CountToolCall(s.timed.ctx)
+		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
+			ToolName:  s.toolName,
+			ToolType:  s.toolType,
+			AgentName: s.agentName,
+			Duration:  d,
+			Err:       err,
+		})
 	}
 }
 
@@ -431,7 +438,7 @@ func RecordError(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	if !useLegacySchema() {
-		span.SetAttributes(errorType(err))
+		span.SetAttributes(metrics.ErrorType(err))
 	}
 }
 
@@ -445,12 +452,10 @@ func RecordPanic(span trace.Span, err error) {
 	}
 }
 
-// errorType mirrors ADK Python: https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
-func errorType(err error) attribute.KeyValue {
-	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
-		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
-	}
-	return semconv.ErrorType(err)
+// OverrideMeterForTesting makes metrics record into the given provider until
+// the test ends.
+func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProvider) {
+	metrics.OverrideMeterForTesting(t, mp)
 }
 
 // StartTrace starts a new span with the given name.
