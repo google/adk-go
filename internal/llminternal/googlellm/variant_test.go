@@ -121,6 +121,7 @@ func TestGeminiVersionChecks(t *testing.T) {
 		{"gemini-exp-latest", true, false, false, false, false},
 		{"gemini-flash-live-latest", true, false, true, false, true},
 		{"gemini-live-translate-latest", true, false, false, true, false},
+		{"gemini-flash-live-translate-latest", true, false, false, true, false},
 		// No version number, behind a path or provider prefix.
 		{"models/gemini-flash-latest", true, false, false, false, false},
 		{"projects/p/locations/global/publishers/google/models/gemini-pro-latest", true, false, false, false, false},
