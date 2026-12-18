@@ -15,11 +15,14 @@
 package database
 
 import (
+	"bytes"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -86,6 +89,108 @@ func (sm *stateMap) Scan(value any) error {
 	}
 
 	return json.Unmarshal(bytes, sm)
+}
+
+// exactStateMap is a stateMap whose Scan keeps numbers as json.Number instead
+// of float64, so marshaling the map again writes each number back as it was
+// stored. Plain decoding turns every number into a float64, which rounds
+// integers above 2^53. It is used only for rows that are written back; read
+// paths keep stateMap so callers keep getting float64.
+type exactStateMap stateMap
+
+// GormDataType implements schema.GormDataTypeInterface by delegating to stateMap.
+func (exactStateMap) GormDataType() string {
+	return stateMap(nil).GormDataType()
+}
+
+// GormDBDataType implements schema.GormDBDataTypeInterface by delegating to stateMap.
+func (exactStateMap) GormDBDataType(db *gorm.DB, field *schema.Field) string {
+	return stateMap(nil).GormDBDataType(db, field)
+}
+
+// Value implements driver.Valuer by delegating to stateMap.
+func (sm exactStateMap) Value() (driver.Value, error) {
+	return stateMap(sm).Value()
+}
+
+// Scan implements sql.Scanner. It decodes like stateMap.Scan, except that
+// numbers become json.Number.
+func (sm *exactStateMap) Scan(value any) error {
+	var raw []byte
+	switch v := value.(type) {
+	case nil:
+		*sm = make(exactStateMap)
+		return nil
+	case []byte: // Postgres, MySQL
+		raw = v
+	case string: // Some drivers
+		raw = []byte(v)
+	default:
+		return fmt.Errorf("failed to unmarshal JSON value: %T", value)
+	}
+	if len(raw) == 0 {
+		*sm = make(exactStateMap)
+		return nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode((*stateMap)(sm)); err != nil {
+		return err
+	}
+	// Reject trailing data, as json.Unmarshal does.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("invalid JSON received from database: %s", raw)
+	}
+	if *sm == nil {
+		*sm = make(exactStateMap)
+	}
+	return nil
+}
+
+// The exactStorage* types read the same rows as their storage* counterparts,
+// with the state decoded by exactStateMap. They repeat the fields instead of
+// embedding the storage struct, because GORM does not fill the embedded
+// struct's own State field next to the overriding one.
+
+// exactStorageSession reads a sessions row. See exactStateMap.
+type exactStorageSession struct {
+	AppName    string `gorm:"primaryKey;"`
+	UserID     string `gorm:"primaryKey;"`
+	ID         string `gorm:"primaryKey;"`
+	State      exactStateMap
+	CreateTime time.Time `gorm:"precision:6"`
+	UpdateTime time.Time `gorm:"precision:6"`
+}
+
+// TableName returns the sessions table, which exactStorageSession reads.
+func (exactStorageSession) TableName() string {
+	return "sessions"
+}
+
+// exactStorageAppState reads an app_states row. See exactStateMap.
+type exactStorageAppState struct {
+	AppName    string `gorm:"primaryKey;"`
+	State      exactStateMap
+	UpdateTime time.Time `gorm:"precision:6"`
+}
+
+// TableName returns the app_states table, which exactStorageAppState reads.
+func (exactStorageAppState) TableName() string {
+	return "app_states"
+}
+
+// exactStorageUserState reads a user_states row. See exactStateMap.
+type exactStorageUserState struct {
+	AppName    string `gorm:"primaryKey;"`
+	UserID     string `gorm:"primaryKey;"`
+	State      exactStateMap
+	UpdateTime time.Time `gorm:"precision:6"`
+}
+
+// TableName returns the user_states table, which exactStorageUserState reads.
+func (exactStorageUserState) TableName() string {
+	return "user_states"
 }
 
 // dynamicJSON defined JSON data type, that implements driver.Valuer, sql.Scanner interface

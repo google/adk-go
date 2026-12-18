@@ -59,6 +59,7 @@ package database
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -172,7 +173,15 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 				return fmt.Errorf("failed to lock app state: %w", err)
 			}
 		}
-		storageApp, err := fetchStorageAppState(appTx, req.AppName)
+		// When the app or user row is written back, read it with numbers kept
+		// exact so the rewrite does not round integers above 2^53. The state
+		// returned to the caller is still decoded as float64, as on reads.
+		var storageApp *storageAppState
+		if len(appDelta) > 0 {
+			storageApp, err = fetchExactStorageAppState(appTx, req.AppName)
+		} else {
+			storageApp, err = fetchStorageAppState(appTx, req.AppName)
+		}
 		if err != nil {
 			return fmt.Errorf("error on create session: %w", err)
 		}
@@ -182,7 +191,12 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 				return fmt.Errorf("failed to lock user state: %w", err)
 			}
 		}
-		storageUser, err := fetchStorageUserState(userTx, req.AppName, req.UserID)
+		var storageUser *storageUserState
+		if len(userDelta) > 0 {
+			storageUser, err = fetchExactStorageUserState(userTx, req.AppName, req.UserID)
+		} else {
+			storageUser, err = fetchStorageUserState(userTx, req.AppName, req.UserID)
+		}
 		if err != nil {
 			return fmt.Errorf("error on create session: %w", err)
 		}
@@ -210,7 +224,7 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 			return fmt.Errorf("error creating session on database: %w", err)
 		}
 
-		val.state = mergeStates(storageApp.State, storageUser.State, sessionState)
+		val.state = mergeStates(stateNumbersAsFloat64(storageApp.State), stateNumbersAsFloat64(storageUser.State), sessionState)
 		val.updatedAt = createdSession.UpdateTime
 		return nil
 	})
@@ -508,10 +522,11 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, event *session.Event) error {
 	// Wrap database operations in a single transaction.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Fetch the session object from storage.
-		var storageSess storageSession
-		err := tx.Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
-			First(&storageSess).Error
+		// Fetch the session object from storage. Its state is decoded with
+		// numbers kept exact, because the row is saved again on every append,
+		// even when the event has no session state delta. Otherwise the
+		// rewrite rounds integers above 2^53 in keys the event does not touch.
+		storageSess, err := fetchExactStorageSession(tx, sess)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return fmt.Errorf("%w: %q, cannot apply event: %w", session.ErrNotFound, sess.ID(), err)
@@ -549,7 +564,14 @@ func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, ev
 				return fmt.Errorf("failed to lock app state: %w", err)
 			}
 		}
-		storageApp, err := fetchStorageAppState(appTx, sess.AppName())
+		// App and user rows that are written back are read with numbers kept
+		// exact, as the session row is. See exactStateMap.
+		var storageApp *storageAppState
+		if len(appDelta) > 0 {
+			storageApp, err = fetchExactStorageAppState(appTx, sess.AppName())
+		} else {
+			storageApp, err = fetchStorageAppState(appTx, sess.AppName())
+		}
 		if err != nil {
 			return err
 		}
@@ -560,7 +582,12 @@ func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, ev
 				return fmt.Errorf("failed to lock user state: %w", err)
 			}
 		}
-		storageUser, err := fetchStorageUserState(userTx, sess.AppName(), sess.UserID())
+		var storageUser *storageUserState
+		if len(userDelta) > 0 {
+			storageUser, err = fetchExactStorageUserState(userTx, sess.AppName(), sess.UserID())
+		} else {
+			storageUser, err = fetchStorageUserState(userTx, sess.AppName(), sess.UserID())
+		}
 		if err != nil {
 			return err
 		}
@@ -618,6 +645,95 @@ func lockStateRow(tx *gorm.DB, emptyRow any) (*gorm.DB, error) {
 		return nil, err
 	}
 	return tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}), nil
+}
+
+// fetchExactStorageSession reads sess's row as applyEvent did before,
+// but decodes its state with numbers kept as json.Number. See exactStateMap.
+func fetchExactStorageSession(tx *gorm.DB, sess *localSession) (storageSession, error) {
+	var exact exactStorageSession
+	err := tx.Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
+		First(&exact).Error
+	if err != nil {
+		// Returned as is, so applyEvent reports a missing row as it did before.
+		return storageSession{}, err
+	}
+	return storageSession{
+		AppName:    exact.AppName,
+		UserID:     exact.UserID,
+		ID:         exact.ID,
+		State:      stateMap(exact.State),
+		CreateTime: exact.CreateTime,
+		UpdateTime: exact.UpdateTime,
+	}, nil
+}
+
+// fetchExactStorageAppState is fetchStorageAppState with the state decoded by
+// exactStateMap. See exactStateMap.
+func fetchExactStorageAppState(tx *gorm.DB, appName string) (*storageAppState, error) {
+	var exact exactStorageAppState
+	if err := tx.First(&exact, "app_name = ?", appName).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("failed to fetch app state: %w", err)
+		}
+		return &storageAppState{AppName: appName, State: make(map[string]any)}, nil
+	}
+	return &storageAppState{
+		AppName:    exact.AppName,
+		State:      stateMap(exact.State),
+		UpdateTime: exact.UpdateTime,
+	}, nil
+}
+
+// fetchExactStorageUserState is fetchStorageUserState with the state decoded by
+// exactStateMap. See exactStateMap.
+func fetchExactStorageUserState(tx *gorm.DB, appName, userID string) (*storageUserState, error) {
+	var exact exactStorageUserState
+	if err := tx.First(&exact, "app_name = ? AND user_id = ?", appName, userID).Error; err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("failed to fetch user state: %w", err)
+		}
+		return &storageUserState{AppName: appName, UserID: userID, State: make(map[string]any)}, nil
+	}
+	return &storageUserState{
+		AppName:    exact.AppName,
+		UserID:     exact.UserID,
+		State:      stateMap(exact.State),
+		UpdateTime: exact.UpdateTime,
+	}, nil
+}
+
+// stateNumbersAsFloat64 returns a copy of m in which every json.Number, nested
+// ones included, is replaced by the float64 that json.Unmarshal would decode.
+// Other values, including numbers that came from a caller's delta, are kept as
+// they are.
+func stateNumbersAsFloat64(m stateMap) stateMap {
+	out := make(stateMap, len(m))
+	for k, v := range m {
+		out[k] = numberAsFloat64(v)
+	}
+	return out
+}
+
+func numberAsFloat64(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		f, _ := x.Float64()
+		return f
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = numberAsFloat64(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = numberAsFloat64(e)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func fetchStorageAppState(tx *gorm.DB, appName string) (*storageAppState, error) {
