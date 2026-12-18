@@ -45,12 +45,12 @@ func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 	}
 }
 
-// flushLiveAudio flushes the live session's audio caches and pushes any
+// flushLiveAudio flushes the live run's non-nil audioCache and pushes any
 // created file-data events. It cancels in-flight artifact saves if ctx cancels
 // or sess closes, logs non-teardown flush errors without terminating the
 // session (matching adk-python's best-effort flush), and records ctx.Err() as
 // the terminal error when ctx cancels.
-func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUser bool, cleanup func()) bool {
+func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, audioCache *AudioCacheManager, flushUser bool, cleanup func()) bool {
 	if tornDown(ctx, sess) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			sess.setFinalError(ctxErr)
@@ -70,7 +70,7 @@ func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUse
 		case <-stopWatch:
 		}
 	}()
-	flushedEvents, err := sess.audioMgr.FlushCaches(ctx.WithContext(flushGoCtx), flushUser, true)
+	flushedEvents, err := audioCache.FlushCaches(ctx.WithContext(flushGoCtx), flushUser, true)
 	close(stopWatch)
 	<-watchDone
 	cancelFlush()
@@ -147,6 +147,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	live := CloneLiveRunConfig(runCfg.Live)
 
 	sess := newLiveSessionImpl()
+	var audioCache *AudioCacheManager
+	if live.SaveLiveBlob {
+		audioCache = NewAudioCacheManager()
+	}
 
 	go func() {
 		defer func() {
@@ -410,8 +414,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							}
 						}
 						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && live.SaveLiveBlob && isValidAudioMIMEType(blob.MIMEType) {
-								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
+							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && audioCache != nil && isValidAudioMIMEType(blob.MIMEType) {
+								audioCache.CacheInput(ctx, blob.Data, blob.MIMEType)
 							}
 							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
 								select {
@@ -455,10 +459,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
 						ev.LiveSessionID = ""
 					}
-					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
+					if audioCache != nil && ev.LLMResponse.Content != nil {
 						for _, part := range ev.LLMResponse.Content.Parts {
 							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
-								sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
+								audioCache.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
 							}
 						}
 					}
@@ -485,7 +489,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 							}
 						}
 					}
-					shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
+					shouldFlush := audioCache != nil && (interrupted || turnComplete)
 					// On a barge-in (interrupted without turnComplete), deliver interrupted
 					// before saving model audio so callers can stop playback immediately;
 					// otherwise save before turnComplete so callers stopping at turnComplete
@@ -494,7 +498,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					isBargeIn := interrupted && !turnComplete
 					flushUser := turnComplete && !interrupted
 					if shouldFlush && !isBargeIn {
-						if !flushLiveAudio(ctx, sess, flushUser, cleanup) {
+						if !flushLiveAudio(ctx, sess, audioCache, flushUser, cleanup) {
 							return
 						}
 					}
@@ -503,7 +507,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return
 					}
 					if shouldFlush && isBargeIn {
-						if !flushLiveAudio(ctx, sess, false, cleanup) {
+						if !flushLiveAudio(ctx, sess, audioCache, false, cleanup) {
 							return
 						}
 					}
