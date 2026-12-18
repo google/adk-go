@@ -25,12 +25,13 @@
 // format of earlier releases, until at least March 31, 2027.
 // otel_semconv_1_44 (or 2) names the default. Values are case-insensitive.
 //
-// Experimental per-agent and per-workflow rollup metrics (adk.experimental.*)
+// Experimental per-agent, per-workflow, and skill metrics (adk.experimental.*)
 // are off by default. Set ADK_EXPERIMENTAL_TELEMETRY=true (or 1) to enable
 // all of them, or ADK_EXPERIMENTAL_TELEMETRY_FEATURES to a comma-separated
-// list of feature names (token_usage, workflow, compaction). Per-workflow
-// token rollups require workflow and token_usage; compaction rollups require
-// workflow and compaction, and are only emitted under otel_semconv_1_44.
+// list of feature names (token_usage, workflow, compaction, skills).
+// Per-workflow token and skill rollups require workflow alongside token_usage
+// or skills; compaction rollups require workflow and compaction, and are only
+// emitted under otel_semconv_1_44.
 package telemetry
 
 import (

@@ -36,6 +36,9 @@ const (
 	// Compaction gates experimental per-workflow compaction count metrics
 	// (requires Workflow).
 	Compaction
+	// Skills gates experimental skill load metrics (per-workflow skill load
+	// rollups also require Workflow).
+	Skills
 	all = ^Features(0)
 )
 
@@ -67,6 +70,8 @@ func Read() Features {
 			enabled |= Workflow
 		case "compaction":
 			enabled |= Compaction
+		case "skills":
+			enabled |= Skills
 		}
 	}
 	return enabled

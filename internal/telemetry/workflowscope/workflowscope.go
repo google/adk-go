@@ -39,6 +39,7 @@ type Scope struct {
 	inferenceCalls atomic.Int64
 	toolCalls      atomic.Int64
 	compactions    atomic.Int64
+	skillLoads     atomic.Int64
 	tokens         tokenusage.Accumulator
 }
 
@@ -129,6 +130,14 @@ func (s *Scope) Compactions() int64 {
 	return s.compactions.Load()
 }
 
+// SkillLoads returns the inclusive skill load count recorded on s.
+func (s *Scope) SkillLoads() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.skillLoads.Load()
+}
+
 // Tokens returns the accumulated token totals and whether any call reported
 // usage. Returns (zero, false) when s is nil or workflow token rollups are
 // disabled.
@@ -180,5 +189,16 @@ func (s *Scope) AddCompaction() {
 	}
 	for cur := s; cur != nil; cur = cur.parent {
 		cur.compactions.Add(1)
+	}
+}
+
+// AddSkillLoad increments the skill load count on s and every enclosing scope
+// when experimental workflow skill metrics are enabled.
+func (s *Scope) AddSkillLoad() {
+	if s == nil || !s.features.Has(experimental.Workflow|experimental.Skills) {
+		return
+	}
+	for cur := s; cur != nil; cur = cur.parent {
+		cur.skillLoads.Add(1)
 	}
 }

@@ -29,7 +29,9 @@ import (
 	"google.golang.org/genai"
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -115,11 +117,20 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 	workflowCompactionMetrics := []string{
 		"adk.experimental.invoke_workflow.compactions",
 	}
+	skillMetrics := []string{
+		"adk.experimental.invoke_agent.skill.loads",
+		"adk.experimental.skill.loads",
+	}
+	workflowSkillMetrics := []string{
+		"adk.experimental.invoke_workflow.skill.loads",
+	}
 	workflowAndTokenMetrics := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics)
 	slices.Sort(workflowAndTokenMetrics)
 	workflowAndCompactionMetrics := slices.Concat(workflowCallMetrics, workflowCompactionMetrics)
 	slices.Sort(workflowAndCompactionMetrics)
-	allExperimental := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics, workflowCompactionMetrics)
+	workflowAndSkillMetrics := slices.Concat(workflowCallMetrics, skillMetrics, workflowSkillMetrics)
+	slices.Sort(workflowAndSkillMetrics)
+	allExperimental := slices.Concat(agentTokenMetrics, workflowTokenMetrics, workflowCallMetrics, workflowCompactionMetrics, skillMetrics, workflowSkillMetrics)
 	slices.Sort(allExperimental)
 
 	tests := []struct {
@@ -129,11 +140,12 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 		want     []string
 	}{
 		{name: "off by default"},
-		{name: "blanket true enables all 15", blanket: "true", want: allExperimental},
-		{name: "blanket 1 enables all 15", blanket: "1", want: allExperimental},
+		{name: "blanket true enables all 18", blanket: "true", want: allExperimental},
+		{name: "blanket 1 enables all 18", blanket: "1", want: allExperimental},
 		{name: "token_usage only enables agent tokens", features: "token_usage", want: agentTokenMetrics},
 		{name: "workflow only enables workflow call counts", features: "workflow", want: workflowCallMetrics},
 		{name: "compaction alone enables nothing", features: "compaction"},
+		{name: "skills only enables skill counter and agent skill loads", features: "skills", want: skillMetrics},
 		{
 			name:     "workflow and token_usage enable agent tokens, workflow tokens, and workflow calls",
 			features: "workflow,token_usage",
@@ -143,6 +155,11 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 			name:     "workflow and compaction enable workflow calls and compactions",
 			features: "workflow,compaction",
 			want:     workflowAndCompactionMetrics,
+		},
+		{
+			name:     "workflow and skills enable skill metrics, workflow calls, and workflow skill loads",
+			features: "workflow,skills",
+			want:     workflowAndSkillMetrics,
 		},
 		{
 			name:     "blanket false keeps named feature enabled",
@@ -169,7 +186,14 @@ func TestExperimentalMetrics_FeatureGates(t *testing.T) {
 				PromptTokenCount:     10,
 				CandidatesTokenCount: 5,
 			}, nil)
-			runMockTool(agentCtx, "search", root.Name())
+			toolCtx, toolSpan := StartExecuteToolSpan(agentCtx, StartExecuteToolSpanParams{
+				ToolName:  "load_skill",
+				AgentName: root.Name(),
+			})
+			sc := toolscope.FromContext(toolCtx)
+			sc.TrackSkillLoad("weather-report")
+			sc.ConfirmSkillLoad("weather-report", "Formats weather.")
+			toolSpan.End()
 			CountCompaction(agentCtx)
 			agentSpan.End()
 			wfSpan.End()
@@ -680,6 +704,131 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			if len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != wantVal {
 				t.Errorf("%s = %+v, want count=1 value=%v", name, pts, wantVal)
 			}
+		}
+	})
+
+	t.Run("skill load metrics roll up across agent and nested workflow while omitting resource loads and delegators", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		outerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "outer_wf"}
+		innerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "inner_wf"}
+		seq := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeSequentialAgent}, name: "seq"}
+		specialist := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "specialist"}
+		idle := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "idle"}
+
+		rootCtx, rootSpan := StartInvocationSpan(t.Context(), outerWf, "s1")
+		wfCtx, ownedSpan := startAgentSpan(rootCtx, ictx, outerWf)
+		defer ownedSpan.End()
+
+		seqCtx, seqSpan := startAgentSpan(wfCtx, ictx, seq)
+		specCtx, specSpan := startAgentSpan(seqCtx, ictx, specialist)
+
+		// Confirmed load_skill.
+		okCtx, okSpan := StartExecuteToolSpan(specCtx, StartExecuteToolSpanParams{ToolName: "load_skill", AgentName: "specialist"})
+		sc := toolscope.FromContext(okCtx)
+		sc.TrackSkillLoad("weather-report")
+		sc.ConfirmSkillLoad("weather-report", "Formats weather.")
+		okSpan.End()
+
+		// Failed unconfirmed load_skill.
+		failCtx, failSpan := StartExecuteToolSpan(specCtx, StartExecuteToolSpanParams{ToolName: "load_skill", AgentName: "specialist"})
+		toolscope.FromContext(failCtx).TrackSkillLoad("hallucinated-skill")
+		failSpan.RecordError(errortype.With(errors.New("not found"), "SKILL_NOT_FOUND"))
+		failSpan.End()
+
+		// Resource load must not count as a skill load.
+		resCtx, resSpan := StartExecuteToolSpan(specCtx, StartExecuteToolSpanParams{ToolName: "load_skill_resource", AgentName: "specialist"})
+		toolscope.FromContext(resCtx).TrackSkillResourceLoad("weather-report", "references/units.md")
+		resSpan.End()
+
+		specSpan.End()
+		seqSpan.End()
+
+		// Nested workflow with an agent that makes 0 skill loads.
+		innerCtx, innerSpan := startAgentSpan(wfCtx, ictx, innerWf)
+		_, idleSpan := startAgentSpan(innerCtx, ictx, idle)
+		idleSpan.End()
+		innerSpan.End()
+
+		rootSpan.End()
+
+		got := collectMetrics(t, reader)
+
+		// Per-agent skill loads: specialist=2, idle=0, seq omitted.
+		agentSkillPts := got["adk.experimental.invoke_agent.skill.loads"]
+		if len(agentSkillPts) != 2 {
+			t.Fatalf("invoke_agent.skill.loads = %+v, want 2 points (specialist=2, idle=0; seq omitted)", agentSkillPts)
+		}
+		if p := findPointByAttrs(t, agentSkillPts, map[attribute.Key]string{semconv.GenAIAgentNameKey: "specialist"}); p.Value != 2 {
+			t.Errorf("specialist skill loads = %v, want 2", p.Value)
+		}
+		if p := findPointByAttrs(t, agentSkillPts, map[attribute.Key]string{semconv.GenAIAgentNameKey: "idle"}); p.Value != 0 {
+			t.Errorf("idle skill loads = %v, want 0", p.Value)
+		}
+
+		// Per-workflow skill loads: outer=2, inner=0 (nested).
+		wfSkillPts := got["adk.experimental.invoke_workflow.skill.loads"]
+		if len(wfSkillPts) != 2 {
+			t.Fatalf("invoke_workflow.skill.loads = %+v, want 2 points", wfSkillPts)
+		}
+		if p := findPointByAttrs(t, wfSkillPts, map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "outer_wf",
+		}); p.Value != 2 {
+			t.Errorf("outer_wf skill loads = %v, want 2", p.Value)
+		}
+		if p := findPointByAttrs(t, wfSkillPts, map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "inner_wf",
+			genAIWorkflowNested:          "true",
+		}); p.Value != 0 {
+			t.Errorf("inner_wf skill loads = %v, want 0", p.Value)
+		}
+
+		// Skill loads counter: 1 confirmed + 1 hallucinated with error.type.
+		counterPts := got["adk.experimental.skill.loads"]
+		if len(counterPts) != 2 {
+			t.Fatalf("adk.experimental.skill.loads = %+v, want 2 points", counterPts)
+		}
+		if p := findPointByAttrs(t, counterPts, map[attribute.Key]string{
+			semconv.GenAIAgentNameKey: "specialist",
+			skillNameAttr:             "weather-report",
+		}); p.Value != 1 {
+			t.Errorf("confirmed skill.loads = %v, want 1", p.Value)
+		}
+		if p := findPointByAttrs(t, counterPts, map[attribute.Key]string{
+			semconv.GenAIAgentNameKey: "specialist",
+			skillNameAttr:             "<hallucinated>",
+			semconv.ErrorTypeKey:      "SKILL_NOT_FOUND",
+		}); p.Value != 1 {
+			t.Errorf("hallucinated skill.loads = %v, want 1", p.Value)
+		}
+	})
+
+	t.Run("canceled unconfirmed load_skill bounds skill name without error.type", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "skills")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		tCtx, tSpan := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "load_skill", AgentName: "specialist"})
+		toolscope.FromContext(tCtx).TrackSkillLoad("weather-report")
+		tSpan.RecordError(context.Canceled)
+		tSpan.End()
+
+		pts := collectMetrics(t, reader)["adk.experimental.skill.loads"]
+		if len(pts) != 1 {
+			t.Fatalf("adk.experimental.skill.loads = %+v, want 1 point", pts)
+		}
+		if diff := cmp.Diff(map[attribute.Key]string{
+			semconv.GenAIAgentNameKey: "specialist",
+			skillNameAttr:             "<hallucinated>",
+		}, pts[0].Attrs); diff != "" {
+			t.Errorf("canceled skill.loads attrs mismatch (-want +got):\n%s", diff)
 		}
 	})
 }

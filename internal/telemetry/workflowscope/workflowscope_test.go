@@ -30,6 +30,7 @@ func TestNilScope(t *testing.T) {
 	s.AddInferenceCall()
 	s.AddToolCall()
 	s.AddCompaction()
+	s.AddSkillLoad()
 	s.AddTokens(tokenusage.Usage{Input: 10, Output: 5})
 
 	if got := s.RootAgentName(); got != "" {
@@ -52,6 +53,9 @@ func TestNilScope(t *testing.T) {
 	}
 	if got := s.Compactions(); got != 0 {
 		t.Errorf("Compactions() = %d, want 0", got)
+	}
+	if got := s.SkillLoads(); got != 0 {
+		t.Errorf("SkillLoads() = %d, want 0", got)
 	}
 	if got, ok := s.Tokens(); ok || cmp.Diff(tokenusage.Usage{}, got) != "" {
 		t.Errorf("Tokens() = (%+v, %t), want (zero, false)", got, ok)
@@ -134,10 +138,11 @@ func TestInheritanceAndGating(t *testing.T) {
 		s.AddInferenceCall()
 		s.AddToolCall()
 		s.AddCompaction()
+		s.AddSkillLoad()
 		s.AddTokens(tokenusage.Usage{Input: 40, Output: 10})
 
-		if s.InferenceCalls() != 1 || s.ToolCalls() != 1 || s.Compactions() != 0 {
-			t.Errorf("counts = (%d, %d, %d), want (1, 1, 0)", s.InferenceCalls(), s.ToolCalls(), s.Compactions())
+		if s.InferenceCalls() != 1 || s.ToolCalls() != 1 || s.Compactions() != 0 || s.SkillLoads() != 0 {
+			t.Errorf("counts = (%d, %d, %d, %d), want (1, 1, 0, 0)", s.InferenceCalls(), s.ToolCalls(), s.Compactions(), s.SkillLoads())
 		}
 		if _, reported := s.tokens.Snapshot(); reported {
 			t.Error("tokens accumulated despite token_usage disabled")
@@ -160,14 +165,25 @@ func TestInheritanceAndGating(t *testing.T) {
 		}
 	})
 
+	t.Run("skills only skips workflow skill loads", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "skills")
+
+		s := New(nil, "root")
+		s.AddSkillLoad()
+		if s.SkillLoads() != 0 {
+			t.Errorf("SkillLoads() = %d, want 0 when workflow disabled", s.SkillLoads())
+		}
+	})
+
 	t.Run("enabled rolls up concurrently across three nested scopes and ignores unreported usage", func(t *testing.T) {
 		t.Setenv(telemetryenv.ExperimentalTelemetry, "true")
 
 		root := New(nil, "outer")
 		mid := New(root, "mid")
 		inner := New(mid, "inner")
-		if !inner.Features().Has(experimental.Workflow | experimental.TokenUsage | experimental.Compaction) {
-			t.Fatalf("inner.Features() = %v, want Workflow|TokenUsage|Compaction", inner.Features())
+		if !inner.Features().Has(experimental.Workflow | experimental.TokenUsage | experimental.Compaction | experimental.Skills) {
+			t.Fatalf("inner.Features() = %v, want Workflow|TokenUsage|Compaction|Skills", inner.Features())
 		}
 
 		const workers = 4
@@ -177,6 +193,7 @@ func TestInheritanceAndGating(t *testing.T) {
 				inner.AddInferenceCall()
 				inner.AddToolCall()
 				inner.AddCompaction()
+				inner.AddSkillLoad()
 				inner.AddTokens(tokenusage.Usage{Input: 10, Output: 3, CacheRead: 2, Reasoning: 1, ToolInput: 1})
 				inner.AddTokens(tokenusage.Usage{CacheRead: 99, ToolInput: 99}) // unreported: ignored
 			})
@@ -187,9 +204,9 @@ func TestInheritanceAndGating(t *testing.T) {
 			if got := s.RootAgentName(); got != "outer" {
 				t.Errorf("%s RootAgentName() = %q, want outer", s.WorkflowName(), got)
 			}
-			if s.InferenceCalls() != workers || s.ToolCalls() != workers || s.Compactions() != workers {
-				t.Errorf("%s counts = (%d, %d, %d), want (%d, %d, %d)",
-					s.WorkflowName(), s.InferenceCalls(), s.ToolCalls(), s.Compactions(), workers, workers, workers)
+			if s.InferenceCalls() != workers || s.ToolCalls() != workers || s.Compactions() != workers || s.SkillLoads() != workers {
+				t.Errorf("%s counts = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+					s.WorkflowName(), s.InferenceCalls(), s.ToolCalls(), s.Compactions(), s.SkillLoads(), workers, workers, workers, workers)
 			}
 			got, ok := s.Tokens()
 			if !ok {
