@@ -21,8 +21,10 @@
 // Unlike a [google.golang.org/adk/v2/model.LLM], a [Classifier] does not
 // generate text, stream, or call tools. It takes an input and a named set of
 // [Choice], [Binary], and [Score] questions, and returns a calibrated or
-// estimated probability distribution over each question's possible answers.
+// estimated probability distribution over each question's possible answers (or
+// a [RefusalAnswer] when it declines to answer).
 // Dedicated decision models such as
+// [google.golang.org/adk/v2/exp/classifier/geminidecisions.Classifier] and
 // [google.golang.org/adk/v2/exp/classifier/typesafe.Classifier] implement
 // [Classifier] directly, while [LLMClassifier] (constructed with [NewLLM])
 // implements it on top of any [google.golang.org/adk/v2/model.LLM] via
