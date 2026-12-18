@@ -17,7 +17,7 @@ package skilltool
 import (
 	"errors"
 
-	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 )
 
@@ -27,20 +27,20 @@ const errTypeInvalidArguments = "INVALID_ARGUMENTS"
 // error.type codes while preserving the original error message and unwrap chain.
 // Unlike adk-python (which wraps all fetch exceptions in REGISTRY_ERROR and
 // validates frontmatter eagerly), Go maps its skill.Err* sentinels and leaves
-// non-sentinel backend errors unwrapped so metrics.ErrorType reports their
+// non-sentinel backend errors unwrapped so errortype.Attribute reports their
 // underlying type.
 func wrapSkillError(err error) error {
 	switch {
 	case errors.Is(err, skill.ErrSkillNotFound):
-		return metrics.WithErrorType(err, "SKILL_NOT_FOUND")
+		return errortype.With(err, "SKILL_NOT_FOUND")
 	case errors.Is(err, skill.ErrResourceNotFound):
-		return metrics.WithErrorType(err, "RESOURCE_NOT_FOUND")
+		return errortype.With(err, "RESOURCE_NOT_FOUND")
 	case errors.Is(err, skill.ErrInvalidResourcePath):
-		return metrics.WithErrorType(err, "INVALID_RESOURCE_PATH")
+		return errortype.With(err, "INVALID_RESOURCE_PATH")
 	case errors.Is(err, skill.ErrInvalidSkillName):
-		return metrics.WithErrorType(err, "INVALID_SKILL_NAME")
+		return errortype.With(err, "INVALID_SKILL_NAME")
 	case errors.Is(err, skill.ErrInvalidFrontmatter):
-		return metrics.WithErrorType(err, "INVALID_FRONTMATTER")
+		return errortype.With(err, "INVALID_FRONTMATTER")
 	default:
 		return err
 	}

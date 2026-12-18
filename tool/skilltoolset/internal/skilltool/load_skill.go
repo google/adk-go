@@ -19,7 +19,7 @@ import (
 	"fmt"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -62,7 +62,7 @@ func LoadSkill(source skill.Source) (tool.Tool, error) {
 
 func loadSkill(ctx agent.Context, args LoadSkillArgs, source skill.Source) (*LoadSkillResult, error) {
 	if args.Name == "" {
-		return nil, metrics.WithErrorType(fmt.Errorf("skill name is required to load a skill"), errTypeInvalidArguments)
+		return nil, errortype.With(fmt.Errorf("skill name is required to load a skill"), errTypeInvalidArguments)
 	}
 	scope := toolscope.FromContext(ctx)
 	scope.TrackSkillLoad(args.Name)

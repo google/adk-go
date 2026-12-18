@@ -61,7 +61,7 @@
             ]
           },
           {
-            "name": "execute_tool load_skill_resource weather-report references/units.md",
+            "name": "execute_tool load_skill_resource",
             "attributes": {
               "gcp.vertex.agent.event_id": "PRESENT",
               "gen_ai.agent.name": "some_root_agent",

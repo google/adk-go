@@ -19,7 +19,7 @@ import (
 	"io"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -56,10 +56,10 @@ func LoadSkillResource(source skill.Source) (tool.Tool, error) {
 
 func loadSkillResource(ctx agent.Context, args LoadSkillResourceArgs, source skill.Source) (*LoadSkillResourceResult, error) {
 	if args.SkillName == "" {
-		return nil, metrics.WithErrorType(fmt.Errorf("skill name is required to load a resource"), errTypeInvalidArguments)
+		return nil, errortype.With(fmt.Errorf("skill name is required to load a resource"), errTypeInvalidArguments)
 	}
 	if args.ResourcePath == "" {
-		return nil, metrics.WithErrorType(fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName), errTypeInvalidArguments)
+		return nil, errortype.With(fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName), errTypeInvalidArguments)
 	}
 	toolscope.FromContext(ctx).TrackSkillResourceLoad(args.SkillName, args.ResourcePath)
 	reader, err := source.LoadResource(ctx, args.SkillName, args.ResourcePath)

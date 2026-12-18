@@ -61,7 +61,7 @@
             ]
           },
           {
-            "name": "execute_tool load_skill_resource weather-report references/missing.md",
+            "name": "execute_tool load_skill_resource",
             "attributes": {
               "error.type": "RESOURCE_NOT_FOUND",
               "gcp.vertex.agent.event_id": "PRESENT",
@@ -120,7 +120,7 @@
             ]
           },
           {
-            "name": "execute_tool load_skill_resource weather-report unknown/units.md",
+            "name": "execute_tool load_skill_resource",
             "attributes": {
               "error.type": "INVALID_RESOURCE_PATH",
               "gcp.vertex.agent.event_id": "PRESENT",

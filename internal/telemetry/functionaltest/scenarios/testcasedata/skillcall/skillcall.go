@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package skill runs an llmagent equipped with SkillToolset through valid and
-// failing load_skill / load_skill_resource tool calls, mirroring adk-python's
-// functional_goldens/skill scenarios.
-package skill
+// Package skillcall runs an llmagent equipped with SkillToolset through valid
+// and failing load_skill / load_skill_resource tool calls, mirroring
+// adk-python's functional_goldens/skill scenarios.
+package skillcall
 
 import "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata"
 

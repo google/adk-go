@@ -21,13 +21,24 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
+func TestMaybeHallucinated(t *testing.T) {
+	u := Unconfirmed("ghost")
+	if u.Raw() != "ghost" || u.Bounded() != HallucinatedPlaceholder || u.Confirmed() {
+		t.Errorf("Unconfirmed(ghost) = (raw=%q, bounded=%q, confirmed=%t)", u.Raw(), u.Bounded(), u.Confirmed())
+	}
+	c := Confirmed("weather-report")
+	if c.Raw() != "weather-report" || c.Bounded() != "weather-report" || !c.Confirmed() {
+		t.Errorf("Confirmed(weather-report) = (raw=%q, bounded=%q, confirmed=%t)", c.Raw(), c.Bounded(), c.Confirmed())
+	}
+}
+
 func TestNilScope(t *testing.T) {
 	var s *Scope
 	s.TrackSkillLoad("weather-report")
 	s.ConfirmSkillLoad("weather-report", "desc")
 	s.TrackSkillResourceLoad("weather-report", "references/units.md")
 
-	if diff := cmp.Diff(Skill{}, s.Skill()); diff != "" {
+	if diff := cmp.Diff(Skill{}, s.Skill(), cmp.AllowUnexported(MaybeHallucinated{})); diff != "" {
 		t.Errorf("Skill() mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -48,6 +59,7 @@ func TestContextRoundTripAndShadowing(t *testing.T) {
 }
 
 func TestSkillLoadTracking(t *testing.T) {
+	opts := cmp.AllowUnexported(MaybeHallucinated{})
 	s := New()
 	if got := s.Skill(); got.Kind != SkillKindNone {
 		t.Fatalf("initial Skill().Kind = %v, want SkillKindNone", got.Kind)
@@ -55,23 +67,23 @@ func TestSkillLoadTracking(t *testing.T) {
 
 	// ConfirmSkillLoad before TrackSkillLoad is a no-op.
 	s.ConfirmSkillLoad("ignored", "ignored")
-	if diff := cmp.Diff(Skill{}, s.Skill()); diff != "" {
+	if diff := cmp.Diff(Skill{}, s.Skill(), opts); diff != "" {
 		t.Errorf("untracked ConfirmSkillLoad mutated scope (-want +got):\n%s", diff)
 	}
 
 	s.TrackSkillLoad("alias")
-	if diff := cmp.Diff(Skill{Kind: SkillKindLoad, Name: "alias"}, s.Skill()); diff != "" {
+	if diff := cmp.Diff(Skill{Kind: SkillKindLoad, Name: Unconfirmed("alias")}, s.Skill(), opts); diff != "" {
 		t.Errorf("after TrackSkillLoad mismatch (-want +got):\n%s", diff)
 	}
 
-	// Empty canonical name keeps the initially tracked name.
+	// Empty canonical name keeps the initially tracked name and marks confirmed.
 	s.ConfirmSkillLoad("", "Formats weather.")
 	want := Skill{
 		Kind:        SkillKindLoad,
-		Name:        "alias",
+		Name:        Confirmed("alias"),
 		Description: "Formats weather.",
 	}
-	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+	if diff := cmp.Diff(want, s.Skill(), opts); diff != "" {
 		t.Errorf("after ConfirmSkillLoad(empty name) mismatch (-want +got):\n%s", diff)
 	}
 
@@ -79,10 +91,10 @@ func TestSkillLoadTracking(t *testing.T) {
 	s.ConfirmSkillLoad("canonical", "Updated.")
 	want = Skill{
 		Kind:        SkillKindLoad,
-		Name:        "canonical",
+		Name:        Confirmed("canonical"),
 		Description: "Updated.",
 	}
-	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+	if diff := cmp.Diff(want, s.Skill(), opts); diff != "" {
 		t.Errorf("after ConfirmSkillLoad(canonical) mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -94,10 +106,10 @@ func TestSkillResourceLoadTracking(t *testing.T) {
 	s.ConfirmSkillLoad("wrong", "wrong")
 	want := Skill{
 		Kind:         SkillKindResourceLoad,
-		Name:         "weather-report",
-		ResourcePath: "references/units.md",
+		Name:         Unconfirmed("weather-report"),
+		ResourcePath: Unconfirmed("references/units.md"),
 	}
-	if diff := cmp.Diff(want, s.Skill()); diff != "" {
+	if diff := cmp.Diff(want, s.Skill(), cmp.AllowUnexported(MaybeHallucinated{})); diff != "" {
 		t.Errorf("after TrackSkillResourceLoad mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -113,7 +125,7 @@ func TestConcurrentAccess(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if got := s.Skill(); got.Kind != SkillKindLoad || got.Name != "weather-report" {
+	if got := s.Skill(); got.Kind != SkillKindLoad || got.Name.Raw() != "weather-report" {
 		t.Errorf("unexpected final skill state: %+v", got)
 	}
 }

@@ -17,11 +17,55 @@
 package toolscope
 
 import (
+	"cmp"
 	"context"
 	"sync"
 )
 
 type ctxKey struct{}
+
+// HallucinatedPlaceholder replaces unconfirmed LLM-supplied values when
+// bounded cardinality is required (such as metric attributes).
+const HallucinatedPlaceholder = "<hallucinated>"
+
+// MaybeHallucinated wraps an LLM-supplied string so telemetry consumers must
+// explicitly choose between the raw model input ([MaybeHallucinated.Raw], for
+// span attributes) and a cardinality-bounded value
+// ([MaybeHallucinated.Bounded], which returns [HallucinatedPlaceholder] until
+// confirmed against a trusted source). Mirrors adk-python's _hallucination.py.
+type MaybeHallucinated struct {
+	raw       string
+	confirmed bool
+}
+
+// Unconfirmed wraps a raw LLM-supplied value that has not been verified.
+func Unconfirmed(raw string) MaybeHallucinated {
+	return MaybeHallucinated{raw: raw}
+}
+
+// Confirmed wraps a value verified against a trusted source.
+func Confirmed(value string) MaybeHallucinated {
+	return MaybeHallucinated{raw: value, confirmed: true}
+}
+
+// Raw returns the underlying value as supplied or confirmed.
+func (m MaybeHallucinated) Raw() string {
+	return m.raw
+}
+
+// Bounded returns the value when confirmed, or [HallucinatedPlaceholder]
+// otherwise.
+func (m MaybeHallucinated) Bounded() string {
+	if m.confirmed {
+		return m.raw
+	}
+	return HallucinatedPlaceholder
+}
+
+// Confirmed reports whether the value has been verified against a trusted source.
+func (m MaybeHallucinated) Confirmed() bool {
+	return m.confirmed
+}
 
 // SkillKind identifies the skill operation attached to an execute_tool span.
 type SkillKind uint8
@@ -38,8 +82,8 @@ const (
 // Skill holds a snapshot of skill telemetry attached to an execute_tool span.
 type Skill struct {
 	Kind         SkillKind
-	Name         string
-	ResourcePath string
+	Name         MaybeHallucinated
+	ResourcePath MaybeHallucinated
 	Description  string
 }
 
@@ -78,7 +122,7 @@ func (s *Scope) Skill() Skill {
 	return s.skill
 }
 
-// TrackSkillLoad attaches skill-load telemetry for skillName to s.
+// TrackSkillLoad attaches unconfirmed skill-load telemetry for skillName to s.
 func (s *Scope) TrackSkillLoad(skillName string) {
 	if s == nil {
 		return
@@ -86,22 +130,21 @@ func (s *Scope) TrackSkillLoad(skillName string) {
 	s.mu.Lock()
 	s.skill = Skill{
 		Kind: SkillKindLoad,
-		Name: skillName,
+		Name: Unconfirmed(skillName),
 	}
 	s.mu.Unlock()
 }
 
-// ConfirmSkillLoad records resolved metadata after the skill is loaded from its
-// source. It is a no-op unless s is tracking a skill load.
+// ConfirmSkillLoad confirms the tracked skill load against a trusted source
+// and records its resolved description. It is a no-op unless s is tracking a
+// skill load.
 func (s *Scope) ConfirmSkillLoad(name, description string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	if s.skill.Kind == SkillKindLoad {
-		if name != "" {
-			s.skill.Name = name
-		}
+		s.skill.Name = Confirmed(cmp.Or(name, s.skill.Name.raw))
 		s.skill.Description = description
 	}
 	s.mu.Unlock()
@@ -116,8 +159,8 @@ func (s *Scope) TrackSkillResourceLoad(skillName, resourcePath string) {
 	s.mu.Lock()
 	s.skill = Skill{
 		Kind:         SkillKindResourceLoad,
-		Name:         skillName,
-		ResourcePath: resourcePath,
+		Name:         Unconfirmed(skillName),
+		ResourcePath: Unconfirmed(resourcePath),
 	}
 	s.mu.Unlock()
 }
