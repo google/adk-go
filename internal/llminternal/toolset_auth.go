@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strings"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/authhandler"
 	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
@@ -104,6 +106,28 @@ func (s *toolsetAuthStep) pendingNames() []string {
 		return nil
 	}
 	return s.unlistedNames
+}
+
+// checkMissingRerunTool returns an error when any resumed call in parts is
+// absent from tools while at least one authenticated toolset was skipped for
+// lacking a credential. When s.err is non-nil, the returned error wraps it.
+func (s *toolsetAuthStep) checkMissingRerunTool(parts []*genai.Part, tools map[string]tool.Tool) error {
+	pendingNames := s.pendingNames()
+	if len(pendingNames) == 0 {
+		return nil
+	}
+	for _, p := range parts {
+		if p == nil || p.FunctionCall == nil {
+			continue
+		}
+		if _, ok := tools[p.FunctionCall.Name]; !ok {
+			if s.err != nil {
+				return fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s: %w", p.FunctionCall.Name, strings.Join(pendingNames, ", "), s.err)
+			}
+			return fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", "))
+		}
+	}
+	return nil
 }
 
 // takeToolsetAuthStateDelta returns and clears durable session-state writes
@@ -195,12 +219,14 @@ func resolveToolsetAuth(ctx agent.InvocationContext) *toolsetAuthStep {
 		}
 		cred, resolvedCfg, err := ResolveCredential(cctx, cfg)
 		if err != nil {
+			step.markUnlisted(tsIdx, ts.Name())
 			step.err = fmt.Errorf("toolset %q: %w", ts.Name(), err)
 			continue
 		}
 		if cred != nil {
 			key, err := cfg.Key()
 			if err != nil {
+				step.markUnlisted(tsIdx, ts.Name())
 				step.err = fmt.Errorf("toolset %q: credential key: %w", ts.Name(), err)
 				continue
 			}

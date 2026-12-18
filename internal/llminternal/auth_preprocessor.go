@@ -78,6 +78,10 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		for _, t := range f.Tools {
 			tools[t.Name()] = t
 		}
+		if err := f.toolsetAuth.checkMissingRerunTool(parts, tools); err != nil {
+			yield(nil, err)
+			return
+		}
 		callContent := &genai.Content{Parts: parts, Role: genai.RoleModel}
 		ev, err := f.handleFunctionCalls(ctx, tools, &model.LLMResponse{
 			Content: callContent,
