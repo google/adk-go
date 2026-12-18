@@ -90,17 +90,90 @@ func TestRunKeepsLargeIntegers(t *testing.T) {
 		_, _ = io.WriteString(w, body)
 	}, nil)
 	res := runTool(t, tool, map[string]any{})
-	if got := res["id"]; got != json.Number("1730000000000000001") {
-		t.Errorf("id = %#v, want json.Number 1730000000000000001", got)
+	want := map[string]any{
+		"id":     "1730000000000000001",
+		"neg":    "-9007199254740993",
+		"small":  float64(42),
+		"f":      1.5,
+		"nested": map[string]any{"ids": []any{"9007199254740993", float64(1)}},
 	}
-	// The result is sent to the model as JSON, where every digit must survive.
-	got, err := json.Marshal(res)
-	if err != nil {
-		t.Fatal(err)
+	if diff := cmp.Diff(want, res); diff != "" {
+		t.Errorf("result mismatch (-want +got):\n%s", diff)
 	}
-	const want = `{"f":1.5,"id":1730000000000000001,"neg":-9007199254740993,"nested":{"ids":[9007199254740993,1]},"small":42}`
-	if string(got) != want {
-		t.Errorf("result JSON = %s, want %s", got, want)
+}
+
+// TestRunResultSurvivesSessionStorage checks that a decoded result keeps its
+// structure and survives the JSON round trip a session service makes when it
+// stores the function response and reads it back into a map[string]any,
+// unchanged, for numbers float64 cannot hold too.
+func TestRunResultSurvivesSessionStorage(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want map[string]any
+	}{
+		{body: `{"id": 7, "n": 1e400}`, want: map[string]any{"id": float64(7), "n": "1e400"}},
+		{body: `{"n": -1e400}`, want: map[string]any{"n": "-1e400"}},
+		{body: `{"a": [1, {"b": [2e308]}]}`, want: map[string]any{"a": []any{float64(1), map[string]any{"b": []any{"2e308"}}}}},
+		{body: `[1, 1e400]`, want: map[string]any{"result": []any{float64(1), "1e400"}}},
+		{body: `{"n": 1e308, "u": 1e-400, "id": 1730000000000000001}`, want: map[string]any{"n": 1e308, "u": "1e-400", "id": "1730000000000000001"}},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, tc.body)
+			}, nil)
+			res := runTool(t, tool, map[string]any{})
+			if diff := cmp.Diff(tc.want, res); diff != "" {
+				t.Errorf("result mismatch (-want +got):\n%s", diff)
+			}
+			stored, err := json.Marshal(res)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var loaded map[string]any
+			if err := json.Unmarshal(stored, &loaded); err != nil {
+				t.Fatalf("stored result %s does not load back: %v", stored, err)
+			}
+			if diff := cmp.Diff(res, loaded); diff != "" {
+				t.Errorf("result changed through storage (-before +after):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestStorableNumbers(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want any
+	}{
+		{"0", float64(0)},
+		{"-0", float64(0)},
+		{"0.0e10", float64(0)},
+		{"42", float64(42)},
+		{"-42", float64(-42)},
+		{"1.5", 1.5},
+		{"0.1", 0.1},
+		{"1.50", 1.5},
+		{"15e-1", 1.5},
+		{"1E2", float64(100)},
+		{"1e+2", float64(100)},
+		{"123456789012345678", "123456789012345678"},
+		{"9007199254740992", float64(9007199254740992)},
+		{"9007199254740993", "9007199254740993"},
+		{"1730000000000000001", "1730000000000000001"},
+		{"1e308", 1e308},
+		{"1.7976931348623157e308", 1.7976931348623157e308},
+		{"1e309", "1e309"},
+		{"-1e400", "-1e400"},
+		{"5e-324", 5e-324},
+		{"1e-400", "1e-400"},
+		{"1e-100000000", "1e-100000000"},
+		{"0.30000000000000004", 0.30000000000000004},
+		{"0.30000000000000001", "0.30000000000000001"},
+	} {
+		if got := storableNumbers(json.Number(tc.in)); got != tc.want {
+			t.Errorf("storableNumbers(%s) = %#v, want %#v", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -119,7 +192,7 @@ func TestRunArrayKeepsLargeIntegers(t *testing.T) {
 		_, _ = io.WriteString(w, `[1730000000000000001]`)
 	}, nil)
 	res := runTool(t, tool, map[string]any{})
-	if diff := cmp.Diff(map[string]any{"result": []any{json.Number("1730000000000000001")}}, res); diff != "" {
+	if diff := cmp.Diff(map[string]any{"result": []any{"1730000000000000001"}}, res); diff != "" {
 		t.Errorf("result mismatch (-want +got):\n%s", diff)
 	}
 }

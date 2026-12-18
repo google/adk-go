@@ -75,6 +75,11 @@
 //     it raw and a ';' adds a cookie.
 //   - A 2xx response body larger than 10 MiB is not read; the model gets an
 //     error instead. adk-python reads the whole body.
+//   - A JSON number in a 2xx response that a float64 cannot hold without
+//     losing a digit is returned as a string of its digits, such as
+//     "1730000000000000001" or "1e400", because the session services store a
+//     tool result as JSON read back into float64s. adk-python returns a
+//     Python int, exact, or infinity for a number beyond the float64 range.
 //   - Security schemes are not applied, where adk-python authenticates with
 //     them and can start an interactive OAuth2 flow.
 //   - [Config.SpecMap] has no key order, so its keys are taken in sorted

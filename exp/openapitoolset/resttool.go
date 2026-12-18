@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -228,9 +229,10 @@ func (t *RESTAPITool) ProcessRequest(_ agent.Context, req *model.LLMRequest) err
 // args are the tool-call arguments, keyed by the argument names in the
 // declaration. A 2xx JSON object is returned as is; any other 2xx JSON value is
 // wrapped as {"result": value}; a non-JSON 2xx body is returned as {"text":
-// body}, and an empty one as {"text": body, "message": ...}. JSON numbers are
-// [json.Number] values, so that an integer above 2^53 is not rounded; call its
-// Int64 or Float64 method to use one in Go.
+// body}, and an empty one as {"text": body, "message": ...}. A JSON number is a
+// float64 when one holds it without losing a digit, and otherwise a string of
+// its digits as the response wrote them, such as "1730000000000000001" for an
+// integer above 2^53 or "1e400" for one beyond the float64 range.
 //
 // These are reported as {"error": ...} rather than a Go error, so the model
 // can read and react to them: an HTTP error status, a transport error, a
@@ -383,9 +385,10 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 			"message": fmt.Sprintf("The response body was empty. Status Code: %d", resp.StatusCode),
 		}, nil
 	}
-	// Numbers are kept as json.Number, so an integer above 2^53, such as a
-	// 64-bit ID, reaches the model exact rather than rounded through float64,
-	// as Python's int keeps it in adk-python.
+	// Numbers are decoded as json.Number and then made storable by
+	// storableNumbers, so an integer above 2^53, such as a 64-bit ID, reaches
+	// the model exact rather than rounded through float64, as Python's int
+	// keeps it in adk-python.
 	//
 	// A leading UTF-8 byte order mark is skipped: encoding/json rejects it,
 	// while Python's json.loads, which adk-python's httpx response.json()
@@ -401,12 +404,91 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 		// trailing data, while a Decoder would stop after the first value.
 		return map[string]any{"text": string(body)}, nil
 	}
+	decoded = storableNumbers(decoded)
 	if obj, ok := decoded.(map[string]any); ok {
 		return obj, nil
 	}
 	// A non-object JSON value (array, string, number) is wrapped under
 	// "result", the shape ADK uses for a tool result that is not a map.
 	return map[string]any{"result": decoded}, nil
+}
+
+// storableNumbers replaces each json.Number in v, a value decoded with
+// UseNumber, with a float64 when that holds the number without losing a
+// digit, and otherwise with the number's digits as a string. It changes v's
+// maps and slices in place and returns the result.
+//
+// A json.Number is not left in the result: a session service stores a
+// function response as JSON and reads it back into float64s, so an integer
+// above 2^53 would come back rounded, and a number beyond the float64 range,
+// such as 1e400, makes the database service unable to load the session and
+// the Vertex AI service refuse the event.
+func storableNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if f, ok := exactFloat64(string(x)); ok {
+			return f
+		}
+		return string(x)
+	case map[string]any:
+		for k, e := range x {
+			x[k] = storableNumbers(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = storableNumbers(e)
+		}
+	}
+	return v
+}
+
+// exactFloat64 returns s, a JSON number, as a float64 when the float64's
+// shortest decimal form has the same digits and exponent, so that 0.1 and
+// 1.5 qualify while 1730000000000000001, which rounds, 1e-400, which becomes
+// 0, and 1e400, which overflows, do not. The digits are compared as text, as
+// big.Rat would expand an exponent such as 1e-100000000 in full.
+func exactFloat64(s string) (float64, bool) {
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	want, ok := decimalDigits(s)
+	if !ok {
+		return 0, false
+	}
+	got, ok := decimalDigits(strconv.FormatFloat(f, 'g', -1, 64))
+	return f, ok && got == want
+}
+
+// decimalDigits returns s, a JSON number or a strconv 'g' formatting, in a
+// canonical form: its sign, its significant digits without leading or
+// trailing zeros, and the exponent of the last digit, so that "1.50" and
+// "15e-1" give the same result. Every zero gives "0". ok is false when the
+// exponent does not fit an int.
+func decimalDigits(s string) (string, bool) {
+	sign := ""
+	if strings.HasPrefix(s, "-") {
+		sign, s = "-", s[1:]
+	}
+	exp := 0
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		e, err := strconv.Atoi(s[i+1:])
+		if err != nil {
+			return "", false
+		}
+		exp, s = e, s[:i]
+	}
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		exp -= len(s) - i - 1
+		s = s[:i] + s[i+1:]
+	}
+	s = strings.TrimLeft(s, "0")
+	if s == "" {
+		return "0", true
+	}
+	trimmed := strings.TrimRight(s, "0")
+	exp += len(s) - len(trimmed)
+	return sign + trimmed + "e" + strconv.Itoa(exp), true
 }
 
 // errorResponse formats a tool-execution error the model can read, with

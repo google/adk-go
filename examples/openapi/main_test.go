@@ -175,7 +175,7 @@ func TestWeatherAPI(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d function responses, want 1", len(results))
 	}
-	want := map[string]any{"city": "Paris", "temperature": json.Number("18"), "units": "metric", "conditions": "partly cloudy"}
+	want := map[string]any{"city": "Paris", "temperature": float64(18), "units": "metric", "conditions": "partly cloudy"}
 	if diff := cmp.Diff(want, results[0].Response); diff != "" {
 		t.Errorf("function response mismatch (-want +got):\n%s", diff)
 	}
@@ -301,7 +301,7 @@ func TestPetStoreAPI(t *testing.T) {
 		t.Errorf("get_health response mismatch (-want +got):\n%s", diff)
 	}
 	wantPets := map[string]any{"result": []any{
-		map[string]any{"id": json.Number("2"), "name": "Tom", "tags": []any{"cat", "friendly"}, "price": json.Number("80")},
+		map[string]any{"id": float64(2), "name": "Tom", "tags": []any{"cat", "friendly"}, "price": float64(80)},
 	}}
 	if diff := cmp.Diff(wantPets, results[1].Response); diff != "" {
 		t.Errorf("list_pets response mismatch (-want +got):\n%s", diff)
@@ -313,7 +313,7 @@ func TestPetStoreAPI(t *testing.T) {
 		t.Errorf("get_pet_by_id(2) response = %v, want Tom", results[3].Response)
 	}
 	wantOrder := map[string]any{
-		"id": json.Number("1"), "petId": json.Number("2"), "quantity": json.Number("1"), "status": "placed",
+		"id": float64(1), "petId": float64(2), "quantity": float64(1), "status": "placed",
 		"shipTo": map[string]any{"street": "1 Main St", "city": "Springfield"},
 	}
 	if diff := cmp.Diff(wantOrder, results[4].Response); diff != "" {
@@ -446,7 +446,7 @@ func TestRandomDogAPI(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("got %d function responses, want 1", len(results))
 	}
-	want := map[string]any{"url": "https://random.dog/dog.mp4", "fileSizeBytes": json.Number("1024")}
+	want := map[string]any{"url": "https://random.dog/dog.mp4", "fileSizeBytes": float64(1024)}
 	if diff := cmp.Diff(want, results[0].Response); diff != "" {
 		t.Errorf("function response mismatch (-want +got):\n%s", diff)
 	}
