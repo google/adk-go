@@ -308,13 +308,39 @@ func TestTreeMkdirAllRegularFile(t *testing.T) {
 	}
 	closeRoot(scopeDir)
 
-	for _, rel := range []string{"scope/file", "scope/file/sub"} {
-		_, err := tree.mkdirAll(t.Context(), rel)
-		if err == nil || errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("mkdirAll(%q) err = %v, want non-nil error not wrapping fs.ErrNotExist", rel, err)
+	// Leaf regular file: mkdirAll fails immediately with fs.ErrExist (not
+	// fs.ErrNotExist) on both Unix and Windows.
+	if _, err := tree.mkdirAll(t.Context(), "scope/file"); !errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("mkdirAll(%q) err = %v, want fs.ErrExist (and not fs.ErrNotExist)", "scope/file", err)
+	} else if _, ok := errors.AsType[*fs.PathError](err); ok {
+		t.Errorf("mkdirAll(%q) leaked *fs.PathError: %v", "scope/file", err)
+	}
+
+	// Intermediate regular file: fails inside os.Root.MkdirAll itself. On
+	// Windows ENOTDIR is ERROR_PATH_NOT_FOUND, which errors.Is matches to
+	// fs.ErrNotExist.
+	_, err = tree.mkdirAll(t.Context(), "scope/file/sub")
+	if err == nil {
+		t.Errorf("mkdirAll(%q) succeeded, want error", "scope/file/sub")
+	} else {
+		if runtime.GOOS != "windows" && errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("mkdirAll(%q) err = %v, want non-ErrNotExist error on %s", "scope/file/sub", err, runtime.GOOS)
 		}
 		if _, ok := errors.AsType[*fs.PathError](err); ok {
-			t.Errorf("mkdirAll(%q) leaked *fs.PathError: %v", rel, err)
+			t.Errorf("mkdirAll(%q) leaked *fs.PathError: %v", "scope/file/sub", err)
 		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// Relative dangling symlink at leaf stays inside root (so os.Root.MkdirAll
+	// returns fs.ErrExist); our Lstat guard fails immediately instead of falling
+	// through to OpenRoot (which would return fs.ErrNotExist).
+	if err := os.Symlink("missing", filepath.Join(root, "scope", "dangling")); err != nil {
+		t.Fatalf("Symlink(dangling) failed: %v", err)
+	}
+	if _, err := tree.mkdirAll(t.Context(), "scope/dangling"); !errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("mkdirAll(%q) err = %v, want fs.ErrExist (and not fs.ErrNotExist)", "scope/dangling", err)
 	}
 }

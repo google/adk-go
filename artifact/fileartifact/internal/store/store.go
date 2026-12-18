@@ -277,7 +277,7 @@ func normalizeCustomMetadata(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if !utf8.Valid(raw) || len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(raw) {
-		return nil, errors.New("custom metadata must be a valid UTF-8 JSON object")
+		return nil, fmt.Errorf("%w: custom metadata must be a valid UTF-8 JSON object", fs.ErrInvalid)
 	}
 	return raw, nil
 }

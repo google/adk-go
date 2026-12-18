@@ -208,11 +208,17 @@ func TestSaveMetadataValidationAndEncoding(t *testing.T) {
 		t.Errorf("v1 metadata.json createTime = %s, want 0", fieldsV1["createTime"])
 	}
 
-	// Non-object, malformed, or non-UTF-8 CustomMetadata is rejected before
-	// touching the filesystem.
+	// Non-object, malformed, or non-UTF-8 CustomMetadata is rejected with
+	// fs.ErrInvalid before touching or pruning the filesystem.
 	badLoc, err := layout.ResolveLocation("app", "alice", "s1", "bad-meta.txt")
 	if err != nil {
 		t.Fatalf("ResolveLocation(bad) failed: %v", err)
+	}
+	// Pre-create an empty versions dir so moving validation after claimVersion
+	// (where Save's error path prunes empty dirs) is caught immediately.
+	badVersionsDir := filepath.Join(root, filepath.FromSlash(badLoc.VersionsPath()))
+	if err := os.MkdirAll(badVersionsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(badVersionsDir) failed: %v", err)
 	}
 	for _, tc := range []struct {
 		name string
@@ -230,11 +236,11 @@ func TestSaveMetadataValidationAndEncoding(t *testing.T) {
 			if _, err := st.Save(t.Context(), badLoc, []byte("x"), Metadata{
 				FileName:       "bad-meta.txt",
 				CustomMetadata: json.RawMessage(tc.raw),
-			}); err == nil {
-				t.Errorf("Save(CustomMetadata=%q) succeeded, want error", tc.raw)
+			}); !errors.Is(err, fs.ErrInvalid) {
+				t.Errorf("Save(CustomMetadata=%q) err = %v, want fs.ErrInvalid", tc.raw, err)
 			}
-			if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(badLoc.VersionsPath()))); !errors.Is(statErr, fs.ErrNotExist) {
-				t.Errorf("rejected Save(%q) created versions dir: %v", tc.raw, statErr)
+			if _, statErr := os.Stat(badVersionsDir); statErr != nil {
+				t.Errorf("rejected Save(%q) pruned pre-existing empty versions dir: %v", tc.raw, statErr)
 			}
 		})
 	}
@@ -857,7 +863,10 @@ func TestReadLatestVersionConcurrentDeleteRelist(t *testing.T) {
 		}
 		defer closeRoot(versions)
 
-		var seen []int64
+		var (
+			seen    []int64
+			gotData []byte
+		)
 		err = readLatestVersion(t.Context(), versions, func(dir *os.Root, v int64) error {
 			seen = append(seen, v)
 			if len(seen) == 1 {
@@ -865,17 +874,28 @@ func TestReadLatestVersionConcurrentDeleteRelist(t *testing.T) {
 				if err := removeVersions(t.Context(), versions, &one); err != nil {
 					t.Fatal(err)
 				}
+				// Re-save version 1 immediately so relisting visits [1 1] and
+				// reads the new payload, whereas stepping back in the stale
+				// list would visit [1 0] and read v0.
+				if vNew, err := st.Save(t.Context(), loc, []byte("v1-recreated"), Metadata{FileName: "file.txt"}); err != nil || vNew != 1 {
+					t.Fatalf("re-Save() = (%d, %v), want (1, nil)", vNew, err)
+				}
 			}
-			if _, err := dir.ReadFile(loc.PayloadName()); err != nil {
+			data, err := dir.ReadFile(loc.PayloadName())
+			if err != nil {
 				return wrapError("read artifact payload", err)
 			}
+			gotData = data
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("readLatestVersion() err = %v, want nil", err)
 		}
-		if !slices.Equal(seen, []int64{1, 0}) {
-			t.Errorf("readLatestVersion() visited %v, want [1 0]", seen)
+		if !slices.Equal(seen, []int64{1, 1}) {
+			t.Errorf("readLatestVersion() visited %v, want [1 1] (proving relist rather than step-back)", seen)
+		}
+		if string(gotData) != "v1-recreated" {
+			t.Errorf("readLatestVersion() payload = %q, want %q", gotData, "v1-recreated")
 		}
 	})
 
@@ -923,8 +943,8 @@ func TestReadLatestVersionConcurrentDeleteRelist(t *testing.T) {
 		if !slices.Equal(seen, []int64{0}) {
 			t.Errorf("readLatestVersion() visited %v, want [0]", seen)
 		}
-		if calls < 3 {
-			t.Errorf("ctx.Err() calls = %d, want >= 3 (proving relist ran after openSubdir miss)", calls)
+		if calls < 4 {
+			t.Errorf("ctx.Err() calls = %d, want >= 4 (proving relist ran after openSubdir miss; stepping back makes 3)", calls)
 		}
 	})
 

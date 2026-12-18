@@ -98,11 +98,21 @@ func (t fsTree) mkdirAll(ctx context.Context, rel string) (*os.Root, error) {
 	}
 	nativeRel := filepath.FromSlash(rel)
 	// os.Root.MkdirAll returns fs.ErrExist if a concurrent Delete prunes the
-	// last directory between its mkdirat and lstatat; let OpenRoot below decide
-	// (fs.ErrNotExist retries in claimVersion, ENOTDIR fails immediately).
-	if err := root.MkdirAll(nativeRel, dirMode); err != nil && !errors.Is(err, fs.ErrExist) {
-		closeRoot(root)
-		return nil, wrapError("create directory", err)
+	// last directory between its mkdirat and lstatat. Fall through to OpenRoot
+	// (whose fs.ErrNotExist makes claimVersion retry) only when the entry is
+	// gone or is a directory; an existing non-directory (regular file, FIFO,
+	// symlink) is a real error and must not reach OpenRoot (which blocks on a
+	// Unix FIFO and maps ENOTDIR to ERROR_PATH_NOT_FOUND / fs.ErrNotExist on
+	// Windows).
+	if err := root.MkdirAll(nativeRel, dirMode); err != nil {
+		if !errors.Is(err, fs.ErrExist) {
+			closeRoot(root)
+			return nil, wrapError("create directory", err)
+		}
+		if info, statErr := root.Lstat(nativeRel); statErr == nil && !info.IsDir() {
+			closeRoot(root)
+			return nil, wrapError("create directory", err)
+		}
 	}
 	dir, err := root.OpenRoot(nativeRel)
 	closeRoot(root)
