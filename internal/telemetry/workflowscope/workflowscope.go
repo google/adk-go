@@ -74,8 +74,11 @@ func FromContext(ctx context.Context) *Scope {
 	return s
 }
 
-// RootAgentName returns the name of the agent the turn entered at for this
-// scope chain, or "" when s is nil.
+// RootAgentName returns the name the outermost scope in this chain was created
+// with, or "" when s is nil. With the default schema that is the outermost
+// runner's root agent, also after a transfer hands the turn to another agent.
+// With the legacy schema the runner opens no scope, so it is the outermost
+// WorkflowAgent.
 func (s *Scope) RootAgentName() string {
 	if s == nil {
 		return ""
