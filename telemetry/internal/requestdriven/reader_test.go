@@ -680,6 +680,94 @@ func TestMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) {
 			t.Fatal("in-flight collect goroutine did not exit after Shutdown canceled baseCtx")
 		}
 	})
+
+	t.Run("drains in-flight ForceFlush before shutdown", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		exp := &clockedExporter{
+			exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				close(started)
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		reader := NewMetricReader(t.Context(), exp, 0)
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		counter, err := mp.Meter("test").Int64Counter("c")
+		if err != nil {
+			t.Fatalf("Int64Counter() failed: %v", err)
+		}
+		counter.Add(t.Context(), 1)
+
+		flushErr := make(chan error, 1)
+		go func() { flushErr <- mp.ForceFlush(t.Context()) }()
+		<-started
+
+		shutdownDone := make(chan error, 1)
+		go func() { shutdownDone <- mp.Shutdown(t.Context()) }()
+
+		select {
+		case err := <-shutdownDone:
+			t.Fatalf("Shutdown returned while ForceFlush was still running: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+
+		close(release)
+		if err := <-flushErr; err != nil {
+			t.Errorf("ForceFlush() = %v, want nil", err)
+		}
+		if err := <-shutdownDone; err != nil {
+			t.Errorf("Shutdown() = %v, want nil", err)
+		}
+	})
+
+	t.Run("cancels blocked ForceFlush on shutdown timeout", func(t *testing.T) {
+		started := make(chan struct{})
+		exp := &clockedExporter{
+			exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				close(started)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		reader := NewMetricReader(t.Context(), exp, 0)
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		counter, err := mp.Meter("test").Int64Counter("c")
+		if err != nil {
+			t.Fatalf("Int64Counter() failed: %v", err)
+		}
+		counter.Add(t.Context(), 1)
+
+		flushErr := make(chan error, 1)
+		go func() { flushErr <- mp.ForceFlush(t.Context()) }()
+		<-started
+
+		shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err = mp.Shutdown(shutdownCtx)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("Shutdown() took %v, want prompt return on timeout", elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Shutdown() = %v, want context.DeadlineExceeded", err)
+		}
+		select {
+		case fErr := <-flushErr:
+			if !errors.Is(fErr, context.Canceled) {
+				t.Errorf("ForceFlush() = %v, want context.Canceled", fErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ForceFlush did not exit after Shutdown canceled baseCtx")
+		}
+		if err := mp.ForceFlush(t.Context()); !errors.Is(err, sdkmetric.ErrReaderShutdown) {
+			t.Errorf("ForceFlush() after Shutdown = %v, want ErrReaderShutdown", err)
+		}
+	})
 }
 
 func TestMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {
@@ -1186,13 +1274,17 @@ func TestHTTPMiddleware(t *testing.T) {
 			panic("handler boom")
 		}))
 
+		rec := httptest.NewRecorder()
 		var panicked any
 		func() {
 			defer func() { panicked = recover() }()
-			handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", nil))
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
 		}()
 		if panicked != "handler boom" {
 			t.Fatalf("panic = %v, want %q", panicked, "handler boom")
+		}
+		if rec.Flushed {
+			t.Errorf("rec.Flushed = true after panic, want false")
 		}
 		reader.mu.Lock()
 		inFlight := reader.inFlight
@@ -1204,6 +1296,293 @@ func TestHTTPMiddleware(t *testing.T) {
 			t.Errorf("exports = %d after panic drain, want 1", got)
 		}
 	})
+
+	t.Run("forwards ResponseController Unwrap, Flush, and FlushError", func(t *testing.T) {
+		exp := &clockedExporter{}
+		reader := newMetricReader(t.Context(), exp, time.Second, withFloor(time.Second))
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() {
+			if err := mp.Shutdown(context.Background()); err != nil {
+				t.Errorf("Shutdown() failed: %v", err)
+			}
+		})
+
+		wantDeadline := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+		wantDeadlineErr := errors.New("deadline sentinel")
+		wantFlushErr := errors.New("flush sentinel")
+		rw := &recordingResponseWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			deadlineErr:      wantDeadlineErr,
+			flushErr:         wantFlushErr,
+		}
+
+		handler := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			rc := http.NewResponseController(w)
+			if err := rc.SetWriteDeadline(wantDeadline); !errors.Is(err, wantDeadlineErr) {
+				t.Errorf("SetWriteDeadline() = %v, want %v", err, wantDeadlineErr)
+			}
+			if !rw.deadline.Equal(wantDeadline) {
+				t.Errorf("SetWriteDeadline received %v, want %v", rw.deadline, wantDeadline)
+			}
+			flusher, ok := w.(http.Flusher)
+			if !ok {
+				t.Fatal("wrapped ResponseWriter does not implement http.Flusher")
+			}
+			flusher.Flush()
+			if rw.flushCalls != 1 {
+				t.Errorf("Flush() calls = %d, want 1", rw.flushCalls)
+			}
+			if err := rc.Flush(); !errors.Is(err, wantFlushErr) {
+				t.Errorf("ResponseController.Flush() = %v, want %v", err, wantFlushErr)
+			}
+			if rw.flushErrCalls != 1 {
+				t.Errorf("FlushError() calls = %d, want 1", rw.flushErrCalls)
+			}
+			// Clear sentinel errors before the middleware's own drain runs.
+			rw.deadlineErr = nil
+			rw.flushErr = nil
+		}))
+
+		handler.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+
+		// The drain path flushes the response and disarms the write deadline.
+		if !rw.deadline.IsZero() {
+			t.Errorf("post-drain SetWriteDeadline = %v, want zero time", rw.deadline)
+		}
+		if rw.flushErrCalls != 2 {
+			t.Errorf("total FlushError() calls = %d, want 2 (handler + drain)", rw.flushErrCalls)
+		}
+	})
+
+	t.Run("drain disarms write deadline only when Flush succeeds or is unsupported", func(t *testing.T) {
+		for _, tc := range []struct {
+			name              string
+			flushErr          error
+			wantDeadlineCalls int
+		}{
+			{name: "flush succeeds", flushErr: nil, wantDeadlineCalls: 1},
+			{name: "flush unsupported", flushErr: http.ErrNotSupported, wantDeadlineCalls: 1},
+			{name: "flush fails", flushErr: os.ErrDeadlineExceeded, wantDeadlineCalls: 0},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exp := &clockedExporter{}
+				reader := newMetricReader(t.Context(), exp, time.Second, withFloor(time.Second))
+				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+				t.Cleanup(func() {
+					if err := mp.Shutdown(context.Background()); err != nil {
+						t.Errorf("Shutdown() failed: %v", err)
+					}
+				})
+
+				initialDeadline := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+				rw := &recordingResponseWriter{
+					ResponseRecorder: httptest.NewRecorder(),
+					deadline:         initialDeadline,
+					flushErr:         tc.flushErr,
+				}
+				handler := reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte("ok"))
+				}))
+				handler.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+
+				if rw.deadlineCalls != tc.wantDeadlineCalls {
+					t.Fatalf("SetWriteDeadline calls = %d, want %d", rw.deadlineCalls, tc.wantDeadlineCalls)
+				}
+				if tc.wantDeadlineCalls > 0 && !rw.deadline.IsZero() {
+					t.Errorf("SetWriteDeadline = %v, want zero time", rw.deadline)
+				}
+				if tc.wantDeadlineCalls == 0 && !rw.deadline.Equal(initialDeadline) {
+					t.Errorf("SetWriteDeadline changed to %v, want unchanged %v", rw.deadline, initialDeadline)
+				}
+			})
+		}
+	})
+
+	t.Run("slow or failing export past WriteTimeout does not truncate HTTP/1.1 response", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			exportErr error
+		}{
+			{name: "slow export succeeds"},
+			{name: "slow export fails", exportErr: errors.New("backend 503")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var handledErrs atomic.Int32
+				prevHandler := otel.GetErrorHandler()
+				otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {
+					handledErrs.Add(1)
+				}))
+				t.Cleanup(func() { otel.SetErrorHandler(prevHandler) })
+
+				var exportAttempts atomic.Int32
+				exp := &clockedExporter{
+					exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+						exportAttempts.Add(1)
+						select {
+						case <-time.After(400 * time.Millisecond):
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+						return tc.exportErr
+					},
+				}
+				reader := newMetricReader(t.Context(), exp, time.Second, withFloor(time.Second))
+				mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+				t.Cleanup(func() {
+					if err := mp.Shutdown(context.Background()); err != nil {
+						t.Errorf("Shutdown() failed: %v", err)
+					}
+				})
+				counter, err := mp.Meter("test").Int64Counter("c")
+				if err != nil {
+					t.Fatalf("Int64Counter() failed: %v", err)
+				}
+
+				const wantBody = `{"status":"ok"}`
+				srv := httptest.NewUnstartedServer(reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					counter.Add(r.Context(), 1)
+					_, _ = w.Write([]byte(wantBody))
+				})))
+				srv.Config.WriteTimeout = 250 * time.Millisecond
+				srv.Start()
+				t.Cleanup(srv.Close)
+
+				resp, err := srv.Client().Get(srv.URL)
+				if err != nil {
+					t.Fatalf("GET failed: %v", err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+
+				body, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatalf("io.ReadAll failed: %v", err)
+				}
+				if string(body) != wantBody {
+					t.Errorf("body = %q, want %q", body, wantBody)
+				}
+				if got := exportAttempts.Load(); got != 1 {
+					t.Errorf("export attempts = %d, want 1", got)
+				}
+				if tc.exportErr != nil && handledErrs.Load() != 1 {
+					t.Errorf("otel.Handle calls = %d, want 1", handledErrs.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("slow export past WriteTimeout does not truncate HTTP/2 response", func(t *testing.T) {
+		exp := &clockedExporter{
+			exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+				select {
+				case <-time.After(400 * time.Millisecond):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return nil
+			},
+		}
+		reader := newMetricReader(t.Context(), exp, time.Second, withFloor(time.Second))
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() {
+			if err := mp.Shutdown(context.Background()); err != nil {
+				t.Errorf("Shutdown() failed: %v", err)
+			}
+		})
+		counter, err := mp.Meter("test").Int64Counter("c")
+		if err != nil {
+			t.Fatalf("Int64Counter() failed: %v", err)
+		}
+
+		const wantBody = `{"status":"ok"}`
+		srv := httptest.NewUnstartedServer(reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			counter.Add(r.Context(), 1)
+			_, _ = w.Write([]byte(wantBody))
+		})))
+		srv.EnableHTTP2 = true
+		srv.Config.WriteTimeout = 250 * time.Millisecond
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		resp, err := srv.Client().Get(srv.URL)
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.ProtoMajor != 2 {
+			t.Fatalf("ProtoMajor = %d, want 2", resp.ProtoMajor)
+		}
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("io.ReadAll failed: %v", err)
+		}
+		if string(body) != wantBody {
+			t.Errorf("body = %q, want %q", body, wantBody)
+		}
+		if got := exp.exportCount(); got != 1 {
+			t.Errorf("exports = %d, want 1", got)
+		}
+	})
+
+	t.Run("handler exceeding WriteTimeout itself is not masked", func(t *testing.T) {
+		exp := &clockedExporter{}
+		reader := newMetricReader(t.Context(), exp, time.Second, withFloor(time.Second))
+		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+		t.Cleanup(func() {
+			if err := mp.Shutdown(context.Background()); err != nil {
+				t.Errorf("Shutdown() failed: %v", err)
+			}
+		})
+		counter, err := mp.Meter("test").Int64Counter("c")
+		if err != nil {
+			t.Fatalf("Int64Counter() failed: %v", err)
+		}
+
+		srv := httptest.NewUnstartedServer(reader.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			counter.Add(r.Context(), 1)
+			// Exceed WriteTimeout before writing; small writes buffer until Flush.
+			time.Sleep(200 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		})))
+		srv.Config.WriteTimeout = 80 * time.Millisecond
+		srv.Start()
+		t.Cleanup(srv.Close)
+
+		resp, getErr := srv.Client().Get(srv.URL)
+		if getErr == nil {
+			defer func() { _ = resp.Body.Close() }()
+			_, readErr := io.ReadAll(resp.Body)
+			if readErr == nil {
+				t.Fatal("client succeeded despite handler exceeding WriteTimeout, want error")
+			}
+		}
+	})
+}
+
+type recordingResponseWriter struct {
+	*httptest.ResponseRecorder
+	deadline      time.Time
+	deadlineCalls int
+	deadlineErr   error
+	flushCalls    int
+	flushErrCalls int
+	flushErr      error
+}
+
+func (w *recordingResponseWriter) SetWriteDeadline(d time.Time) error {
+	w.deadlineCalls++
+	w.deadline = d
+	return w.deadlineErr
+}
+
+func (w *recordingResponseWriter) Flush() {
+	w.flushCalls++
+	w.ResponseRecorder.Flush()
+}
+
+func (w *recordingResponseWriter) FlushError() error {
+	w.flushErrCalls++
+	return w.flushErr
 }
 
 func TestMetricReaderConcurrentExportSerialization(t *testing.T) {

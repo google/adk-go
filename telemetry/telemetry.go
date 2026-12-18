@@ -94,7 +94,11 @@ func (t *Providers) SetGlobalOtelProviders() {
 // Otherwise it returns next unchanged.
 //
 // ADK's web launcher installs this middleware automatically; callers running
-// their own http.Server should wrap their handler with it.
+// their own http.Server should wrap their handler with it (install it outermost
+// or ensure outer ResponseWriter wrappers implement Unwrap so write deadlines
+// and flushing reach the underlying response). When the request-driven reader
+// is active, processes that never invoke HTTPMiddleware export GCP metrics
+// only on explicit [sdkmetric.MeterProvider.ForceFlush].
 func (t *Providers) HTTPMiddleware(next http.Handler) http.Handler {
 	if t == nil || t.requestMetrics == nil {
 		return next

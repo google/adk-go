@@ -1417,16 +1417,16 @@ func TestConfigureExporters(t *testing.T) {
 			wantRequestMetrics: true,
 		},
 		{
-			name:          "Agent Engine whitespace-only ID ignored",
+			name:          "Agent Engine non-empty whitespace ID treated as set",
 			agentEngineID: "   ",
 			opts: []Option{
 				WithOtelToCloud(true),
 				WithGoogleCredentials(&google.Credentials{ProjectID: "test-project"}),
 			},
-			wantSpanProcessors: 1,
+			wantSpanProcessors: 2,
 			wantLogProcessors:  0,
 			wantMetricReaders:  1,
-			wantRequestMetrics: false,
+			wantRequestMetrics: true,
 		},
 		{
 			name:          "Agent Engine with otel_to_cloud and WithTracerProvider",

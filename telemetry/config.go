@@ -76,10 +76,13 @@ func (fn optionFunc) apply(cfg *config) error {
 }
 
 // WithOtelToCloud enables/disables exporting telemetry to GCP.
-// On Vertex AI Agent Engine (when GOOGLE_CLOUD_AGENT_ENGINE_ID is set), GCP
-// metrics export on the HTTP request lifecycle; callers serving with their own
-// http.Server instead of ADK's web launcher should wrap their handler with
-// [Providers.HTTPMiddleware].
+// On Vertex AI Agent Engine (when GOOGLE_CLOUD_AGENT_ENGINE_ID is set and
+// [WithMeterProvider] is not set), GCP metrics export on the HTTP request
+// lifecycle; callers serving with their own http.Server instead of ADK's web
+// launcher should wrap their handler with [Providers.HTTPMiddleware]. Processes
+// that never serve through [Providers.HTTPMiddleware] (such as the console
+// launcher) do not export GCP metrics in this configuration unless
+// [sdkmetric.MeterProvider.ForceFlush] is called explicitly.
 func WithOtelToCloud(value bool) Option {
 	return optionFunc(func(cfg *config) error {
 		cfg.oTelToCloud = value

@@ -17,7 +17,6 @@ package telemetry
 import (
 	"context"
 	"os"
-	"strings"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
@@ -27,7 +26,7 @@ import (
 const envAgentEngineID = "GOOGLE_CLOUD_AGENT_ENGINE_ID"
 
 func isAgentEngine() bool {
-	return strings.TrimSpace(os.Getenv(envAgentEngineID)) != ""
+	return os.Getenv(envAgentEngineID) != ""
 }
 
 // setupAgentEngineMetrics installs a request-driven metric reader on cfg and
@@ -36,7 +35,7 @@ func setupAgentEngineMetrics(ctx context.Context, cfg *config, exporter sdkmetri
 	reader := requestdriven.NewMetricReader(ctx, exporter, gcpMetricExportInterval)
 	cfg.requestMetrics = reader
 	cfg.metricReaders = append(cfg.metricReaders, reader)
-	// A span processor cannot be attached to a caller-supplied TracerProvider.
+	// Avoid mutating a caller-supplied TracerProvider.
 	if cfg.tracerProvider == nil {
 		cfg.spanProcessors = append(cfg.spanProcessors, reader.SpanProcessor())
 	}

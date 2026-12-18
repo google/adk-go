@@ -100,7 +100,7 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // (paired with [MetricReader.HTTPMiddleware] and [MetricReader.SpanProcessor])
 // that exports metrics from an agent running on a request-billed runtime (such
 // as Vertex AI Agent Engine or Cloud Run) without adding payload latency to
-// requests and dropping data only in a rare, well-defined tail case.
+// requests and dropping data only in two rare, well-defined tail cases.
 //
 // This is a Go port of ADK Python's telemetry/_agent_engine_metric_exporter.py
 // (and its request-lifecycle middleware in telemetry/_agent_engine.py).
@@ -112,12 +112,21 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // between requests that goroutine gets no CPU, so periodic exports are starved
 // and metric points are dropped.
 //
-// # The residual loss case
+// # Residual loss cases
 //
-// This design is not fully lossless. A request shorter than the floor that
-// drains right after a collect — and is the last request before the process
-// goes idle — loses its points: a collect now is muted by the floor (I2), and
-// no later collect arrives. Illustrated at the end of the timeline section.
+// This design is not fully lossless. Data can be dropped in two rare tail
+// cases before the process goes idle:
+//
+//  1. Sub-floor final request: a request shorter than the floor drains right
+//     after a collect and is the last request before idle — a collect now is
+//     muted by the floor (I2), and no later collect arrives. Illustrated at the
+//     end of the timeline section.
+//  2. Final request ending during an async collect: matching adk-python, if a
+//     fire-and-forget request-start or generate_content collect is still
+//     exporting (collecting == true) when the last request ends (inFlight
+//     1->0), the ending request neither arms a drain nor waits. Metrics
+//     recorded after that collect's snapshot are lost if the process goes idle,
+//     and the in-flight export may keep running after the response finishes.
 //
 // Three constraints shape the design:
 //
@@ -187,18 +196,21 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // Each committed collect runs in an on-demand goroutine serialized by exportMu,
 // and all scheduling state is guarded by mu. Start and generate_content
 // collects are fire-and-forget. The drain collect is the only awaited path:
-// HTTPMiddleware flushes buffered response bytes (unless the handler panicked
-// or hijacked the connection) and waits for the export before ServeHTTP
-// returns, so clients receive the body immediately while net/http keeps the
-// connection open and CPU allocated.
+// unless the handler panicked or hijacked the connection, HTTPMiddleware
+// flushes buffered response bytes and — when the flush succeeds or is
+// unsupported — disarms the response write deadline before waiting for the
+// export, so clients receive the body immediately and a slow export cannot
+// truncate the response while net/http keeps CPU allocated.
 //
-// Besides the tail loss case above, omitting [MetricReader.SpanProcessor] from
-// the active TracerProvider leaves Point 4 inactive; both are rare and
+// Besides the two tail loss cases above, omitting [MetricReader.SpanProcessor]
+// from the active TracerProvider leaves Point 4 inactive; these are rare and
 // accepted.
 type MetricReader struct {
 	// Embedded only to satisfy sdkmetric.Reader's unexported methods; do not
-	// call Collect directly (drive exports via HTTPMiddleware, SpanProcessor,
-	// or ForceFlush so the floor invariant holds).
+	// call Collect directly. Drive scheduled exports via HTTPMiddleware and
+	// SpanProcessor so the floor invariant holds; ForceFlush exports
+	// immediately and updates lastCollect so subsequent drains still honor
+	// the floor.
 	*sdkmetric.ManualReader
 
 	exporter      sdkmetric.Exporter
@@ -419,15 +431,30 @@ func (r *MetricReader) submitCollect() <-chan struct{} {
 	return done
 }
 
-// ForceFlush synchronously collects and exports recorded metrics. Unlike
-// adk-python, it stamps lastCollect when data is exported so a subsequent
-// request drain still honors the minimum write interval.
+// ForceFlush synchronously collects and exports recorded metrics without
+// waiting for the floor. Unlike adk-python, it stamps lastCollect when data is
+// exported so a subsequent request drain still honors the minimum write
+// interval.
 func (r *MetricReader) ForceFlush(ctx context.Context) error {
-	if _, ok := ctx.Deadline(); !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.exportTimeout)
-		defer cancel()
+	r.mu.Lock()
+	if r.shutdown {
+		r.mu.Unlock()
+		return sdkmetric.ErrReaderShutdown
 	}
+	r.wg.Add(1)
+	r.mu.Unlock()
+	defer r.wg.Done()
+
+	var cancel context.CancelFunc
+	if _, ok := ctx.Deadline(); !ok {
+		ctx, cancel = context.WithTimeout(ctx, r.exportTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
+	defer cancel()
+	stop := context.AfterFunc(r.baseCtx, cancel)
+	defer stop()
+
 	if err := r.collectAndExport(ctx); err != nil {
 		return err
 	}
@@ -500,9 +527,16 @@ func (w *hijackObservingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 // HTTPMiddleware drives request-start and request-end collection around next.
-// It flushes buffered response bytes before awaiting the drain so clients
-// receive the payload without waiting on export, while net/http holds the
-// response open until ServeHTTP returns (keeping CPU allocated).
+// Before awaiting a drain collect, it flushes buffered response bytes and —
+// when the flush succeeds or is unsupported — disarms the response write
+// deadline so clients receive the payload promptly and a slow export cannot
+// truncate a completed response when net/http writes the final chunk
+// terminator (or HTTP/2 END_STREAM) after ServeHTTP returns.
+//
+// Long-lived upgraded connections whose handler blocks until close (such as
+// WebSocket sessions on /api/run_live) count as in flight for the whole
+// session; while one is open, other requests that finish do not drop inFlight
+// to zero and their metrics wait for the next guidepost or session close.
 func (r *MetricReader) HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if r.noteRequestStart() {
@@ -514,7 +548,13 @@ func (r *MetricReader) HTTPMiddleware(next http.Handler) http.Handler {
 			if r.noteRequestEnd() {
 				if done := r.submitCollect(); done != nil {
 					if completed && !ow.hijacked {
-						_ = http.NewResponseController(w).Flush()
+						rc := http.NewResponseController(w)
+						if err := rc.Flush(); err == nil || errors.Is(err, http.ErrNotSupported) {
+							// Disarm any server/handler write deadline before waiting on
+							// the export so net/http can still terminate the response
+							// cleanly after ServeHTTP returns.
+							_ = rc.SetWriteDeadline(time.Time{})
+						}
 					}
 					<-done
 				}
