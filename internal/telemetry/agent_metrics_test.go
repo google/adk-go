@@ -31,6 +31,7 @@ import (
 	"google.golang.org/genai"
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -397,7 +398,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 			// Parent makes 1 tool call, inside which child runs and makes 1 inference + 1 tool call.
 			toolCtx, toolSpan := StartExecuteToolSpan(ctx, StartExecuteToolSpanParams{ToolName: "child", AgentName: "parent"})
 			drain(InstrumentAgent(toolCtx, ictx, child, func(childCtx context.Context, _ func(*session.Event, error) bool) {
-				countInferenceCall(childCtx)
+				metrics.CountInferenceCall(childCtx)
 				_, childToolSpan := StartExecuteToolSpan(childCtx, StartExecuteToolSpanParams{ToolName: "leaf", AgentName: "child"})
 				childToolSpan.End()
 			}))
@@ -405,7 +406,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 
 			// A nested workflow clears the parent agent scope.
 			drain(InstrumentAgent(ctx, ictx, wf, func(wfCtx context.Context, _ func(*session.Event, error) bool) {
-				countInferenceCall(wfCtx)
+				metrics.CountInferenceCall(wfCtx)
 			}))
 		}))
 
@@ -446,7 +447,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 			{
 				name: "first error wins even if followed by event",
 				run: func(ctx context.Context, yield func(*session.Event, error) bool) {
-					countToolCall(ctx)
+					metrics.CountToolCall(ctx)
 					if yield(nil, customMetricErr{}) {
 						yield(&session.Event{}, nil)
 					}
@@ -478,7 +479,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 			{
 				name: "panic records error and flushes counts",
 				run: func(ctx context.Context, _ func(*session.Event, error) bool) {
-					countToolCall(ctx)
+					metrics.CountToolCall(ctx)
 					panic("agent exploded")
 				},
 				panics:   true,
@@ -489,7 +490,7 @@ func TestInstrumentAgent_MetricsAndCallCounts(t *testing.T) {
 			{
 				name: "caller panic flushes counts without error",
 				run: func(ctx context.Context, yield func(*session.Event, error) bool) {
-					countToolCall(ctx)
+					metrics.CountToolCall(ctx)
 					yield(&session.Event{}, nil)
 				},
 				callerPanics:    true,

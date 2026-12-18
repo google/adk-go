@@ -22,6 +22,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -252,6 +253,115 @@ func TestRemoteAgent_OnTheWire(t *testing.T) {
 		})
 	}
 }
+
+// TestRemoteAgent_Egress pins which HTTP client carries A2A traffic: never the
+// registry's own client, whose credentials would otherwise reach a third-party
+// agent (adk-python test_get_remote_a2a_agent_without_binding, :1870), and the
+// caller's client when one is given (test_get_remote_a2a_agent_with_httpx_client,
+// :941).
+func TestRemoteAgent_Egress(t *testing.T) {
+	const name = "projects/p/locations/l/agents/echo"
+
+	// startServer runs a canned A2A server behind a registry record and
+	// returns the registry server and a function reporting how many requests
+	// the A2A server received, and how many of them carried an Authorization
+	// header.
+	startServer := func(t *testing.T) (regSrv *httptest.Server, counts func() (requests, withAuth int)) {
+		t.Helper()
+		var (
+			mu                 sync.Mutex
+			requests, withAuth int
+		)
+		a2aURL := startCannedA2AServer(t, a2a.TransportProtocolJSONRPC, a2a.Version, "pong", func(r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			requests++
+			if _, ok := r.Header["Authorization"]; ok {
+				withAuth++
+			}
+		})
+		regSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewEncoder(w).Encode(discreteRecord(a2aURL, bindingJSONRPC, string(a2a.Version))); err != nil {
+				t.Errorf("encoding registry record: %v", err)
+			}
+		}))
+		t.Cleanup(regSrv.Close)
+		return regSrv, func() (int, int) {
+			mu.Lock()
+			defer mu.Unlock()
+			return requests, withAuth
+		}
+	}
+
+	t.Run("no option keeps the registry client's credentials off A2A traffic", func(t *testing.T) {
+		regSrv, counts := startServer(t)
+		c := newTestClient(regSrv)
+		c.httpClient = &http.Client{Transport: &bearerTransport{token: "registry-token"}}
+
+		remote, err := c.RemoteAgent(t.Context(), name)
+		if err != nil {
+			t.Fatalf("RemoteAgent() error = %v", err)
+		}
+		if got := runAndCollectText(t, remote, "ping"); !strings.Contains(got, "pong") {
+			t.Errorf("remote agent response = %q, want it to contain %q", got, "pong")
+		}
+
+		requests, withAuth := counts()
+		if requests == 0 {
+			t.Fatal("the A2A server received no request")
+		}
+		if withAuth != 0 {
+			t.Errorf("%d of %d A2A requests carried an Authorization header, want none", withAuth, requests)
+		}
+	})
+
+	t.Run("WithA2AHTTPClient carries the traffic", func(t *testing.T) {
+		regSrv, counts := startServer(t)
+		rec := &recordingTransport{}
+
+		remote, err := newTestClient(regSrv).RemoteAgent(t.Context(), name, WithA2AHTTPClient(&http.Client{Transport: rec}))
+		if err != nil {
+			t.Fatalf("RemoteAgent() error = %v", err)
+		}
+		if got := runAndCollectText(t, remote, "ping"); !strings.Contains(got, "pong") {
+			t.Errorf("remote agent response = %q, want it to contain %q", got, "pong")
+		}
+
+		requests, _ := counts()
+		if got := rec.requests(); requests == 0 || got != requests {
+			t.Errorf("the caller's client sent %d requests and the A2A server received %d, want the same nonzero count", got, requests)
+		}
+	})
+}
+
+// bearerTransport adds an Authorization header, as the registry's
+// authenticated client does, and forwards the request to base.
+type bearerTransport struct {
+	base  http.RoundTripper // nil means http.DefaultTransport
+	token string
+}
+
+func (b *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := b.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	req = req.Clone(req.Context())
+	req.Header.Set("Authorization", "Bearer "+b.token)
+	return base.RoundTrip(req)
+}
+
+// recordingTransport counts the requests it forwards to http.DefaultTransport.
+type recordingTransport struct {
+	n atomic.Int64
+}
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.n.Add(1)
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func (r *recordingTransport) requests() int { return int(r.n.Load()) }
 
 // embeddedRecord is a registry record that carries an A2A_AGENT_CARD with a
 // single streaming-capable interface at serverURL, so the client takes the

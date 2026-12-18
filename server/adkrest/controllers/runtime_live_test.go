@@ -15,9 +15,11 @@
 package controllers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"log"
@@ -28,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -122,6 +125,7 @@ func startRunLiveServer(
 	t *testing.T,
 	cfg RuntimeAPIControllerConfig,
 	runLiveFn func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error),
+	wrap ...func(http.ResponseWriter) http.ResponseWriter,
 ) (wsURL string, exits <-chan struct{}) {
 	t.Helper()
 
@@ -149,6 +153,9 @@ func startRunLiveServer(
 	handler := NewErrorHandler(controller.RunLiveHandler)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		defer func() { handlerExits <- struct{}{} }()
+		for _, f := range wrap {
+			rw = f(rw)
+		}
 		handler(rw, req)
 	}))
 	t.Cleanup(server.Close)
@@ -1314,8 +1321,15 @@ func TestRunLiveHandler_DropsPeerThatStopsReading(t *testing.T) {
 	}
 	// With a cap of one, this handshake succeeds only if the stalled peer's
 	// slot was released.
-	dialLive(t, wsURL)
-	if elapsed := time.Since(start); elapsed >= maxExit {
+	secondConn := dialLive(t, wsURL)
+	elapsed := time.Since(start)
+
+	// Close the second client connection and wait for
+	// its server-side handler to finish before asserting or exiting.
+	_ = secondConn.Close()
+	waitForHandlerExit(t, exits)
+
+	if elapsed >= maxExit {
 		t.Fatalf("second session admitted after %v, want before %v", elapsed, maxExit)
 	}
 }
@@ -2083,5 +2097,97 @@ func TestAcquireLiveSlot_UncappedAlwaysGrants(t *testing.T) {
 		if _, ok := c.acquireLiveSlot(); !ok {
 			t.Fatalf("acquireLiveSlot() #%d refused with the cap disabled", i+1)
 		}
+	}
+}
+
+// liveWriteErrorResponseWriter injects a transport write error after the real
+// WebSocket upgrade. It leaves the handshake and reader on the real socket.
+type liveWriteErrorResponseWriter struct {
+	http.ResponseWriter
+	err    error
+	writes chan<- struct{}
+}
+
+func (w liveWriteErrorResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &liveWriteErrorConn{Conn: conn, err: w.err, writes: w.writes}, rw, nil
+}
+
+type liveWriteErrorConn struct {
+	net.Conn
+	err    error
+	writes chan<- struct{}
+}
+
+func (c *liveWriteErrorConn) Write(p []byte) (int, error) {
+	// This small event fits in a single final text frame. HTTP handshake
+	// bytes and WebSocket control frames continue to the real connection.
+	if len(p) > 0 && p[0] == 0x80|websocket.TextMessage {
+		select {
+		case c.writes <- struct{}{}:
+		default:
+		}
+		_ = c.Conn.Close()
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
+}
+
+func TestRunLiveHandler_ClassifiesTransportWriteErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog bool
+	}{
+		{name: "closed socket", err: net.ErrClosed},
+		{name: "wrapped closed socket", err: &net.OpError{Op: "write", Net: "tcp", Err: fmt.Errorf("transport: %w", net.ErrClosed)}},
+		{name: "close already sent", err: websocket.ErrCloseSent},
+		{name: "other transport failure", err: errors.New("test transport failure"), wantLog: true},
+		{name: "write timeout", err: &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, wantLog: true},
+		{name: "connection reset", err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}, wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs synchronizedBuffer
+			originalOutput := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(originalOutput) })
+			liveSession := newRecordingLiveSession()
+			injected := make(chan struct{}, 1)
+			event := makeEvent("invocation-1", testLiveAppName, "tick")
+			continued := make(chan struct{}, 1)
+			wsURL, handlerDone := startRunLiveServer(t, RuntimeAPIControllerConfig{}, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return liveSession, func(yield func(*session.Event, error) bool) {
+					if yield(event, nil) {
+						continued <- struct{}{}
+					}
+				}, nil
+			}, func(w http.ResponseWriter) http.ResponseWriter {
+				return liveWriteErrorResponseWriter{ResponseWriter: w, err: tc.err, writes: injected}
+			})
+			_ = dialLive(t, wsURL)
+			waitForHandlerExit(t, handlerDone)
+			select {
+			case <-injected:
+			default:
+				t.Fatal("transport write was not exercised")
+			}
+			select {
+			case <-continued:
+				t.Fatal("handler continued consuming after transport failure")
+			default:
+			}
+			select {
+			case <-liveSession.closed:
+			default:
+				t.Fatal("live session was not closed")
+			}
+			gotLog := strings.Contains(logs.String(), "WebSocket write error for app "+testLiveAppName)
+			if gotLog != tc.wantLog {
+				t.Errorf("write-error log present = %t, want %t", gotLog, tc.wantLog)
+			}
+		})
 	}
 }
