@@ -242,7 +242,9 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 	if err != nil {
 		return nil, err
 	}
-	resp, err := typeutil.ConvertToWithJSONSchema[TResults, map[string]any](output, f.outputSchema)
+	// Numbers a float64 cannot hold exactly, such as integers beyond 2^53,
+	// stay json.Number instead of being rounded.
+	resp, err := typeutil.ConvertToMapPreservingLargeIntegers(output, f.outputSchema)
 	if err == nil { // all good
 		return resp, nil
 	}
