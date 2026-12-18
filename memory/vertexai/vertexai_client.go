@@ -105,6 +105,9 @@ func (v *vertexAIClient) addSession(ctx context.Context, s session.Session, star
 
 // searchMemory uses provided query to find the relevant memories for the given user
 func (v *vertexAIClient) searchMemory(ctx context.Context, req *memory.SearchRequest) (*memory.SearchResponse, error) {
+	if req == nil {
+		return nil, fmt.Errorf("search request is nil")
+	}
 	r, err := v.client.RetrieveMemories(ctx,
 		&aiplatformpb.RetrieveMemoriesRequest{
 			RetrievalParams: &aiplatformpb.RetrieveMemoriesRequest_SimilaritySearchParams_{
@@ -123,8 +126,14 @@ func (v *vertexAIClient) searchMemory(ctx context.Context, req *memory.SearchReq
 	res := &memory.SearchResponse{
 		Memories: []memory.Entry{},
 	}
+	if r == nil {
+		return res, nil
+	}
 
 	for _, m := range r.RetrievedMemories {
+		if m == nil || m.Memory == nil {
+			continue
+		}
 		entry := memory.Entry{
 			Content: genai.NewContentFromText(m.Memory.Fact, genai.RoleUser),
 			Author:  genai.RoleUser,

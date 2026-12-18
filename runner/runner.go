@@ -316,7 +316,11 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 	// entry point, and they are copies of each other.
 	defer func() {
 		if rec := recover(); rec != nil {
-			err = fmt.Errorf("%w: post-invocation: compaction panicked: %v", compaction.ErrCompaction, rec)
+			// Panic values may contain user or model data, so never embed
+			// them in the caller error. Only summarizer panics can record
+			// their value and stack on the compaction span, subject to
+			// span content capture.
+			err = fmt.Errorf("%w: post-invocation: compaction panicked", compaction.ErrCompaction)
 		}
 	}()
 	// Tail retention may already have compacted this turn from inside the
@@ -1184,7 +1188,13 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 	ownedByIterator := false
 	defer func() {
 		if !ownedByIterator {
-			telemetry.RecordError(span, err)
+			// RunLive only exits here without ownedByIterator on a non-nil
+			// error return or an unrecovered panic during setup.
+			spanErr := err
+			if spanErr == nil {
+				spanErr = telemetry.ErrWorkflowPanicked
+			}
+			span.RecordError(spanErr)
 			span.End()
 		}
 	}()
@@ -1261,17 +1271,17 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 			return nil, nil, err
 		}
 		if earlyExitEvent != nil {
-			earlyExitIter := func(yield func(*session.Event, error) bool) {
+			earlyExitIter := telemetry.WrapInvocationIter(span, func(yield func(*session.Event, error) bool) {
 				defer span.End()
 				defer func() {
 					// The reply has been yielded, so a failing after_run is
 					// recorded on the span.
 					if aerr := r.pluginManager.RunAfterRunCallback(iCtx, nil); aerr != nil {
-						telemetry.RecordError(span, aerr)
+						span.RecordError(aerr)
 					}
 				}()
 				yield(earlyExitEvent, nil)
-			}
+			})
 			ownedByIterator = true
 			return &closedLiveSession{}, earlyExitIter, nil
 		}
@@ -1286,34 +1296,20 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 		return nil, nil, err
 	}
 
-	wrappedIter := func(yield func(*session.Event, error) bool) {
+	wrappedIter := telemetry.WrapInvocationIter(span, func(yield func(*session.Event, error) bool) {
 		// Close can precede iteration; keep the span open through the
 		// remaining events and AfterRunCallback.
 		var firstErr error
 		defer func() {
-			telemetry.RecordError(span, firstErr)
+			span.RecordError(firstErr)
 			span.End()
 		}()
-		agentErrorNotified := false
 		emit := yield
 		yield = func(ev *session.Event, err error) bool {
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
 			return emit(ev, err)
-		}
-		// Live runs bypass the agent run loop that fires on_agent_error on the
-		// non-live path, so the runner notifies (once) for an error the live
-		// agent itself yields, matching adk-python, whose run_live shares the
-		// agent error lifecycle. Errors raised by the runner (OnEventCallback,
-		// session appends) are not the agent's; they reach plugins only through
-		// on_run_error.
-		notifyAgentError := func(err error) {
-			if agentErrorNotified || r.pluginManager == nil || isCallerCancellation(iCtx, err) {
-				return
-			}
-			agentErrorNotified = true
-			recordCallbackError(iCtx, r.pluginManager.RunOnAgentErrorCallback(agent.NewCallbackContext(iCtx, nil), agentToRun, err))
 		}
 
 		if r.pluginManager != nil {
@@ -1466,7 +1462,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 				return
 			}
 		}
-	}
+	})
 
 	ownedByIterator = true
 	return &runnerLiveSession{

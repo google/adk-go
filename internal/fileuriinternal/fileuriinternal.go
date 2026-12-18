@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package fileuriinternal holds what server/fileuri shares with the A2A
-// packages that apply its policies, without exporting it from server/fileuri.
+// Package fileuriinternal holds what server/fileuri shares with the packages
+// that apply its policies (A2A, REST and Agent Engine), without exporting it
+// from server/fileuri.
 //
 // The init function in server/fileuri sets [AdmitDefault], so it is nil in a
 // program that does not import it. The init function in
@@ -110,7 +111,7 @@ func Filter(part *genai.Part, admit func(Request) bool, denied func(uri string))
 // class, never the URI.
 func ReportDenied(ctx context.Context, uri string) {
 	scheme := schemeClass(uri)
-	if Warn != nil {
+	if Warn != nil && ctx.Value(noWarnKey{}) == nil {
 		Warn(ctx, scheme)
 	}
 	trace.SpanFromContext(ctx).AddEvent(DeniedEvent, trace.WithAttributes(attribute.String("uri_scheme", scheme)))

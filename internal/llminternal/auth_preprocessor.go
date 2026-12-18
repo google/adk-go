@@ -78,7 +78,7 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		}
 		ev, err := f.handleFunctionCalls(ctx, tools, &model.LLMResponse{
 			Content: &genai.Content{Parts: parts, Role: genai.RoleModel},
-		}, nil, nil)
+		}, nil)
 		if err != nil {
 			yield(nil, err)
 			return
