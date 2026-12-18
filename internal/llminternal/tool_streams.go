@@ -46,6 +46,19 @@ func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
 	return &toolStreams{sendFn: send}
 }
 
+// start registers streamTool and launches its background stream goroutine.
+// Registration completes synchronously before start returns so an immediate
+// cancelAllFor call finds the stream even before its goroutine is scheduled.
+func (ts *toolStreams) start(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	cancelCtx, cancel := toolCtx.WithAgentCancel()
+	cancelToolCtx := &cancelledToolContext{
+		Context:   toolCtx,
+		cancelCtx: cancelCtx,
+	}
+	stream := ts.register(streamTool.Name(), cancel)
+	go ts.run(stream, cancelToolCtx, streamTool, args)
+}
+
 func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
 	stream := &toolStream{toolName: toolName, cancel: cancel}
 	ts.mu.Lock()

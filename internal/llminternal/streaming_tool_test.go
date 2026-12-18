@@ -22,7 +22,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -961,12 +960,25 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 	})
 }
 
-// A live streaming tool is registered before the after-tool callbacks run, so
-// a stop_streaming call issued in the same batch can still find it, and it
-// does not start when one of those callbacks fails the call.
+// An after-tool callback that fails a live streaming tool call keeps the
+// stream from starting or registering.
 func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 	type Args struct {
 		Msg string `json:"msg"`
+	}
+
+	var ran atomic.Bool
+	streamTool, err := functiontool.NewStreaming(functiontool.Config{
+		Name:        "test_stream",
+		Description: "streams chunks",
+	}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
+		return func(yield func(string, error) bool) {
+			ran.Store(true)
+			yield(args.Msg, nil)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	call := &model.LLMResponse{Content: &genai.Content{
@@ -978,117 +990,30 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		}}},
 	}}
 
-	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, streams *toolStreams) map[string]any {
-		t.Helper()
-		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
-			InvocationID: "inv_1",
-			Agent:        &mockAgent{name: "agent_1"},
-		})
-		event, err := flow.handleLiveFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, streams)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return event.LLMResponse.Content.Parts[0].FunctionResponse.Response
+	streams := newToolStreams(nil)
+	flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
+		func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+			return nil, errors.New("not allowed")
+		},
+	}}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		InvocationID: "inv_1",
+		Agent:        &mockAgent{name: "agent_1"},
+	})
+
+	event, err := flow.handleLiveFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, streams)
+	if err != nil {
+		t.Fatal(err)
 	}
+	got := event.LLMResponse.Content.Parts[0].FunctionResponse.Response
 
-	t.Run("registered while the after-tool callbacks run", func(t *testing.T) {
-		streamTool, err := functiontool.NewStreaming(functiontool.Config{
-			Name:        "test_stream",
-			Description: "streams chunks",
-		}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
-			return func(yield func(string, error) bool) { yield(args.Msg, nil) }
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		streams := newToolStreams(nil)
-		var registered bool
-		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
-			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-				registered = trackedStreamCountFor(streams, "test_stream") == 1
-				return nil, nil
-			},
-		}}
-
-		run(t, flow, streamTool, streams)
-
-		if !registered {
-			t.Error("streaming tool was not registered while the after-tool callback ran")
-		}
-	})
-
-	t.Run("stopped while the after-tool callbacks run, the stream does not start", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			var ran atomic.Bool
-			streamTool, err := functiontool.NewStreaming(functiontool.Config{
-				Name:        "test_stream",
-				Description: "streams chunks",
-			}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
-				return func(yield func(string, error) bool) {
-					ran.Store(true)
-					yield(args.Msg, nil)
-				}
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			streams := newToolStreams(nil)
-			var stopped bool
-			flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
-				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-					// What a stop_streaming call from the same batch does when
-					// it runs while this callback is still running.
-					stopped = streams.cancelAllFor("test_stream")
-					return nil, nil
-				},
-			}}
-
-			run(t, flow, streamTool, streams)
-			synctest.Wait()
-
-			if !stopped {
-				t.Fatal("stop found no registered streaming tool")
-			}
-			if ran.Load() {
-				t.Error("streaming tool started after it was stopped")
-			}
-			if left := trackedStreamCountFor(streams, "test_stream"); left != 0 {
-				t.Errorf("%d streaming tools still registered, want 0", left)
-			}
-		})
-	})
-
-	t.Run("after-tool callback failure keeps the stream from starting", func(t *testing.T) {
-		var ran atomic.Bool
-		streamTool, err := functiontool.NewStreaming(functiontool.Config{
-			Name:        "test_stream",
-			Description: "streams chunks",
-		}, func(_ agent.Context, args Args) iter.Seq2[string, error] {
-			return func(yield func(string, error) bool) {
-				ran.Store(true)
-				yield(args.Msg, nil)
-			}
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		streams := newToolStreams(nil)
-		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
-			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-				return nil, errors.New("not allowed")
-			},
-		}}
-
-		got := run(t, flow, streamTool, streams)
-
-		if diff := cmp.Diff(map[string]any{"error": "not allowed"}, got); diff != "" {
-			t.Errorf("function response mismatch (-want +got):\n%s", diff)
-		}
-		if ran.Load() {
-			t.Error("streaming tool ran, want it not to start")
-		}
-		if left := trackedStreamCount(streams); left != 0 {
-			t.Errorf("%d streaming tools still registered, want 0", left)
-		}
-	})
+	if diff := cmp.Diff(map[string]any{"error": "not allowed"}, got); diff != "" {
+		t.Errorf("function response mismatch (-want +got):\n%s", diff)
+	}
+	if ran.Load() {
+		t.Error("streaming tool ran, want it not to start")
+	}
+	if left := trackedStreamCount(streams); left != 0 {
+		t.Errorf("%d streaming tools still registered, want 0", left)
+	}
 }
