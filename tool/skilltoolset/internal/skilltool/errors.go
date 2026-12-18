@@ -23,12 +23,11 @@ import (
 
 const errTypeInvalidArguments = "INVALID_ARGUMENTS"
 
-// wrapSkillError annotates known skill sentinel errors with low-cardinality
-// error.type codes while preserving the original error message and unwrap chain.
-// Unlike adk-python (which wraps all fetch exceptions in REGISTRY_ERROR and
-// validates frontmatter eagerly), Go maps its skill.Err* sentinels and leaves
-// non-sentinel backend errors unwrapped so errortype.Attribute reports their
-// underlying type.
+// wrapSkillError annotates skill source errors with low-cardinality error.type
+// codes while preserving the original error message and unwrap chain. Known
+// skill.Err* sentinels map to their semantic codes; any other source failure
+// maps to REGISTRY_ERROR, matching adk-python. context.Canceled is still
+// ignored downstream by notCanceledError.
 func wrapSkillError(err error) error {
 	switch {
 	case errors.Is(err, skill.ErrSkillNotFound):
@@ -42,6 +41,6 @@ func wrapSkillError(err error) error {
 	case errors.Is(err, skill.ErrInvalidFrontmatter):
 		return errortype.With(err, "INVALID_FRONTMATTER")
 	default:
-		return err
+		return errortype.With(err, "REGISTRY_ERROR")
 	}
 }

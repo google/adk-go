@@ -150,8 +150,8 @@ func (s *Scope) ConfirmSkillLoad(name, description string) {
 	s.mu.Unlock()
 }
 
-// TrackSkillResourceLoad attaches skill-resource-load telemetry for skillName
-// and resourcePath to s.
+// TrackSkillResourceLoad attaches unconfirmed skill-resource-load telemetry for
+// skillName and resourcePath to s.
 func (s *Scope) TrackSkillResourceLoad(skillName, resourcePath string) {
 	if s == nil {
 		return
@@ -161,6 +161,21 @@ func (s *Scope) TrackSkillResourceLoad(skillName, resourcePath string) {
 		Kind:         SkillKindResourceLoad,
 		Name:         Unconfirmed(skillName),
 		ResourcePath: Unconfirmed(resourcePath),
+	}
+	s.mu.Unlock()
+}
+
+// ConfirmSkillResourceLoad confirms the tracked skill and resource path after
+// the resource is found in its source. It is a no-op unless s is tracking a
+// skill resource load.
+func (s *Scope) ConfirmSkillResourceLoad() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.skill.Kind == SkillKindResourceLoad {
+		s.skill.Name = Confirmed(s.skill.Name.raw)
+		s.skill.ResourcePath = Confirmed(s.skill.ResourcePath.raw)
 	}
 	s.mu.Unlock()
 }

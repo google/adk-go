@@ -37,6 +37,7 @@ func TestNilScope(t *testing.T) {
 	s.TrackSkillLoad("weather-report")
 	s.ConfirmSkillLoad("weather-report", "desc")
 	s.TrackSkillResourceLoad("weather-report", "references/units.md")
+	s.ConfirmSkillResourceLoad()
 
 	if diff := cmp.Diff(Skill{}, s.Skill(), cmp.AllowUnexported(MaybeHallucinated{})); diff != "" {
 		t.Errorf("Skill() mismatch (-want +got):\n%s", diff)
@@ -100,7 +101,15 @@ func TestSkillLoadTracking(t *testing.T) {
 }
 
 func TestSkillResourceLoadTracking(t *testing.T) {
+	opts := cmp.AllowUnexported(MaybeHallucinated{})
 	s := New()
+
+	// ConfirmSkillResourceLoad before TrackSkillResourceLoad is a no-op.
+	s.ConfirmSkillResourceLoad()
+	if diff := cmp.Diff(Skill{}, s.Skill(), opts); diff != "" {
+		t.Errorf("untracked ConfirmSkillResourceLoad mutated scope (-want +got):\n%s", diff)
+	}
+
 	s.TrackSkillResourceLoad("weather-report", "references/units.md")
 	// ConfirmSkillLoad does not mutate a SkillKindResourceLoad.
 	s.ConfirmSkillLoad("wrong", "wrong")
@@ -109,8 +118,22 @@ func TestSkillResourceLoadTracking(t *testing.T) {
 		Name:         Unconfirmed("weather-report"),
 		ResourcePath: Unconfirmed("references/units.md"),
 	}
-	if diff := cmp.Diff(want, s.Skill(), cmp.AllowUnexported(MaybeHallucinated{})); diff != "" {
+	if diff := cmp.Diff(want, s.Skill(), opts); diff != "" {
 		t.Errorf("after TrackSkillResourceLoad mismatch (-want +got):\n%s", diff)
+	}
+
+	s.ConfirmSkillResourceLoad()
+	want.Name = Confirmed("weather-report")
+	want.ResourcePath = Confirmed("references/units.md")
+	if diff := cmp.Diff(want, s.Skill(), opts); diff != "" {
+		t.Errorf("after ConfirmSkillResourceLoad mismatch (-want +got):\n%s", diff)
+	}
+
+	// ConfirmSkillResourceLoad does not mutate a SkillKindLoad.
+	s.TrackSkillLoad("alias")
+	s.ConfirmSkillResourceLoad()
+	if s.Skill().Name.Confirmed() {
+		t.Errorf("ConfirmSkillResourceLoad confirmed a SkillKindLoad")
 	}
 }
 
