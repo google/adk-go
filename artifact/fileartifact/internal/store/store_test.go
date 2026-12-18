@@ -1030,3 +1030,41 @@ func TestClaimVersionRetriesOnPruneRace(t *testing.T) {
 		t.Errorf("ctx.Err() calls = %d, want > 4 (proving claimVersion retried)", calls)
 	}
 }
+
+func TestSaveReturnsPermissionErrorWithoutRetrying(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not block directory creation on Windows or as root")
+	}
+	root := t.TempDir()
+	st, err := New(root)
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	scopeDir := filepath.Join(root, filepath.FromSlash(loc.ScopePath))
+	if err := os.MkdirAll(scopeDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(scopeDir) failed: %v", err)
+	}
+	if err := os.Chmod(scopeDir, 0o500); err != nil {
+		t.Fatalf("Chmod(0500) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(scopeDir, 0o700) })
+
+	calls := 0
+	ctx := hookContext{Context: t.Context(), calls: &calls}
+	_, err = st.Save(ctx, loc, []byte("x"), Metadata{FileName: "file.txt"})
+	if !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("Save(read-only scope) err = %v, want fs.ErrPermission", err)
+	}
+	if _, ok := errors.AsType[*fs.PathError](err); ok {
+		t.Errorf("Save(read-only scope) leaked *fs.PathError: %v", err)
+	}
+	// Call 1: Save leading ctx.Err(); call 2: mkdirAll leading ctx.Err().
+	// More calls would mean claimVersion retried instead of failing immediately.
+	if calls != 2 {
+		t.Errorf("Save(read-only scope) ctx.Err() calls = %d, want 2 (no retries)", calls)
+	}
+}

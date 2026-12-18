@@ -109,7 +109,7 @@ func (t fsTree) mkdirAll(ctx context.Context, rel string) (*os.Root, error) {
 			closeRoot(root)
 			return nil, wrapError("create directory", err)
 		}
-		if info, statErr := root.Lstat(nativeRel); statErr == nil && !info.IsDir() {
+		if info, statErr := root.Lstat(nativeRel); !errors.Is(statErr, fs.ErrNotExist) && (statErr != nil || !info.IsDir()) {
 			closeRoot(root)
 			return nil, wrapError("create directory", err)
 		}
