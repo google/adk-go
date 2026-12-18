@@ -938,7 +938,7 @@ func (f *Flow) executeFunctionCall(
 				}
 			}
 		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, streams)
+			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, args, streams)
 		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 			err := newToolNotFoundError(fnCall.Name, toolNames)
 			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -1104,7 +1104,7 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
-func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, streams *toolStreams) (map[string]any, error) {
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any, streams *toolStreams) (map[string]any, error) {
 	// A streaming tool goes through the same callback pipeline as a plain
 	// function tool, in live mode and outside it, as it does in adk-python.
 	// A callback that answers the call or fails it keeps the stream from starting.
@@ -1132,14 +1132,13 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	// Registering before the after-tool callbacks run keeps a stop_streaming
 	// call from the same batch able to find this call, as it was before the
 	// callbacks ran here.
-	streams.register(streamTool.Name(), callID, cancel)
+	stream := streams.register(streamTool.Name(), cancel)
 	// The after-tool callbacks see the pending-result placeholder the model
 	// gets, and one that fails the call stops the stream before it starts.
 	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
 	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
 	if cbErr != nil {
-		streams.unregister(streamTool.Name(), callID)
-		cancel()
+		streams.finish(stream)
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 		return map[string]any{"error": errText}, cbErr
 	}
@@ -1147,10 +1146,10 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	// callbacks do. It finds this tool registered, cancels it and reports
 	// success, so the stream must not start once they return.
 	if cancelCtx.Err() != nil {
-		streams.unregister(streamTool.Name(), callID)
+		streams.finish(stream)
 		return response, nil
 	}
-	go streams.run(cancelToolCtx, streamTool, callID, streamArgs, cancel)
+	go streams.run(stream, cancelToolCtx, streamTool, streamArgs)
 	return response, nil
 }
 
