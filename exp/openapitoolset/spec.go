@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
+	"go.yaml.in/yaml/v4"
 )
 
 // parsedOperation is one operation of a spec, ready to become a tool:
@@ -59,6 +60,9 @@ var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "opt
 // no server; a document with no version, such as one that is not a spec at
 // all, would give a toolset with no tools.
 func loadSpec(data []byte) (*openapi3.T, error) {
+	if err := checkYAMLAliases(data); err != nil {
+		return nil, err
+	}
 	loader := openapi3.NewLoader()
 	loader.IncludeOrigin = true
 	loader.IsExternalRefsAllowed = false
@@ -70,6 +74,92 @@ func loadSpec(data []byte) (*openapi3.T, error) {
 		return nil, fmt.Errorf("%w: openapi version %q", errUnsupportedVersion, doc.OpenAPI)
 	}
 	return doc, nil
+}
+
+// maxAliasNodes caps how many nodes the YAML aliases in a spec may add when
+// they are expanded. The YAML decoder kin-openapi uses builds a separate copy
+// of the anchored node for every alias it meets, so a spec of under a
+// kilobyte whose anchors each alias the one before nine times expands to
+// hundreds of millions of nodes and exhausts memory inside the loader, before
+// [maxExpandedNodes] is checked. The decoder's own alias limit is a ratio of
+// aliases to nodes, which that shape stays far below. Real specs that use
+// anchors add a few hundred nodes at most.
+const maxAliasNodes = 100_000
+
+var errTooManyAliasNodes = fmt.Errorf("its YAML aliases expand to more than %d nodes", maxAliasNodes)
+
+// checkYAMLAliases returns errTooManyAliasNodes when expanding the aliases in
+// data would add more than maxAliasNodes nodes. It parses data into a node
+// tree, where an alias stays a pointer to its anchor, and computes each
+// anchor's expanded size once. JSON has no aliases, so a JSON document is not
+// parsed twice; data that does not parse is left for the loader to report.
+func checkYAMLAliases(data []byte) error {
+	if json.Valid(data) {
+		return nil
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil
+	}
+	c := aliasCounter{sizes: map[*yaml.Node]int{}, open: map[*yaml.Node]bool{}}
+	if !c.walk(&root) {
+		return errTooManyAliasNodes
+	}
+	return nil
+}
+
+// aliasCounter adds up the nodes a YAML tree's aliases expand to.
+type aliasCounter struct {
+	// added is the number of nodes the aliases met so far add.
+	added int
+	// sizes holds the expanded size of each node already measured, capped at
+	// maxAliasNodes+1.
+	sizes map[*yaml.Node]int
+	// open holds the nodes being measured, so that an anchor whose value
+	// aliases itself, which the decoder rejects, does not recurse forever.
+	open map[*yaml.Node]bool
+}
+
+// walk visits the nodes of the tree at n as written, adding the expanded size
+// of each alias's anchor. It reports false once the aliases add more than
+// maxAliasNodes nodes.
+func (c *aliasCounter) walk(n *yaml.Node) bool {
+	if n.Kind == yaml.AliasNode {
+		c.added += c.size(n.Alias)
+		return c.added <= maxAliasNodes
+	}
+	for _, child := range n.Content {
+		if !c.walk(child) {
+			return false
+		}
+	}
+	return true
+}
+
+// size returns how many nodes n expands to with its aliases followed, capped
+// at maxAliasNodes+1 so that the count cannot overflow.
+func (c *aliasCounter) size(n *yaml.Node) int {
+	if n == nil || c.open[n] {
+		return 1
+	}
+	if s, ok := c.sizes[n]; ok {
+		return s
+	}
+	c.open[n] = true
+	defer delete(c.open, n)
+	s := 1
+	if n.Kind == yaml.AliasNode {
+		s = c.size(n.Alias)
+	} else {
+		for _, child := range n.Content {
+			if s += c.size(child); s > maxAliasNodes {
+				s = maxAliasNodes + 1
+				break
+			}
+		}
+	}
+	c.sizes[n] = s
+	return s
 }
 
 // errUnsupportedVersion is the error for a document whose "openapi" version

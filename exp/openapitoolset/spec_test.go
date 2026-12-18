@@ -15,6 +15,7 @@
 package openapitoolset
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -736,6 +737,94 @@ func TestNewAcceptsSharedRefsUnderCap(t *testing.T) {
 	}
 	if _, ok := ts.Tool("x"); !ok {
 		t.Error("tool x missing")
+	}
+}
+
+// aliasFanOutSpec returns a YAML spec whose schema at each of depth levels
+// has nine properties aliasing the level below, so expanding its aliases
+// produces about 9^depth schemas. No operation uses them.
+func aliasFanOutSpec(depth int) string {
+	var b strings.Builder
+	b.WriteString("openapi: 3.0.0\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  schemas:\n    l0: &a0 {type: string}\n")
+	for i := 1; i <= depth; i++ {
+		fmt.Fprintf(&b, "    l%d: &a%d {type: object, properties: {", i, i)
+		for j := 1; j <= 9; j++ {
+			if j > 1 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "p%d: *a%d", j, i-1)
+		}
+		b.WriteString("}}\n")
+	}
+	return b.String()
+}
+
+func TestNewRejectsYAMLAliasExpansion(t *testing.T) {
+	// Unchecked, five levels (716 bytes) decode into about 59,000 schemas and
+	// 176 MB, and every further level multiplies that by nine.
+	start := time.Now()
+	_, err := New(Config{Spec: []byte(aliasFanOutSpec(5)), HTTPClient: testClient})
+	if !errors.Is(err, errTooManyAliasNodes) {
+		t.Fatalf("New error = %v, want errTooManyAliasNodes", err)
+	}
+	if d := time.Since(start); d > 100*time.Millisecond {
+		t.Errorf("New took %v, want it to refuse before decoding", d)
+	}
+}
+
+func TestNewAcceptsYAMLAnchors(t *testing.T) {
+	// Anchors used as specs use them: a parameter shared by two operations,
+	// and a schema merged into another with a merge key.
+	const spec = `
+openapi: 3.0.0
+info: {title: t, version: "1"}
+servers: [{url: "http://example.com"}]
+paths:
+  /pets:
+    get:
+      operationId: list_pets
+      parameters:
+        - &limit {name: limit, in: query, schema: {type: integer}}
+      responses: {"200": {description: ok}}
+  /toys:
+    get:
+      operationId: list_toys
+      parameters: [*limit]
+      responses: {"200": {description: ok}}
+  /pet:
+    post:
+      operationId: add_pet
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pet:
+                  <<: &named {type: object, properties: {name: {type: string}}}
+                  required: [name]
+      responses: {"200": {description: ok}}
+`
+	ts, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	for name, want := range map[string]string{
+		"list_pets": `"limit"`,
+		"list_toys": `"limit"`,
+		"add_pet":   `"name":{"type":"string"}`,
+	} {
+		tl, ok := ts.Tool(name)
+		if !ok {
+			t.Fatalf("tool %s missing", name)
+		}
+		b, err := json.Marshal(tl.Declaration().ParametersJsonSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), want) {
+			t.Errorf("%s parameters = %s, want them to contain %s", name, b, want)
+		}
 	}
 }
 

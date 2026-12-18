@@ -65,9 +65,10 @@
 //     reads any document as OpenAPI 3, which drops a Swagger spec's parameter
 //     types, host and body parameters.
 //   - Inlining the references of one argument's schema may produce at most a
-//     fixed number of schema nodes, so a small spec whose schemas each refer
-//     to the next several times cannot exhaust memory; a spec over the cap is
-//     an error. adk-python has no such cap.
+//     fixed number of schema nodes, and expanding a YAML spec's aliases may
+//     add at most a fixed number of nodes, so a small spec whose schemas each
+//     refer to or alias the next several times cannot exhaust memory; a spec
+//     over either cap is an error. adk-python has neither cap.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
 //   - A cookie parameter whose value has a '"', ';', '\', control or

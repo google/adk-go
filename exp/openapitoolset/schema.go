@@ -113,8 +113,9 @@ var errFalseSchema = errors.New("uses an unsatisfiable false schema")
 // may produce. A schema reached through several references is
 // copied once for each, so a few kilobytes of schemas that each refer to the
 // next twice expand to 2^depth copies: 18 levels allocate gigabytes. Real
-// specs stay far below the cap, and a spec from an untrusted source cannot
-// exhaust memory. adk-python has no such cap.
+// specs stay far below the cap. Together with [maxAliasNodes], which bounds
+// the copies YAML aliases make while the spec is loaded, it keeps a small
+// spec from exhausting memory. adk-python has no such cap.
 const maxExpandedNodes = 10_000
 
 var errSpecTooLarge = fmt.Errorf("inlining its references produces more than %d nodes", maxExpandedNodes)
