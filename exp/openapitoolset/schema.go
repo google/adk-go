@@ -162,9 +162,12 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 	defer delete(c.stack, v)
 
 	// The schema's own keywords come from kin-openapi's encoding; its
-	// sub-schemas are then replaced by their converted form, since the
-	// encoding writes a resolved reference back as a $ref.
-	b, err := json.Marshal(v)
+	// sub-schemas are then added in their converted form, since the encoding
+	// writes a resolved reference back as a $ref. They are cleared from the
+	// copy that is encoded: encoding a schema encodes its whole subtree, so
+	// each level of a deeply nested schema would encode everything below it
+	// again, and 1,000 nested items would take seconds and gigabytes.
+	b, err := json.Marshal(ownKeywords(v))
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +185,7 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 		"unevaluatedProperties": v.UnevaluatedProperties.Schema,
 	}
 	for k, sub := range single {
-		if _, ok := m[k]; !ok || sub == nil {
+		if sub == nil {
 			continue
 		}
 		if m[k], err = c.convert(sub); err != nil {
@@ -193,7 +196,7 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 		"allOf": v.AllOf, "anyOf": v.AnyOf, "oneOf": v.OneOf, "prefixItems": v.PrefixItems,
 	}
 	for k, subs := range lists {
-		if _, ok := m[k]; !ok {
+		if len(subs) == 0 {
 			continue
 		}
 		out := make([]any, len(subs))
@@ -209,7 +212,7 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 		"dependentSchemas": v.DependentSchemas, "$defs": v.Defs,
 	}
 	for k, subs := range maps {
-		if _, ok := m[k]; !ok {
+		if len(subs) == 0 {
 			continue
 		}
 		out := make(map[string]any, len(subs))
@@ -221,6 +224,23 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 		m[k] = out
 	}
 	return m, nil
+}
+
+// ownKeywords returns a copy of s without the sub-schemas convert adds
+// itself. A BoolSchema keeps its boolean, which kin-openapi encodes in place
+// of its schema, so a keyword set both ways comes out as convert writes it.
+// The keywords left are those kin-openapi encodes only when set, so a
+// sub-schema is converted exactly when the full encoding would have had it.
+func ownKeywords(s *openapi3.Schema) *openapi3.Schema {
+	own := *s
+	own.Not, own.Items, own.Contains, own.PropertyNames = nil, nil, nil, nil
+	own.If, own.Then, own.Else, own.ContentSchema = nil, nil, nil, nil
+	own.AdditionalProperties.Schema = nil
+	own.UnevaluatedItems.Schema = nil
+	own.UnevaluatedProperties.Schema = nil
+	own.AllOf, own.AnyOf, own.OneOf, own.PrefixItems = nil, nil, nil, nil
+	own.Properties, own.PatternProperties, own.DependentSchemas, own.Defs = nil, nil, nil, nil
+	return &own
 }
 
 // validSchemaTypes are the JSON Schema types OpenAPI 3.0 and 3.1 allow.

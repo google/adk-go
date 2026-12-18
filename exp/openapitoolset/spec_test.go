@@ -828,6 +828,39 @@ paths:
 	}
 }
 
+func TestNewDeeplyNestedSchemaIsLinear(t *testing.T) {
+	// 1,000 nested items, 25 KB of JSON: when each level encoded the whole
+	// subtree below it, New took 15 s and allocated 7.6 GB.
+	const depth = 1000
+	schema := `{"type": "string"}`
+	for range depth {
+		schema = `{"type": "array", "items": ` + schema + `}`
+	}
+	spec := `{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"post": {"operationId": "x",
+    "requestBody": {"content": {"application/json": {"schema":
+      {"type": "object", "properties": {"v": ` + schema + `}}}}},
+    "responses": {"200": {"description": "ok"}}}}}}`
+	start := time.Now()
+	ts, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("New took %v, want well under 3s", d)
+	}
+	tl, _ := ts.Tool("x")
+	v, _ := tl.Declaration().ParametersJsonSchema.(map[string]any)["properties"].(map[string]any)["v"].(map[string]any)
+	levels := 0
+	for v["type"] == "array" {
+		v, _ = v["items"].(map[string]any)
+		levels++
+	}
+	if levels != depth || v["type"] != "string" {
+		t.Errorf("declaration has %d array levels over %v, want %d over a string", levels, v["type"], depth)
+	}
+}
+
 func TestNewKeepsOperationRefs(t *testing.T) {
 	// A response schema reused twice per level would expand to 2^30 copies
 	// if inlined; Operation leaves the references in place, so New is fast.
