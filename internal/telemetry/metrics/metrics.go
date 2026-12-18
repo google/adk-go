@@ -46,6 +46,7 @@ var (
 	// Leading 0 isolates exact zeros in OTel's upper-inclusive buckets.
 	experimentalInputTokenBuckets  = []float64{0, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576}
 	experimentalOutputTokenBuckets = []float64{0, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072}
+	experimentalCallCountBuckets   = []float64{0, 1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 64, 128, 256, 512}
 )
 
 type tokenHistograms struct {
@@ -114,22 +115,25 @@ func inst() *instruments {
 }
 
 type instruments struct {
-	inferenceDuration          metric.Float64Histogram
-	inferenceInputTokens       metric.Int64Histogram
-	inferenceOutputTokens      metric.Int64Histogram
-	usageInputTokens           metric.Int64Counter
-	usageOutputTokens          metric.Int64Counter
-	usageCacheReadInputTokens  metric.Int64Counter
-	usageCacheWriteInputTokens metric.Int64Counter
-	usageReasoningOutputTokens metric.Int64Counter
-	timeToFirstChunk           metric.Float64Histogram
-	timePerOutputChunk         metric.Float64Histogram
-	executeToolDuration        metric.Float64Histogram
-	invokeAgentDuration        metric.Float64Histogram
-	invokeWorkflowDuration     metric.Float64Histogram
-	invokeAgentInferenceCalls  metric.Int64Histogram
-	invokeAgentToolCalls       metric.Int64Histogram
-	invokeAgentTokens          tokenHistograms
+	inferenceDuration            metric.Float64Histogram
+	inferenceInputTokens         metric.Int64Histogram
+	inferenceOutputTokens        metric.Int64Histogram
+	usageInputTokens             metric.Int64Counter
+	usageOutputTokens            metric.Int64Counter
+	usageCacheReadInputTokens    metric.Int64Counter
+	usageCacheWriteInputTokens   metric.Int64Counter
+	usageReasoningOutputTokens   metric.Int64Counter
+	timeToFirstChunk             metric.Float64Histogram
+	timePerOutputChunk           metric.Float64Histogram
+	executeToolDuration          metric.Float64Histogram
+	invokeAgentDuration          metric.Float64Histogram
+	invokeWorkflowDuration       metric.Float64Histogram
+	invokeAgentInferenceCalls    metric.Int64Histogram
+	invokeAgentToolCalls         metric.Int64Histogram
+	invokeAgentTokens            tokenHistograms
+	invokeWorkflowTokens         tokenHistograms
+	invokeWorkflowInferenceCalls metric.Int64Histogram
+	invokeWorkflowToolCalls      metric.Int64Histogram
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
@@ -191,7 +195,16 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("{tool_call}"),
 			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
 			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
-		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeAgentTokens:    newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeWorkflowTokens: newTokenHistograms(m, "adk.experimental.invoke_workflow", "one workflow invocation, across every agent that ran in it"),
+		invokeWorkflowInferenceCalls: created(m.Int64Histogram("adk.experimental.invoke_workflow.inference_calls",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of inference (model) calls over one workflow invocation, across every agent that ran in it."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		invokeWorkflowToolCalls: created(m.Int64Histogram("adk.experimental.invoke_workflow.tool_calls",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of tool calls over one workflow invocation, across every agent that ran in it. Includes the `transfer_to_agent` calls that route between them."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
 	}
 }
 

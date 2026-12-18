@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -44,9 +45,11 @@ func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) 
 		ctx, span := StartTrace(ctx, "invocation")
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
 	}
-	// Unlike ADK Python, nested invocations add no span, preserving the
-	// existing Go convention of omitting implementation details.
-	if ctx.Value(workflowScopeKey{}) != nil {
+	// Unlike ADK Python, a nested runner adds no wrapper invoke_workflow span
+	// or scope, preserving Go's convention of omitting nested-runner wrapper
+	// spans (a WorkflowAgent inside it still opens its own nested scope;
+	// otherwise activity rolls straight into the enclosing workflow).
+	if workflowscope.FromContext(ctx) != nil {
 		return ctx, &InvocationSpan{timed: timedSpan{span: noop.Span{}}}
 	}
 	ctx, span := startInvokeWorkflowSpan(ctx, root.Name(), sessionID)
