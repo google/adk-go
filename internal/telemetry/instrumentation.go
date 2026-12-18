@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -38,7 +39,7 @@ func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) 
 	// A nested runner must not update or claim its caller's invocation span,
 	// nor attribute its calls to an enclosing agent.
 	ctx = context.WithValue(ctx, invocationScopeKey{}, nil)
-	ctx = context.WithValue(ctx, agentScopeKey{}, nil)
+	ctx = metrics.ClearAgentScope(ctx)
 	if useLegacySchema() {
 		ctx, span := StartTrace(ctx, "invocation")
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
@@ -161,11 +162,15 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 		}
 		logRequest(ctx, params.Request, params.Backend)
 		c := &generateContentCall[T]{
-			params:        params,
-			response:      response,
-			span:          span,
-			details:       newOperationDetails(ctx, span),
-			metrics:       newClientInference(params, start),
+			params:   params,
+			response: response,
+			span:     span,
+			details:  newOperationDetails(ctx, span),
+			metrics: metrics.NewInference(metrics.InferenceParams{
+				Provider:  params.Provider,
+				ModelName: params.ModelName,
+				Stream:    params.Stream,
+			}, start),
 			fallbackStart: fallbackStart,
 			result:        generateContentResult{RequestModel: params.ModelName},
 		}
@@ -181,8 +186,8 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 				c.reportError(errInferencePanicked)
 			}
 			c.end(ctx)
-			c.metrics.record(ctx, c.duration)
-			countInferenceCall(ctx)
+			c.metrics.Record(ctx, c.duration)
+			metrics.CountInferenceCall(ctx)
 		}()
 		c.relay(ctx, call, yield)
 		completed = true
@@ -196,7 +201,7 @@ type generateContentCall[T any] struct {
 	response func(T) (*model.LLMResponse, string)
 	span     trace.Span
 	details  operationDetails
-	metrics  *clientInference
+	metrics  *metrics.Inference
 	// fallbackStart times the call when the span's times cannot be read.
 	fallbackStart time.Time
 	result        generateContentResult
@@ -230,9 +235,7 @@ func (c *generateContentCall[T]) reportError(err error) {
 		return
 	}
 	c.result.Error = err
-	if c.metrics.err == nil {
-		c.metrics.err = err
-	}
+	c.metrics.RecordError(err)
 }
 
 // relay passes the model's responses to yield and ends the span when the call
@@ -248,7 +251,7 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 	legacy := useLegacySchema()
 	for v, err := range call(ctx) {
 		resp, eventID := c.response(v)
-		c.metrics.observe(ctx, resp, err, !c.ended)
+		c.metrics.Observe(ctx, resp, err, !c.ended)
 		if err != nil {
 			c.reportError(err)
 		}
