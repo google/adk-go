@@ -108,7 +108,9 @@ type Toolset struct {
 // schema types that JSON Schema does not have, such as
 // "Any", are dropped.
 //
-// The tools send their requests to the first server URL in the spec.
+// The tools send their requests to the first server URL at the root of the
+// spec; servers a path or an operation declares are ignored. See the package
+// documentation for how to call such an operation on its own server.
 func New(cfg Config) (*Toolset, error) {
 	if err := checkHTTPClient("Config", cfg.HTTPClient); err != nil {
 		return nil, err

@@ -94,6 +94,12 @@
 //     adk-python applies it in a wrapper around the toolset, which ADK Go
 //     does not have.
 //   - adk-python logs each tool it makes; this package logs nothing.
+//   - Every tool is sent to the first server at the root of the spec. The
+//     servers a path item or an operation declares are ignored, where
+//     adk-python sends the operation to the nearest of them, resolved against
+//     the enclosing one. To call such an operation on its own server, make
+//     its tool with [NewRESTAPITool] and that server as [Endpoint.BaseURL],
+//     or split the spec so that each part has its server at the root.
 //   - There is no allow_private_network_access, and requests are not checked
 //     against private, loopback or metadata targets. Restrict egress in
 //     [Config.HTTPClient] instead.
