@@ -285,6 +285,7 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 		map[string]any{"audioMetadata": map[string]any{"endOffset": "1s"}, "thoughtSignature": "audio"},
 		map[string]any{"documentMetadata": map[string]any{"startPage": 1}, "thoughtSignature": "document"},
 		map[string]any{"spreadsheetMetadata": map[string]any{"visibleCells": "A1:B2"}, "thoughtSignature": "spreadsheet"},
+		map[string]any{"imageMetadata": map[string]any{"referenceType": "MASK"}, "thoughtSignature": "image"},
 	}
 	body := map[string]any{
 		"contents": []any{map[string]any{"role": "model", "parts": parts}},
@@ -1370,7 +1371,10 @@ func TestGeminiModel_Capabilities(t *testing.T) {
 		{name: "gemini_2_0_on_vertex", modelName: "gemini-2.0-flash", config: vertexCfg, want: true},
 		{name: "gemini_2_5_on_vertex", modelName: "gemini-2.5-flash", config: vertexCfg, want: true},
 		{name: "gemini_1_5_on_vertex", modelName: "gemini-1.5-pro", config: vertexCfg, want: false},
-		{name: "gemini_non_numeric_on_vertex", modelName: "gemini-early-exp", config: vertexCfg, want: false},
+		{name: "gemini_unnumbered_on_vertex", modelName: "gemini-early-exp", config: vertexCfg, want: true},
+		{name: "gemini_latest_alias_on_vertex", modelName: "gemini-flash-latest", config: vertexCfg, want: true},
+		{name: "gemini_unnumbered_pre_3_on_vertex", modelName: "gemini-pro", config: vertexCfg, want: false},
+		{name: "gemini_latest_alias_on_gemini_api", modelName: "gemini-flash-latest", config: geminiAPICfg, want: false},
 		{name: "gemma_on_vertex", modelName: "gemma-3-27b-it", config: vertexCfg, want: true},
 		{name: "tuned_endpoint_on_vertex", modelName: "projects/p/locations/us-central1/endpoints/12345", config: vertexCfg, want: true},
 		{name: "gemini_2_5_on_gemini_api", modelName: "gemini-2.5-flash", config: geminiAPICfg, want: false},
