@@ -41,15 +41,31 @@ type requester interface {
 }
 
 // APIError is returned when the registry API responds with a non-2xx status.
+//
+// Its message holds only the status code and, when [net/http.StatusText]
+// knows it, the status text, for example
+// "agentregistry: API request failed with status 403 Forbidden". Use
+// [errors.AsType] to read StatusCode and Body.
+//
+// Unlike adk-python, whose registry client formats the response body into its
+// error message, Error leaves Body out, so the content of a response is never
+// echoed into logs or traces that print the error.
 type APIError struct {
 	// StatusCode is the HTTP status code of the response.
 	StatusCode int
-	// Body is the raw response body, useful for diagnosing the failure.
+	// Body is the raw response body, unscrubbed and unbounded. It is content
+	// the service returned for the caller's request: treat it as customer
+	// data, and keep it out of logs.
 	Body string
 }
 
+// Error reports the status code and its text, never Body.
 func (e *APIError) Error() string {
-	return fmt.Sprintf("agentregistry: API request failed with status %d: %s", e.StatusCode, e.Body)
+	msg := fmt.Sprintf("agentregistry: API request failed with status %d", e.StatusCode)
+	if text := http.StatusText(e.StatusCode); text != "" {
+		msg += " " + text
+	}
+	return msg
 }
 
 // restRequester is the default requester: it issues authenticated GETs to the

@@ -57,7 +57,9 @@
 // # Errors
 //
 // A non-2xx response from the registry is returned as an [*APIError] carrying
-// the status code and body; test for it with [errors.AsType].
+// the status code and body; test for it with [errors.AsType]. Its message
+// holds the status code and text, never the body. The body is raw response
+// content: treat it as customer data.
 //
 // Runnable programs are in examples/agentregistry in the adk-go repository.
 package agentregistry
