@@ -17,6 +17,7 @@ package session_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/platform"
@@ -888,4 +890,67 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
+	ctx := t.Context()
+	s := session.InMemoryService()
+
+	inputState := map[string]any{
+		"temp:scratch": "secret",
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+	}
+
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+		State:     inputState,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	// Mutating the caller's map after Create must not affect stored state.
+	inputState["topic"] = "mutated"
+	inputState["injected"] = "bad"
+
+	wantState := map[string]any{
+		"app:theme":   "dark",
+		"user:locale": "en",
+		"topic":       "go",
+	}
+	checkState := func(t *testing.T, label string, st session.ReadonlyState) {
+		t.Helper()
+		gotState := maps.Collect(st.All())
+		if diff := cmp.Diff(wantState, gotState); diff != "" {
+			t.Errorf("%s: State() mismatch (-want +got):\n%s", label, diff)
+		}
+	}
+
+	checkState(t, "Create", created.Session.State())
+
+	got, err := s.Get(ctx, &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	checkState(t, "Get", got.Session.State())
+
+	listed, err := s.List(ctx, &session.ListRequest{
+		AppName: "app",
+		UserID:  "user",
+	})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("List() returned %d sessions, want 1", len(listed.Sessions))
+	}
+	checkState(t, "List", listed.Sessions[0].State())
 }

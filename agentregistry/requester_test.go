@@ -373,3 +373,124 @@ func TestRestRequester_Get_StatusRange(t *testing.T) {
 		})
 	}
 }
+
+// Response bodies shaped like what the registry and a proxy in front of it
+// return on a denial.
+const (
+	testDenialEnvelope = `{"error":{"code":403,"message":"Permission 'agentregistry.agents.get' denied on resource 'projects/p/locations/l/agents/a'","status":"PERMISSION_DENIED"}}`
+	testProxyHTML      = `<html><head><title>403 Forbidden</title></head><body><p>Request blocked by proxy.</p></body></html>`
+)
+
+// withoutBody replaces body in msg with a placeholder, so a failure message can
+// show a wrong error message without printing the response body.
+func withoutBody(msg, body string) string {
+	if body == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, body, "<Body>")
+}
+
+// TestAPIError_Error is the Go side of parity row 30. adk-python asserts only
+// the "API request failed with status 500" prefix
+// (test_agent_registry.py:1182-1184), which this message keeps. Unlike
+// adk-python, the message leaves the response body out.
+func TestAPIError_Error(t *testing.T) {
+	tests := []struct {
+		name string
+		err  *APIError
+		want string
+	}{
+		{
+			name: "403 JSON envelope",
+			err:  &APIError{StatusCode: http.StatusForbidden, Body: testDenialEnvelope},
+			want: "agentregistry: API request failed with status 403 Forbidden",
+		},
+		{
+			name: "403 HTML proxy page",
+			err:  &APIError{StatusCode: http.StatusForbidden, Body: testProxyHTML},
+			want: "agentregistry: API request failed with status 403 Forbidden",
+		},
+		{
+			name: "500 empty body",
+			err:  &APIError{StatusCode: http.StatusInternalServerError},
+			want: "agentregistry: API request failed with status 500 Internal Server Error",
+		},
+		{
+			name: "499 has no status text",
+			err:  &APIError{StatusCode: 499, Body: "client closed request"},
+			want: "agentregistry: API request failed with status 499",
+		},
+		{
+			name: "599 has no status text",
+			err:  &APIError{StatusCode: 599, Body: "network connect timeout"},
+			want: "agentregistry: API request failed with status 599",
+		},
+		{
+			name: "zero value",
+			err:  &APIError{},
+			want: "agentregistry: API request failed with status 0",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.err.Error(); got != tc.want {
+				t.Errorf("Error() = %q, want %q", withoutBody(got, tc.err.Body), tc.want)
+			}
+		})
+	}
+}
+
+// TestAPIError_ThroughClient checks that a denial reaching a caller through the
+// public Client keeps its status and raw body on the typed error while the
+// message leaves the body out.
+func TestAPIError_ThroughClient(t *testing.T) {
+	const want = "agentregistry: API request failed with status 403 Forbidden"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(testDenialEnvelope))
+	}))
+	defer srv.Close()
+	c := newTestClient(srv)
+
+	tests := []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "GetAgent",
+			call: func(ctx context.Context) error {
+				_, err := c.GetAgent(ctx, "projects/p/locations/l/agents/a")
+				return err
+			},
+		},
+		{
+			name: "AllAgents",
+			call: func(ctx context.Context) error {
+				for _, err := range c.AllAgents(ctx) {
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.call(t.Context())
+			apiErr, ok := errors.AsType[*APIError](err)
+			if !ok {
+				t.Fatalf("error is %T, want *APIError", err)
+			}
+			if apiErr.StatusCode != http.StatusForbidden {
+				t.Errorf("APIError.StatusCode = %d, want %d", apiErr.StatusCode, http.StatusForbidden)
+			}
+			if apiErr.Body != testDenialEnvelope {
+				t.Errorf("APIError.Body has %d bytes, want the %d-byte raw response body", len(apiErr.Body), len(testDenialEnvelope))
+			}
+			if got := err.Error(); got != want {
+				t.Errorf("Error() = %q, want %q", withoutBody(got, testDenialEnvelope), want)
+			}
+		})
+	}
+}

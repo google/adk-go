@@ -24,6 +24,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
 
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -34,19 +35,22 @@ import (
 // The legacy schema uses invocation; the default schema uses invoke_workflow.
 // Nested invocations in the default schema reuse their enclosing workflow
 // context and return a no-op span, so ending it cannot end the enclosing span.
-func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) (context.Context, trace.Span) {
-	// A nested runner must not update or claim its caller's invocation span.
+func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) (context.Context, *InvocationSpan) {
+	// A nested runner must not update or claim its caller's invocation span,
+	// nor attribute its calls to an enclosing agent.
 	ctx = context.WithValue(ctx, invocationScopeKey{}, nil)
+	ctx = metrics.ClearAgentScope(ctx)
 	if useLegacySchema() {
-		return StartTrace(ctx, "invocation")
+		ctx, span := StartTrace(ctx, "invocation")
+		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
 	}
 	// Unlike ADK Python, nested invocations add no span, preserving the
 	// existing Go convention of omitting implementation details.
 	if ctx.Value(workflowScopeKey{}) != nil {
-		return ctx, noop.Span{}
+		return ctx, &InvocationSpan{timed: timedSpan{span: noop.Span{}}}
 	}
 	ctx, span := startInvokeWorkflowSpan(ctx, root.Name(), sessionID)
-	ctx = context.WithValue(ctx, invocationScopeKey{}, &invocationScope{span: span, workflow: workflowState(root)})
+	ctx = context.WithValue(ctx, invocationScopeKey{}, &invocationScope{span: span.timed.span, workflow: workflowState(root)})
 	return ctx, span
 }
 
@@ -61,7 +65,7 @@ func SetInvocationSessionID(ctx context.Context, sessionID string) {
 // WrapInvocationIter drives seq under an already-started invocation span,
 // recording the first non-canceled error or an unrecovered panic and ending
 // span when iteration finishes.
-func WrapInvocationIter(span trace.Span, seq iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
+func WrapInvocationIter(span *InvocationSpan, seq iter.Seq2[*session.Event, error]) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		t := invocationTracker{span: span, panicErr: ErrWorkflowPanicked}
 		defer t.end()
@@ -71,7 +75,7 @@ func WrapInvocationIter(span trace.Span, seq iter.Seq2[*session.Event, error]) i
 }
 
 type invocationTracker struct {
-	span      trace.Span
+	span      *InvocationSpan
 	panicErr  error
 	firstErr  error
 	completed bool
@@ -99,7 +103,7 @@ func (t *invocationTracker) end() {
 	if !t.completed && !t.inYield && t.firstErr == nil {
 		t.firstErr = t.panicErr
 	}
-	RecordError(t.span, t.firstErr)
+	t.span.RecordError(t.firstErr)
 	t.span.End()
 }
 
@@ -130,7 +134,7 @@ func InstrumentAgent(ctx context.Context, ictx InvocationContext, a AgentLike, r
 		if workflowState(a) != nil {
 			panicErr = ErrWorkflowPanicked
 		}
-		spanCtx, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
+		spanCtx, span := startAgentSpan(ctx, ictx, a)
 		t := invocationTracker{span: span, panicErr: panicErr}
 		defer t.end()
 		run(spanCtx, t.wrapYield(yield))
@@ -158,11 +162,15 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 		}
 		logRequest(ctx, params.Request, params.Backend)
 		c := &generateContentCall[T]{
-			params:        params,
-			response:      response,
-			span:          span,
-			details:       newOperationDetails(ctx, span),
-			metrics:       newClientInference(params, start),
+			params:   params,
+			response: response,
+			span:     span,
+			details:  newOperationDetails(ctx, span),
+			metrics: metrics.NewInference(metrics.InferenceParams{
+				Provider:  params.Provider,
+				ModelName: params.ModelName,
+				Stream:    params.Stream,
+			}, start),
 			fallbackStart: fallbackStart,
 			result:        generateContentResult{RequestModel: params.ModelName},
 		}
@@ -178,7 +186,8 @@ func InstrumentGenerateContent[T any](ctx context.Context, params GenerateConten
 				c.reportError(errInferencePanicked)
 			}
 			c.end(ctx)
-			c.metrics.record(ctx, c.duration)
+			c.metrics.Record(ctx, c.duration)
+			metrics.CountInferenceCall(ctx)
 		}()
 		c.relay(ctx, call, yield)
 		completed = true
@@ -192,7 +201,7 @@ type generateContentCall[T any] struct {
 	response func(T) (*model.LLMResponse, string)
 	span     trace.Span
 	details  operationDetails
-	metrics  *clientInference
+	metrics  *metrics.Inference
 	// fallbackStart times the call when the span's times cannot be read.
 	fallbackStart time.Time
 	result        generateContentResult
@@ -226,9 +235,7 @@ func (c *generateContentCall[T]) reportError(err error) {
 		return
 	}
 	c.result.Error = err
-	if c.metrics.err == nil {
-		c.metrics.err = err
-	}
+	c.metrics.RecordError(err)
 }
 
 // relay passes the model's responses to yield and ends the span when the call
@@ -244,7 +251,7 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 	legacy := useLegacySchema()
 	for v, err := range call(ctx) {
 		resp, eventID := c.response(v)
-		c.metrics.observe(ctx, resp, err, !c.ended)
+		c.metrics.Observe(ctx, resp, err, !c.ended)
 		if err != nil {
 			c.reportError(err)
 		}

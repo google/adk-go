@@ -30,6 +30,8 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
@@ -728,6 +730,8 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			spanExp := tracetest.NewInMemoryExporter()
 			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+			reader := sdkmetric.NewManualReader()
+			telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 
 			ag, err := agent.New(agent.Config{Name: "tool_agent"})
 			if err != nil {
@@ -756,6 +760,39 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
+			}
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(t.Context(), &rm); err != nil {
+				t.Fatal(err)
+			}
+			var gotPoints []metricdata.HistogramDataPoint[float64]
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if m.Name == "gen_ai.execute_tool.duration" {
+						gotPoints = append(gotPoints, m.Data.(metricdata.Histogram[float64]).DataPoints...)
+					}
+				}
+			}
+			var totalCount uint64
+			for _, p := range gotPoints {
+				totalCount += p.Count
+				attrs := map[attribute.Key]string{}
+				for _, kv := range p.Attributes.ToSlice() {
+					attrs[kv.Key] = kv.Value.Emit()
+				}
+				if attrs[semconv.GenAIAgentNameKey] != "tool_agent" {
+					t.Errorf("metric gen_ai.agent.name = %q, want tool_agent", attrs[semconv.GenAIAgentNameKey])
+				}
+				if attrs[semconv.GenAIToolTypeKey] != tc.wantToolType {
+					t.Errorf("metric gen_ai.tool.type = %q, want %q", attrs[semconv.GenAIToolTypeKey], tc.wantToolType)
+				}
+				if attrs[semconv.ErrorTypeKey] != tc.wantErrorType {
+					t.Errorf("metric error.type = %q, want %q", attrs[semconv.ErrorTypeKey], tc.wantErrorType)
+				}
+			}
+			if int(totalCount) != tc.wantSpanCount {
+				t.Errorf("total gen_ai.execute_tool.duration recordings = %d, want %d (merged span must not record)", totalCount, tc.wantSpanCount)
 			}
 
 			var toolSpans int
@@ -823,6 +860,8 @@ func TestHandleFunctionCalls_UnrecoveredPanicRecordsToolSpanError(t *testing.T) 
 
 	spanExp := tracetest.NewInMemoryExporter()
 	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+	reader := sdkmetric.NewManualReader()
+	telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 
 	ag, err := agent.New(agent.Config{Name: "tool_agent"})
 	if err != nil {
@@ -866,5 +905,29 @@ func TestHandleFunctionCalls_UnrecoveredPanicRecordsToolSpanError(t *testing.T) 
 	}
 	if gotErrType != "*errors.errorString" {
 		t.Errorf("span error.type = %q, want *errors.errorString", gotErrType)
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	var metricErrType string
+	var metricCount uint64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name == "gen_ai.execute_tool.duration" {
+				for _, p := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+					metricCount += p.Count
+					for _, kv := range p.Attributes.ToSlice() {
+						if kv.Key == semconv.ErrorTypeKey {
+							metricErrType = kv.Value.Emit()
+						}
+					}
+				}
+			}
+		}
+	}
+	if metricCount != 1 || metricErrType != "*errors.errorString" {
+		t.Errorf("metric count=%d error.type=%q, want count=1 error.type=*errors.errorString", metricCount, metricErrType)
 	}
 }

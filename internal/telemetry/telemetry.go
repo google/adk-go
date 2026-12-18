@@ -21,28 +21,30 @@ package telemetry
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
 const (
+	// systemName matches meterName in internal/telemetry/metrics/metrics.go.
 	systemName = "gcp.vertex.agent"
 
 	executeToolName = "execute_tool"
@@ -298,8 +300,39 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
+// ExecuteToolSpan tracks an active execute_tool span and records
+// gen_ai.execute_tool.duration when ended.
+type ExecuteToolSpan struct {
+	timed     timedSpan
+	toolName  string
+	toolType  tooltype.Type
+	agentName string
+}
+
+// RecordError records a non-canceled error on the span and notes the first
+// such error for gen_ai.execute_tool.duration.
+func (s *ExecuteToolSpan) RecordError(err error) {
+	s.timed.recordError(err)
+}
+
+// End ends the span, counts the tool call against the enclosing agent, and
+// records gen_ai.execute_tool.duration.
+func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	if d, err, ok := s.timed.end(options...); ok {
+		metrics.CountToolCall(s.timed.ctx)
+		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
+			ToolName:  s.toolName,
+			ToolType:  s.toolType,
+			AgentName: s.agentName,
+			Duration:  d,
+			Err:       err,
+		})
+	}
+}
+
 // StartExecuteToolSpan starts a new semconv execute_tool span.
-func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, trace.Span) {
+func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams) (context.Context, *ExecuteToolSpan) {
+	fallbackStart := platform.Now(ctx)
 	toolName := params.ToolName
 	typ := tooltype.Resolve(params.Tool)
 	attrs := []attribute.KeyValue{
@@ -325,7 +358,12 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
-	return spanCtx, span
+	return spanCtx, &ExecuteToolSpan{
+		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
+		toolName:  toolName,
+		toolType:  typ,
+		agentName: params.AgentName,
+	}
 }
 
 type TraceToolResultParams struct {
@@ -336,13 +374,13 @@ type TraceToolResultParams struct {
 }
 
 // TraceToolResult records the tool execution events.
-func TraceToolResult(span trace.Span, params TraceToolResultParams) {
+func TraceToolResult(span *ExecuteToolSpan, params TraceToolResultParams) {
+	span.RecordError(params.Error)
 	// A span that does not record drops all of it, the serialized response
 	// included.
-	if !span.IsRecording() {
+	if !span.timed.span.IsRecording() {
 		return
 	}
-	RecordError(span, params.Error)
 
 	attributes := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(executeToolName),
@@ -366,7 +404,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 				attributes = append(attributes, spanContentAttributes([]contentAttr{{genAIToolCallResult, toolPayload(functionResponse.Response)}})...)
 			}
 		}
-		span.SetAttributes(attributes...)
+		span.timed.span.SetAttributes(attributes...)
 		return
 	}
 
@@ -387,7 +425,7 @@ func TraceToolResult(span trace.Span, params TraceToolResultParams) {
 	attributes = append(attributes,
 		semconv.GenAIToolCallID(toolCallID),
 		gcpVertexAgentToolResponseName.String(toolResponse))
-	span.SetAttributes(attributes...)
+	span.timed.span.SetAttributes(attributes...)
 }
 
 // RecordError marks span failed with err, and in the experimental schema adds
@@ -400,7 +438,7 @@ func RecordError(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	if !useLegacySchema() {
-		span.SetAttributes(errorType(err))
+		span.SetAttributes(metrics.ErrorType(err))
 	}
 }
 
@@ -414,12 +452,10 @@ func RecordPanic(span trace.Span, err error) {
 	}
 }
 
-// errorType mirrors ADK Python: https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
-func errorType(err error) attribute.KeyValue {
-	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
-		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
-	}
-	return semconv.ErrorType(err)
+// OverrideMeterForTesting makes metrics record into the given provider until
+// the test ends.
+func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProvider) {
+	metrics.OverrideMeterForTesting(t, mp)
 }
 
 // StartTrace starts a new span with the given name.
