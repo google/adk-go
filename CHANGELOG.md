@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.12.0](https://github.com/google/adk-go/compare/v1.11.0...v1.12.0) (2026-12-18)
+
+
+### Bug Fixes
+
+* **triggers:** backport retry only on a 429 written as a status ([#2912](https://github.com/google/adk-go/issues/2912)) ([#2949](https://github.com/google/adk-go/issues/2949)) (@KookaS) ([0f2f428](https://github.com/google/adk-go/commit/0f2f428238c672dbdb5f31b3ad96cb4123fb7a28))
+
 ## [1.11.0](https://github.com/google/adk-go/compare/v1.10.0...v1.11.0) (2026-12-11)
 
 
