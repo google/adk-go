@@ -100,14 +100,14 @@ type RESTAPITool struct {
 }
 
 // NewRESTAPITool returns a tool for the operation in cfg. It fails when
-// cfg.Name or cfg.HTTPClient is not set, or when the operation cannot be
+// cfg.Name, cfg.HTTPClient or its CheckRedirect is not set, or when the operation cannot be
 // parsed, for example when a schema in it is the boolean false.
 func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	if cfg.Name == "" {
 		return nil, errors.New("openapitoolset: RESTAPIToolConfig.Name is required")
 	}
-	if cfg.HTTPClient == nil {
-		return nil, errors.New("openapitoolset: RESTAPIToolConfig.HTTPClient is required")
+	if err := checkHTTPClient("RESTAPIToolConfig", cfg.HTTPClient); err != nil {
+		return nil, err
 	}
 	op := &openapi3.Operation{}
 	if cfg.Operation != nil {
@@ -133,6 +133,19 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	t.client = cfg.HTTPClient
 	t.headerProvider = cfg.HeaderProvider
 	return t, nil
+}
+
+// checkHTTPClient reports a missing client or CheckRedirect for the config
+// type named by config. See [Config.HTTPClient] for why CheckRedirect is
+// required.
+func checkHTTPClient(config string, c *http.Client) error {
+	if c == nil {
+		return fmt.Errorf("openapitoolset: %s.HTTPClient is required", config)
+	}
+	if c.CheckRedirect == nil {
+		return fmt.Errorf("openapitoolset: %s.HTTPClient.CheckRedirect is required: return http.ErrUseLastResponse to refuse redirects, as adk-python does, or nil to follow them", config)
+	}
+	return nil
 }
 
 func newRESTAPITool(name, description string, endpoint Endpoint, operationID string, params []*apiParameter, body *requestBodyInfo) *RESTAPITool {

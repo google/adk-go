@@ -22,6 +22,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
@@ -50,7 +51,7 @@ func toolNames(t *testing.T, ts *Toolset) []string {
 }
 
 func TestNewFromYAML(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +73,7 @@ func TestNewFromSpecMap(t *testing.T) {
 	if err := json.Unmarshal(b, &specMap); err != nil {
 		t.Fatal(err)
 	}
-	ts, err := New(Config{HTTPClient: http.DefaultClient, SpecMap: specMap})
+	ts, err := New(Config{HTTPClient: testClient, SpecMap: specMap})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,14 +83,14 @@ func TestNewFromSpecMap(t *testing.T) {
 }
 
 func TestNewRejectsBothSpecAndMap(t *testing.T) {
-	_, err := New(Config{HTTPClient: http.DefaultClient, Spec: []byte("{}"), SpecMap: map[string]any{"openapi": "3.0.0"}})
+	_, err := New(Config{HTTPClient: testClient, Spec: []byte("{}"), SpecMap: map[string]any{"openapi": "3.0.0"}})
 	if err == nil {
 		t.Fatal("New succeeded, want error when both Spec and SpecMap are set")
 	}
 }
 
 func TestNewRejectsNoSpec(t *testing.T) {
-	if _, err := New(Config{HTTPClient: http.DefaultClient}); err == nil {
+	if _, err := New(Config{HTTPClient: testClient}); err == nil {
 		t.Fatal("New succeeded, want error when neither Spec nor SpecMap is set")
 	}
 }
@@ -109,7 +110,7 @@ func TestNewRejectsSwagger(t *testing.T) {
 	}
 	for name, spec := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := New(Config{Spec: []byte(spec), HTTPClient: http.DefaultClient})
+			_, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
 			if !errors.Is(err, errUnsupportedVersion) {
 				t.Fatalf("New error = %v, want errUnsupportedVersion", err)
 			}
@@ -120,7 +121,7 @@ func TestNewRejectsSwagger(t *testing.T) {
 		if err := json.Unmarshal(petstore, &m); err != nil {
 			t.Fatal(err)
 		}
-		_, err := New(Config{SpecMap: m, HTTPClient: http.DefaultClient})
+		_, err := New(Config{SpecMap: m, HTTPClient: testClient})
 		if !errors.Is(err, errUnsupportedVersion) {
 			t.Fatalf("New error = %v, want errUnsupportedVersion", err)
 		}
@@ -136,7 +137,7 @@ func TestNewOpenAPIVersion(t *testing.T) {
 		return `{` + v + `"info": {"title": "t", "version": "1"}, "paths": {"/x": {"get": {"operationId": "x", "responses": {"200": {"description": "ok"}}}}}}`
 	}
 	for _, version := range []string{"3.0.0", "3.0.4", "3.1.0", "3.1.2", "3.2.0"} {
-		if _, err := New(Config{Spec: []byte(spec(version)), HTTPClient: http.DefaultClient}); err != nil {
+		if _, err := New(Config{Spec: []byte(spec(version)), HTTPClient: testClient}); err != nil {
 			t.Errorf("openapi %q: New error = %v, want nil", version, err)
 		}
 	}
@@ -149,7 +150,7 @@ func TestNewOpenAPIVersion(t *testing.T) {
 		"unknown 3.x":  spec("3.9.0"),
 	}
 	for name, s := range rejected {
-		_, err := New(Config{Spec: []byte(s), HTTPClient: http.DefaultClient})
+		_, err := New(Config{Spec: []byte(s), HTTPClient: testClient})
 		if !errors.Is(err, errUnsupportedVersion) {
 			t.Errorf("%s: New error = %v, want errUnsupportedVersion", name, err)
 		}
@@ -163,8 +164,20 @@ func TestNewRequiresHTTPClient(t *testing.T) {
 	}
 }
 
+// TestNewRequiresCheckRedirect checks that a client which would follow
+// redirects without the caller having chosen to, such as http.DefaultClient,
+// is refused before any tool exists.
+func TestNewRequiresCheckRedirect(t *testing.T) {
+	for _, c := range []*http.Client{http.DefaultClient, {Timeout: time.Minute}} {
+		_, err := New(Config{Spec: loadFixture(t), HTTPClient: c})
+		if err == nil || !strings.Contains(err.Error(), "Config.HTTPClient.CheckRedirect is required") {
+			t.Errorf("New(%+v) error = %v, want one naming the missing CheckRedirect", c, err)
+		}
+	}
+}
+
 func TestToolExisting(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +216,7 @@ func TestToolExisting(t *testing.T) {
 }
 
 func TestToolAccessors(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +259,7 @@ func TestToolAccessors(t *testing.T) {
 }
 
 func TestToolNonExisting(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +269,7 @@ func TestToolNonExisting(t *testing.T) {
 }
 
 func TestToolNamePrefix(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), ToolNamePrefix: "my_api"})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t), ToolNamePrefix: "my_api"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +300,7 @@ func TestToolNamePrefix(t *testing.T) {
 
 func TestToolFilter(t *testing.T) {
 	filter := tool.AllowedToolsPredicate([]string{"calendar_calendars_get", "calendar_calendars_delete"})
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), ToolFilter: filter})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t), ToolFilter: filter})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +317,7 @@ func TestToolFilter(t *testing.T) {
 func TestToolFilterWithPrefix(t *testing.T) {
 	// The filter sees unprefixed names even when a prefix is set.
 	filter := tool.AllowedToolsPredicate([]string{"calendar_calendars_get"})
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), ToolNamePrefix: "my_api", ToolFilter: filter})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t), ToolNamePrefix: "my_api", ToolFilter: filter})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +328,7 @@ func TestToolFilterWithPrefix(t *testing.T) {
 }
 
 func TestPreservePropertyNamesToolset(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), PreservePropertyNames: true})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t), PreservePropertyNames: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +341,7 @@ func TestPreservePropertyNamesToolset(t *testing.T) {
 		t.Errorf("calendarId not preserved; got %v", props)
 	}
 
-	tsDefault, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	tsDefault, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +369,7 @@ func TestDisambiguateTruncatedNames(t *testing.T) {
     "/users/v2": {"get": {"operationId": "` + prefix + `v2", "responses": {"200": {"description": "OK"}}}}
   }
 }`)
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: spec})
+	ts, err := New(Config{HTTPClient: testClient, Spec: spec})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +412,7 @@ func TestDisambiguateSkipsReservedSuffix(t *testing.T) {
 			paths += `"/items/` + string(rune('0'+i)) + `": {"get": {"operationId": "` + id + `", "responses": {"200": {"description": "OK"}}}}`
 		}
 		spec := []byte(`{"openapi": "3.0.0", "info": {"title": "x", "version": "1"}, "servers": [{"url": "https://api.example.com"}], "paths": {` + paths + `}}`)
-		ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: spec})
+		ts, err := New(Config{HTTPClient: testClient, Spec: spec})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -423,7 +436,7 @@ func TestToolsUsesReadonlyContext(t *testing.T) {
 		gotCtx = true
 		return true
 	}
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t), ToolFilter: filter})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t), ToolFilter: filter})
 	if err != nil {
 		t.Fatal(err)
 	}

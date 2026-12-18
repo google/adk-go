@@ -51,14 +51,19 @@ type Config struct {
 	// called with each tool under its unprefixed name.
 	ToolFilter tool.Predicate
 
-	// HTTPClient sends every tool's request. Required. It is used as given and
-	// owns the whole egress policy: timeouts, proxy, TLS config, which hosts
-	// and addresses may be reached (for example refusing private, loopback or
-	// cloud metadata addresses), and whether redirects are followed. The
-	// toolset applies no network restrictions and no authentication of its
-	// own; a caller that adds credentials, in the transport or through
-	// HeaderProvider, should set CheckRedirect so they do not follow a
-	// redirect to another origin.
+	// HTTPClient sends every tool's request. Required, with CheckRedirect set.
+	// It is used as given and owns the whole egress policy: timeouts, proxy,
+	// TLS config, which hosts and addresses may be reached (for example
+	// refusing private, loopback or cloud metadata addresses), and whether
+	// redirects are followed. The toolset applies no network restrictions and
+	// no authentication of its own.
+	//
+	// CheckRedirect is required because with it nil net/http follows a
+	// redirect to any host and re-sends every header but Authorization and
+	// Cookie, so a key set through HeaderProvider or the transport would reach
+	// the redirect target. Return [http.ErrUseLastResponse] to refuse
+	// redirects as adk-python does, so the 3xx reaches the model as an error,
+	// or nil to follow them.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
@@ -79,8 +84,8 @@ type Toolset struct {
 }
 
 // New parses the spec in cfg into one tool per operation, reading it with
-// kin-openapi's [openapi3.Loader]. It fails when cfg.HTTPClient is not set,
-// when the spec is not an OpenAPI 3.0, 3.1 or 3.2 document in JSON or YAML
+// kin-openapi's [openapi3.Loader]. It fails when cfg.HTTPClient or its
+// CheckRedirect is not set, when the spec is not an OpenAPI 3.0, 3.1 or 3.2 document in JSON or YAML
 // (a Swagger 2.0 document, or one without an "openapi" version, included),
 // uses a reference to another document or one that points at nothing, has an
 // operation that cannot be parsed, or has an argument whose schema, with its
@@ -104,8 +109,8 @@ type Toolset struct {
 //
 // The tools send their requests to the first server URL in the spec.
 func New(cfg Config) (*Toolset, error) {
-	if cfg.HTTPClient == nil {
-		return nil, errors.New("openapitoolset: Config.HTTPClient is required")
+	if err := checkHTTPClient("Config", cfg.HTTPClient); err != nil {
+		return nil, err
 	}
 	spec, err := cfg.loadSpec()
 	if err != nil {

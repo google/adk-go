@@ -32,6 +32,11 @@ import (
 	"google.golang.org/adk/v2/tool"
 )
 
+// testClient is the client the tests pass where any valid one will do.
+var testClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func loadFixtureExternal(t *testing.T) []byte {
 	t.Helper()
 	data, err := os.ReadFile("testdata/test.yaml")
@@ -116,7 +121,7 @@ func TestDeclarationGetJSONSchema(t *testing.T) {
     "responses": {"200": {"description": "Success", "content": {"application/json": {"schema": {"type": "string"}}}}, "400": {"description": "Client Error"}}
   }}}
 }`)
-	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: spec}, "test_operation")
+	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: testClient, Spec: spec}, "test_operation")
 	schema := decl.ParametersJsonSchema.(map[string]any)
 	if schema["title"] != "test_operation_Arguments" {
 		t.Errorf("title = %v, want test_operation_Arguments", schema["title"])
@@ -149,7 +154,7 @@ func TestDeclarationDedupeParamNames(t *testing.T) {
     "responses": {"200": {"description": "Success"}}
   }}}
 }`)
-	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: spec}, "test_operation")
+	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: testClient, Spec: spec}, "test_operation")
 	got := propertyNames(t, decl)
 	want := []string{"test", "test_0", "test_1"}
 	if !slices.Equal(got, want) {
@@ -173,7 +178,7 @@ func TestDeclarationEmptyObjectBody(t *testing.T) {
   "info": {"title": "Test API", "version": "1.0.0"},
   "paths": {"/test": {"post": {"requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}}}}}
 }`)
-	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: spec}, "test_post")
+	decl := declarationInRequest(t, openapitoolset.Config{HTTPClient: testClient, Spec: spec}, "test_post")
 	if got := propertyNames(t, decl); len(got) != 0 {
 		t.Errorf("property names = %v, want empty", got)
 	}
@@ -192,11 +197,11 @@ func TestDeclarationPreservePropertyNamesBodyParams(t *testing.T) {
     "responses": {"200": {"description": "OK"}}
   }}}
 }`)
-	preserve := declarationInRequest(t, openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: spec, PreservePropertyNames: true}, "create_user")
+	preserve := declarationInRequest(t, openapitoolset.Config{HTTPClient: testClient, Spec: spec, PreservePropertyNames: true}, "create_user")
 	if got := propertyNames(t, preserve); !slices.Equal(got, []string{"emailAddress", "firstName", "lastName"}) {
 		t.Errorf("preserve names = %v, want camelCase", got)
 	}
-	def := declarationInRequest(t, openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: spec}, "create_user")
+	def := declarationInRequest(t, openapitoolset.Config{HTTPClient: testClient, Spec: spec}, "create_user")
 	if got := propertyNames(t, def); !slices.Equal(got, []string{"email_address", "first_name", "last_name"}) {
 		t.Errorf("default names = %v, want snake_case", got)
 	}
@@ -206,7 +211,7 @@ func TestDeclarationPreservePropertyNamesBodyParams(t *testing.T) {
 // exactly five tools, offered to the model.
 func TestToolCountFromFixture(t *testing.T) {
 	data := loadFixtureExternal(t)
-	ts, err := openapitoolset.New(openapitoolset.Config{HTTPClient: http.DefaultClient, Spec: data})
+	ts, err := openapitoolset.New(openapitoolset.Config{HTTPClient: testClient, Spec: data})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,7 +267,7 @@ func TestEndToEndCallEchoesBody(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	ts, err := openapitoolset.New(openapitoolset.Config{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		HeaderProvider: func(agent.ReadonlyContext) (map[string]string, error) {
 			return map[string]string{"X-Correlation-ID": "corr-1"}, nil
 		},

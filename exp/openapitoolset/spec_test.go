@@ -330,7 +330,7 @@ func TestParseExternalRefError(t *testing.T) {
 			}{
 				{"loadSpec", func() error { _, err := loadSpec([]byte(spec)); return err }},
 				{"New", func() error {
-					_, err := New(Config{Spec: []byte(spec), HTTPClient: http.DefaultClient})
+					_, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
 					return err
 				}},
 			} {
@@ -719,7 +719,7 @@ func refDAGSpec(depth int) string {
 func TestNewRejectsExponentialRefExpansion(t *testing.T) {
 	// Unbounded, depth 30 would inline 2^30 schemas.
 	start := time.Now()
-	_, err := New(Config{Spec: []byte(refDAGSpec(30)), HTTPClient: http.DefaultClient})
+	_, err := New(Config{Spec: []byte(refDAGSpec(30)), HTTPClient: testClient})
 	if !errors.Is(err, errSpecTooLarge) {
 		t.Fatalf("New error = %v, want errSpecTooLarge", err)
 	}
@@ -730,7 +730,7 @@ func TestNewRejectsExponentialRefExpansion(t *testing.T) {
 
 func TestNewAcceptsSharedRefsUnderCap(t *testing.T) {
 	// 2^10 copies is well under the cap and loads.
-	ts, err := New(Config{Spec: []byte(refDAGSpec(10)), HTTPClient: http.DefaultClient})
+	ts, err := New(Config{Spec: []byte(refDAGSpec(10)), HTTPClient: testClient})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +758,7 @@ func TestNewKeepsOperationRefs(t *testing.T) {
 	b.WriteString(`"S30": {"type": "string"}}}}`)
 
 	start := time.Now()
-	ts, err := New(Config{Spec: []byte(b.String()), HTTPClient: http.DefaultClient})
+	ts, err := New(Config{Spec: []byte(b.String()), HTTPClient: testClient})
 	if err != nil {
 		t.Fatal(err)
 	}

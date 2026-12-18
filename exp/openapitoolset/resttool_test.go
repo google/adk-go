@@ -22,7 +22,7 @@ import (
 
 func TestNewRESTAPITool(t *testing.T) {
 	tl, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient:  http.DefaultClient,
+		HTTPClient:  testClient,
 		Name:        "one_of_request",
 		Description: "",
 		Endpoint:    Endpoint{BaseURL: "https://example.com", Path: "/one_of_request", Method: "post"},
@@ -58,7 +58,7 @@ func TestNewRESTAPITool(t *testing.T) {
 
 func TestNewRESTAPIToolEmptyOperation(t *testing.T) {
 	tl, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "items_get_direct",
 		Endpoint:   Endpoint{BaseURL: "http://localhost:1", Path: "/items", Method: "get"},
 	})
@@ -76,7 +76,7 @@ func TestNewRESTAPIToolEmptyOperation(t *testing.T) {
 
 func TestNewRESTAPIToolOperation(t *testing.T) {
 	tl, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "get_item",
 		Endpoint:   Endpoint{BaseURL: "https://example.com", Path: "/items/{id}", Method: "get"},
 		Operation: map[string]any{
@@ -100,7 +100,7 @@ func TestNewRESTAPIToolOperation(t *testing.T) {
 }
 
 func TestNewRESTAPIToolRequiresName(t *testing.T) {
-	if _, err := NewRESTAPITool(RESTAPIToolConfig{HTTPClient: http.DefaultClient}); err == nil {
+	if _, err := NewRESTAPITool(RESTAPIToolConfig{HTTPClient: testClient}); err == nil {
 		t.Fatal("NewRESTAPITool succeeded, want error without a name")
 	}
 }
@@ -112,12 +112,19 @@ func TestNewRESTAPIToolRequiresHTTPClient(t *testing.T) {
 	}
 }
 
+func TestNewRESTAPIToolRequiresCheckRedirect(t *testing.T) {
+	_, err := NewRESTAPITool(RESTAPIToolConfig{Name: "test_tool", HTTPClient: http.DefaultClient})
+	if err == nil || !strings.Contains(err.Error(), "RESTAPIToolConfig.HTTPClient.CheckRedirect is required") {
+		t.Fatalf("NewRESTAPITool error = %v, want one naming the missing CheckRedirect", err)
+	}
+}
+
 func TestNewRESTAPIToolNameTruncated(t *testing.T) {
 	long := ""
 	for range 80 {
 		long += "a"
 	}
-	tl, err := NewRESTAPITool(RESTAPIToolConfig{HTTPClient: http.DefaultClient, Name: long})
+	tl, err := NewRESTAPITool(RESTAPIToolConfig{HTTPClient: testClient, Name: long})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +134,7 @@ func TestNewRESTAPIToolNameTruncated(t *testing.T) {
 }
 
 func TestDeclaration(t *testing.T) {
-	ts, err := New(Config{HTTPClient: http.DefaultClient, Spec: loadFixture(t)})
+	ts, err := New(Config{HTTPClient: testClient, Spec: loadFixture(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

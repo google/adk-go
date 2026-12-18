@@ -30,8 +30,14 @@
 // A toolset is made from the spec text and given to an agent:
 //
 //	tools, err := openapitoolset.New(openapitoolset.Config{
-//		Spec:       specYAML,
-//		HTTPClient: &http.Client{Timeout: time.Minute},
+//		Spec: specYAML,
+//		HTTPClient: &http.Client{
+//			Timeout: time.Minute,
+//			// Required: refuse redirects, as adk-python does.
+//			CheckRedirect: func(*http.Request, []*http.Request) error {
+//				return http.ErrUseLastResponse
+//			},
+//		},
 //	})
 //	if err != nil {
 //		return err
@@ -85,7 +91,7 @@
 //   - There is no allow_private_network_access, and requests are not checked
 //     against private, loopback or metadata targets. Restrict egress in
 //     [Config.HTTPClient] instead.
-//   - Redirects are followed as [Config.HTTPClient]'s CheckRedirect decides,
-//     where adk-python never follows them. A caller that adds credentials
-//     should refuse redirects to another origin in CheckRedirect.
+//   - adk-python never follows redirects. Here [Config.HTTPClient] must set
+//     CheckRedirect, and redirects are followed as it decides; returning
+//     [http.ErrUseLastResponse] matches adk-python.
 package openapitoolset

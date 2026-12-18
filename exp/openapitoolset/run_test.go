@@ -34,6 +34,12 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
+// refuseRedirects is the CheckRedirect adk-python's behavior corresponds to.
+func refuseRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// testClient is the client the tests pass where any valid one will do.
+var testClient = &http.Client{CheckRedirect: refuseRedirects}
+
 // runTool runs t with args through the core run path, which needs only a
 // context.Context. The agent-context header-provider wiring is covered by the
 // end-to-end test in integration_test.go.
@@ -55,7 +61,7 @@ func newServerTool(t *testing.T, handler http.HandlerFunc, operation map[string]
 		op = map[string]any{"operationId": "test_op", "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
 	}
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
 		Operation:  op,
@@ -284,7 +290,7 @@ func TestRunInvalidCookieFailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
 		Operation: map[string]any{"parameters": []any{
@@ -342,7 +348,7 @@ func TestRunDotSegmentPathParamFailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/files/{name}", Method: "get"},
 		Operation: map[string]any{
@@ -367,7 +373,7 @@ func TestRunEmptyPathParamFailsClosed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/pets/{petId}", Method: "delete"},
 		Operation: map[string]any{
@@ -399,7 +405,7 @@ func TestRunTimeout(t *testing.T) {
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/api", Method: "get"},
-		HTTPClient: &http.Client{Timeout: 20 * time.Millisecond},
+		HTTPClient: &http.Client{Timeout: 20 * time.Millisecond, CheckRedirect: refuseRedirects},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -423,7 +429,7 @@ func TestRunTransportErrorHidesURL(t *testing.T) {
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
 		Name:       "test_tool",
 		Endpoint:   Endpoint{BaseURL: url, Path: "/api", Method: "get"},
-		HTTPClient: &http.Client{Timeout: time.Second},
+		HTTPClient: &http.Client{Timeout: time.Second, CheckRedirect: refuseRedirects},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -464,7 +470,7 @@ func TestRunSendsBodyAndQuery(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	tool, err := NewRESTAPITool(RESTAPIToolConfig{
-		HTTPClient: http.DefaultClient,
+		HTTPClient: testClient,
 		Name:       "create_items",
 		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/items", Method: "post"},
 		Operation: map[string]any{
@@ -486,5 +492,80 @@ func TestRunSendsBodyAndQuery(t *testing.T) {
 	item := body[0].(map[string]any)
 	if item["item_prop1"] != "a" {
 		t.Errorf("echoed item = %v", item)
+	}
+}
+
+// TestRunRedirectFollowsCheckRedirect checks that the client's CheckRedirect
+// decides about a redirect to another host: refusing it keeps the header a
+// HeaderProvider set and the request body from reaching that host and gives
+// the model the 3xx as an error, and allowing it follows the redirect.
+func TestRunRedirectFollowsCheckRedirect(t *testing.T) {
+	bodyOp := map[string]any{
+		"operationId": "create",
+		"requestBody": map[string]any{"content": map[string]any{"application/json": map[string]any{
+			"schema": map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}},
+		}}},
+		"responses": map[string]any{"200": map[string]any{"description": "ok"}},
+	}
+	for _, tc := range []struct {
+		name          string
+		method        string
+		status        int
+		checkRedirect func(*http.Request, []*http.Request) error
+		wantFollowed  bool
+	}{
+		{name: "refused GET 302", method: "get", status: http.StatusFound, checkRedirect: refuseRedirects},
+		{name: "refused POST 307", method: "post", status: http.StatusTemporaryRedirect, checkRedirect: refuseRedirects},
+		{name: "followed GET 302", method: "get", status: http.StatusFound, checkRedirect: func(*http.Request, []*http.Request) error { return nil }, wantFollowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotKeys, gotBodies []string
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				gotKeys = append(gotKeys, r.Header.Get("X-API-Key"))
+				gotBodies = append(gotBodies, string(b))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"from":"other"}`))
+			}))
+			t.Cleanup(other.Close)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, other.URL+"/moved", tc.status)
+			}))
+			t.Cleanup(api.Close)
+
+			op := map[string]any{"operationId": "list", "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
+			args := map[string]any{}
+			if tc.method == "post" {
+				op = bodyOp
+				args["name"] = "rex"
+			}
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: &http.Client{CheckRedirect: tc.checkRedirect},
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: api.URL, Path: "/api", Method: tc.method},
+				Operation:  op,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tool.run(context.Background(), args, map[string]string{"X-API-Key": "demo-key"})
+			if err != nil {
+				t.Fatalf("run: %v", err)
+			}
+
+			if tc.wantFollowed {
+				if got["from"] != "other" || len(gotKeys) != 1 {
+					t.Errorf("result = %v, redirect target requests = %d; want the redirect followed", got, len(gotKeys))
+				}
+				return
+			}
+			if len(gotKeys) != 0 {
+				t.Errorf("redirect target got %d requests (X-API-Key %q, bodies %q), want none", len(gotKeys), gotKeys, gotBodies)
+			}
+			want := fmt.Sprintf("Status Code: %d", tc.status)
+			if e, _ := got["error"].(string); !strings.Contains(e, want) {
+				t.Errorf("result = %v, want an error containing %q", got, want)
+			}
+		})
 	}
 }
