@@ -725,49 +725,63 @@ func TestMetricReaderShutdownWaitsAndRespectsContext(t *testing.T) {
 		}
 	})
 
-	t.Run("cancels blocked ForceFlush on shutdown timeout", func(t *testing.T) {
-		started := make(chan struct{})
-		exp := &clockedExporter{
-			exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
-				close(started)
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		}
-		reader := NewMetricReader(t.Context(), exp, 0)
-		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-		counter, err := mp.Meter("test").Int64Counter("c")
-		if err != nil {
-			t.Fatalf("Int64Counter() failed: %v", err)
-		}
-		counter.Add(t.Context(), 1)
-
-		flushErr := make(chan error, 1)
-		go func() { flushErr <- mp.ForceFlush(t.Context()) }()
-		<-started
-
-		shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-		defer cancel()
-		start := time.Now()
-		err = mp.Shutdown(shutdownCtx)
-		if elapsed := time.Since(start); elapsed > time.Second {
-			t.Errorf("Shutdown() took %v, want prompt return on timeout", elapsed)
-		}
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Shutdown() = %v, want context.DeadlineExceeded", err)
-		}
-		select {
-		case fErr := <-flushErr:
-			if !errors.Is(fErr, context.Canceled) {
-				t.Errorf("ForceFlush() = %v, want context.Canceled", fErr)
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration
+	}{
+		{name: "without caller deadline"},
+		{name: "with caller deadline", deadline: 2 * time.Second},
+	} {
+		t.Run("cancels blocked ForceFlush on shutdown timeout/"+tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			exp := &clockedExporter{
+				exportFn: func(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+					close(started)
+					<-ctx.Done()
+					return ctx.Err()
+				},
 			}
-		case <-time.After(time.Second):
-			t.Fatal("ForceFlush did not exit after Shutdown canceled baseCtx")
-		}
-		if err := mp.ForceFlush(t.Context()); !errors.Is(err, sdkmetric.ErrReaderShutdown) {
-			t.Errorf("ForceFlush() after Shutdown = %v, want ErrReaderShutdown", err)
-		}
-	})
+			reader := NewMetricReader(t.Context(), exp, 0)
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			counter, err := mp.Meter("test").Int64Counter("c")
+			if err != nil {
+				t.Fatalf("Int64Counter() failed: %v", err)
+			}
+			counter.Add(t.Context(), 1)
+
+			flushCtx := t.Context()
+			if tc.deadline > 0 {
+				var flushCancel context.CancelFunc
+				flushCtx, flushCancel = context.WithTimeout(flushCtx, tc.deadline)
+				defer flushCancel()
+			}
+			flushErr := make(chan error, 1)
+			go func() { flushErr <- mp.ForceFlush(flushCtx) }()
+			<-started
+
+			shutdownCtx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			err = mp.Shutdown(shutdownCtx)
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Errorf("Shutdown() took %v, want prompt return on timeout", elapsed)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Shutdown() = %v, want context.DeadlineExceeded", err)
+			}
+			select {
+			case fErr := <-flushErr:
+				if !errors.Is(fErr, context.Canceled) {
+					t.Errorf("ForceFlush() = %v, want context.Canceled", fErr)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("ForceFlush did not exit after Shutdown canceled baseCtx")
+			}
+			if err := mp.ForceFlush(t.Context()); !errors.Is(err, sdkmetric.ErrReaderShutdown) {
+				t.Errorf("ForceFlush() after Shutdown = %v, want ErrReaderShutdown", err)
+			}
+		})
+	}
 }
 
 func TestMetricReaderExporterErrorsAndPanicsRecover(t *testing.T) {

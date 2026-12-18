@@ -100,7 +100,8 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // (paired with [MetricReader.HTTPMiddleware] and [MetricReader.SpanProcessor])
 // that exports metrics from an agent running on a request-billed runtime (such
 // as Vertex AI Agent Engine or Cloud Run) without adding payload latency to
-// requests and dropping data only in two rare, well-defined tail cases.
+// requests, trading a narrow residual-loss window at idle for zero background
+// polling and strict floor spacing.
 //
 // This is a Go port of ADK Python's telemetry/_agent_engine_metric_exporter.py
 // (and its request-lifecycle middleware in telemetry/_agent_engine.py).
@@ -112,21 +113,24 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // between requests that goroutine gets no CPU, so periodic exports are starved
 // and metric points are dropped.
 //
-// # Residual loss cases
+// # Residual loss
 //
-// This design is not fully lossless. Data can be dropped in two rare tail
-// cases before the process goes idle:
+// This design is not fully lossless. A request that brings inFlight to 0 gets
+// no drain if either condition holds when it ends:
 //
-//  1. Sub-floor final request: a request shorter than the floor drains right
-//     after a collect and is the last request before idle — a collect now is
-//     muted by the floor (I2), and no later collect arrives. Illustrated at the
-//     end of the timeline section.
-//  2. Final request ending during an async collect: matching adk-python, if a
-//     fire-and-forget request-start or generate_content collect is still
-//     exporting (collecting == true) when the last request ends (inFlight
-//     1->0), the ending request neither arms a drain nor waits. Metrics
-//     recorded after that collect's snapshot are lost if the process goes idle,
-//     and the in-flight export may keep running after the response finishes.
+//   - Within the floor of the last export: a non-empty export ran less than
+//     FLOOR ago (from an earlier drain, a request-start guidepost, a
+//     generate_content backstop — including one on the same request — or an
+//     explicit ForceFlush). The drain is muted to preserve the floor (I2).
+//   - A collect is already in progress: matching adk-python, while any collect
+//     (request-start guidepost, generate_content backstop, or another
+//     request's drain) is still running, the ending request neither arms a
+//     drain nor waits; if that collect is fire-and-forget, it may keep running
+//     after all responses have finished.
+//
+// In either case, metrics recorded after the prior or in-flight collect's
+// snapshot wait for a later collect and are lost if the process goes idle or
+// shuts down first (Shutdown also skips a final export to protect the floor).
 //
 // Three constraints shape the design:
 //
@@ -183,7 +187,8 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // 1.5*PERIOD has elapsed in the current busy period without a collect, the next
 // generate_content span start collects.
 //
-// Loss case — the last request is too short to collect, and nothing follows:
+// Example loss case — a short final request drains within FLOOR of the prior
+// collect, and nothing follows:
 //
 //	req1  [==========]
 //	                  +- inFlight 1->0  ->  C
@@ -202,9 +207,9 @@ func envDurationMS(name string, fallback time.Duration) time.Duration {
 // export, so clients receive the body immediately and a slow export cannot
 // truncate the response while net/http keeps CPU allocated.
 //
-// Besides the two tail loss cases above, omitting [MetricReader.SpanProcessor]
-// from the active TracerProvider leaves Point 4 inactive; these are rare and
-// accepted.
+// Besides the residual-loss conditions above, omitting
+// [MetricReader.SpanProcessor] from the active TracerProvider leaves Point 4
+// inactive; these are rare and accepted.
 type MetricReader struct {
 	// Embedded only to satisfy sdkmetric.Reader's unexported methods; do not
 	// call Collect directly. Drive scheduled exports via HTTPMiddleware and
