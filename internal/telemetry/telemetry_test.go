@@ -931,7 +931,7 @@ const (
 	skillResourceNameAttr = attribute.Key("gen_ai.skill.resource.name")
 )
 
-func TestWithErrorType_CanceledIgnored(t *testing.T) {
+func TestErrorTypeWith_CanceledIgnored(t *testing.T) {
 	err := errortype.With(fmt.Errorf("canceled: %w", context.Canceled), "SKILL_NOT_FOUND")
 	if got := notCanceledError(err); got != nil {
 		t.Fatalf("notCanceledError(%v) = %v, want nil", err, got)

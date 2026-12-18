@@ -31,6 +31,7 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/tool/skilltoolset"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
@@ -105,7 +106,7 @@ func skillToolByName(t *testing.T, src skill.Source, name string) toolinternal.F
 	return nil
 }
 
-func runSkillToolWithSpan(t *testing.T, ctx context.Context, fn toolinternal.FunctionTool, args map[string]any) (map[string]any, error) {
+func runSkillToolWithSpan(t *testing.T, ctx context.Context, fn toolinternal.FunctionTool, args map[string]any) (map[string]any, toolscope.Skill, error) {
 	t.Helper()
 	sctx, span := telemetry.StartExecuteToolSpan(ctx, telemetry.StartExecuteToolSpanParams{
 		ToolName:  fn.Name(),
@@ -121,7 +122,7 @@ func runSkillToolWithSpan(t *testing.T, ctx context.Context, fn toolinternal.Fun
 		Description: fn.Description(),
 		Error:       err,
 	})
-	return res, err
+	return res, toolscope.FromContext(sctx).Skill(), err
 }
 
 func spanAttrsMap(sp tracetest.SpanStub) map[attribute.Key]string {
@@ -159,15 +160,17 @@ func executeToolDurationErrorType(t *testing.T, reader *sdkmetric.ManualReader) 
 
 func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 	t.Run("load_skill confirmed stamps span name and attributes", func(t *testing.T) {
-		t.Cleanup(telemetry.ApplyEnv)
 		t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
-		telemetry.ApplyEnv()
 		exporter := tracetest.NewInMemoryExporter()
 		telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
 
 		tl := skillToolByName(t, newWeatherSkillSource(t), "load_skill")
-		if _, err := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "weather-report"}); err != nil {
+		_, sk, err := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "weather-report"})
+		if err != nil {
 			t.Fatalf("runSkillToolWithSpan failed: %v", err)
+		}
+		if !sk.Name.Confirmed() || sk.Name.Bounded() != "weather-report" {
+			t.Errorf("load_skill scope not confirmed: %+v", sk)
 		}
 
 		spans := exporter.GetSpans()
@@ -185,9 +188,7 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 	})
 
 	t.Run("load_skill failure in LoadInstructions leaves skill unconfirmed and maps error.type", func(t *testing.T) {
-		t.Cleanup(telemetry.ApplyEnv)
 		t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
-		telemetry.ApplyEnv()
 		exporter := tracetest.NewInMemoryExporter()
 		telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
 		reader := sdkmetric.NewManualReader()
@@ -195,9 +196,12 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 
 		src := &spySkillSource{Source: newWeatherSkillSource(t), loadInstrErr: skill.ErrResourceNotFound}
 		tl := skillToolByName(t, src, "load_skill")
-		_, runErr := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "weather-report"})
+		_, sk, runErr := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "weather-report"})
 		if !errors.Is(runErr, skill.ErrResourceNotFound) {
 			t.Fatalf("errors.Is(%v, ErrResourceNotFound) = false", runErr)
+		}
+		if sk.Name.Confirmed() {
+			t.Errorf("failed LoadInstructions must leave skill unconfirmed")
 		}
 
 		attrs := spanAttrsMap(exporter.GetSpans()[0])
@@ -212,7 +216,7 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("load_skill sentinel errors map to low-cardinality error.type and preserve errors.Is", func(t *testing.T) {
+	t.Run("load_skill sentinel and backend errors map to low-cardinality error.type and preserve errors.Is", func(t *testing.T) {
 		tests := []struct {
 			name     string
 			err      error
@@ -221,12 +225,12 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 			{"not found", skill.ErrSkillNotFound, "SKILL_NOT_FOUND"},
 			{"invalid name", skill.ErrInvalidSkillName, "INVALID_SKILL_NAME"},
 			{"invalid frontmatter", skill.ErrInvalidFrontmatter, "INVALID_FRONTMATTER"},
+			{"backend deadline exceeded", context.DeadlineExceeded, "REGISTRY_ERROR"},
+			{"unmapped backend error", errors.New("backend unavailable"), "REGISTRY_ERROR"},
 		}
 		for _, tc := range tests {
 			t.Run(tc.name, func(t *testing.T) {
-				t.Cleanup(telemetry.ApplyEnv)
 				t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
-				telemetry.ApplyEnv()
 				exporter := tracetest.NewInMemoryExporter()
 				telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
 				reader := sdkmetric.NewManualReader()
@@ -234,7 +238,7 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 
 				src := &spySkillSource{loadFMErr: tc.err}
 				tl := skillToolByName(t, src, "load_skill")
-				_, runErr := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "ghost"})
+				_, _, runErr := runSkillToolWithSpan(t, t.Context(), tl, map[string]any{"name": "ghost"})
 				if !errors.Is(runErr, tc.err) {
 					t.Fatalf("errors.Is(%v, %v) = false, want true", runErr, tc.err)
 				}
@@ -258,23 +262,21 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 	})
 
 	t.Run("empty arguments emit INVALID_ARGUMENTS without attaching skill telemetry", func(t *testing.T) {
-		t.Cleanup(telemetry.ApplyEnv)
 		t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
-		telemetry.ApplyEnv()
 		exporter := tracetest.NewInMemoryExporter()
 		telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
 
 		src := &spySkillSource{}
 		loadTl := skillToolByName(t, src, "load_skill")
-		if _, err := runSkillToolWithSpan(t, t.Context(), loadTl, map[string]any{"name": ""}); err == nil {
+		if _, _, err := runSkillToolWithSpan(t, t.Context(), loadTl, map[string]any{"name": ""}); err == nil {
 			t.Fatal("expected error for empty skill name")
 		}
 
 		resTl := skillToolByName(t, src, "load_skill_resource")
-		if _, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{"skill_name": "", "resource_path": "references/a.md"}); err == nil {
+		if _, _, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{"skill_name": "", "resource_path": "references/a.md"}); err == nil {
 			t.Fatal("expected error for empty skill_name")
 		}
-		if _, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{"skill_name": "s", "resource_path": ""}); err == nil {
+		if _, _, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{"skill_name": "s", "resource_path": ""}); err == nil {
 			t.Fatal("expected error for empty resource path")
 		}
 
@@ -293,17 +295,15 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 		}
 	})
 
-	t.Run("load_skill_resource stamps span and maps sentinel errors without extra source reads", func(t *testing.T) {
-		t.Cleanup(telemetry.ApplyEnv)
+	t.Run("load_skill_resource confirms on success and maps sentinel and backend errors without extra source reads", func(t *testing.T) {
 		t.Setenv(telemetryenv.SchemaVersionOptIn, "otel_semconv_1_44")
-		telemetry.ApplyEnv()
 		exporter := tracetest.NewInMemoryExporter()
 		telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exporter)))
 
 		src := &spySkillSource{Source: newWeatherSkillSource(t)}
 		resTl := skillToolByName(t, src, "load_skill_resource")
 
-		res, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{
+		res, sk, err := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{
 			"skill_name":    "weather-report",
 			"resource_path": "references/units.md",
 		})
@@ -312,6 +312,10 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 		}
 		if got, _ := res["content"].(string); !strings.Contains(got, "Celsius") {
 			t.Errorf("content = %v, want Celsius", res["content"])
+		}
+		if !sk.Name.Confirmed() || !sk.ResourcePath.Confirmed() ||
+			sk.Name.Bounded() != "weather-report" || sk.ResourcePath.Bounded() != "references/units.md" {
+			t.Errorf("successful load_skill_resource should confirm skill and resource path, got %+v", sk)
 		}
 		sp := exporter.GetSpans()[0]
 		if sp.Name != "execute_tool load_skill_resource" {
@@ -334,15 +338,19 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 			{"invalid resource path", "unknown/units.md", skill.ErrInvalidResourcePath, "INVALID_RESOURCE_PATH"},
 			{"resource not found", "references/missing.md", skill.ErrResourceNotFound, "RESOURCE_NOT_FOUND"},
 			{"skill not found", "references/units.md", skill.ErrSkillNotFound, "SKILL_NOT_FOUND"},
+			{"backend error", "references/units.md", context.DeadlineExceeded, "REGISTRY_ERROR"},
 		} {
 			exporter.Reset()
 			src.loadResErr = tc.err
-			_, runErr := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{
+			_, failSk, runErr := runSkillToolWithSpan(t, t.Context(), resTl, map[string]any{
 				"skill_name":    "weather-report",
 				"resource_path": tc.path,
 			})
 			if !errors.Is(runErr, tc.err) {
 				t.Fatalf("%s: errors.Is(%v, %v) = false", tc.name, runErr, tc.err)
+			}
+			if failSk.Name.Confirmed() || failSk.ResourcePath.Confirmed() {
+				t.Errorf("%s: failed load_skill_resource must stay unconfirmed, got %+v", tc.name, failSk)
 			}
 			sp := exporter.GetSpans()[0]
 			if sp.Name != "execute_tool load_skill_resource" {

@@ -61,7 +61,8 @@ func loadSkillResource(ctx agent.Context, args LoadSkillResourceArgs, source ski
 	if args.ResourcePath == "" {
 		return nil, errortype.With(fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName), errTypeInvalidArguments)
 	}
-	toolscope.FromContext(ctx).TrackSkillResourceLoad(args.SkillName, args.ResourcePath)
+	scope := toolscope.FromContext(ctx)
+	scope.TrackSkillResourceLoad(args.SkillName, args.ResourcePath)
 	reader, err := source.LoadResource(ctx, args.SkillName, args.ResourcePath)
 	if err != nil {
 		return nil, wrapSkillError(fmt.Errorf("load resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err))
@@ -71,8 +72,9 @@ func loadSkillResource(ctx agent.Context, args LoadSkillResourceArgs, source ski
 	}()
 	content, err := io.ReadAll(io.LimitReader(reader, maxResourceSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("read resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err)
+		return nil, wrapSkillError(fmt.Errorf("read resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err))
 	}
+	scope.ConfirmSkillResourceLoad()
 	if int64(len(content)) > maxResourceSize {
 		return nil, fmt.Errorf("resource '%s' from skill '%s' is too large (limit: %d bytes)", args.ResourcePath, args.SkillName, maxResourceSize)
 	}
