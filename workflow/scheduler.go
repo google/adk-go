@@ -145,6 +145,7 @@ type nodeRun struct {
 	err          error          // set on duplicate output or duplicate routing event
 	branch       string         // composite branch assigned at scheduling; used to stamp Event.Branch when the node leaves it empty
 	nodePath     string         // hierarchical path assigned at scheduling (e.g. "parent/child@1" or "child@1")
+	resumeInputs map[string]any // responses bound to this activation; nil for non-resume schedules
 
 	// interruptIDs are unresolved long-running tool call IDs raised by
 	// the node's events. A non-empty set at completion parks the node
@@ -481,7 +482,7 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	ns.Input = input
 	ns.TriggeredBy = triggeredBy
 	ns.Branch = branch
-	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath}
+	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath, resumeInputs: resumeInputs}
 
 	s.runCancels[name] = cancel
 	s.wg.Add(1)
@@ -733,13 +734,7 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 			if !draining {
 				// A retry continues the activation that failed, so it
 				// goes ahead of any activation deferred behind it.
-				s.dispatch(pendingActivation{
-					node:         it.node,
-					input:        it.input,
-					triggeredBy:  it.triggeredBy,
-					branch:       it.branch,
-					resumeInputs: it.resumeInputs,
-				})
+				s.dispatch(pendingActivation(it))
 			}
 		}
 	}
@@ -1067,7 +1062,11 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 				if ShouldRetry(cfg.RetryConfig, it.err, ns.Attempt) {
 					delay := CalculateDelay(cfg.RetryConfig, ns.Attempt)
 					ns.Status = NodePending
-					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, maps.Clone(ns.ResumedInputs), delay)
+					var retryResumeInputs map[string]any
+					if nr != nil {
+						retryResumeInputs = maps.Clone(nr.resumeInputs)
+					}
+					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, retryResumeInputs, delay)
 					// Return nil to continue the scheduler loop. Successors will
 					// be scheduled only when a retry attempt eventually succeeds
 					// and reaches the bottom of this function.

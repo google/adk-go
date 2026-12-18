@@ -17,6 +17,7 @@ package runner_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
 	"strconv"
@@ -862,4 +863,199 @@ func contentTexts(contents []*genai.Content) []string {
 		}
 	}
 	return texts
+}
+
+// TestRun_ReEntryRetryPreservesResumedInputsAndConsumesOnReplay verifies the
+// session-backed Runner path for a resumed re-entry node that retries after a
+// transient error: the retry sees the resumed input and completes without
+// re-prompting, the successor does not inherit the resumed input, and replaying
+// the same answer on a later turn yields workflow.ErrNothingToResume because
+// ReconstructRunState observes the completion marker.
+func TestRun_ReEntryRetryPreservesResumedInputsAndConsumesOnReplay(t *testing.T) {
+	var resumeAttempts, downstreamRuns atomic.Int32
+	var downstreamSawResumed atomic.Bool
+	var downstreamMatched atomic.Bool
+
+	ask := workflow.NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		reply, err := workflow.ResumeOrRequestInput(ctx, emit, session.RequestInput{
+			InterruptID: "approval",
+			Message:     "Please approve",
+		})
+		if err != nil {
+			return nil, err
+		}
+		if resumeAttempts.Add(1) == 1 {
+			return nil, errors.New("transient failure after approval")
+		}
+		return fmt.Sprintf("done:%v", reply), nil
+	}, workflow.NodeConfig{
+		RerunOnResume: new(true),
+		RetryConfig: &workflow.RetryConfig{
+			MaxAttempts:   3,
+			InitialDelay:  time.Millisecond,
+			BackoffFactor: 1.0,
+			ShouldRetry:   func(error) bool { return true },
+		},
+	})
+	downstream := workflow.NewFunctionNode("downstream", func(ctx agent.Context, in any) (any, error) {
+		downstreamRuns.Add(1)
+		if _, ok := ctx.ResumedInput("approval"); ok {
+			downstreamSawResumed.Store(true)
+		}
+		if in == "done:approved" {
+			downstreamMatched.Store(true)
+		}
+		return in, nil
+	}, workflow.NodeConfig{})
+
+	wfAgent, err := workflowagent.New(workflowagent.Config{
+		Name: "retry_reentry_wf",
+		Edges: []workflow.Edge{
+			{From: workflow.Start, To: ask},
+			{From: ask, To: downstream},
+		},
+	})
+	if err != nil {
+		t.Fatalf("workflowagent.New: %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             wfAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	runTurn := func(msg *genai.Content) (int, error) {
+		var prompts int
+		for ev, err := range r.Run(t.Context(), "u", "s1", msg, agent.RunConfig{}) {
+			if err != nil {
+				return prompts, err
+			}
+			if ev != nil && ev.RequestedInput != nil && ev.RequestedInput.InterruptID == "approval" {
+				prompts++
+			}
+		}
+		return prompts, nil
+	}
+
+	// Turn 1: initial run pauses for approval.
+	prompts, err := runTurn(genai.NewContentFromText("start", genai.RoleUser))
+	if err != nil {
+		t.Fatalf("turn 1 error: %v", err)
+	}
+	if prompts != 1 {
+		t.Fatalf("turn 1 prompt count = %d, want 1", prompts)
+	}
+
+	// Turn 2: answer resumes ask, attempt 1 fails transiently, attempt 2 succeeds.
+	reply := resumeContent("approval", workflow.WorkflowInputFunctionCallName, "approved")
+	prompts, err = runTurn(reply)
+	if err != nil {
+		t.Fatalf("turn 2 error: %v", err)
+	}
+	if prompts != 0 {
+		t.Fatalf("turn 2 re-prompted %d time(s), want 0", prompts)
+	}
+	if got := resumeAttempts.Load(); got != 2 {
+		t.Errorf("ask resume attempts = %d, want 2", got)
+	}
+	if got := downstreamRuns.Load(); got != 1 {
+		t.Errorf("downstream runs = %d, want 1", got)
+	}
+	if !downstreamMatched.Load() {
+		t.Error("downstream did not receive expected output")
+	}
+	if downstreamSawResumed.Load() {
+		t.Error("downstream inherited asker's resumed input")
+	}
+
+	// Turn 3: replaying the consumed answer must return ErrNothingToResume.
+	_, err = runTurn(reply)
+	if !errors.Is(err, workflow.ErrNothingToResume) {
+		t.Errorf("turn 3 replay error = %v, want ErrNothingToResume", err)
+	}
+	if got := resumeAttempts.Load(); got != 2 {
+		t.Errorf("ask resume attempts after replay = %d, want 2", got)
+	}
+	if got := downstreamRuns.Load(); got != 1 {
+		t.Errorf("downstream runs after replay = %d, want 1", got)
+	}
+}
+
+// TestRun_HandoffLoopBackRetryDoesNotReuseStaleResumedInputs checks that when a
+// handoff node completes on resume and a downstream node routes back to it as a
+// fresh activation, a transient retry of the loop-back activation does not
+// inherit the node's stale ResumedInputs from the first visit.
+func TestRun_HandoffLoopBackRetryDoesNotReuseStaleResumedInputs(t *testing.T) {
+	var calls, loopBackAttempt, checkCount atomic.Int32
+
+	ask := workflow.NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		c := calls.Add(1)
+		if c >= 2 && loopBackAttempt.Add(1) == 1 {
+			return nil, errors.New("transient error on loop-back")
+		}
+		return workflow.ResumeOrRequestInput(ctx, emit, session.RequestInput{
+			InterruptID: "approval",
+			Message:     fmt.Sprintf("Approve call %d?", c),
+		})
+	}, workflow.NodeConfig{
+		RetryConfig: &workflow.RetryConfig{
+			MaxAttempts:   3,
+			InitialDelay:  time.Millisecond,
+			BackoffFactor: 1.0,
+			ShouldRetry:   func(error) bool { return true },
+		},
+	})
+	check := workflow.NewEmittingFunctionNode("check", func(_ agent.Context, in any, emit func(*session.Event) error) (any, error) {
+		if checkCount.Add(1) == 1 {
+			if err := emit(&session.Event{Routes: []string{"again"}}); err != nil {
+				return nil, err
+			}
+		}
+		return in, nil
+	}, workflow.NodeConfig{})
+
+	wfAgent, err := workflowagent.New(workflowagent.Config{
+		Name: "loop_wf",
+		Edges: []workflow.Edge{
+			{From: workflow.Start, To: ask},
+			{From: ask, To: check},
+			{From: check, To: ask, Route: workflow.StringRoute("again")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("workflowagent.New: %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             wfAgent,
+		SessionService:    session.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	for _, err := range r.Run(t.Context(), "u", "s1", genai.NewContentFromText("start", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+	}
+	reply := resumeContent("approval", workflow.WorkflowInputFunctionCallName, "approved-item-1")
+	prompts := 0
+	for ev, err := range r.Run(t.Context(), "u", "s1", reply, agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("turn 2: %v", err)
+		}
+		if ev != nil && ev.RequestedInput != nil && ev.RequestedInput.InterruptID == "approval" {
+			prompts++
+		}
+	}
+	if prompts != 1 || checkCount.Load() != 1 || loopBackAttempt.Load() != 2 {
+		t.Fatalf("visit 2 auto-approved without prompting: prompts=%d checkCount=%d loopBackAttempts=%d, want 1, 1, and 2",
+			prompts, checkCount.Load(), loopBackAttempt.Load())
+	}
 }
