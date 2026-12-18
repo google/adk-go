@@ -25,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -38,9 +39,10 @@ import (
 // context and return a no-op span, so ending it cannot end the enclosing span.
 func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) (context.Context, *InvocationSpan) {
 	// A nested runner must not update or claim its caller's invocation span,
-	// nor attribute its calls to an enclosing agent.
+	// nor attribute its calls or skill telemetry to an enclosing scope.
 	ctx = context.WithValue(ctx, invocationScopeKey{}, nil)
 	ctx = metrics.ClearAgentScope(ctx)
+	ctx = toolscope.NewContext(ctx, nil)
 	if useLegacySchema() {
 		ctx, span := StartTrace(ctx, "invocation")
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}

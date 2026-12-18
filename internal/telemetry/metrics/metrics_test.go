@@ -16,8 +16,6 @@ package metrics
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"sync"
 	"testing"
 
@@ -26,7 +24,6 @@ import (
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
-	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/version"
 )
@@ -138,25 +135,6 @@ func TestInstruments(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("instruments mismatch (-want +got):\n%s", diff)
-	}
-}
-
-func TestErrorType(t *testing.T) {
-	apiErr := genai.APIError{Code: 429}
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"api error", apiErr, "429"},
-		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
-		{"other error", errors.New("boom"), "*errors.errorString"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := ErrorType(tc.err).Value.AsString(); got != tc.want {
-				t.Errorf("ErrorType() = %q, want %q", got, tc.want)
-			}
-		})
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -221,6 +222,7 @@ func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLi
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
 	spanCtx, scope := metrics.WithAgentScope(spanCtx)
+	spanCtx = toolscope.NewContext(spanCtx, nil)
 	emitsCallCounts := agentEmitsCallCounts(a)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
@@ -253,6 +255,7 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 	scope := workflowscope.New(parent, name)
 	spanCtx = workflowscope.NewContext(spanCtx, scope)
 	spanCtx = metrics.ClearAgentScope(spanCtx)
+	spanCtx = toolscope.NewContext(spanCtx, nil)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		onEnd: func(d time.Duration, err error) {
@@ -269,11 +272,12 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 }
 
 func startInvokeNodeSpan(ctx context.Context, ictx InvocationContext, n WorkflowNodeLike) (context.Context, trace.Span) {
-	return tracer().Start(ctx, fmt.Sprintf("invoke_node %s", n.Name()), trace.WithAttributes(
+	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_node %s", n.Name()), trace.WithAttributes(
 		semconv.GenAIOperationNameKey.String(invokeNodeOperationName),
 		genAINodeName.String(n.Name()),
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
+	return toolscope.NewContext(spanCtx, nil), span
 }
 
 // RecordPanicSpan opens a short dedicated node_panic span for a recovered
