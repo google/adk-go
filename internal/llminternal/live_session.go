@@ -15,7 +15,6 @@
 package llminternal
 
 import (
-	"context"
 	"io"
 	"iter"
 	"sync"
@@ -24,18 +23,11 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
-}
-
 type liveSessionImpl struct {
-	inputCh     chan agent.LiveRequest
-	outputCh    chan eventOrError
-	done        chan struct{}
-	closeOnce   sync.Once
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
+	inputCh   chan agent.LiveRequest
+	outputCh  chan eventOrError
+	done      chan struct{}
+	closeOnce sync.Once
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -57,50 +49,6 @@ func (s *liveSessionImpl) takeFinalError() error {
 	err := s.finalErr
 	s.finalErr = nil
 	return err
-}
-
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeTools == nil {
-		s.activeTools = make(map[string][]activeTask)
-	}
-	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
-}
-
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
-		return
-	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
-		delete(s.activeTools, toolName)
-	}
-}
-
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
-	for _, task := range tasks {
-		task.cancel()
-	}
-	delete(s.activeTools, toolName)
-	return true
 }
 
 type eventOrError struct {
