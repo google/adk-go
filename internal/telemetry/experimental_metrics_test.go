@@ -629,6 +629,9 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		if p.Value != 12 {
 			t.Errorf("legacy nested workflow input_tokens = %v, want 12", p.Value)
 		}
+		if pts := got["adk.experimental.invoke_workflow.compactions"]; len(pts) != 0 {
+			t.Errorf("legacy workflow emitted invoke_workflow.compactions = %+v, want none", pts)
+		}
 	})
 
 	t.Run("concurrent accumulation is race-free", func(t *testing.T) {

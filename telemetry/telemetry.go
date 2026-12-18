@@ -28,9 +28,9 @@
 // Experimental per-agent and per-workflow rollup metrics (adk.experimental.*)
 // are off by default. Set ADK_EXPERIMENTAL_TELEMETRY=true (or 1) to enable
 // all of them, or ADK_EXPERIMENTAL_TELEMETRY_FEATURES to a comma-separated
-// list of feature names (token_usage, workflow, compaction); per-workflow
-// token and compaction rollups require workflow alongside token_usage or
-// compaction.
+// list of feature names (token_usage, workflow, compaction). Per-workflow
+// token rollups require workflow and token_usage; compaction rollups require
+// workflow and compaction, and are only emitted under otel_semconv_1_44.
 package telemetry
 
 import (

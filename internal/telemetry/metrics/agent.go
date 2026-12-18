@@ -191,6 +191,10 @@ type InvokeWorkflowParams struct {
 	// Nested sets gen_ai.workflow.nested on gen_ai.invoke_workflow.duration
 	// (caller gates this on the active telemetry schema).
 	Nested bool
+	// EmitCompactions records adk.experimental.invoke_workflow.compactions when
+	// compaction metrics are enabled. Callers leave this false under the legacy
+	// schema, where post-invocation compactions run outside any workflow scope.
+	EmitCompactions bool
 	// Scope carries experimental workflow rollups; experimental metrics always
 	// mark nested from Scope's parent chain regardless of Nested.
 	Scope    *workflowscope.Scope
@@ -226,7 +230,7 @@ func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 	}
 	i.invokeWorkflowInferenceCalls.Record(ctx, params.Scope.InferenceCalls(), expOpt)
 	i.invokeWorkflowToolCalls.Record(ctx, params.Scope.ToolCalls(), expOpt)
-	if params.Scope.Features().Has(experimental.Compaction) {
+	if params.EmitCompactions && params.Scope.Features().Has(experimental.Compaction) {
 		i.invokeWorkflowCompactions.Record(ctx, params.Scope.Compactions(), expOpt)
 	}
 }

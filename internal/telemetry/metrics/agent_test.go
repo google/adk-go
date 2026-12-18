@@ -317,15 +317,15 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		accumulateTokens(agentCtx, tokenusage.Usage{Input: 40, Output: 10, CacheRead: 5, Reasoning: 2, ToolInput: 3})
 
 		RecordInvokeAgent(agentCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: agent, Duration: time.Second})
-		RecordInvokeWorkflow(innerCtx, InvokeWorkflowParams{WorkflowName: "inner", Nested: false, Scope: inner, Duration: time.Second})
-		RecordInvokeWorkflow(outerCtx, InvokeWorkflowParams{WorkflowName: "outer", Nested: false, Scope: outer, Duration: 2 * time.Second})
+		RecordInvokeWorkflow(innerCtx, InvokeWorkflowParams{WorkflowName: "inner", Nested: false, EmitCompactions: true, Scope: inner, Duration: time.Second})
+		RecordInvokeWorkflow(outerCtx, InvokeWorkflowParams{WorkflowName: "outer", Nested: false, EmitCompactions: false, Scope: outer, Duration: 2 * time.Second})
 
 		got := collectMetrics(t, reader)
 		if pts := got["adk.experimental.invoke_agent.total_tokens"]; len(pts) != 1 || pts[0].Value != 50 {
 			t.Errorf("invoke_agent.total_tokens = %+v, want 50", pts)
 		}
-		if pts := got["adk.experimental.invoke_workflow.compactions"]; len(pts) != 2 {
-			t.Fatalf("invoke_workflow.compactions = %+v, want 2 points", pts)
+		if pts := got["adk.experimental.invoke_workflow.compactions"]; len(pts) != 1 || pts[0].Attrs[genAIWorkflowName] != "inner" || pts[0].Value != 1 {
+			t.Fatalf("invoke_workflow.compactions = %+v, want single inner point=1 (outer omitted with EmitCompactions=false)", pts)
 		}
 		// Duration omits nested when Nested=false, while experimental metrics still mark nested via Scope.Nested().
 		for _, p := range got["gen_ai.invoke_workflow.duration"] {

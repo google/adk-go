@@ -289,6 +289,74 @@ func TestExperimentalMetrics_RunnerCompaction(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("workflowagent root omits compactions under legacy schema rather than emitting zero", func(t *testing.T) {
+		for _, schema := range []string{"otel_semconv_1_44", "otel_semconv_1_36"} {
+			t.Run(schema, func(t *testing.T) {
+				reader := setupExperimentalTelemetry(t)
+				t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schema)
+
+				node, err := workflow.NewAgentNode(newAssistant(t), workflow.NodeConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wf, err := workflowagent.New(workflowagent.Config{
+					Name:  "wf_root",
+					Edges: workflow.Chain(workflow.Start, node),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				svc := session.InMemoryService()
+				sess := seedSession(t, svc, "app", "u", 0)
+				r, err := runner.New(runner.Config{
+					AppName:        "app",
+					Agent:          wf,
+					SessionService: svc,
+					Compaction: &compaction.Config{
+						CompactionInterval: 2,
+						Summarizer:         fixedSummarizer{text: "summary"},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				drainRun(t, r.Run(t.Context(), "u", sess.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}))
+
+				// Confirm sliding-window compaction actually stored a summary under both schemas.
+				stored, err := svc.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: sess.ID()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var storedCompactions int
+				for ev := range stored.Session.Events().All() {
+					if ev.Actions.Compaction != nil {
+						storedCompactions++
+					}
+				}
+				if storedCompactions != 1 {
+					t.Fatalf("stored compaction events = %d, want 1", storedCompactions)
+				}
+
+				got := collectIntHistograms(t, reader)
+				pts := got["adk.experimental.invoke_workflow.compactions"]
+				if schema == "otel_semconv_1_36" {
+					if len(pts) != 0 {
+						t.Errorf("legacy schema emitted invoke_workflow.compactions = %+v, want none", pts)
+					}
+					return
+				}
+				wantAttrs := map[string]string{
+					"adk.experimental.root_agent.name": "wf_root",
+					"gen_ai.workflow.name":             "wf_root",
+				}
+				if p := findRunnerPoint(t, pts, wantAttrs); p.Sum != 1 || p.Count != 1 {
+					t.Errorf("compactions = %+v, want sum=1 count=1", p)
+				}
+			})
+		}
+	})
 }
 
 func TestExperimentalMetrics_ParallelAgent(t *testing.T) {

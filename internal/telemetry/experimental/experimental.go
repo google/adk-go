@@ -36,7 +36,8 @@ const (
 	// Workflow gates experimental per-workflow rollup metrics (token rollups
 	// also require TokenUsage).
 	Workflow
-	// Compaction gates experimental per-workflow compaction count metrics.
+	// Compaction gates experimental per-workflow compaction count metrics
+	// (requires Workflow).
 	Compaction
 	all = ^Features(0)
 )

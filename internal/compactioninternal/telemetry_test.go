@@ -860,12 +860,12 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 
 	tests := []struct {
 		name string
-		run  func(ctx context.Context)
+		run  func(t *testing.T, ctx context.Context)
 		want int64
 	}{
 		{
 			name: "sliding window stored",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
 				if _, err := slidingWindowStored(ctx, cfg, &staticSession{events: events}); err != nil {
 					t.Fatalf("slidingWindowStored: %v", err)
@@ -875,7 +875,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "sliding window discarded after race still counts",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
 				summary, finish, err := SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
 				if err != nil || summary == nil {
@@ -887,7 +887,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "sliding window failed in finish still counts",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{summary: "SUM"}}
 				summary, finish, err := SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
 				if err != nil || summary == nil {
@@ -899,7 +899,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "tail retention stored",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 1, Summarizer: &fakeSummarizer{summary: "SUM"}}
 				if _, err := tailRetentionStored(ctx, cfg, &staticSession{events: overThreshold}, TurnScope{}, nil, nil); err != nil {
 					t.Fatalf("tailRetentionStored: %v", err)
@@ -909,7 +909,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "summarizer error does not count",
-			run: func(ctx context.Context) {
+			run: func(_ *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &usageReportingFailer{}}
 				_, _ = slidingWindowStored(ctx, cfg, &staticSession{events: events})
 			},
@@ -917,7 +917,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "summarizer decline does not count",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &fakeSummarizer{}}
 				if _, err := slidingWindowStored(ctx, cfg, &staticSession{events: events}); err != nil {
 					t.Fatalf("slidingWindowStored: %v", err)
@@ -927,7 +927,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "summarizer panic does not count",
-			run: func(ctx context.Context) {
+			run: func(_ *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{CompactionInterval: 2, Summarizer: &panickingSummarizer{}}
 				defer func() { _ = recover() }()
 				_, _, _ = SlidingWindow(ctx, cfg, &staticSession{events: events}, "")
@@ -936,7 +936,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 		},
 		{
 			name: "pre-summarizer decline does not count",
-			run: func(ctx context.Context) {
+			run: func(t *testing.T, ctx context.Context) {
 				cfg := &compaction.Config{TokenThreshold: 100, EventRetentionSize: 10, Summarizer: &fakeSummarizer{summary: "SUM"}}
 				if _, err := tailRetentionStored(ctx, cfg, &staticSession{events: overThreshold}, TurnScope{}, nil, nil); err != nil {
 					t.Fatalf("tailRetentionStored: %v", err)
@@ -956,7 +956,7 @@ func TestCompactionCountsTowardWorkflowMetric(t *testing.T) {
 			telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 
 			wfCtx, wfSpan := telemetry.StartInvocationSpan(t.Context(), stubRootAgent{name: "root"}, "s1")
-			tc.run(wfCtx)
+			tc.run(t, wfCtx)
 			wfSpan.End()
 
 			if got := collectCompactions(t, reader); got != tc.want {
