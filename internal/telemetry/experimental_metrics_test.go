@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
@@ -831,4 +832,40 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			t.Errorf("canceled skill.loads attrs mismatch (-want +got):\n%s", diff)
 		}
 	})
+}
+
+func TestSkillLoadMetricsWhenSpanSampledOut(t *testing.T) {
+	t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+	t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow,skills")
+	t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+	OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.NeverSample())))
+	reader := setupTestMeter(t)
+
+	ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+	root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "specialist"}
+
+	wfCtx, wfSpan := StartInvocationSpan(t.Context(), root, "s1")
+	agentCtx, agentSpan := startAgentSpan(wfCtx, ictx, root)
+	toolCtx, toolSpan := StartExecuteToolSpan(agentCtx, StartExecuteToolSpanParams{
+		ToolName:  "load_skill",
+		AgentName: root.Name(),
+	})
+	sc := toolscope.FromContext(toolCtx)
+	sc.TrackSkillLoad("weather-report")
+	sc.ConfirmSkillLoad("weather-report", "Formats weather.")
+	toolSpan.End()
+	agentSpan.End()
+	wfSpan.End()
+
+	got := collectMetrics(t, reader)
+	for _, name := range []string{
+		"adk.experimental.skill.loads",
+		"adk.experimental.invoke_agent.skill.loads",
+		"adk.experimental.invoke_workflow.skill.loads",
+	} {
+		pts := got[name]
+		if len(pts) != 1 || pts[0].Value != 1 {
+			t.Errorf("%s = %+v, want 1 point with value 1 when tracing is sampled out", name, pts)
+		}
+	}
 }
