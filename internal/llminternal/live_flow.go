@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -142,302 +143,122 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	// Snapshot synchronously before starting the background goroutine so
 	// callers may reuse or mutate LiveRunConfig once RunLive returns, and
 	// reconnect handle updates never leak back into runCfg.Live.
-	live := CloneLiveRunConfig(runCfg.Live)
+	liveRunConfig := CloneLiveRunConfig(runCfg.Live)
 
 	sess := newLiveSessionImpl()
-	streams := newToolStreams(sess.Send)
-	var audioCache *AudioCacheManager
-	if live.SaveLiveBlob {
-		audioCache = NewAudioCacheManager()
-	}
 
 	go func() {
 		defer func() {
 			_ = sess.Close()
 		}()
-
-		nreq := &model.LLMRequest{
-			Model: f.Model.Name(),
+		var audioCache *AudioCacheManager
+		if liveRunConfig.SaveLiveBlob {
+			audioCache = NewAudioCacheManager()
 		}
-		// Scope live preprocessing to this Flow's preprocess call so nested
-		// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
-		// their OutputSchema handling.
-		for ev, err := range f.preprocess(withLivePreprocess(ctx, f), nreq) {
-			if err != nil {
-				sess.pushError(err)
-				return
-			}
-			if ev != nil {
-				if !sess.pushEvent(ev) {
-					return
-				}
-			}
+		iCtx, _ := ctx.(*icontext.InvocationContext)
+		r := &liveRun{
+			flow:       f,
+			iCtx:       iCtx,
+			sess:       sess,
+			streams:    newToolStreams(sess.Send),
+			audioCache: audioCache,
 		}
-
-		// Snapshot tools after preprocess (toolProcessor populates f.Tools).
-		tools := make(map[string]tool.Tool, len(f.Tools))
-		for _, t := range f.Tools {
-			tools[t.Name()] = t
-		}
-
-		liveConnectConfig := buildLiveConnectConfig(f.Model.Name(), nreq.Config, live)
-		isVertexAI := googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI
-
-		iCtx, isIContext := ctx.(*icontext.InvocationContext)
-		reconnector := newLiveReconnector(f.reconnect)
-		reconnecting := false
-
-		for {
-			if isIContext {
-				liveConnectConfig.SessionResumption = resumptionConfig(liveConnectConfig.SessionResumption, iCtx.LiveSessionResumptionHandle(), isVertexAI)
-			}
-			// TODO(kdroste): refactor underlying context
-			connCtx, cancelConn := context.WithCancel(ctx)
-
-			if liveConnectConfig.SessionResumption != nil {
-				log.Printf("connecting with live session handle: %s\n", liveConnectConfig.SessionResumption.Handle) //nolint:forbidigo // pre-slog call site
-			}
-			liveSession, err := client.Live.Connect(connCtx, f.Model.Name(), liveConnectConfig)
-			if err != nil {
-				cancelConn()
-				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
-				if !reconnecting {
-					sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
-					return
-				}
-				// genai returns without closing the socket it dialed when the
-				// setup write fails, and it dials with a context-less dialer,
-				// so cancelConn cannot release it either. Each budgeted redial
-				// against such an endpoint strands one fd until the process
-				// exits; the reconnector's bounds cap how many.
-				if waitErr := reconnector.wait(ctx, sess.done, err, 0, false); waitErr != nil {
-					if !errors.Is(waitErr, errLiveSessionClosed) {
-						sess.pushError(waitErr)
-					}
-					return
-				}
-				continue
-			}
-
-			reconnecting = true
-			connectedAt := time.Now()
-			var liveSessionID string
-			if liveSession.SetupComplete != nil {
-				liveSessionID = liveSession.SetupComplete.SessionID
-			}
-			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
-
-			cleanup := func() {
-				cancelConn()
-				_ = liveConn.Close()
-			}
-
-			eventsChan := make(chan *session.Event)
-			// Producers must guard sends with connCtx: once a reconnect (or any
-			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
-			// what unblocks them (issue #1152).
-			errChan := make(chan liveConnError)
-
-			// Send preprocessed content directly to model if any exists after
-			// early preprocessing, unless this connection resumes a session: the
-			// server restores that session's history from the handle, so
-			// replaying it would put the conversation in twice and, when it ends
-			// on a user turn, have the model answer that turn again. This
-			// matches adk-python, which skips send_history while it holds a
-			// resumption handle (live/_live_llm_flow.py).
-			resuming := liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != ""
-			if len(nreq.Contents) > 0 && !resuming {
-				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
-					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
-					sess.pushError(err)
-					// cleanup, not a bare return: genai dials the live socket
-					// with a context-less websocket.DefaultDialer.Dial, and
-					// nothing in the SDK watches a context, so only an explicit
-					// Close releases it. Returning without cleanup strands the
-					// connection for the life of the process.
-					cleanup()
-					return
-				}
-			}
-
-			// Reading from model loop
-			go func() {
-				for {
-					resp, err := liveConn.Recv(connCtx)
-					if err != nil {
-						select {
-						case errChan <- liveConnError{err: err, at: time.Now()}:
-						case <-connCtx.Done():
-						}
-						return
-					}
-					if resp != nil {
-						if resp.LiveSessionID == "" {
-							resp.LiveSessionID = liveSessionID
-						}
-						if resp.SessionResumptionHandle != "" {
-							if isIContext {
-								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
-								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
-							}
-						}
-						if isEmptyLiveResponse(resp) {
-							continue
-						}
-						ev := session.NewEvent(ctx, ctx.InvocationID())
-						ev.Author = ctx.Agent().Name()
-						ev.LLMResponse = *resp
-						select {
-						case eventsChan <- ev:
-						case <-connCtx.Done():
-							return
-						}
-					}
-				}
-			}()
-
-			// Sending to model loop
-			go func() {
-				for {
-					select {
-					case <-connCtx.Done():
-						return
-					case req, ok := <-sess.inputCh:
-						if !ok {
-							return
-						}
-						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-						}
-						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok && audioCache != nil && isValidAudioMIMEType(blob.MIMEType) {
-								audioCache.CacheInput(ctx, blob.Data, blob.MIMEType)
-							}
-							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-						}
-					}
-				}
-			}()
-
-			// pendingSend holds a function response awaiting delivery to the
-			// model, queued on sess.inputCh so the sender goroutine is the
-			// connection's only writer; a direct write from this loop races
-			// it and panics (#1819). It is declared inside the per-connection
-			// loop, so a response pending when the connection drops is
-			// discarded with the socket: carrying one across needs the value
-			// to survive until the write is confirmed, which stays open on
-			// #1819.
-			var pendingSend *genai.Content
-			var deliveredContent bool
-
-			var dropErr *liveConnError
-			for dropErr == nil {
-				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is delivered, so a second tool
-				// response cannot overwrite the first (nil channel cases never
-				// fire in a select).
-				eventCase := eventsChan
-				var inputCase chan agent.LiveRequest
-				var inputReq agent.LiveRequest
-				if pendingSend != nil {
-					inputCase = sess.inputCh
-					inputReq = agent.LiveRequest{Content: pendingSend}
-					eventCase = nil
-				}
-				select {
-				case ev := <-eventCase:
-					// Check before handleLiveModelEvent: downstream OnEvent plugins may
-					// mutate *ev in place during pushEvent.
-					if ev.LLMResponse.Content != nil {
-						deliveredContent = true
-					}
-					toolResp, stop, err := handleLiveModelEvent(ctx, f, sess, streams, audioCache, tools, ev)
-					if err != nil {
-						sess.pushError(err)
-						cleanup()
-						return
-					}
-					if stop {
-						cleanup()
-						return
-					}
-					pendingSend = toolResp
-				case inputCase <- inputReq:
-					pendingSend = nil
-				case ce := <-errChan:
-					if isResumable(ce.err) {
-						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-						dropErr = &ce
-						break // Break the select
-					}
-					// pushError would park here until the consumer pulls from
-					// outputCh, but the consumer may already be blocked in Send,
-					// which only Close can release. Buffer the terminal error so
-					// the iterator can deliver it; the deferred Close above ends
-					// waits in Send and recvIter when this goroutine returns.
-					sess.setFinalError(ce.err)
-					cleanup()
-					return
-				case <-sess.done:
-					cleanup()
-					return
-				case <-ctx.Done():
-					sess.pushError(ctx.Err())
-					cleanup()
-					return
-				}
-			}
-
-			// Cleanup before waiting to reconnect.
-			cleanup()
-
-			if dropErr == nil {
-				break
-			}
-			// Score the connection's life from where the error was produced,
-			// not from here: the event loop also runs tools and blocks on the
-			// caller, and crediting that time as uptime would let a flapping
-			// backend pass as healthy.
-			if err := reconnector.wait(ctx, sess.done, dropErr.err, dropErr.at.Sub(connectedAt), deliveredContent); err != nil {
-				if !errors.Is(err, errLiveSessionClosed) {
-					sess.pushError(err)
-				}
-				return
-			}
-		}
+		r.run(ctx, client, liveRunConfig)
 	}()
 
 	return sess, sess.recvIter(), nil
 }
 
-func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessionImpl, streams *toolStreams, audioCache *AudioCacheManager, tools map[string]tool.Tool, ev *session.Event) (toolResp *genai.Content, stop bool, err error) {
+// liveRun orchestrates one Flow.RunLive invocation across reconnects,
+// composing the caller pipe (sess), active streaming tools (streams),
+// optional audio cache (audioCache), and resolved tool lookup map.
+type liveRun struct {
+	flow       *Flow
+	iCtx       *icontext.InvocationContext
+	sess       *liveSessionImpl
+	streams    *toolStreams
+	audioCache *AudioCacheManager
+	tools      map[string]tool.Tool
+}
+
+func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRunConfig *agent.LiveRunConfig) {
+	req := &model.LLMRequest{
+		Model: r.flow.Model.Name(),
+	}
+	// Scope live preprocessing to this Flow's preprocess call so nested
+	// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
+	// their OutputSchema handling.
+	for ev, err := range r.flow.preprocess(withLivePreprocess(ctx, r.flow), req) {
+		if err != nil {
+			r.sess.pushError(err)
+			return
+		}
+		if ev != nil && !r.sess.pushEvent(ev) {
+			return
+		}
+	}
+
+	// Snapshot tools after preprocess (toolProcessor populates r.flow.Tools).
+	r.tools = make(map[string]tool.Tool, len(r.flow.Tools))
+	for _, t := range r.flow.Tools {
+		r.tools[t.Name()] = t
+	}
+
+	connectCfg := buildLiveConnectConfig(r.flow.Model.Name(), req.Config, liveRunConfig)
+	isVertexAI := googlellm.GetGoogleLLMVariant(r.flow.Model) == genai.BackendVertexAI
+	reconnector := newLiveReconnector(r.flow.reconnect)
+
+	for firstConnect := true; ; firstConnect = false {
+		if r.iCtx != nil {
+			connectCfg.SessionResumption = resumptionConfig(connectCfg.SessionResumption, r.iCtx.LiveSessionResumptionHandle(), isVertexAI)
+		}
+		var handle string
+		if connectCfg.SessionResumption != nil {
+			handle = connectCfg.SessionResumption.Handle
+			log.Printf("connecting with live session handle: %s\n", handle) //nolint:forbidigo // pre-slog call site
+		}
+		// Replay preprocessed history only on a fresh connection: when resuming
+		// with a handle, the server restores history itself and replaying it
+		// would duplicate the conversation (matching adk-python's live flow).
+		var history []*genai.Content
+		if handle == "" {
+			history = req.Contents
+		}
+
+		res := r.newConnLoop().dialAndServe(ctx, client, connectCfg, history)
+		if res.dialErr != nil && firstConnect {
+			r.sess.pushError(fmt.Errorf("failed to connect live session: %w", res.dialErr))
+			return
+		}
+		if retryErr := cmp.Or(res.dialErr, res.resumableErr); retryErr != nil {
+			if err := reconnector.wait(ctx, r.sess.done, retryErr, res.uptime, res.deliveredContent); err != nil {
+				if !errors.Is(err, errLiveSessionClosed) {
+					r.sess.pushError(err)
+				}
+				return
+			}
+			continue
+		}
+		return
+	}
+}
+
+func (r *liveRun) handleModelEvent(ctx agent.InvocationContext, ev *session.Event) (toolResp *genai.Content, stop bool, err error) {
 	if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
 		(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
 		ev.LiveSessionID = ""
 	}
-	if audioCache != nil && ev.LLMResponse.Content != nil {
+	if r.audioCache != nil && ev.LLMResponse.Content != nil {
 		for _, part := range ev.LLMResponse.Content.Parts {
 			if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
-				audioCache.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
+				r.audioCache.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
 			}
 		}
 	}
 
 	fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
 	if len(fnCalls) > 0 {
-		ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
+		ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, r.tools)
 	}
 
 	// Snapshot fields read after sess.pushEvent(ev); downstream consumers
@@ -453,7 +274,7 @@ func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessio
 			}
 		}
 	}
-	shouldFlush := audioCache != nil && (interrupted || turnComplete)
+	shouldFlush := r.audioCache != nil && (interrupted || turnComplete)
 	// On a barge-in (interrupted without turnComplete), deliver interrupted
 	// before saving model audio so callers can stop playback immediately;
 	// otherwise save before turnComplete so callers stopping at turnComplete
@@ -462,15 +283,15 @@ func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessio
 	isBargeIn := interrupted && !turnComplete
 	flushUser := turnComplete && !interrupted
 	if shouldFlush && !isBargeIn {
-		if !flushLiveAudio(ctx, sess, audioCache, flushUser) {
+		if !flushLiveAudio(ctx, r.sess, r.audioCache, flushUser) {
 			return nil, true, nil
 		}
 	}
-	if !sess.pushEvent(ev) {
+	if !r.sess.pushEvent(ev) {
 		return nil, true, nil
 	}
 	if shouldFlush && isBargeIn {
-		if !flushLiveAudio(ctx, sess, audioCache, false) {
+		if !flushLiveAudio(ctx, r.sess, r.audioCache, false) {
 			return nil, true, nil
 		}
 	}
@@ -478,14 +299,14 @@ func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessio
 	if len(fnCalls) == 0 {
 		return nil, false, nil
 	}
-	respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, streams)
+	respEv, err := r.flow.handleLiveFunctionCalls(ctx, r.tools, &callResp, r.streams)
 	if err != nil {
 		return nil, true, err
 	}
 	if respEv == nil {
 		return nil, false, nil
 	}
-	if !sess.pushEvent(respEv) {
+	if !r.sess.pushEvent(respEv) {
 		return nil, true, nil
 	}
 	for fr := range respEv.LLMResponse.FunctionResponses() {
@@ -495,6 +316,213 @@ func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessio
 		}
 	}
 	return respEv.LLMResponse.Content, false, nil
+}
+
+// liveConnResult summarizes how a single live WebSocket connection ended.
+// At most one of dialErr or resumableErr is non-nil; both are nil when the
+// connection ended cleanly or already reported its terminal error on sess.
+type liveConnResult struct {
+	dialErr          error
+	resumableErr     error
+	uptime           time.Duration
+	deliveredContent bool
+}
+
+// liveConnLoop owns one live WebSocket connection from dial and initial
+// history replay through directional server-receive/server-send pump teardown.
+// A fresh liveConnLoop is created for each dial so per-connection channels and
+// state cannot leak across reconnects; fields are immutable once the pumps
+// start.
+type liveConnLoop struct {
+	run           *liveRun
+	conn          *googlellm.LiveConnection
+	liveSessionID string
+	eventsCh      chan *session.Event
+	errCh         chan liveConnError
+}
+
+func (r *liveRun) newConnLoop() *liveConnLoop {
+	return &liveConnLoop{
+		run:      r,
+		eventsCh: make(chan *session.Event),
+		// Producers must guard sends with connCtx: once a reconnect (or any
+		// teardown) abandons these unbuffered channels, dialAndServe's deferred
+		// cancelConn is what unblocks them (issue #1152).
+		errCh: make(chan liveConnError),
+	}
+}
+
+// dialAndServe establishes one live WebSocket connection and runs its
+// server-receive/server-send pumps and event loop until teardown or error.
+func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.Client, connectCfg *genai.LiveConnectConfig, history []*genai.Content) liveConnResult {
+	// TODO(kdroste): refactor underlying context
+	connCtx, cancelConn := context.WithCancel(ctx)
+
+	// genai returns (nil, err) without closing the socket if the setup write
+	// fails, and dials without ctx; the caller's reconnector bounds how many
+	// fds a broken endpoint can strand.
+	rawConn, err := client.Live.Connect(connCtx, c.run.flow.Model.Name(), connectCfg)
+	if err != nil {
+		cancelConn()
+		log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
+		return liveConnResult{dialErr: err}
+	}
+	connectedAt := time.Now()
+	if rawConn.SetupComplete != nil {
+		c.liveSessionID = rawConn.SetupComplete.SessionID
+	}
+	c.conn = googlellm.NewLiveConnection(rawConn, c.run.flow.Model.Name())
+
+	defer func() {
+		cancelConn()
+		// Close explicitly: genai dials the live socket with a context-less
+		// websocket.DefaultDialer.Dial, so only Close releases it.
+		_ = c.conn.Close()
+	}()
+
+	if len(history) > 0 {
+		if err := c.conn.SendHistory(ctx, history); err != nil {
+			log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
+			c.run.sess.pushError(err)
+			return liveConnResult{}
+		}
+	}
+
+	go c.receiveFromServer(ctx, connCtx)
+	go c.sendToServer(ctx, connCtx)
+
+	// pendingSend holds a function response awaiting delivery to the model,
+	// queued on sess.inputCh so sendToServer is the connection's only writer;
+	// a direct write from this loop races it and panics (#1819). It lives on
+	// this connection, so a response pending when the socket drops is
+	// discarded with the socket (tracked on #1819).
+	var pendingSend *genai.Content
+	var deliveredContent bool
+
+	for {
+		// Arm the inputCh send only while a response is pending, and hold
+		// further events until it is delivered, so a second tool response
+		// cannot overwrite the first (nil channel cases never fire in select).
+		eventCase := c.eventsCh
+		var inputCase chan agent.LiveRequest
+		var inputReq agent.LiveRequest
+		if pendingSend != nil {
+			inputCase = c.run.sess.inputCh
+			inputReq = agent.LiveRequest{Content: pendingSend}
+			eventCase = nil
+		}
+
+		select {
+		case ev := <-eventCase:
+			// Check before handleModelEvent: downstream OnEvent plugins may
+			// mutate *ev in place during pushEvent.
+			if ev.LLMResponse.Content != nil {
+				deliveredContent = true
+			}
+			toolResp, stop, err := c.run.handleModelEvent(ctx, ev)
+			if err != nil {
+				c.run.sess.pushError(err)
+				return liveConnResult{}
+			}
+			if stop {
+				return liveConnResult{}
+			}
+			pendingSend = toolResp
+		case inputCase <- inputReq:
+			pendingSend = nil
+		case ce := <-c.errCh:
+			if isResumable(ce.err) {
+				log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
+				// Score the connection's life from where the error was
+				// produced, not from here: this loop also runs tools and
+				// blocks on the caller, and crediting that time as uptime
+				// would let a flapping backend pass as healthy.
+				return liveConnResult{
+					resumableErr:     ce.err,
+					uptime:           ce.at.Sub(connectedAt),
+					deliveredContent: deliveredContent,
+				}
+			}
+			// pushError would park here until the consumer pulls from
+			// outputCh, but the consumer may already be blocked in Send,
+			// which only Close can release. Buffer the terminal error so
+			// the iterator can deliver it; RunLive's deferred Close ends
+			// waits in Send and recvIter when this goroutine returns.
+			c.run.sess.setFinalError(ce.err)
+			return liveConnResult{}
+		case <-c.run.sess.done:
+			return liveConnResult{}
+		case <-ctx.Done():
+			c.run.sess.pushError(ctx.Err())
+			return liveConnResult{}
+		}
+	}
+}
+
+func (c *liveConnLoop) receiveFromServer(ctx agent.InvocationContext, connCtx context.Context) {
+	for {
+		resp, err := c.conn.Recv(connCtx)
+		if err != nil {
+			c.reportErr(connCtx, err)
+			return
+		}
+		if resp == nil {
+			continue
+		}
+		if resp.LiveSessionID == "" {
+			resp.LiveSessionID = c.liveSessionID
+		}
+		if h := resp.SessionResumptionHandle; h != "" && c.run.iCtx != nil {
+			log.Printf("received session resumption handle: %s\n", h) //nolint:forbidigo // pre-slog call site
+			c.run.iCtx.SetLiveSessionResumptionHandle(h)
+		}
+		if isEmptyLiveResponse(resp) {
+			continue
+		}
+		ev := session.NewEvent(ctx, ctx.InvocationID())
+		ev.Author = ctx.Agent().Name()
+		ev.LLMResponse = *resp
+		select {
+		case c.eventsCh <- ev:
+		case <-connCtx.Done():
+			return
+		}
+	}
+}
+
+func (c *liveConnLoop) sendToServer(ctx agent.InvocationContext, connCtx context.Context) {
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case req, ok := <-c.run.sess.inputCh:
+			if !ok {
+				return
+			}
+			if req.Content != nil {
+				if err := c.conn.SendContent(connCtx, req.Content); err != nil {
+					c.reportErr(connCtx, err)
+					return
+				}
+			}
+			if hasRealtimeInput(req.RealtimeInput) {
+				if blob, ok := req.RealtimeInput.(*genai.Blob); ok && c.run.audioCache != nil && isValidAudioMIMEType(blob.MIMEType) {
+					c.run.audioCache.CacheInput(ctx, blob.Data, blob.MIMEType)
+				}
+				if err := c.conn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
+					c.reportErr(connCtx, err)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *liveConnLoop) reportErr(connCtx context.Context, err error) {
+	select {
+	case c.errCh <- liveConnError{err: err, at: time.Now()}:
+	case <-connCtx.Done():
+	}
 }
 
 func buildLiveConnectConfig(modelName string, reqConfig *genai.GenerateContentConfig, liveRunConfig *agent.LiveRunConfig) *genai.LiveConnectConfig {
