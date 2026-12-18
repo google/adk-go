@@ -376,4 +376,44 @@ func TestEnforceStrictOpenAISchema(t *testing.T) {
 			t.Fatalf("minimum decoded as %T (%v), want numeric JSON value", minVal, minVal)
 		}
 	})
+
+	t.Run("nullable object type array enforces strict schema", func(t *testing.T) {
+		schema := map[string]any{
+			"type": []any{"null", "object"},
+			"properties": map[string]any{
+				"city": map[string]any{"type": "string"},
+				"unit": map[string]any{"type": "string"},
+			},
+			"required": []any{"city"},
+		}
+
+		EnforceStrictOpenAISchema(schema)
+
+		if got := schema["additionalProperties"]; got != false {
+			t.Fatalf("additionalProperties = %v, want false", got)
+		}
+		wantReq := []string{"city", "unit"}
+		if got := schema["required"]; !reflect.DeepEqual(got, wantReq) {
+			t.Fatalf("required = %#v, want %#v", got, wantReq)
+		}
+	})
+
+	t.Run("nullable object string slice type enforces strict schema", func(t *testing.T) {
+		schema := map[string]any{
+			"type": []string{"object", "null"},
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+			},
+		}
+
+		EnforceStrictOpenAISchema(schema)
+
+		if got := schema["additionalProperties"]; got != false {
+			t.Fatalf("additionalProperties = %v, want false", got)
+		}
+		wantReq := []string{"name"}
+		if got := schema["required"]; !reflect.DeepEqual(got, wantReq) {
+			t.Fatalf("required = %#v, want %#v", got, wantReq)
+		}
+	})
 }

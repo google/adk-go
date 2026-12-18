@@ -12,16 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package metrics
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"go.opentelemetry.io/otel/attribute"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/version"
 )
@@ -39,6 +44,11 @@ func TestInstruments(t *testing.T) {
 	inst().usageReasoningOutputTokens.Add(ctx, 1)
 	inst().timeToFirstChunk.Record(ctx, 1)
 	inst().timePerOutputChunk.Record(ctx, 1)
+	inst().executeToolDuration.Record(ctx, 1)
+	inst().invokeAgentDuration.Record(ctx, 1)
+	inst().invokeWorkflowDuration.Record(ctx, 1)
+	inst().invokeAgentInferenceCalls.Record(ctx, 1)
+	inst().invokeAgentToolCalls.Record(ctx, 1)
 
 	type instrument struct {
 		Kind, Unit, Description string
@@ -46,6 +56,9 @@ func TestInstruments(t *testing.T) {
 	}
 	seconds := []float64{0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92}
 	tokens := []float64{1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864}
+	agentSeconds := []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6}
+	workflowSeconds := []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200}
+	calls := []float64{1, 2, 4, 8, 16, 32, 64, 128}
 	want := map[string]instrument{
 		"gen_ai.client.inference.duration":                       {"float64 histogram", "s", "GenAI client inference operation duration.", seconds},
 		"gen_ai.client.inference.operation.input_tokens":         {"int64 histogram", "{token}", "The number of input (prompt) tokens used per inference operation.", tokens},
@@ -57,6 +70,11 @@ func TestInstruments(t *testing.T) {
 		"gen_ai.client.inference.usage.reasoning.output_tokens":  {"int64 counter", "{token}", "The number of output tokens used for reasoning (e.g. chain-of-thought, extended thinking).", nil},
 		"gen_ai.client.inference.time_to_first_chunk":            {"float64 histogram", "s", "Time from the start of a logical inference operation to the first chunk in its streaming response.", seconds},
 		"gen_ai.client.inference.time_per_output_chunk":          {"float64 histogram", "s", "Time per output chunk, recorded for each chunk received after the first one, measured as the time elapsed from the end of the previous chunk to the end of the current chunk.", seconds},
+		"gen_ai.execute_tool.duration":                           {"float64 histogram", "s", "The duration of a single tool execution.", seconds},
+		"gen_ai.invoke_agent.duration":                           {"float64 histogram", "s", "The end-to-end duration of a single in-process agent invocation, from the moment the invocation starts until the agent emits the last chunk of its final response or terminates with an error.", agentSeconds},
+		"gen_ai.invoke_workflow.duration":                        {"float64 histogram", "s", "Records duration of GenAI workflow.", workflowSeconds},
+		"gen_ai.invoke_agent.inference_calls":                    {"int64 histogram", "{inference_call}", "The number of inference (model) calls a GenAI agent makes during a single invocation.", calls},
+		"gen_ai.invoke_agent.tool_calls":                         {"int64 histogram", "{tool_call}", "The number of tool calls a GenAI agent makes during a single invocation.", calls},
 	}
 
 	var rm metricdata.ResourceMetrics
@@ -90,8 +108,72 @@ func TestInstruments(t *testing.T) {
 	}
 }
 
-// setupTestMeter makes metrics record into a fresh provider until the test
-// ends, and returns the reader that collects them.
+func TestErrorType(t *testing.T) {
+	apiErr := genai.APIError{Code: 429}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"api error", apiErr, "429"},
+		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
+		{"other error", errors.New("boom"), "*errors.errorString"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ErrorType(tc.err).Value.AsString(); got != tc.want {
+				t.Errorf("ErrorType() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOverrideMeterConcurrentWithUse(t *testing.T) {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			inst().inferenceDuration.Record(context.Background(), 1)
+		}
+	})
+	for range 100 {
+		t.Run("override", func(t *testing.T) {
+			OverrideMeterForTesting(t, metricnoop.NewMeterProvider())
+		})
+	}
+	close(stop)
+	wg.Wait()
+}
+
+func TestOverrideMeterRestoresPrevious(t *testing.T) {
+	outerMP, innerMP := sdkmetric.NewMeterProvider(), sdkmetric.NewMeterProvider()
+	var outerInst, innerInst *instruments
+	t.Run("outer", func(t *testing.T) {
+		OverrideMeterForTesting(t, outerMP)
+		outerInst = inst()
+		if outerInst == &defaultInstruments {
+			t.Fatal("outer override did not replace defaultInstruments")
+		}
+		t.Run("inner", func(t *testing.T) {
+			OverrideMeterForTesting(t, innerMP)
+			innerInst = inst()
+			if innerInst == outerInst || innerInst == &defaultInstruments {
+				t.Fatal("inner override did not install a distinct instrument set")
+			}
+		})
+		if inst() != outerInst {
+			t.Error("after inner test: inst() was not restored to outer instrument set")
+		}
+	})
+	if inst() != &defaultInstruments {
+		t.Error("after outer test: inst() was not restored to defaultInstruments")
+	}
+}
+
 func setupTestMeter(t *testing.T) *sdkmetric.ManualReader {
 	t.Helper()
 	reader := sdkmetric.NewManualReader()
@@ -99,15 +181,12 @@ func setupTestMeter(t *testing.T) *sdkmetric.ManualReader {
 	return reader
 }
 
-// metricPoint is one collected data point: a counter's total, or a
-// histogram's sum and count.
 type metricPoint struct {
 	Attrs map[attribute.Key]string
 	Value float64
 	Count uint64
 }
 
-// collectMetrics returns every data point the reader holds, by metric name.
 func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]metricPoint {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
@@ -120,15 +199,15 @@ func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]m
 			switch d := m.Data.(type) {
 			case metricdata.Histogram[float64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), p.Sum, p.Count})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), p.Sum, p.Count})
 				}
 			case metricdata.Histogram[int64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Sum), p.Count})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), float64(p.Sum), p.Count})
 				}
 			case metricdata.Sum[int64]:
 				for _, p := range d.DataPoints {
-					out[m.Name] = append(out[m.Name], metricPoint{attributesToMap(p.Attributes.ToSlice()), float64(p.Value), 0})
+					out[m.Name] = append(out[m.Name], metricPoint{attrsToMap(p.Attributes.ToSlice()), float64(p.Value), 0})
 				}
 			default:
 				t.Fatalf("%s: unexpected data type %T", m.Name, m.Data)
@@ -136,4 +215,12 @@ func collectMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string][]m
 		}
 	}
 	return out
+}
+
+func attrsToMap(attrs []attribute.KeyValue) map[attribute.Key]string {
+	m := make(map[attribute.Key]string, len(attrs))
+	for _, attr := range attrs {
+		m[attr.Key] = attr.Value.Emit()
+	}
+	return m
 }
