@@ -352,7 +352,7 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 		return !found
 	}
 
-	var orphanedIDs []string
+	var orphanedCount int
 	result := make([]*session.Event, 0, len(events))
 	orphanRemnants := make(map[*session.Event]bool)
 	for _, event := range events {
@@ -372,7 +372,7 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 		parts := cloned.LLMResponse.Content.Parts[:0]
 		for _, part := range content.Parts {
 			if isOrphan(part) {
-				orphanedIDs = append(orphanedIDs, part.FunctionResponse.ID)
+				orphanedCount++
 				cleaned := *part
 				cleaned.FunctionResponse = nil
 				if isZeroPart(&cleaned) {
@@ -390,8 +390,8 @@ func dropOrphanedFunctionResponses(events []*session.Event, callsBefore map[stri
 		}
 	}
 
-	if len(orphanedIDs) > 0 {
-		log.Printf("adk: dropping function responses with no matching function call: %q", orphanedIDs) //nolint:forbidigo // pre-slog call site
+	if orphanedCount > 0 {
+		log.Printf("adk: dropping %d function responses with no matching function call", orphanedCount) //nolint:forbidigo // pre-slog call site
 	}
 	return result, orphanRemnants
 }
