@@ -140,6 +140,15 @@ type prefix struct {
 // "gs://my-bucket/uploads/" admits neither "gs://my-bucket/uploads-old/x" nor
 // "gs://my-bucket-2/uploads/x".
 //
+// Object names written by gcsartifact's New and NewService escape "~" as "~0"
+// and "/" as "~1" in each path segment (app name, user ID, session ID and
+// filename), so a prefix for those objects must use the escaped form:
+// "gs://my-bucket/app/sales~1john/", not "gs://my-bucket/app/sales/john/",
+// which matches none of them. gcsartifact's NewWithLegacyReadWrite writes
+// unescaped names instead, and a NewService legacy-fallback read can return a
+// CanonicalURI with the raw legacy path that an escaped-form prefix will not
+// admit.
+//
 // Admit only locations whose every file any caller may read: a caller can name
 // any file under a prefix. It returns an error naming the index of the first
 // prefix that is not valid, or when there is none.

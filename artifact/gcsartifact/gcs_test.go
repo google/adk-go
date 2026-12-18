@@ -48,6 +48,7 @@ func newGCSServiceForTesting(bucketName string) *gcsService {
 		bucketName:    bucketName,
 		storageClient: client,
 		bucket:        client.bucket(bucketName),
+		layout:        layoutLegacyRead,
 		sleep:         func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
 	}
 }
@@ -313,8 +314,8 @@ func TestGetArtifactVersionCanonicalURI(t *testing.T) {
 			// The assertion below only distinguishes the two forms while the
 			// stored object actually has a MediaLink to be preferred over, so
 			// pin that rather than leaving it to the fixture.
-			blobName := buildBlobName("app", "user", "session", tc.fileName, saved.Version)
-			attrs, err := svc.bucket.object(blobName).attrs(t.Context())
+			name := buildBlobNamePrefix("app", "user", "session", tc.fileName) + fmt.Sprint(saved.Version)
+			attrs, err := svc.bucket.object(name).attrs(t.Context())
 			if err != nil {
 				t.Fatalf("attrs() failed: %v", err)
 			}
@@ -418,8 +419,9 @@ func (c *fakeClient) bucket(name string) gcsBucket {
 
 // fakeBucket implements the gcsBucket interface for testing.
 type fakeBucket struct {
-	mu    sync.Mutex
-	blobs map[string]*fakeBlob
+	mu      sync.Mutex
+	blobs   map[string]*fakeBlob
+	nextGen int64
 
 	// Test hooks (guarded by mu): closeErr, when set, makes every writer Close
 	// return it (a simulated write failure); closeCalls counts Close calls.
@@ -431,8 +433,23 @@ type fakeBucket struct {
 	// client library's wrapped storage.ErrObjectNotExist (see
 	// TestNotFoundIsWrappedSentinel).
 	attrsErr error
+	// attrsErrs, when it has an entry for an object name, makes that object's
+	// attrs() return the entry.
+	attrsErrs map[string]error
+	// onAttrs, when set, runs after a successful attrs() lookup (after releasing
+	// internal locks), letting tests simulate a concurrent replacement before
+	// the content read opens.
+	onAttrs func(name string)
+	// readerErr, when set, is returned by every object's newReaderAtGeneration().
+	readerErr error
 
 	deleteErr error
+	// deleteErrs, when it has an entry for an object name, makes deleting that
+	// object return the entry.
+	deleteErrs map[string]error
+
+	// queries records every listing query, in call order.
+	queries []storage.Query
 }
 
 // object returns a handle to the named blob, creating an empty backing store on
@@ -455,16 +472,35 @@ func (f *fakeBucket) objects(ctx context.Context, q *storage.Query) gcsObjectIte
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	var prefix, delimiter string
+	if q != nil {
+		prefix, delimiter = q.Prefix, q.Delimiter
+		f.queries = append(f.queries, *q)
+	}
 	var attrs []*storage.ObjectAttrs
+	// Like GCS, a delimiter rolls every object whose name continues past it
+	// after the prefix up into a single prefix entry, with only Prefix set.
+	rolledUp := map[string]bool{}
 	for name, b := range f.blobs {
-		if q != nil && q.Prefix != "" && !strings.HasPrefix(name, q.Prefix) {
+		rest, ok := strings.CutPrefix(name, prefix)
+		if !ok {
 			continue
 		}
 		b.mu.Lock()
-		if b.exists {
-			attrs = append(attrs, &storage.ObjectAttrs{Name: b.name, ContentType: b.contentType})
-		}
+		exists := b.exists
+		contentType := b.contentType
 		b.mu.Unlock()
+		if !exists {
+			continue
+		}
+		if i := strings.Index(rest, delimiter); delimiter != "" && i >= 0 {
+			rolledUp[prefix+rest[:i+len(delimiter)]] = true
+			continue
+		}
+		attrs = append(attrs, &storage.ObjectAttrs{Name: name, ContentType: contentType})
+	}
+	for p := range rolledUp {
+		attrs = append(attrs, &storage.ObjectAttrs{Prefix: p})
 	}
 	return &fakeObjectIterator{attrs: attrs}
 }
@@ -478,6 +514,7 @@ type fakeBlob struct {
 	// without creating an object, and a zero-byte artifact does exist (real GCS
 	// creates and lists one).
 	exists      bool
+	generation  int64
 	data        []byte
 	contentType string
 }
@@ -501,9 +538,14 @@ func (o *fakeObject) ifNotExist() gcsObject {
 
 // attrs returns fake attributes for the object.
 func (o *fakeObject) attrs(ctx context.Context) (*storage.ObjectAttrs, error) {
+	var onAttrs func(name string)
 	if o.bucket != nil {
 		o.bucket.mu.Lock()
 		forced := o.bucket.attrsErr
+		if err, ok := o.bucket.attrsErrs[o.blob.name]; ok {
+			forced = err
+		}
+		onAttrs = o.bucket.onAttrs
 		o.bucket.mu.Unlock()
 		if forced != nil {
 			return nil, forced
@@ -511,18 +553,24 @@ func (o *fakeObject) attrs(ctx context.Context) (*storage.ObjectAttrs, error) {
 	}
 	b := o.blob
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !b.exists {
+		b.mu.Unlock()
 		return nil, storage.ErrObjectNotExist
 	}
 	// MediaLink is populated on every object real GCS returns. The fake left it
 	// empty, which hid that CanonicalURI preferred it over the gs:// form.
-	return &storage.ObjectAttrs{
+	attrs := &storage.ObjectAttrs{
 		Name:        b.name,
+		Generation:  b.generation,
 		Created:     time.Now(),
 		ContentType: b.contentType,
 		MediaLink:   "https://storage.googleapis.com/download/storage/v1/b/bucket/o/" + b.name + "?alt=media",
-	}, nil
+	}
+	b.mu.Unlock()
+	if onAttrs != nil {
+		onAttrs(b.name)
+	}
+	return attrs, nil
 }
 
 // delete removes the object from the in-memory store.
@@ -530,6 +578,9 @@ func (o *fakeObject) delete(ctx context.Context) error {
 	if o.bucket != nil {
 		o.bucket.mu.Lock()
 		forced := o.bucket.deleteErr
+		if err, ok := o.bucket.deleteErrs[o.blob.name]; ok {
+			forced = err
+		}
 		o.bucket.mu.Unlock()
 		if forced != nil {
 			return forced
@@ -546,15 +597,27 @@ func (o *fakeObject) delete(ctx context.Context) error {
 	return nil
 }
 
-// newReader returns a reader for the in-memory data.
-func (o *fakeObject) newReader(ctx context.Context) (io.ReadCloser, error) {
+// newReaderAtGeneration returns a reader for the in-memory data if the object
+// exists at the requested positive generation.
+func (o *fakeObject) newReaderAtGeneration(ctx context.Context, gen int64) (io.ReadCloser, error) {
+	if gen <= 0 {
+		return nil, fmt.Errorf("object generation must be positive, got %d", gen)
+	}
+	if o.bucket != nil {
+		o.bucket.mu.Lock()
+		forced := o.bucket.readerErr
+		o.bucket.mu.Unlock()
+		if forced != nil {
+			return nil, forced
+		}
+	}
 	b := o.blob
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.exists {
-		return nil, fs.ErrNotExist
+	if !b.exists || b.generation != gen {
+		return nil, storage.ErrObjectNotExist
 	}
-	return io.NopCloser(bytes.NewReader(b.data)), nil
+	return io.NopCloser(bytes.NewReader(slices.Clone(b.data))), nil
 }
 
 // fakeWriter is a helper type to simulate an *storage.Writer.
@@ -572,10 +635,13 @@ func (w *fakeWriter) Write(p []byte) (n int, err error) {
 // that loses the race sees the winner's data and returns HTTP 412 like GCS. A
 // bucket-level closeErr hook lets tests force a write failure.
 func (w *fakeWriter) Close() error {
+	var gen int64
 	if bkt := w.obj.bucket; bkt != nil {
 		bkt.mu.Lock()
 		bkt.closeCalls++
 		forced := bkt.closeErr
+		bkt.nextGen++
+		gen = bkt.nextGen
 		bkt.mu.Unlock()
 		if forced != nil {
 			return forced
@@ -588,8 +654,13 @@ func (w *fakeWriter) Close() error {
 	if w.obj.mustNotExist && b.exists {
 		return &googleapi.Error{Code: http.StatusPreconditionFailed, Message: "conditionNotMet"}
 	}
-	b.data = w.buffer.Bytes()
+	if gen <= 0 {
+		b.generation++
+		gen = b.generation
+	}
+	b.data = slices.Clone(w.buffer.Bytes())
 	b.contentType = w.contentType
+	b.generation = gen
 	b.exists = true
 	return nil
 }

@@ -16,6 +16,7 @@ package gcsartifact
 
 import (
 	"context"
+	"fmt"
 	"io"
 
 	"cloud.google.com/go/storage"
@@ -36,7 +37,9 @@ type gcsBucket interface {
 // gcsObject is an interface that a gcs object handle must satisfy.
 type gcsObject interface {
 	newWriter(ctx context.Context) gcsWriter
-	newReader(ctx context.Context) (io.ReadCloser, error)
+	// newReaderAtGeneration opens a reader pinned to a specific positive object
+	// generation.
+	newReaderAtGeneration(ctx context.Context, gen int64) (io.ReadCloser, error)
 	delete(ctx context.Context) error
 	attrs(ctx context.Context) (*storage.ObjectAttrs, error)
 	// ifNotExist returns a handle whose write succeeds only if the object does
@@ -105,9 +108,14 @@ func (w *gcsObjectWrapper) ifNotExist() gcsObject {
 	return &gcsObjectWrapper{object: w.object.If(storage.Conditions{DoesNotExist: true})}
 }
 
-// NewReader implements the gcsObject interface for gcsObjectWrapper.
-func (w *gcsObjectWrapper) newReader(ctx context.Context) (io.ReadCloser, error) {
-	return w.object.NewReader(ctx)
+// newReaderAtGeneration implements the gcsObject interface for gcsObjectWrapper.
+// It rejects non-positive generations because storage.ObjectHandle.Generation
+// treats negative values as an unpinned read of the latest generation.
+func (w *gcsObjectWrapper) newReaderAtGeneration(ctx context.Context, gen int64) (io.ReadCloser, error) {
+	if gen <= 0 {
+		return nil, fmt.Errorf("object generation must be positive, got %d", gen)
+	}
+	return w.object.Generation(gen).NewReader(ctx)
 }
 
 // Delete implements the gcsObject interface for gcsObjectWrapper.

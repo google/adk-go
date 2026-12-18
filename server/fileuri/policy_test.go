@@ -394,6 +394,29 @@ func TestAllowPrefixes(t *testing.T) {
 	}
 }
 
+// TestAllowPrefixes_EscapedArtifactPath checks that a gs:// path holding the
+// "~1" escape the GCS artifact service writes for "/" is matched as written,
+// never as a decoded "/".
+func TestAllowPrefixes_EscapedArtifactPath(t *testing.T) {
+	policy, err := AllowPrefixes("gs://bucket/app/sales~1john/")
+	if err != nil {
+		t.Fatalf("AllowPrefixes() error = %v", err)
+	}
+	for _, tc := range []struct {
+		uri  string
+		want bool
+	}{
+		{"gs://bucket/app/sales~1john/s1/report.pdf/1", true},
+		{"gs://bucket/app/sales~1john/user/user:prefs~01.json/3", true},
+		{"gs://bucket/app/sales/john/s1/report.pdf/1", false},
+		{"gs://bucket/app/sales~01john/s1/report.pdf/1", false},
+	} {
+		if got := admitted(t, policy, tc.uri); got != tc.want {
+			t.Errorf("admitted(%q) = %v, want %v", tc.uri, got, tc.want)
+		}
+	}
+}
+
 func TestAllowPrefixes_Invalid(t *testing.T) {
 	for _, prefixes := range [][]string{
 		nil,

@@ -15,6 +15,7 @@
 package gcsartifact
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -76,6 +77,85 @@ func TestObjectWrapperIfNotExist(t *testing.T) {
 
 			if got != tc.want {
 				t.Errorf("ifGenerationMatch = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestObjectWrapperNewReaderAtGeneration checks that newReaderAtGeneration puts
+// the generation query parameter on the XML read request, maps 404 to
+// storage.ErrObjectNotExist, and refuses non-positive generations with a
+// non-NotExist error without sending an HTTP request.
+func TestObjectWrapperNewReaderAtGeneration(t *testing.T) {
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+
+	for _, tc := range []struct {
+		name         string
+		gen          int64
+		status       int
+		wantQuery    string
+		wantCalls    int
+		wantNotExist bool
+		wantOtherErr bool
+	}{
+		{name: "pinned match", gen: 42, status: http.StatusOK, wantQuery: "42", wantCalls: 1},
+		{name: "pinned mismatch 404", gen: 99, status: http.StatusNotFound, wantQuery: "99", wantCalls: 1, wantNotExist: true},
+		{name: "zero generation rejected", gen: 0, status: http.StatusOK, wantCalls: 0, wantOtherErr: true},
+		{name: "negative generation rejected", gen: -1, status: http.StatusOK, wantCalls: 0, wantOtherErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotQuery string
+			var calls int
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				gotQuery = r.URL.Query().Get("generation")
+				if tc.status != http.StatusOK {
+					http.Error(w, "No such object", tc.status)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain")
+				w.Header().Set("X-Goog-Generation", "42")
+				_, _ = io.WriteString(w, "payload")
+			}))
+			defer srv.Close()
+
+			client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("storage.NewClient() failed: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("client.Close() failed: %v", err)
+				}
+			})
+
+			obj := (&gcsClientWrapper{client: client}).bucket("bucket").object("obj")
+			r, err := obj.newReaderAtGeneration(t.Context(), tc.gen)
+			switch {
+			case tc.wantNotExist:
+				if !errors.Is(err, storage.ErrObjectNotExist) {
+					t.Fatalf("newReaderAtGeneration(%d) err = %v, want %v", tc.gen, err, storage.ErrObjectNotExist)
+				}
+			case tc.wantOtherErr:
+				if err == nil || errors.Is(err, storage.ErrObjectNotExist) {
+					t.Fatalf("newReaderAtGeneration(%d) err = %v, want non-NotExist error", tc.gen, err)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("newReaderAtGeneration(%d) err = %v, want nil", tc.gen, err)
+				}
+				data, readErr := io.ReadAll(r)
+				_ = r.Close()
+				if readErr != nil || string(data) != "payload" {
+					t.Fatalf("ReadAll() = (%q, %v), want (%q, nil)", data, readErr, "payload")
+				}
+			}
+			srv.Close()
+			if calls != tc.wantCalls {
+				t.Errorf("HTTP calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if gotQuery != tc.wantQuery {
+				t.Errorf("generation query param = %q, want %q", gotQuery, tc.wantQuery)
 			}
 		})
 	}
