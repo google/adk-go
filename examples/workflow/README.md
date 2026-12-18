@@ -10,13 +10,16 @@ Every example has its own README with a Mermaid diagram, a goal, run instruction
 go run ./examples/workflow/<name>/ console
 ```
 
-Samples marked **LLM? Yes** call Gemini and need credentials — either a Gemini API key or Vertex AI Application Default Credentials:
+Samples marked **LLM? Yes** call Gemini and need credentials. Set
+`GOOGLE_API_KEY` for [`complex`](./complex) and [`routing/llm`](./routing/llm).
+For [`dynamic/llm`](./dynamic/llm) and [`dynamic/use_as_output`](./dynamic/use_as_output),
+set `GOOGLE_API_KEY` or use Vertex AI Application Default Credentials.
 
 ```bash
 # Gemini API key
 export GOOGLE_API_KEY=...
 
-# or Vertex AI via gcloud ADC
+# or Vertex AI via gcloud ADC for dynamic/llm and dynamic/use_as_output
 gcloud auth application-default login
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT=your-project
