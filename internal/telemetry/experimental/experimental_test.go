@@ -26,10 +26,11 @@ func TestRead(t *testing.T) {
 	}{
 		{"unset", "", "", TokenUsage, false},
 		{"unset workflow", "", "", Workflow, false},
-		{"blanket true", "true", "", TokenUsage | Workflow, true},
-		{"blanket 1", "1", "", TokenUsage | Workflow, true},
+		{"unset compaction", "", "", Compaction, false},
+		{"blanket true", "true", "", TokenUsage | Workflow | Compaction, true},
+		{"blanket 1", "1", "", TokenUsage | Workflow | Compaction, true},
 		{"blanket trimmed uppercase", " TRUE ", "", Workflow, true},
-		{"blanket true overrides narrower features", "true", "token_usage", Workflow, true},
+		{"blanket true overrides narrower features", "true", "token_usage", Workflow | Compaction, true},
 		{"blanket false leaves features active", "false", "token_usage", TokenUsage, true},
 		{"blanket 0 leaves features active", "0", "workflow", Workflow, true},
 		{"blanket yes is not truthy", "yes", "", TokenUsage, false},
@@ -37,8 +38,11 @@ func TestRead(t *testing.T) {
 		{"other feature stays off", "", "token_usage", Workflow, false},
 		{"multi-gate requires all", "", "workflow", Workflow | TokenUsage, false},
 		{"multi-gate with both", "", "workflow,token_usage", Workflow | TokenUsage, true},
+		{"multi-gate compaction needs workflow", "", "compaction", Workflow | Compaction, false},
+		{"multi-gate compaction with both", "", "workflow,compaction", Workflow | Compaction, true},
 		{"whitespace and case normalized", "", " Token_Usage , Workflow ", TokenUsage | Workflow, true},
 		{"unrecognized and empty entries ignored", "", ",unknown_feature, ,workflow,", Workflow, true},
+		{"unrecognized and empty entries ignored for compaction", "", ",unknown_feature, ,compaction,", Compaction, true},
 		{"only unrecognized", "", "not_a_feature", TokenUsage, false},
 	}
 

@@ -134,6 +134,7 @@ type instruments struct {
 	invokeWorkflowTokens         tokenHistograms
 	invokeWorkflowInferenceCalls metric.Int64Histogram
 	invokeWorkflowToolCalls      metric.Int64Histogram
+	invokeWorkflowCompactions    metric.Int64Histogram
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
@@ -204,6 +205,10 @@ func newInstruments(mp metric.MeterProvider) instruments {
 		invokeWorkflowToolCalls: created(m.Int64Histogram("adk.experimental.invoke_workflow.tool_calls",
 			metric.WithUnit("1"),
 			metric.WithDescription("Number of tool calls over one workflow invocation, across every agent that ran in it. Includes the `transfer_to_agent` calls that route between them."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		invokeWorkflowCompactions: created(m.Int64Histogram("adk.experimental.invoke_workflow.compactions",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of conversation compactions over one workflow invocation, across every agent that ran in it. Counts every summary produced, including one the runner then discards because a newer turn changed the session meanwhile. Recorded whether or not the workflow compacted, so the share of turns that do is readable off the unnested datapoints."),
 			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
 	}
 }

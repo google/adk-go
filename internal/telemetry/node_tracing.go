@@ -257,11 +257,12 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		onEnd: func(d time.Duration, err error) {
 			metrics.RecordInvokeWorkflow(spanCtx, metrics.InvokeWorkflowParams{
-				WorkflowName: name,
-				Nested:       nested && !useLegacySchema(),
-				Scope:        scope,
-				Duration:     d,
-				Err:          err,
+				WorkflowName:    name,
+				Nested:          nested && !useLegacySchema(),
+				EmitCompactions: !useLegacySchema(),
+				Scope:           scope,
+				Duration:        d,
+				Err:             err,
 			})
 		},
 	}

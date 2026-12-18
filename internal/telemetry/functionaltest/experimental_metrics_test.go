@@ -19,6 +19,7 @@ import (
 	"iter"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -31,10 +32,12 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagent"
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/compaction"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/agenttool"
 	"google.golang.org/adk/v2/workflow"
@@ -131,6 +134,229 @@ func setupExperimentalTelemetry(t *testing.T) *sdkmetric.ManualReader {
 	reader := sdkmetric.NewManualReader()
 	telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
 	return reader
+}
+
+type fixedSummarizer struct {
+	text string
+}
+
+func (s fixedSummarizer) SummarizeEvents(context.Context, []*session.Event) (compaction.SummarizeResult, error) {
+	return compaction.SummarizeResult{
+		Content: genai.NewContentFromText(s.text, genai.RoleModel),
+	}, nil
+}
+
+func TestExperimentalMetrics_RunnerCompaction(t *testing.T) {
+	seedSession := func(t *testing.T, svc session.Service, appName, userID string, promptTokens int32) session.Session {
+		t.Helper()
+		created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: appName, UserID: userID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess := created.Session
+		base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		for i := range 2 {
+			invID := "seed-" + string(rune('a'+i))
+			u := session.NewEvent(t.Context(), invID)
+			u.Author = "user"
+			u.Timestamp = base.Add(time.Duration(i*2+1) * time.Second)
+			u.Content = genai.NewContentFromText("q", genai.RoleUser)
+			if err := svc.AppendEvent(t.Context(), sess, u); err != nil {
+				t.Fatal(err)
+			}
+			m := session.NewEvent(t.Context(), invID)
+			m.Author = "assistant"
+			m.Timestamp = base.Add(time.Duration(i*2+2) * time.Second)
+			m.Content = genai.NewContentFromText("a", genai.RoleModel)
+			if promptTokens > 0 {
+				m.UsageMetadata = &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: promptTokens}
+			}
+			if err := svc.AppendEvent(t.Context(), sess, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return sess
+	}
+
+	newAssistant := func(t *testing.T) agent.Agent {
+		t.Helper()
+		a, err := llmagent.New(llmagent.Config{
+			Name: "assistant",
+			Model: &expMetricsModel{
+				responses: []*genai.Content{genai.NewContentFromText("reply", genai.RoleModel)},
+				usage: []*genai.GenerateContentResponseUsageMetadata{
+					{PromptTokenCount: 20, CandidatesTokenCount: 5},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	tests := []struct {
+		name         string
+		buildAgent   func(t *testing.T) agent.Agent
+		wantRoot     string
+		earlyBreak   bool
+		promptTokens int32
+		cfg          *compaction.Config
+	}{
+		{
+			name:       "sliding window full drain",
+			buildAgent: newAssistant,
+			wantRoot:   "assistant",
+			cfg: &compaction.Config{
+				CompactionInterval: 2,
+				Summarizer:         fixedSummarizer{text: "summary"},
+			},
+		},
+		{
+			name:       "sliding window early consumer break",
+			buildAgent: newAssistant,
+			wantRoot:   "assistant",
+			earlyBreak: true,
+			cfg: &compaction.Config{
+				CompactionInterval: 2,
+				Summarizer:         fixedSummarizer{text: "summary"},
+			},
+		},
+		{
+			name: "sliding window non-LLM root",
+			buildAgent: func(t *testing.T) agent.Agent {
+				seq, err := sequentialagent.New(sequentialagent.Config{
+					AgentConfig: agent.Config{
+						Name:      "pipeline",
+						SubAgents: []agent.Agent{newAssistant(t)},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return seq
+			},
+			wantRoot: "pipeline",
+			cfg: &compaction.Config{
+				CompactionInterval: 2,
+				Summarizer:         fixedSummarizer{text: "summary"},
+			},
+		},
+		{
+			name:         "tail retention mid-invocation",
+			buildAgent:   newAssistant,
+			wantRoot:     "assistant",
+			promptTokens: 500,
+			cfg: &compaction.Config{
+				TokenThreshold:     300,
+				EventRetentionSize: 1,
+				Summarizer:         fixedSummarizer{text: "summary"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := setupExperimentalTelemetry(t)
+			svc := session.InMemoryService()
+			sess := seedSession(t, svc, "app", "u", tc.promptTokens)
+			r, err := runner.New(runner.Config{
+				AppName:        "app",
+				Agent:          tc.buildAgent(t),
+				SessionService: svc,
+				Compaction:     tc.cfg,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, err := range r.Run(t.Context(), "u", sess.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("Run error: %v", err)
+				}
+				if tc.earlyBreak {
+					break
+				}
+			}
+
+			got := collectIntHistograms(t, reader)
+			wantAttrs := map[string]string{
+				"adk.experimental.root_agent.name": tc.wantRoot,
+				"gen_ai.workflow.name":             tc.wantRoot,
+			}
+			if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.compactions"], wantAttrs); p.Sum != 1 || p.Count != 1 {
+				t.Errorf("compactions = %+v, want sum=1 count=1", p)
+			}
+		})
+	}
+
+	t.Run("workflowagent root omits compactions under legacy schema rather than emitting zero", func(t *testing.T) {
+		for _, schema := range []string{"otel_semconv_1_44", "otel_semconv_1_36"} {
+			t.Run(schema, func(t *testing.T) {
+				reader := setupExperimentalTelemetry(t)
+				t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schema)
+
+				node, err := workflow.NewAgentNode(newAssistant(t), workflow.NodeConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wf, err := workflowagent.New(workflowagent.Config{
+					Name:  "wf_root",
+					Edges: workflow.Chain(workflow.Start, node),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				svc := session.InMemoryService()
+				sess := seedSession(t, svc, "app", "u", 0)
+				r, err := runner.New(runner.Config{
+					AppName:        "app",
+					Agent:          wf,
+					SessionService: svc,
+					Compaction: &compaction.Config{
+						CompactionInterval: 2,
+						Summarizer:         fixedSummarizer{text: "summary"},
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				drainRun(t, r.Run(t.Context(), "u", sess.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}))
+
+				// Confirm sliding-window compaction actually stored a summary under both schemas.
+				stored, err := svc.Get(t.Context(), &session.GetRequest{AppName: "app", UserID: "u", SessionID: sess.ID()})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var storedCompactions int
+				for ev := range stored.Session.Events().All() {
+					if ev.Actions.Compaction != nil {
+						storedCompactions++
+					}
+				}
+				if storedCompactions != 1 {
+					t.Fatalf("stored compaction events = %d, want 1", storedCompactions)
+				}
+
+				got := collectIntHistograms(t, reader)
+				pts := got["adk.experimental.invoke_workflow.compactions"]
+				if schema == "otel_semconv_1_36" {
+					if len(pts) != 0 {
+						t.Errorf("legacy schema emitted invoke_workflow.compactions = %+v, want none", pts)
+					}
+					return
+				}
+				wantAttrs := map[string]string{
+					"adk.experimental.root_agent.name": "wf_root",
+					"gen_ai.workflow.name":             "wf_root",
+				}
+				if p := findRunnerPoint(t, pts, wantAttrs); p.Sum != 1 || p.Count != 1 {
+					t.Errorf("compactions = %+v, want sum=1 count=1", p)
+				}
+			})
+		}
+	})
 }
 
 func TestExperimentalMetrics_ParallelAgent(t *testing.T) {
