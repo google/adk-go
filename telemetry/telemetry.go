@@ -29,11 +29,14 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"net/http"
 
 	"go.opentelemetry.io/otel"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"google.golang.org/adk/v2/telemetry/internal/requestdriven"
 )
 
 // Providers wraps all telemetry providers and provides [Shutdown] function.
@@ -44,6 +47,8 @@ type Providers struct {
 	LoggerProvider *sdklog.LoggerProvider
 	// MeterProvider is the configured MeterProvider or nil.
 	MeterProvider *sdkmetric.MeterProvider
+
+	requestMetrics *requestdriven.MetricReader
 }
 
 // Shutdown shuts down underlying OTel providers.
@@ -81,6 +86,24 @@ func (t *Providers) SetGlobalOtelProviders() {
 	if t.MeterProvider != nil {
 		otel.SetMeterProvider(t.MeterProvider)
 	}
+}
+
+// HTTPMiddleware returns HTTP middleware that drives request-scoped metric
+// collection on Vertex AI Agent Engine (when [WithOtelToCloud] is enabled,
+// GOOGLE_CLOUD_AGENT_ENGINE_ID is set, and [WithMeterProvider] is not set).
+// Otherwise it returns next unchanged.
+//
+// ADK's web launcher installs this middleware automatically; callers running
+// their own http.Server should wrap their handler with it (install it outermost
+// or ensure outer ResponseWriter wrappers implement Unwrap so write deadlines
+// and flushing reach the underlying response). When the request-driven reader
+// is active, processes that never invoke HTTPMiddleware export GCP metrics
+// only on explicit [sdkmetric.MeterProvider.ForceFlush].
+func (t *Providers) HTTPMiddleware(next http.Handler) http.Handler {
+	if t == nil || t.requestMetrics == nil {
+		return next
+	}
+	return t.requestMetrics.HTTPMiddleware(next)
 }
 
 // New initializes telemetry providers: TraceProvider, LogProvider, and MeterProvider.
