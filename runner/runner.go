@@ -111,6 +111,18 @@ type PluginConfig struct {
 	CloseTimeout time.Duration
 }
 
+// Close closes every plugin in Plugins sequentially, waiting up to CloseTimeout
+// (or 5s when CloseTimeout is non-positive) per plugin while respecting ctx.
+// If closing a plugin fails or times out, remaining plugins still run and all
+// errors are joined with [errors.Join].
+//
+// Closing lives on PluginConfig rather than Runner (unlike adk-python's
+// Runner.close) because ADK Go servers construct per-request Runner instances
+// that share a single PluginConfig.
+func (c PluginConfig) Close(ctx context.Context) error {
+	return plugininternal.ClosePlugins(ctx, c.Plugins, c.CloseTimeout)
+}
+
 // RunOption customizes a single run invocation.
 type RunOption func(*runOptions)
 
