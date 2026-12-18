@@ -365,6 +365,7 @@ func TestLiveConnectionSendHistoryFiltersInternalParts(t *testing.T) {
 						{ThoughtSignature: []byte("sig-document"), DocumentMetadata: &genai.DocumentMetadata{StartPage: genai.Ptr[int32](1)}},
 						{ThoughtSignature: []byte("sig-spreadsheet"), SpreadsheetMetadata: &genai.SpreadsheetMetadata{VisibleCells: "A1:B2"}},
 						{ThoughtSignature: []byte("sig-audio"), AudioMetadata: &genai.AudioMetadata{EndOffset: time.Second}},
+						{ThoughtSignature: []byte("sig-image"), ImageMetadata: &genai.ImageMetadata{ReferenceType: genai.ImageReferenceTypeMask}},
 					},
 				},
 			},

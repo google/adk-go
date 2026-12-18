@@ -285,6 +285,7 @@ func TestConfigPreservingEmptyTextThoughtSignatures(t *testing.T) {
 		map[string]any{"audioMetadata": map[string]any{"endOffset": "1s"}, "thoughtSignature": "audio"},
 		map[string]any{"documentMetadata": map[string]any{"startPage": 1}, "thoughtSignature": "document"},
 		map[string]any{"spreadsheetMetadata": map[string]any{"visibleCells": "A1:B2"}, "thoughtSignature": "spreadsheet"},
+		map[string]any{"imageMetadata": map[string]any{"referenceType": "MASK"}, "thoughtSignature": "image"},
 	}
 	body := map[string]any{
 		"contents": []any{map[string]any{"role": "model", "parts": parts}},
