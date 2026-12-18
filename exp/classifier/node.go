@@ -359,6 +359,9 @@ func (n *Node) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, error
 
 func (n *Node) routeForAnswer(ans Answer) (string, error) {
 	deref := derefNodeAnswer(ans)
+	if _, refused := deref.(RefusalAnswer); refused {
+		return "", fmt.Errorf("%w: node %q: classifier declined to answer", ErrInvalidAnswer, n.Name())
+	}
 	switch q := n.question.(type) {
 	case Choice:
 		ca, ok := deref.(ChoiceAnswer)
@@ -495,6 +498,8 @@ func derefNodeAnswer(a Answer) Answer {
 		return *v
 	case *ScoreAnswer:
 		return *v
+	case *RefusalAnswer:
+		return *v
 	default:
 		return a
 	}
@@ -506,15 +511,18 @@ func answerTypeName(a Answer) string {
 		return "choice"
 	case BinaryAnswer:
 		return "binary"
-	default:
+	case ScoreAnswer:
 		return "score"
+	case RefusalAnswer:
+		return "refusal"
+	default:
+		return "unknown"
 	}
 }
 
-// answerToStateMap converts a ChoiceAnswer or BinaryAnswer to a fresh
-// JSON-compatible map[string]any matching adk-python's answer.model_dump() and
-// the map[string]any layout produced by encoding/json in persistent session
-// services.
+// answerToStateMap converts a validated [Answer] to a fresh JSON-compatible
+// map[string]any matching adk-python's answer.model_dump() and the
+// map[string]any layout produced by encoding/json in persistent session services.
 func answerToStateMap(ans Answer) map[string]any {
 	switch a := derefNodeAnswer(ans).(type) {
 	case ChoiceAnswer:
@@ -532,16 +540,34 @@ func answerToStateMap(ans Answer) map[string]any {
 			"probabilities": probs,
 			"confidence":    conf,
 		}
-	default:
-		ba := a.(BinaryAnswer)
+	case BinaryAnswer:
 		var conf any
-		if ba.Confidence != nil {
-			conf = *ba.Confidence
+		if a.Confidence != nil {
+			conf = *a.Confidence
 		}
 		return map[string]any{
 			"type":        "binary",
-			"probability": ba.Probability,
+			"probability": a.Probability,
 			"confidence":  conf,
 		}
+	case ScoreAnswer:
+		probs := make(map[string]any, len(a.Probabilities))
+		for level, p := range a.Probabilities {
+			probs[strconv.Itoa(level)] = p
+		}
+		var conf any
+		if a.Confidence != nil {
+			conf = *a.Confidence
+		}
+		return map[string]any{
+			"type":          "score",
+			"score":         a.Score,
+			"probabilities": probs,
+			"confidence":    conf,
+		}
+	case RefusalAnswer:
+		return map[string]any{"type": "refusal"}
+	default:
+		panic(fmt.Sprintf("classifier: unsupported answer type %T", a))
 	}
 }
