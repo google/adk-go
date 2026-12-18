@@ -343,10 +343,51 @@ func TestExperimentalAgentTokenRollup(t *testing.T) {
 			t.Errorf("empty workflow attrs = %+v, want empty map", pts)
 		}
 	})
+
+	t.Run("flushes tokens on agent error without error.type and isolates nested LLM agents", func(t *testing.T) {
+		t.Setenv(experimentalTelemetryEnvVar, "true")
+		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
+		setupTestTracer(t)
+		reader := setupTestMeter(t)
+
+		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+		outer := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "outer"}
+		inner := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "inner"}
+
+		outerCtx, outerSpan := startAgentSpan(t.Context(), ictx, outer)
+		runMockInference(outerCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 80, CandidatesTokenCount: 20}, nil)
+
+		innerCtx, innerSpan := startAgentSpan(outerCtx, ictx, inner)
+		runMockInference(innerCtx, &genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 15}, nil)
+		innerSpan.RecordError(errors.New("inner failed"))
+		innerSpan.End()
+
+		outerSpan.RecordError(errors.New("outer failed"))
+		outerSpan.End()
+
+		got := collectMetrics(t, reader)
+		pts := got["adk.experimental.invoke_agent.total_tokens"]
+		if len(pts) != 2 {
+			t.Fatalf("invoke_agent.total_tokens = %+v, want 2 points", pts)
+		}
+		gotByAgent := map[string]metricPoint{}
+		for _, p := range pts {
+			if _, hasErr := p.Attrs[semconv.ErrorTypeKey]; hasErr {
+				t.Errorf("invoke_agent.total_tokens unexpectedly carried error.type: %+v", p)
+			}
+			gotByAgent[p.Attrs[semconv.GenAIAgentNameKey]] = p
+		}
+		if gotByAgent["outer"].Value != 100 {
+			t.Errorf("outer total_tokens = %v, want 100 (inner must not leak into outer)", gotByAgent["outer"].Value)
+		}
+		if gotByAgent["inner"].Value != 15 {
+			t.Errorf("inner total_tokens = %v, want 15", gotByAgent["inner"].Value)
+		}
+	})
 }
 
 func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
-	t.Run("nested workflows roll up inclusively and propagate root_agent.name", func(t *testing.T) {
+	t.Run("three-level nested workflows roll up inclusively and propagate root_agent.name", func(t *testing.T) {
 		t.Setenv(experimentalTelemetryEnvVar, "true")
 		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
 		setupTestTracer(t)
@@ -354,6 +395,7 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 
 		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
 		outerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "outer_wf"}
+		midWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "mid_wf"}
 		innerWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "inner_wf"}
 		emptyWf := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeWorkflowAgent}, name: "empty_wf"}
 		agentA := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "agent_a"}
@@ -375,8 +417,9 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		runMockTool(aCtx, "transfer_to_agent", agentA.Name())
 		aSpan.End()
 
-		// Nested workflow with an agent.
-		innerCtx, innerSpan := startAgentSpan(wfCtx, ictx, innerWf)
+		// Two-deep nested workflow (outer_wf -> mid_wf -> inner_wf) with an agent at the leaf.
+		midCtx, midSpan := startAgentSpan(wfCtx, ictx, midWf)
+		innerCtx, innerSpan := startAgentSpan(midCtx, ictx, innerWf)
 		bCtx, bSpan := startAgentSpan(innerCtx, ictx, agentB)
 		runMockInference(bCtx, &genai.GenerateContentResponseUsageMetadata{
 			PromptTokenCount:        60,
@@ -387,8 +430,9 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		runMockTool(bCtx, "lookup", agentB.Name())
 		bSpan.End()
 		innerSpan.End()
+		midSpan.End()
 
-		// Nested workflow with no LLM calls: emits 0 counts, omits token histograms.
+		// Nested workflow with no LLM calls: emits 0 counts (Count==1), omits token histograms.
 		_, emptySpan := startAgentSpan(wfCtx, ictx, emptyWf)
 		emptySpan.End()
 
@@ -412,6 +456,11 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			adkExperimentalRootAgentName: "outer_wf",
 			genAIWorkflowName:            "outer_wf",
 		}
+		midAttrs := map[attribute.Key]string{
+			adkExperimentalRootAgentName: "outer_wf",
+			genAIWorkflowName:            "mid_wf",
+			genAIWorkflowNested:          "true",
+		}
 		innerAttrs := map[attribute.Key]string{
 			adkExperimentalRootAgentName: "outer_wf",
 			genAIWorkflowName:            "inner_wf",
@@ -423,46 +472,52 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 			genAIWorkflowNested:          "true",
 		}
 
-		// Token histograms: outer (inclusive) + inner (own); empty_wf omitted.
-		wantWorkflowTokens := map[string]struct{ outer, inner float64 }{
-			"adk.experimental.invoke_workflow.input_tokens":            {170, 60},
-			"adk.experimental.invoke_workflow.output_tokens":           {40, 15},
-			"adk.experimental.invoke_workflow.total_tokens":            {210, 75},
-			"adk.experimental.invoke_workflow.cache_read.input_tokens": {50, 20},
-			"adk.experimental.invoke_workflow.reasoning.output_tokens": {8, 3},
-			"adk.experimental.invoke_workflow.tool.input_tokens":       {10, 0},
+		// Token histograms: outer (inclusive), mid (inclusive), inner (own); empty_wf omitted.
+		wantWorkflowTokens := map[string]struct{ outer, mid, inner float64 }{
+			"adk.experimental.invoke_workflow.input_tokens":            {170, 60, 60},
+			"adk.experimental.invoke_workflow.output_tokens":           {40, 15, 15},
+			"adk.experimental.invoke_workflow.total_tokens":            {210, 75, 75},
+			"adk.experimental.invoke_workflow.cache_read.input_tokens": {50, 20, 20},
+			"adk.experimental.invoke_workflow.reasoning.output_tokens": {8, 3, 3},
+			"adk.experimental.invoke_workflow.tool.input_tokens":       {10, 0, 0},
 		}
 		for name, want := range wantWorkflowTokens {
 			pts := got[name]
-			if len(pts) != 2 {
-				t.Fatalf("%s: got %d points (%+v), want 2 (empty_wf omitted)", name, len(pts), pts)
+			if len(pts) != 3 {
+				t.Fatalf("%s: got %d points (%+v), want 3 (empty_wf omitted)", name, len(pts), pts)
 			}
-			if p := findPointByAttrs(t, pts, outerAttrs); p.Value != want.outer {
-				t.Errorf("%s outer = %v, want %v", name, p.Value, want.outer)
+			if p := findPointByAttrs(t, pts, outerAttrs); p.Count != 1 || p.Value != want.outer {
+				t.Errorf("%s outer = %+v, want count=1 value=%v", name, p, want.outer)
 			}
-			if p := findPointByAttrs(t, pts, innerAttrs); p.Value != want.inner {
-				t.Errorf("%s inner = %v, want %v", name, p.Value, want.inner)
+			if p := findPointByAttrs(t, pts, midAttrs); p.Count != 1 || p.Value != want.mid {
+				t.Errorf("%s mid = %+v, want count=1 value=%v", name, p, want.mid)
+			}
+			if p := findPointByAttrs(t, pts, innerAttrs); p.Count != 1 || p.Value != want.inner {
+				t.Errorf("%s inner = %+v, want count=1 value=%v", name, p, want.inner)
 			}
 		}
 
-		// Call counts: all 3 workflows emit, including zeros for empty_wf.
-		wantWorkflowCounts := map[string]struct{ outer, inner, empty float64 }{
-			"adk.experimental.invoke_workflow.inference_calls": {2, 1, 0},
-			"adk.experimental.invoke_workflow.tool_calls":      {2, 1, 0},
+		// Call counts: all 4 workflows emit once (Count==1), including zeros for empty_wf.
+		wantWorkflowCounts := map[string]struct{ outer, mid, inner, empty float64 }{
+			"adk.experimental.invoke_workflow.inference_calls": {2, 1, 1, 0},
+			"adk.experimental.invoke_workflow.tool_calls":      {2, 1, 1, 0},
 		}
 		for name, want := range wantWorkflowCounts {
 			pts := got[name]
-			if len(pts) != 3 {
-				t.Fatalf("%s: got %d points (%+v), want 3", name, len(pts), pts)
+			if len(pts) != 4 {
+				t.Fatalf("%s: got %d points (%+v), want 4", name, len(pts), pts)
 			}
-			if p := findPointByAttrs(t, pts, outerAttrs); p.Value != want.outer {
-				t.Errorf("%s outer = %v, want %v", name, p.Value, want.outer)
+			if p := findPointByAttrs(t, pts, outerAttrs); p.Count != 1 || p.Value != want.outer {
+				t.Errorf("%s outer = %+v, want count=1 value=%v", name, p, want.outer)
 			}
-			if p := findPointByAttrs(t, pts, innerAttrs); p.Value != want.inner {
-				t.Errorf("%s inner = %v, want %v", name, p.Value, want.inner)
+			if p := findPointByAttrs(t, pts, midAttrs); p.Count != 1 || p.Value != want.mid {
+				t.Errorf("%s mid = %+v, want count=1 value=%v", name, p, want.mid)
 			}
-			if p := findPointByAttrs(t, pts, emptyAttrs); p.Value != want.empty {
-				t.Errorf("%s empty = %v, want %v", name, p.Value, want.empty)
+			if p := findPointByAttrs(t, pts, innerAttrs); p.Count != 1 || p.Value != want.inner {
+				t.Errorf("%s inner = %+v, want count=1 value=%v", name, p, want.inner)
+			}
+			if p := findPointByAttrs(t, pts, emptyAttrs); p.Count != 1 || p.Value != want.empty {
+				t.Errorf("%s empty = %+v, want count=1 value=%v", name, p, want.empty)
 			}
 		}
 	})
@@ -601,50 +656,9 @@ func TestExperimentalWorkflowRollups_NestingAndIsolation(t *testing.T) {
 		}
 		for name, wantVal := range want {
 			pts := got[name]
-			if len(pts) != 1 || pts[0].Value != wantVal {
-				t.Errorf("%s = %+v, want %v", name, pts, wantVal)
+			if len(pts) != 1 || pts[0].Count != 1 || pts[0].Value != wantVal {
+				t.Errorf("%s = %+v, want count=1 value=%v", name, pts, wantVal)
 			}
-		}
-	})
-
-	t.Run("flushes tokens on agent error without error.type and isolates nested LLM agents", func(t *testing.T) {
-		t.Setenv(experimentalTelemetryEnvVar, "true")
-		t.Setenv(adkTelemetrySchemaVersionOptIn, "otel_semconv_1_44")
-		setupTestTracer(t)
-		reader := setupTestMeter(t)
-
-		ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
-		outer := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "outer"}
-		inner := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "inner"}
-
-		outerCtx, outerSpan := startAgentSpan(t.Context(), ictx, outer)
-		runMockInference(outerCtx, &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 80, CandidatesTokenCount: 20}, nil)
-
-		innerCtx, innerSpan := startAgentSpan(outerCtx, ictx, inner)
-		runMockInference(innerCtx, &genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 15}, nil)
-		innerSpan.RecordError(errors.New("inner failed"))
-		innerSpan.End()
-
-		outerSpan.RecordError(errors.New("outer failed"))
-		outerSpan.End()
-
-		got := collectMetrics(t, reader)
-		pts := got["adk.experimental.invoke_agent.total_tokens"]
-		if len(pts) != 2 {
-			t.Fatalf("invoke_agent.total_tokens = %+v, want 2 points", pts)
-		}
-		gotByAgent := map[string]metricPoint{}
-		for _, p := range pts {
-			if _, hasErr := p.Attrs[semconv.ErrorTypeKey]; hasErr {
-				t.Errorf("invoke_agent.total_tokens unexpectedly carried error.type: %+v", p)
-			}
-			gotByAgent[p.Attrs[semconv.GenAIAgentNameKey]] = p
-		}
-		if gotByAgent["outer"].Value != 100 {
-			t.Errorf("outer total_tokens = %v, want 100 (inner must not leak into outer)", gotByAgent["outer"].Value)
-		}
-		if gotByAgent["inner"].Value != 15 {
-			t.Errorf("inner total_tokens = %v, want 15", gotByAgent["inner"].Value)
 		}
 	})
 }

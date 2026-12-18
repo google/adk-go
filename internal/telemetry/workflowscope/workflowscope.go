@@ -73,8 +73,8 @@ func FromContext(ctx context.Context) *Scope {
 	return s
 }
 
-// RootAgentName returns the name of the root workflow agent for this scope
-// chain, or "" when s is nil.
+// RootAgentName returns the name of the agent the turn entered at for this
+// scope chain, or "" when s is nil.
 func (s *Scope) RootAgentName() string {
 	if s == nil {
 		return ""

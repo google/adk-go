@@ -35,6 +35,8 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/agenttool"
 	"google.golang.org/adk/v2/workflow"
 )
 
@@ -347,4 +349,154 @@ func TestExperimentalMetrics_NestedWorkflowAgent(t *testing.T) {
 	if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], innerAttrs); p.Count != 1 || p.Sum != 1 {
 		t.Errorf("inner inference_calls = %+v, want count=1 sum=1", p)
 	}
+}
+
+func TestExperimentalMetrics_AgentTool(t *testing.T) {
+	t.Run("wrapping LlmAgent emits no nested workflow point and rolls into outer", func(t *testing.T) {
+		reader := setupExperimentalTelemetry(t)
+
+		helper, err := llmagent.New(llmagent.Config{
+			Name:        "helper",
+			Description: "answers helper questions",
+			Model: &expMetricsModel{
+				responses: []*genai.Content{genai.NewContentFromText("helper reply", genai.RoleModel)},
+				usage:     []*genai.GenerateContentResponseUsageMetadata{{PromptTokenCount: 30, CandidatesTokenCount: 10}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := llmagent.New(llmagent.Config{
+			Name: "caller",
+			Model: &expMetricsModel{
+				responses: []*genai.Content{
+					genai.NewContentFromFunctionCall("helper", map[string]any{"request": "help"}, genai.RoleModel),
+					genai.NewContentFromText("done", genai.RoleModel),
+				},
+				usage: []*genai.GenerateContentResponseUsageMetadata{
+					{PromptTokenCount: 40, CandidatesTokenCount: 5},
+					{PromptTokenCount: 50, CandidatesTokenCount: 15},
+				},
+			},
+			Tools: []tool.Tool{agenttool.New(helper, nil)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainRun(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}))
+
+		got := collectIntHistograms(t, reader)
+		wfIn := got["adk.experimental.invoke_workflow.input_tokens"]
+		if len(wfIn) != 1 {
+			t.Fatalf("invoke_workflow.input_tokens = %+v, want single outer point (no nested wrapper)", wfIn)
+		}
+		outerAttrs := map[string]string{
+			"adk.experimental.root_agent.name": "caller",
+			"gen_ai.workflow.name":             "caller",
+		}
+		if p := findRunnerPoint(t, wfIn, outerAttrs); p.Count != 1 || p.Sum != 120 {
+			t.Errorf("outer input_tokens = %+v, want count=1 sum=120", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], outerAttrs); p.Count != 1 || p.Sum != 3 {
+			t.Errorf("outer inference_calls = %+v, want count=1 sum=3", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.tool_calls"], outerAttrs); p.Count != 1 || p.Sum != 1 {
+			t.Errorf("outer tool_calls = %+v, want count=1 sum=1", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.input_tokens"], map[string]string{"gen_ai.agent.name": "caller"}); p.Count != 1 || p.Sum != 90 {
+			t.Errorf("caller input_tokens = %+v, want count=1 sum=90", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.input_tokens"], map[string]string{"gen_ai.agent.name": "helper"}); p.Count != 1 || p.Sum != 30 {
+			t.Errorf("helper input_tokens = %+v, want count=1 sum=30", p)
+		}
+	})
+
+	t.Run("wrapping WorkflowAgent emits nested workflow point and rolls into outer", func(t *testing.T) {
+		reader := setupExperimentalTelemetry(t)
+
+		leaf, err := llmagent.New(llmagent.Config{
+			Name: "leaf",
+			Model: &expMetricsModel{
+				responses: []*genai.Content{genai.NewContentFromText("leaf reply", genai.RoleModel)},
+				usage:     []*genai.GenerateContentResponseUsageMetadata{{PromptTokenCount: 30, CandidatesTokenCount: 10}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafNode, err := workflow.NewAgentNode(leaf, workflow.NodeConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subWf, err := workflowagent.New(workflowagent.Config{
+			Name:        "sub_wf",
+			Description: "runs sub workflow",
+			Edges:       workflow.Chain(workflow.Start, leafNode),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := llmagent.New(llmagent.Config{
+			Name: "caller",
+			Model: &expMetricsModel{
+				responses: []*genai.Content{
+					genai.NewContentFromFunctionCall("sub_wf", map[string]any{"request": "run"}, genai.RoleModel),
+					genai.NewContentFromText("done", genai.RoleModel),
+				},
+				usage: []*genai.GenerateContentResponseUsageMetadata{
+					{PromptTokenCount: 40, CandidatesTokenCount: 5},
+					{PromptTokenCount: 50, CandidatesTokenCount: 15},
+				},
+			},
+			Tools: []tool.Tool{agenttool.New(subWf, nil)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := runner.New(runner.Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainRun(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}))
+
+		got := collectIntHistograms(t, reader)
+		outerAttrs := map[string]string{
+			"adk.experimental.root_agent.name": "caller",
+			"gen_ai.workflow.name":             "caller",
+		}
+		nestedAttrs := map[string]string{
+			"adk.experimental.root_agent.name": "caller",
+			"gen_ai.workflow.name":             "sub_wf",
+			"gen_ai.workflow.nested":           "true",
+		}
+		if len(got["adk.experimental.invoke_workflow.input_tokens"]) != 2 {
+			t.Fatalf("invoke_workflow.input_tokens = %+v, want 2 points (caller + sub_wf)", got["adk.experimental.invoke_workflow.input_tokens"])
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.input_tokens"], outerAttrs); p.Count != 1 || p.Sum != 120 {
+			t.Errorf("outer input_tokens = %+v, want count=1 sum=120", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.input_tokens"], nestedAttrs); p.Count != 1 || p.Sum != 30 {
+			t.Errorf("nested sub_wf input_tokens = %+v, want count=1 sum=30", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], outerAttrs); p.Count != 1 || p.Sum != 3 {
+			t.Errorf("outer inference_calls = %+v, want count=1 sum=3", p)
+		}
+		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], nestedAttrs); p.Count != 1 || p.Sum != 1 {
+			t.Errorf("nested sub_wf inference_calls = %+v, want count=1 sum=1", p)
+		}
+	})
 }

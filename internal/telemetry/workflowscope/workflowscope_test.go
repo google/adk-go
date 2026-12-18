@@ -148,11 +148,12 @@ func TestInheritanceAndGating(t *testing.T) {
 		}
 	})
 
-	t.Run("enabled rolls up concurrently to ancestors and ignores unreported usage", func(t *testing.T) {
+	t.Run("enabled rolls up concurrently across three nested scopes and ignores unreported usage", func(t *testing.T) {
 		t.Setenv(telemetryEnvVar, "true")
 
 		root := New(nil, "outer")
-		inner := New(root, "inner")
+		mid := New(root, "mid")
+		inner := New(mid, "inner")
 		if !inner.Features().Has(experimental.Workflow | experimental.TokenUsage) {
 			t.Fatalf("inner.Features() = %v, want Workflow|TokenUsage", inner.Features())
 		}
@@ -169,7 +170,10 @@ func TestInheritanceAndGating(t *testing.T) {
 		}
 		wg.Wait()
 
-		for _, s := range []*Scope{inner, root} {
+		for _, s := range []*Scope{inner, mid, root} {
+			if got := s.RootAgentName(); got != "outer" {
+				t.Errorf("%s RootAgentName() = %q, want outer", s.WorkflowName(), got)
+			}
 			if s.InferenceCalls() != workers || s.ToolCalls() != workers {
 				t.Errorf("%s counts = (%d, %d), want (%d, %d)", s.WorkflowName(), s.InferenceCalls(), s.ToolCalls(), workers, workers)
 			}
