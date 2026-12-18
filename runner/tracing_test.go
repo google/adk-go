@@ -591,7 +591,65 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 	})
 }
 
+// RunLive recovers nothing of its own: an unrecovered setup panic reaches the
+// caller, and the deferred span close at runner.go:1086 sees a nil error and
+// records ErrWorkflowPanicked. #2884 reached that branch with a panicking
+// BeforeRunCallback, which the plugin manager now turns into an error, so the
+// panic has to come from somewhere it does not recover — here the live agent
+// itself, called before ownedByIterator is set.
 func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		root := &mockLiveAgent{
+			Agent: mustTraceValue(agent.New(agent.Config{Name: "live"})),
+			runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				panic("SECRET_SETUP_PANIC")
+			},
+		}
+		r := mustTraceValue(New(Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _, _ = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+		}()
+		if recovered != "SECRET_SETUP_PANIC" {
+			t.Fatalf("recovered = %v, want %q", recovered, "SECRET_SETUP_PANIC")
+		}
+
+		sp := invocationSpan(t, exp)
+		if sp.Status.Code != codes.Error {
+			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if sp.Status.Description != telemetry.ErrWorkflowPanicked.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, telemetry.ErrWorkflowPanicked.Error())
+		}
+		var errorType string
+		for _, attr := range sp.Attributes {
+			if attr.Key == "error.type" {
+				errorType = attr.Value.AsString()
+			}
+		}
+		wantType := ""
+		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+			wantType = "*errors.errorString"
+		}
+		if errorType != wantType {
+			t.Errorf("span error.type = %q, want %q", errorType, wantType)
+		}
+	})
+}
+
+// A panicking BeforeRunCallback takes the other branch of that defer: the
+// plugin manager turns it into an error naming the plugin and the callback,
+// RunLive returns it at runner.go:1167, and the span records that error
+// instead. RunLive stays consistent with Run, which the Plugin doc promises.
+func TestRunLiveInvocationTrace_BeforeRunPluginPanic(t *testing.T) {
 	forEachTraceSchema(t, func(t *testing.T) {
 		_, exp := newInvocationTraceExporter(t)
 		p := mustTraceValue(plugin.New(plugin.Config{
@@ -609,10 +667,6 @@ func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
 		}))
 
-		// A panicking BeforeRunCallback no longer unwinds the caller of
-		// RunLive: the plugin manager turns it into an error that names the
-		// plugin and the callback, and RunLive returns that. What this test
-		// pins is unchanged — the invocation span reports the setup failure.
 		var runErr error
 		func() {
 			defer func() {
