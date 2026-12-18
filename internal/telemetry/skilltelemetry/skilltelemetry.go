@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+// Package skilltelemetry builds OpenTelemetry span attributes for SkillToolset
+// operations.
+package skilltelemetry
 
 import (
-	"fmt"
-
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 
 	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 )
@@ -29,25 +28,20 @@ var (
 	genAISkillResourceName = attribute.Key("gen_ai.skill.resource.name")
 )
 
-func applySkillSpanTelemetry(span trace.Span, toolName string, sk toolscope.Skill) {
-	if sk.Kind == toolscope.SkillKindNone || !span.IsRecording() {
-		return
-	}
-	isResource := sk.Kind == toolscope.SkillKindResourceLoad
-	if !useLegacySchema() {
-		if isResource {
-			span.SetName(fmt.Sprintf("%s %s %s %s", executeToolName, toolName, sk.Name, sk.ResourcePath))
-		} else {
-			span.SetName(fmt.Sprintf("%s %s %s", executeToolName, toolName, sk.Name))
-		}
+// SpanAttributes returns the OpenTelemetry skill attributes for sk, or nil
+// when sk carries no skill operation. Span names are left unchanged (execute_tool
+// <tool>) to avoid a breaking telemetry change ahead of a batched schema bump.
+func SpanAttributes(sk toolscope.Skill) []attribute.KeyValue {
+	if sk.Kind == toolscope.SkillKindNone {
+		return nil
 	}
 	attrs := make([]attribute.KeyValue, 0, 3)
-	attrs = append(attrs, genAISkillName.String(sk.Name))
-	if isResource {
-		attrs = append(attrs, genAISkillResourceName.String(sk.ResourcePath))
+	attrs = append(attrs, genAISkillName.String(sk.Name.Raw()))
+	if sk.Kind == toolscope.SkillKindResourceLoad {
+		attrs = append(attrs, genAISkillResourceName.String(sk.ResourcePath.Raw()))
 	}
 	if sk.Description != "" {
 		attrs = append(attrs, genAISkillDescription.String(sk.Description))
 	}
-	span.SetAttributes(attrs...)
+	return attrs
 }

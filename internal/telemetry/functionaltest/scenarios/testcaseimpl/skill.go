@@ -22,14 +22,14 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
-	skilldata "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/skill"
+	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/skillcall"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/skilltoolset"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 )
 
-func newSkillScenario(t *testing.T, s skilldata.Scenario) agent.Agent {
+func newSkillScenario(t *testing.T, s skillcall.Scenario) agent.Agent {
 	t.Helper()
 
 	fs := fstest.MapFS{
@@ -50,7 +50,7 @@ func newSkillScenario(t *testing.T, s skilldata.Scenario) agent.Agent {
 	var responses []*genai.Content
 	var usage []*genai.GenerateContentResponseUsageMetadata
 	switch s.Flow {
-	case skilldata.LoadSkill:
+	case skillcall.LoadSkill:
 		responses = []*genai.Content{
 			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
 				Name: "load_skill",
@@ -59,7 +59,7 @@ func newSkillScenario(t *testing.T, s skilldata.Scenario) agent.Agent {
 			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "skill loaded"}}},
 		}
 		usage = []*genai.GenerateContentResponseUsageMetadata{firstCallUsage(), secondCallUsage()}
-	case skilldata.InvalidSkill:
+	case skillcall.InvalidSkill:
 		responses = []*genai.Content{
 			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
 				Name: "load_skill",
@@ -68,7 +68,7 @@ func newSkillScenario(t *testing.T, s skilldata.Scenario) agent.Agent {
 			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "skill not found"}}},
 		}
 		usage = []*genai.GenerateContentResponseUsageMetadata{firstCallUsage(), secondCallUsage()}
-	case skilldata.LoadResource:
+	case skillcall.LoadResource:
 		responses = []*genai.Content{
 			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
 				Name: "load_skill_resource",
@@ -77,7 +77,7 @@ func newSkillScenario(t *testing.T, s skilldata.Scenario) agent.Agent {
 			{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "resource loaded"}}},
 		}
 		usage = []*genai.GenerateContentResponseUsageMetadata{firstCallUsage(), secondCallUsage()}
-	case skilldata.InvalidResource:
+	case skillcall.InvalidResource:
 		responses = []*genai.Content{
 			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
 				Name: "load_skill_resource",

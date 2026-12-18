@@ -35,7 +35,9 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/skilltelemetry"
 	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
@@ -318,11 +320,15 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End applies any attached skill span telemetry, ends the span, counts the
+// End applies any attached skill span attributes, ends the span, counts the
 // tool call against the enclosing agent and workflow scopes, and records
 // gen_ai.execute_tool.duration.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
-	applySkillSpanTelemetry(s.timed.span, s.toolName, s.scope.Skill())
+	if s.timed.span.IsRecording() {
+		if attrs := skilltelemetry.SpanAttributes(s.scope.Skill()); len(attrs) > 0 {
+			s.timed.span.SetAttributes(attrs...)
+		}
+	}
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)
 		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
@@ -446,7 +452,7 @@ func RecordError(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	if !useLegacySchema() {
-		span.SetAttributes(metrics.ErrorType(err))
+		span.SetAttributes(errortype.Attribute(err))
 	}
 }
 

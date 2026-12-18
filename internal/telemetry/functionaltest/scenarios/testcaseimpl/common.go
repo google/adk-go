@@ -28,7 +28,7 @@ import (
 	compactiondata "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/compaction"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/delegation"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/dynamicworkflow"
-	skilldata "google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/skill"
+	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/skillcall"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/streaming"
 	"google.golang.org/adk/v2/internal/telemetry/functionaltest/scenarios/testcasedata/toolcall"
 	"google.golang.org/adk/v2/runner"
@@ -123,7 +123,7 @@ func textUsage(prompt, cached, candidates, thoughts int32) *genai.GenerateConten
 
 // Cases returns every case of every scenario build knows.
 func Cases() []testcasedata.Case {
-	return slices.Concat(toolcall.Matrix(), streaming.Matrix(), delegation.Matrix(), dynamicworkflow.Matrix(), compactiondata.Matrix(), skilldata.Matrix())
+	return slices.Concat(toolcall.Matrix(), streaming.Matrix(), delegation.Matrix(), dynamicworkflow.Matrix(), compactiondata.Matrix(), skillcall.Matrix())
 }
 
 // build returns the runner, session, and run config s drives.
@@ -144,7 +144,7 @@ func build(t *testing.T, s testcasedata.Scenario) (*runner.Runner, session.Sessi
 		return r, sess, agent.RunConfig{}
 	case compactiondata.Scenario:
 		return newCompactionScenario(t, s)
-	case skilldata.Scenario:
+	case skillcall.Scenario:
 		r, sess := newDefaultRunner(t, newSkillScenario(t, s))
 		return r, sess, agent.RunConfig{}
 	}

@@ -23,6 +23,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/experimental"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
@@ -119,7 +120,7 @@ func RecordExecuteToolDuration(ctx context.Context, params ExecuteToolParams) {
 		attrs = append(attrs, semconv.GenAIToolType(string(params.ToolType)))
 	}
 	if params.Err != nil {
-		attrs = append(attrs, ErrorType(params.Err))
+		attrs = append(attrs, errortype.Attribute(params.Err))
 	}
 	inst().executeToolDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
 }
@@ -154,7 +155,7 @@ func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 		i.invokeAgentToolCalls.Record(ctx, toolCalls, callOpt)
 	}
 	if params.Err != nil {
-		attrs = append(attrs, ErrorType(params.Err))
+		attrs = append(attrs, errortype.Attribute(params.Err))
 	}
 	i.invokeAgentDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
 
@@ -216,7 +217,7 @@ func RecordInvokeWorkflow(ctx context.Context, params InvokeWorkflowParams) {
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
 	if params.Err != nil {
-		attrs = append(attrs, ErrorType(params.Err))
+		attrs = append(attrs, errortype.Attribute(params.Err))
 	}
 	i := inst()
 	i.invokeWorkflowDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))

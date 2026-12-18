@@ -174,8 +174,8 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 		if len(spans) != 1 {
 			t.Fatalf("got %d spans, want 1", len(spans))
 		}
-		if spans[0].Name != "execute_tool load_skill weather-report" {
-			t.Errorf("span name = %q, want 'execute_tool load_skill weather-report'", spans[0].Name)
+		if spans[0].Name != "execute_tool load_skill" {
+			t.Errorf("span name = %q, want 'execute_tool load_skill'", spans[0].Name)
 		}
 		attrs := spanAttrsMap(spans[0])
 		if attrs["gen_ai.skill.name"] != "weather-report" ||
@@ -240,8 +240,8 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 				}
 
 				sp := exporter.GetSpans()[0]
-				if sp.Name != "execute_tool load_skill ghost" {
-					t.Errorf("span name = %q, want 'execute_tool load_skill ghost'", sp.Name)
+				if sp.Name != "execute_tool load_skill" {
+					t.Errorf("span name = %q, want 'execute_tool load_skill'", sp.Name)
 				}
 				attrs := spanAttrsMap(sp)
 				if attrs["error.type"] != tc.wantCode {
@@ -314,8 +314,8 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 			t.Errorf("content = %v, want Celsius", res["content"])
 		}
 		sp := exporter.GetSpans()[0]
-		if sp.Name != "execute_tool load_skill_resource weather-report references/units.md" {
-			t.Errorf("span name = %q", sp.Name)
+		if sp.Name != "execute_tool load_skill_resource" {
+			t.Errorf("span name = %q, want 'execute_tool load_skill_resource'", sp.Name)
 		}
 		attrs := spanAttrsMap(sp)
 		if attrs["gen_ai.skill.name"] != "weather-report" || attrs["gen_ai.skill.resource.name"] != "references/units.md" {
@@ -345,8 +345,8 @@ func TestSkillTools_TelemetryAndErrorTypes(t *testing.T) {
 				t.Fatalf("%s: errors.Is(%v, %v) = false", tc.name, runErr, tc.err)
 			}
 			sp := exporter.GetSpans()[0]
-			if want := "execute_tool load_skill_resource weather-report " + tc.path; sp.Name != want {
-				t.Errorf("%s: span name = %q, want %q", tc.name, sp.Name, want)
+			if sp.Name != "execute_tool load_skill_resource" {
+				t.Errorf("%s: span name = %q, want 'execute_tool load_skill_resource'", tc.name, sp.Name)
 			}
 			if got := spanAttrsMap(sp)["error.type"]; got != tc.wantCode {
 				t.Errorf("%s: error.type = %q, want %q", tc.name, got, tc.wantCode)
