@@ -2240,13 +2240,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 				_ = sess.Close()
 			}
 
-			cleanedUp := false
-			ok := flushLiveAudio(ctx, sess, audioCache, false, func() { cleanedUp = true })
-			if ok {
+			if flushLiveAudio(ctx, sess, audioCache, false) {
 				t.Error("flushLiveAudio() = true, want false on pre-torn-down state")
-			}
-			if !cleanedUp {
-				t.Error("cleanup was not called")
 			}
 			if art.saveCalls != 0 {
 				t.Errorf("saveCalls = %d, want 0 (must not call Save when already torn down)", art.saveCalls)
