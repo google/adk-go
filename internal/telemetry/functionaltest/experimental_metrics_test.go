@@ -395,21 +395,29 @@ func TestExperimentalMetrics_AgentTool(t *testing.T) {
 		drainRun(t, r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}))
 
 		got := collectIntHistograms(t, reader)
-		wfIn := got["adk.experimental.invoke_workflow.input_tokens"]
-		if len(wfIn) != 1 {
-			t.Fatalf("invoke_workflow.input_tokens = %+v, want single outer point (no nested wrapper)", wfIn)
-		}
 		outerAttrs := map[string]string{
 			"adk.experimental.root_agent.name": "caller",
 			"gen_ai.workflow.name":             "caller",
 		}
+		wfIn := got["adk.experimental.invoke_workflow.input_tokens"]
+		if len(wfIn) != 1 {
+			t.Fatalf("invoke_workflow.input_tokens = %+v, want single outer point (no nested wrapper)", wfIn)
+		}
 		if p := findRunnerPoint(t, wfIn, outerAttrs); p.Count != 1 || p.Sum != 120 {
 			t.Errorf("outer input_tokens = %+v, want count=1 sum=120", p)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], outerAttrs); p.Count != 1 || p.Sum != 3 {
+		wfInf := got["adk.experimental.invoke_workflow.inference_calls"]
+		if len(wfInf) != 1 {
+			t.Fatalf("invoke_workflow.inference_calls = %+v, want single outer point (no nested wrapper)", wfInf)
+		}
+		if p := findRunnerPoint(t, wfInf, outerAttrs); p.Count != 1 || p.Sum != 3 {
 			t.Errorf("outer inference_calls = %+v, want count=1 sum=3", p)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.tool_calls"], outerAttrs); p.Count != 1 || p.Sum != 1 {
+		wfTools := got["adk.experimental.invoke_workflow.tool_calls"]
+		if len(wfTools) != 1 {
+			t.Fatalf("invoke_workflow.tool_calls = %+v, want single outer point (no nested wrapper)", wfTools)
+		}
+		if p := findRunnerPoint(t, wfTools, outerAttrs); p.Count != 1 || p.Sum != 1 {
 			t.Errorf("outer tool_calls = %+v, want count=1 sum=1", p)
 		}
 		if p := findRunnerPoint(t, got["adk.experimental.invoke_agent.input_tokens"], map[string]string{"gen_ai.agent.name": "caller"}); p.Count != 1 || p.Sum != 90 {
@@ -483,20 +491,35 @@ func TestExperimentalMetrics_AgentTool(t *testing.T) {
 			"gen_ai.workflow.name":             "sub_wf",
 			"gen_ai.workflow.nested":           "true",
 		}
-		if len(got["adk.experimental.invoke_workflow.input_tokens"]) != 2 {
-			t.Fatalf("invoke_workflow.input_tokens = %+v, want 2 points (caller + sub_wf)", got["adk.experimental.invoke_workflow.input_tokens"])
+		wfIn := got["adk.experimental.invoke_workflow.input_tokens"]
+		if len(wfIn) != 2 {
+			t.Fatalf("invoke_workflow.input_tokens = %+v, want 2 points (caller + sub_wf)", wfIn)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.input_tokens"], outerAttrs); p.Count != 1 || p.Sum != 120 {
+		if p := findRunnerPoint(t, wfIn, outerAttrs); p.Count != 1 || p.Sum != 120 {
 			t.Errorf("outer input_tokens = %+v, want count=1 sum=120", p)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.input_tokens"], nestedAttrs); p.Count != 1 || p.Sum != 30 {
+		if p := findRunnerPoint(t, wfIn, nestedAttrs); p.Count != 1 || p.Sum != 30 {
 			t.Errorf("nested sub_wf input_tokens = %+v, want count=1 sum=30", p)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], outerAttrs); p.Count != 1 || p.Sum != 3 {
+		wfInf := got["adk.experimental.invoke_workflow.inference_calls"]
+		if len(wfInf) != 2 {
+			t.Fatalf("invoke_workflow.inference_calls = %+v, want 2 points (caller + sub_wf)", wfInf)
+		}
+		if p := findRunnerPoint(t, wfInf, outerAttrs); p.Count != 1 || p.Sum != 3 {
 			t.Errorf("outer inference_calls = %+v, want count=1 sum=3", p)
 		}
-		if p := findRunnerPoint(t, got["adk.experimental.invoke_workflow.inference_calls"], nestedAttrs); p.Count != 1 || p.Sum != 1 {
+		if p := findRunnerPoint(t, wfInf, nestedAttrs); p.Count != 1 || p.Sum != 1 {
 			t.Errorf("nested sub_wf inference_calls = %+v, want count=1 sum=1", p)
+		}
+		wfTools := got["adk.experimental.invoke_workflow.tool_calls"]
+		if len(wfTools) != 2 {
+			t.Fatalf("invoke_workflow.tool_calls = %+v, want 2 points (caller + sub_wf)", wfTools)
+		}
+		if p := findRunnerPoint(t, wfTools, outerAttrs); p.Count != 1 || p.Sum != 1 {
+			t.Errorf("outer tool_calls = %+v, want count=1 sum=1", p)
+		}
+		if p := findRunnerPoint(t, wfTools, nestedAttrs); p.Count != 1 || p.Sum != 0 {
+			t.Errorf("nested sub_wf tool_calls = %+v, want count=1 sum=0", p)
 		}
 	})
 }

@@ -46,8 +46,9 @@ func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) 
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
 	}
 	// Unlike ADK Python, a nested runner adds no wrapper invoke_workflow span
-	// or scope (a WorkflowAgent inside it still opens its own nested workflow
-	// scope); otherwise activity rolls straight into the enclosing workflow.
+	// or scope, preserving Go's convention of omitting nested-runner wrapper
+	// spans (a WorkflowAgent inside it still opens its own nested scope;
+	// otherwise activity rolls straight into the enclosing workflow).
 	if workflowscope.FromContext(ctx) != nil {
 		return ctx, &InvocationSpan{timed: timedSpan{span: noop.Span{}}}
 	}
