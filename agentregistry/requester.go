@@ -111,6 +111,9 @@ func (r *restRequester) Get(ctx context.Context, resourcePath string, params url
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
+		if ue, ok := err.(*url.Error); ok {
+			err = urlErrorWithoutQuery(ue)
+		}
 		return fmt.Errorf("agentregistry: GET %s: %w", resourcePath, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -130,4 +133,26 @@ func (r *restRequester) Get(ctx context.Context, resourcePath string, params url
 		}
 	}
 	return nil
+}
+
+// urlErrorWithoutQuery returns a copy of ue with the same Op and Err whose URL
+// keeps only the scheme, host and path, so the list query (pageToken, filter)
+// stays out of the error text and out of the URL a caller reads through
+// errors.As. A URL that does not parse becomes empty: after a redirect it names
+// a different hop than the request, so falling back to the request's URL would
+// be wrong. ue is not modified.
+//
+// adk-python puts the whole transport error, query included, into its message
+// (agent_registry.py, _make_request). ADK Go drops the query deliberately.
+func urlErrorWithoutQuery(ue *url.Error) *url.Error {
+	var clean string
+	if u, err := url.Parse(ue.URL); err == nil {
+		u.User = nil
+		u.RawQuery = ""
+		u.ForceQuery = false
+		u.Fragment = ""
+		u.RawFragment = ""
+		clean = u.String()
+	}
+	return &url.Error{Op: ue.Op, URL: clean, Err: ue.Err}
 }
