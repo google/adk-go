@@ -48,12 +48,16 @@ func (s Scenario) Variant() string { return string(s.Flow) }
 func (Scenario) WantErr() bool { return false }
 
 // Matrix returns the targeted skill cases covering both schema versions for
-// valid load/resource calls and 1.44 error-path calls.
+// valid load/resource calls, 1.44 error-path calls, and experimental skill metrics.
 func Matrix() []testcasedata.Case {
 	var cases []testcasedata.Case
 	cases = append(cases, testcasedata.NoContentCases(Scenario{Flow: LoadSkill})...)
+	cases = append(cases, testcasedata.ExperimentalCases(Scenario{Flow: LoadSkill})...)
 	cases = append(cases, testcasedata.Case144(Scenario{Flow: InvalidSkill}))
+	cases = append(cases, testcasedata.ExperimentalCase144(Scenario{Flow: InvalidSkill}))
 	cases = append(cases, testcasedata.NoContentCases(Scenario{Flow: LoadResource})...)
+	cases = append(cases, testcasedata.ExperimentalCase144(Scenario{Flow: LoadResource}))
 	cases = append(cases, testcasedata.Case144(Scenario{Flow: InvalidResource}))
+	cases = append(cases, testcasedata.ExperimentalCase144(Scenario{Flow: InvalidResource}))
 	return cases
 }

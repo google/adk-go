@@ -52,6 +52,7 @@ func TestInstruments(t *testing.T) {
 	inst().invokeAgentTokens.cacheReadInput.Record(ctx, 1)
 	inst().invokeAgentTokens.reasoningOutput.Record(ctx, 1)
 	inst().invokeAgentTokens.toolInput.Record(ctx, 1)
+	inst().invokeAgentSkillLoads.Record(ctx, 1)
 	inst().invokeWorkflowTokens.input.Record(ctx, 1)
 	inst().invokeWorkflowTokens.output.Record(ctx, 1)
 	inst().invokeWorkflowTokens.total.Record(ctx, 1)
@@ -61,6 +62,8 @@ func TestInstruments(t *testing.T) {
 	inst().invokeWorkflowInferenceCalls.Record(ctx, 1)
 	inst().invokeWorkflowToolCalls.Record(ctx, 1)
 	inst().invokeWorkflowCompactions.Record(ctx, 1)
+	inst().invokeWorkflowSkillLoads.Record(ctx, 1)
+	inst().skillLoads.Add(ctx, 1)
 
 	type instrument struct {
 		Kind, Unit, Description string
@@ -96,6 +99,7 @@ func TestInstruments(t *testing.T) {
 		"adk.experimental.invoke_agent.cache_read.input_tokens":    {"int64 histogram", "{token}", "Input tokens served from a provider-managed cache. Summed over one agent invocation.", expInputTokens},
 		"adk.experimental.invoke_agent.reasoning.output_tokens":    {"int64 histogram", "{token}", "Output tokens spent on reasoning (chain-of-thought / extended thinking). Summed over one agent invocation.", expOutputTokens},
 		"adk.experimental.invoke_agent.tool.input_tokens":          {"int64 histogram", "{token}", "Input tokens from server-side tool results the model fed back to itself within one request, such as code execution or search grounding. Zero for client-side function tools, whose responses arrive as ordinary content on the next request and bill as plain prompt tokens. Summed over one agent invocation.", expInputTokens},
+		"adk.experimental.invoke_agent.skill.loads":                {"int64 histogram", "1", "Number of skill loads over one agent invocation.", expCalls},
 		"adk.experimental.invoke_workflow.input_tokens":            {"int64 histogram", "{token}", "Input (prompt) tokens, summing the prompt itself and the results of server-side tool calls. Prompt tokens served from a cache are part of the prompt count, so they are included here too. Summed over one workflow invocation, across every agent that ran in it.", expInputTokens},
 		"adk.experimental.invoke_workflow.output_tokens":           {"int64 histogram", "{token}", "Output (completion) tokens, summing candidate and reasoning tokens. The tokens a model spends emitting a tool call are candidate tokens, so they count here. Summed over one workflow invocation, across every agent that ran in it.", expOutputTokens},
 		"adk.experimental.invoke_workflow.total_tokens":            {"int64 histogram", "{token}", "Input plus output tokens, derived from those two rather than taken from the model-reported total. Summed over one workflow invocation, across every agent that ran in it.", expInputTokens},
@@ -105,6 +109,8 @@ func TestInstruments(t *testing.T) {
 		"adk.experimental.invoke_workflow.inference_calls":         {"int64 histogram", "1", "Number of inference (model) calls over one workflow invocation, across every agent that ran in it.", expCalls},
 		"adk.experimental.invoke_workflow.tool_calls":              {"int64 histogram", "1", "Number of tool calls over one workflow invocation, across every agent that ran in it. Includes the `transfer_to_agent` calls that route between them.", expCalls},
 		"adk.experimental.invoke_workflow.compactions":             {"int64 histogram", "1", "Number of conversation compactions over one workflow invocation, across every agent that ran in it. Counts every summary produced, including one the runner then discards because a newer turn changed the session meanwhile. Recorded whether or not the workflow compacted, so the share of turns that do is readable off the unnested datapoints.", expCalls},
+		"adk.experimental.invoke_workflow.skill.loads":             {"int64 histogram", "1", "Number of skill loads over one workflow invocation, across every agent that ran in it.", expCalls},
+		"adk.experimental.skill.loads":                             {"int64 counter", "1", "Number of times a skill was loaded. Counts the attempt, so a load that resolved no skill is counted too, under its `error.type`.", nil},
 	}
 
 	var rm metricdata.ResourceMetrics

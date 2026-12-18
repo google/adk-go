@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -24,8 +25,10 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 )
@@ -337,6 +340,206 @@ func TestWorkflowScopeAndHotPathGating(t *testing.T) {
 		}
 		if !sawInnerNested {
 			t.Errorf("missing nested inner workflow token point with root_agent=outer: %+v", got["adk.experimental.invoke_workflow.total_tokens"])
+		}
+	})
+}
+
+func TestSkillLoadMetrics(t *testing.T) {
+	t.Run("disabled skips hot-path accumulation and emits no skill metrics", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
+		reader := setupTestMeter(t)
+
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
+		aCtx, as := WithAgentScope(wfCtx)
+
+		CountSkillLoad(aCtx)
+		RecordSkillLoad(aCtx, "worker", toolscope.Confirmed("weather-report"), nil)
+		RecordInvokeAgent(aCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: as, Duration: time.Second})
+		RecordInvokeWorkflow(wfCtx, InvokeWorkflowParams{WorkflowName: "root", Scope: ws, Duration: time.Second})
+
+		if as.skillLoads.Load() != 0 || ws.SkillLoads() != 0 {
+			t.Errorf("skillLoads = (agent=%d, wf=%d), want (0, 0)", as.skillLoads.Load(), ws.SkillLoads())
+		}
+		got := collectMetrics(t, reader)
+		for _, name := range []string{
+			"adk.experimental.skill.loads",
+			"adk.experimental.invoke_agent.skill.loads",
+			"adk.experimental.invoke_workflow.skill.loads",
+		} {
+			if pts := got[name]; len(pts) != 0 {
+				t.Errorf("%s = %+v, want none when disabled", name, pts)
+			}
+		}
+	})
+
+	t.Run("skills only records counter and agent histogram, skips workflow rollup and pure delegators", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "skills")
+		reader := setupTestMeter(t)
+
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
+		aCtx, as := WithAgentScope(wfCtx)
+
+		// Mid-turn env flip must not disable RecordSkillLoad inside active scope.
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
+
+		CountSkillLoad(aCtx)
+		RecordSkillLoad(aCtx, "worker", toolscope.Confirmed("weather-report"), nil)
+		CountSkillLoad(aCtx)
+		RecordSkillLoad(aCtx, "worker", toolscope.Unconfirmed("ghost"), errortype.With(errors.New("not found"), "SKILL_NOT_FOUND"))
+		RecordInvokeAgent(aCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: as, Duration: time.Second})
+
+		// Pure delegator (EmitsCallCounts=false) omits invoke_agent.skill.loads.
+		delCtx, delScope := WithAgentScope(wfCtx)
+		RecordInvokeAgent(delCtx, InvokeAgentParams{AgentName: "seq", EmitsCallCounts: false, Scope: delScope, Duration: time.Second})
+
+		// Empty AgentName must not panic and omits gen_ai.agent.name.
+		anonCtx, anonScope := WithAgentScope(wfCtx)
+		RecordSkillLoad(anonCtx, "", toolscope.Confirmed("weather-report"), nil)
+		RecordInvokeAgent(anonCtx, InvokeAgentParams{AgentName: "", EmitsCallCounts: true, Scope: anonScope, Duration: time.Second})
+
+		RecordInvokeWorkflow(wfCtx, InvokeWorkflowParams{WorkflowName: "root", Scope: ws, Duration: time.Second})
+
+		got := collectMetrics(t, reader)
+		if pts := got["adk.experimental.invoke_workflow.skill.loads"]; len(pts) != 0 {
+			t.Errorf("invoke_workflow.skill.loads = %+v, want none when workflow disabled", pts)
+		}
+
+		agentPts := got["adk.experimental.invoke_agent.skill.loads"]
+		if len(agentPts) != 2 {
+			t.Fatalf("invoke_agent.skill.loads = %+v, want 2 points (worker + anon, seq omitted)", agentPts)
+		}
+		for _, p := range agentPts {
+			switch p.Attrs[semconv.GenAIAgentNameKey] {
+			case "worker":
+				if p.Value != 2 {
+					t.Errorf("worker invoke_agent.skill.loads = %v, want 2", p.Value)
+				}
+			case "":
+				if p.Value != 0 || len(p.Attrs) != 0 {
+					t.Errorf("anon invoke_agent.skill.loads = %+v, want value 0 with empty attrs", p)
+				}
+			default:
+				t.Errorf("unexpected invoke_agent.skill.loads point: %+v", p)
+			}
+		}
+
+		loadPts := got["adk.experimental.skill.loads"]
+		if len(loadPts) != 3 {
+			t.Fatalf("adk.experimental.skill.loads = %+v, want 3 points", loadPts)
+		}
+		var sawConfirmed, sawHallucinated, sawAnon bool
+		for _, p := range loadPts {
+			_, hasAgent := p.Attrs[semconv.GenAIAgentNameKey]
+			_, hasErr := p.Attrs[semconv.ErrorTypeKey]
+			switch {
+			case p.Attrs[semconv.GenAIAgentNameKey] == "worker" && p.Attrs[genAISkillName] == "weather-report" && !hasErr && p.Value == 1:
+				sawConfirmed = true
+			case p.Attrs[semconv.GenAIAgentNameKey] == "worker" && p.Attrs[genAISkillName] == "<hallucinated>" && p.Attrs[semconv.ErrorTypeKey] == "SKILL_NOT_FOUND" && p.Value == 1:
+				sawHallucinated = true
+			case !hasAgent && p.Attrs[genAISkillName] == "weather-report" && !hasErr && p.Value == 1:
+				sawAnon = true
+			}
+		}
+		if !sawConfirmed || !sawHallucinated || !sawAnon {
+			t.Errorf("unexpected skill.loads points: %+v", loadPts)
+		}
+	})
+
+	t.Run("workflow only skips skill metrics", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow")
+		reader := setupTestMeter(t)
+
+		ws := workflowscope.New(nil, "root")
+		wfCtx := workflowscope.NewContext(t.Context(), ws)
+		aCtx, as := WithAgentScope(wfCtx)
+
+		CountSkillLoad(aCtx)
+		RecordSkillLoad(aCtx, "worker", toolscope.Confirmed("weather-report"), nil)
+		RecordInvokeAgent(aCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: as, Duration: time.Second})
+		RecordInvokeWorkflow(wfCtx, InvokeWorkflowParams{WorkflowName: "root", Scope: ws, Duration: time.Second})
+
+		got := collectMetrics(t, reader)
+		for _, name := range []string{
+			"adk.experimental.skill.loads",
+			"adk.experimental.invoke_agent.skill.loads",
+			"adk.experimental.invoke_workflow.skill.loads",
+		} {
+			if pts := got[name]; len(pts) != 0 {
+				t.Errorf("%s = %+v, want none when skills disabled", name, pts)
+			}
+		}
+	})
+
+	t.Run("workflow and skills rolls up across nested workflows and standalone fallback reads env", func(t *testing.T) {
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow,skills")
+		reader := setupTestMeter(t)
+
+		outer := workflowscope.New(nil, "outer")
+		outerCtx := workflowscope.NewContext(t.Context(), outer)
+		inner := workflowscope.New(outer, "inner")
+		innerCtx := workflowscope.NewContext(outerCtx, inner)
+		aCtx, as := WithAgentScope(innerCtx)
+
+		CountSkillLoad(aCtx)
+		RecordSkillLoad(innerCtx, "worker", toolscope.Confirmed("weather-report"), nil) // workflow-only ctx path
+		RecordSkillLoad(t.Context(), "standalone", toolscope.Confirmed("weather-report"), nil)
+		RecordInvokeAgent(aCtx, InvokeAgentParams{AgentName: "worker", EmitsCallCounts: true, Scope: as, Duration: time.Second})
+		RecordInvokeWorkflow(innerCtx, InvokeWorkflowParams{WorkflowName: "inner", Scope: inner, Duration: time.Second})
+		RecordInvokeWorkflow(outerCtx, InvokeWorkflowParams{WorkflowName: "outer", Scope: outer, Duration: time.Second})
+
+		got := collectMetrics(t, reader)
+		wfPts := got["adk.experimental.invoke_workflow.skill.loads"]
+		if len(wfPts) != 2 {
+			t.Fatalf("invoke_workflow.skill.loads = %+v, want 2 points", wfPts)
+		}
+		for _, p := range wfPts {
+			if p.Value != 1 || p.Attrs[adkExperimentalRootAgentName] != "outer" {
+				t.Errorf("unexpected workflow skill.loads point: %+v", p)
+			}
+		}
+		if pts := got["adk.experimental.skill.loads"]; len(pts) != 2 {
+			t.Errorf("adk.experimental.skill.loads = %+v, want 2 points (workflow ctx + standalone ctx)", pts)
+		}
+	})
+
+	t.Run("activeExperimentalFeatures honors scope snapshot across mid-turn env flips", func(t *testing.T) {
+		// 1. Agent-scope-only (no workflow scope) created with skills on, then env cleared.
+		t.Setenv(telemetryenv.ExperimentalTelemetry, "")
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "skills")
+		reader := setupTestMeter(t)
+		agentOnlyCtx, _ := WithAgentScope(t.Context())
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
+		RecordSkillLoad(agentOnlyCtx, "a", toolscope.Confirmed("weather-report"), nil)
+		if pts := collectMetrics(t, reader)["adk.experimental.skill.loads"]; len(pts) != 1 {
+			t.Errorf("agent-only snapshot skill.loads = %+v, want 1", pts)
+		}
+
+		// 2. Workflow-scope-only (no agent scope) created with workflow,skills on, then env cleared.
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow,skills")
+		reader2 := setupTestMeter(t)
+		wfOnlyCtx := workflowscope.NewContext(t.Context(), workflowscope.New(nil, "wf"))
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
+		RecordSkillLoad(wfOnlyCtx, "a", toolscope.Confirmed("weather-report"), nil)
+		if pts := collectMetrics(t, reader2)["adk.experimental.skill.loads"]; len(pts) != 1 {
+			t.Errorf("workflow-only snapshot skill.loads = %+v, want 1", pts)
+		}
+
+		// 3. Scope created with env off stays off even if env flips on mid-turn.
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "")
+		reader3 := setupTestMeter(t)
+		offAgentCtx, _ := WithAgentScope(t.Context())
+		offWfCtx := workflowscope.NewContext(t.Context(), workflowscope.New(nil, "wf"))
+		t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, "workflow,skills")
+		RecordSkillLoad(offAgentCtx, "a", toolscope.Confirmed("weather-report"), nil)
+		RecordSkillLoad(offWfCtx, "a", toolscope.Confirmed("weather-report"), nil)
+		if pts := collectMetrics(t, reader3)["adk.experimental.skill.loads"]; len(pts) != 0 {
+			t.Errorf("off snapshot skill.loads = %+v, want 0", pts)
 		}
 	})
 }
