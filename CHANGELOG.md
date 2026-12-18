@@ -1,5 +1,45 @@
 # Changelog
 
+## [2.11.0](https://github.com/google/adk-go/compare/v2.10.0...v2.11.0) (2026-12-18)
+
+
+### Features
+
+* **adka2a:** add an option to reject tool confirmations from unauthenticated callers ([#2847](https://github.com/google/adk-go/issues/2847)) ([@baptmont](https://github.com/baptmont)) ([adddb7f](https://github.com/google/adk-go/commit/adddb7f923555b5d11b2e3745e74bb6d26325daf)), refs [#2846](https://github.com/google/adk-go/issues/2846)
+* **telemetry:** add tool, agent, and workflow duration and call-count metrics ([#2965](https://github.com/google/adk-go/issues/2965)) ([@argaj](https://github.com/argaj)) ([1f371b7](https://github.com/google/adk-go/commit/1f371b7cf4aa13fe61f3146382389613dc12eb58))
+
+
+### Bug Fixes
+
+* adapt to google.golang.org/genai v1.82.0 ([#2999](https://github.com/google/adk-go/issues/2999)) ([@baptmont](https://github.com/baptmont)) ([65fa1c4](https://github.com/google/adk-go/commit/65fa1c445ede28fa52f6468cd83414b472afd6fc)), refs [#2998](https://github.com/google/adk-go/issues/2998)
+* **adka2a:** strip internal metadata over A2A ([#2995](https://github.com/google/adk-go/issues/2995)) ([@wolo-lab](https://github.com/wolo-lab)) ([1a3af07](https://github.com/google/adk-go/commit/1a3af07f543b138f9d173ac54f15b78e6546c218))
+* **adkrest:** answer 400 when /run_live is missing a required parameter ([#2984](https://github.com/google/adk-go/issues/2984)) (@PratikDhanave) ([536f60d](https://github.com/google/adk-go/commit/536f60d7da9878375a61c56606d6b100f3a3ede5)), refs [#2983](https://github.com/google/adk-go/issues/2983)
+* **adkrest:** ignore closed-socket writes during live teardown ([#2972](https://github.com/google/adk-go/issues/2972)) ([@mangeshraut712](https://github.com/mangeshraut712)) ([2f44f8b](https://github.com/google/adk-go/commit/2f44f8b21362032e791cfb5e96012f01172a05d7))
+* **adkrest:** point the event graph's function call edge at the tool ([#2806](https://github.com/google/adk-go/issues/2806)) (@Markgugg) ([fc9f135](https://github.com/google/adk-go/commit/fc9f135a869fc36a4dd3f7e2f5c17c03bb94d72a)), refs [#2805](https://github.com/google/adk-go/issues/2805)
+* **agentengine:** don't start a new session when the lookup fails ([#2982](https://github.com/google/adk-go/issues/2982)) ([@ayush-void](https://github.com/ayush-void)) ([21d6351](https://github.com/google/adk-go/commit/21d6351d04c44ae20c57e06b642a9a94fbb369ca))
+* **agentregistry:** keep the request query out of transport errors ([#3010](https://github.com/google/adk-go/issues/3010)) (@KookaS) ([c01653c](https://github.com/google/adk-go/commit/c01653c1636ed5e63ae73b419065a4cd6de349d0))
+* **agentregistry:** leave the response body out of APIError.Error ([#3009](https://github.com/google/adk-go/issues/3009)) (@KookaS) ([83bc2a0](https://github.com/google/adk-go/commit/83bc2a050c8b3cdb1ac6c9f5581387dafcbc462f))
+* **agenttool:** allow concurrent artifact saves ([#2899](https://github.com/google/adk-go/issues/2899)) ([@ktsoator](https://github.com/ktsoator)) ([8cf04b9](https://github.com/google/adk-go/commit/8cf04b9ba48b6f20d852c6b288d5213a5923e676)), refs [#2897](https://github.com/google/adk-go/issues/2897)
+* **apigee:** treat blank proxy URL and project/location as unset ([#2432](https://github.com/google/adk-go/issues/2432)) ([@beiryu](https://github.com/beiryu)) ([ac0ce5d](https://github.com/google/adk-go/commit/ac0ce5d02a5e9368f30aa3bb10b847f49561d231)), refs [#1771](https://github.com/google/adk-go/issues/1771)
+* **mcptoolset:** adapt to MCP go-sdk v1.9.0 ([#2942](https://github.com/google/adk-go/issues/2942)) ([@baptmont](https://github.com/baptmont)) ([1f0d43c](https://github.com/google/adk-go/commit/1f0d43cce4913df89c788fe0beb752cf93e27998))
+* **memory/vertexai:** guard nil inputs and parse RFC3339 state timestamps ([#2883](https://github.com/google/adk-go/issues/2883)) ([@karthik-0306](https://github.com/karthik-0306)) ([8690b82](https://github.com/google/adk-go/commit/8690b82b8d1e59cc6c51e79c3327163202fbb76b))
+* **memory:** keep combining marks in in-memory search words ([#2922](https://github.com/google/adk-go/issues/2922)) (@Vivek1106-04) ([ad02f1a](https://github.com/google/adk-go/commit/ad02f1a78a382733d4847f20a130cbbdc0bb1e5f))
+* **model/anthropicmodel:** move schema keywords Claude rejects into the description ([#2044](https://github.com/google/adk-go/issues/2044)) ([@baptmont](https://github.com/baptmont)) ([db196bf](https://github.com/google/adk-go/commit/db196bf2cb626465047abfc50dfce68a7ef23ed7))
+* **model/gemini:** keep the Gemini API on v1beta with genai v1.80.0 ([#2941](https://github.com/google/adk-go/issues/2941)) ([@baptmont](https://github.com/baptmont)) ([6ca4f51](https://github.com/google/adk-go/commit/6ca4f5104a949aa4d2fbf5c0f9fff264f8ce94ce))
+* **model:** recognize Gemini model names without a numeric version as current models ([#3004](https://github.com/google/adk-go/issues/3004)) ([@baptmont](https://github.com/baptmont)) ([b843b3e](https://github.com/google/adk-go/commit/b843b3e90e3170099065b768deb2498c42ee0a79))
+* **openaimodel:** enforce strict schema on nullable object types ([#2977](https://github.com/google/adk-go/issues/2977)) ([@somuai](https://github.com/somuai)) ([a989bdf](https://github.com/google/adk-go/commit/a989bdf3f10002ce28a0c985fabddbcc7ae74963))
+* **session/vertexai:** preserve sub-second precision in After filter ([#2879](https://github.com/google/adk-go/issues/2879)) ([@karthik-0306](https://github.com/karthik-0306)) ([81ae128](https://github.com/google/adk-go/commit/81ae128a27da6385b64036fd718183e47a04c27b)), refs [#2878](https://github.com/google/adk-go/issues/2878)
+* **session:** strip temp and scoped keys from stored state in inMemoryService.Create ([#2980](https://github.com/google/adk-go/issues/2980)) ([@sakkee37](https://github.com/sakkee37)) ([6d91c44](https://github.com/google/adk-go/commit/6d91c444f4a3d64ae54fad0e85444d9f968b7aaf))
+* **workflow:** schedule shared joins once when resuming handoffs ([#2956](https://github.com/google/adk-go/issues/2956)) (@RealThanhNguyxn) ([0ceea0b](https://github.com/google/adk-go/commit/0ceea0bcf08fbee9d035b42834c78352dd34d239)), refs [#2955](https://github.com/google/adk-go/issues/2955)
+
+
+### Documentation
+
+* **agentregistry:** bring the examples up to date with v2.6 and v2.9 ([#2988](https://github.com/google/adk-go/issues/2988)) (@KookaS) ([0b78520](https://github.com/google/adk-go/commit/0b7852022a40d6d3ba8b8d1c2450443d3cb44dee))
+* **examples:** add redaction plugin example ([#2813](https://github.com/google/adk-go/issues/2813)) ([@wolo-lab](https://github.com/wolo-lab)) ([4060b49](https://github.com/google/adk-go/commit/4060b49ecc286d32c9d5d580d75cdc872053e350))
+* **skills:** add adk-go-agent-builder skill ([#2817](https://github.com/google/adk-go/issues/2817)) ([@wolo-lab](https://github.com/wolo-lab)) ([279d2bc](https://github.com/google/adk-go/commit/279d2bcc7488608d92679845a449f1c69b7bcc28))
+* **workflowagents:** deprecate legacy agents ([#2902](https://github.com/google/adk-go/issues/2902)) ([@wolo-lab](https://github.com/wolo-lab)) ([7248fb2](https://github.com/google/adk-go/commit/7248fb22bbe938b3061394e777fb8b87e511b6dd))
+
 ## [2.10.0](https://github.com/google/adk-go/compare/v2.9.0...v2.10.0) (2026-12-15)
 
 
