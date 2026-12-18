@@ -45,11 +45,11 @@ func TestDropOrphanedFunctionResponses_LogAndClone(t *testing.T) {
 	output := captureLog(t, func() {
 		got, _ := dropOrphanedFunctionResponses([]*session.Event{event}, nil)
 		if diff := cmp.Diff([]*session.Event{&want}, got); diff != "" {
-			t.Errorf("pruned events mismatch (-want +got):\n%s", diff)
+			t.Error("pruned event structure differs from the expected result")
 		}
 	})
-	if want := "adk: dropping function responses with no matching function call: [\"stale\\nforged\" \"other\"]\n"; output != want {
-		t.Errorf("log = %q, want %q", output, want)
+	if want := "adk: dropping 2 function responses with no matching function call\n"; output != want {
+		t.Error("orphan-response diagnostic must contain only the dropped count")
 	}
 	if len(event.Content.Parts) != 3 || event.Content.Parts[0].FunctionResponse == nil || event.Content.Parts[1].FunctionResponse == nil || event.Content.Parts[2] == nil {
 		t.Fatal("pruning mutated the original event parts")
@@ -97,7 +97,7 @@ func TestDropOrphanedFunctionResponses_PairsWithEarlierCalls(t *testing.T) {
 			captureLog(t, func() {
 				got, _ := dropOrphanedFunctionResponses(tc.events, tc.callsBefore)
 				if diff := cmp.Diff(tc.want, got); diff != "" {
-					t.Errorf("pruned events mismatch (-want +got):\n%s", diff)
+					t.Error("pruned event structure differs from the expected result")
 				}
 			})
 		})
@@ -220,15 +220,15 @@ func TestBuildContentsSuffix_FindsStartByEventID(t *testing.T) {
 		var err error
 		got, err = buildContentsDefaultWithCallSource(agentName, "", "", []*session.Event{&copied}, allEvents, false, nil)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("building contents failed: %T", err)
 		}
 	})
 	if output != "" {
-		t.Errorf("paired response in a copied suffix produced a stale-response notice: %q", output)
+		t.Error("paired response in a copied suffix produced an unexpected diagnostic")
 	}
 	want := []*genai.Content{response.Content}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+		t.Error("content structure differs from the expected result")
 	}
 }
 
@@ -245,11 +245,11 @@ func TestBuildContentsSuffix_DuplicateEventIDs(t *testing.T) {
 
 	got, err := buildContentsDefaultWithCallSource(agentName, "", "", allEvents[2:], allEvents, false, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("building contents failed: %T", err)
 	}
 	want := []*genai.Content{response.Content}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+		t.Error("content structure differs from the expected result")
 	}
 }
 
@@ -288,11 +288,11 @@ func TestBuildContentsCurrentTurnContextOnly_OutOfBranchResponseDoesNotLeakEarli
 
 	got, err := buildContentsCurrentTurnContextOnly("after", "root.after", "", events, true, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("building contents failed: %T", err)
 	}
 	want := []*genai.Content{genai.NewContentFromText("Turn 2 current input", "user")}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+		t.Error("content structure differs from the expected result")
 	}
 }
 
@@ -328,7 +328,7 @@ func TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult(t *tes
 
 			got, err := buildContentsCurrentTurnContextOnly("after", tc.branch, "", events, true, nil)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("building contents failed: %T", err)
 			}
 			want := []*genai.Content{
 				genai.NewContentFromText("Turn 1 input", "user"),
@@ -336,7 +336,7 @@ func TestBuildContentsCurrentTurnContextOnly_UnseenCallDoesNotCloseResult(t *tes
 				response.Content,
 			}
 			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+				t.Error("content structure differs from the expected result")
 			}
 		})
 	}
@@ -366,11 +366,11 @@ func TestBuildContentsCurrentTurnContextOnly_ConfirmationHoldsTurnOpen(t *testin
 
 	got, err := buildContentsCurrentTurnContextOnly(agentName, "", "", events, false, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("building contents failed: %T", err)
 	}
 	want := []*genai.Content{turn1.Content, call.Content, result.Content}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+		t.Error("content structure differs from the expected result")
 	}
 }
 
@@ -392,10 +392,10 @@ func TestBuildContentsCurrentTurnContextOnly_RolelessCallDoesNotCloseResult(t *t
 
 	got, err := buildContentsCurrentTurnContextOnly("after", "", "", events, true, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("building contents failed: %T", err)
 	}
 	want := []*genai.Content{genai.NewContentFromText("Turn 2 current input", "user")}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+		t.Error("content structure differs from the expected result")
 	}
 }
