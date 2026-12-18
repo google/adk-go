@@ -23,6 +23,8 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 
+	"google.golang.org/adk/v2/internal/telemetry/experimental"
+	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 )
 
@@ -35,17 +37,19 @@ var (
 
 type agentScopeKey struct{}
 
-// AgentScope holds direct inference and tool call counts for one active
-// invoke_agent span. Safe for concurrent use across parallel tool calls.
+// AgentScope holds direct inference, tool, and token accumulators for one
+// active invoke_agent span. Safe for concurrent use across parallel tool calls.
 type AgentScope struct {
 	inferenceCalls atomic.Int64
 	toolCalls      atomic.Int64
+	tokens         tokenusage.Accumulator
+	features       experimental.Features
 }
 
-// WithAgentScope attaches a fresh AgentScope to ctx so direct inference and
-// tool calls inside it are attributed to this agent invocation.
+// WithAgentScope attaches a fresh AgentScope to ctx so direct inference, tool,
+// and token usage inside it are attributed to this agent invocation.
 func WithAgentScope(ctx context.Context) (context.Context, *AgentScope) {
-	scope := &AgentScope{}
+	scope := &AgentScope{features: experimental.Read()}
 	return context.WithValue(ctx, agentScopeKey{}, scope), scope
 }
 
@@ -68,6 +72,15 @@ func CountInferenceCall(ctx context.Context) {
 func CountToolCall(ctx context.Context) {
 	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok {
 		s.toolCalls.Add(1)
+	}
+}
+
+func accumulateTokens(ctx context.Context, usage tokenusage.Usage) {
+	if !usage.Reported() {
+		return
+	}
+	if s, ok := ctx.Value(agentScopeKey{}).(*AgentScope); ok && s.features.Has(experimental.TokenUsage) {
+		s.tokens.Add(usage)
 	}
 }
 
@@ -106,8 +119,9 @@ type InvokeAgentParams struct {
 	Err             error
 }
 
-// RecordInvokeAgent records gen_ai.invoke_agent.duration and, when enabled,
-// gen_ai.invoke_agent.{inference_calls,tool_calls}.
+// RecordInvokeAgent records gen_ai.invoke_agent.duration,
+// gen_ai.invoke_agent.{inference_calls,tool_calls} when enabled, and
+// experimental per-agent token histograms when opted in.
 func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 	attrs := []attribute.KeyValue{semconv.GenAIOperationNameInvokeAgent}
 	if params.AgentName != "" {
@@ -128,6 +142,16 @@ func RecordInvokeAgent(ctx context.Context, params InvokeAgentParams) {
 		attrs = append(attrs, ErrorType(params.Err))
 	}
 	i.invokeAgentDuration.Record(ctx, params.Duration.Seconds(), metric.WithAttributes(attrs...))
+
+	if params.Scope != nil && params.Scope.features.Has(experimental.TokenUsage) {
+		if totals, ok := params.Scope.tokens.Snapshot(); ok {
+			var tokenAttrs []attribute.KeyValue
+			if params.AgentName != "" {
+				tokenAttrs = append(tokenAttrs, semconv.GenAIAgentName(params.AgentName))
+			}
+			i.invokeAgentTokens.record(ctx, totals, metric.WithAttributes(tokenAttrs...))
+		}
+	}
 }
 
 // InvokeWorkflowParams describes one completed workflow invocation for
