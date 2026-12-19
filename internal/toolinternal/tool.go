@@ -82,18 +82,20 @@ type PanicError struct {
 func NewPanicError(toolName string, value any, stack []byte) *PanicError {
 	// Format the message now, so that every reader gets the same text even if
 	// value changes later.
-	return newPanicError(fmt.Sprintf("panic in tool %q", toolName), value, stack)
+	return newPanicError(fmt.Sprintf("panic in tool %q", toolName), value, stack, true)
 }
 
 // NewCallbackPanicError returns the error for the value a callback panicked
 // with while it ran for a call of the tool named toolName, recovered at the
 // stack given. callback is the kind of callback, such as "BeforeTool".
 func NewCallbackPanicError(callback, toolName string, value any, stack []byte) *PanicError {
-	return newPanicError(fmt.Sprintf("panic in %s callback of tool %q", callback, toolName), value, stack)
+	return newPanicError(fmt.Sprintf("panic in %s callback of tool %q", callback, toolName), value, stack, true)
 }
 
-func newPanicError(redacted string, value any, stack []byte) *PanicError {
-	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted, toolPanic: true}
+// newPanicError takes toolPanic explicitly so that every caller decides whether
+// the panic matches tool.ErrPanicked.
+func newPanicError(redacted string, value any, stack []byte, toolPanic bool) *PanicError {
+	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted, toolPanic: toolPanic}
 }
 
 func (e *PanicError) Error() string { return e.msg }
@@ -102,7 +104,7 @@ func (e *PanicError) Error() string { return e.msg }
 // tool's handler or from a callback that ran for a call of the tool, so that
 // errors.Is(err, tool.ErrPanicked) recognizes it however deeply err is wrapped.
 func (e *PanicError) Is(target error) bool {
-	return e.toolPanic && target == tool.ErrPanicked
+	return e != nil && e.toolPanic && target == tool.ErrPanicked
 }
 
 // Redacted returns the error for the same panic with a message that carries

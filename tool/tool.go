@@ -37,7 +37,7 @@ var ErrConfirmationRequired = errors.New("requires confirmation, please approve 
 // from a tool's handler, or from a callback that ran for a call of the tool
 // (BeforeTool, AfterTool or OnToolError). A panic in a callback that did not
 // run for a tool call, such as a run or model callback, does not match. The
-// error's text carries the panic value and the goroutine stack, so plugins and
+// error's text may carry the panic value and the goroutine stack, so plugins and
 // callbacks that build a response from it should not pass that text on to the
 // model or clients.
 var ErrPanicked = errors.New("tool panicked")

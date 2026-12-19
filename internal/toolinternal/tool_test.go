@@ -176,6 +176,19 @@ func TestPanicErrorRedacted(t *testing.T) {
 	}
 }
 
+func TestPanicErrorIsOtherTarget(t *testing.T) {
+	t.Parallel()
+
+	err := toolinternal.NewPanicError("testTool", "v", []byte("stack"))
+	if errors.Is(err, errors.New("other")) {
+		t.Errorf("errors.Is(%q, other error) = true, want false", err)
+	}
+	var nilErr *toolinternal.PanicError
+	if errors.Is(nilErr, tool.ErrPanicked) {
+		t.Error("errors.Is(nil *PanicError, tool.ErrPanicked) = true, want false")
+	}
+}
+
 func TestPanicErrorIsErrPanicked(t *testing.T) {
 	t.Parallel()
 
@@ -196,6 +209,7 @@ func TestPanicErrorIsErrPanicked(t *testing.T) {
 		// A PanicError not made by NewPanicError or NewCallbackPanicError, such
 		// as one for a run or model plugin callback, is not a tool panic.
 		{name: "panic outside a tool call", err: &toolinternal.PanicError{}, want: false},
+		{name: "redacted panic outside a tool call", err: (&toolinternal.PanicError{}).Redacted(), want: false},
 		{name: "ordinary tool error", err: errors.New("lookup failed"), want: false},
 		{name: "wrapped ordinary tool error", err: fmt.Errorf("tool %q: %w", "testTool", errors.New("lookup failed")), want: false},
 	} {
