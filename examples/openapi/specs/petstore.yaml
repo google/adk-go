@@ -1,0 +1,150 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A pet store API with API-key authentication, path and array query
+# parameters, a referenced JSON request body, and an operation that is
+# deliberately exempt from authentication. {{BASE_URL}} is replaced with the
+# address of the local backend when the example starts.
+openapi: 3.0.3
+info:
+  title: Pet Store API
+  version: "1.0"
+servers:
+  - url: "{{BASE_URL}}"
+security:
+  - apiKey: []
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      description: Lists pets that are for sale, optionally filtered by tag.
+      parameters:
+        - name: tags
+          in: query
+          description: Only pets with all of these tags.
+          schema:
+            type: array
+            items:
+              type: string
+        - name: maxResults
+          in: query
+          required: true
+          description: Maximum number of pets to return.
+          schema:
+            type: integer
+            default: 10
+      responses:
+        "200":
+          description: The matching pets.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Pet"
+  /pets/{petId}:
+    get:
+      operationId: getPetById
+      description: Returns one pet.
+      parameters:
+        - name: petId
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        "200":
+          description: The pet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Pet"
+        "404":
+          description: No pet has this ID.
+  /orders:
+    post:
+      operationId: placeOrder
+      description: Places an order for a pet and returns the order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Order"
+      responses:
+        "201":
+          description: The order that was placed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+  /health:
+    get:
+      operationId: getHealth
+      description: Reports whether the store is up. Needs no API key.
+      security: []
+      responses:
+        "200":
+          description: The store is up.
+          content:
+            text/plain:
+              schema:
+                type: string
+components:
+  securitySchemes:
+    apiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+  schemas:
+    Pet:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        price:
+          type: number
+    Address:
+      type: object
+      required: [street, city]
+      properties:
+        street:
+          type: string
+        city:
+          type: string
+        postalCode:
+          type: string
+    Order:
+      type: object
+      required: [petId, quantity, shipTo]
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        petId:
+          type: integer
+        quantity:
+          type: integer
+          minimum: 1
+        shipTo:
+          $ref: "#/components/schemas/Address"
+        status:
+          type: string
+          readOnly: true
