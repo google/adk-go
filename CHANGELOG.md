@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.12.0](https://github.com/google/adk-go/compare/v2.11.0...v2.12.0) (2026-12-19)
+
+
+### Features
+
+* **artifact:** add filesystem store package for fileartifact ([#2985](https://github.com/google/adk-go/issues/2985)) ([@foxfrikses](https://github.com/foxfrikses)) ([4e860f2](https://github.com/google/adk-go/commit/4e860f2787b95c3d09311819e1a93fb1c436433c))
+
+
+### Bug Fixes
+
+* **runconfig:** trim whitespace around the ADK_MAX_LLM_CALLS override ([#2803](https://github.com/google/adk-go/issues/2803)) (@PratikDhanave) ([9b48688](https://github.com/google/adk-go/commit/9b486880e597b7146af0b04ff0a8015e21ab6871)), refs [#2802](https://github.com/google/adk-go/issues/2802)
+
 ## [2.11.0](https://github.com/google/adk-go/compare/v2.10.0...v2.11.0) (2026-12-18)
 
 
