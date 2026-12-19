@@ -328,82 +328,118 @@ func TestAgentRunOnAgentErrorCallback(t *testing.T) {
 }
 
 func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
-	exporter := tracetest.NewInMemoryExporter()
-	telemetry.OverrideTracerForTesting(t, trace.NewTracerProvider(trace.WithSyncer(exporter)))
+	const panicSecret = "plugin blew up"
 
-	runErr := errors.New("run failed")
-	var firstCalled bool
-	var notified []string
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{
+		{capture: "", wantDetail: false},
+		{capture: "EVENT_ONLY", wantDetail: false},
+		{capture: "SPAN_ONLY", wantDetail: true},
+		{capture: "SPAN_AND_EVENT", wantDetail: true},
+	} {
+		t.Run("capture="+tc.capture, func(t *testing.T) {
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
 
-	newPlugin := func(name string, callback plugin.OnAgentErrorCallback) *plugin.Plugin {
-		p, err := plugin.New(plugin.Config{
-			Name:                 name,
-			OnAgentErrorCallback: callback,
-		})
-		if err != nil {
-			t.Fatalf("plugin.New(%q) error = %v", name, err)
-		}
-		return p
-	}
-	pm, err := plugininternal.NewPluginManager(plugininternal.PluginConfig{
-		Plugins: []*plugin.Plugin{
-			newPlugin("panicking", func(agent.Context, agent.Agent, error) {
-				firstCalled = true
-				panic("plugin blew up")
-			}),
-			newPlugin("observer", func(agent.Context, agent.Agent, error) {
-				notified = append(notified, "observer")
-			}),
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewPluginManager() error = %v", err)
-	}
-	a, err := agent.New(agent.Config{
-		Name: "failing",
-		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
-			return func(yield func(*session.Event, error) bool) {
-				yield(nil, runErr)
+			exporter := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, trace.NewTracerProvider(trace.WithSyncer(exporter)))
+
+			runErr := errors.New("run failed")
+			var firstCalled bool
+			var notified []string
+
+			newPlugin := func(name string, callback plugin.OnAgentErrorCallback) *plugin.Plugin {
+				p, err := plugin.New(plugin.Config{
+					Name:                 name,
+					OnAgentErrorCallback: callback,
+				})
+				if err != nil {
+					t.Fatalf("plugin.New(%q) error = %v", name, err)
+				}
+				return p
 			}
-		},
-	})
-	if err != nil {
-		t.Fatalf("agent.New() error = %v", err)
-	}
-
-	ctx := plugininternal.ToContext(t.Context(), pm)
-	ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{Agent: a})
-	var gotErr error
-	for _, err := range a.Run(ic) {
-		if err != nil {
-			gotErr = err
-		}
-	}
-
-	if !firstCalled {
-		t.Error("panicking callback was not called")
-	}
-	if len(notified) != 1 || notified[0] != "observer" {
-		t.Errorf("notified plugins = %v, want [observer]", notified)
-	}
-	if gotErr != runErr {
-		t.Errorf("Run() error = %v, want original error %v", gotErr, runErr)
-	}
-	recorded := false
-	for _, span := range exporter.GetSpans() {
-		for _, event := range span.Events {
-			if event.Name != "exception" {
-				continue
+			pm, err := plugininternal.NewPluginManager(plugininternal.PluginConfig{
+				Plugins: []*plugin.Plugin{
+					newPlugin("panicking", func(agent.Context, agent.Agent, error) {
+						firstCalled = true
+						panic(panicSecret)
+					}),
+					newPlugin("observer", func(agent.Context, agent.Agent, error) {
+						notified = append(notified, "observer")
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewPluginManager() error = %v", err)
 			}
-			for _, attr := range event.Attributes {
-				if attr.Key == "exception.message" && strings.Contains(attr.Value.AsString(), "OnAgentErrorCallback panicked") {
-					recorded = true
+			a, err := agent.New(agent.Config{
+				Name: "failing",
+				Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						yield(nil, runErr)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New() error = %v", err)
+			}
+
+			ctx := plugininternal.ToContext(t.Context(), pm)
+			ic := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{Agent: a})
+			var gotErr error
+			for _, err := range a.Run(ic) {
+				if err != nil {
+					gotErr = err
 				}
 			}
-		}
-	}
-	if !recorded {
-		t.Error("panic was not recorded on the span")
+
+			if !firstCalled {
+				t.Error("panicking callback was not called")
+			}
+			if len(notified) != 1 || notified[0] != "observer" {
+				t.Errorf("notified plugins = %v, want [observer]", notified)
+			}
+			if gotErr != runErr {
+				t.Errorf("Run() error = %v, want original error %v", gotErr, runErr)
+			}
+
+			var messages []string
+			for _, span := range exporter.GetSpans() {
+				for _, event := range span.Events {
+					if event.Name != "exception" {
+						continue
+					}
+					for _, attr := range event.Attributes {
+						if attr.Key == "exception.message" {
+							messages = append(messages, attr.Value.AsString())
+						}
+					}
+				}
+			}
+
+			const wantRedacted = `plugin "panicking" OnAgentErrorCallback panicked`
+			var hasRedacted, hasDetail bool
+			for _, msg := range messages {
+				if msg == wantRedacted {
+					hasRedacted = true
+				}
+				if strings.Contains(msg, panicSecret) && strings.Contains(msg, "goroutine") {
+					hasDetail = true
+				}
+				if !tc.wantDetail && (strings.Contains(msg, panicSecret) || strings.Contains(msg, "goroutine") || strings.Contains(msg, "stack:")) {
+					t.Errorf("span exception leaked panic details with capture=%q: %q", tc.capture, msg)
+				}
+			}
+			if !hasRedacted {
+				t.Errorf("expected redacted panic message %q on span, got messages=%v", wantRedacted, messages)
+			}
+			if tc.wantDetail && !hasDetail {
+				t.Errorf("expected panic value and stack on span with capture=%q, got messages=%v", tc.capture, messages)
+			}
+		})
 	}
 }
 
