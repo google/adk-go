@@ -38,6 +38,7 @@ type Scope struct {
 	features       experimental.Features
 	inferenceCalls atomic.Int64
 	toolCalls      atomic.Int64
+	compactions    atomic.Int64
 	tokens         tokenusage.Accumulator
 }
 
@@ -120,6 +121,14 @@ func (s *Scope) ToolCalls() int64 {
 	return s.toolCalls.Load()
 }
 
+// Compactions returns the inclusive compaction count recorded on s.
+func (s *Scope) Compactions() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.compactions.Load()
+}
+
 // Tokens returns the accumulated token totals and whether any call reported
 // usage. Returns (zero, false) when s is nil or workflow token rollups are
 // disabled.
@@ -160,5 +169,16 @@ func (s *Scope) AddTokens(u tokenusage.Usage) {
 	}
 	for cur := s; cur != nil; cur = cur.parent {
 		cur.tokens.Add(u)
+	}
+}
+
+// AddCompaction increments the compaction count on s and every enclosing scope
+// when experimental workflow compaction metrics are enabled.
+func (s *Scope) AddCompaction() {
+	if s == nil || !s.features.Has(experimental.Workflow|experimental.Compaction) {
+		return
+	}
+	for cur := s; cur != nil; cur = cur.parent {
+		cur.compactions.Add(1)
 	}
 }
