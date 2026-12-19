@@ -17,7 +17,6 @@ package agent
 import (
 	"context"
 	"fmt"
-	"log"
 	"reflect"
 	"strings"
 	"sync"
@@ -26,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/adklog"
 )
 
 // CommonContextDelta holds all the changes which should be applied to a new child context based on agent.Context.
@@ -282,9 +282,14 @@ func reportDiscardedDelta(ic InvocationContext, d *InvocationContextDelta) {
 	// WithDelta installs d.Context on the latter afterwards, so saying the delta
 	// was "discarded" would be read as covering both. These fields did not reach
 	// the invocation, which is true on either entry point.
-	log.Printf("agent: %T.WithICDelta returned nil, so the previous invocation is kept and "+ //nolint:forbidigo // pre-slog call site
-		"these delta fields did not reach it: %s. Further occurrences of this loss from "+
-		"this type are not reported", ic, strings.Join(lost, ", "))
+	//
+	// The logger is read from ic, the context the caller gets back and goes on
+	// to use, so that read risks nothing the caller does not already. The
+	// report is deduplicated per process, so when several runners share one
+	// implementation, the runner that first hits the loss is the one that
+	// records it.
+	adklog.FromContext(ic).WarnContext(ic, "WithICDelta returned nil, so the previous invocation is kept and the delta fields did not reach it; further occurrences of this loss from this type are not reported",
+		"type", fmt.Sprintf("%T", ic), "fields", strings.Join(lost, ", "))
 }
 
 // isZero reports whether d asks for no change to the invocation. A nil delta and

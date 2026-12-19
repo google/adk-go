@@ -150,7 +150,7 @@ func TestBuildContents_UserResponseToOtherAgentCallIsContext(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := buildContentsDefault("after", tc.branch, "", tc.events, false, nil)
+			got, err := buildContentsDefault(t.Context(), "after", tc.branch, "", tc.events, false, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -191,14 +191,16 @@ func TestBuildContents_UserTextWithResponseToOtherAgentCall(t *testing.T) {
 		want  []*genai.Content
 	}{
 		{
-			name:  "history",
-			build: func() ([]*genai.Content, error) { return buildContentsDefault("after", "", "", events, false, nil) },
-			want:  []*genai.Content{genai.NewContentFromText("start", genai.RoleUser), calledB, answered},
+			name: "history",
+			build: func() ([]*genai.Content, error) {
+				return buildContentsDefault(t.Context(), "after", "", "", events, false, nil)
+			},
+			want: []*genai.Content{genai.NewContentFromText("start", genai.RoleUser), calledB, answered},
 		},
 		{
 			name: "current turn only",
 			build: func() ([]*genai.Content, error) {
-				return buildContentsCurrentTurnContextOnly("after", "", "", events, false, nil)
+				return buildContentsCurrentTurnContextOnly(t.Context(), "after", "", "", events, false, nil)
 			},
 			want: []*genai.Content{calledB, answered},
 		},
@@ -279,7 +281,7 @@ func TestBuildContents_ResponseInSuffixToOtherAgentCallBeforeIt(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := buildContentsDefaultWithCallSource("after", tc.branch, "", tc.events[tc.from:], tc.events, false, nil)
+			got, err := buildContentsDefaultWithCallSource(t.Context(), "after", tc.branch, "", tc.events[tc.from:], tc.events, false, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

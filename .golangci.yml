@@ -23,6 +23,7 @@ linters:
     - misspell
     - modernize
     - revive
+    - sloglint
     - unconvert
     - wastedassign
     - whitespace
@@ -53,6 +54,25 @@ linters:
         - pattern: ^print(ln)?$
           pkg: ^$
           msg: library code must not write to stderr; see "Logging and error messages" in AGENTS.md
+
+    # Enforces the record shape AGENTS.md sets for ADK's diagnostics: the
+    # caller's context on every record, so a handler can read trace context,
+    # and a constant message with every variable value in an attribute.
+    sloglint:
+      context: all
+      static-msg: true
+      # Keys follow the OpenTelemetry semantic conventions, which are dotted,
+      # so there is no key-naming-case. Ban the span keys that carry prompts,
+      # model output and tool payloads: spans write them only when content
+      # capture is on, and logs have no such switch.
+      forbidden-keys:
+        - gen_ai.input.messages
+        - gen_ai.output.messages
+        - gen_ai.system_instructions
+        - gen_ai.tool.call.arguments
+        - gen_ai.tool.call.result
+        - gcp.vertex.agent.tool_call_args
+        - gcp.vertex.agent.tool_response
 
     misspell:
       locale: US
@@ -130,6 +150,10 @@ linters:
       - path: '(^|/)(cmd|examples)/'
         linters:
           - forbidigo
+      # A test has no caller whose context a record could carry.
+      - path: '_test\.go$'
+        linters:
+          - sloglint
       - path: '^plugin/loggingplugin/'
         linters:
           - forbidigo

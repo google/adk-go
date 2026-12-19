@@ -18,12 +18,12 @@ import (
 	"context"
 	"fmt"
 	"iter"
-	"log"
 	"time"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
@@ -83,9 +83,8 @@ func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, flushUse
 		return false
 	}
 	if err != nil {
-		// TODO(foxfrikses): switch to structured logging (log/slog) once ADK
-		// provides a library logger on Flow/Runner.
-		log.Printf("failed to flush live audio cache: %v", err) //nolint:forbidigo // best-effort live audio flush cannot return the error without terminating the session
+		// Best effort: returning the error would end the session.
+		adklog.FromContext(ctx).WarnContext(ctx, "could not flush the live audio cache", "error", err)
 	}
 	for _, fev := range flushedEvents {
 		if !sess.pushEvent(fev) {
@@ -267,8 +266,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				sleepDuration := policy.jittered(currentBackoff)
 				currentBackoff = policy.nextBackoff(currentBackoff)
 
-				log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-					reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
+				adklog.FromContext(ctx).DebugContext(ctx, "reconnecting live session",
+					"attempt", reconnectAttempts, "max_attempts", policy.maxAttempts, "short_lived", shortLivedReconnects, "backoff", sleepDuration)
 				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
 					// Cancellation reports itself, matching the consumer
 					// loop's ctx.Done arm; Close is a clean teardown.
@@ -293,14 +292,18 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			// TODO(kdroste): refactor underlying context
 			connCtx, cancelConn := context.WithCancel(ctx)
 
-			if liveConnectConfig.SessionResumption != nil {
-				log.Printf("connecting with live session handle: %s\n", liveConnectConfig.SessionResumption.Handle) //nolint:forbidigo // pre-slog call site
+			// The handle itself is not logged: it resumes the session, so it is
+			// treated as a credential.
+			if liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != "" {
+				adklog.FromContext(ctx).DebugContext(ctx, "connecting live session with a resumption handle")
 			}
 			liveSession, err := client.Live.Connect(connCtx, f.Model.Name(), liveConnectConfig)
 			if err != nil {
 				cancelConn()
-				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
 				if isReconnect {
+					// DEBUG, not WARN: the last of these errors is yielded if
+					// the reconnect budget runs out.
+					adklog.FromContext(ctx).DebugContext(ctx, "live session reconnect failed", "attempt", reconnectAttempts, "error", err)
 					// genai returns without closing the socket it dialed when
 					// the setup write fails, and it dials with a context-less
 					// dialer, so cancelConn cannot release it either. Each
@@ -338,7 +341,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			resuming := liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != ""
 			if len(nreq.Contents) > 0 && !resuming {
 				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
-					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
 					sess.pushError(err)
 					// cleanup, not a bare return: genai dials the live socket
 					// with a context-less websocket.DefaultDialer.Dial, and
@@ -364,7 +366,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					if resp != nil {
 						if resp.SessionResumptionHandle != "" {
 							if isIContext {
-								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
+								adklog.FromContext(ctx).Log(ctx, adklog.LevelTrace, "received a live session resumption handle")
 								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
 							}
 						}
@@ -531,7 +533,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					pendingSend = nil
 				case ce := <-errChan:
 					if isResumable(ce.err) {
-						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
+						adklog.FromContext(ctx).DebugContext(ctx, "live connection dropped; resuming", "error", ce.err)
 						lastErr = ce.err
 						// Score the connection's life from where the error was
 						// produced, not from here: this loop also runs tools

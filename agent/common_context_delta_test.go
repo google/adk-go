@@ -149,13 +149,13 @@ func TestDiscardReportNamesWhatWasLost(t *testing.T) {
 		want  string
 	}{
 		{"agent", &InvocationContextDelta{Agent: &child}, "Agent"},
-		{"branch", &InvocationContextDelta{Branch: &branch}, `Branch="child-branch"`},
-		{"isolation scope", &InvocationContextDelta{IsolationScope: &scope}, `IsolationScope="child-scope"`},
+		{"branch", &InvocationContextDelta{Branch: &branch}, `Branch=\"child-branch\"`},
+		{"isolation scope", &InvocationContextDelta{IsolationScope: &scope}, `IsolationScope=\"child-scope\"`},
 		{"user content", &InvocationContextDelta{UserContent: &content}, "UserContent"},
 		{
 			"every reported field at once",
 			&InvocationContextDelta{Agent: &child, Branch: &branch, IsolationScope: &scope, UserContent: &content},
-			`Agent, Branch="child-branch", IsolationScope="child-scope", UserContent`,
+			`Agent, Branch=\"child-branch\", IsolationScope=\"child-scope\", UserContent`,
 		},
 		{
 			// Named on both entry points: neither installs it on the invocation.
@@ -175,7 +175,7 @@ func TestDiscardReportNamesWhatWasLost(t *testing.T) {
 			if !strings.Contains(got, tc.want) {
 				t.Errorf("log = %q, want it to name %s", got, tc.want)
 			}
-			if !strings.Contains(got, "agent.nilDeltaInvocation.WithICDelta") {
+			if !strings.Contains(got, "type=agent.nilDeltaInvocation ") {
 				t.Errorf("log = %q, want the implementation's type named", got)
 			}
 		})
@@ -282,7 +282,7 @@ func TestDiscardWithNothingToReport(t *testing.T) {
 			InvocationContextDelta: &InvocationContextDelta{Branch: &branch},
 		})
 	})
-	if !strings.Contains(real, `Branch="child-branch"`) {
+	if !strings.Contains(real, `Branch=\"child-branch\"`) {
 		t.Errorf("log = %q, want the empty delta to have left the report unspent", real)
 	}
 }

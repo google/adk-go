@@ -143,8 +143,8 @@ func TestCallbackContextWrapper_LogsForToolContextMethods(t *testing.T) {
 		if got != nil {
 			t.Errorf("Actions() = %v, want nil", got)
 		}
-		if !strings.Contains(output, "Actions()") || !strings.Contains(output, "not supported") {
-			t.Errorf("Actions() log = %q, want log mentioning %q and %q", output, "Actions()", "not supported")
+		if !strings.Contains(output, "WARN") || !strings.Contains(output, "not supported") || !strings.Contains(output, "method=Actions") {
+			t.Errorf("Actions() log = %q, want a WARN record mentioning %q with method=%s", output, "not supported", "Actions")
 		}
 	})
 
@@ -155,8 +155,8 @@ func TestCallbackContextWrapper_LogsForToolContextMethods(t *testing.T) {
 		if got != "" {
 			t.Errorf("FunctionCallID() = %q, want \"\"", got)
 		}
-		if !strings.Contains(output, "FunctionCallID()") || !strings.Contains(output, "not supported") {
-			t.Errorf("FunctionCallID() log = %q, want log mentioning %q and %q", output, "FunctionCallID()", "not supported")
+		if !strings.Contains(output, "WARN") || !strings.Contains(output, "not supported") || !strings.Contains(output, "method=FunctionCallID") {
+			t.Errorf("FunctionCallID() log = %q, want a WARN record mentioning %q with method=%s", output, "not supported", "FunctionCallID")
 		}
 	})
 
@@ -167,8 +167,8 @@ func TestCallbackContextWrapper_LogsForToolContextMethods(t *testing.T) {
 		if gotErr == nil {
 			t.Errorf("RequestConfirmation() error = nil, want non-nil")
 		}
-		if !strings.Contains(output, "RequestConfirmation()") || !strings.Contains(output, "not supported") {
-			t.Errorf("RequestConfirmation() log = %q, want log mentioning %q and %q", output, "RequestConfirmation()", "not supported")
+		if !strings.Contains(output, "WARN") || !strings.Contains(output, "not supported") || !strings.Contains(output, "method=RequestConfirmation") {
+			t.Errorf("RequestConfirmation() log = %q, want a WARN record mentioning %q with method=%s", output, "not supported", "RequestConfirmation")
 		}
 	})
 
@@ -185,8 +185,8 @@ func TestCallbackContextWrapper_LogsForToolContextMethods(t *testing.T) {
 		if gotErr == nil {
 			t.Errorf("SearchMemory() error = nil, want non-nil")
 		}
-		if !strings.Contains(output, "SearchMemory()") || !strings.Contains(output, "not supported") {
-			t.Errorf("SearchMemory() log = %q, want log mentioning %q and %q", output, "SearchMemory()", "not supported")
+		if !strings.Contains(output, "WARN") || !strings.Contains(output, "not supported") || !strings.Contains(output, "method=SearchMemory") {
+			t.Errorf("SearchMemory() log = %q, want a WARN record mentioning %q with method=%s", output, "not supported", "SearchMemory")
 		}
 	})
 
@@ -197,8 +197,8 @@ func TestCallbackContextWrapper_LogsForToolContextMethods(t *testing.T) {
 		if got != nil {
 			t.Errorf("ToolConfirmation() = %v, want nil", got)
 		}
-		if !strings.Contains(output, "ToolConfirmation()") || !strings.Contains(output, "not supported") {
-			t.Errorf("ToolConfirmation() log = %q, want log mentioning %q and %q", output, "ToolConfirmation()", "not supported")
+		if !strings.Contains(output, "WARN") || !strings.Contains(output, "not supported") || !strings.Contains(output, "method=ToolConfirmation") {
+			t.Errorf("ToolConfirmation() log = %q, want a WARN record mentioning %q with method=%s", output, "not supported", "ToolConfirmation")
 		}
 	})
 }

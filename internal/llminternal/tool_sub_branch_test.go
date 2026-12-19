@@ -82,7 +82,7 @@ func TestBuildContents_SkipsToolSubBranchEvents(t *testing.T) {
 	}
 
 	t.Run("default", func(t *testing.T) {
-		got, err := buildContentsDefault("coordinator", "", "", events, false, nil)
+		got, err := buildContentsDefault(t.Context(), "coordinator", "", "", events, false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +94,7 @@ func TestBuildContents_SkipsToolSubBranchEvents(t *testing.T) {
 	// With no history, the sub-agent's reply must not become the start of
 	// the current turn, or the call and its response would be cut off.
 	t.Run("current turn only", func(t *testing.T) {
-		got, err := buildContentsCurrentTurnContextOnly("coordinator", "", "", events[:4], false, nil)
+		got, err := buildContentsCurrentTurnContextOnly(t.Context(), "coordinator", "", "", events[:4], false, nil)
 		if err != nil {
 			t.Fatal(err)
 		}

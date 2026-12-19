@@ -15,13 +15,12 @@
 package llminternal
 
 import (
-	"bytes"
 	"context"
-	"log"
-	"strings"
 	"testing"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/session"
 )
@@ -40,16 +39,12 @@ func TestCancelledToolContextKeepsIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("session Create() = %v", err)
 	}
-	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Session: resp.Session})
+	logger, rec := adklogtest.New()
+	ic := icontext.NewInvocationContext(adklog.NewContext(t.Context(), logger), icontext.InvocationContextParams{Session: resp.Session})
 	toolCtx := agent.NewToolContext(ic, "fc", nil, nil)
 	cancelCtx, cancel := toolCtx.WithAgentCancel()
 	defer cancel()
 	cancelToolCtx := &cancelledToolContext{Context: toolCtx, cancelCtx: cancelCtx}
-
-	var buf bytes.Buffer
-	out := log.Writer()
-	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(out) })
 
 	want := agent.Identity{UserID: "u", AppName: "app", SessionID: resp.Session.ID()}
 	for _, tc := range []struct {
@@ -74,7 +69,7 @@ func TestCancelledToolContextKeepsIdentity(t *testing.T) {
 	}
 	// Reading the session to find the identity would also log on every lookup,
 	// and auth.Transport resolves a credential per outbound request.
-	if got := buf.String(); strings.Contains(got, "Session()") {
-		t.Errorf("resolving the identity logged %q; it must not read a tool context's session", got)
+	if msgs := rec.Messages(); len(msgs) != 0 {
+		t.Errorf("resolving the identity logged %q; it must not read a tool context's session", msgs)
 	}
 }
