@@ -562,6 +562,26 @@ func TestRuntimeErrorsFailWorkflowRun(t *testing.T) {
 				q:       classifier.Binary{Instructions: "Is it urgent?"},
 				wantErr: classifier.ErrInvalidAnswer,
 			},
+			{
+				name:       "refusal_answer_to_choice_question",
+				clf:        &fixedClassifier{answer: classifier.RefusalAnswer{}},
+				q:          triageQuestion,
+				wantErr:    classifier.ErrInvalidAnswer,
+				wantSubstr: "declined to answer",
+			},
+			{
+				name:       "refusal_pointer_answer_to_binary_question",
+				clf:        &fixedClassifier{answer: &classifier.RefusalAnswer{}},
+				q:          classifier.Binary{Instructions: "Is it urgent?"},
+				wantErr:    classifier.ErrInvalidAnswer,
+				wantSubstr: "declined to answer",
+			},
+			{
+				name:    "typed_nil_refusal_answer",
+				clf:     &fixedClassifier{answer: (*classifier.RefusalAnswer)(nil)},
+				q:       triageQuestion,
+				wantErr: classifier.ErrInvalidAnswer,
+			},
 		}
 
 		for _, tc := range cases {
@@ -593,6 +613,44 @@ func TestRuntimeErrorsFailWorkflowRun(t *testing.T) {
 					t.Errorf("error echoed raw undeclared label: %v", err)
 				}
 			})
+		}
+	})
+
+	t.Run("refusal_does_not_write_answer_key", func(t *testing.T) {
+		node, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "triage",
+			Classifier: &fixedClassifier{answer: classifier.RefusalAnswer{}},
+			Question:   triageQuestion,
+			AnswerKey:  "ans",
+		})
+		if err != nil {
+			t.Fatalf("NewNode() unexpected error: %v", err)
+		}
+		sinkNode, sink := newCapturingNode("sink", "ans")
+		ss, sess, err := runWorkflowViaRunner(
+			t,
+			[]workflow.Edge{
+				{From: workflow.Start, To: node},
+				{From: node, To: sinkNode},
+			},
+			genai.NewContentFromText("ticket", genai.RoleUser),
+		)
+		if !errors.Is(err, classifier.ErrInvalidAnswer) {
+			t.Fatalf("run error = %v, want ErrInvalidAnswer", err)
+		}
+		if len(sink.inputs) != 0 {
+			t.Errorf("sink received %d inputs, want 0", len(sink.inputs))
+		}
+		stored, getErr := ss.Get(t.Context(), &session.GetRequest{
+			AppName:   "test_app",
+			UserID:    "user_1",
+			SessionID: sess.ID(),
+		})
+		if getErr != nil {
+			t.Fatalf("ss.Get() unexpected error: %v", getErr)
+		}
+		if _, exists := stored.Session.State().Get("ans"); exists == nil {
+			t.Errorf("session state unexpectedly contains AnswerKey \"ans\" after refusal")
 		}
 	})
 
