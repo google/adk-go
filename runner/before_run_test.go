@@ -133,8 +133,9 @@ func TestRunner_BeforeRunShortCircuit(t *testing.T) {
 						}
 						return nil, nil
 					},
-					AfterRunCallback: func(agent.InvocationContext) {
+					AfterRunCallback: func(agent.InvocationContext) error {
 						afterRunCalls++
+						return nil
 					},
 				})
 				if err != nil {
@@ -199,8 +200,13 @@ func TestRunner_BeforeRunShortCircuit(t *testing.T) {
 				if tc.beforeErr != nil {
 					wantOnEventCalls = 0
 				}
-				if onEventCalls != wantOnEventCalls || afterRunCalls != 1 {
-					t.Errorf("OnEvent/AfterRun calls = %d/%d, want %d/1", onEventCalls, afterRunCalls, wantOnEventCalls)
+				// A failed run skips after_run.
+				wantAfterRunCalls := 1
+				if wantErr != nil {
+					wantAfterRunCalls = 0
+				}
+				if onEventCalls != wantOnEventCalls || afterRunCalls != wantAfterRunCalls {
+					t.Errorf("OnEvent/AfterRun calls = %d/%d, want %d/%d", onEventCalls, afterRunCalls, wantOnEventCalls, wantAfterRunCalls)
 				}
 
 				wantReplyAppends := 0

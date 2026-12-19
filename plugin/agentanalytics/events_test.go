@@ -76,7 +76,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if diff := cmp.Diff([]string{EventStateDelta, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -102,7 +104,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 			Actions: session.EventActions{TransferToAgent: "specialist-agent"},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		row := onlyRowOfType(t, rows, EventAgentTransfer)
@@ -187,7 +191,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		compRows := rowsOfType(rows, EventEventCompaction)
@@ -310,7 +316,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 					},
 				}))
 				errs.check(t)
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 				ckptRows := rowsOfType(rows, EventAgentStateCheckpoint)
@@ -463,7 +471,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 		}))
 
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		wantTypes := []string{
@@ -634,7 +644,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 		}))
 
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		wantTypes := []string{
@@ -742,7 +754,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 		}))
 
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		wantTypes := []string{
@@ -837,7 +851,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 		}))
 
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		wantTypes := []string{
@@ -910,7 +926,9 @@ func TestSessionEvents_EmitRichLifecycleTypes(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if diff := cmp.Diff([]string{EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -1040,7 +1058,9 @@ func TestSessionEvents_LegacyEventFiltering(t *testing.T) {
 			errs.add(p.BeforeToolCallback()(finalCtx, finalTool, map[string]any{"q": "hi"}))
 			errs.add(p.AfterToolCallback()(finalCtx, finalTool, map[string]any{"q": "hi"}, map[string]any{"answer": "done"}, nil))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			if diff := cmp.Diff(tt.wantTypes, eventTypes(rows)); diff != "" {
@@ -1070,7 +1090,9 @@ func TestAgentResponse_ContentFormatterAndNilParts(t *testing.T) {
 			LLMResponse: model.LLMResponse{Content: textContent("model", "top-secret-value")},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		row := onlyRowOfType(t, rows, EventAgentResponse)
@@ -1110,7 +1132,9 @@ func TestAgentResponse_ContentFormatterAndNilParts(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		respRows := rowsOfType(rows, EventAgentResponse)
@@ -1233,7 +1257,9 @@ func TestAgentResponse_SkipsThoughtOnlyAndPartialEvents(t *testing.T) {
 	}))
 
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if diff := cmp.Diff([]string{EventAgentResponse, EventAgentResponse, EventInvocationCompleted}, eventTypes(rows)); diff != "" {
@@ -1958,7 +1984,9 @@ func TestUnwrapToolValue_ConcurrentUserWrapperNoRace(t *testing.T) {
 		close(done)
 		wg.Wait()
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if len(rowsOfType(rows, EventToolStarting)) == 0 {
@@ -2003,7 +2031,9 @@ func TestUnwrapToolValue_ConcurrentUserWrapperNoRace(t *testing.T) {
 		close(done)
 		wg.Wait()
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		toolRows := append(rowsOfType(rows, EventToolStarting), rowsOfType(rows, EventToolCompleted)...)
@@ -2090,7 +2120,9 @@ func TestUserMessage_ResumedToolRecordsToolOrigin(t *testing.T) {
 				}}},
 			}))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			row := onlyRowOfType(t, rows, EventToolCompleted)
@@ -2173,7 +2205,9 @@ func TestToolConfirmationRejected_CompletesCall(t *testing.T) {
 	}
 	errs.add(p.AfterToolCallback()(mCtx, deployTool, args, nil, toolErr))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	wantTypes := []string{
@@ -2227,7 +2261,9 @@ func TestA2ANamespacedSensitiveKeys(t *testing.T) {
 		var errs callbackErrors
 		errs.add(p.OnEventCallback()(mCtx, newA2AEvent()))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		row := onlyRowOfType(t, rows, EventA2AInteraction)
@@ -2253,7 +2289,9 @@ func TestA2ANamespacedSensitiveKeys(t *testing.T) {
 		var errs callbackErrors
 		errs.add(p.OnEventCallback()(mCtx, newA2AEvent()))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		row := onlyRowOfType(t, rows, EventA2AInteraction)
@@ -2587,7 +2625,9 @@ func TestCompaction_CyclicMetadataDoesNotHang(t *testing.T) {
 				t.Fatal("OnEventCallback() hung on cyclic compaction pointer")
 			}
 
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			if got := len(rowsOfType(rows, EventEventCompaction)); got != 0 {
 				t.Errorf("got %d EVENT_COMPACTION rows for cyclic pointer, want 0", got)
@@ -2618,7 +2658,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errsEmpty.check(t)
-		pEmpty.AfterRunCallback()(mCtxEmpty)
+		if err := pEmpty.AfterRunCallback()(mCtxEmpty); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rowsEmpty := collectRows(t, requestsEmpty, untilEventType(EventInvocationCompleted))
 		cpEmpty := onlyRowOfType(t, rowsEmpty, EventAgentStateCheckpoint)
@@ -2648,7 +2690,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		cpRow := onlyRowOfType(t, rows, EventAgentStateCheckpoint)
@@ -2677,7 +2721,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs2.check(t)
-		p2.AfterRunCallback()(mCtx2)
+		if err := p2.AfterRunCallback()(mCtx2); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows2 := collectRows(t, requests2, untilEventType(EventInvocationCompleted))
 		cpRow2 := onlyRowOfType(t, rows2, EventAgentStateCheckpoint)
@@ -2705,7 +2751,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs3.check(t)
-		p3.AfterRunCallback()(mCtx3)
+		if err := p3.AfterRunCallback()(mCtx3); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows3 := collectRows(t, requests3, untilEventType(EventInvocationCompleted))
 		cpRow3 := onlyRowOfType(t, rows3, EventAgentStateCheckpoint)
@@ -2734,7 +2782,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs4.check(t)
-		p4.AfterRunCallback()(mCtx4)
+		if err := p4.AfterRunCallback()(mCtx4); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows4 := collectRows(t, requests4, untilEventType(EventInvocationCompleted))
 		cpRow4 := onlyRowOfType(t, rows4, EventAgentStateCheckpoint)
@@ -2768,7 +2818,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 				},
 			}))
 			errs5.check(t)
-			p5.AfterRunCallback()(mCtx5)
+			if err := p5.AfterRunCallback()(mCtx5); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows5 := collectRows(t, requests5, untilEventType(EventInvocationCompleted))
 			cpRow5 := onlyRowOfType(t, rows5, EventAgentStateCheckpoint)
@@ -2794,7 +2846,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs6.check(t)
-		p6.AfterRunCallback()(mCtx6)
+		if err := p6.AfterRunCallback()(mCtx6); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows6 := collectRows(t, requests6, untilEventType(EventInvocationCompleted))
 		if got := len(rowsOfType(rows6, EventAgentStateCheckpoint)); got != 0 {
@@ -2826,7 +2880,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if got := len(rowsOfType(rows, EventEventCompaction)); got != 0 {
@@ -2847,7 +2903,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs2.check(t)
-		p2.AfterRunCallback()(mCtx2)
+		if err := p2.AfterRunCallback()(mCtx2); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows2 := collectRows(t, requests2, untilEventType(EventInvocationCompleted))
 		if got := len(rowsOfType(rows2, EventEventCompaction)); got != 1 {
@@ -2875,7 +2933,9 @@ func TestCustomMetadataAllowlist_GatingOnLifecycleEvents(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		a2aRow := onlyRowOfType(t, rows, EventA2AInteraction)
@@ -2941,7 +3001,9 @@ func TestCustomMetadataScrubLossSetsIsTruncated(t *testing.T) {
 			}))
 			errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{CustomMetadata: tc.md}, nil))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			for _, eventType := range []string{EventAgentResponse, EventLLMResponse} {
@@ -2977,7 +3039,9 @@ func TestEventCompaction_SiblingKeysOmitted(t *testing.T) {
 		},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventEventCompaction)
@@ -3011,7 +3075,9 @@ func TestAfterTool_EventDenylistDoesNotDropAgentResponse(t *testing.T) {
 	errs.add(p.BeforeToolCallback()(mCtx, submitTool, args))
 	errs.add(p.AfterToolCallback()(mCtx, submitTool, args, result, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	agentResponses := rowsOfType(rows, EventAgentResponse)
@@ -3045,7 +3111,9 @@ func TestSensitiveKeys_StandardRedactionInCompactionAndA2A(t *testing.T) {
 		},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 
@@ -3187,7 +3255,9 @@ func TestAgentStateCheckpoint_RetainedCustomMetadataTruncation(t *testing.T) {
 				},
 			}))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			cpRow := onlyRowOfType(t, rows, EventAgentStateCheckpoint)
@@ -3389,7 +3459,9 @@ func TestAgentStateCheckpoint_ScrubbedBeforeContentFormatter(t *testing.T) {
 				},
 			}))
 			errs.check(t)
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 
 			rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 			cpRow := onlyRowOfType(t, rows, EventAgentStateCheckpoint)

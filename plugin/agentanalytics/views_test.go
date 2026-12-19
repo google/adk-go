@@ -1178,7 +1178,9 @@ func TestViews_JSONPathsMatchEmittedPayloads(t *testing.T) {
 		errs.add(p.OnEventCallback()(mCtx, nodeErrorEvent))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, func(rows []map[string]any) bool {
 			return untilEventType(EventInvocationCompleted)(rows) || untilEventType(EventInvocationError)(rows)
@@ -3257,7 +3259,9 @@ func TestViews_EventCompactionWindowOutOfRangeIsNull(t *testing.T) {
 		},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	rows := rowsOfType(collectRows(t, requests, untilEventType(EventEventCompaction)), EventEventCompaction)
 	written := jsonObjectColumn(t, rows[0], columnContent)
 	for key, want := range map[string]float64{"start_timestamp": 1e308, "end_timestamp": -1e308} {
@@ -3521,7 +3525,9 @@ func TestNewBigQueryAgentAnalyticsPlugin_ResolvesProjectForTableAndViews(t *test
 			if _, err := p.BeforeRunCallback()(mCtx); err != nil {
 				t.Fatalf("BeforeRunCallback() error = %v", err)
 			}
-			p.AfterRunCallback()(mCtx)
+			if err := p.AfterRunCallback()(mCtx); err != nil {
+				t.Errorf("AfterRunCallback: %v", err)
+			}
 			wantStream := "projects/" + tc.wantProject + "/datasets/test_dataset/tables/test-table/streams/_default"
 			select {
 			case req := <-requests:
@@ -4194,7 +4200,9 @@ func TestCreateEvalViews_ConfigValidation(t *testing.T) {
 			},
 		}))
 		umbrellaErrs.check(t)
-		pUmbrella.AfterRunCallback()(umbrellaCtx)
+		if err := pUmbrella.AfterRunCallback()(umbrellaCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		umbrellaRows := collectRows(t, umbrellaReqs, untilEventType(EventInvocationCompleted))
 		if diff := cmp.Diff([]string{EventAgentResponse, EventInvocationCompleted}, eventTypes(umbrellaRows)); diff != "" {
 			t.Errorf("umbrella without FinalResponseToolNames emitted types mismatch (-want +got):\n%s", diff)
@@ -4259,7 +4267,9 @@ func TestCreateEvalViews_ConfigValidation(t *testing.T) {
 			},
 		}))
 		explicitErrs.check(t)
-		pExplicitFinal.AfterRunCallback()(explicitCtx)
+		if err := pExplicitFinal.AfterRunCallback()(explicitCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		explicitRows := collectRows(t, explicitReqs, untilEventType(EventInvocationCompleted))
 		wantExplicitTypes := []string{EventToolCompleted, EventAgentResponse, EventAgentResponse, EventInvocationCompleted}
 		if diff := cmp.Diff(wantExplicitTypes, eventTypes(explicitRows)); diff != "" {
@@ -5179,7 +5189,9 @@ func TestEvalViews_JSONPathCompatibilityWithWrittenRows(t *testing.T) {
 	}))
 	errs.add(p.AfterAgentCallback()(invCtx))
 	errs.check(t)
-	p.AfterRunCallback()(invCtx)
+	if err := p.AfterRunCallback()(invCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	byType := make(map[string]map[string]any, len(rows))
@@ -5288,7 +5300,9 @@ func TestEvalViews_JSONPathCompatibilityWithWrittenRows(t *testing.T) {
 		Parts: []*genai.Part{{Text: "hi"}},
 	}))
 	fmtErrs.check(t)
-	fmtP.AfterRunCallback()(fmtCtx)
+	if err := fmtP.AfterRunCallback()(fmtCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	fmtRows := collectRows(t, fmtReqs, untilEventType(EventInvocationCompleted))
 	fmtRow := onlyRowOfType(t, fmtRows, EventUserMessageReceived)
 	fmtContent, ok := jsonColumnValue(t, fmtRow, columnContent)
@@ -6257,7 +6271,9 @@ func emitCallbackTurnRows(t *testing.T, spec syntheticTurnSpec) []map[string]any
 
 	errs.add(p.AfterAgentCallback()(invCtx))
 	errs.check(t)
-	p.AfterRunCallback()(invCtx)
+	if err := p.AfterRunCallback()(invCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	return collectRows(t, requests, untilEventType(EventInvocationCompleted))
 }
 
