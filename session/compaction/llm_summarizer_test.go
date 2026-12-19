@@ -984,8 +984,8 @@ func TestPlaceholderIsBoundedLikeEveryOtherSink(t *testing.T) {
 	}
 	// And the part is counted, so the budget is spent on it rather than
 	// dividing a budget by zero rendered parts.
-	if n := countRenderedParts([]*session.Event{ev}); n != 1 {
-		t.Errorf("countRenderedParts() = %d, want 1: a placeholder is a rendered line", n)
+	if lines, _ := collectTranscript([]*session.Event{ev}, -1, -1); len(lines) != 1 {
+		t.Errorf("collected %d lines, want 1: a placeholder is a rendered line", len(lines))
 	}
 }
 
@@ -1370,4 +1370,312 @@ func longestRun(s string, r rune) int {
 		best = max(best, cur)
 	}
 	return best
+}
+
+func TestLLMSummarizerTranscriptBudgetIncludesEscaping(t *testing.T) {
+	t.Parallel()
+
+	const eventCount = 110
+	const budget = 200_000
+	payload := strings.Repeat("abcd\n", 600)
+	var textEvents, mixedEvents []*session.Event
+	var mixedPrefixes []string
+	for i := range eventCount {
+		id := fmt.Sprintf("e%d", i)
+		text := textEvent(id, "inv1", i+1, payload)
+		textEvents = append(textEvents, text)
+		part := &genai.Part{Text: payload}
+		prefix := "user: abcd"
+		if i >= eventCount-2 {
+			part.Text = "é\r\nx\u2028y"
+			prefix = `user: é\nx\ny`
+		} else {
+			switch i % 5 {
+			case 1:
+				part.Thought = true
+				prefix = "user (thought): abcd"
+			case 2:
+				part = &genai.Part{FunctionCall: &genai.FunctionCall{Name: "search", Args: map[string]any{"q": payload}}}
+				prefix = "user called tool: search({q: abcd"
+			case 3:
+				part = &genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "search", Response: map[string]any{"q": payload}}}
+				prefix = "Tool response from search: {q: abcd"
+			case 4:
+				part = &genai.Part{InlineData: &genai.Blob{MIMEType: payload}}
+				prefix = "user: [abcd"
+			}
+		}
+		mixedEvents = append(mixedEvents, newEvent(id, "inv1", i+1, "user", part))
+		mixedPrefixes = append(mixedPrefixes, prefix)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		events   []*session.Event
+		partCap  int
+		prefixes []string
+	}{
+		{name: "one character cap", events: textEvents, partCap: 1},
+		{name: "default caps", events: textEvents},
+		// With 98 parts the initial estimate is above the default part cap,
+		// but even that default cap renders too much after escaping.
+		{name: "estimate exceeds configured cap", events: textEvents[:98]},
+		{name: "mixed part kinds", events: mixedEvents, prefixes: mixedPrefixes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			transcript := promptFor(t, LLMSummarizerConfig{
+				Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+				PromptTemplate:      ConversationHistoryPlaceholder,
+				MaxToolContentChars: tc.partCap,
+			}, tc.events)
+			size := utf8.RuneCountInString(transcript)
+			lines := strings.Split(transcript, "\n")
+			t.Logf("transcript: %d characters, %d lines", size, len(lines))
+			if want := len(tc.events); size > budget || len(lines) != want {
+				t.Fatalf("transcript has %d characters and %d lines, want at most %d characters and exactly %d lines", size, len(lines), budget, want)
+			}
+			// This data can use almost the whole budget; accepting the first
+			// small cap that fits would discard much more text than needed.
+			if tc.partCap == 0 && size < budget*95/100 {
+				t.Errorf("transcript has only %d characters; shrinking discarded more room than it needed to", size)
+			}
+			for i, line := range lines {
+				prefix := "user: a"
+				if tc.partCap == 0 {
+					prefix = `user: abcd\n`
+				}
+				if tc.prefixes != nil {
+					prefix = tc.prefixes[i]
+				}
+				if !strings.HasPrefix(line, prefix) {
+					t.Errorf("transcript line %d is missing its label or payload prefix", i+1)
+				}
+			}
+		})
+	}
+
+	t.Run("shrink respects configured cap", func(t *testing.T) {
+		t.Parallel()
+
+		// The estimate is above the configured cap. Raising the cap would
+		// drop the truncation marker and let the original value through.
+		const limit = 110
+		transcript := promptFor(t, LLMSummarizerConfig{
+			Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+			PromptTemplate:      ConversationHistoryPlaceholder,
+			MaxToolContentChars: 60,
+			MaxTranscriptChars:  limit,
+		}, []*session.Event{textEvent("e1", "inv1", 1, strings.Repeat("\n", 40)+strings.Repeat("x", 21))})
+		if size := utf8.RuneCountInString(transcript); size > limit || !strings.Contains(transcript, "[truncated ") {
+			t.Errorf("transcript has %d characters, want at most %d characters with a truncation marker", size, limit)
+		}
+	})
+}
+
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerDisappears(t *testing.T) {
+	t.Parallel()
+
+	const short = "abcdefgh"
+	const toolName = "fetch_large_search_results_for_compaction"
+	const budget = 108
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, short),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName, Args: map[string]any{"q": strings.Repeat("x", 90)}},
+		}),
+	}
+
+	// The estimated cap is 15. Its midpoint, 7, is too large, but cap 8
+	// drops the short text's marker and is the only cap that fits.
+	want := "user: " + short + "\nuser called tool: " + toolName + "({q: xxxx... [truncated 87 chars])"
+	s := &LLMSummarizer{}
+	if got := utf8.RuneCountInString(s.formatEvents(events, len(short)-1, -1)); got <= budget {
+		t.Fatalf("fixture at cap %d renders %d characters, want more than %d", len(short)-1, got, budget)
+	}
+	if got := utf8.RuneCountInString(want); got != budget {
+		t.Fatalf("expected transcript has %d characters, want %d", got, budget)
+	}
+
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:              &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:     ConversationHistoryPlaceholder,
+		MaxTranscriptChars: budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLLMSummarizerTranscriptBudgetWhenTruncationMarkerLosesDigit(t *testing.T) {
+	t.Parallel()
+
+	const toolName = "describe_current_results_without_arguments"
+	const budget = 95
+	events := []*session.Event{
+		textEvent("u", "inv1", 1, "\r\n"+strings.Repeat("x", 99)),
+		newEvent("c", "inv1", 2, "user", &genai.Part{
+			FunctionCall: &genai.FunctionCall{Name: toolName},
+		}),
+	}
+
+	// At caps 1 and 2, both CR and CRLF escape to the same text. Cap 2
+	// fits because its marker says "99", which is one character shorter.
+	want := `user: \n... [truncated 99 chars]` + "\nuser called tool: " + toolName + "()"
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:               &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate:      ConversationHistoryPlaceholder,
+		MaxToolContentChars: 8,
+		MaxTranscriptChars:  budget,
+	}, events)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestLLMSummarizerPreservesTranscriptAlreadyWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	// The serialized tool value is 2,000 characters before escaping and
+	// 2,001 after. The full transcript still fits, so it needs no shrink pass.
+	const eventCount = 98
+	payload := strings.Repeat("x", 1994) + "\n"
+	var events []*session.Event
+	for i := range eventCount {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{Name: "search", Response: map[string]any{"q": payload}},
+		}))
+	}
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:          &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	line := "Tool response from search: {q: " + strings.Repeat("x", 1994) + `\n}`
+	want := strings.Repeat(line+"\n", eventCount-1) + line
+	if got != want {
+		t.Errorf("already-fitting transcript changed: got %d characters, want %d with original escaped content", utf8.RuneCountInString(got), utf8.RuneCountInString(want))
+	}
+}
+
+func TestLLMSummarizerFindsFitWithTwoRuneEscapes(t *testing.T) {
+	t.Parallel()
+	const fitting = 8
+	lines := []*session.Event{textEvent("u", "inv1", 1, "abcdefgh")}
+	for i := range 2 {
+		lines = append(lines, newEvent(fmt.Sprintf("e%d", i), "inv1", i+2, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{
+				Name: strings.Repeat("n", 64), Response: map[string]any{"": strings.Repeat("\n", 120)},
+			},
+		}))
+	}
+	s := &LLMSummarizer{}
+	want := s.formatEvents(lines, fitting, -1)
+	budget := utf8.RuneCountInString(want)
+	if n := utf8.RuneCountInString(s.formatEvents(lines, fitting-1, -1)); n <= budget {
+		t.Fatalf("fixture before marker disappearance fits: %d vs %d", n, budget)
+	}
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:          &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate: ConversationHistoryPlaceholder, MaxTranscriptChars: budget,
+	}, lines)
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+type countedTranscriptValue struct{ calls *int }
+
+func (v countedTranscriptValue) String() string {
+	(*v.calls)++
+	return strings.Repeat("\n", 3200)
+}
+
+func TestLLMSummarizerSerializesEachToolValueOnce(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	var events []*session.Event
+	for i := range 8 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{
+				Name: "search", Response: map[string]any{"body": countedTranscriptValue{&calls}},
+			},
+		}))
+	}
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:          &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate: ConversationHistoryPlaceholder, MaxTranscriptChars: 1200,
+	}, events)
+	if calls != len(events) {
+		t.Errorf("serialized %d values, want %d", calls, len(events))
+	}
+	if n := strings.Count(got, "Tool response from search: "); n != len(events) {
+		t.Errorf("rendered %d tool labels, want %d", n, len(events))
+	}
+}
+
+func TestLLMSummarizerKeepsShortSummaryWhenItsMarkerWouldPreventFit(t *testing.T) {
+	t.Parallel()
+	seed := modelTextEvent("s", "inv1", 1, "abcdefghijklmno")
+	seed.Actions.Compaction = &session.EventCompaction{CompactedContent: seed.LLMResponse.Content}
+	got := promptFor(t, LLMSummarizerConfig{
+		Model:          &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}},
+		PromptTemplate: ConversationHistoryPlaceholder, MaxTranscriptChars: 55,
+	}, []*session.Event{seed, textEvent("u", "inv2", 2, strings.Repeat("x", 101))})
+	const want = "model: abcdefghijklmno\nuser: x... [truncated 100 chars]"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+func TestTranscriptValueSizeMatchesRenderingAtEveryCap(t *testing.T) {
+	t.Parallel()
+	for _, text := range []string{
+		"", "é🙂日本", "\r\n\v\f\u0085\u2028\u2029",
+		strings.Repeat("é", 127) + "\r\n" + strings.Repeat("x", 100),
+		"x\xff\xff\r\n" + strings.Repeat("🙂", 100),
+	} {
+		value := newTranscriptValue(text, -1)
+		raw := []rune(text)
+		for cap := -1; cap <= len(raw)+1; cap++ {
+			want := text
+			if cap >= 0 && cap < len(raw) {
+				want = fmt.Sprintf("%s... [truncated %d chars]", string(raw[:cap]), len(raw)-cap)
+			}
+			want = escapeLines(want)
+			if cap >= 0 {
+				kept := newTranscriptValue(text, cap)
+				if clipped := utf8.RuneCountInString(kept.text); clipped != min(cap, len(raw)) {
+					t.Fatalf("at cap %d, retained %d source runes", cap, clipped)
+				}
+				if got := escapeLines(kept.truncate(cap)); got != want || kept.size(cap) != utf8.RuneCountInString(want) {
+					t.Fatalf("bounded retention at cap %d, got %q (%d), want %q (%d)", cap, got, kept.size(cap), want, utf8.RuneCountInString(want))
+				}
+			}
+			if got := escapeLines(value.truncate(cap)); got != want || value.size(cap) != utf8.RuneCountInString(want) {
+				t.Fatalf("at cap %d, got %q (%d), want %q (%d)", cap, got, value.size(cap), want, utf8.RuneCountInString(want))
+			}
+		}
+	}
+}
+
+func BenchmarkSummarizerLargeToolWindow(b *testing.B) {
+	const eventCount = 98
+	body := strings.Repeat("s", 1<<20)
+	var events []*session.Event
+	for i := range eventCount {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user", &genai.Part{
+			FunctionResponse: &genai.FunctionResponse{Name: "search", Response: map[string]any{"body": body}},
+		}))
+	}
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	s, err := NewLLMSummarizer(LLMSummarizerConfig{Model: m})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		m.requests = nil
+		if _, err := s.SummarizeEvents(context.Background(), events); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
