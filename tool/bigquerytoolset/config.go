@@ -70,7 +70,9 @@ type Config struct {
 	// Location is the BigQuery location, such as "US" or "europe-west4", that
 	// execute_sql runs queries in and get_job_info looks jobs up in. Unset,
 	// BigQuery picks the location of a query from the tables it reads, and
-	// jobs outside the US and EU multi-regions are not found.
+	// jobs outside the US and EU multi-regions are not found. With
+	// WriteModeProtected, unset means BigQuery's default location instead
+	// (see WriteModeProtected).
 	Location string
 
 	// ComputeProjectID, when set, is the only project execute_sql runs
@@ -144,6 +146,17 @@ const (
 	// WriteModeAllowed runs any statement, including DDL, DML and scripts
 	// that create, change or delete tables and models.
 	WriteModeAllowed WriteMode = "allowed"
+	// WriteModeProtected runs SELECT statements, and statements that write
+	// only to the temporary tables and models of a BigQuery session, such as
+	// CREATE TEMP TABLE. Each ADK session gets its own BigQuery session in
+	// each project, which the toolset remembers for the 1024 ADK sessions it
+	// served last, until BigQuery would end it for being idle or old. A dry
+	// run in the BigQuery session finds where a statement writes, and one that
+	// writes anywhere else, a script, a CALL, or an export or load is refused.
+	// A BigQuery session reads data in one location only: Location, or
+	// BigQuery's default location when Location is unset, so set Location
+	// when the data is elsewhere.
+	WriteModeProtected WriteMode = "protected"
 )
 
 // kmsKeyNamePattern is the form of a Cloud KMS key resource name.
@@ -176,9 +189,9 @@ func (c Config) validate() error {
 		return fmt.Errorf("bigquerytoolset: Config.MaximumBytesBilled must be at least %d, the least BigQuery bills for a query", minMaximumBytesBilled)
 	}
 	switch c.WriteMode {
-	case "", WriteModeBlocked, WriteModeAllowed:
+	case "", WriteModeBlocked, WriteModeAllowed, WriteModeProtected:
 	default:
-		return fmt.Errorf("bigquerytoolset: Config.WriteMode %q is not %q or %q", c.WriteMode, WriteModeBlocked, WriteModeAllowed)
+		return fmt.Errorf("bigquerytoolset: Config.WriteMode %q is not %q, %q or %q", c.WriteMode, WriteModeBlocked, WriteModeAllowed, WriteModeProtected)
 	}
 	if c.KMSKeyName != "" && !kmsKeyNamePattern.MatchString(c.KMSKeyName) {
 		return fmt.Errorf("bigquerytoolset: Config.KMSKeyName %q is not a Cloud KMS key resource name of the form projects/{project}/locations/{location}/keyRings/{key_ring}/cryptoKeys/{key}", c.KMSKeyName)
