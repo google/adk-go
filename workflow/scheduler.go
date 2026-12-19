@@ -156,6 +156,7 @@ type nodeRun struct {
 	err          error          // set on duplicate output or duplicate routing event
 	branch       string         // composite branch assigned at scheduling; used to stamp Event.Branch when the node leaves it empty
 	nodePath     string         // hierarchical path assigned at scheduling (e.g. "parent/child@1" or "child@1")
+	resumeInputs map[string]any // responses bound to this activation; nil for non-resume schedules
 
 	// interruptIDs are unresolved long-running tool call IDs raised by
 	// the node's events. A non-empty set at completion parks the node
@@ -264,10 +265,11 @@ func (completionItem) isQueueItem() {}
 
 // retryItem signals that a node should be retried after a delay.
 type retryItem struct {
-	node        Node
-	input       any
-	triggeredBy string
-	branch      string
+	node         Node
+	input        any
+	triggeredBy  string
+	branch       string
+	resumeInputs map[string]any
 }
 
 func (retryItem) isQueueItem() {}
@@ -497,7 +499,7 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	ns.Input = input
 	ns.TriggeredBy = triggeredBy
 	ns.Branch = branch
-	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath}
+	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath, resumeInputs: resumeInputs}
 
 	s.runCancels[name] = cancel
 	s.wg.Add(1)
@@ -506,12 +508,19 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 }
 
 // scheduleRetry schedules a retry for node n after the given delay.
-// branch is preserved across attempts so retries do not silently
-// move the node to a different branch.
-func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string, delay time.Duration) {
+// branch and resumeInputs are preserved across attempts so retries do not
+// silently move the node to a different branch or lose HITL responses
+// delivered by Workflow.Resume.
+func (s *scheduler) scheduleRetry(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any, delay time.Duration) {
 	timer := time.AfterFunc(delay, func() {
 		select {
-		case s.eventQueue <- retryItem{node: n, input: input, triggeredBy: triggeredBy, branch: branch}:
+		case s.eventQueue <- retryItem{
+			node:         n,
+			input:        input,
+			triggeredBy:  triggeredBy,
+			branch:       branch,
+			resumeInputs: resumeInputs,
+		}:
 		case <-s.parentCtx.Done():
 		}
 	})
@@ -758,7 +767,7 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 			if !draining {
 				// A retry continues the activation that failed, so it
 				// goes ahead of any activation deferred behind it.
-				s.dispatch(pendingActivation{node: it.node, input: it.input, triggeredBy: it.triggeredBy, branch: it.branch})
+				s.dispatch(pendingActivation(it))
 			}
 		case detachedEventItem:
 			// The child's node has completed, so the event updates no
@@ -1135,7 +1144,11 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 				if ShouldRetry(cfg.RetryConfig, it.err, ns.Attempt) {
 					delay := CalculateDelay(cfg.RetryConfig, ns.Attempt)
 					ns.Status = NodePending
-					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, delay)
+					var retryResumeInputs map[string]any
+					if nr != nil {
+						retryResumeInputs = maps.Clone(nr.resumeInputs)
+					}
+					s.scheduleRetry(currentNode, ns.Input, ns.TriggeredBy, ns.Branch, retryResumeInputs, delay)
 					// Return nil to continue the scheduler loop. Successors will
 					// be scheduled only when a retry attempt eventually succeeds
 					// and reaches the bottom of this function.
