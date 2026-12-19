@@ -30,6 +30,31 @@ func isUnion(schema *genai.Schema) bool {
 	return (t == "" || t == genai.TypeUnspecified) && len(schema.AnyOf) > 0
 }
 
+// isNumeric reports whether value is a Go numeric value (any integer or float
+// type, or json.Number). If integral is true, the value must also have no
+// fractional part. NaN and infinities are never integral.
+func isNumeric(value any, integral bool) bool {
+	isIntegral := func(f float64) bool {
+		return !integral || f == math.Trunc(f)
+	}
+	switch v := value.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		return true
+	case float32:
+		return isIntegral(float64(v))
+	case float64:
+		return isIntegral(v)
+	case json.Number:
+		if _, err := v.Int64(); err == nil {
+			return true
+		}
+		f, err := v.Float64()
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && isIntegral(f)
+	default:
+		return false
+	}
+}
+
 // matchType checks if the value matches the schema type.
 func matchType(value any, schema *genai.Schema, isInput bool) (bool, error) {
 	if schema == nil {
@@ -63,17 +88,12 @@ func matchType(value any, schema *genai.Schema, isInput bool) (bool, error) {
 		_, ok := value.(string)
 		return ok, nil
 	case genai.TypeInteger:
-		f, ok := value.(float64)
-		if !ok {
-			return false, nil
-		}
-		return f == math.Trunc(f), nil
+		return isNumeric(value, true), nil
 	case genai.TypeBoolean:
 		_, ok := value.(bool)
 		return ok, nil
 	case genai.TypeNumber:
-		_, ok := value.(float64)
-		return ok, nil
+		return isNumeric(value, false), nil
 	case genai.TypeArray:
 		val := reflect.ValueOf(value)
 		if val.Kind() != reflect.Slice {
