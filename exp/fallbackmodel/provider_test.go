@@ -322,3 +322,43 @@ func TestRunConfigReachesABackupThatFiltersIt(t *testing.T) {
 		})
 	}
 }
+
+func TestRunConfigReachesAHealthyPrimary(t *testing.T) {
+	// A Claude backup refuses a BaseURL, but the Gemini primary serves the
+	// call, so it still goes through the proxy that RunConfig names.
+	_, unusedSrv := newFakeServer(t, http.StatusServiceUnavailable, fmt.Sprintf(geminiError, 503))
+	proxyAPI, proxySrv := newFakeServer(t, http.StatusOK,
+		`{"candidates":[{"content":{"role":"model","parts":[{"text":"answer from the primary"}]},"finishReason":"STOP"}]}`)
+	backupAPI, backupSrv := newFakeServer(t, http.StatusServiceUnavailable, fmt.Sprintf(anthropicError, "overloaded_error"))
+
+	m := newModel(t, Config{Models: []model.LLM{
+		newGemini(t, "gemini-primary", unusedSrv.URL),
+		newAnthropic(t, backupSrv.URL),
+	}})
+	a, err := llmagent.New(llmagent.Config{Name: "reliable_agent", Model: m})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	r := testutil.NewTestAgentRunner(t, a)
+	cfg := agent.RunConfig{HTTPOptions: &genai.HTTPOptions{BaseURL: proxySrv.URL}}
+
+	var got []string
+	for ev, err := range r.RunContentWithConfig(t, "session", genai.NewContentFromText("hello", genai.RoleUser), cfg) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if ev.Content != nil {
+			got = append(got, texts([]*genai.Content{ev.Content})...)
+		}
+	}
+
+	if diff := cmp.Diff([]string{"answer from the primary"}, got); diff != "" {
+		t.Errorf("event texts mismatch (-want +got):\n%s", diff)
+	}
+	if paths := proxyAPI.requests(); len(paths) != 1 {
+		t.Errorf("proxy requests = %q, want one", paths)
+	}
+	if paths := backupAPI.requests(); len(paths) != 0 {
+		t.Errorf("backup requests = %q, want none", paths)
+	}
+}

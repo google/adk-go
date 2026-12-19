@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -1144,78 +1145,129 @@ func (f *filteringLLM) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOption
 	return &genai.HTTPOptions{Headers: h}
 }
 
-func TestRunFiltersKeepWhatEveryModelAccepts(t *testing.T) {
-	labels := map[string]string{"a": "1", "b": "2"}
-	headers := http.Header{}
-	headers.Set("X-A", "1")
-	headers.Set("X-B", "2")
-	opts := &genai.HTTPOptions{Headers: headers}
+func TestEachModelGetsItsOwnRunOptions(t *testing.T) {
+	allLabels := map[string]string{"a": "1", "b": "2", model.AgentNameLabel: "agent"}
+	allHeaders := http.Header{"X-A": {"1"}, "X-B": {"2"}}
+
+	keepA := func(f *fakeLLM) *filteringLLM {
+		return &filteringLLM{fakeLLM: f, keepLabel: "a", keepHeader: "X-A"}
+	}
+	keepNothing := func(f *fakeLLM) *filteringLLM {
+		return &filteringLLM{fakeLLM: f, keepLabel: "c", keepHeader: "X-C"}
+	}
+	type seen struct {
+		labels  map[string]string
+		headers http.Header
+	}
+	all := &seen{labels: allLabels, headers: allHeaders}
 
 	tests := []struct {
 		name        string
-		models      []model.LLM
-		wantLabels  map[string]string
-		wantHeaders http.Header
+		primary     model.LLM
+		backup      model.LLM
+		wantPrimary *seen
+		// wantBackup is nil when the backup is not called.
+		wantBackup *seen
 	}{
 		{
-			name:        "no model filters",
-			models:      llms(healthy("primary"), healthy("backup")),
-			wantLabels:  labels,
-			wantHeaders: headers,
+			name:        "a healthy primary keeps everything a backup refuses",
+			primary:     healthy("primary"),
+			backup:      keepA(healthy("backup")),
+			wantPrimary: all,
 		},
 		{
-			name: "a backup filters",
-			models: []model.LLM{
-				healthy("primary"),
-				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"},
-			},
-			wantLabels:  map[string]string{"a": "1"},
-			wantHeaders: http.Header{"X-A": {"1"}},
-		},
-		{
-			name: "two models filter apart",
-			models: []model.LLM{
-				&filteringLLM{fakeLLM: healthy("primary"), keepLabel: "a", keepHeader: "X-A"},
-				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "b", keepHeader: "X-B"},
+			name:        "a backup gets only what it keeps",
+			primary:     failing("primary", http.StatusServiceUnavailable),
+			backup:      keepA(healthy("backup")),
+			wantPrimary: all,
+			wantBackup: &seen{
+				labels:  map[string]string{"a": "1", model.AgentNameLabel: "agent"},
+				headers: http.Header{"X-A": {"1"}},
 			},
 		},
 		{
-			// The backup's filter is not called with nil options.
-			name: "the primary keeps nothing",
-			models: []model.LLM{
-				&filteringLLM{fakeLLM: healthy("primary"), keepLabel: "c", keepHeader: "X-C"},
-				&filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"},
-			},
+			name:        "a primary that filters does not narrow the backup",
+			primary:     keepA(failing("primary", http.StatusServiceUnavailable)),
+			backup:      healthy("backup"),
+			wantPrimary: &seen{labels: map[string]string{"a": "1", model.AgentNameLabel: "agent"}, headers: http.Header{"X-A": {"1"}}},
+			wantBackup:  all,
+		},
+		{
+			name:        "a backup that keeps nothing still gets the agent name",
+			primary:     failing("primary", http.StatusServiceUnavailable),
+			backup:      keepNothing(healthy("backup")),
+			wantPrimary: all,
+			wantBackup:  &seen{labels: map[string]string{model.AgentNameLabel: "agent"}},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			m := newModel(t, Config{Models: tt.models})
-			labelsFilter, ok := m.(model.RunLabelsFilter)
-			if !ok {
-				t.Fatal("the fallback model is not a model.RunLabelsFilter")
+			req := request()
+			req.Config.Labels = maps.Clone(allLabels)
+			req.Config.HTTPOptions = &genai.HTTPOptions{Headers: allHeaders.Clone()}
+			callerCfg := req.Config
+			m := newModel(t, Config{Models: []model.LLM{tt.primary, tt.backup}})
+
+			if _, err := collect(t, m, req, false); err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
 			}
-			optsFilter, ok := m.(model.RunHTTPOptionsFilter)
-			if !ok {
-				t.Fatal("the fallback model is not a model.RunHTTPOptionsFilter")
+			if diff := cmp.Diff(allLabels, callerCfg.Labels); diff != "" {
+				t.Errorf("caller's labels changed (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(allHeaders, callerCfg.HTTPOptions.Headers); diff != "" {
+				t.Errorf("caller's headers changed (-want +got):\n%s", diff)
 			}
 
-			if diff := cmp.Diff(tt.wantLabels, labelsFilter.RunLabels(labels)); diff != "" {
-				t.Errorf("RunLabels() mismatch (-want +got):\n%s", diff)
-			}
-			got := optsFilter.RunHTTPOptions(opts)
-			if tt.wantHeaders == nil {
-				if got != nil {
-					t.Errorf("RunHTTPOptions() = %+v, want nil", got)
+			check := func(who string, llm model.LLM, want *seen) {
+				t.Helper()
+				f := fakeOf(llm)
+				if want == nil {
+					if n := f.callCount(); n != 0 {
+						t.Errorf("%s called %d times, want 0", who, n)
+					}
+					return
 				}
-				return
+				if n := f.callCount(); n != 1 {
+					t.Fatalf("%s called %d times, want 1", who, n)
+				}
+				cfg := f.calls[0].config
+				if diff := cmp.Diff(want.labels, cfg.Labels); diff != "" {
+					t.Errorf("%s labels mismatch (-want +got):\n%s", who, diff)
+				}
+				var got http.Header
+				if cfg.HTTPOptions != nil {
+					got = cfg.HTTPOptions.Headers
+				}
+				if diff := cmp.Diff(want.headers, got); diff != "" {
+					t.Errorf("%s headers mismatch (-want +got):\n%s", who, diff)
+				}
 			}
-			if got == nil {
-				t.Fatalf("RunHTTPOptions() = nil, want headers %v", tt.wantHeaders)
-			}
-			if diff := cmp.Diff(tt.wantHeaders, got.Headers); diff != "" {
-				t.Errorf("RunHTTPOptions() headers mismatch (-want +got):\n%s", diff)
-			}
+			check("primary", tt.primary, tt.wantPrimary)
+			check("backup", tt.backup, tt.wantBackup)
 		})
+	}
+}
+
+func fakeOf(llm model.LLM) *fakeLLM {
+	if f, ok := llm.(*filteringLLM); ok {
+		return f.fakeLLM
+	}
+	return llm.(*fakeLLM)
+}
+
+func TestNilConfigReachesAFilteringModel(t *testing.T) {
+	backup := &filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"}
+	m := newModel(t, Config{Models: []model.LLM{failing("primary", http.StatusServiceUnavailable), backup}})
+	req := request()
+	req.Config = nil
+
+	if _, err := collect(t, m, req, false); err != nil {
+		t.Fatalf("GenerateContent() error = %v", err)
+	}
+	if n := backup.callCount(); n != 1 {
+		t.Fatalf("backup called %d times, want 1", n)
+	}
+	if cfg := backup.calls[0].config; cfg != nil {
+		t.Errorf("backup config = %+v, want nil", cfg)
 	}
 }
