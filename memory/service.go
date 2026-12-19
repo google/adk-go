@@ -153,3 +153,66 @@ func AddEventsToMemory(ctx context.Context, svc Service, req *AddEventsRequest) 
 	}
 	return adder.AddEventsToMemory(ctx, req)
 }
+
+// ErrDeleteUnsupported is returned by [DeleteMemory] when a [Service] does not
+// implement [Deleter]. It wraps [errors.ErrUnsupported].
+//
+// EXPERIMENTAL: ErrDeleteUnsupported is experimental; its API and behavior may change or be removed in a later version.
+var ErrDeleteUnsupported error = &unsupportedError{
+	msg: "memory: service does not support deleting memories",
+}
+
+// Deleter is an optional interface implemented by a [Service] that can remove
+// a single memory entry.
+//
+// The in-memory service returned by [InMemoryService] implements Deleter.
+// Callers holding an arbitrary [Service] can either call the package-level
+// [DeleteMemory] helper or test for support with a type assertion. As with
+// [EventAdder], a wrapper that embeds the Service interface must declare
+// DeleteMemory itself to forward the call.
+//
+// EXPERIMENTAL: Deleter is experimental; its API and behavior may change or be removed in a later version.
+type Deleter interface {
+	// DeleteMemory removes the entry req.MemoryID from the scope of
+	// req.AppName and req.UserID.
+	//
+	// req must not be nil. Deleting an ID that is not stored in the scope, or
+	// an empty ID, is not an error and changes nothing.
+	DeleteMemory(ctx context.Context, req *DeleteRequest) error
+}
+
+// DeleteRequest is the parameter for [Deleter.DeleteMemory] and
+// [DeleteMemory].
+//
+// EXPERIMENTAL: DeleteRequest is experimental; its API and behavior may change or be removed in a later version.
+type DeleteRequest struct {
+	// AppName is the application name for memory scope.
+	AppName string
+	// UserID is the user ID for memory scope.
+	UserID string
+	// MemoryID is the [Entry.ID] of the memory to delete, as returned by
+	// [Service.SearchMemory].
+	MemoryID string
+}
+
+// DeleteMemory deletes req.MemoryID from svc if svc implements [Deleter], or
+// returns [ErrDeleteUnsupported] if svc does not implement [Deleter].
+//
+// svc and req must not be nil; DeleteMemory returns an error for either
+// without calling svc. Otherwise it returns the error of
+// [Deleter.DeleteMemory].
+//
+// EXPERIMENTAL: DeleteMemory is experimental; its API and behavior may change or be removed in a later version.
+func DeleteMemory(ctx context.Context, svc Service, req *DeleteRequest) error {
+	if svc == nil {
+		return errors.New("memory: service must not be nil")
+	}
+	if req == nil {
+		return errors.New("memory: DeleteRequest must not be nil")
+	}
+	deleter, ok := svc.(Deleter)
+	if !ok {
+		return ErrDeleteUnsupported
+	}
+	return deleter.DeleteMemory(ctx, req)
+}
