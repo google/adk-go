@@ -73,11 +73,53 @@ func TestEventarcTriggerHandler(t *testing.T) {
 		return m
 	}
 
+	pubsubSource := "//pubsub.googleapis.com/projects/test-project/topics/test-topic"
+	structuredPubSubBody, err := json.Marshal(map[string]any{
+		"specversion": "1.0",
+		"type":        "google.cloud.pubsub.topic.v1.messagePublished",
+		"source":      pubsubSource,
+		"id":          "1234-5678",
+		"data":        json.RawMessage(pubsubPayload),
+	})
+	if err != nil {
+		t.Fatalf("marshal structured pubsub cloud event: %v", err)
+	}
+
+	storageSource := "//storage.googleapis.com/projects/_/buckets/sample-bucket"
+	storageData := map[string]any{
+		"bucket": "sample-bucket",
+		"name":   "file.txt",
+	}
+	structuredStorageBody, err := json.Marshal(map[string]any{
+		"specversion": "1.0",
+		"type":        "google.cloud.storage.object.v1.finalized",
+		"source":      storageSource,
+		"id":          "evt-storage-1",
+		"data":        storageData,
+	})
+	if err != nil {
+		t.Fatalf("marshal structured storage cloud event: %v", err)
+	}
+
+	wantPubSubPayload := map[string]any{
+		"data": "test message 3",
+		"attributes": map[string]any{
+			"attr1": "attr1-value",
+		},
+	}
+	binaryPubSubHeaders := map[string]string{
+		"ce-id":          "1234-5678",
+		"ce-type":        "google.cloud.pubsub.topic.v1.messagePublished",
+		"ce-source":      pubsubSource,
+		"ce-specversion": "1.0",
+	}
+
 	tests := []struct {
 		name            string
 		contentType     string
 		headers         map[string]string
 		body            []byte
+		wantUserID      string
 		expectedPayload map[string]any
 	}{
 		{
@@ -97,55 +139,91 @@ func TestEventarcTriggerHandler(t *testing.T) {
 			headers: map[string]string{
 				"ce-id":          "1234-5678",
 				"ce-type":        "google.storage.object.v1.finalized",
-				"ce-source":      "//storage.googleapis.com/projects/_/buckets/sample-bucket",
+				"ce-source":      storageSource,
 				"ce-specversion": "1.0",
 			},
 			body: []byte(storagePayload),
 			expectedPayload: map[string]any{
 				"id":          "1234-5678",
 				"type":        "google.storage.object.v1.finalized",
-				"source":      "//storage.googleapis.com/projects/_/buckets/sample-bucket",
+				"source":      storageSource,
 				"specversion": "1.0",
 				"data":        jsonRawToMap(t, []byte(storagePayload)),
 			},
 		},
 		{
-			name:        "PubSub_Structured_Mode",
-			contentType: "application/cloudevents+json",
-			body: func() []byte {
-				ce := map[string]any{
-					"specversion": "1.0",
-					"type":        "google.cloud.pubsub.topic.v1.messagePublished",
-					"source":      "//pubsub.googleapis.com/projects/test-project/topics/test-topic",
-					"id":          "1234-5678",
-					"data":        json.RawMessage(pubsubPayload),
-				}
-				b, _ := json.Marshal(ce)
-				return b
-			}(),
+			name:            "PubSub_Structured_Mode",
+			contentType:     "application/cloudevents+json",
+			body:            structuredPubSubBody,
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "PubSub_Binary_Mode",
+			contentType:     "application/json",
+			headers:         binaryPubSubHeaders,
+			body:            []byte(pubsubPayload),
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "StructuredPubSub_WithCharsetParameter",
+			contentType:     "application/cloudevents+json; charset=utf-8",
+			body:            structuredPubSubBody,
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "StructuredPubSub_MixedCaseAndCharset",
+			contentType:     "Application/CloudEvents+JSON; charset=UTF-8",
+			body:            structuredPubSubBody,
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:        "StructuredStorage_WithCharsetParameter",
+			contentType: "application/cloudevents+json; charset=utf-8",
+			body:        structuredStorageBody,
+			wantUserID:  storageSource,
 			expectedPayload: map[string]any{
-				"data": "test message 3",
-				"attributes": map[string]any{
-					"attr1": "attr1-value",
-				},
+				"id":          "evt-storage-1",
+				"source":      storageSource,
+				"type":        "google.cloud.storage.object.v1.finalized",
+				"specversion": "1.0",
+				"data":        storageData,
 			},
 		},
 		{
-			name:        "PubSub_Binary_Mode",
-			contentType: "application/json",
-			headers: map[string]string{
-				"ce-id":          "1234-5678",
-				"ce-type":        "google.cloud.pubsub.topic.v1.messagePublished",
-				"ce-source":      "//pubsub.googleapis.com/projects/test-project/topics/test-topic",
-				"ce-specversion": "1.0",
-			},
-			body: []byte(pubsubPayload),
-			expectedPayload: map[string]any{
-				"data": "test message 3",
-				"attributes": map[string]any{
-					"attr1": "attr1-value",
-				},
-			},
+			name:            "BinaryMode_WithCharsetParameter",
+			contentType:     "application/json; charset=utf-8",
+			headers:         binaryPubSubHeaders,
+			body:            []byte(pubsubPayload),
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "BinaryMode_EmptyContentType",
+			contentType:     "",
+			headers:         binaryPubSubHeaders,
+			body:            []byte(pubsubPayload),
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "BinaryMode_MalformedMediaTypeParameter",
+			contentType:     "application/cloudevents+json; charset",
+			headers:         binaryPubSubHeaders,
+			body:            []byte(pubsubPayload),
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
+		},
+		{
+			name:            "BinaryMode_PrefixSimilarMediaType",
+			contentType:     "application/cloudevents+json-custom",
+			headers:         binaryPubSubHeaders,
+			body:            []byte(pubsubPayload),
+			wantUserID:      pubsubSource,
+			expectedPayload: wantPubSubPayload,
 		},
 	}
 
@@ -153,11 +231,13 @@ func TestEventarcTriggerHandler(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mockAgentRunCount := 0
 			var receivedContent string
+			var gotUserID string
 			testAgent, err := agent.New(agent.Config{
 				Name: "test-agent",
 				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 					return func(yield func(*session.Event, error) bool) {
 						mockAgentRunCount++
+						gotUserID = ctx.Session().UserID()
 						userContent := ctx.UserContent()
 						if userContent != nil && len(userContent.Parts) > 0 {
 							receivedContent = userContent.Parts[0].Text
@@ -172,13 +252,22 @@ func TestEventarcTriggerHandler(t *testing.T) {
 
 			sessionService := &fakes.FakeSessionService{Sessions: make(map[fakes.SessionKey]fakes.TestSession)}
 			agentLoader := agent.NewSingleLoader(testAgent)
-			controller := triggers.NewEventarcController(sessionService, agentLoader, nil, nil, runner.PluginConfig{}, defaultTriggerConfig)
+			controller, err := triggers.NewEventarcControllerWithConfig(triggers.ControllerConfig{
+				SessionService: sessionService,
+				AgentLoader:    agentLoader,
+				TriggerConfig:  defaultTriggerConfig,
+			})
+			if err != nil {
+				t.Fatalf("NewEventarcControllerWithConfig failed: %v", err)
+			}
 
 			req, err := http.NewRequest(http.MethodPost, "/apps/test-agent/triggers/eventarc", bytes.NewBuffer(tc.body))
 			if err != nil {
 				t.Fatalf("new request: %v", err)
 			}
-			req.Header.Set("Content-Type", tc.contentType)
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
@@ -193,6 +282,10 @@ func TestEventarcTriggerHandler(t *testing.T) {
 
 			if mockAgentRunCount != 1 {
 				t.Errorf("expected 1 run attempt, got %d", mockAgentRunCount)
+			}
+
+			if tc.wantUserID != "" && gotUserID != tc.wantUserID {
+				t.Errorf("userID = %q, want %q", gotUserID, tc.wantUserID)
 			}
 
 			if tc.expectedPayload != nil {
