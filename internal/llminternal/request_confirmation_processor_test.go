@@ -318,6 +318,76 @@ func TestRequestConfirmationRequestProcessor(t *testing.T) {
 			}(),
 			wantErr: true,
 		},
+		// A run with a state delta and no message records the delta on a user
+		// event with no content. It answers nothing, so the confirmation
+		// before it is still the user's latest answer.
+		{
+			name: "SuccessPastUserEventWithoutContent",
+			events: append(createConfirmationEvents(true), &session.Event{
+				Author:  "user",
+				Actions: session.EventActions{StateDelta: map[string]any{"test_state": "must_change"}},
+			}),
+			wantEvents: []*session.Event{
+				{
+					Author: "testAgent",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Parts: []*genai.Part{
+								{
+									FunctionResponse: &genai.FunctionResponse{
+										Name:     mockToolName,
+										ID:       mockFunctionCallID,
+										Response: map[string]any{"result": "Mock tool result with test"},
+									},
+								},
+							},
+							Role: "user",
+						},
+					},
+				},
+			},
+		},
+		// A REST run with only a state delta records it on a user event whose
+		// content has no parts, which answers nothing either.
+		{
+			name: "SuccessPastUserEventWithoutParts",
+			events: append(createConfirmationEvents(true), &session.Event{
+				Author:      "user",
+				LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleUser}},
+				Actions:     session.EventActions{StateDelta: map[string]any{"test_state": "must_change"}},
+			}),
+			wantEvents: []*session.Event{
+				{
+					Author: "testAgent",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Parts: []*genai.Part{
+								{
+									FunctionResponse: &genai.FunctionResponse{
+										Name:     mockToolName,
+										ID:       mockFunctionCallID,
+										Response: map[string]any{"result": "Mock tool result with test"},
+									},
+								},
+							},
+							Role: "user",
+						},
+					},
+				},
+			},
+		},
+		// A user message after the confirmation is the latest answer, and it
+		// answers no confirmation.
+		{
+			name: "UserMessageAfterConfirmation",
+			events: append(createConfirmationEvents(true), &session.Event{
+				Author: "user",
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromText("never mind", genai.RoleUser),
+				},
+			}),
+			wantEvents: nil,
+		},
 		{
 			name:   "ToolNotConfirmed",
 			events: createConfirmationEvents(false),

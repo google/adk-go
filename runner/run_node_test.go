@@ -23,12 +23,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
@@ -36,6 +39,7 @@ import (
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/adk/v2/workflow"
 )
 
@@ -650,6 +654,423 @@ func TestRunner_Node_StateDeltaAppliedBeforeNodeRuns(t *testing.T) {
 	}
 	if v != "must_change" {
 		t.Errorf("session state[test_state] = %v, want %q", v, "must_change")
+	}
+}
+
+// TestRunner_StateDeltaWithoutMessage checks that a state delta passed to a
+// run with no new message is recorded on a user event with no content, and is
+// visible to that run, on both the node path (LlmAgent root) and the agent
+// path (workflow agent root), rather than dropped with the absent message. A
+// run with neither appends no user event.
+func TestRunner_StateDeltaWithoutMessage(t *testing.T) {
+	// Each root stores the test_state value it reads while it runs in *seen,
+	// and answers without calling a model.
+	newLlmRoot := func(t *testing.T, seen *any) agent.Agent {
+		a, err := llmagent.New(llmagent.Config{
+			Name:  "llm_root",
+			Model: &scriptedModel{responses: []*genai.Content{genai.NewContentFromText("unused", "model")}},
+			BeforeAgentCallbacks: []agent.BeforeAgentCallback{
+				func(ctx agent.Context) (*genai.Content, error) {
+					if v, err := ctx.State().Get("test_state"); err == nil {
+						*seen = v
+					}
+					return genai.NewContentFromText("done", genai.RoleModel), nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("llmagent.New() error = %v", err)
+		}
+		return a
+	}
+	newWorkflowRoot := func(t *testing.T, seen *any) agent.Agent {
+		node := workflow.NewFunctionNode("noop", func(ctx agent.Context, _ any) (string, error) {
+			if v, err := ctx.State().Get("test_state"); err == nil {
+				*seen = v
+			}
+			return "done", nil
+		}, workflow.NodeConfig{})
+		a, err := workflowagent.New(workflowagent.Config{Name: "wf_root", Edges: workflow.Chain(workflow.Start, node)})
+		if err != nil {
+			t.Fatalf("workflowagent.New() error = %v", err)
+		}
+		return a
+	}
+
+	tests := []struct {
+		name  string
+		root  func(t *testing.T, seen *any) agent.Agent
+		delta map[string]any
+		// wantUserEvent is whether the run appends a user event.
+		wantUserEvent bool
+		// WithYieldUserMessage is honored by the node path only, so the
+		// yielded events are checked there alone.
+		nodePath bool
+		// activeScope, when set, is the isolation scope of a task left open
+		// in the session before the run.
+		activeScope string
+	}{
+		{name: "llm agent root", root: newLlmRoot, delta: map[string]any{"test_state": "must_change"}, wantUserEvent: true, nodePath: true},
+		{name: "workflow agent root", root: newWorkflowRoot, delta: map[string]any{"test_state": "must_change"}, wantUserEvent: true},
+		{name: "llm agent root, open task", root: newLlmRoot, delta: map[string]any{"test_state": "must_change"}, wantUserEvent: true, nodePath: true, activeScope: "task-1"},
+		{name: "llm agent root, no delta", root: newLlmRoot, nodePath: true},
+		{name: "workflow agent root, no delta", root: newWorkflowRoot},
+		{name: "llm agent root, empty delta", root: newLlmRoot, delta: map[string]any{}, nodePath: true},
+		{name: "workflow agent root, empty delta", root: newWorkflowRoot, delta: map[string]any{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := session.InMemoryService()
+			newNodeTestSession(t, ctx, svc)
+
+			if tt.activeScope != "" {
+				// An event in a task's isolation scope, with no finish_task
+				// result after it, leaves that task open. A user event joins
+				// the open task's scope.
+				stored, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+				if err != nil {
+					t.Fatalf("Get() error = %v", err)
+				}
+				open := session.NewEvent(ctx, "earlier-invocation")
+				open.Author = "llm_root"
+				open.IsolationScope = tt.activeScope
+				open.Content = genai.NewContentFromText("working on it", genai.RoleModel)
+				if err := svc.AppendEvent(ctx, stored.Session, open); err != nil {
+					t.Fatalf("AppendEvent() error = %v", err)
+				}
+			}
+
+			// The work on the message is skipped when there is none: the
+			// on-user-message callback does not run, and saving input blobs
+			// has no parts to read.
+			userMessageCalls := 0
+			p, err := plugin.New(plugin.Config{
+				Name: "counts_user_messages",
+				OnUserMessageCallback: func(agent.InvocationContext, *genai.Content) (*genai.Content, error) {
+					userMessageCalls++
+					return nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v", err)
+			}
+			var seen any
+			r, err := runner.New(runner.Config{
+				AppName:         nodeTestApp,
+				Agent:           tt.root(t, &seen),
+				SessionService:  svc,
+				ArtifactService: artifact.InMemoryService(),
+				PluginConfig:    runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			opts := []runner.RunOption{runner.WithYieldUserMessage()}
+			if tt.delta != nil {
+				opts = append(opts, runner.WithStateDelta(tt.delta))
+			}
+			var yieldedUserIDs []string
+			invocationID := ""
+			for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, nil,
+				agent.RunConfig{SaveInputBlobsAsArtifacts: true}, opts...) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if ev == nil {
+					continue
+				}
+				if ev.Author == "user" {
+					yieldedUserIDs = append(yieldedUserIDs, ev.ID)
+				} else {
+					invocationID = ev.InvocationID
+				}
+			}
+			if invocationID == "" {
+				t.Fatal("Run() yielded no agent event")
+			}
+
+			got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			var userEvents []*session.Event
+			for ev := range got.Session.Events().All() {
+				if ev.Author == "user" {
+					userEvents = append(userEvents, ev)
+				}
+			}
+			if userMessageCalls != 0 {
+				t.Errorf("on-user-message callback ran %d times, want 0 for a run with no message", userMessageCalls)
+			}
+
+			if !tt.wantUserEvent {
+				if len(userEvents) != 0 || len(yieldedUserIDs) != 0 {
+					t.Errorf("got %d user events in the session and %d yielded, want none", len(userEvents), len(yieldedUserIDs))
+				}
+				if seen != nil {
+					t.Errorf("the run read test_state = %v, want it unset", seen)
+				}
+				return
+			}
+
+			if seen != "must_change" {
+				t.Errorf("the run read test_state = %v, want %q", seen, "must_change")
+			}
+			if v, err := got.Session.State().Get("test_state"); err != nil || v != "must_change" {
+				t.Errorf("session state[test_state] = %v (error %v), want %q", v, err, "must_change")
+			}
+			if len(userEvents) != 1 {
+				t.Fatalf("got %d user events in the session, want 1", len(userEvents))
+			}
+			// The event has no content and belongs to the run's invocation.
+			userEvent := userEvents[0]
+			want := &session.Event{
+				InvocationID:   invocationID,
+				IsolationScope: tt.activeScope,
+				Author:         "user",
+				Actions:        session.EventActions{StateDelta: map[string]any{"test_state": "must_change"}},
+			}
+			if diff := cmp.Diff(want, userEvent, cmpopts.IgnoreFields(session.Event{}, "ID", "Timestamp"), cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("user event mismatch (-want +got):\n%s", diff)
+			}
+			if tt.nodePath && !slices.Equal(yieldedUserIDs, []string{userEvent.ID}) {
+				t.Errorf("yielded user event IDs = %v, want only the stored one, %q", yieldedUserIDs, userEvent.ID)
+			}
+		})
+	}
+}
+
+// TestRunner_StateDeltaWithoutMessage_ModelRequest checks what the model is
+// sent around a run that has a state delta and no message: the instruction
+// reads the delta in that run and after it, and the content-less user event
+// that records the delta neither enters the prompt nor starts the turn.
+func TestRunner_StateDeltaWithoutMessage_ModelRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		include llmagent.IncludeContents
+		// wantThird is the text of the third request's contents.
+		wantThird []string
+	}{
+		{name: "include contents default", include: llmagent.IncludeContentsDefault, wantThird: []string{"hi", "reply 1", "reply 2", "again"}},
+		{name: "include contents none", include: llmagent.IncludeContentsNone, wantThird: []string{"again"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := session.InMemoryService()
+			newNodeTestSession(t, ctx, svc)
+
+			type request struct {
+				instruction string
+				contents    []string
+			}
+			var requests []request
+			replies := []string{"reply 1", "reply 2", "reply 3"}
+			// The callback records each request and answers in the model's place.
+			a, err := llmagent.New(llmagent.Config{
+				Name:            "llm_root",
+				Model:           &scriptedModel{responses: []*genai.Content{genai.NewContentFromText("unused", "model")}},
+				Instruction:     "state is {test_state?}",
+				IncludeContents: tt.include,
+				BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+					func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+						var got request
+						if req.Config != nil && req.Config.SystemInstruction != nil {
+							for _, part := range req.Config.SystemInstruction.Parts {
+								got.instruction += part.Text
+							}
+						}
+						for _, content := range req.Contents {
+							for _, part := range content.Parts {
+								got.contents = append(got.contents, part.Text)
+							}
+						}
+						requests = append(requests, got)
+						if len(requests) > len(replies) {
+							return nil, errors.New("more model calls than the test has replies for")
+						}
+						return &model.LLMResponse{Content: genai.NewContentFromText(replies[len(requests)-1], genai.RoleModel)}, nil
+					},
+				},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r := newNodeTestRunner(t, a, svc)
+			run := func(msg *genai.Content, opts ...runner.RunOption) {
+				t.Helper()
+				for _, err := range r.Run(ctx, nodeTestUser, nodeTestSession, msg, agent.RunConfig{}, opts...) {
+					if err != nil {
+						t.Fatalf("Run() error = %v", err)
+					}
+				}
+			}
+
+			run(userText("hi"))
+			run(nil, runner.WithStateDelta(map[string]any{"test_state": "must_change"}))
+			run(userText("again"))
+
+			if len(requests) != 3 {
+				t.Fatalf("got %d model requests, want 3", len(requests))
+			}
+			if strings.Contains(requests[0].instruction, "must_change") {
+				t.Errorf("first instruction = %q, want no state yet", requests[0].instruction)
+			}
+			for i, req := range requests[1:] {
+				if !strings.HasPrefix(req.instruction, "state is must_change") {
+					t.Errorf("instruction of request %d = %q, want it to start with %q", i+2, req.instruction, "state is must_change")
+				}
+			}
+			// The run with no message still starts at the earlier turn: the
+			// user event that records the delta is not a turn start. A
+			// placeholder user turn follows the two contents checked here.
+			if second := requests[1].contents; len(second) < 2 || !slices.Equal(second[:2], []string{"hi", "reply 1"}) {
+				t.Errorf("second request contents = %q, want them to start with [hi, reply 1]", second)
+			}
+			if !slices.Equal(requests[2].contents, tt.wantThird) {
+				t.Errorf("third request contents = %q, want %q", requests[2].contents, tt.wantThird)
+			}
+		})
+	}
+}
+
+// TestRunner_StateDeltaWithoutMessage_ResumesConfirmation checks a run with a
+// state delta and no message after a tool confirmation. The user event with
+// no parts that records the delta answers nothing, so the run resumes a
+// confirmed tool as the same run without a delta does, and a tool whose
+// confirmed call already ran does not run again. The same holds for the
+// shapes REST produces: a run with an empty message and a delta, and a
+// session state update before a run. A user message still ends the search
+// for an answer.
+func TestRunner_StateDeltaWithoutMessage_ResumesConfirmation(t *testing.T) {
+	tests := []struct {
+		name string
+		// confirmByRun is whether the confirmation is a run's message rather
+		// than appended to the session directly.
+		confirmByRun bool
+		// stateUpdate, when set, is appended after the confirmation as a
+		// session state update: a user event with only a state delta.
+		stateUpdate map[string]any
+		// msg and delta are those of the run after the confirmation.
+		msg          *genai.Content
+		delta        map[string]any
+		wantToolRuns int
+	}{
+		{name: "appended confirmation, then a delta", delta: map[string]any{"test_state": "must_change"}, wantToolRuns: 1},
+		{name: "appended confirmation, then no delta", wantToolRuns: 1},
+		{name: "confirmation run, then a delta", confirmByRun: true, delta: map[string]any{"test_state": "must_change"}, wantToolRuns: 1},
+		{name: "appended confirmation, then an empty message and a delta", msg: &genai.Content{}, delta: map[string]any{"test_state": "must_change"}, wantToolRuns: 1},
+		{name: "appended confirmation, then a state update", stateUpdate: map[string]any{"test_state": "must_change"}, wantToolRuns: 1},
+		{name: "appended confirmation, then a message", msg: userText("never mind"), wantToolRuns: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := session.InMemoryService()
+			newNodeTestSession(t, ctx, svc)
+
+			toolRuns := 0
+			type args struct {
+				N int `json:"n"`
+			}
+			danger, err := functiontool.New(functiontool.Config{Name: "danger", Description: "needs confirmation", RequireConfirmation: true},
+				func(agent.Context, args) (map[string]any, error) {
+					toolRuns++
+					return map[string]any{"ok": true}, nil
+				})
+			if err != nil {
+				t.Fatalf("functiontool.New() error = %v", err)
+			}
+			a, err := llmagent.New(llmagent.Config{
+				Name: "llm_root",
+				Model: &scriptedModel{responses: []*genai.Content{
+					{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "danger", Args: map[string]any{"n": 1}}}}},
+					genai.NewContentFromText("done", genai.RoleModel),
+				}},
+				Tools: []tool.Tool{danger},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r := newNodeTestRunner(t, a, svc)
+			run := func(msg *genai.Content, opts ...runner.RunOption) []*session.Event {
+				t.Helper()
+				var events []*session.Event
+				for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, msg, agent.RunConfig{}, opts...) {
+					if err != nil {
+						t.Fatalf("Run() error = %v", err)
+					}
+					events = append(events, ev)
+				}
+				return events
+			}
+
+			confirmID, invocationID := "", ""
+			for _, ev := range run(userText("do it")) {
+				if ev == nil || ev.Content == nil {
+					continue
+				}
+				for _, part := range ev.Content.Parts {
+					if part.FunctionCall != nil && part.FunctionCall.Name == toolconfirmation.FunctionCallName {
+						confirmID, invocationID = part.FunctionCall.ID, ev.InvocationID
+					}
+				}
+			}
+			if confirmID == "" {
+				t.Fatal("the first run asked for no confirmation")
+			}
+			if toolRuns != 0 {
+				t.Fatalf("the tool ran %d times before the confirmation, want 0", toolRuns)
+			}
+
+			confirmation := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+				ID: confirmID, Name: toolconfirmation.FunctionCallName, Response: map[string]any{"confirmed": true},
+			}}}}
+			if tt.confirmByRun {
+				run(confirmation)
+			} else {
+				stored, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+				if err != nil {
+					t.Fatalf("Get() error = %v", err)
+				}
+				answer := session.NewEvent(ctx, invocationID)
+				answer.Author = "user"
+				answer.Content = confirmation
+				if err := svc.AppendEvent(ctx, stored.Session, answer); err != nil {
+					t.Fatalf("AppendEvent() error = %v", err)
+				}
+				if tt.stateUpdate != nil {
+					update := session.NewEvent(ctx, "state-update")
+					update.Author = "user"
+					update.Actions.StateDelta = tt.stateUpdate
+					if err := svc.AppendEvent(ctx, stored.Session, update); err != nil {
+						t.Fatalf("AppendEvent() error = %v", err)
+					}
+				}
+			}
+
+			var opts []runner.RunOption
+			if tt.delta != nil {
+				opts = append(opts, runner.WithStateDelta(tt.delta))
+			}
+			run(tt.msg, opts...)
+
+			if toolRuns != tt.wantToolRuns {
+				t.Errorf("the tool ran %d times, want %d", toolRuns, tt.wantToolRuns)
+			}
+			if tt.delta == nil && tt.stateUpdate == nil {
+				return
+			}
+			got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if v, err := got.Session.State().Get("test_state"); err != nil || v != "must_change" {
+				t.Errorf("session state[test_state] = %v (error %v), want %q", v, err, "must_change")
+			}
+		})
 	}
 }
 
