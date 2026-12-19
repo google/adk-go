@@ -17,6 +17,7 @@ package plugininternal
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -206,7 +208,14 @@ func (pm *PluginManager) RunOnAgentErrorCallback(cctx agent.Context, a agent.Age
 			// original error; adk-python isolates each plugin the same way.
 			defer func() {
 				if r := recover(); r != nil {
-					trace.SpanFromContext(cctx).RecordError(fmt.Errorf("plugin %q OnAgentErrorCallback panicked: %v", plugin.Name(), r))
+					// The panic value is a third party's, so it may hold a request
+					// body or a prompt. Only the redacted message goes on the span
+					// whatever the content-capture setting is; the value and the
+					// stack go through RecordPanic, which honours it.
+					redacted := fmt.Errorf("plugin %q OnAgentErrorCallback panicked", plugin.Name())
+					span := trace.SpanFromContext(cctx)
+					span.RecordError(redacted)
+					telemetry.RecordPanic(span, fmt.Errorf("%w: %v\nstack: %s", redacted, r, debug.Stack()))
 				}
 			}()
 			callback(cctx, a, err)
