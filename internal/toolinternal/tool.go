@@ -71,6 +71,10 @@ type PanicError struct {
 	msg string
 	// redacted is msg without the panic value and the stack.
 	redacted string
+	// toolPanic is whether the panic came from a tool's handler or from a
+	// callback that ran for a call of the tool, which is when the error
+	// matches tool.ErrPanicked.
+	toolPanic bool
 }
 
 // NewPanicError returns the error for the value a tool named toolName panicked
@@ -89,17 +93,24 @@ func NewCallbackPanicError(callback, toolName string, value any, stack []byte) *
 }
 
 func newPanicError(redacted string, value any, stack []byte) *PanicError {
-	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted}
+	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted, toolPanic: true}
 }
 
 func (e *PanicError) Error() string { return e.msg }
+
+// Is reports whether target is tool.ErrPanicked and the panic came from a
+// tool's handler or from a callback that ran for a call of the tool, so that
+// errors.Is(err, tool.ErrPanicked) recognizes it however deeply err is wrapped.
+func (e *PanicError) Is(target error) bool {
+	return e.toolPanic && target == tool.ErrPanicked
+}
 
 // Redacted returns the error for the same panic with a message that carries
 // neither the panic value nor the stack, for an error that leaves the process,
 // such as a workflow run error. It is still a *PanicError, so ModelErrorText
 // still recognizes the panic.
 func (e *PanicError) Redacted() *PanicError {
-	return &PanicError{msg: e.redacted, redacted: e.redacted}
+	return &PanicError{msg: e.redacted, redacted: e.redacted, toolPanic: e.toolPanic}
 }
 
 // ModelErrorText is the text a failed call of the tool named toolName may show
