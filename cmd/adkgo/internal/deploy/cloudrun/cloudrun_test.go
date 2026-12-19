@@ -49,6 +49,7 @@ func resetFlags(t *testing.T, entryPointPath, a2aAgentCardURL string) {
 		}
 		f.Changed = false
 	}
+	cloudrunCmd.PersistentFlags().Lookup("service_account").Changed = false
 	flags.source.entryPointPath = entryPointPath
 	flags.build.tempDir = t.TempDir()
 	flags.cloudRun.a2aAgentCardURL = a2aAgentCardURL
@@ -236,6 +237,12 @@ func TestComputeFlags_RejectionLeavesNoTempDir(t *testing.T) {
 		"oidc value that is a flag": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
 			setValidTriggerOIDCPairs(f)
 			f.cloudRun.pubsubTrigger.oidcAudience = "--eventarc_oidc_audience"
+		}},
+		"service account that is a flag": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
+			f.gcloud.serviceAccount = "--region"
+		}},
+		"service account passed empty": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
+			f.gcloud.serviceAccountPassed = true
 		}},
 		"oidc flag passed empty": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
 			f.cloudRun.eventarc = true
@@ -908,17 +915,26 @@ func TestComputeFlags_RejectsTriggerOIDCValueStartingWithADash(t *testing.T) {
 	}
 }
 
-// gcloudDeployArgs omits --service-account unless one was asked for, so a
-// deploy that does not use the flag runs as the project's default compute
-// service account, as before.
+// gcloudDeployArgs omits --service-account unless one was asked for, so gcloud
+// keeps its own behaviour: a new service runs as the project's default compute
+// service account, and an existing service keeps the account it already has.
 func TestGcloudDeployArgs_OmitsServiceAccountByDefault(t *testing.T) {
 	resetFlags(t, "main.go", "http://127.0.0.1:8081")
 	flags.cloudRun.serviceName = "my-agent"
+	flags.gcloud.region = "us-central1"
+	flags.gcloud.projectName = "my-project"
 
-	for _, arg := range flags.gcloudDeployArgs() {
-		if strings.HasPrefix(arg, "--service-account") {
-			t.Errorf("gcloudDeployArgs() = %q, want no --service-account without the flag", flags.gcloudDeployArgs())
-		}
+	want := []string{
+		"run", "deploy", "my-agent",
+		"--source", ".",
+		"--set-secrets=GOOGLE_API_KEY=GOOGLE_API_KEY:latest",
+		"--region", "us-central1",
+		"--project", "my-project",
+		"--ingress", "all",
+		"--no-allow-unauthenticated",
+	}
+	if got := flags.gcloudDeployArgs(); !slices.Equal(got, want) {
+		t.Errorf("gcloudDeployArgs() = %q, want %q", got, want)
 	}
 }
 
@@ -968,4 +984,26 @@ func TestCloudRunCommandBindsServiceAccountFlag(t *testing.T) {
 		t.Errorf("serviceAccount = %q, want %q", got, want)
 	}
 	cloudrunCmd.PersistentFlags().Lookup("service_account").Changed = false
+}
+
+// A --service_account passed empty or blank, such as "$RUNTIME_SA" with the
+// variable unset, fails before deploying instead of using the default identity.
+func TestComputeFlags_RejectsEmptyServiceAccount(t *testing.T) {
+	for _, args := range [][]string{
+		{"--service_account="},
+		{"--service_account", ""},
+		{"--service_account", "   "},
+	} {
+		resetFlags(t, "main.go", "http://127.0.0.1:8081")
+		if err := cloudrunCmd.ParseFlags(args); err != nil {
+			t.Fatalf("ParseFlags(%q) = %v", args, err)
+		}
+		if err := cloudrunCmd.PreRunE(cloudrunCmd, nil); err != nil {
+			t.Fatalf("PreRunE() = %v", err)
+		}
+		err := flags.computeFlags()
+		if err == nil || !strings.Contains(err.Error(), "--service_account is empty") {
+			t.Errorf("computeFlags() after %q = %v, want the empty --service_account error", args, err)
+		}
+	}
 }

@@ -35,6 +35,9 @@ type gCloudFlags struct {
 	region         string
 	projectName    string
 	serviceAccount string
+	// serviceAccountPassed is set by PreRunE when --service_account was given,
+	// so an explicitly empty value can be rejected instead of dropped.
+	serviceAccountPassed bool
 }
 
 type triggerConfigFlags struct {
@@ -106,12 +109,17 @@ func validateServiceName(name string) error {
 	return nil
 }
 
-// validateServiceAccount rejects a --service_account value that gcloud would
-// consume as a flag. The value is passed as --service-account=<email>, which
-// already keeps it out of the flag position; rejecting a leading '-' also
-// catches the common typo of omitting the email and leaving a flag in its
-// place. gcloud validates the email itself.
-func validateServiceAccount(account string) error {
+// validateServiceAccount rejects a --service_account value that is a flag or
+// empty. A value with a leading '-' is what adkgo's own flag parser leaves when
+// --service_account is followed by another flag instead of an email; gcloud
+// itself gets the value as one --service-account=<email> argument, so it never
+// parses it as a flag. An empty or blank value given explicitly (a deploy script
+// whose variable is unset) is rejected rather than silently deploying under the
+// default identity. gcloud validates the email itself.
+func validateServiceAccount(account string, passed bool) error {
+	if (passed || account != "") && strings.TrimSpace(account) == "" {
+		return fmt.Errorf("--service_account is empty: give it a value or leave it out")
+	}
 	if strings.HasPrefix(strings.TrimSpace(account), "-") {
 		return fmt.Errorf("invalid --service_account %q: a service account email must not begin with '-'", account)
 	}
@@ -129,11 +137,13 @@ var cloudrunCmd = &cobra.Command{
 	The deployed service reads GOOGLE_API_KEY from the Secret Manager secret named
 	GOOGLE_API_KEY (latest version), so that secret must exist in the project and
 	the service account the revision runs as needs roles/secretmanager.secretAccessor.
-	By default the revision runs as the project's default compute service account;
-	use --service_account to run it as another one.
+	Without --service_account, a new service runs as the project's default compute
+	service account and an existing service keeps the account it already has;
+	use --service_account to set it.
 	`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		flags.notePassedOIDCFlags(cmd.Flags().Changed)
+		flags.gcloud.serviceAccountPassed = cmd.Flags().Changed("service_account")
 		return nil
 	},
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -147,7 +157,7 @@ func init() {
 
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.gcloud.region, "region", "r", "", "GCP Region")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.gcloud.projectName, "project_name", "p", "", "GCP Project Name")
-	cloudrunCmd.PersistentFlags().StringVar(&flags.gcloud.serviceAccount, "service_account", "", "Email of the service account the Cloud Run revision runs as. Defaults to the project's default compute service account")
+	cloudrunCmd.PersistentFlags().StringVar(&flags.gcloud.serviceAccount, "service_account", "", "Email of the service account the Cloud Run revision runs as. If omitted, a new service uses the project's default compute service account and an existing service keeps its current one")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.cloudRun.serviceName, "service_name", "s", "", "Cloud Run Service name")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.build.tempDir, "temp_dir", "t", "", "Temp dir for build, defaults to os.TempDir() if not specified")
 	cloudrunCmd.PersistentFlags().IntVar(&flags.proxy.port, "proxy_port", 8081, "Local proxy port")
@@ -189,7 +199,7 @@ func (f *deployCloudRunFlags) computeFlags() error {
 				return err
 			}
 
-			if err := validateServiceAccount(f.gcloud.serviceAccount); err != nil {
+			if err := validateServiceAccount(f.gcloud.serviceAccount, f.gcloud.serviceAccountPassed); err != nil {
 				return err
 			}
 
