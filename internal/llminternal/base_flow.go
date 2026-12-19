@@ -40,6 +40,7 @@ import (
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
+	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -1214,19 +1215,36 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
 		return response, nil
 	}
+	liveSess.expectPendingSent(callID)
 	go func() {
 		defer func() {
 			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
 			cancel()
 		}()
+		waited := false
 		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
 			select {
 			case <-cancelCtx.Done():
 				return
 			default:
 			}
+			// The model must receive the pending response before any follow-up.
+			if !waited {
+				waited = true
+				if !liveSess.waitPendingSent(cancelCtx, callID) {
+					return
+				}
+			}
 			if err != nil {
-				fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				errorContent := &genai.Content{
+					Role: "user",
+					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+						ID: callID, Name: streamTool.Name(),
+						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), callID, err)},
+					}}},
+				}
+				// A failed send means the session is already closing.
+				_ = liveSess.Send(agent.LiveRequest{Content: errorContent})
 				return
 			}
 			updatedContent := &genai.Content{
@@ -1371,6 +1389,20 @@ func (f *Flow) invokeOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool,
 	}
 	// If no callback returned a result/error, return the original result/error.
 	return nil, fErr
+}
+
+// streamingToolErrorMessage preserves schema validation and confirmation
+// messages; other live failures use the same generic response as adk-python.
+// Unlike Python, Go does not log raw failures because tools may return private data.
+func streamingToolErrorMessage(toolName, callID string, err error) string {
+	if before, ok := err.(*toolerror.BeforeHandler); ok && before.ToolName == toolName && before.CallID == callID {
+		return before.Error()
+	}
+	return streamingToolInternalError(toolName)
+}
+
+func streamingToolInternalError(toolName string) string {
+	return fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName)
 }
 
 func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Event, error) {

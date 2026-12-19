@@ -37,6 +37,18 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 )
 
+// handleTestLiveFunctionCalls acts as the live driver for direct tool-call
+// tests: after receiving the response, it acknowledges delivery to the model.
+// Wire-level ordering is exercised separately through RunLive.
+func handleTestLiveFunctionCalls(t *testing.T, flow *Flow, ctx agent.InvocationContext, tools map[string]tool.Tool, response *model.LLMResponse, sess *liveSessionImpl) (*session.Event, error) {
+	t.Helper()
+	event, err := flow.handleLiveFunctionCalls(ctx, tools, response, sess)
+	if err == nil && event != nil {
+		sess.markPendingSent(event.LLMResponse.Content)
+	}
+	return event, err
+}
+
 // newTestLiveSession creates a liveSessionImpl with a background drain on
 // inputCh and registers t.Cleanup to close the session and wait for the drain
 // goroutine to exit.
@@ -131,7 +143,7 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 			Tools: []tool.Tool{streamTool},
 		}
 
-		mergedEvent, err := flow.handleLiveFunctionCalls(invCtx, toolsDict, resp, liveSess)
+		mergedEvent, err := handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, resp, liveSess)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -285,8 +297,18 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 	t.Run("live", func(t *testing.T) {
 		liveSess := newLiveSessionImpl()
 		liveSess.activeTools = make(map[string][]activeTask)
-		if _, err := (&Flow{}).handleLiveFunctionCalls(newInvCtx(t), toolsDict, resp, liveSess); err != nil {
+		_, err := handleTestLiveFunctionCalls(t, &Flow{}, newInvCtx(t), toolsDict, resp, liveSess)
+		if err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case req := <-liveSess.inputCh:
+			got := req.Content.Parts[0].FunctionResponse.Response["error"]
+			if got != "Invoking `custom_stream()` failed with an internal error." {
+				t.Fatal("unexpected tool error; want the sanitized internal error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing live tool error")
 		}
 		// Wait for the goroutine that runs the tool to finish. An unrecovered
 		// panic in it ends the test process.
@@ -466,7 +488,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 
 	liveSess := newTestLiveSession(t, nil)
 
-	_, err = flow.handleLiveFunctionCalls(invCtx, toolsDict, respStart, liveSess)
+	_, err = handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, respStart, liveSess)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +515,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		},
 	}
 
-	mergedStopEvent, err := flow.handleLiveFunctionCalls(invCtx, toolsDict, respStop, liveSess)
+	mergedStopEvent, err := handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, respStop, liveSess)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +580,7 @@ func TestHandleFunctionCalls_NoArgsReachLiveStreamingToolAsEmptyMap(t *testing.T
 	}}
 
 	liveSess := newTestLiveSession(t, nil)
-	_, err := (&Flow{}).handleLiveFunctionCalls(invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
+	_, err := handleTestLiveFunctionCalls(t, &Flow{}, invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +627,7 @@ func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *
 	call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
 	resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
-	_, err := (&Flow{}).handleLiveFunctionCalls(invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
+	_, err := handleTestLiveFunctionCalls(t, &Flow{}, invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +671,7 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
 		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
-		if _, err := flow.handleLiveFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
+		if _, err := handleTestLiveFunctionCalls(t, flow, invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
 			t.Fatal(err)
 		}
 		// Read while the stream may still be running, as a plugin that
@@ -686,7 +708,7 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
 		liveSess := newTestLiveSession(t, nil)
-		if _, err := flow.handleLiveFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
+		if _, err := handleTestLiveFunctionCalls(t, flow, invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
 			t.Fatal(err)
 		}
 
@@ -816,7 +838,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 		var event *session.Event
 		var err error
 		if liveSess != nil {
-			event, err = flow.handleLiveFunctionCalls(invCtx, toolsDict, call, liveSess)
+			event, err = handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, call, liveSess)
 		} else {
 			event, err = flow.handleFunctionCalls(invCtx, toolsDict, call, nil)
 		}
@@ -1011,7 +1033,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 			InvocationID: "inv_1",
 			Agent:        &mockAgent{name: "agent_1"},
 		})
-		event, err := flow.handleLiveFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, sess)
+		event, err := handleTestLiveFunctionCalls(t, flow, invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, sess)
 		if err != nil {
 			t.Fatal(err)
 		}

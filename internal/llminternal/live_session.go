@@ -20,6 +20,8 @@ import (
 	"iter"
 	"sync"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
@@ -37,6 +39,7 @@ type liveSessionImpl struct {
 	audioMgr    *AudioCacheManager
 	mu          sync.Mutex
 	activeTools map[string][]activeTask
+	pendingSent map[string]chan struct{}
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -70,6 +73,57 @@ func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel 
 		callID: callID,
 		cancel: cancel,
 	})
+}
+
+// expectPendingSent records that callID's pending response has not yet been
+// sent to the model.
+func (s *liveSessionImpl) expectPendingSent(callID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingSent == nil {
+		s.pendingSent = make(map[string]chan struct{})
+	}
+	if _, ok := s.pendingSent[callID]; !ok {
+		s.pendingSent[callID] = make(chan struct{})
+	}
+}
+
+// markPendingSent releases follow-ups for every function response in content.
+func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
+	if content == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, part := range content.Parts {
+		if part.FunctionResponse == nil {
+			continue
+		}
+		if ch, ok := s.pendingSent[part.FunctionResponse.ID]; ok {
+			close(ch)
+			delete(s.pendingSent, part.FunctionResponse.ID)
+		}
+	}
+}
+
+// waitPendingSent blocks until callID's follow-ups may proceed after a successful
+// pending write or retirement of a disconnected sender. It returns false if ctx
+// ends or the session closes first.
+func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bool {
+	s.mu.Lock()
+	ch, ok := s.pendingSent[callID]
+	s.mu.Unlock()
+	if !ok {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-s.done:
+		return false
+	}
 }
 
 func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
