@@ -109,9 +109,12 @@ type RunConfig struct {
 	// model/openaimodel it also drops a Timeout that is not positive, which
 	// that connector refuses, so such an agent keeps its own timeout. A model
 	// that wraps one of these connectors gets the same treatment only if it
-	// implements model.RunHTTPOptionsFilter by forwarding to the connector.
+	// implements model.RunHTTPOptionsFilter by forwarding to the connector, or
+	// passes each request through the connector's filter before calling it,
+	// as exp/fallbackmodel does.
 	// HTTP options set on that agent's own GenerateContentConfig reach the
-	// connector whole, and it returns an error for a field it cannot send.
+	// connector whole, and it returns an error for a field it cannot send,
+	// unless the wrapping model filters each request, which drops the field.
 	HTTPOptions *genai.HTTPOptions
 
 	// Labels holds per-invocation key-value labels (for example, for billing
@@ -146,7 +149,10 @@ type RunConfig struct {
 	// so an invocation that sets Labels for its Gemini agents does not fail on
 	// that agent. A model that wraps one of these connectors gets the same
 	// treatment only if it implements model.RunLabelsFilter by forwarding to
-	// the connector. Labels other than "adk_agent_name" set on that agent's
-	// own GenerateContentConfig still make the connector return an error.
+	// the connector, or passes each request through the connector's filter
+	// before calling it, as exp/fallbackmodel does. Labels other than
+	// "adk_agent_name" set on that agent's own GenerateContentConfig still
+	// make the connector return an error, unless the wrapping model filters
+	// each request, which drops them.
 	Labels *map[string]string
 }
