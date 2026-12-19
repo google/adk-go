@@ -177,7 +177,7 @@ func parts(ps ...contentValue) []contentAttr {
 }
 
 func TestContentAttrsEqual(t *testing.T) {
-	text := textPart{partTypeText, "a"}
+	text := textPart{Type: partTypeText, Content: "a"}
 	shared := []contentAttr{{genAIInputMessages, messageList{{Role: roleUser, Parts: partList{text}}}}}
 	for _, tc := range []struct {
 		name string
@@ -192,17 +192,17 @@ func TestContentAttrsEqual(t *testing.T) {
 		{"message list and part list", []contentAttr{{genAIInputMessages, messageList{}}}, []contentAttr{{genAIInputMessages, partList{}}}, false},
 		{"nil and empty message list", []contentAttr{{genAIInputMessages, messageList(nil)}}, []contentAttr{{genAIInputMessages, messageList{}}}, false},
 		{"system instructions equal", []contentAttr{{genAISystemInstructions, partList{text}}}, []contentAttr{{genAISystemInstructions, partList{text}}}, true},
-		{"system instructions differ", []contentAttr{{genAISystemInstructions, partList{text}}}, []contentAttr{{genAISystemInstructions, partList{textPart{partTypeText, "b"}}}}, false},
+		{"system instructions differ", []contentAttr{{genAISystemInstructions, partList{text}}}, []contentAttr{{genAISystemInstructions, partList{textPart{Type: partTypeText, Content: "b"}}}}, false},
 		{"roles differ", msgs(chatMessage{Role: roleUser, Parts: partList{}}), msgs(chatMessage{Role: roleTool, Parts: partList{}}), false},
 		{"nil and empty parts", msgs(chatMessage{Role: roleUser}), msgs(chatMessage{Role: roleUser, Parts: partList{}}), false},
 		{"finish reasons equal at two addresses", msgs(chatMessage{FinishReason: new(finishStop)}), msgs(chatMessage{FinishReason: new(finishStop)}), true},
 		{"finish reason nil and set", msgs(chatMessage{}), msgs(chatMessage{FinishReason: new("")}), false},
 		{"finish reasons differ", msgs(chatMessage{FinishReason: new(finishStop)}), msgs(chatMessage{FinishReason: new(finishLength)}), false},
 		{"parts differ in number", parts(text), parts(text, text), false},
-		{"text equal", parts(text), parts(textPart{partTypeText, "a"}), true},
-		{"text differs", parts(text), parts(textPart{partTypeText, "b"}), false},
-		{"text and reasoning", parts(text), parts(textPart{partTypeReasoning, "a"}), false},
-		{"same fields, other part type", parts(textPart{"t", "c"}), parts(uriPart{Type: "t", URI: "c"}), false},
+		{"text equal", parts(text), parts(textPart{Type: partTypeText, Content: "a"}), true},
+		{"text differs", parts(text), parts(textPart{Type: partTypeText, Content: "b"}), false},
+		{"text and reasoning", parts(text), parts(textPart{Type: partTypeReasoning, Content: "a"}), false},
+		{"same fields, other part type", parts(textPart{Type: "t", Content: "c"}), parts(uriPart{Type: "t", URI: "c"}), false},
 		{"blob equal", parts(blobPart{Content: "AA=="}), parts(blobPart{Content: "AA=="}), true},
 		{"blob truncated differs", parts(blobPart{Content: "AA=="}), parts(blobPart{Content: "AA==", Truncated: true}), false},
 		{"uri differs", parts(uriPart{URI: "a"}), parts(uriPart{URI: "b"}), false},
@@ -218,8 +218,11 @@ func TestContentAttrsEqual(t *testing.T) {
 		{"tool response name differs", parts(toolResponsePart{Name: "f"}), parts(toolResponsePart{Name: "g"}), false},
 		{"tool response differs", parts(toolResponsePart{Response: rawJSON(`1`)}), parts(toolResponsePart{Response: rawJSON(`2`)}), false},
 		{"tool response nil and empty", parts(toolResponsePart{}), parts(toolResponsePart{Response: rawJSON{}}), false},
-		{"other type equal", parts(&textPart{"t", "c"}), parts(&textPart{"t", "c"}), true},
-		{"other type differs", parts(&textPart{"t", "c"}), parts(&textPart{"t", "d"}), false},
+		{"text truncated differs", parts(textPart{Type: partTypeText, Content: "a"}), parts(textPart{Type: partTypeText, Content: "a", Truncated: true}), false},
+		{"tool call truncated differs", parts(toolCallPart{Arguments: rawJSON(`"{"`)}), parts(toolCallPart{Arguments: rawJSON(`"{"`), Truncated: true}), false},
+		{"tool response truncated differs", parts(toolResponsePart{Response: rawJSON(`"{"`)}), parts(toolResponsePart{Response: rawJSON(`"{"`), Truncated: true}), false},
+		{"other type equal", parts(&textPart{Type: "t", Content: "c"}), parts(&textPart{Type: "t", Content: "c"}), true},
+		{"other type differs", parts(&textPart{Type: "t", Content: "c"}), parts(&textPart{Type: "t", Content: "d"}), false},
 	} {
 		for _, swap := range []bool{false, true} {
 			a, b := tc.a, tc.b
