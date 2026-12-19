@@ -637,6 +637,11 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		// Still waiting for the remaining interrupts.
 		ns.Status = NodeWaiting
 		ns.Interrupts = unresolved
+		// A direct caller can pass the reply to Resume without ever
+		// reconstructing the state again with the reply in history.
+		if reenter {
+			ns.Input, ns.TriggeredBy = w.predecessorInput(node, scan.trigger, nodeOutputs, workflowInput)
+		}
 		if len(resumed) > 0 {
 			ns.ResumedInputs = resumed
 		}
