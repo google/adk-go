@@ -19,10 +19,62 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
 )
+
+// Walk visits schema objects in a JSON-decoded schema or list of schemas.
+// It follows the same keywords as adk-python's lowercase_schema_types so that
+// defaults, examples, enums and constants are never visited as schemas.
+func Walk(node any, visit func(map[string]any)) {
+	switch v := node.(type) {
+	case map[string]any:
+		visit(v)
+		for key, child := range v {
+			switch key {
+			case "$defs", "definitions", "defs", "dependentSchemas", "patternProperties", "properties":
+				// These maps use application-defined names, even for keys like "type".
+				schemas, _ := child.(map[string]any)
+				for _, schema := range schemas {
+					Walk(schema, visit)
+				}
+			case "additionalItems", "additionalProperties", "additional_properties", "contains",
+				"else", "if", "items", "not", "propertyNames", "then", "unevaluatedItems", "unevaluatedProperties":
+				Walk(child, visit)
+			case "allOf", "all_of", "anyOf", "any_of", "oneOf", "one_of", "prefixItems":
+				if schemas, ok := child.([]any); ok {
+					Walk(schemas, visit)
+				}
+			}
+		}
+	case []any:
+		for _, schema := range v {
+			Walk(schema, visit)
+		}
+	}
+}
+
+// LowercaseTypes converts genai's uppercase type names to JSON Schema type names
+// in place, including each member of a type union.
+func LowercaseTypes(schema any) {
+	Walk(schema, func(node map[string]any) {
+		switch typ := node["type"].(type) {
+		case string:
+			node["type"] = strings.ToLower(typ)
+		case []any:
+			// A literal value may share the original slice with the type union.
+			names := slices.Clone(typ)
+			for i, item := range typ {
+				if name, ok := item.(string); ok {
+					names[i] = strings.ToLower(name)
+				}
+			}
+			node["type"] = names
+		}
+	})
+}
 
 // GeminiToJSONSchema converts a Gemini Schema into a JSON Schema map.
 func GeminiToJSONSchema(schema *genai.Schema) (map[string]any, error) {
