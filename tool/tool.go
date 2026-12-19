@@ -33,6 +33,15 @@ import (
 // ErrConfirmationRequired indicates that the tool requires confirmation.
 var ErrConfirmationRequired = errors.New("requires confirmation, please approve or reject")
 
+// ErrPanicked matches, with [errors.Is], an error that is a panic recovered
+// from a tool's handler, or from a callback that ran for a call of the tool
+// (BeforeTool, AfterTool or OnToolError). A panic in a callback that did not
+// run for a tool call, such as a run or model callback, does not match. The
+// error's text may carry the panic value and the goroutine stack, so plugins and
+// callbacks that build a response from it should not pass that text on to the
+// model or clients.
+var ErrPanicked = errors.New("tool panicked")
+
 // ErrConfirmationRejected indicated that the tool call confirmation rejected.
 var ErrConfirmationRejected = errors.New("call is rejected")
 

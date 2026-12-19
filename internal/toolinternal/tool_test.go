@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/workflowinternal"
+	"google.golang.org/adk/v2/tool"
 )
 
 // TestResponseDeferrer_Contract verifies that TaskAgentTool
@@ -170,6 +171,52 @@ func TestPanicErrorRedacted(t *testing.T) {
 			}
 			if _, panicked := toolinternal.ModelErrorText("testTool", fmt.Errorf("wrapped: %w", redacted)); !panicked {
 				t.Error("ModelErrorText() does not recognize a redacted panic")
+			}
+		})
+	}
+}
+
+func TestPanicErrorIsOtherTarget(t *testing.T) {
+	t.Parallel()
+
+	err := toolinternal.NewPanicError("testTool", "v", []byte("stack"))
+	if errors.Is(err, errors.New("other")) {
+		t.Errorf("errors.Is(%q, other error) = true, want false", err)
+	}
+	var nilErr *toolinternal.PanicError
+	if errors.Is(nilErr, tool.ErrPanicked) {
+		t.Error("errors.Is(nil *PanicError, tool.ErrPanicked) = true, want false")
+	}
+}
+
+func TestPanicErrorIsErrPanicked(t *testing.T) {
+	t.Parallel()
+
+	stack := []byte("goroutine 28 [running]:\n")
+	toolPanic := toolinternal.NewPanicError("testTool", "secret-user-data-123", stack)
+	callbackPanic := toolinternal.NewCallbackPanicError("BeforeTool", "testTool", "secret-user-data-123", stack)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "tool panic", err: toolPanic, want: true},
+		{name: "tool callback panic", err: callbackPanic, want: true},
+		{name: "redacted tool panic", err: toolPanic.Redacted(), want: true},
+		{name: "redacted tool callback panic", err: callbackPanic.Redacted(), want: true},
+		{name: "wrapped tool panic", err: fmt.Errorf("outer: %w", fmt.Errorf("inner: %w", toolPanic)), want: true},
+		{name: "joined with another error", err: errors.Join(errors.New("other"), callbackPanic), want: true},
+		// A PanicError not made by NewPanicError or NewCallbackPanicError, such
+		// as one for a run or model plugin callback, is not a tool panic.
+		{name: "panic outside a tool call", err: &toolinternal.PanicError{}, want: false},
+		{name: "redacted panic outside a tool call", err: (&toolinternal.PanicError{}).Redacted(), want: false},
+		{name: "ordinary tool error", err: errors.New("lookup failed"), want: false},
+		{name: "wrapped ordinary tool error", err: fmt.Errorf("tool %q: %w", "testTool", errors.New("lookup failed")), want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := errors.Is(tc.err, tool.ErrPanicked); got != tc.want {
+				t.Errorf("errors.Is(%q, tool.ErrPanicked) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
