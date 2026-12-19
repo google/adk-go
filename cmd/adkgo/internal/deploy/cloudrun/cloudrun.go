@@ -32,8 +32,9 @@ import (
 )
 
 type gCloudFlags struct {
-	region      string
-	projectName string
+	region         string
+	projectName    string
+	serviceAccount string
 }
 
 type triggerConfigFlags struct {
@@ -105,6 +106,18 @@ func validateServiceName(name string) error {
 	return nil
 }
 
+// validateServiceAccount rejects a --service_account value that gcloud would
+// consume as a flag. The value is passed as --service-account=<email>, which
+// already keeps it out of the flag position; rejecting a leading '-' also
+// catches the common typo of omitting the email and leaving a flag in its
+// place. gcloud validates the email itself.
+func validateServiceAccount(account string) error {
+	if strings.HasPrefix(strings.TrimSpace(account), "-") {
+		return fmt.Errorf("invalid --service_account %q: a service account email must not begin with '-'", account)
+	}
+	return nil
+}
+
 // cloudrunCmd represents the cloudrun command
 var cloudrunCmd = &cobra.Command{
 	Use:   "cloudrun",
@@ -112,6 +125,12 @@ var cloudrunCmd = &cobra.Command{
 	Long: `Deployment prepares a Dockerfile which is fed with locally compiled server executable containing Web UI static files.
 	Service on Cloudrun is created using this information. 
 	Local proxy adding authentication is started. 
+
+	The deployed service reads GOOGLE_API_KEY from the Secret Manager secret named
+	GOOGLE_API_KEY (latest version), so that secret must exist in the project and
+	the service account the revision runs as needs roles/secretmanager.secretAccessor.
+	By default the revision runs as the project's default compute service account;
+	use --service_account to run it as another one.
 	`,
 	PreRunE: func(cmd *cobra.Command, args []string) error {
 		flags.notePassedOIDCFlags(cmd.Flags().Changed)
@@ -128,6 +147,7 @@ func init() {
 
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.gcloud.region, "region", "r", "", "GCP Region")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.gcloud.projectName, "project_name", "p", "", "GCP Project Name")
+	cloudrunCmd.PersistentFlags().StringVar(&flags.gcloud.serviceAccount, "service_account", "", "Email of the service account the Cloud Run revision runs as. Defaults to the project's default compute service account")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.cloudRun.serviceName, "service_name", "s", "", "Cloud Run Service name")
 	cloudrunCmd.PersistentFlags().StringVarP(&flags.build.tempDir, "temp_dir", "t", "", "Temp dir for build, defaults to os.TempDir() if not specified")
 	cloudrunCmd.PersistentFlags().IntVar(&flags.proxy.port, "proxy_port", 8081, "Local proxy port")
@@ -166,6 +186,10 @@ func (f *deployCloudRunFlags) computeFlags() error {
 			}
 
 			if err := validateServiceName(f.cloudRun.serviceName); err != nil {
+				return err
+			}
+
+			if err := validateServiceAccount(f.gcloud.serviceAccount); err != nil {
 				return err
 			}
 
@@ -419,21 +443,29 @@ func writeOIDCFlags(b *strings.Builder, t triggerConfigFlags) {
 	}
 }
 
+// gcloudDeployArgs returns the arguments of the gcloud command that deploys the
+// source on CloudRun.
+func (f *deployCloudRunFlags) gcloudDeployArgs() []string {
+	params := []string{
+		"run", "deploy", f.cloudRun.serviceName,
+		"--source", ".",
+		"--set-secrets=GOOGLE_API_KEY=GOOGLE_API_KEY:latest",
+		"--region", f.gcloud.region,
+		"--project", f.gcloud.projectName,
+		"--ingress", "all",
+		"--no-allow-unauthenticated",
+	}
+	if account := strings.TrimSpace(f.gcloud.serviceAccount); account != "" {
+		params = append(params, "--service-account="+account)
+	}
+	return params
+}
+
 // gcloudDeployToCloudRun invokes gcloud to deploy source on CloudRun
 func (f *deployCloudRunFlags) gcloudDeployToCloudRun() error {
 	return util.LogStartStop("Deploying to Cloud Run",
 		func(p util.Printer) error {
-			params := []string{
-				"run", "deploy", f.cloudRun.serviceName,
-				"--source", ".",
-				"--set-secrets=GOOGLE_API_KEY=GOOGLE_API_KEY:latest",
-				"--region", f.gcloud.region,
-				"--project", f.gcloud.projectName,
-				"--ingress", "all",
-				"--no-allow-unauthenticated",
-			}
-
-			cmd := exec.Command("gcloud", params...)
+			cmd := exec.Command("gcloud", f.gcloudDeployArgs()...)
 
 			cmd.Dir = f.build.tempDir
 			return util.LogCommand(cmd, p)
