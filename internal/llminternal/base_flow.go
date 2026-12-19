@@ -26,6 +26,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -321,9 +322,9 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 			// Handle function calls.
 
-			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil)
-			if err != nil {
-				yield(nil, err)
+			ev, callErr := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil)
+			if callErr != nil && (ev == nil || !errors.Is(callErr, errSetModelResponseFailed)) {
+				yield(nil, callErr)
 				return
 			}
 			if ev == nil {
@@ -344,6 +345,15 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 				if !yield(toolConfirmationEvent, nil) {
 					return
 				}
+			}
+
+			// The validation error is already in the tool response. End this
+			// step without making it final, so the model can correct its call.
+			if callErr != nil {
+				if err := ctx.Err(); err != nil {
+					yield(nil, err)
+				}
+				return
 			}
 
 			// If the model response is structured, yield it as a final model response event.
@@ -872,6 +882,7 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 	}
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
+	var requiredOutputFailed atomic.Bool
 
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
@@ -893,16 +904,16 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 				}
 				span.End()
 			}()
-			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess)
+			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess, &requiredOutputFailed)
 			completed = true
 		}
 	}
 	platform.RunTasks(ctx, tasks)
 	mergedEvent, err = mergeParallelFunctionResponseEvents(fnResponseEvents)
-	if err != nil {
-		return mergedEvent, err
+	if err == nil && requiredOutputFailed.Load() {
+		err = errSetModelResponseFailed
 	}
-	return mergedEvent, nil
+	return mergedEvent, err
 }
 
 var errToolCallPanicked = errors.New("tool call panicked")
@@ -915,6 +926,7 @@ func (f *Flow) executeFunctionCall(
 	fnCall *genai.FunctionCall,
 	toolConfirmations map[string]*toolconfirmation.ToolConfirmation,
 	liveSess *liveSessionImpl,
+	requiredOutputFailed *atomic.Bool,
 ) *session.Event {
 	var confirmation *toolconfirmation.ToolConfirmation
 	if toolConfirmations != nil {
@@ -932,6 +944,7 @@ func (f *Flow) executeFunctionCall(
 	// telemetry sees its real type and can distinguish cancellation.
 	var toolRunErr error
 	var curTool tool.Tool
+	var successfulOutputTool bool
 	if fnCall.Name == "stop_streaming" {
 		funcToStop, _ := fnCall.Args["function_name"].(string)
 		var status string
@@ -977,6 +990,12 @@ func (f *Flow) executeFunctionCall(
 			}
 		} else {
 			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+			if outputTool, ok := funcTool.(*setModelResponseTool); ok && outputTool.requireValidOutput {
+				successfulOutputTool = toolRunErr == nil
+				if !successfulOutputTool {
+					requiredOutputFailed.Store(true)
+				}
+			}
 		}
 	}
 
@@ -1041,7 +1060,7 @@ func (f *Flow) executeFunctionCall(
 	}
 	toolErr := toolRunErr
 	resultErr := result["error"]
-	if toolErr == nil && resultErr != nil {
+	if toolErr == nil && resultErr != nil && !successfulOutputTool {
 		if err, ok := resultErr.(error); ok {
 			toolErr = err
 		} else if errStr, ok := resultErr.(string); ok {
@@ -1144,8 +1163,8 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-// callTool runs the tool and its callbacks, returning the function response
-// map and the underlying error if result["error"] was produced from one.
+// callTool returns the response seen by the model and the Go error, if any,
+// that remains after tool callbacks. A successful response may have an "error" key.
 func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {

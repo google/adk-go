@@ -60,8 +60,8 @@ func basicRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f
 			}
 		}
 
-		// Set OutputSchema directly if no tools are present or native combo support exists.
-		// Otherwise, OutputSchemaRequestProcessor will be used to provide a tool-based workaround.
+		// Set OutputSchema directly if the model supports it natively for this
+		// request. Otherwise, outputSchemaRequestProcessor provides a tool-based workaround.
 		//
 		// Task-mode agents skip OutputSchema configuration entirely:
 		// structured output for tasks is collected via the FinishTaskTool's

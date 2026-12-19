@@ -63,7 +63,7 @@ func convertFunctionDeclaration(fn *genai.FunctionDeclaration) (*openai.ChatComp
 		return nil, err
 	}
 	if paramsMap == nil && fn.ParametersJsonSchema != nil {
-		paramsMap, err = shared.NormalizeSchema(fn.ParametersJsonSchema)
+		paramsMap, err = shared.NormalizeToolSchema(fn.ParametersJsonSchema)
 		if err != nil {
 			return nil, err
 		}

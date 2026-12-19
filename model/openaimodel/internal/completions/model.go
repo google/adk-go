@@ -39,6 +39,7 @@ import (
 type Model struct {
 	client *openai.Client
 	name   string
+	caps   model.Capabilities
 }
 
 // Name returns the model name a request is sent with when it does not name
@@ -46,7 +47,7 @@ type Model struct {
 func (m *Model) Name() string { return m.name }
 
 func (m *Model) Capabilities() model.Capabilities {
-	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+	return m.caps
 }
 
 // RunHTTPOptions returns the fields of a run's HTTP options the Chat Completions
@@ -250,8 +251,8 @@ func attachMetadata(resp *model.LLMResponse, completion *openai.ChatCompletion) 
 }
 
 // New returns a Model talking to the Chat Completions API as modelName.
-func New(client *openai.Client, modelName string) *Model {
-	return &Model{client: client, name: modelName}
+func New(client *openai.Client, modelName string, caps model.Capabilities) *Model {
+	return &Model{client: client, name: modelName, caps: caps}
 }
 
 // OpenAIModel is a [Model] served by OpenAI's own endpoint.

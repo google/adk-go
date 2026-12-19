@@ -16,8 +16,10 @@ package llminternal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -34,7 +36,11 @@ const (
 		"required structured format. After using any other tools needed " +
 		"to complete the task, always call set_model_response with your " +
 		"final answer in the specified schema format."
+	instructionForOnlyResponseTool = "IMPORTANT: You must provide your final response by " +
+		"calling the set_model_response tool with the required structured format."
 )
+
+var errSetModelResponseFailed = errors.New("set_model_response failed to produce structured output")
 
 // outputSchemaRequestProcessor adds the set_model_response tool to handle
 // structured output in non-live runs. Live runs skip it because the Live API
@@ -56,16 +62,32 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		if schema == nil || !needOutputSchemaProcessor(state) {
 			return
 		}
+		mustUseTool := state.Model.Capabilities().NoNativeOutputSchema
+		if mustUseTool && !strings.EqualFold(string(schema.Type), string(genai.TypeObject)) {
+			yield(nil, fmt.Errorf("set_model_response requires an object output schema for model %q; got type %q", state.Model.Name(), schema.Type))
+			return
+		}
+
+		// toolProcessor has already resolved the configured tools into f.Tools;
+		// preprocess packs them into the request after the request processors run.
+		hasOtherTools := len(f.Tools) > 0 || len(req.Tools) > 0 ||
+			(req.Config != nil && len(req.Config.Tools) > 0)
 
 		// Add the set_model_response tool to handle structured output
-		setResponseTool := &setModelResponseTool{schema: schema}
+		setResponseTool := &setModelResponseTool{schema: schema, requireValidOutput: mustUseTool}
 		if err := toolutils.PackTool(req, setResponseTool); err != nil {
 			yield(nil, fmt.Errorf("failed to pack set_model_response tool: %w", err))
 			return
 		}
 
-		// Add instruction about using the set_model_response tool
-		utils.AppendInstructions(req, instructionForProcessor)
+		// Keep the existing combo-fallback prompt for models that can use
+		// a native schema on its own. The opt-in prompt for no resolved
+		// tools only requires the final call; later processors may add tools.
+		if !mustUseTool || hasOtherTools {
+			utils.AppendInstructions(req, instructionForProcessor)
+		} else {
+			utils.AppendInstructions(req, instructionForOnlyResponseTool)
+		}
 	}
 }
 
@@ -101,8 +123,8 @@ func retrieveStructuredModelResponse(ev *session.Event) (string, error) {
 	return "", nil
 }
 
-// NeedsOutputSchemaProcessor reports whether state requires the
-// set_model_response tool workaround to combine OutputSchema with tools.
+// NeedsOutputSchemaProcessor reports whether state requires set_model_response
+// instead of a native OutputSchema.
 func NeedsOutputSchemaProcessor(state *State) bool {
 	return state != nil && state.OutputSchema != nil && needOutputSchemaProcessor(state)
 }
@@ -117,13 +139,20 @@ func needOutputSchemaProcessor(state *State) bool {
 	if state.Mode == ModeTask {
 		return false
 	}
+	caps := state.Model.Capabilities()
+	// Unlike Python's combo-only capability, this opt-in also covers endpoints
+	// without native structured output when no other tools are configured.
+	if caps.NoNativeOutputSchema {
+		return true
+	}
 	hasTools := len(state.Tools) > 0 || len(state.Toolsets) > 0
-	return hasTools && !state.Model.Capabilities().AcceptsOutputSchemaAndTools
+	return hasTools && !caps.AcceptsOutputSchemaAndTools
 }
 
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
-	schema *genai.Schema
+	schema             *genai.Schema
+	requireValidOutput bool // Only for models that cannot accept a native output schema.
 }
 
 func (t *setModelResponseTool) Name() string {

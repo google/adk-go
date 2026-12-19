@@ -449,16 +449,34 @@ func TestNewModel_UsesTheConfiguredClient(t *testing.T) {
 }
 
 func TestNewModel_Capabilities(t *testing.T) {
-	for _, api := range []API{APIResponses, APIChatCompletions} {
-		t.Run(string(api), func(t *testing.T) {
-			llm, err := NewModel(t.Context(), "gpt-4o", &ClientConfig{APIKey: "test", API: api})
-			if err != nil {
-				t.Fatalf("NewModel() err = %v", err)
-			}
-			if !llm.Capabilities().AcceptsOutputSchemaAndTools {
-				t.Error("Capabilities().AcceptsOutputSchemaAndTools = false, want true")
-			}
-		})
+	tests := []struct {
+		name string
+		api  API
+	}{
+		{name: "default"},
+		{name: "responses", api: APIResponses},
+		{name: "chat_completions", api: APIChatCompletions},
+	}
+	for _, tt := range tests {
+		for _, useTool := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/use_tool=%t", tt.name, useTool), func(t *testing.T) {
+				llm, err := NewModel(t.Context(), "gpt-4o", &ClientConfig{
+					APIKey:              "test",
+					API:                 tt.api,
+					UseOutputSchemaTool: useTool,
+				})
+				if err != nil {
+					t.Fatalf("NewModel() err = %v", err)
+				}
+				want := model.Capabilities{
+					AcceptsOutputSchemaAndTools: !useTool,
+					NoNativeOutputSchema:        useTool,
+				}
+				if got := llm.Capabilities(); got != want {
+					t.Errorf("Capabilities() = %+v, want %+v", got, want)
+				}
+			})
+		}
 	}
 }
 
