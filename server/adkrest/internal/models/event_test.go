@@ -142,6 +142,158 @@ func TestCompactionIsReadOnlyOverREST(t *testing.T) {
 	}
 }
 
+// TestFromSessionEvent_EventMetadata pins that the model response metadata a
+// session event carries reaches a REST client, and that custom metadata keys
+// ADK reserves for itself never leave the server.
+func TestFromSessionEvent_EventMetadata(t *testing.T) {
+	t.Parallel()
+
+	const internalKey = "__adk_internal_fc_hmac"
+	storedCustom := map[string]any{
+		"openai_response_id":       "resp_1",
+		"empty_suffix":             "kept",
+		"user___adk_internal_note": "kept",
+		internalKey:                map[string]any{"call-1": "v1:stamp"},
+		"__adk_internal_":          "dropped",
+	}
+	ev := session.Event{
+		ID:     "evt-1",
+		Author: "agent",
+		LLMResponse: model.LLMResponse{
+			Content: genai.NewContentFromText("hi", genai.RoleModel),
+			CitationMetadata: &genai.CitationMetadata{
+				Citations: []*genai.Citation{{URI: "https://example.com"}},
+			},
+			CustomMetadata: storedCustom,
+			CacheMetadata: &model.CacheMetadata{
+				CacheName:     "cachedContents/1",
+				Fingerprint:   "abc",
+				ContentsCount: 2,
+			},
+		},
+	}
+
+	raw, err := json.Marshal(models.FromSessionEvent(ev))
+	if err != nil {
+		t.Fatalf("json.Marshal(FromSessionEvent()) failed: %v", err)
+	}
+	var wire map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		t.Fatalf("json.Unmarshal(event) failed: %v; body: %s", err, raw)
+	}
+	for _, key := range []string{"citationMetadata", "customMetadata", "cacheMetadata"} {
+		if _, ok := wire[key]; !ok {
+			t.Errorf("REST event JSON has no %q; body: %s", key, raw)
+		}
+	}
+	var gotCustom map[string]any
+	if err := json.Unmarshal(wire["customMetadata"], &gotCustom); err != nil {
+		t.Fatalf("json.Unmarshal(customMetadata) failed: %v; body: %s", err, raw)
+	}
+	wantCustom := map[string]any{
+		"openai_response_id":       "resp_1",
+		"empty_suffix":             "kept",
+		"user___adk_internal_note": "kept",
+	}
+	if diff := cmp.Diff(wantCustom, gotCustom); diff != "" {
+		t.Errorf("customMetadata mismatch (-want +got):\n%s", diff)
+	}
+	if _, ok := storedCustom[internalKey]; !ok {
+		t.Error("FromSessionEvent modified the stored custom metadata map")
+	}
+	if _, ok := storedCustom["__adk_internal_"]; !ok {
+		t.Error("FromSessionEvent modified the stored custom metadata map")
+	}
+	if !bytes.Contains(wire["citationMetadata"], []byte("https://example.com")) {
+		t.Errorf("citationMetadata = %s, want the stored citation", wire["citationMetadata"])
+	}
+	if !bytes.Contains(wire["cacheMetadata"], []byte("cachedContents/1")) {
+		t.Errorf("cacheMetadata = %s, want the stored cache", wire["cacheMetadata"])
+	}
+}
+
+// TestFromSessionEvent_OmitsEmptyCustomMetadata pins that events with no public
+// metadata omit all three metadata fields from REST JSON.
+func TestFromSessionEvent_OmitsEmptyCustomMetadata(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		ev   session.Event
+	}{
+		{
+			name: "zero event with nil custom metadata",
+			ev:   session.Event{},
+		},
+		{
+			name: "empty custom metadata map",
+			ev: session.Event{LLMResponse: model.LLMResponse{
+				CustomMetadata: map[string]any{},
+			}},
+		},
+		{
+			name: "only internal custom metadata",
+			ev: session.Event{LLMResponse: model.LLMResponse{CustomMetadata: map[string]any{
+				"__adk_internal_fc_hmac": "stamp",
+				"__adk_internal_":        "dropped",
+			}}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			rest := models.FromSessionEvent(tt.ev)
+			if rest.CustomMetadata != nil {
+				t.Errorf("FromSessionEvent().CustomMetadata = %#v, want nil", rest.CustomMetadata)
+			}
+			raw, err := json.Marshal(rest)
+			if err != nil {
+				t.Fatalf("json.Marshal(FromSessionEvent()) failed: %v", err)
+			}
+			var wire map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatalf("json.Unmarshal(event) failed: %v; body: %s", err, raw)
+			}
+			for _, key := range []string{"customMetadata", "citationMetadata", "cacheMetadata"} {
+				if _, ok := wire[key]; ok {
+					t.Errorf("REST event JSON kept empty %s: %s", key, raw)
+				}
+			}
+			if bytes.Contains(raw, []byte("__adk_internal_")) {
+				t.Errorf("REST event JSON leaked internal custom metadata: %s", raw)
+			}
+		})
+	}
+}
+
+// TestToSessionEvent_DropsEventMetadata pins that event metadata is read-only
+// over REST: a client-supplied event cannot seed custom, citation, or cache
+// metadata into the stored event.
+func TestToSessionEvent_DropsEventMetadata(t *testing.T) {
+	t.Parallel()
+
+	var in models.Event
+	if err := json.Unmarshal([]byte(`{
+		"citationMetadata":{"citations":[{"uri":"https://example.com"}]},
+		"customMetadata":{"openai_response_id":"resp_1","__adk_internal_restored_event":true},
+		"cacheMetadata":{"cache_name":"cachedContents/1","fingerprint":"abc","contents_count":2}
+	}`), &in); err != nil {
+		t.Fatalf("json.Unmarshal(models.Event) failed: %v", err)
+	}
+	if in.CitationMetadata == nil || len(in.CustomMetadata) == 0 || in.CacheMetadata == nil {
+		t.Fatalf("fixture did not decode metadata: citation=%v custom=%v cache=%v",
+			in.CitationMetadata, in.CustomMetadata, in.CacheMetadata)
+	}
+	got, err := models.ToSessionEvent(in)
+	if err != nil {
+		t.Fatalf("ToSessionEvent() failed: %v", err)
+	}
+	if got.CitationMetadata != nil || got.CustomMetadata != nil || got.CacheMetadata != nil {
+		t.Errorf("ToSessionEvent kept client-supplied event metadata: citation=%v custom=%v cache=%v",
+			got.CitationMetadata, got.CustomMetadata, got.CacheMetadata)
+	}
+}
+
 // decodeKeepingNumbers decodes data into v with numbers as json.Number, so two
 // numbers compare equal only when their digits do.
 func decodeKeepingNumbers(data []byte, v any) error {

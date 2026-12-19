@@ -18,10 +18,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolconfirmation"
@@ -49,8 +51,10 @@ type Event struct {
 	Partial             bool                                        `json:"partial,omitempty"`
 	LongRunningToolIDs  []string                                    `json:"longRunningToolIds,omitempty"`
 	Content             *genai.Content                              `json:"content"`
+	CitationMetadata    *genai.CitationMetadata                     `json:"citationMetadata,omitempty"`
 	GroundingMetadata   *genai.GroundingMetadata                    `json:"groundingMetadata"`
 	UsageMetadata       *genai.GenerateContentResponseUsageMetadata `json:"usageMetadata"`
+	CustomMetadata      map[string]any                              `json:"customMetadata,omitempty"`
 	TurnComplete        bool                                        `json:"turnComplete,omitempty"`
 	Interrupted         bool                                        `json:"interrupted,omitempty"`
 	ErrorCode           string                                      `json:"errorCode,omitempty"`
@@ -58,6 +62,7 @@ type Event struct {
 	AvgLogprobs         float64                                     `json:"avgLogprobs,omitempty"`
 	FinishReason        genai.FinishReason                          `json:"finishReason,omitempty"`
 	ModelVersion        string                                      `json:"modelVersion,omitempty"`
+	CacheMetadata       *model.CacheMetadata                        `json:"cacheMetadata,omitempty"`
 	InputTranscription  *genai.Transcription                        `json:"inputTranscription,omitempty"`
 	OutputTranscription *genai.Transcription                        `json:"outputTranscription,omitempty"`
 	Actions             EventActions                                `json:"actions"`
@@ -117,6 +122,13 @@ func ToSessionEvent(event Event) (*session.Event, error) {
 		IsolationScope:     event.IsolationScope,
 		Routes:             event.Routes,
 		RequestedInput:     event.RequestedInput,
+		// CitationMetadata, CustomMetadata and CacheMetadata are deliberately not
+		// mapped inbound. They are read-only over REST: an event from a client
+		// could carry internal ADK metadata keys or spoof provider metadata.
+		// FromSessionEvent still returns the stored values. adk-python accepts
+		// client-supplied metadata on a restored event after stripping internal
+		// keys (src/google/adk/events/_internal_metadata.py:110-126,
+		// mark_restored); Go keeps the REST boundary read-only instead.
 		LLMResponse: model.LLMResponse{
 			AvgLogprobs:         event.AvgLogprobs,
 			Content:             event.Content,
@@ -175,14 +187,17 @@ func FromSessionEvent(event session.Event) Event {
 		RequestedInput:      event.RequestedInput,
 		AvgLogprobs:         event.LLMResponse.AvgLogprobs,
 		Content:             event.LLMResponse.Content,
+		CitationMetadata:    event.LLMResponse.CitationMetadata,
 		GroundingMetadata:   event.LLMResponse.GroundingMetadata,
 		UsageMetadata:       event.LLMResponse.UsageMetadata,
+		CustomMetadata:      publicMetadata(event.LLMResponse.CustomMetadata),
 		TurnComplete:        event.LLMResponse.TurnComplete,
 		Interrupted:         event.LLMResponse.Interrupted,
 		ErrorCode:           event.LLMResponse.ErrorCode,
 		ErrorMessage:        event.LLMResponse.ErrorMessage,
 		FinishReason:        event.LLMResponse.FinishReason,
 		ModelVersion:        event.LLMResponse.ModelVersion,
+		CacheMetadata:       event.LLMResponse.CacheMetadata,
 		InputTranscription:  event.LLMResponse.InputTranscription,
 		OutputTranscription: event.LLMResponse.OutputTranscription,
 		Actions: EventActions{
@@ -196,6 +211,27 @@ func FromSessionEvent(event session.Event) Event {
 			Compaction:                 event.Actions.Compaction,
 		},
 	}
+}
+
+// publicMetadata returns a copy of md without the keys ADK reserves for its
+// own use, or nil when nothing is left, matching adk-python's public_metadata
+// (src/google/adk/events/_internal_metadata.py:83-100). Those keys must not
+// reach a client, while the stored map itself must stay untouched.
+func publicMetadata(md map[string]any) map[string]any {
+	if len(md) == 0 {
+		return nil
+	}
+	public := make(map[string]any, len(md))
+	for k, v := range md {
+		if strings.HasPrefix(k, modelmetadata.InternalMetadataPrefix) {
+			continue
+		}
+		public[k] = v
+	}
+	if len(public) == 0 {
+		return nil
+	}
+	return public
 }
 
 func (e Event) MarshalJSON() ([]byte, error) {
