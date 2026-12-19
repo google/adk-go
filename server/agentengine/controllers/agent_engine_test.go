@@ -80,6 +80,9 @@ func TestQueryStatus(t *testing.T) {
 		{"stream_query without user_id", `{"class_method":"async_stream_query","input":{"session_id":"s-alice","message":"hi"}}`, http.StatusBadRequest, "user_id is required"},
 		{"streaming_agent_run without user_id", `{"class_method":"streaming_agent_run_with_events","input":{"request_json":"{\"session_id\":\"s-alice\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}}"}}`, http.StatusBadRequest, "user_id is required"},
 		{"list with user_id", `{"class_method":"async_list_sessions","input":{"user_id":"alice"}}`, http.StatusOK, `"s-alice"`},
+		{"unrecognized class method", `{"class_method":"does_not_exist"}`, http.StatusBadRequest, ""},
+		{"invalid input JSON type", `{"class_method":"async_list_sessions","input":{"user_id":123}}`, http.StatusBadRequest, ""},
+		{"invalid streaming agent run request json", `{"class_method":"streaming_agent_run_with_events","input":{"request_json":"{bad"}}`, http.StatusBadRequest, ""},
 		{"handler failure", `{"class_method":"fail"}`, http.StatusInternalServerError, "backend unavailable"},
 	}
 	for _, tt := range tests {

@@ -108,7 +108,7 @@ func (c *AgentEngineAPIController) Query(rw http.ResponseWriter, req *http.Reque
 func (c *AgentEngineAPIController) handleQuery(context context.Context, rw http.ResponseWriter, payload []byte, classMethod string) error {
 	handler, ok := c.handlers[classMethod]
 	if !ok {
-		return fmt.Errorf("unrecognized class method: %v", classMethod)
+		return fmt.Errorf("%w: unrecognized class method: %v", helper.ErrInvalidRequest, classMethod)
 	}
 	return handler.Handle(context, rw, payload)
 }
