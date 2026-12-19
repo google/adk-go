@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1924,5 +1925,202 @@ func TestNewModel_GeminiAPIVersion(t *testing.T) {
 				t.Errorf("NewModel changed the caller's APIVersion to %q, want %q", tt.cfg.HTTPOptions.APIVersion, callerVersion)
 			}
 		})
+	}
+}
+
+func TestGenerateContent_LeavesCallerConfigAndHeadersUntouched(t *testing.T) {
+	tests := []struct {
+		name        string
+		makeConfig  func() *genai.GenerateContentConfig
+		cacheConfig *model.ContextCacheConfig
+		stream      bool
+		checkConfig func(t *testing.T, cfg *genai.GenerateContentConfig)
+		wantCallerH string
+	}{
+		{
+			name:       "nil config non-stream",
+			makeConfig: func() *genai.GenerateContentConfig { return nil },
+			checkConfig: func(t *testing.T, cfg *genai.GenerateContentConfig) {
+				t.Helper()
+				if cfg != nil {
+					t.Errorf("req.Config = %+v, want nil", cfg)
+				}
+			},
+		},
+		{
+			name:        "nil config with context cache",
+			makeConfig:  func() *genai.GenerateContentConfig { return nil },
+			cacheConfig: &model.ContextCacheConfig{},
+			checkConfig: func(t *testing.T, cfg *genai.GenerateContentConfig) {
+				t.Helper()
+				if cfg != nil {
+					t.Errorf("req.Config = %+v, want nil", cfg)
+				}
+			},
+		},
+		{
+			name:       "nil http options",
+			makeConfig: func() *genai.GenerateContentConfig { return &genai.GenerateContentConfig{} },
+			stream:     true,
+			checkConfig: func(t *testing.T, cfg *genai.GenerateContentConfig) {
+				t.Helper()
+				if cfg == nil {
+					t.Fatal("req.Config = nil, want non-nil")
+				}
+				if cfg.HTTPOptions != nil {
+					t.Errorf("req.Config.HTTPOptions = %+v, want nil", cfg.HTTPOptions)
+				}
+			},
+		},
+		{
+			name: "nil headers map",
+			makeConfig: func() *genai.GenerateContentConfig {
+				return &genai.GenerateContentConfig{HTTPOptions: &genai.HTTPOptions{}}
+			},
+			checkConfig: func(t *testing.T, cfg *genai.GenerateContentConfig) {
+				t.Helper()
+				if cfg.HTTPOptions.Headers != nil {
+					t.Errorf("req.Config.HTTPOptions.Headers = %v, want nil", cfg.HTTPOptions.Headers)
+				}
+			},
+		},
+		{
+			name: "caller headers map is not mutated",
+			makeConfig: func() *genai.GenerateContentConfig {
+				return &genai.GenerateContentConfig{
+					HTTPOptions: &genai.HTTPOptions{
+						Headers: http.Header{"X-Caller": {"yes"}},
+					},
+				}
+			},
+			wantCallerH: "yes",
+			checkConfig: func(t *testing.T, cfg *genai.GenerateContentConfig) {
+				t.Helper()
+				want := http.Header{"X-Caller": {"yes"}}
+				if diff := cmp.Diff(want, cfg.HTTPOptions.Headers); diff != "" {
+					t.Errorf("caller Headers mutated (-want +got):\n%s", diff)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var sentHeaders http.Header
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				sentHeaders = req.Header.Clone()
+				contentType := "application/json"
+				body := `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`
+				if tc.stream {
+					contentType = "text/event-stream"
+					body = "data: " + body + "\n\n"
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {contentType}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			})
+
+			llm, err := NewModel(t.Context(), "gemini-2.5-flash", &genai.ClientConfig{
+				Backend:    genai.BackendGeminiAPI,
+				APIKey:     "test-key",
+				HTTPClient: &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+
+			req := &model.LLMRequest{
+				Contents:    genai.Text("hello"),
+				Config:      tc.makeConfig(),
+				CacheConfig: tc.cacheConfig,
+			}
+			for _, err := range llm.GenerateContent(t.Context(), req, tc.stream) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+
+			tc.checkConfig(t, req.Config)
+			if sentHeaders == nil {
+				t.Fatal("no request reached transport")
+			}
+			wantTracking := llm.(*geminiModel).trackingHeader(nil)
+			if got := sentHeaders.Get("x-goog-api-client"); !strings.HasPrefix(got, wantTracking) {
+				t.Errorf("sent x-goog-api-client = %q, want prefix %q", got, wantTracking)
+			}
+			if got := sentHeaders.Get("user-agent"); !strings.HasPrefix(got, wantTracking) {
+				t.Errorf("sent user-agent = %q, want prefix %q", got, wantTracking)
+			}
+			if tc.wantCallerH != "" {
+				if got := sentHeaders.Get("X-Caller"); got != tc.wantCallerH {
+					t.Errorf("sent X-Caller = %q, want %q", got, tc.wantCallerH)
+				}
+			}
+		})
+	}
+}
+
+func TestGenerateContent_ConcurrentSharedConfig(t *testing.T) {
+	transport := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}`)),
+		}, nil
+	})
+	llm, err := NewModel(t.Context(), "gemini-2.5-flash", &genai.ClientConfig{
+		Backend:    genai.BackendGeminiAPI,
+		APIKey:     "test-key",
+		HTTPClient: &http.Client{Transport: transport},
+	})
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	sharedCfg := &genai.GenerateContentConfig{
+		HTTPOptions: &genai.HTTPOptions{
+			Headers: http.Header{"X-Shared": {"1"}},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			req := &model.LLMRequest{
+				Contents: genai.Text("hello"),
+				Config:   sharedCfg,
+			}
+			for _, err := range llm.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Errorf("GenerateContent() error = %v", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	want := http.Header{"X-Shared": {"1"}}
+	if diff := cmp.Diff(want, sharedCfg.HTTPOptions.Headers); diff != "" {
+		t.Errorf("shared Headers mutated (-want +got):\n%s", diff)
+	}
+}
+
+func TestContextCache_NilRequestConfig(t *testing.T) {
+	req := &model.LLMRequest{
+		Contents:                 genai.Text("hello"),
+		PreviousPromptTokenCount: 5000,
+		CacheConfig:              &model.ContextCacheConfig{},
+	}
+	if got := estimatePrefixTokens(req, 1); got != 5000 {
+		t.Errorf("estimatePrefixTokens() = %d, want 5000", got)
+	}
+	applied := applyCache(req, "cachedContents/test", 1)
+	if applied.Config == nil || applied.Config.CachedContent != "cachedContents/test" {
+		t.Errorf("applyCache() Config = %+v, want CachedContent=%q", applied.Config, "cachedContents/test")
+	}
+	if req.Config != nil {
+		t.Errorf("applyCache() mutated req.Config to %+v, want nil", req.Config)
 	}
 }

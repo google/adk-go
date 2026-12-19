@@ -317,16 +317,6 @@ func (m *geminiModel) Name() string {
 // GenerateContent calls the underlying model.
 func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	m.maybeAppendUserContent(req)
-	if req.Config == nil {
-		req.Config = &genai.GenerateContentConfig{}
-	}
-	if req.Config.HTTPOptions == nil {
-		req.Config.HTTPOptions = &genai.HTTPOptions{}
-	}
-	if req.Config.HTTPOptions.Headers == nil {
-		req.Config.HTTPOptions.Headers = make(http.Header)
-	}
-	m.addHeaders(req.Config.HTTPOptions)
 
 	if req.CacheConfig != nil {
 		return m.generateWithContextCache(ctx, req, stream)
@@ -363,7 +353,11 @@ func (m *geminiModel) generateWithContextCache(ctx context.Context, req *model.L
 		cache := &contextCache{client: m.client, model: m.modelName(req), trackingHeader: m.trackingHeader}
 		spanCtx, span := telemetry.StartHandleContextCachingSpan(ctx)
 		plan := cache.prepare(spanCtx, req)
-		telemetry.TraceContextCacheAction(span, plan.req.Config.CachedContent)
+		var cachedContent string
+		if plan.req.Config != nil {
+			cachedContent = plan.req.Config.CachedContent
+		}
+		telemetry.TraceContextCacheAction(span, cachedContent)
 		span.End()
 
 		ledger := llminternal.ContextCacheLedgerFromContext(ctx)
@@ -402,7 +396,10 @@ func (m *geminiModel) generateWithContextCache(ctx context.Context, req *model.L
 		if !attempt(plan.req) {
 			return
 		}
-		missing := plan.req.Config.CachedContent
+		var missing string
+		if plan.req.Config != nil {
+			missing = plan.req.Config.CachedContent
+		}
 		if ledger != nil {
 			cache.track(ledger, missing)
 		} else {
@@ -429,6 +426,9 @@ func (m *geminiModel) callModel(ctx context.Context, req *model.LLMRequest, stre
 
 // addHeaders sets the x-goog-api-client and user-agent headers
 func (m *geminiModel) addHeaders(opts *genai.HTTPOptions) {
+	if opts.Headers == nil {
+		opts.Headers = make(http.Header)
+	}
 	value := m.trackingHeader(opts)
 	opts.Headers.Set("x-goog-api-client", value)
 	opts.Headers.Set("user-agent", value)
@@ -501,6 +501,7 @@ func (m *geminiModel) generateStream(ctx context.Context, req *model.LLMRequest)
 func (m *geminiModel) requestConfig(req *model.LLMRequest) *genai.GenerateContentConfig {
 	clientConfig := m.client.ClientConfig()
 	config := configPreservingEmptyTextThoughtSignatures(req.Config, clientConfig.HTTPOptions.ExtrasRequestProvider)
+	m.addHeaders(config.HTTPOptions)
 	config.Tools = encodeToolSchemas(config.Tools)
 	if clientConfig.Backend == genai.BackendGeminiAPI {
 		config.Labels = nil
@@ -589,6 +590,7 @@ func configPreservingEmptyTextThoughtSignatures(config *genai.GenerateContentCon
 	if config.HTTPOptions != nil {
 		*httpOptions = *config.HTTPOptions
 	}
+	httpOptions.Headers = httpOptions.Headers.Clone()
 	httpOptions.ExtrasRequestProvider = providerPreservingEmptyTextThoughtSignatures(httpOptions.ExtrasRequestProvider, fallbackProvider)
 	configCopy.HTTPOptions = httpOptions
 	return &configCopy
