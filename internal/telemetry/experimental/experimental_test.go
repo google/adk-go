@@ -14,7 +14,11 @@
 
 package experimental
 
-import "testing"
+import (
+	"testing"
+
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
+)
 
 func TestRead(t *testing.T) {
 	tests := []struct {
@@ -48,8 +52,8 @@ func TestRead(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(telemetryEnvVar, tc.blanket)
-			t.Setenv(featuresEnvVar, tc.features)
+			t.Setenv(telemetryenv.ExperimentalTelemetry, tc.blanket)
+			t.Setenv(telemetryenv.ExperimentalTelemetryFeatures, tc.features)
 			got := Read().Has(tc.check)
 			if got != tc.want {
 				t.Errorf("Read().Has(%b) = %t, want %t (blanket=%q, features=%q)", tc.check, got, tc.want, tc.blanket, tc.features)
