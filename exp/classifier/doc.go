@@ -33,7 +33,10 @@
 // JSON values such as a slice of role and text maps. A []*genai.Content
 // history is rejected with [ErrInvalidInput]; see [ValidateInput].
 //
-// To route a [google.golang.org/adk/v2/workflow.Workflow] graph on a
-// classifier's answer to a [Choice] or [Binary] question, construct a [Node]
-// with [NewNode].
+// To run a classifier inside a [google.golang.org/adk/v2/workflow.Workflow]
+// graph, construct a [Node] with [NewNode]. A [Node] accepts a single [Choice]
+// or [Binary] question, a static map of named questions (Questions), or a
+// dynamic [QuestionsProvider], and can route on a designated question
+// (RouteQuestion), via a custom [RouteSelector] (RouteFunc), or record answers
+// without routing.
 package classifier
