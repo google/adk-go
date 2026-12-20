@@ -804,9 +804,10 @@ type Config struct {
 	// part in the table, so the views reconstruct no user text for the
 	// message: its turn is not eval_ready, and neither is its session.
 	//
-	// Truncated events in the reconstructed trace make both their turn and its
-	// session ineligible for evaluation. Truncation of request history alone
-	// does not affect evaluation readiness.
+	// has_truncated_content flags only truncated events in the reconstructed
+	// trace. Such an event makes both its turn and its session ineligible for
+	// evaluation. A turn or session can also fail other eval_ready checks.
+	// Truncating request history alone leaves both flags unchanged.
 	//
 	// Because the evaluation views aggregate per session or turn, filtering on
 	// session_start_timestamp or turn_start_timestamp does not prune the
