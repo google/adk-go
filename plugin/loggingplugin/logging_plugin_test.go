@@ -134,6 +134,26 @@ type agentNameContext struct{ agent.Context }
 
 func (agentNameContext) AgentName() string { return "test_agent" }
 
+func TestAfterModelTokenUsageCountsToolUseAndThoughts(t *testing.T) {
+	p := &loggingPlugin{name: "test"}
+	resp := &model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount:        100,
+		ToolUsePromptTokenCount: 20,
+		CandidatesTokenCount:    30,
+		ThoughtsTokenCount:      15,
+	}}
+
+	out := captureStdout(t, func() {
+		if _, err := p.afterModel(agentNameContext{}, resp, nil); err != nil {
+			t.Errorf("afterModel() error = %v", err)
+		}
+	})
+
+	if want := "Token Usage - Input: 120, Output: 45"; !strings.Contains(out, want) {
+		t.Errorf("afterModel() output = %q, want it to contain %q", out, want)
+	}
+}
+
 // TestBeforeModelSkipsNilSystemInstructionParts pins that beforeModel joins
 // the system instruction's text parts and skips nil ones.
 func TestBeforeModelSkipsNilSystemInstructionParts(t *testing.T) {
