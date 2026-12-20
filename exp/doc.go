@@ -26,6 +26,9 @@
 //     sublauncher that serves it
 //   - [google.golang.org/adk/v2/exp/authflow]: lets a tool ask the end user
 //     for a credential, such as an OAuth2 sign-in, and read the answer
+//   - [google.golang.org/adk/v2/exp/calltelemetry]: records the model and tool
+//     calls of an agent that makes them itself with llmagent's spans, log
+//     records and metrics
 //   - [google.golang.org/adk/v2/exp/classifier]: decision models that answer
 //     typed questions with probability distributions
 //   - [google.golang.org/adk/v2/exp/classifier/typesafe]: a classifier backed

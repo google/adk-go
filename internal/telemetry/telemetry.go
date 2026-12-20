@@ -262,7 +262,9 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	if params.Response == nil {
 		return attrs
 	}
-	attrs = append(attrs, gcpVertexAgentEventID.String(params.EventID))
+	if params.EventID != "" {
+		attrs = append(attrs, gcpVertexAgentEventID.String(params.EventID))
+	}
 	if model := params.responseModel(); model != "" {
 		attrs = append(attrs, semconv.GenAIResponseModel(model))
 	}
@@ -389,7 +391,9 @@ func TraceToolResult(span *ExecuteToolSpan, params TraceToolResultParams) {
 
 	var functionResponse *genai.FunctionResponse
 	if params.ResponseEvent != nil {
-		attributes = append(attributes, gcpVertexAgentEventID.String(params.ResponseEvent.ID))
+		if params.ResponseEvent.ID != "" {
+			attributes = append(attributes, gcpVertexAgentEventID.String(params.ResponseEvent.ID))
+		}
 		if c := params.ResponseEvent.LLMResponse.Content; c != nil && len(c.Parts) > 0 {
 			functionResponse = c.Parts[0].FunctionResponse
 		}
