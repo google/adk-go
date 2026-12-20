@@ -133,15 +133,15 @@ func toA2AFilePart(v *genai.Part) (*a2a.Part, error) {
 		return nil, fmt.Errorf("not a file part: %v", v)
 	}
 
+	var r *a2a.Part
 	if v.FileData != nil {
-		r := a2a.NewFileURLPart(a2a.URL(v.FileData.FileURI), v.FileData.MIMEType)
+		r = a2a.NewFileURLPart(a2a.URL(v.FileData.FileURI), v.FileData.MIMEType)
 		r.Filename = v.FileData.DisplayName
-		return r, nil
+	} else {
+		r = a2a.NewRawPart(v.InlineData.Data)
+		r.MediaType = v.InlineData.MIMEType
+		r.Filename = v.InlineData.DisplayName
 	}
-
-	r := a2a.NewRawPart(v.InlineData.Data)
-	r.MediaType = v.InlineData.MIMEType
-	r.Filename = v.InlineData.DisplayName
 
 	if v.VideoMetadata != nil {
 		data, err := converters.ToMapStructure(v.VideoMetadata)
@@ -309,30 +309,30 @@ func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 }
 
 func toGenAIFilePart(part *a2a.Part) (*genai.Part, error) {
+	var r *genai.Part
 	if raw := part.Raw(); raw != nil {
 		data := &genai.Blob{Data: raw, MIMEType: part.MediaType, DisplayName: part.Filename}
-		r := &genai.Part{InlineData: data}
-		if vm, ok := part.Metadata[a2aPartMetaVideoMetadataKey]; ok {
-			vmJSON, err := json.Marshal(vm)
-			if err != nil {
-				return nil, fmt.Errorf("encode %s part metadata: %w", a2aPartMetaVideoMetadataKey, err)
-			}
-			// genai's offsets are durations and its fps is a number, so a value
-			// that does not fit is rejected rather than dropped. The decode
-			// error can quote the peer's value, so it is not wrapped.
-			if err := json.Unmarshal(vmJSON, &r.VideoMetadata); err != nil {
-				return nil, fmt.Errorf("decode %s part metadata: want an object whose offsets are durations such as \"1.5s\" and whose fps is a number", a2aPartMetaVideoMetadataKey)
-			}
-		}
-		return r, nil
-	}
-
-	if url := part.URL(); url != "" {
+		r = &genai.Part{InlineData: data}
+	} else if url := part.URL(); url != "" {
 		data := &genai.FileData{FileURI: string(url), MIMEType: part.MediaType, DisplayName: part.Filename}
-		return &genai.Part{FileData: data}, nil
+		r = &genai.Part{FileData: data}
+	} else {
+		return nil, fmt.Errorf("no file content in part")
 	}
 
-	return nil, fmt.Errorf("no file content in part")
+	if vm, ok := part.Metadata[a2aPartMetaVideoMetadataKey]; ok {
+		vmJSON, err := json.Marshal(vm)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s part metadata: %w", a2aPartMetaVideoMetadataKey, err)
+		}
+		// genai's offsets are durations and its fps is a number, so a value
+		// that does not fit is rejected rather than dropped. The decode
+		// error can quote the peer's value, so it is not wrapped.
+		if err := json.Unmarshal(vmJSON, &r.VideoMetadata); err != nil {
+			return nil, fmt.Errorf("decode %s part metadata: want an object whose offsets are durations such as \"1.5s\" and whose fps is a number", a2aPartMetaVideoMetadataKey)
+		}
+	}
+	return r, nil
 }
 
 func toGenAIDataPart(part *a2a.Part) (*genai.Part, error) {

@@ -358,6 +358,46 @@ func TestToGenAIPartsReadsVideoMetadata(t *testing.T) {
 	}
 }
 
+func TestPartsFileURIVideoMetadataRoundTrip(t *testing.T) {
+	t.Setenv(allowAllEnv, "true")
+
+	in := &genai.Part{
+		FileData:      &genai.FileData{FileURI: "gs://bucket/lecture.mp4", MIMEType: "video/mp4", DisplayName: "lecture.mp4"},
+		VideoMetadata: &genai.VideoMetadata{StartOffset: 60 * time.Second, EndOffset: 90 * time.Second, FPS: new(2.0)},
+	}
+
+	a2aPart, err := ToA2APart(in, nil)
+	if err != nil {
+		t.Fatalf("ToA2APart() error = %v, want nil", err)
+	}
+	wantMeta := map[string]any{
+		a2aPartMetaVideoMetadataKey: map[string]any{"startOffset": "60s", "endOffset": "90s", "fps": 2.0},
+	}
+	if diff := cmp.Diff(wantMeta, a2aPart.Metadata); diff != "" {
+		t.Errorf("ToA2APart() wire metadata wrong (-want +got):\n%s", diff)
+	}
+
+	back, err := ToGenAIPart(a2aPart)
+	if err != nil {
+		t.Fatalf("ToGenAIPart() error = %v, want nil", err)
+	}
+	if diff := cmp.Diff(in, back); diff != "" {
+		t.Errorf("round trip lost data (-want +got):\n%s", diff)
+	}
+
+	t.Run("malformed metadata on file URI", func(t *testing.T) {
+		p := a2a.NewFileURLPart("gs://bucket/lecture.mp4", "video/mp4")
+		p.SetMeta(a2aPartMetaVideoMetadataKey, "peer-supplied-text")
+		got, err := ToGenAIPart(p)
+		if err == nil {
+			t.Fatalf("ToGenAIPart() = %v, want error", got)
+		}
+		if strings.Contains(err.Error(), "peer-supplied") {
+			t.Errorf("ToGenAIPart() error = %q, want no peer-supplied value in it", err)
+		}
+	})
+}
+
 func TestToGenAIPartsRejectsMalformedVideoMetadata(t *testing.T) {
 	testCases := []struct {
 		name string
