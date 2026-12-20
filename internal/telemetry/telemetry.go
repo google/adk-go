@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
@@ -49,6 +51,11 @@ const (
 
 	executeToolName = "execute_tool"
 	mergeToolName   = "(merged tools)"
+
+	// tracingDisabledEnvVar turns off every span ADK starts when it is true.
+	// Unlike OTEL_SDK_DISABLED, it leaves the application's own tracer
+	// provider and spans untouched.
+	tracingDisabledEnvVar = "ADK_TRACING_DISABLED"
 
 	// emptyToolContent replaces legacy tool arguments and results when content
 	// capture on spans is off. The keys stay because the web UI reads them, as
@@ -84,11 +91,19 @@ func tracerProvider() trace.TracerProvider {
 
 // tracer is looked up per use, since the schema URL follows the env.
 func tracer() trace.Tracer {
+	if tracingDisabled() {
+		return noop.NewTracerProvider().Tracer(systemName)
+	}
 	return tracerProvider().Tracer(
 		systemName,
 		trace.WithInstrumentationVersion(version.Version),
 		trace.WithSchemaURL(schemaURL()),
 	)
+}
+
+// tracingDisabled reports whether ADK_TRACING_DISABLED turns off ADK's spans.
+func tracingDisabled() bool {
+	return evalsToTrue(os.Getenv(tracingDisabledEnvVar))
 }
 
 func schemaURL() string {

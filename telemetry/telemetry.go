@@ -24,6 +24,11 @@
 // ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN=otel_semconv_1_36 (or 1) restores the
 // format of earlier releases, until at least March 31, 2027.
 // otel_semconv_1_44 (or 2) names the default. Values are case-insensitive.
+//
+// ADK_TRACING_DISABLED=true (or 1) stops ADK from creating spans without
+// changing the global OpenTelemetry tracer provider, so an application can
+// export its own spans while keeping ADK's out of its tracing backend. Log
+// records and metrics are unaffected.
 package telemetry
 
 import (
