@@ -27,6 +27,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/version"
 )
 
@@ -166,6 +167,9 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 func ErrorType(err error) attribute.KeyValue {
 	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
 		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
+	}
+	if typed, ok := errors.AsType[errortype.Reporter](err); ok {
+		return semconv.ErrorTypeKey.String(string(typed.TelemetryErrorType()))
 	}
 	return semconv.ErrorType(err)
 }

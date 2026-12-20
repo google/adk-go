@@ -526,6 +526,9 @@ type testToolCustomErr struct{}
 
 func (testToolCustomErr) Error() string { return "custom tool failure" }
 
+// A generic string-returning method must not override ADK's classification.
+func (testToolCustomErr) TelemetryErrorType() string { return "CUSTOM_OVERRIDE" }
+
 type deferringTool struct{}
 
 func (deferringTool) Name() string        { return "defer_tool" }
@@ -576,6 +579,7 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 
 	tests := []struct {
 		name             string
+		legacy           bool
 		flow             *Flow
 		live             bool
 		tools            map[string]tool.Tool
@@ -699,6 +703,48 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			wantSpanCode:  codes.Unset,
 		},
 		{
+			name:   "confirmation rejected",
+			legacy: false,
+			tools: map[string]tool.Tool{
+				"confirm_tool": mustFuncTool(t, "confirm_tool", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("tool confirm_tool %w", tool.ErrConfirmationRejected)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "TOOL_ERROR",
+			wantSpanCode:  codes.Error,
+		},
+		{
+			name:   "confirmation required legacy",
+			legacy: true,
+			tools: map[string]tool.Tool{
+				"confirm_tool": mustFuncTool(t, "confirm_tool", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("tool confirm_tool %w", tool.ErrConfirmationRequired)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "",
+			wantSpanCode:  codes.Unset,
+		},
+		{
+			name:   "confirmation rejected legacy",
+			legacy: true,
+			tools: map[string]tool.Tool{
+				"confirm_tool": mustFuncTool(t, "confirm_tool", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("tool confirm_tool %w", tool.ErrConfirmationRejected)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "TOOL_ERROR",
+			wantSpanCode:  codes.Error,
+		},
+		{
 			name: "deferred response tool leaves span unset",
 			tools: map[string]tool.Tool{
 				"defer_tool": deferringTool{},
@@ -728,6 +774,9 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.legacy {
+				t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_36")
+			}
 			spanExp := tracetest.NewInMemoryExporter()
 			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
 			reader := sdkmetric.NewManualReader()
@@ -805,14 +854,20 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 				for _, kv := range sp.Attributes {
 					attrs[kv.Key] = kv.Value.Emit()
 				}
-				if attrs[semconv.GenAIAgentNameKey] != "tool_agent" {
-					t.Errorf("span %q gen_ai.agent.name = %q, want tool_agent", sp.Name, attrs[semconv.GenAIAgentNameKey])
-				}
-				if attrs[semconv.GenAIToolTypeKey] != tc.wantToolType {
-					t.Errorf("span %q gen_ai.tool.type = %q, want %q", sp.Name, attrs[semconv.GenAIToolTypeKey], tc.wantToolType)
-				}
-				if attrs[semconv.ErrorTypeKey] != tc.wantErrorType {
-					t.Errorf("span %q error.type = %q, want %q", sp.Name, attrs[semconv.ErrorTypeKey], tc.wantErrorType)
+				if tc.legacy {
+					if _, ok := attrs[semconv.ErrorTypeKey]; ok {
+						t.Errorf("legacy span %q unexpectedly set error.type", sp.Name)
+					}
+				} else {
+					if attrs[semconv.GenAIAgentNameKey] != "tool_agent" {
+						t.Errorf("span %q gen_ai.agent.name = %q, want tool_agent", sp.Name, attrs[semconv.GenAIAgentNameKey])
+					}
+					if attrs[semconv.GenAIToolTypeKey] != tc.wantToolType {
+						t.Errorf("span %q gen_ai.tool.type = %q, want %q", sp.Name, attrs[semconv.GenAIToolTypeKey], tc.wantToolType)
+					}
+					if attrs[semconv.ErrorTypeKey] != tc.wantErrorType {
+						t.Errorf("span %q error.type = %q, want %q", sp.Name, attrs[semconv.ErrorTypeKey], tc.wantErrorType)
+					}
 				}
 				if sp.Status.Code != tc.wantSpanCode {
 					t.Errorf("span %q status = %v, want %v", sp.Name, sp.Status.Code, tc.wantSpanCode)
