@@ -617,7 +617,9 @@ func jsonMapChars(m map[string]any) int {
 	}
 	encoded, err := json.Marshal(m)
 	if err != nil {
-		return len(fmt.Sprint(m))
+		// Unlike Python's str(), fmt.Sprint has no cycle detection and calls
+		// String methods, so a map json.Marshal rejects is not sized.
+		return 0
 	}
 	return len(encoded)
 }

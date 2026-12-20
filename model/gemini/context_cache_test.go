@@ -1514,7 +1514,17 @@ func TestEstimatePrefixTokens(t *testing.T) {
 	unmarshalableReq := &model.LLMRequest{
 		Contents: []*genai.Content{
 			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "fn", Args: unmarshalableMap}}}},
-			genai.NewContentFromText(strings.Repeat("c", len("fn")+len(fmt.Sprint(unmarshalableMap))), genai.RoleUser),
+			genai.NewContentFromText(strings.Repeat("c", 18), genai.RoleUser),
+		},
+		Config:                   &genai.GenerateContentConfig{},
+		PreviousPromptTokenCount: 4000,
+	}
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	cyclicReq := &model.LLMRequest{
+		Contents: []*genai.Content{
+			{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "fn", Args: cyclicMap}}}},
+			genai.NewContentFromText(strings.Repeat("c", 18), genai.RoleUser),
 		},
 		Config:                   &genai.GenerateContentConfig{},
 		PreviousPromptTokenCount: 4000,
@@ -1550,7 +1560,8 @@ func TestEstimatePrefixTokens(t *testing.T) {
 		{name: "non-text system instruction scales prefix share", req: nonTextSysReq, count: 0, want: 2000},
 		{name: "executable code and result scale prefix share", req: codeReq, count: 1, want: 1000},
 		{name: "nil args and response maps count as zero chars", req: nilMapReq, count: 1, want: 2000},
-		{name: "unmarshalable args map falls back to formatted string length", req: unmarshalableReq, count: 1, want: 2000},
+		{name: "unmarshalable args map counts as zero chars", req: unmarshalableReq, count: 1, want: 400},
+		{name: "cyclic args map counts as zero chars", req: cyclicReq, count: 1, want: 400},
 		{name: "part with both inline and file data counts media once", req: bothMediaFieldsReq, count: 1, want: 2000},
 	}
 	for _, tt := range tests {
