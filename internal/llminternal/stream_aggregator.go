@@ -48,6 +48,13 @@ type streamingResponseAggregator struct {
 	// history needs on Vertex AI.
 	currentTextSignature []byte
 	finishReason         genai.FinishReason
+	// avgLogprobs and logprobsResult hold the log probabilities of the last
+	// chunk that reported any, so the aggregated response carries them the way
+	// the non-streaming path does. Unlike adk-python, whose aggregator leaves
+	// both off the response it closes with, though its LlmResponse.create sets
+	// them on every chunk the same way Genai2LLMResponse does here.
+	avgLogprobs    float64
+	logprobsResult *genai.LogprobsResult
 
 	currentFunctionName             string
 	currentFunctionID               string
@@ -92,6 +99,14 @@ func (s *streamingResponseAggregator) aggregateResponse(llmResponse *model.LLMRe
 	}
 	if llmResponse.CitationMetadata != nil {
 		s.citationMetadata = llmResponse.CitationMetadata
+	}
+	// Both at once: they describe the same tokens, so a chunk that reports
+	// either replaces both. An average of exactly zero on a chunk that carries
+	// no token list reads as a chunk that reported nothing, since genai's
+	// AvgLogprobs is a float64 that an absent field also decodes to.
+	if llmResponse.LogprobsResult != nil || llmResponse.AvgLogprobs != 0 {
+		s.avgLogprobs = llmResponse.AvgLogprobs
+		s.logprobsResult = llmResponse.LogprobsResult
 	}
 
 	if llmResponse.FinishReason != "" {
@@ -500,6 +515,8 @@ func (s *streamingResponseAggregator) Close() *model.LLMResponse {
 			UsageMetadata:     s.usageMetadata,
 			GroundingMetadata: s.groundingMetadata,
 			CitationMetadata:  s.citationMetadata,
+			AvgLogprobs:       s.avgLogprobs,
+			LogprobsResult:    s.logprobsResult,
 			ErrorCode:         errorCode,
 			ErrorMessage:      errorMessage,
 			FinishReason:      s.finishReason,

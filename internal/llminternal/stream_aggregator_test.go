@@ -2190,3 +2190,90 @@ func TestNamelessChunkWithOtherIDContinuesOpenCall(t *testing.T) {
 		})
 	}
 }
+
+func TestStreamingResponseAggregatorKeepsLogprobs(t *testing.T) {
+	first := &genai.LogprobsResult{
+		ChosenCandidates: []*genai.LogprobsResultCandidate{
+			{Token: "hi", LogProbability: -0.25},
+		},
+	}
+	second := &genai.LogprobsResult{
+		ChosenCandidates: []*genai.LogprobsResultCandidate{
+			{Token: " there", LogProbability: -0.75},
+		},
+	}
+	text := func(s string) *genai.Candidate {
+		return &genai.Candidate{Content: genai.NewContentFromText(s, genai.RoleModel)}
+	}
+	reporting := func(c *genai.Candidate, avg float64, result *genai.LogprobsResult) *genai.Candidate {
+		c.AvgLogprobs = avg
+		c.LogprobsResult = result
+		return c
+	}
+	stop := func(c *genai.Candidate) *genai.Candidate {
+		c.FinishReason = genai.FinishReasonStop
+		return c
+	}
+
+	tests := []struct {
+		name       string
+		candidates []*genai.Candidate
+		wantAvg    float64
+		wantResult *genai.LogprobsResult
+	}{
+		{
+			name:       "reported on the chunk that finishes the turn",
+			candidates: []*genai.Candidate{text("hi"), stop(reporting(text(" there"), -0.25, first))},
+			wantAvg:    -0.25,
+			wantResult: first,
+		},
+		{
+			// A stream can finish on a chunk that carries no content of its
+			// own, so the aggregate keeps what an earlier chunk reported.
+			name:       "reported before a chunk that finishes the turn with no content",
+			candidates: []*genai.Candidate{reporting(text("hi"), -0.25, first), stop(&genai.Candidate{})},
+			wantAvg:    -0.25,
+			wantResult: first,
+		},
+		{
+			name: "reported more than once, the last report standing",
+			candidates: []*genai.Candidate{
+				reporting(text("hi"), -0.25, first),
+				stop(reporting(text(" there"), -0.75, second)),
+			},
+			wantAvg:    -0.75,
+			wantResult: second,
+		},
+		{
+			// The pair comes from one chunk, so the average of the last report
+			// is never shown beside an earlier report's tokens.
+			name: "reported last without its tokens",
+			candidates: []*genai.Candidate{
+				reporting(text("hi"), -0.25, first),
+				stop(reporting(text(" there"), -0.75, nil)),
+			},
+			wantAvg:    -0.75,
+			wantResult: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			responses := make([]*genai.GenerateContentResponse, len(tt.candidates))
+			for i, c := range tt.candidates {
+				responses[i] = &genai.GenerateContentResponse{Candidates: []*genai.Candidate{c}}
+			}
+
+			got, err := aggregateStream(t.Context(), responses)
+			if err != nil {
+				t.Fatalf("aggregateStream() error = %v", err)
+			}
+			if got.AvgLogprobs != tt.wantAvg {
+				t.Errorf("aggregated AvgLogprobs = %v, want %v", got.AvgLogprobs, tt.wantAvg)
+			}
+			if diff := cmp.Diff(tt.wantResult, got.LogprobsResult); diff != "" {
+				t.Errorf("aggregated LogprobsResult mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
