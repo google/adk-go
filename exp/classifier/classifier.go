@@ -43,8 +43,11 @@ var (
 	// [NewNode], or when a [Node] was not constructed with [NewNode].
 	ErrInvalidNodeConfig = errors.New("classifier: invalid node configuration")
 	// ErrInvalidRoute is returned during [google.golang.org/adk/v2/workflow.New]
-	// when a [Node] has outgoing routed edges it can never emit or leaves one of
-	// its routes uncovered without a Default or unconditional fallback edge.
+	// when a [Node] has outgoing routed edges it can never emit, leaves one of
+	// its routes uncovered without a Default or unconditional fallback edge, or
+	// has dynamic routed edges whose wire strings collide across kinds; it is
+	// also returned by [Node.Run] when routing produces an invalid or undeclared
+	// route.
 	ErrInvalidRoute = errors.New("classifier: invalid outgoing route")
 	// ErrInvalidLLMConfig is returned when [LLMConfig] fails validation in
 	// [NewLLM], or when an [LLMClassifier] was not constructed with [NewLLM].
