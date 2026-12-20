@@ -42,8 +42,8 @@ var errTest = errors.New("test error")
 // fakeAgent satisfies both [AgentLike] and [agentinternal.Agent]
 // by embedding [agentinternal.State] (which provides the unexported
 // internal() method required by the Agent interface). Used by
-// node-tracing tests to drive [StartNodeSpan] without spinning up
-// a real agent.
+// node-tracing tests to drive startAgentSpan and [InstrumentAgent]
+// without spinning up a real agent.
 type fakeAgent struct {
 	agentinternal.State
 	name        string
@@ -129,8 +129,8 @@ func TestInvokeAgent(t *testing.T) {
 			exporter := setupTestTracer(t)
 			ctx := t.Context()
 
-			_, span := StartNodeSpan(ctx, ictx, OperationAgent{Agent: a})
-			RecordError(span, tc.err)
+			_, span := startAgentSpan(ctx, ictx, a)
+			span.RecordError(tc.err)
 			span.End()
 
 			spans := exporter.GetSpans()
@@ -688,25 +688,6 @@ func attributesToMap(attrs []attribute.KeyValue) map[attribute.Key]string {
 		m[attr.Key] = attr.Value.Emit()
 	}
 	return m
-}
-
-func TestErrorType(t *testing.T) {
-	apiErr := genai.APIError{Code: 429}
-	for _, tc := range []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"api error", apiErr, "429"},
-		{"wrapped api error", fmt.Errorf("model call: %w", apiErr), "429"},
-		{"other error", errors.New("boom"), "*errors.errorString"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := errorType(tc.err).Value.AsString(); got != tc.want {
-				t.Errorf("errorType() = %q, want %q", got, tc.want)
-			}
-		})
-	}
 }
 
 func TestSchemaURL(t *testing.T) {

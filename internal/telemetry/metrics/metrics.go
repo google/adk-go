@@ -12,21 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+// Package metrics encapsulates OpenTelemetry GenAI metric instruments and
+// recording logic for ADK.
+package metrics
 
 import (
+	"errors"
+	"strconv"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
+	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/version"
 )
 
+// meterName matches systemName in internal/telemetry/telemetry.go.
+const meterName = "gcp.vertex.agent"
+
 var (
-	// inferenceDurationBuckets are in seconds. The chunk timings use them too.
+	// inferenceDurationBuckets are in seconds. The chunk timings and tool
+	// execution duration use them too.
 	inferenceDurationBuckets = []float64{0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92}
 	inferenceTokenBuckets    = []float64{1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864}
+	agentDurationBuckets     = []float64{0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 51.2, 102.4, 204.8, 409.6}
+	workflowDurationBuckets  = []float64{1, 5, 10, 30, 60, 120, 300, 600, 1800, 3600, 7200}
+	callCountBuckets         = []float64{1, 2, 4, 8, 16, 32, 64, 128}
 )
 
 // defaultInstruments are created on the global provider at package
@@ -58,11 +72,16 @@ type instruments struct {
 	usageReasoningOutputTokens metric.Int64Counter
 	timeToFirstChunk           metric.Float64Histogram
 	timePerOutputChunk         metric.Float64Histogram
+	executeToolDuration        metric.Float64Histogram
+	invokeAgentDuration        metric.Float64Histogram
+	invokeWorkflowDuration     metric.Float64Histogram
+	invokeAgentInferenceCalls  metric.Int64Histogram
+	invokeAgentToolCalls       metric.Int64Histogram
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
 func newInstruments(mp metric.MeterProvider) instruments {
-	m := mp.Meter(systemName, metric.WithInstrumentationVersion(version.Version))
+	m := mp.Meter(meterName, metric.WithInstrumentationVersion(version.Version))
 	return instruments{
 		inferenceDuration: created(m.Float64Histogram("gen_ai.client.inference.duration",
 			metric.WithUnit("s"),
@@ -99,6 +118,26 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("s"),
 			metric.WithDescription("Time per output chunk, recorded for each chunk received after the first one, measured as the time elapsed from the end of the previous chunk to the end of the current chunk."),
 			metric.WithExplicitBucketBoundaries(inferenceDurationBuckets...))),
+		executeToolDuration: created(m.Float64Histogram("gen_ai.execute_tool.duration",
+			metric.WithUnit("s"),
+			metric.WithDescription("The duration of a single tool execution."),
+			metric.WithExplicitBucketBoundaries(inferenceDurationBuckets...))),
+		invokeAgentDuration: created(m.Float64Histogram("gen_ai.invoke_agent.duration",
+			metric.WithUnit("s"),
+			metric.WithDescription("The end-to-end duration of a single in-process agent invocation, from the moment the invocation starts until the agent emits the last chunk of its final response or terminates with an error."),
+			metric.WithExplicitBucketBoundaries(agentDurationBuckets...))),
+		invokeWorkflowDuration: created(m.Float64Histogram("gen_ai.invoke_workflow.duration",
+			metric.WithUnit("s"),
+			metric.WithDescription("Records duration of GenAI workflow."),
+			metric.WithExplicitBucketBoundaries(workflowDurationBuckets...))),
+		invokeAgentInferenceCalls: created(m.Int64Histogram("gen_ai.invoke_agent.inference_calls",
+			metric.WithUnit("{inference_call}"),
+			metric.WithDescription("The number of inference (model) calls a GenAI agent makes during a single invocation."),
+			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
+		invokeAgentToolCalls: created(m.Int64Histogram("gen_ai.invoke_agent.tool_calls",
+			metric.WithUnit("{tool_call}"),
+			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
+			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
 	}
 }
 
@@ -119,4 +158,14 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 	i := newInstruments(mp)
 	original := instrumentsOverride.Swap(&i)
 	t.Cleanup(func() { instrumentsOverride.Store(original) })
+}
+
+// ErrorType returns the semconv error.type attribute for err, preferring an
+// API status code when err wraps a genai.APIError. Mirrors ADK Python:
+// https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
+func ErrorType(err error) attribute.KeyValue {
+	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
+		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
+	}
+	return semconv.ErrorType(err)
 }

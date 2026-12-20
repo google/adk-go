@@ -88,7 +88,7 @@ func TestInstrumentInvocation_NestedOpensNoSpan(t *testing.T) {
 			t.Fatalf("InstrumentInvocation() error = %v", err)
 		}
 	}
-	if !outer.IsRecording() {
+	if !outer.timed.span.IsRecording() {
 		t.Error("nested invocation ended the enclosing workflow span")
 	}
 	outer.End()
@@ -115,8 +115,8 @@ func TestInvocationWorkflowSpanOwnership(t *testing.T) {
 				return func(func(*session.Event, error) bool) {
 					invocation = trace.SpanFromContext(ctx)
 					if !resumeChild {
-						var owned trace.Span
-						ctx, owned = StartNodeSpan(ctx, ictx, OperationAgent{Agent: root})
+						var owned *InvocationSpan
+						ctx, owned = startAgentSpan(ctx, ictx, root)
 						owned.End()
 						if !trace.SpanFromContext(ctx).IsRecording() {
 							t.Fatal("root workflow ended the runner's span")
@@ -125,7 +125,7 @@ func TestInvocationWorkflowSpanOwnership(t *testing.T) {
 							t.Fatal("root workflow opened a duplicate span")
 						}
 					}
-					childCtx, childSpan := StartNodeSpan(ctx, ictx, OperationAgent{Agent: child})
+					childCtx, childSpan := startAgentSpan(ctx, ictx, child)
 					if trace.SpanContextFromContext(childCtx).Equal(invocation.SpanContext()) {
 						t.Fatal("child workflow reused the root span")
 					}
@@ -492,7 +492,7 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 			byModality := func(split map[string]float64) []metricPoint {
 				var out []metricPoint
 				for modality, n := range split {
-					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, genAITokenModality.String(modality)), Value: n})
+					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, attribute.String("gen_ai.token.modality", modality)), Value: n})
 				}
 				return out
 			}
