@@ -1973,3 +1973,51 @@ func TestGenerateContent_ContextCacheSwitchFromActiveCacheToRefusingModel(t *tes
 		t.Errorf("turn 3 CacheName = %q, want empty", got)
 	}
 }
+
+func TestGenerateContent_ContextCacheNilConfigLifecycle(t *testing.T) {
+	api := &fakeCacheAPI{expireTime: cacheTestNow.Add(time.Hour)}
+	m := newCacheTestModel(t, api, "test-model")
+	ctx := cacheTestContext(t)
+
+	req := cacheTestRequest(&model.ContextCacheConfig{})
+	req.Config = nil
+
+	// Turn 1: establishes the fingerprint-only metadata without creating a cache.
+	resp1 := generateOnce(t, ctx, m, req)
+	if resp1.CacheMetadata == nil || resp1.CacheMetadata.Active() {
+		t.Fatalf("turn 1 CacheMetadata = %+v, want fingerprint-only metadata", resp1.CacheMetadata)
+	}
+	if req.Config != nil {
+		t.Fatalf("turn 1 mutated req.Config to %+v, want nil", req.Config)
+	}
+
+	// Turn 2: crosses the token threshold and creates the cache via createCache with req.Config == nil.
+	req.CacheMetadata = resp1.CacheMetadata
+	req.PreviousPromptTokenCount = 5000
+	resp2 := generateOnce(t, ctx, m, req)
+	if len(api.creates) != 1 {
+		t.Fatalf("creates = %d, want 1", len(api.creates))
+	}
+	if resp2.CacheMetadata == nil || !resp2.CacheMetadata.Active() {
+		t.Fatalf("turn 2 CacheMetadata = %+v, want active cache", resp2.CacheMetadata)
+	}
+	if req.Config != nil {
+		t.Fatalf("turn 2 mutated req.Config to %+v, want nil", req.Config)
+	}
+
+	// Turn 3: reuses the active cache without creating another.
+	req.CacheMetadata = resp2.CacheMetadata
+	resp3 := generateOnce(t, ctx, m, req)
+	if len(api.creates) != 1 {
+		t.Fatalf("creates after reuse = %d, want 1", len(api.creates))
+	}
+	if got := api.generates[2]["cachedContent"]; got != resp2.CacheMetadata.CacheName {
+		t.Errorf("turn 3 generate cachedContent = %v, want %q", got, resp2.CacheMetadata.CacheName)
+	}
+	if resp3.CacheMetadata == nil || resp3.CacheMetadata.CacheName != resp2.CacheMetadata.CacheName {
+		t.Errorf("turn 3 CacheMetadata = %+v, want active cache %q", resp3.CacheMetadata, resp2.CacheMetadata.CacheName)
+	}
+	if req.Config != nil {
+		t.Fatalf("turn 3 mutated req.Config to %+v, want nil", req.Config)
+	}
+}
