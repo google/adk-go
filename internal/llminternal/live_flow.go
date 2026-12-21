@@ -315,6 +315,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 
 			connectedAt := time.Now()
+			var liveSessionID string
+			if liveSession.SetupComplete != nil {
+				liveSessionID = liveSession.SetupComplete.SessionID
+			}
 			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
 
 			cleanup := func() {
@@ -362,6 +366,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return
 					}
 					if resp != nil {
+						if resp.LiveSessionID == "" {
+							resp.LiveSessionID = liveSessionID
+						}
 						if resp.SessionResumptionHandle != "" {
 							if isIContext {
 								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
@@ -444,6 +451,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
+						(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
+						ev.LiveSessionID = ""
+					}
 					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
 						for _, part := range ev.LLMResponse.Content.Parts {
 							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
@@ -465,6 +476,15 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					hasContent := ev.LLMResponse.Content != nil
 					interrupted := ev.LLMResponse.Interrupted
 					turnComplete := ev.LLMResponse.TurnComplete
+					callResp := ev.LLMResponse
+					if len(fnCalls) > 0 && callResp.Content != nil {
+						callResp.Content = copyContent(callResp.Content)
+						for _, part := range callResp.Content.Parts {
+							if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
+								part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
+							}
+						}
+					}
 					shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
 					// On a barge-in (interrupted without turnComplete), deliver interrupted
 					// before saving model audio so callers can stop playback immediately;
@@ -496,7 +516,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						currentBackoff = policy.initialBackoff
 					}
 					if len(fnCalls) > 0 {
-						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &ev.LLMResponse, sess)
+						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, sess)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()
