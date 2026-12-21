@@ -223,6 +223,20 @@
         "value": 5
       }
     ],
+    "adk.experimental.invoke_agent.skill.loads": [
+      {
+        "attributes": {
+          "gen_ai.agent.name": "single_turn_agent"
+        },
+        "value": 0
+      },
+      {
+        "attributes": {
+          "gen_ai.agent.name": "task_agent"
+        },
+        "value": 0
+      }
+    ],
     "adk.experimental.invoke_agent.tool.input_tokens": [
       {
         "attributes": {
@@ -303,6 +317,15 @@
           "gen_ai.workflow.name": "my_workflow"
         },
         "value": 20
+      }
+    ],
+    "adk.experimental.invoke_workflow.skill.loads": [
+      {
+        "attributes": {
+          "adk.experimental.root_agent.name": "my_workflow",
+          "gen_ai.workflow.name": "my_workflow"
+        },
+        "value": 0
       }
     ],
     "adk.experimental.invoke_workflow.tool.input_tokens": [

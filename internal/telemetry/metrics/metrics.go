@@ -126,10 +126,13 @@ type instruments struct {
 	invokeAgentInferenceCalls    metric.Int64Histogram
 	invokeAgentToolCalls         metric.Int64Histogram
 	invokeAgentTokens            tokenHistograms
+	invokeAgentSkillLoads        metric.Int64Histogram
 	invokeWorkflowTokens         tokenHistograms
 	invokeWorkflowInferenceCalls metric.Int64Histogram
 	invokeWorkflowToolCalls      metric.Int64Histogram
 	invokeWorkflowCompactions    metric.Int64Histogram
+	invokeWorkflowSkillLoads     metric.Int64Histogram
+	skillLoads                   metric.Int64Counter
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
@@ -191,7 +194,11 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("{tool_call}"),
 			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
 			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
-		invokeAgentTokens:    newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeAgentSkillLoads: created(m.Int64Histogram("adk.experimental.invoke_agent.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of skill loads over one agent invocation."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
 		invokeWorkflowTokens: newTokenHistograms(m, "adk.experimental.invoke_workflow", "one workflow invocation, across every agent that ran in it"),
 		invokeWorkflowInferenceCalls: created(m.Int64Histogram("adk.experimental.invoke_workflow.inference_calls",
 			metric.WithUnit("1"),
@@ -205,6 +212,13 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("1"),
 			metric.WithDescription("Number of conversation compactions over one workflow invocation, across every agent that ran in it. Counts every summary produced, including one the runner then discards because a newer turn changed the session meanwhile. Recorded whether or not the workflow compacted, so the share of turns that do is readable off the unnested datapoints."),
 			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		invokeWorkflowSkillLoads: created(m.Int64Histogram("adk.experimental.invoke_workflow.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of skill loads over one workflow invocation, across every agent that ran in it."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		skillLoads: created(m.Int64Counter("adk.experimental.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of times a skill was loaded. Counts the attempt, so a load that resolved no skill is counted too, under its `error.type`."))),
 	}
 }
 
