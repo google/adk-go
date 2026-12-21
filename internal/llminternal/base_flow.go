@@ -26,13 +26,11 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
@@ -762,39 +760,6 @@ func toolNotFoundResponse(toolName string, availableTools []string) map[string]a
 	return map[string]any{"error": fmt.Sprintf("Invoking `%s()` failed as no tool with that name is available. The tools you can call are: %s. You could retry, but it is IMPORTANT that you only call a tool from that list.", toolName, available)}
 }
 
-type cancelledToolContext struct {
-	agent.Context
-	// Marker: this is one of ADK's own context types, so the identity procedure
-	// asks it rather than reading a session it does not have. Without it the
-	// procedure would fall back to the embedded tool context's Session(), which
-	// is nil by design, and a streaming tool that re-derives its context would
-	// lose the acting user.
-	adkcontext.Marker
-	cancelCtx context.Context
-}
-
-func (c *cancelledToolContext) Done() <-chan struct{} {
-	return c.cancelCtx.Done()
-}
-
-func (c *cancelledToolContext) Err() error {
-	return c.cancelCtx.Err()
-}
-
-func (c *cancelledToolContext) Deadline() (deadline time.Time, ok bool) {
-	return c.cancelCtx.Deadline()
-}
-
-func (c *cancelledToolContext) Value(key any) any {
-	// Fails closed rather than dereferencing: this type carries the identity
-	// marker, so the identity procedure asks it directly, and that ask can arrive
-	// from inside http.RoundTripper where net/http does not recover.
-	if c == nil || c.cancelCtx == nil {
-		return nil
-	}
-	return c.cancelCtx.Value(key)
-}
-
 // displayableToolResultText renders a tool result as text for the case where
 // SkipSummarization suppresses the LLM's own summary of it. It returns
 // ok=false for results that carry nothing worth showing: error responses,
@@ -1116,30 +1081,6 @@ func recoverToolPanic(toolCtx agent.Context, toolName, callback string, step fun
 	return step()
 }
 
-// recoverStreamPanic returns the stream of streamTool with a panic in it turned
-// into the error a panicking streaming function tool yields.
-func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.Context, args any) iter.Seq2[string, error] {
-	return func(yield func(string, error) bool) {
-		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
-		canYield := true
-		callerYield := yield
-		yield = func(chunk string, err error) bool {
-			canYield = false
-			canYield = callerYield(chunk, err)
-			return canYield
-		}
-		defer func() {
-			if r := recover(); r != nil {
-				if !canYield {
-					panic(r)
-				}
-				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
-			}
-		}()
-		streamTool.RunStream(toolCtx, args)(yield)
-	}
-}
-
 func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any) (map[string]any, error) {
 	return recoverToolPanic(toolCtx, tool.Name(), "BeforeTool", func() (map[string]any, error) {
 		if pluginManager := pluginManagerFromContext(toolCtx); pluginManager != nil {
@@ -1174,20 +1115,8 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	}
 
 	if liveSess == nil {
-		var sb strings.Builder
-		var runErr error
-		for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
-			if err != nil {
-				runErr = err
-				break
-			}
-			sb.WriteString(chunk)
-		}
-		var streamed map[string]any
-		if runErr == nil {
-			streamed = map[string]any{"result": sb.String()}
-		}
-		return f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+		streamed, err := collectStream(toolCtx, streamTool, args)
+		return f.finishToolCall(toolCtx, streamTool, args, streamed, err)
 	}
 
 	cancelCtx, cancel := toolCtx.WithAgentCancel()
@@ -1501,8 +1430,3 @@ type pluginManager interface {
 	RunAfterToolCallback(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error)
 	RunOnToolErrorCallback(ctx agent.Context, t tool.Tool, args map[string]any, err error) (map[string]any, error)
 }
-
-// Asserted rather than left to the [adkcontext.Marker] embed: dropping the embed
-// would also drop the import, breaking the build for an unrelated reason. This
-// fails on the type.
-var _ adkcontext.Source = (*cancelledToolContext)(nil)
