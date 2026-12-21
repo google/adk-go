@@ -409,6 +409,13 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// would hold neither the summary nor any record that compaction ran,
 		// and the same range would be summarized again on every trigger.
 		event.Actions.Compaction != nil ||
+		// createAiplatformpbEventActions only maps StateDelta, ArtifactDelta,
+		// and RequestedAuthConfigs; the remaining EventActions fields have no
+		// structured column mapping here and would be lost on reload.
+		event.Actions.TransferToAgent != "" ||
+		event.Actions.Escalate ||
+		event.Actions.SkipSummarization ||
+		len(event.Actions.RequestedToolConfirmations) > 0 ||
 		// Context cache state has no column either. Without it the next
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.
