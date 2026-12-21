@@ -62,8 +62,11 @@ type Config struct {
 	// redirect to any host and re-sends every header but Authorization and
 	// Cookie, so a key set through HeaderProvider or the transport would reach
 	// the redirect target. Return [http.ErrUseLastResponse] to refuse
-	// redirects as adk-python does, so the 3xx reaches the model as an error,
-	// or nil to follow them.
+	// redirects as adk-python does, so the 3xx reaches the model as an error.
+	// To follow them, return nil only while len(via) is below a limit such as
+	// 10, and an error after it: net/http applies its own limit of 10 only
+	// when CheckRedirect is nil, so one that always returns nil follows a
+	// redirect loop until the request times out or its context ends.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are

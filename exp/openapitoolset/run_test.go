@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,6 +29,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -593,6 +595,46 @@ func TestRunSendsBodyAndQuery(t *testing.T) {
 	}
 }
 
+// followRedirects is the bounded CheckRedirect Config.HTTPClient's doc
+// describes for following redirects: net/http's own limit of 10 applies only
+// when CheckRedirect is nil.
+func followRedirects(_ *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+// TestRunRedirectLoopStops checks that a server redirecting to itself ends
+// the call after the documented limit, with an error for the model.
+func TestRunRedirectLoopStops(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: &http.Client{CheckRedirect: followRedirects},
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/stats", Method: "get"},
+		Operation:  map[string]any{"operationId": "stats", "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := tool.run(context.Background(), map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if e, _ := got["error"].(string); !strings.Contains(e, "stopped after 10 redirects") {
+		t.Errorf("result = %v, want an error naming the redirect limit", got)
+	}
+	if n := requests.Load(); n != 10 {
+		t.Errorf("server got %d requests, want 10", n)
+	}
+}
+
 // TestRunRedirectFollowsCheckRedirect checks that the client's CheckRedirect
 // decides about a redirect to another host: refusing it keeps the header a
 // HeaderProvider set and the request body from reaching that host and gives
@@ -614,7 +656,7 @@ func TestRunRedirectFollowsCheckRedirect(t *testing.T) {
 	}{
 		{name: "refused GET 302", method: "get", status: http.StatusFound, checkRedirect: refuseRedirects},
 		{name: "refused POST 307", method: "post", status: http.StatusTemporaryRedirect, checkRedirect: refuseRedirects},
-		{name: "followed GET 302", method: "get", status: http.StatusFound, checkRedirect: func(*http.Request, []*http.Request) error { return nil }, wantFollowed: true},
+		{name: "followed GET 302", method: "get", status: http.StatusFound, checkRedirect: followRedirects, wantFollowed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotKeys, gotBodies []string

@@ -144,7 +144,7 @@ func checkHTTPClient(config string, c *http.Client) error {
 		return fmt.Errorf("openapitoolset: %s.HTTPClient is required", config)
 	}
 	if c.CheckRedirect == nil {
-		return fmt.Errorf("openapitoolset: %s.HTTPClient.CheckRedirect is required: return http.ErrUseLastResponse to refuse redirects, as adk-python does, or nil to follow them", config)
+		return fmt.Errorf("openapitoolset: %s.HTTPClient.CheckRedirect is required: return http.ErrUseLastResponse to refuse redirects, as adk-python does, or nil below a redirect limit to follow them", config)
 	}
 	return nil
 }
