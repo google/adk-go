@@ -27,14 +27,17 @@ const (
 	KindString Kind = iota + 1
 	// KindBool represents a boolean route (workflow.BoolRoute or bool element in workflow.MultiRoute).
 	KindBool
-	// KindOther represents any other concrete route (such as workflow.IntRoute,
-	// an empty workflow.MultiRoute, or a custom workflow.Route implementation).
+	// KindInt represents an integer route (workflow.IntRoute or int element in workflow.MultiRoute).
+	KindInt
+	// KindOther represents any other concrete route (such as an empty
+	// workflow.MultiRoute or a custom workflow.Route implementation).
 	KindOther
 )
 
 // Value describes one concrete route value on an outgoing workflow edge. Label
 // is the value in the form a node compares and reports: a quoted string for
-// KindString, "true" or "false" for KindBool, and a description otherwise.
+// KindString, "true" or "false" for KindBool, a decimal string (strconv.Itoa)
+// for KindInt, and a description otherwise.
 type Value struct {
 	Kind  Kind
 	Label string
