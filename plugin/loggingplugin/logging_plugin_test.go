@@ -135,22 +135,48 @@ type agentNameContext struct{ agent.Context }
 func (agentNameContext) AgentName() string { return "test_agent" }
 
 func TestAfterModelTokenUsageCountsToolUseAndThoughts(t *testing.T) {
-	p := &loggingPlugin{name: "test"}
-	resp := &model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-		PromptTokenCount:        100,
-		ToolUsePromptTokenCount: 20,
-		CandidatesTokenCount:    30,
-		ThoughtsTokenCount:      15,
-	}}
+	for _, tc := range []struct {
+		name  string
+		usage *genai.GenerateContentResponseUsageMetadata
+		want  string
+	}{
+		{
+			name: "tool-use prompt tokens and thoughts are counted",
+			usage: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:        100,
+				ToolUsePromptTokenCount: 20,
+				CandidatesTokenCount:    30,
+				ThoughtsTokenCount:      15,
+			},
+			want: "Token Usage - Input: 120, Output: 45",
+		},
+		{
+			// Neither extra count reported: the line stays the plain prompt and
+			// candidate counts it printed before the fix.
+			name: "neither is reported",
+			usage: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:        100,
+				ToolUsePromptTokenCount: 0,
+				CandidatesTokenCount:    30,
+				ThoughtsTokenCount:      0,
+			},
+			want: "Token Usage - Input: 100, Output: 30",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &loggingPlugin{name: "test"}
+			resp := &model.LLMResponse{UsageMetadata: tc.usage}
 
-	out := captureStdout(t, func() {
-		if _, err := p.afterModel(agentNameContext{}, resp, nil); err != nil {
-			t.Errorf("afterModel() error = %v", err)
-		}
-	})
+			out := captureStdout(t, func() {
+				if _, err := p.afterModel(agentNameContext{}, resp, nil); err != nil {
+					t.Errorf("afterModel() error = %v", err)
+				}
+			})
 
-	if want := "Token Usage - Input: 120, Output: 45"; !strings.Contains(out, want) {
-		t.Errorf("afterModel() output = %q, want it to contain %q", out, want)
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("afterModel() output = %q, want it to contain %q", out, tc.want)
+			}
+		})
 	}
 }
 
