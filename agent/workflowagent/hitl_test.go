@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -36,6 +37,86 @@ import (
 // =============================================================================
 // Tests
 // =============================================================================
+
+func TestWorkflowAgent_Resume_JoinAfterParallelHandoffs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		batched bool
+	}{
+		{name: "batched", batched: true},
+		{name: "separate turns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var publishes, audits atomic.Int32
+			svc := session.InMemoryService()
+			ask := func(name string) workflow.Node {
+				return newHitlNode(name, func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+					yield(workflow.NewRequestInputEvent(ctx, session.RequestInput{InterruptID: name}), nil)
+				})
+			}
+			run := func(content *genai.Content) int {
+				t.Helper()
+				left, right := ask("left"), ask("right")
+				join := workflow.NewJoinNode("join")
+				audit := newCountingHandlerNode("audit", &audits)
+				publish := workflow.NewFunctionNode("publish", func(_ agent.Context, answers map[string]any) (any, error) {
+					publishes.Add(1)
+					if !maps.Equal(answers, map[string]any{"left": "yes", "right": "no"}) {
+						t.Errorf("publish input = %v, want both review answers", answers)
+					}
+					return nil, nil
+				}, workflow.NodeConfig{})
+				a := makeAgent(t, []workflow.Edge{
+					{From: workflow.Start, To: left},
+					{From: workflow.Start, To: right},
+					{From: left, To: join},
+					{From: right, To: join},
+					{From: left, To: audit, Route: workflow.Default},
+					{From: right, To: audit, Route: workflow.Default},
+					{From: join, To: publish},
+				})
+				r, err := runner.New(runner.Config{AppName: "test", Agent: a, SessionService: svc, AutoCreateSession: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pauses := 0
+				for ev, err := range r.Run(t.Context(), "user", "session", content, agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ev.RequestedInput != nil {
+						pauses++
+					}
+				}
+				return pauses
+			}
+			pauses := run(genai.NewContentFromText("draft", genai.RoleUser))
+			if pauses != 2 {
+				t.Fatalf("review requests = %d, want 2", pauses)
+			}
+			left, right := resumeMessage("left", "yes"), resumeMessage("right", "no")
+			if tc.batched {
+				left.Parts = append(left.Parts, right.Parts...)
+				run(left)
+			} else {
+				run(left)
+				if got := publishes.Load(); got != 0 {
+					t.Errorf("publish calls after one reply = %d, want 0", got)
+				}
+				run(right)
+			}
+			t.Logf("pauses=%d publish_calls=%d audit_calls=%d", pauses, publishes.Load(), audits.Load())
+			if got := publishes.Load(); got != 1 {
+				t.Errorf("publish calls = %d, want 1", got)
+			}
+			if tc.batched {
+				if got := audits.Load(); got != 2 {
+					t.Errorf("audit calls = %d, want 2", got)
+				}
+			}
+		})
+	}
+}
 
 // TestWorkflowAgent_RunThenResume_Handoff exercises the canonical
 // round-trip: a fresh Run pauses on a node that requested input,

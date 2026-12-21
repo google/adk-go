@@ -57,12 +57,17 @@ type Case struct {
 	Scenario      Scenario
 	Capture       Capture
 	SchemaVersion SchemaVersion
+	// Experimental opts the case into ADK_EXPERIMENTAL_TELEMETRY=true.
+	Experimental bool
 }
 
-// ID names the case, and its golden: <scenario>/[<variant>-]<capture>-<schema>,
+// ID names the case, and its golden: <scenario>/[<variant>-][experimental-]<capture>-<schema>,
 // with the configuration spelled as the environment sets it.
 func (c Case) ID() string {
 	id := string(c.Capture) + "-" + string(c.SchemaVersion)
+	if c.Experimental {
+		id = "experimental-" + id
+	}
 	if v := c.Scenario.Variant(); v != "" {
 		id = v + "-" + id
 	}
@@ -80,4 +85,25 @@ func Matrix(variants ...Scenario) []Case {
 		}
 	}
 	return out
+}
+
+// ExperimentalCases returns s opted into ADK_EXPERIMENTAL_TELEMETRY=true under
+// no_content for both schema versions.
+func ExperimentalCases(s Scenario) []Case {
+	return []Case{
+		{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv136, Experimental: true},
+		{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv144, Experimental: true},
+	}
+}
+
+// ExperimentalCase144 returns s opted into ADK_EXPERIMENTAL_TELEMETRY=true
+// under no_content and otel_semconv_1_44.
+func ExperimentalCase144(s Scenario) Case {
+	return Case{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv144, Experimental: true}
+}
+
+// Case144 returns s without experimental telemetry under no_content and
+// otel_semconv_1_44.
+func Case144(s Scenario) Case {
+	return Case{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv144}
 }

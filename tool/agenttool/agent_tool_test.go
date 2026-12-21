@@ -17,6 +17,7 @@ package agenttool_test
 import (
 	"iter"
 	"log"
+	"maps"
 	"strings"
 	"testing"
 
@@ -1115,5 +1116,55 @@ func TestAgentTool_Run_SkipSummarizationNotSetOnInvalidArgs(t *testing.T) {
 				t.Error("SkipSummarization = true after invalid arguments, want false so the parent model can retry")
 			}
 		})
+	}
+}
+
+func TestAgentTool_Run_ForwardsTempState(t *testing.T) {
+	var gotState map[string]any
+	child, err := agent.New(agent.Config{
+		Name: "state_reader",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				gotState = maps.Collect(ctx.Session().State().All())
+				event := session.NewEvent(ctx, ctx.InvocationID())
+				event.Author = "state_reader"
+				event.Content = genai.NewContentFromText("done", genai.RoleModel)
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	toolCtx := createToolContext(t, child)
+	for k, v := range map[string]any{
+		"app:theme":     "dark",
+		"user:locale":   "en",
+		"topic":         "go",
+		"temp:scratch":  "secret",
+		"_adk_internal": "skip",
+	} {
+		if err := toolCtx.State().Set(k, v); err != nil {
+			t.Fatalf("State().Set(%q) error = %v", k, err)
+		}
+	}
+
+	toolImpl, ok := agenttool.New(child, nil).(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+	if _, err := toolImpl.Run(toolCtx, map[string]any{"request": "check state"}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	wantState := map[string]any{
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+		"temp:scratch": "secret",
+	}
+	if diff := cmp.Diff(wantState, gotState); diff != "" {
+		t.Errorf("sub-agent state mismatch (-want +got):\n%s", diff)
 	}
 }
