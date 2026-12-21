@@ -34,6 +34,9 @@
 //     by TypeSafe's Jev decision models
 //   - [google.golang.org/adk/v2/exp/fallbackmodel]: a model that tries a list
 //     of models in order, moving on when one fails with a retriable status
+//   - [google.golang.org/adk/v2/exp/traced]: records the model and tool calls
+//     of an agent that makes them itself with llmagent's spans, log records
+//     and metrics
 //   - [google.golang.org/adk/v2/exp/vertexairagtool]: a tool that grounds responses
 //     on a Vertex AI RAG corpus
 package exp
