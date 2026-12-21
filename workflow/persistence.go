@@ -183,8 +183,8 @@ type nodeScanState struct {
 	// (insertion-ordered for stable reconstruction).
 	interrupts []string
 	seen       map[string]struct{}
-	// resolved maps an interrupt ID to the (last) user response.
-	resolved map[string]any
+	// Keep the last raw reply for each interrupt until schema validation.
+	resolved map[string]map[string]any
 	// resolvedCount maps an interrupt ID to how many user
 	// FunctionResponse events in history resolved it. 1 means the
 	// response arrived this turn for the first time; >1 means a
@@ -328,7 +328,11 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 	scanFor := func(name string) *nodeScanState {
 		s := scans[name]
 		if s == nil {
-			s = &nodeScanState{resolved: map[string]any{}, resolvedCount: map[string]int{}, schemas: map[string]*jsonschema.Schema{}}
+			s = &nodeScanState{
+				resolved:      map[string]map[string]any{},
+				resolvedCount: map[string]int{},
+				schemas:       map[string]*jsonschema.Schema{},
+			}
 			scans[name] = s
 		}
 		return s
@@ -368,7 +372,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
 					sf.finished = false
 				}
-				sf.resolved[fr.ID] = unwrapResponse(fr.Response, sf.schemas[fr.ID])
+				sf.resolved[fr.ID] = fr.Response
 				sf.resolvedCount[fr.ID]++
 			}
 			continue
@@ -586,12 +590,19 @@ func rerunsOnResume(node Node) bool {
 // consumed.
 func validateResolved(scan *nodeScanState) (map[string]any, error) {
 	resumed := map[string]any{}
-	for id, resp := range scan.resolved {
+	for id, data := range scan.resolved {
 		if _, done := scan.consumed[id]; done {
 			continue
 		}
+		resp := unwrapResponse(data)
 		if sc := scan.schemas[id]; sc != nil {
 			validated, err := validateResumeResponse(resp, sc)
+			// A single result can also be a field of the answer. Prefer a valid
+			// unwrapped reply so existing Go clients can still wrap whole objects.
+			_, hasResult := data["result"]
+			if err != nil && len(data) == 1 && hasResult && sc.Properties["result"] != nil {
+				validated, err = validateResumeResponse(data, sc)
+			}
 			if err != nil {
 				return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
 			}
@@ -874,17 +885,12 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 // unwrapResponse extracts the original value from a FunctionResponse
 // payload. A sole single-key wrapper — {"result": v} (adk-python),
 // {"response": v} or {"payload": v} (adk-go) — is unwrapped, with
-// string values JSON-parsed when possible. An object schema that declares
-// its own result field keeps that field as part of the reply, as in
-// adk-python's RequestInput resume.
-func unwrapResponse(data map[string]any, schema *jsonschema.Schema) any {
+// string values JSON-parsed when possible; anything else passes
+// through. Mirrors adk-python _unwrap_response, extended with the
+// adk-go keys for cross-runtime sessions.
+func unwrapResponse(data map[string]any) any {
 	if len(data) != 1 {
 		return data
-	}
-	if _, ok := data["result"]; ok && schema != nil && schema.Type == "object" {
-		if resultSchema := schema.Properties["result"]; resultSchema != nil {
-			return unwrapDeclaredResult(data, schema, resultSchema)
-		}
 	}
 	for _, key := range []string{"result", "response", "payload"} {
 		v, ok := data[key]
@@ -901,68 +907,4 @@ func unwrapResponse(data map[string]any, schema *jsonschema.Schema) any {
 		return v
 	}
 	return data
-}
-
-// A frontend can wrap the text of a complete JSON reply in result.
-// For text fields, use the decoded object only if its keys match the
-// response schema. Other JSON text is part of the result string.
-func unwrapDeclaredResult(data map[string]any, schema, resultSchema *jsonschema.Schema) any {
-	text, ok := data["result"].(string)
-	if !ok {
-		return data
-	}
-	var decoded any
-	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
-		return data
-	}
-	object, ok := decoded.(map[string]any)
-	if !ok {
-		return data
-	}
-	if schemaExpectsReplyText(resultSchema) {
-		if len(object) == 0 {
-			return data
-		}
-		for key := range object {
-			if _, ok := schema.Properties[key]; !ok {
-				return data
-			}
-		}
-	}
-	return object
-}
-
-// schemaExpectsReplyText mirrors adk-python's check for an explicit
-// string type with optional null, including flat anyOf/oneOf schemas.
-func schemaExpectsReplyText(schema *jsonschema.Schema) bool {
-	options := schema.AnyOf
-	if len(options) == 0 {
-		options = schema.OneOf
-	}
-	if schema.Type != "" || len(schema.Types) > 0 {
-		options = []*jsonschema.Schema{schema}
-	}
-	acceptsString := false
-	for _, option := range options {
-		if option == nil {
-			return false
-		}
-		types := option.Types
-		if option.Type != "" {
-			types = []string{option.Type}
-		}
-		if len(types) == 0 {
-			return false
-		}
-		for _, typ := range types {
-			switch typ {
-			case "string":
-				acceptsString = true
-			case "null":
-			default:
-				return false
-			}
-		}
-	}
-	return acceptsString
 }

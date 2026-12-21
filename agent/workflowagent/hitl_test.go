@@ -241,81 +241,96 @@ func TestWorkflowAgent_Resume_NoMatchingResponse(t *testing.T) {
 // the handler unchanged (the validator coerces but here the
 // shape already matches).
 func TestWorkflowAgent_Resume_SchemaValidation_Pass(t *testing.T) {
-	for _, key := range []string{"payload", "result"} {
-		t.Run(key, func(t *testing.T) {
-			var handlerInput atomic.Value
-			asker := newAskerNode("approval", "decide", approvalSchema())
-			handler := newMapHandlerNode("handler", &handlerInput)
-			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
-			sess := newFakeSession()
+	var handlerInput atomic.Value
+	asker := newAskerNode("approval", "decide", approvalSchema())
+	handler := newMapHandlerNode("handler", &handlerInput)
 
-			runFreshTurn(t, sess, a, "x")
-			reply := resumeMessage("approval", nil)
-			reply.Parts[0].FunctionResponse.Response = map[string]any{key: map[string]any{"approved": true}}
-			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+	a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+	sess := newFakeSession()
 
-			got, ok := handlerInput.Load().(map[string]any)
-			if !ok || got["approved"] != true {
-				t.Errorf("handler input = %T, want map with approved=true", handlerInput.Load())
-			}
-		})
+	runFreshTurn(t, sess, a, "x")
+	drainAgent(t, sess, a.Run(newMockCtx(sess, a, resumeMessage("approval", map[string]any{"approved": true}))), nil)
+
+	got, ok := handlerInput.Load().(map[string]any)
+	if !ok || got["approved"] != true {
+		t.Errorf("handler input = %v, want map with approved=true", handlerInput.Load())
 	}
 }
 
 func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
-	stringSchema := &jsonschema.Schema{Type: "string"}
-	objectResult := map[string]any{"approved": true}
+	type decision struct {
+		Result string `json:"result"`
+	}
+	nullable, err := jsonschema.For[*decision](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultSchema := func(field *jsonschema.Schema) *jsonschema.Schema {
+		return &jsonschema.Schema{
+			Type:       "object",
+			Properties: map[string]*jsonschema.Schema{"result": field},
+			Required:   []string{"result"},
+		}
+	}
+	text := resultSchema(&jsonschema.Schema{Type: "string"})
+	approved := map[string]any{"result": "approved"}
+	object := map[string]any{"approved": true}
 	for _, tc := range []struct {
-		name         string
-		resultSchema *jsonschema.Schema
-		value        any
-		want         map[string]any
+		name    string
+		schema  *jsonschema.Schema
+		reply   map[string]any
+		want    any
+		wantErr error
 	}{
-		{name: "string field", resultSchema: stringSchema, value: "approved", want: map[string]any{"result": "approved"}},
-		{name: "encoded object reply", resultSchema: stringSchema, value: "{\"result\":\"approved\"}", want: map[string]any{"result": "approved"}},
+		{name: "string field", schema: text, reply: approved, want: approved},
+		{name: "nullable object", schema: nullable, reply: approved, want: approved},
 		{
-			name:         "literal JSON with an undeclared field",
-			resultSchema: stringSchema,
-			value:        `{"result":"approved","extra":true}`,
-			want:         map[string]any{"result": `{"result":"approved","extra":true}`},
+			name:   "object field",
+			schema: resultSchema(&jsonschema.Schema{Type: "object"}),
+			reply:  map[string]any{"result": object},
+			want:   map[string]any{"result": object},
 		},
-		{name: "literal empty object", resultSchema: stringSchema, value: "{}", want: map[string]any{"result": "{}"}},
-		{name: "literal JSON null", resultSchema: stringSchema, value: "null", want: map[string]any{"result": "null"}},
-		{name: "object field", resultSchema: &jsonschema.Schema{Type: "object"}, value: objectResult, want: map[string]any{"result": objectResult}},
+		{name: "literal empty object", schema: text, reply: map[string]any{"result": "{}"}, want: map[string]any{"result": "{}"}},
+		{name: "literal JSON null", schema: text, reply: map[string]any{"result": "null"}, want: map[string]any{"result": "null"}},
 		{
-			name:         "nullable string field",
-			resultSchema: &jsonschema.Schema{Types: []string{"null", "string"}},
-			value:        "{\"extra\":true}",
-			want:         map[string]any{"result": "{\"extra\":true}"},
+			name:   "literal JSON object",
+			schema: text,
+			reply:  map[string]any{"result": `{"result":true}`},
+			want:   map[string]any{"result": `{"result":true}`},
+		},
+		{name: "wrapped object", schema: text, reply: map[string]any{"result": approved}, want: approved},
+		{name: "wrapper without a result field", schema: approvalSchema(), reply: map[string]any{"result": object}, want: object},
+		{name: "encoded object", schema: text, reply: map[string]any{"result": `{"result":"approved"}`}, want: approved},
+		{
+			name:   "encoded object with allowed extra field",
+			schema: text,
+			reply:  map[string]any{"result": `{"result":"approved","extra":true}`},
+			want:   map[string]any{"result": "approved", "extra": true},
 		},
 		{
-			name:         "string or null alternatives",
-			resultSchema: &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Type: "string"}, {Type: "null"}}},
-			value:        "{}",
-			want:         map[string]any{"result": "{}"},
+			name:    "undeclared result is a wrapper",
+			schema:  &jsonschema.Schema{Type: "object"},
+			reply:   approved,
+			wantErr: workflow.ErrInvalidResumeResponse,
 		},
 		{
-			name:         "encoded object with an additional field",
-			resultSchema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Type: "string"}, {Type: "object"}}},
-			value:        "{\"result\":\"approved\",\"extra\":true}",
-			want:         map[string]any{"result": "approved", "extra": true},
+			name:    "payload is a wrapper even with a result field",
+			schema:  &jsonschema.Schema{Type: "object", Properties: text.Properties},
+			reply:   map[string]any{"payload": "approved"},
+			wantErr: workflow.ErrInvalidResumeResponse,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var handlerInput atomic.Value
-			asker := newAskerNode("approval", "decide", &jsonschema.Schema{
-				Type:       "object",
-				Properties: map[string]*jsonschema.Schema{"result": tc.resultSchema},
-				Required:   []string{"result"},
-			})
+			asker := newAskerNode("approval", "decide", tc.schema)
 			handler := newMapHandlerNode("handler", &handlerInput)
 			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
 			sess := newFakeSession()
 
 			runFreshTurn(t, sess, a, "start")
 			reply := resumeMessage("approval", nil)
-			reply.Parts[0].FunctionResponse.Response = map[string]any{"result": tc.value}
-			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+			reply.Parts[0].FunctionResponse.Response = tc.reply
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), tc.wantErr)
 
 			if got := handlerInput.Load(); !cmp.Equal(got, tc.want) {
 				t.Errorf("handler input (%T) does not match the expected reply object", got)
