@@ -264,10 +264,7 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 		// panic in it ends the test process.
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			streams.mu.Lock()
-			running := len(streams.activeTools["custom_stream"])
-			streams.mu.Unlock()
-			if running == 0 {
+			if trackedStreamCount(streams) == 0 {
 				return
 			}
 			if time.Now().After(deadline) {
@@ -370,9 +367,14 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 
 	var cancelCount int
 	var cancelMu sync.Mutex
+	var started, exited sync.WaitGroup
+	started.Add(2)
+	exited.Add(2)
 
 	handler := func(ctx agent.Context, args Args) iter.Seq2[string, error] {
 		return func(yield func(string, error) bool) {
+			started.Done()
+			defer exited.Done()
 			for i := 0; ; i++ {
 				time.Sleep(time.Millisecond)
 				select {
@@ -443,12 +445,10 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	streams.mu.Lock()
-	tasks, exists := streams.activeTools["count_forever"]
-	streams.mu.Unlock()
-	if !exists || len(tasks) != 2 {
-		t.Fatalf("expected 2 active tasks, found: %v", tasks)
+	if got := trackedStreamCountFor(streams, "count_forever"); got != 2 {
+		t.Fatalf("expected 2 tracked streams, found: %d", got)
 	}
+	started.Wait()
 
 	respStop := &model.LLMResponse{
 		Content: &genai.Content{
@@ -482,7 +482,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Errorf("unexpected stop status: %s", status)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	exited.Wait()
 
 	cancelMu.Lock()
 	gotCancels := cancelCount
@@ -491,11 +491,8 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Errorf("expected exactly 2 goroutines to be canceled, got: %d", gotCancels)
 	}
 
-	streams.mu.Lock()
-	tasksAfter := streams.activeTools["count_forever"]
-	streams.mu.Unlock()
-	if len(tasksAfter) != 0 {
-		t.Errorf("expected registry to be empty after cancellation, got: %v", tasksAfter)
+	if got := trackedStreamCount(streams); got != 0 {
+		t.Errorf("expected registry to be empty after cancellation, got: %d", got)
 	}
 }
 
@@ -1008,9 +1005,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		var registered bool
 		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-				streams.mu.Lock()
-				registered = len(streams.activeTools["test_stream"]) == 1
-				streams.mu.Unlock()
+				registered = trackedStreamCountFor(streams, "test_stream") == 1
 				return nil, nil
 			},
 		}}
@@ -1057,10 +1052,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 			if ran.Load() {
 				t.Error("streaming tool started after it was stopped")
 			}
-			streams.mu.Lock()
-			left := len(streams.activeTools["test_stream"])
-			streams.mu.Unlock()
-			if left != 0 {
+			if left := trackedStreamCountFor(streams, "test_stream"); left != 0 {
 				t.Errorf("%d streaming tools still registered, want 0", left)
 			}
 		})
@@ -1095,10 +1087,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		if ran.Load() {
 			t.Error("streaming tool ran, want it not to start")
 		}
-		streams.mu.Lock()
-		left := len(streams.activeTools["test_stream"])
-		streams.mu.Unlock()
-		if left != 0 {
+		if left := trackedStreamCount(streams); left != 0 {
 			t.Errorf("%d streaming tools still registered, want 0", left)
 		}
 	})
