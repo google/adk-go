@@ -954,3 +954,93 @@ func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
 	}
 	checkState(t, "List", listed.Sessions[0].State())
 }
+
+func Test_inMemoryService_AppendEventZeroTimestamp(t *testing.T) {
+	t0 := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	s := session.InMemoryService()
+
+	if _, err := s.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t0 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	}); err != nil {
+		t.Fatalf("Create(s1) error = %v", err)
+	}
+	c2, err := s.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t1 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+	})
+	if err != nil {
+		t.Fatalf("Create(s2) error = %v", err)
+	}
+
+	ev := &session.Event{
+		ID:           "e1",
+		Author:       "user",
+		InvocationID: "inv1",
+	}
+	appendCtx := platform.WithTimeProvider(t.Context(), func() time.Time { return t2 })
+	if err := s.AppendEvent(appendCtx, c2.Session, ev); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	if got := c2.Session.LastUpdateTime(); !got.Equal(t2) {
+		t.Errorf("LastUpdateTime() = %v, want %v", got, t2)
+	}
+
+	listed, err := s.List(t.Context(), &session.ListRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	var gotIDs []string
+	for _, sess := range listed.Sessions {
+		gotIDs = append(gotIDs, sess.ID())
+	}
+	if want := []string{"s1", "s2"}; !slices.Equal(gotIDs, want) {
+		t.Errorf("List() order = %v, want %v", gotIDs, want)
+	}
+
+	got, err := s.Get(t.Context(), &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+		After:     t1.Add(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Session.Events().Len() != 1 {
+		t.Errorf("Get(After) returned %d events, want 1", got.Session.Events().Len())
+	}
+}
+
+// TestInMemoryService_AppendEvent_KeepsLiveSessionID checks that the
+// in-memory service keeps an event's live session id. It fails if
+// AppendEvent copies the response field by field and leaves LiveSessionID
+// out.
+func TestInMemoryService_AppendEvent_KeepsLiveSessionID(t *testing.T) {
+	ctx := t.Context()
+	service := session.InMemoryService()
+	createResp, err := service.Create(ctx, &session.CreateRequest{AppName: "app-live", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	event := &session.Event{ID: "e1", InvocationID: "inv1", Author: "model"}
+	event.LiveSessionID = "live-mem-1"
+
+	if err := service.AppendEvent(ctx, createResp.Session, event); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	got, err := service.Get(ctx, &session.GetRequest{AppName: "app-live", UserID: "user", SessionID: createResp.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got := got.Session.Events().At(0).LiveSessionID; got != "live-mem-1" {
+		t.Errorf("stored LiveSessionID = %q, want \"live-mem-1\"", got)
+	}
+}

@@ -40,6 +40,12 @@ func TestEventSearchText(t *testing.T) {
 			want:     "café 乌龙 i\u0307stanbul",
 		},
 		{
+			name:     "keep marks in script runs",
+			parts:    []*genai.Part{{Text: "Room 1\ufe0f\u20e3 \ufe0f \u0301\u0e02\u0e49\u0e32\u0e27"}},
+			maxBytes: 40,
+			want:     "room 1\ufe0f\u20e3 \u0e02\u0e49\u0e32\u0e27",
+		},
+		{
 			name:     "truncate at UTF-8 boundary",
 			parts:    []*genai.Part{{Text: "乌龙茶"}},
 			maxBytes: 7,
