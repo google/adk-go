@@ -119,9 +119,6 @@ func WithMCPHeaders(h map[string]string) MCPToolsetOption {
 // use the server-side name. The last call wins; without the option, tools keep
 // their server-side names.
 //
-// A future major version (v3) is planned to prefix by default. Pass false to
-// keep server-side names across that change.
-//
 // Prefixed names are what tool callbacks, confirmation providers and
 // [tool.FilterToolset] predicates see, and what a model's function calls and
 // a saved session contain, so turning the option on for an existing agent
@@ -134,8 +131,7 @@ func WithMCPHeaders(h map[string]string) MCPToolsetOption {
 // characters). A resource name used as the prefix is long.
 //
 // adk-python always prefixes. Where this option differs from it:
-//   - It is off by default in v2, because turning it on renames existing
-//     tools.
+//   - It is off by default, because turning it on renames existing tools.
 //   - An empty display name falls back to the resource name. adk-python falls
 //     back only when the record has no displayName, and an empty one gives no
 //     prefix.
@@ -459,9 +455,9 @@ func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolset
 		},
 	}
 	if ec.toolNamePrefix {
-		// adk-python keeps an explicit empty displayName. MCPServer.DisplayName
-		// is a string, so an empty value and an absent one look the same, and
-		// both fall back.
+		// adk-python uses an explicit empty displayName as is, which gives no
+		// prefix. MCPServer.DisplayName is a string, so an empty value and an
+		// absent one look the same, and both fall back.
 		prefix := cleanName(cmp.Or(server.DisplayName, name))
 		if prefix == "" {
 			// adk-python adds no prefix here (base_toolset.py:162). A caller
