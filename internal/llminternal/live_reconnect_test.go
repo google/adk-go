@@ -953,3 +953,75 @@ func TestRunLiveCeilingIgnoresConsumerLatency(t *testing.T) {
 		t.Errorf("session ended with %v, want the short-lived-connection ceiling to fire", streamErr)
 	}
 }
+
+func TestResumptionConfig(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		existing   *genai.SessionResumptionConfig
+		handle     string
+		isVertexAI bool
+		want       *genai.SessionResumptionConfig
+	}{
+		{
+			name:       "empty handle keeps nil existing",
+			existing:   nil,
+			handle:     "",
+			isVertexAI: true,
+			want:       nil,
+		},
+		{
+			name:       "empty handle preserves existing handle",
+			existing:   &genai.SessionResumptionConfig{Handle: "prev-handle"},
+			handle:     "",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "prev-handle"},
+		},
+		{
+			name:       "new handle creates config on Gemini API",
+			existing:   nil,
+			handle:     "h1",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "h1"},
+		},
+		{
+			name:       "new handle sets Transparent on Vertex AI",
+			existing:   nil,
+			handle:     "h1",
+			isVertexAI: true,
+			want:       &genai.SessionResumptionConfig{Handle: "h1", Transparent: true},
+		},
+		{
+			name:       "rotates handle without mutating existing and preserves Transparent",
+			existing:   &genai.SessionResumptionConfig{Handle: "h1", Transparent: true},
+			handle:     "h2",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "h2", Transparent: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var origCopy genai.SessionResumptionConfig
+			if tc.existing != nil {
+				origCopy = *tc.existing
+			}
+			got := resumptionConfig(tc.existing, tc.handle, tc.isVertexAI)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("resumptionConfig() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("resumptionConfig() = nil, want %+v", tc.want)
+			}
+			if *got != *tc.want {
+				t.Errorf("resumptionConfig() = %+v, want %+v", *got, *tc.want)
+			}
+			if tc.existing != nil && *tc.existing != origCopy {
+				t.Errorf("existing was mutated: got %+v, want %+v", *tc.existing, origCopy)
+			}
+		})
+	}
+}
