@@ -15,6 +15,7 @@
 package tokenusage
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -36,9 +37,9 @@ func TestFromMetadata(t *testing.T) {
 		in   genai.GenerateContentResponseUsageMetadata
 		want Usage
 	}{
-		{"input all present", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, ToolUsePromptTokenCount: 5}, Usage{Input: 15}},
+		{"input all present", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, ToolUsePromptTokenCount: 5}, Usage{Input: 15, ToolInput: 5}},
 		{"input only prompt", genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10}, Usage{Input: 10}},
-		{"input only tool", genai.GenerateContentResponseUsageMetadata{ToolUsePromptTokenCount: 5}, Usage{Input: 5}},
+		{"input only tool", genai.GenerateContentResponseUsageMetadata{ToolUsePromptTokenCount: 5}, Usage{Input: 5, ToolInput: 5}},
 		{"output all present", genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 20, ThoughtsTokenCount: 8}, Usage{Output: 28, Reasoning: 8}},
 		{"output only candidates", genai.GenerateContentResponseUsageMetadata{CandidatesTokenCount: 20}, Usage{Output: 20}},
 		{"output only thoughts", genai.GenerateContentResponseUsageMetadata{ThoughtsTokenCount: 8}, Usage{Output: 8, Reasoning: 8}},
@@ -46,7 +47,7 @@ func TestFromMetadata(t *testing.T) {
 		{
 			"every count",
 			genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 100, ToolUsePromptTokenCount: 20, CandidatesTokenCount: 30, ThoughtsTokenCount: 15, CachedContentTokenCount: 60, TotalTokenCount: 9999},
-			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15},
+			Usage{Input: 120, Output: 45, CacheRead: 60, Reasoning: 15, ToolInput: 20},
 		},
 		{
 			// The input details cover both prompt and tool-use tokens.
@@ -58,7 +59,7 @@ func TestFromMetadata(t *testing.T) {
 				CachedContentTokenCount: 8, CacheTokensDetails: text(8),
 			},
 			Usage{
-				Input: 25, Output: 30, CacheRead: 8,
+				Input: 25, Output: 30, CacheRead: 8, ToolInput: 5,
 				InputDetails:     append(text(20), image(5)...),
 				OutputDetails:    text(30),
 				CacheReadDetails: text(8),
@@ -128,5 +129,95 @@ func TestFromResponses(t *testing.T) {
 				t.Errorf("FromResponses() mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestUsageReported(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   Usage
+		want bool
+	}{
+		{"zero value", Usage{}, false},
+		{"input only", Usage{Input: 1}, true},
+		{"output only", Usage{Output: 1}, true},
+		{"cache and tool without input or output", Usage{CacheRead: 5, ToolInput: 3}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.in.Reported(); got != tc.want {
+				t.Errorf("%+v.Reported() = %t, want %t", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUsageTotalAndAdd(t *testing.T) {
+	var total Usage
+	if got := total.Total(); got != 0 {
+		t.Errorf("zero Usage.Total() = %d, want 0", got)
+	}
+	total.Add(Usage{
+		Input:        120,
+		Output:       45,
+		CacheRead:    60,
+		CacheWrite:   10,
+		Reasoning:    15,
+		ToolInput:    20,
+		InputDetails: []*genai.ModalityTokenCount{{Modality: genai.MediaModalityText, TokenCount: 120}},
+	})
+	total.Add(Usage{
+		Input:         80,
+		Output:        25,
+		CacheRead:     30,
+		CacheWrite:    5,
+		Reasoning:     7,
+		ToolInput:     12,
+		OutputDetails: []*genai.ModalityTokenCount{{Modality: genai.MediaModalityText, TokenCount: 25}},
+	})
+	want := Usage{
+		Input:      200,
+		Output:     70,
+		CacheRead:  90,
+		CacheWrite: 15,
+		Reasoning:  22,
+		ToolInput:  32,
+	}
+	if diff := cmp.Diff(want, total); diff != "" {
+		t.Errorf("Add() mismatch (-want +got):\n%s", diff)
+	}
+	if got := total.Total(); got != 270 {
+		t.Errorf("Total() = %d, want 270", got)
+	}
+}
+
+func TestAccumulator(t *testing.T) {
+	var acc Accumulator
+	if got, ok := acc.Snapshot(); ok || !cmp.Equal(got, Usage{}) {
+		t.Fatalf("empty Snapshot() = (%+v, %t), want (zero, false)", got, ok)
+	}
+
+	const workers = 4
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			acc.Add(Usage{Input: 10, Output: 3, CacheRead: 2, Reasoning: 1, ToolInput: 1})
+			acc.Add(Usage{CacheRead: 99, ToolInput: 99}) // unreported: ignored
+		})
+	}
+	wg.Wait()
+
+	got, ok := acc.Snapshot()
+	if !ok {
+		t.Fatal("Snapshot() reported = false, want true")
+	}
+	want := Usage{Input: 40, Output: 12, CacheRead: 8, Reasoning: 4, ToolInput: 4}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Snapshot() mismatch (-want +got):\n%s", diff)
+	}
+
+	var outOnly Accumulator
+	outOnly.Add(Usage{Output: 15, Reasoning: 4})
+	if got, ok := outOnly.Snapshot(); !ok || got.Output != 15 || got.Total() != 15 {
+		t.Errorf("output-only Snapshot() = (%+v, %t), want (Output=15 Total=15, true)", got, ok)
 	}
 }
