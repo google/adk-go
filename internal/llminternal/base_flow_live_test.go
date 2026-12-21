@@ -153,7 +153,7 @@ func blockUntilClientCloses(conn *websocket.Conn) {
 }
 
 // runLiveStacks returns the goroutine stacks still parked inside RunLive's
-// producer/consumer closures, and their count.
+// run/connection loops, and their count.
 func runLiveStacks() (int, string) {
 	// runtime.Stack silently truncates when the dump outgrows buf, which would
 	// hide leaked goroutines and turn this helper into a false pass. Grow until
@@ -169,7 +169,9 @@ func runLiveStacks() (int, string) {
 	}
 	var leaked []string
 	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
-		if strings.Contains(g, "llminternal.(*Flow).RunLive") {
+		if strings.Contains(g, "llminternal.(*Flow).RunLive") ||
+			strings.Contains(g, "llminternal.(*liveRun).") ||
+			strings.Contains(g, "llminternal.(*liveConnLoop).") {
 			leaked = append(leaked, g)
 		}
 	}
@@ -313,7 +315,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 		{
 			// Same connection-loss shape as the case above, but the queued
 			// request carries RealtimeInput rather than Content, so the sender
-			// fails inside SendRealtime — the third errChan send site. Without
+			// fails inside SendRealtime — the third errCh send site. Without
 			// its guard the sender strands just as it does for SendContent.
 			name: "realtime sender error after connection loss does not leak",
 			serveConn: func(connNum int, conn *websocket.Conn) {
@@ -404,7 +406,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 			// A close frame with a non-resumable code must surface as an error
 			// to the caller and terminate the flow after a single connection.
 			//
-			// This case passes with or without the errChan guards: the sender
+			// This case passes with or without the errCh guards: the sender
 			// exits through the existing connCtx.Done() arm, so nothing is
 			// stranded. It pins the terminal-path behavior; it is not a
 			// regression guard for the leak.

@@ -241,7 +241,7 @@ func waitBeforeReconnect(ctx context.Context, stop <-chan struct{}, d time.Durat
 // isResumable reports whether a live-connection error means the socket is
 // gone and the flow should reconnect, rather than surface the error and stop.
 //
-// Both the reader and the sender goroutine report into the same errChan and
+// Both the reader and the sender goroutine report into the same errCh and
 // the flow acts on whichever arrives first, so the two must classify the same
 // connection loss the same way. They do not produce the same text. The reader
 // usually sees the websocket close ("close 1006 ... unexpected EOF"), and on a
@@ -263,7 +263,7 @@ func waitBeforeReconnect(ctx context.Context, stop <-chan struct{}, d time.Durat
 // failed write in an error whose Temporary() is always false, so a timed-out
 // write over wss:// keeps the *net.OpError and resumes. So on Linux a
 // timed-out connection resumes or ends depending on which goroutine reaches
-// errChan first, unless the timeout lands on a wss:// write. On Windows the
+// errCh first, unless the timeout lands on a wss:// write. On Windows the
 // timeout is WSAETIMEDOUT (10060) and the other call gets WSAECONNRESET
 // (10054). Go treats neither as temporary, so both keep the *net.OpError and
 // the connection resumes whichever goroutine reports first.
