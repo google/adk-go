@@ -418,27 +418,28 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		DelayMS int `json:"delay_ms"`
 	}
 
-	var cancelCount int
-	var cancelMu sync.Mutex
-
+	started := make(chan struct{}, 2)
+	stopped := make(chan struct{}, 2)
 	handler := func(ctx agent.Context, args Args) iter.Seq2[string, error] {
 		return func(yield func(string, error) bool) {
+			started <- struct{}{}
+			defer func() { stopped <- struct{}{} }()
 			for i := 0; ; i++ {
 				time.Sleep(time.Millisecond)
-				select {
-				case <-ctx.Done():
-					cancelMu.Lock()
-					cancelCount++
-					cancelMu.Unlock()
-					return
-				default:
-				}
-				if !yield(fmt.Sprintf("number %d", i), nil) {
-					cancelMu.Lock()
-					cancelCount++
-					cancelMu.Unlock()
+				if ctx.Err() != nil || !yield(fmt.Sprintf("number %d", i), nil) {
 					return
 				}
+			}
+		}
+	}
+
+	waitForBoth := func(signal <-chan struct{}, state string) {
+		t.Helper()
+		for range 2 {
+			select {
+			case <-signal:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for both streams to %s", state)
 			}
 		}
 	}
@@ -500,6 +501,9 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Fatalf("expected 2 active tasks, found: %v", tasks)
 	}
 
+	// A stop before handler entry can legitimately prevent it from starting.
+	waitForBoth(started, "start")
+
 	respStop := &model.LLMResponse{
 		Content: &genai.Content{
 			Parts: []*genai.Part{
@@ -532,14 +536,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Errorf("unexpected stop status: %s", status)
 	}
 
-	time.Sleep(50 * time.Millisecond)
-
-	cancelMu.Lock()
-	gotCancels := cancelCount
-	cancelMu.Unlock()
-	if gotCancels != 2 {
-		t.Errorf("expected exactly 2 goroutines to be canceled, got: %d", gotCancels)
-	}
+	waitForBoth(stopped, "stop")
 
 	liveSess.mu.Lock()
 	tasksAfter := liveSess.activeTools["count_forever"]

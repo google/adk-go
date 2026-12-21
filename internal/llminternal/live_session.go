@@ -77,7 +77,7 @@ func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel 
 
 // expectPendingSent records that callID's pending response has not yet been
 // sent to the model.
-func (s *liveSessionImpl) expectPendingSent(callID string) {
+func (s *liveSessionImpl) expectPendingSent(callID string) <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingSent == nil {
@@ -86,6 +86,7 @@ func (s *liveSessionImpl) expectPendingSent(callID string) {
 	if _, ok := s.pendingSent[callID]; !ok {
 		s.pendingSent[callID] = make(chan struct{})
 	}
+	return s.pendingSent[callID]
 }
 
 // markPendingSent releases follow-ups for every function response in content.
@@ -106,24 +107,17 @@ func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
 	}
 }
 
-// waitPendingSent blocks until callID's follow-ups may proceed after a successful
-// pending write or retirement of a disconnected sender. It returns false if ctx
-// ends or the session closes first.
-func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bool {
-	s.mu.Lock()
-	ch, ok := s.pendingSent[callID]
-	s.mu.Unlock()
-	if ok {
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return false
-		case <-s.done:
-			return false
-		}
+// waitPendingSent waits for the registered batch, even if a subsequent
+// batch reuses its call ID before this goroutine runs.
+func (s *liveSessionImpl) waitPendingSent(ctx context.Context, pending <-chan struct{}) bool {
+	select {
+	case <-pending:
+	case <-ctx.Done():
+		return false
+	case <-s.done:
+		return false
 	}
-	// Acknowledgment may have removed the gate before the waiter ran, or
-	// raced with a stop. In both cases cancellation takes precedence.
+	// A stop may also be ready when the sender releases the batch.
 	select {
 	case <-ctx.Done():
 		return false

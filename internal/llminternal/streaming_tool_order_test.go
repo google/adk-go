@@ -477,9 +477,9 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 				defer func() { _ = sess.Close() }()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				sess.expectPendingSent("call_1")
+				gate := sess.expectPendingSent("call_1")
 				result := make(chan bool, 1)
-				go func() { result <- sess.waitPendingSent(ctx, "call_1") }()
+				go func() { result <- sess.waitPendingSent(ctx, gate) }()
 				synctest.Wait()
 				select {
 				case <-result:
@@ -508,8 +508,26 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 	}
 }
 
+func TestPendingBatchReusesEmptyCallID(t *testing.T) {
+	sess := newLiveSessionImpl()
+	defer func() { _ = sess.Close() }()
+	first := sess.expectPendingSent("")
+	sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{}}}})
+	second := sess.expectPendingSent("")
+	select {
+	case <-first:
+	default:
+		t.Error("first batch still waiting after acknowledgment")
+	}
+	select {
+	case <-second:
+		t.Error("second batch released before acknowledgment")
+	default:
+	}
+}
+
 // The sender can acknowledge a batch before a scheduled waiter looks up
-// its gate. A prior stop or close must still prevent handler side effects.
+// its acknowledgment. A prior stop or close must still prevent handler side effects.
 func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
 	for _, name := range []string{"canceled", "closed", "active"} {
 		t.Run(name, func(t *testing.T) {
@@ -517,7 +535,7 @@ func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
 			defer func() { _ = sess.Close() }()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			sess.expectPendingSent("call_1")
+			gate := sess.expectPendingSent("call_1")
 			switch name {
 			case "canceled":
 				cancel()
@@ -525,7 +543,7 @@ func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
 				_ = sess.Close()
 			}
 			sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}}}})
-			if got := sess.waitPendingSent(ctx, "call_1"); got != (name == "active") {
+			if got := sess.waitPendingSent(ctx, gate); got != (name == "active") {
 				t.Errorf("allowed stream to start = %t, want %t", got, !got)
 			}
 		})
@@ -672,7 +690,11 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 			} else {
 				waitCtx, stopWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
 				defer stopWait()
-				if sess.(*liveSessionImpl).waitPendingSent(waitCtx, "call_1") {
+				impl := sess.(*liveSessionImpl)
+				impl.mu.Lock()
+				gate := impl.pendingSent["call_1"]
+				impl.mu.Unlock()
+				if gate == nil || impl.waitPendingSent(waitCtx, gate) {
 					t.Fatal("follow-up released while its pending response was still being written")
 				}
 			}

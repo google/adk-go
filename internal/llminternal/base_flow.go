@@ -1222,7 +1222,7 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
 		return response, nil
 	}
-	liveSess.expectPendingSent(callID)
+	pendingSent := liveSess.expectPendingSent(callID)
 	go func() {
 		defer func() {
 			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
@@ -1230,7 +1230,7 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		}()
 		// Wait before entering the iterator. A stream can hold a lock across
 		// yield that a sibling needs to finish the batch and send pending.
-		if !liveSess.waitPendingSent(cancelCtx, callID) {
+		if !liveSess.waitPendingSent(cancelCtx, pendingSent) {
 			return
 		}
 		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
