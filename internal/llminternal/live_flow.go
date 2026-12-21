@@ -203,10 +203,21 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		// and proactive audio is either always on (Gemini 3.8 Live, where
 		// sending proactive_audio: false is an error) or not supported
 		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both.
-		if !googlellm.IsGemini3xLive(f.Model.Name()) {
+		// IsGemini3xLive and still gets both. The exception is a Live model
+		// whose name has no version number: it is newer than 3.x and, as in
+		// adk-python's flows/llm_flows/basic.py, keeps the proactivity
+		// settings other than proactive audio.
+		modelName := f.Model.Name()
+		switch {
+		case !googlellm.IsGemini3xLive(modelName):
 			liveConnectConfig.EnableAffectiveDialog = live.EnableAffectiveDialog
 			liveConnectConfig.Proactivity = live.Proactivity
+		case googlellm.IsUnnumberedGeminiLive(modelName) && live.Proactivity != nil:
+			proactivity := *live.Proactivity
+			proactivity.ProactiveAudio = nil
+			if proactivity != (genai.ProactivityConfig{}) {
+				liveConnectConfig.Proactivity = &proactivity
+			}
 		}
 
 		iCtx, isIContext := ctx.(*icontext.InvocationContext)
@@ -304,6 +315,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			}
 
 			connectedAt := time.Now()
+			var liveSessionID string
+			if liveSession.SetupComplete != nil {
+				liveSessionID = liveSession.SetupComplete.SessionID
+			}
 			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
 
 			cleanup := func() {
@@ -351,6 +366,9 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						return
 					}
 					if resp != nil {
+						if resp.LiveSessionID == "" {
+							resp.LiveSessionID = liveSessionID
+						}
 						if resp.SessionResumptionHandle != "" {
 							if isIContext {
 								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
@@ -433,6 +451,10 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
+					if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
+						(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
+						ev.LiveSessionID = ""
+					}
 					if live.SaveLiveBlob && ev.LLMResponse.Content != nil {
 						for _, part := range ev.LLMResponse.Content.Parts {
 							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
@@ -454,6 +476,15 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					hasContent := ev.LLMResponse.Content != nil
 					interrupted := ev.LLMResponse.Interrupted
 					turnComplete := ev.LLMResponse.TurnComplete
+					callResp := ev.LLMResponse
+					if len(fnCalls) > 0 && callResp.Content != nil {
+						callResp.Content = copyContent(callResp.Content)
+						for _, part := range callResp.Content.Parts {
+							if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
+								part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
+							}
+						}
+					}
 					shouldFlush := live.SaveLiveBlob && (interrupted || turnComplete)
 					// On a barge-in (interrupted without turnComplete), deliver interrupted
 					// before saving model audio so callers can stop playback immediately;
@@ -485,7 +516,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						currentBackoff = policy.initialBackoff
 					}
 					if len(fnCalls) > 0 {
-						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &ev.LLMResponse, sess)
+						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, sess)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()

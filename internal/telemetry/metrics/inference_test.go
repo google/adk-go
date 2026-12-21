@@ -12,17 +12,36 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package metrics
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/model"
 )
+
+func TestInferenceRecordError(t *testing.T) {
+	reader := setupTestMeter(t)
+	inf := NewInference(InferenceParams{Provider: "gcp.gemini", ModelName: "m"}, time.Now())
+	inf.RecordError(fmt.Errorf("aborted: %w", context.Canceled))
+	inf.RecordError(genai.APIError{Code: 429})
+	inf.RecordError(errors.New("later"))
+	inf.Record(t.Context(), 100*time.Millisecond)
+
+	pts := collectMetrics(t, reader)["gen_ai.client.inference.duration"]
+	if len(pts) != 1 || pts[0].Attrs[semconv.ErrorTypeKey] != "429" {
+		t.Errorf("inference.duration = %+v, want error.type=429", pts)
+	}
+}
 
 func TestSplitByModality(t *testing.T) {
 	details := func(counts ...any) []*genai.ModalityTokenCount {
@@ -74,6 +93,10 @@ var partFieldIsOutput = map[string]bool{
 	"CodeExecutionResult": false, // not among the output kinds a chunk counts
 	"AudioTranscription":  false, // describes audio carried in InlineData
 	"VideoMetadata":       false, // qualifies media in another field
+	"DocumentMetadata":    false, // qualifies media in another field
+	"SpreadsheetMetadata": false, // qualifies media in another field
+	"AudioMetadata":       false, // qualifies media in another field
+	"ImageMetadata":       false, // qualifies media in another field
 	"MediaResolution":     false, // qualifies media in another field
 	"MediaProcessing":     false, // qualifies media in another field
 	"SpeechMetadata":      false, // qualifies Text
