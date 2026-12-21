@@ -51,12 +51,11 @@ func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
 // or sess closes, logs non-teardown flush errors without terminating the
 // session (matching adk-python's best-effort flush), and records ctx.Err() as
 // the terminal error when ctx cancels.
-func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, audioCache *AudioCacheManager, flushUser bool, cleanup func()) bool {
+func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, audioCache *AudioCacheManager, flushUser bool) bool {
 	if tornDown(ctx, sess) {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			sess.setFinalError(ctxErr)
 		}
-		cleanup()
 		return false
 	}
 
@@ -80,7 +79,6 @@ func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, audioCac
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			sess.setFinalError(ctxErr)
 		}
-		cleanup()
 		return false
 	}
 	if err != nil {
@@ -90,7 +88,6 @@ func flushLiveAudio(ctx agent.InvocationContext, sess *liveSessionImpl, audioCac
 	}
 	for _, fev := range flushedEvents {
 		if !sess.pushEvent(fev) {
-			cleanup()
 			return false
 		}
 	}
@@ -175,6 +172,12 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 					return
 				}
 			}
+		}
+
+		// Snapshot tools after preprocess (toolProcessor populates f.Tools).
+		tools := make(map[string]tool.Tool, len(f.Tools))
+		for _, t := range f.Tools {
+			tools[t.Name()] = t
 		}
 
 		liveConnectConfig := buildLiveConnectConfig(f.Model.Name(), nreq.Config, live)
@@ -355,97 +358,22 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 				}
 				select {
 				case ev := <-eventCase:
-					if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
-						(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
-						ev.LiveSessionID = ""
+					// Check before handleLiveModelEvent: downstream OnEvent plugins may
+					// mutate *ev in place during pushEvent.
+					if ev.LLMResponse.Content != nil {
+						deliveredContent = true
 					}
-					if audioCache != nil && ev.LLMResponse.Content != nil {
-						for _, part := range ev.LLMResponse.Content.Parts {
-							if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
-								audioCache.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
-							}
-						}
-					}
-					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
-					var tools map[string]tool.Tool
-					if len(fnCalls) > 0 {
-						tools = make(map[string]tool.Tool, len(f.Tools))
-						for _, t := range f.Tools {
-							tools[t.Name()] = t
-						}
-						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
-					}
-					// Snapshot fields read after sess.pushEvent(ev); downstream
-					// consumers (e.g. runner OnEvent plugins) may mutate *ev in place.
-					hasContent := ev.LLMResponse.Content != nil
-					interrupted := ev.LLMResponse.Interrupted
-					turnComplete := ev.LLMResponse.TurnComplete
-					callResp := ev.LLMResponse
-					if len(fnCalls) > 0 && callResp.Content != nil {
-						callResp.Content = copyContent(callResp.Content)
-						for _, part := range callResp.Content.Parts {
-							if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
-								part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
-							}
-						}
-					}
-					shouldFlush := audioCache != nil && (interrupted || turnComplete)
-					// On a barge-in (interrupted without turnComplete), deliver interrupted
-					// before saving model audio so callers can stop playback immediately;
-					// otherwise save before turnComplete so callers stopping at turnComplete
-					// still receive the flushed audio events (matching adk-python's
-					// live/_live_llm_flow.py postprocess_live_flow).
-					isBargeIn := interrupted && !turnComplete
-					flushUser := turnComplete && !interrupted
-					if shouldFlush && !isBargeIn {
-						if !flushLiveAudio(ctx, sess, audioCache, flushUser, cleanup) {
-							return
-						}
-					}
-					if !sess.pushEvent(ev) {
+					toolResp, stop, err := handleLiveModelEvent(ctx, f, sess, streams, audioCache, tools, ev)
+					if err != nil {
+						sess.pushError(err)
 						cleanup()
 						return
 					}
-					if shouldFlush && isBargeIn {
-						if !flushLiveAudio(ctx, sess, audioCache, false, cleanup) {
-							return
-						}
+					if stop {
+						cleanup()
+						return
 					}
-					if hasContent {
-						deliveredContent = true
-					}
-					if len(fnCalls) > 0 {
-						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, streams)
-						if err != nil {
-							sess.pushError(err)
-							cleanup()
-							return
-						}
-						if respEv != nil {
-							if !sess.pushEvent(respEv) {
-								cleanup()
-								return
-							}
-							// Check if task_completed was invoked.
-							var isTaskCompleted bool
-							if respEv.LLMResponse.Content != nil {
-								for _, part := range respEv.LLMResponse.Content.Parts {
-									if part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
-										isTaskCompleted = true
-										break
-									}
-								}
-							}
-							if isTaskCompleted {
-								time.Sleep(100 * time.Millisecond)
-								cleanup()
-								return
-							}
-							// Queue the function response for the sender
-							// goroutine, the connection's only writer.
-							pendingSend = respEv.LLMResponse.Content
-						}
-					}
+					pendingSend = toolResp
 				case inputCase <- inputReq:
 					pendingSend = nil
 				case ce := <-errChan:
@@ -492,6 +420,81 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	}()
 
 	return sess, sess.recvIter(), nil
+}
+
+func handleLiveModelEvent(ctx agent.InvocationContext, f *Flow, sess *liveSessionImpl, streams *toolStreams, audioCache *AudioCacheManager, tools map[string]tool.Tool, ev *session.Event) (toolResp *genai.Content, stop bool, err error) {
+	if ev.LLMResponse.Content == nil && !ev.TurnComplete && !ev.Interrupted &&
+		(ev.InputTranscription != nil || ev.OutputTranscription != nil || ev.SessionResumptionHandle != "") {
+		ev.LiveSessionID = ""
+	}
+	if audioCache != nil && ev.LLMResponse.Content != nil {
+		for _, part := range ev.LLMResponse.Content.Parts {
+			if part != nil && part.InlineData != nil && isValidAudioMIMEType(part.InlineData.MIMEType) {
+				audioCache.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
+			}
+		}
+	}
+
+	fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
+	if len(fnCalls) > 0 {
+		ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
+	}
+
+	// Snapshot fields read after sess.pushEvent(ev); downstream consumers
+	// (e.g. runner OnEvent plugins) may mutate *ev in place.
+	interrupted := ev.LLMResponse.Interrupted
+	turnComplete := ev.LLMResponse.TurnComplete
+	callResp := ev.LLMResponse
+	if len(fnCalls) > 0 && callResp.Content != nil {
+		callResp.Content = copyContent(callResp.Content)
+		for _, part := range callResp.Content.Parts {
+			if part != nil && part.FunctionCall != nil && part.FunctionCall.Args != nil {
+				part.FunctionCall.Args = cloneArgs(part.FunctionCall.Args)
+			}
+		}
+	}
+	shouldFlush := audioCache != nil && (interrupted || turnComplete)
+	// On a barge-in (interrupted without turnComplete), deliver interrupted
+	// before saving model audio so callers can stop playback immediately;
+	// otherwise save before turnComplete so callers stopping at turnComplete
+	// still receive the flushed audio events (matching adk-python's
+	// live/_live_llm_flow.py postprocess_live_flow).
+	isBargeIn := interrupted && !turnComplete
+	flushUser := turnComplete && !interrupted
+	if shouldFlush && !isBargeIn {
+		if !flushLiveAudio(ctx, sess, audioCache, flushUser) {
+			return nil, true, nil
+		}
+	}
+	if !sess.pushEvent(ev) {
+		return nil, true, nil
+	}
+	if shouldFlush && isBargeIn {
+		if !flushLiveAudio(ctx, sess, audioCache, false) {
+			return nil, true, nil
+		}
+	}
+
+	if len(fnCalls) == 0 {
+		return nil, false, nil
+	}
+	respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, streams)
+	if err != nil {
+		return nil, true, err
+	}
+	if respEv == nil {
+		return nil, false, nil
+	}
+	if !sess.pushEvent(respEv) {
+		return nil, true, nil
+	}
+	for fr := range respEv.LLMResponse.FunctionResponses() {
+		if fr.Name == "task_completed" {
+			time.Sleep(100 * time.Millisecond)
+			return nil, true, nil
+		}
+	}
+	return respEv.LLMResponse.Content, false, nil
 }
 
 func buildLiveConnectConfig(modelName string, reqConfig *genai.GenerateContentConfig, liveRunConfig *agent.LiveRunConfig) *genai.LiveConnectConfig {
