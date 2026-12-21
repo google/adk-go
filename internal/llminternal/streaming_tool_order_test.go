@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -147,7 +148,7 @@ type reconnectOnMarshal struct{}
 func (reconnectOnMarshal) MarshalJSON() ([]byte, error) { return nil, io.EOF }
 
 // If a connection drops after RunLive queues pendingSend for a streaming tool
-// call and before inputCh drains it, reconnect discards pendingSend with the
+// call and before the sender accepts it, reconnect discards pendingSend with the
 // dead socket. The pending gate must still open so the streaming tool's chunk
 // reaches the new connection.
 func TestLiveReconnectDropsQueuedPendingResponseReleasesTool(t *testing.T) {
@@ -258,14 +259,14 @@ func TestLiveReconnectDropsQueuedPendingResponseReleasesTool(t *testing.T) {
 func TestLiveReconnectWaitsForOldSenderBeforeReleasingPending(t *testing.T) {
 	for i := range 8 {
 		t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
-			followUpAfterServerDrop(t)
+			followUpAfterServerDrop(t, i%2 == 0)
 		})
 	}
 }
 
 // followUpAfterServerDrop runs one connection-1-drops scenario and fails
 // unless lookup's sanitized error follow-up reaches connection 2.
-func followUpAfterServerDrop(t *testing.T) {
+func followUpAfterServerDrop(t *testing.T, halfClose bool) {
 	t.Helper()
 	const toolCall = `{"toolCall":{"functionCalls":[` +
 		`{"id":"call_1","name":"lookup","args":{"value":"x"}},` +
@@ -277,9 +278,18 @@ func followUpAfterServerDrop(t *testing.T) {
 		if connNum == 1 {
 			<-sessReady
 			_ = conn.WriteMessage(websocket.TextMessage, []byte(toolCall))
-			// Drop the socket at once, without reading the pending response:
-			// the tool is still in waitPendingSent when Recv errors, so the
-			// gate is held and the reconnect has to carry it.
+			if halfClose {
+				// Deliver EOF while the server can still read. A successful write
+				// here must not release a follow-up to the old connection.
+				if err := conn.UnderlyingConn().(*net.TCPConn).CloseWrite(); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, _, err := conn.ReadMessage(); err == nil {
+					t.Error("sent a pending response after the disconnect")
+				}
+				return
+			}
 			_ = conn.Close()
 			return
 		}
@@ -315,9 +325,14 @@ func followUpAfterServerDrop(t *testing.T) {
 		func(_ agent.Context, a args) iter.Seq2[string, error] {
 			return func(func(string, error) bool) { panic("lookup failed for " + a.Value) }
 		})
+	// Observe dispatch even when closing the socket wins the race with
+	// the actual write. The marshaler never blocks in this test.
+	release := make(chan struct{})
+	close(release)
+	attempt := &blockedPendingMarshal{started: make(chan struct{}), release: release}
 	slow := &mockFunctionTool{name: "slow", runFunc: func(agent.Context, map[string]any) (map[string]any, error) {
 		time.Sleep(30 * time.Millisecond)
-		return map[string]any{"ok": true}, nil
+		return map[string]any{"ok": attempt}, nil
 	}}
 
 	f := newReconnectFlow(client, testLiveReconnectPolicy(4, 10))
@@ -337,6 +352,11 @@ func followUpAfterServerDrop(t *testing.T) {
 	case result := <-done:
 		t.Fatalf("live stream ended early with error type %T", result.err)
 	case fr := <-followUps:
+		select {
+		case <-attempt.started:
+			t.Error("dispatched a pending response after the reader reported a disconnect")
+		default:
+		}
 		if fr.ID != "call_1" || fr.Name != "lookup" {
 			t.Fatal("reconnected follow-up has the wrong call ID or tool name")
 		}
@@ -348,13 +368,8 @@ func followUpAfterServerDrop(t *testing.T) {
 	}
 }
 
-// A user write that lands between RunLive naming pendingSend as the one to
-// report and the sender dequeuing it must not consume the report. The sender
-// used to take reportTarget after every successful write and drop a value
-// that was not its own, so the pending response was written but never
-// reported, the gate never opened and RunLive hung in its select. Ordinary
-// traffic must never cost the gate its report. The interleaving is a matter
-// of scheduling, so the scenario is repeated.
+// Concurrent user writes must never consume the acknowledgment for the
+// pending response or leave a stream waiting for it indefinitely.
 func TestLiveConcurrentUserWriteDoesNotLosePendingReport(t *testing.T) {
 	for i := range 8 {
 		t.Run(fmt.Sprintf("run%d", i), func(t *testing.T) {
@@ -419,8 +434,7 @@ func concurrentUserWriteKeepsPendingReport(t *testing.T) {
 	}()
 
 	// Keep user writes active while the tool response is queued and written.
-	// Stop and join every writer on exit. Each write gets fresh content because
-	// pending responses are identified by pointer.
+	// Stop and join every writer on exit.
 	var writes sync.WaitGroup
 	stop := make(chan struct{})
 	defer func() {
@@ -477,9 +491,11 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 				defer func() { _ = sess.Close() }()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				gate := sess.expectPendingSent("call_1")
+				streams := newToolStreams(sess.Send)
+				streams.done = sess.done
+				gate := streams.beginBatch()
 				result := make(chan bool, 1)
-				go func() { result <- sess.waitPendingSent(ctx, gate) }()
+				go func() { result <- streams.waitPendingSent(ctx, gate) }()
 				synctest.Wait()
 				select {
 				case <-result:
@@ -492,7 +508,7 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 				case "session closed":
 					_ = sess.Close()
 				case "response delivered":
-					sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}}}})
+					close(gate)
 				}
 				synctest.Wait()
 				select {
@@ -508,12 +524,11 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 	}
 }
 
-func TestPendingBatchReusesEmptyCallID(t *testing.T) {
-	sess := newLiveSessionImpl()
-	defer func() { _ = sess.Close() }()
-	first := sess.expectPendingSent("")
-	sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{}}}})
-	second := sess.expectPendingSent("")
+func TestPendingBatchesHaveSeparateAcknowledgments(t *testing.T) {
+	streams := newToolStreams(nil)
+	first := streams.beginBatch()
+	close(first)
+	second := streams.beginBatch()
 	select {
 	case <-first:
 	default:
@@ -535,15 +550,17 @@ func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
 			defer func() { _ = sess.Close() }()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			gate := sess.expectPendingSent("call_1")
+			streams := newToolStreams(sess.Send)
+			streams.done = sess.done
+			gate := streams.beginBatch()
 			switch name {
 			case "canceled":
 				cancel()
 			case "closed":
 				_ = sess.Close()
 			}
-			sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}}}})
-			if got := sess.waitPendingSent(ctx, gate); got != (name == "active") {
+			close(gate)
+			if got := streams.waitPendingSent(ctx, gate); got != (name == "active") {
 				t.Errorf("allowed stream to start = %t, want %t", got, !got)
 			}
 		})
@@ -603,14 +620,19 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 					if err != nil {
 						return
 					}
+					if strings.Contains(string(msg), "edited_nested") {
+						t.Error("published response mutation reached the wire")
+					}
 					if strings.Contains(string(msg), "Function lookup returned: chunk") {
 						followUp <- struct{}{}
 						return
 					}
 				}
 			})
+			started := make(chan struct{})
 			lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"},
 				func(agent.Context, map[string]any) iter.Seq2[string, error] {
+					close(started)
 					return func(yield func(string, error) bool) { yield("chunk", nil) }
 				})
 			if err != nil {
@@ -630,6 +652,7 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 						t.Error("missing function call event")
 					}
 					result["blocked_write"] = pending
+					result["nested"] = []any{map[string]any{"value": "original"}}
 					return result, err
 				},
 			}
@@ -665,13 +688,14 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 				t.Fatal("pending response never reached the sender")
 			}
 			// An event callback may rewrite the exposed response in place
-			// while the sender is blocked. It must not change the gate ID.
+			// while the sender is blocked. It must not change the wire response.
 			select {
 			case response := <-published:
 				if response.ID != "call_1" {
 					t.Error("published call mutation changed the pending response ID")
 				}
 				response.ID = "rewritten"
+				response.Response["nested"].([]any)[0].(map[string]any)["value"] = "edited_nested"
 			case <-time.After(3 * time.Second):
 				t.Fatal("missing pending event")
 			}
@@ -688,14 +712,10 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 				case <-time.After(50 * time.Millisecond):
 				}
 			} else {
-				waitCtx, stopWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
-				defer stopWait()
-				impl := sess.(*liveSessionImpl)
-				impl.mu.Lock()
-				gate := impl.pendingSent["call_1"]
-				impl.mu.Unlock()
-				if gate == nil || impl.waitPendingSent(waitCtx, gate) {
-					t.Fatal("follow-up released while its pending response was still being written")
+				select {
+				case <-started:
+					t.Fatal("stream started while its pending response was still being written")
+				case <-time.After(50 * time.Millisecond):
 				}
 			}
 			if name == "cancel during retirement" {
@@ -742,11 +762,12 @@ func TestLiveStreamStartsAfterPending(t *testing.T) {
 				}
 				ctx, cancel := newLiveInvocationContext(t)
 				defer cancel()
-				sess := newTestLiveSession(t, nil)
+				streams := newToolStreams(nil)
+				gate := streams.beginBatch()
 				resp := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
 					{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "lookup", Args: map[string]any{}}},
 				}}}
-				event, err := (&Flow{}).handleLiveFunctionCalls(ctx, map[string]tool.Tool{"lookup": lookup}, resp, sess)
+				event, err := (&Flow{}).handleLiveFunctionCalls(ctx, map[string]tool.Tool{"lookup": lookup}, resp, streams)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -760,12 +781,15 @@ func TestLiveStreamStartsAfterPending(t *testing.T) {
 					t.Error("stream started before the pending response")
 				}
 				if stop {
-					if !sess.CancelAllStreamingTools("lookup") {
+					if !streams.cancelAllFor("lookup") {
 						t.Fatal("stream was not registered while waiting")
 					}
 					synctest.Wait()
 				}
-				sess.markPendingSent(event.LLMResponse.Content)
+				if event == nil {
+					t.Fatal("missing pending event")
+				}
+				close(gate)
 				synctest.Wait()
 				if started == stop {
 					t.Errorf("stream started = %t, want %t", started, !stop)

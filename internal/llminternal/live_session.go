@@ -15,31 +15,19 @@
 package llminternal
 
 import (
-	"context"
 	"io"
 	"iter"
 	"sync"
-
-	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
-}
-
 type liveSessionImpl struct {
-	inputCh     chan agent.LiveRequest
-	outputCh    chan eventOrError
-	done        chan struct{}
-	closeOnce   sync.Once
-	audioMgr    *AudioCacheManager
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
-	pendingSent map[string]chan struct{}
+	inputCh   chan agent.LiveRequest
+	outputCh  chan eventOrError
+	done      chan struct{}
+	closeOnce sync.Once
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -63,103 +51,6 @@ func (s *liveSessionImpl) takeFinalError() error {
 	return err
 }
 
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeTools == nil {
-		s.activeTools = make(map[string][]activeTask)
-	}
-	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
-}
-
-// expectPendingSent records that callID's pending response has not yet been
-// sent to the model.
-func (s *liveSessionImpl) expectPendingSent(callID string) <-chan struct{} {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.pendingSent == nil {
-		s.pendingSent = make(map[string]chan struct{})
-	}
-	if _, ok := s.pendingSent[callID]; !ok {
-		s.pendingSent[callID] = make(chan struct{})
-	}
-	return s.pendingSent[callID]
-}
-
-// markPendingSent releases follow-ups for every function response in content.
-func (s *liveSessionImpl) markPendingSent(content *genai.Content) {
-	if content == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, part := range content.Parts {
-		if part.FunctionResponse == nil {
-			continue
-		}
-		if ch, ok := s.pendingSent[part.FunctionResponse.ID]; ok {
-			close(ch)
-			delete(s.pendingSent, part.FunctionResponse.ID)
-		}
-	}
-}
-
-// waitPendingSent waits for the registered batch, even if a subsequent
-// batch reuses its call ID before this goroutine runs.
-func (s *liveSessionImpl) waitPendingSent(ctx context.Context, pending <-chan struct{}) bool {
-	select {
-	case <-pending:
-	case <-ctx.Done():
-		return false
-	case <-s.done:
-		return false
-	}
-	// A stop may also be ready when the sender releases the batch.
-	select {
-	case <-ctx.Done():
-		return false
-	case <-s.done:
-		return false
-	default:
-		return true
-	}
-}
-
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
-		return
-	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
-		delete(s.activeTools, toolName)
-	}
-}
-
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
-	for _, task := range tasks {
-		task.cancel()
-	}
-	delete(s.activeTools, toolName)
-	return true
-}
-
 type eventOrError struct {
 	event *session.Event
 	err   error
@@ -170,7 +61,6 @@ func newLiveSessionImpl() *liveSessionImpl {
 		inputCh:  make(chan agent.LiveRequest),
 		outputCh: make(chan eventOrError),
 		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
 	}
 }
 

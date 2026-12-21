@@ -37,46 +37,6 @@ import (
 	"google.golang.org/adk/v2/tool/functiontool"
 )
 
-// handleTestLiveFunctionCalls acts as the live driver for direct tool-call
-// tests: after receiving the response, it acknowledges delivery to the model.
-// Wire-level ordering is exercised separately through RunLive.
-func handleTestLiveFunctionCalls(t *testing.T, flow *Flow, ctx agent.InvocationContext, tools map[string]tool.Tool, response *model.LLMResponse, sess *liveSessionImpl) (*session.Event, error) {
-	t.Helper()
-	event, err := flow.handleLiveFunctionCalls(ctx, tools, response, sess)
-	if err == nil && event != nil {
-		sess.markPendingSent(event.LLMResponse.Content)
-	}
-	return event, err
-}
-
-// newTestLiveSession creates a liveSessionImpl with a background drain on
-// inputCh and registers t.Cleanup to close the session and wait for the drain
-// goroutine to exit.
-func newTestLiveSession(t *testing.T, onSend func(agent.LiveRequest)) *liveSessionImpl {
-	t.Helper()
-	sess := newLiveSessionImpl()
-	sess.activeTools = make(map[string][]activeTask)
-	drainDone := make(chan struct{})
-	go func() {
-		defer close(drainDone)
-		for {
-			select {
-			case req := <-sess.inputCh:
-				if onSend != nil {
-					onSend(req)
-				}
-			case <-sess.done:
-				return
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		_ = sess.Close()
-		<-drainDone
-	})
-	return sess
-}
-
 func TestHandleFunctionCalls_Streaming(t *testing.T) {
 	type Args struct {
 		Count int `json:"count"`
@@ -125,13 +85,14 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(3) // We expect 3 chunks
 
-		liveSess := newTestLiveSession(t, func(req agent.LiveRequest) {
+		streams := newToolStreams(func(req agent.LiveRequest) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if req.Content != nil && len(req.Content.Parts) > 0 {
 				receivedChunks = append(receivedChunks, req.Content.Parts[0].Text)
 			}
 			wg.Done()
+			return nil
 		})
 
 		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
@@ -143,7 +104,7 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 			Tools: []tool.Tool{streamTool},
 		}
 
-		mergedEvent, err := handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, resp, liveSess)
+		mergedEvent, err := flow.handleLiveFunctionCalls(invCtx, toolsDict, resp, streams)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -295,17 +256,15 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 	})
 
 	t.Run("live", func(t *testing.T) {
-		liveSess := newLiveSessionImpl()
-		liveSess.activeTools = make(map[string][]activeTask)
-		_, err := handleTestLiveFunctionCalls(t, &Flow{}, newInvCtx(t), toolsDict, resp, liveSess)
-		if err != nil {
+		sent := make(chan agent.LiveRequest, 1)
+		streams := newToolStreams(func(req agent.LiveRequest) error { sent <- req; return nil })
+		if _, err := (&Flow{}).handleLiveFunctionCalls(newInvCtx(t), toolsDict, resp, streams); err != nil {
 			t.Fatal(err)
 		}
 		select {
-		case req := <-liveSess.inputCh:
-			got := req.Content.Parts[0].FunctionResponse.Response["error"]
-			if got != "Invoking `custom_stream()` failed with an internal error." {
-				t.Fatal("unexpected tool error; want the sanitized internal error")
+		case req := <-sent:
+			if req.Content.Parts[0].FunctionResponse.Response["error"] != "Invoking `custom_stream()` failed with an internal error." {
+				t.Fatal("expected a sanitized internal error")
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("missing live tool error")
@@ -314,9 +273,9 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 		// panic in it ends the test process.
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			liveSess.mu.Lock()
-			running := len(liveSess.activeTools["custom_stream"])
-			liveSess.mu.Unlock()
+			streams.mu.Lock()
+			running := len(streams.activeTools["custom_stream"])
+			streams.mu.Unlock()
 			if running == 0 {
 				return
 			}
@@ -487,16 +446,16 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		},
 	}
 
-	liveSess := newTestLiveSession(t, nil)
+	streams := newToolStreams(nil)
 
-	_, err = handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, respStart, liveSess)
+	_, err = flow.handleLiveFunctionCalls(invCtx, toolsDict, respStart, streams)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	liveSess.mu.Lock()
-	tasks, exists := liveSess.activeTools["count_forever"]
-	liveSess.mu.Unlock()
+	streams.mu.Lock()
+	tasks, exists := streams.activeTools["count_forever"]
+	streams.mu.Unlock()
 	if !exists || len(tasks) != 2 {
 		t.Fatalf("expected 2 active tasks, found: %v", tasks)
 	}
@@ -519,7 +478,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		},
 	}
 
-	mergedStopEvent, err := handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, respStop, liveSess)
+	mergedStopEvent, err := flow.handleLiveFunctionCalls(invCtx, toolsDict, respStop, streams)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,9 +497,9 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 
 	waitForBoth(stopped, "stop")
 
-	liveSess.mu.Lock()
-	tasksAfter := liveSess.activeTools["count_forever"]
-	liveSess.mu.Unlock()
+	streams.mu.Lock()
+	tasksAfter := streams.activeTools["count_forever"]
+	streams.mu.Unlock()
 	if len(tasksAfter) != 0 {
 		t.Errorf("expected registry to be empty after cancellation, got: %v", tasksAfter)
 	}
@@ -576,8 +535,8 @@ func TestHandleFunctionCalls_NoArgsReachLiveStreamingToolAsEmptyMap(t *testing.T
 		Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: st.Name()}}},
 	}}
 
-	liveSess := newTestLiveSession(t, nil)
-	_, err := handleTestLiveFunctionCalls(t, &Flow{}, invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
+	streams := newToolStreams(nil)
+	_, err := (&Flow{}).handleLiveFunctionCalls(invCtx, map[string]tool.Tool{st.Name(): st}, resp, streams)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,8 +572,9 @@ func (argEditingStreamTool) RunStream(_ agent.Context, args any) iter.Seq2[strin
 // event.
 func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *testing.T) {
 	sent := make(chan struct{}, 1)
-	liveSess := newTestLiveSession(t, func(agent.LiveRequest) {
+	streams := newToolStreams(func(agent.LiveRequest) error {
 		sent <- struct{}{}
+		return nil
 	})
 	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 		InvocationID: "inv_1",
@@ -624,7 +584,7 @@ func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *
 	call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
 	resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
-	_, err := handleTestLiveFunctionCalls(t, &Flow{}, invCtx, map[string]tool.Tool{st.Name(): st}, resp, liveSess)
+	_, err := (&Flow{}).handleLiveFunctionCalls(invCtx, map[string]tool.Tool{st.Name(): st}, resp, streams)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -654,8 +614,9 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 
 	t.Run("a before-tool callback that keeps args", func(t *testing.T) {
 		sent := make(chan struct{}, 1)
-		liveSess := newTestLiveSession(t, func(agent.LiveRequest) {
+		streams := newToolStreams(func(agent.LiveRequest) error {
 			sent <- struct{}{}
+			return nil
 		})
 		st := argEditingStreamTool{}
 		var kept map[string]any
@@ -668,7 +629,7 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"input_str": "original"}}
 		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
-		if _, err := handleTestLiveFunctionCalls(t, flow, invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
+		if _, err := flow.handleLiveFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, streams); err != nil {
 			t.Fatal(err)
 		}
 		// Read while the stream may still be running, as a plugin that
@@ -704,8 +665,8 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 		call := &genai.FunctionCall{ID: "call_1", Name: st.Name(), Args: map[string]any{"secret": "s3cr3t"}}
 		resp := &model.LLMResponse{Content: &genai.Content{Role: "model", Parts: []*genai.Part{{FunctionCall: call}}}}
 
-		liveSess := newTestLiveSession(t, nil)
-		if _, err := handleTestLiveFunctionCalls(t, flow, invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, liveSess); err != nil {
+		streams := newToolStreams(nil)
+		if _, err := flow.handleLiveFunctionCalls(invCtx(t), map[string]tool.Tool{st.Name(): st}, resp, streams); err != nil {
 			t.Fatal(err)
 		}
 
@@ -825,7 +786,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 	}}
 
 	// run calls the tool and returns the function response for the model.
-	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, liveSess *liveSessionImpl) map[string]any {
+	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, streams *toolStreams) map[string]any {
 		t.Helper()
 		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 			InvocationID: "inv_1",
@@ -834,8 +795,8 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 		toolsDict := map[string]tool.Tool{"test_stream": streamTool}
 		var event *session.Event
 		var err error
-		if liveSess != nil {
-			event, err = handleTestLiveFunctionCalls(t, flow, invCtx, toolsDict, call, liveSess)
+		if streams != nil {
+			event, err = flow.handleLiveFunctionCalls(invCtx, toolsDict, call, streams)
 		} else {
 			event, err = flow.handleFunctionCalls(invCtx, toolsDict, call, nil)
 		}
@@ -957,8 +918,9 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 	t.Run("live mode: before-tool callback keeps the stream from starting", func(t *testing.T) {
 		streamTool, rec := newStreamTool(t, nil)
 		var sends atomic.Int64
-		sess := newTestLiveSession(t, func(agent.LiveRequest) {
+		streams := newToolStreams(func(agent.LiveRequest) error {
 			sends.Add(1)
+			return nil
 		})
 		flow := &Flow{BeforeToolCallbacks: []BeforeToolCallback{
 			func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
@@ -966,7 +928,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 			},
 		}}
 
-		got := run(t, flow, streamTool, sess)
+		got := run(t, flow, streamTool, streams)
 
 		if diff := cmp.Diff(map[string]any{"denied": true}, got); diff != "" {
 			t.Errorf("function response mismatch (-want +got):\n%s", diff)
@@ -983,8 +945,9 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 		streamTool, _ := newStreamTool(t, nil)
 		var sent sync.WaitGroup
 		sent.Add(1)
-		sess := newTestLiveSession(t, func(agent.LiveRequest) {
+		streams := newToolStreams(func(agent.LiveRequest) error {
 			sent.Done()
+			return nil
 		})
 		var gotResult map[string]any
 		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
@@ -994,7 +957,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 			},
 		}}
 
-		got := run(t, flow, streamTool, sess)
+		got := run(t, flow, streamTool, streams)
 		sent.Wait()
 
 		want := map[string]any{"status": "The function is running asynchronously and the results are pending."}
@@ -1024,13 +987,13 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		}}},
 	}}
 
-	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, sess *liveSessionImpl) map[string]any {
+	run := func(t *testing.T, flow *Flow, streamTool tool.Tool, streams *toolStreams) map[string]any {
 		t.Helper()
 		invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 			InvocationID: "inv_1",
 			Agent:        &mockAgent{name: "agent_1"},
 		})
-		event, err := handleTestLiveFunctionCalls(t, flow, invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, sess)
+		event, err := flow.handleLiveFunctionCalls(invCtx, map[string]tool.Tool{"test_stream": streamTool}, call, streams)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1047,18 +1010,18 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess := newTestLiveSession(t, nil)
+		streams := newToolStreams(nil)
 		var registered bool
 		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-				sess.mu.Lock()
-				registered = len(sess.activeTools["test_stream"]) == 1
-				sess.mu.Unlock()
+				streams.mu.Lock()
+				registered = len(streams.activeTools["test_stream"]) == 1
+				streams.mu.Unlock()
 				return nil, nil
 			},
 		}}
 
-		run(t, flow, streamTool, sess)
+		run(t, flow, streamTool, streams)
 
 		if !registered {
 			t.Error("streaming tool was not registered while the after-tool callback ran")
@@ -1080,18 +1043,18 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sess := newTestLiveSession(t, nil)
+			streams := newToolStreams(nil)
 			var stopped bool
 			flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
 					// What a stop_streaming call from the same batch does when
 					// it runs while this callback is still running.
-					stopped = sess.CancelAllStreamingTools("test_stream")
+					stopped = streams.cancelAllFor("test_stream")
 					return nil, nil
 				},
 			}}
 
-			run(t, flow, streamTool, sess)
+			run(t, flow, streamTool, streams)
 			synctest.Wait()
 
 			if !stopped {
@@ -1100,9 +1063,9 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 			if ran.Load() {
 				t.Error("streaming tool started after it was stopped")
 			}
-			sess.mu.Lock()
-			left := len(sess.activeTools["test_stream"])
-			sess.mu.Unlock()
+			streams.mu.Lock()
+			left := len(streams.activeTools["test_stream"])
+			streams.mu.Unlock()
 			if left != 0 {
 				t.Errorf("%d streaming tools still registered, want 0", left)
 			}
@@ -1123,14 +1086,14 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sess := newTestLiveSession(t, nil)
+		streams := newToolStreams(nil)
 		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
 				return nil, errors.New("not allowed")
 			},
 		}}
 
-		got := run(t, flow, streamTool, sess)
+		got := run(t, flow, streamTool, streams)
 
 		if diff := cmp.Diff(map[string]any{"error": "not allowed"}, got); diff != "" {
 			t.Errorf("function response mismatch (-want +got):\n%s", diff)
@@ -1138,9 +1101,9 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		if ran.Load() {
 			t.Error("streaming tool ran, want it not to start")
 		}
-		sess.mu.Lock()
-		left := len(sess.activeTools["test_stream"])
-		sess.mu.Unlock()
+		streams.mu.Lock()
+		left := len(streams.activeTools["test_stream"])
+		streams.mu.Unlock()
 		if left != 0 {
 			t.Errorf("%d streaming tools still registered, want 0", left)
 		}

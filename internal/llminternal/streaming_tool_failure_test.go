@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -45,14 +46,16 @@ func liveToolFailureWithID(t *testing.T, lookup tool.Tool, input map[string]any,
 	response := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: callID, Name: lookup.Name(), Args: input}}}}}
 	sess := newLiveSessionImpl()
 	t.Cleanup(func() { _ = sess.Close() })
-	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{callID: confirmation}, sess)
+	streams := newToolStreams(sess.Send)
+	gate := streams.beginBatch()
+	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{callID: confirmation}, streams)
 	if err != nil {
 		t.Fatal("unexpected flow error")
 	}
 	if event.Content.Parts[0].FunctionResponse.Response["status"] == nil {
 		t.Fatal("missing pending event")
 	}
-	sess.markPendingSent(event.LLMResponse.Content)
+	close(gate)
 	select {
 	case request := <-sess.inputCh:
 		if request.Content == nil || len(request.Content.Parts) != 1 || request.Content.Parts[0].FunctionResponse == nil {
@@ -151,7 +154,10 @@ type privateDecoderArgs struct {
 
 var errPrivateDecoder = errors.New("private application decoder detail")
 
-func (*privateDecoderArgs) UnmarshalJSON([]byte) error {
+func (*privateDecoderArgs) UnmarshalJSON(data []byte) error {
+	if strings.Contains(string(data), "marked") {
+		return &toolerror.BeforeHandler{ToolName: "lookup", CallID: "call_1", Err: errPrivateDecoder}
+	}
 	return errPrivateDecoder
 }
 
@@ -185,8 +191,10 @@ func TestLiveStreamingToolSanitizesArgumentDecoderErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := liveFrameworkErrorMessage(t, lookup, map[string]any{"value": "valid"}, nil); got != streamingToolInternalError("lookup") {
-		t.Fatal("live decoder error did not match the generic tool error")
+	for _, input := range []string{"valid", "marked"} {
+		if got := liveFrameworkErrorMessage(t, lookup, map[string]any{"value": input}, nil); got != streamingToolInternalError("lookup") {
+			t.Fatal("live decoder error did not match the generic tool error")
+		}
 	}
 }
 
