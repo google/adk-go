@@ -31,6 +31,8 @@
 //     records and metrics
 //   - [google.golang.org/adk/v2/exp/classifier]: decision models that answer
 //     typed questions with probability distributions
+//   - [google.golang.org/adk/v2/exp/classifier/geminidecisions]: a classifier
+//     backed by the Gemini Decisions API on Gemini Developer API and Vertex AI
 //   - [google.golang.org/adk/v2/exp/classifier/typesafe]: a classifier backed
 //     by TypeSafe's Jev decision models
 //   - [google.golang.org/adk/v2/exp/fallbackmodel]: a model that tries a list

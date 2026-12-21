@@ -974,7 +974,10 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 		{From: from, To: targets[11], Route: MultiRoute[customBoolStringer]{true}},
 		{From: from, To: targets[12], Route: MultiRoute[string]{}},
 	}
-	edges = append(edges, Edge{From: from, To: newDummyNode("custom"), Route: customTestRoute{}})
+	edges = append(edges,
+		Edge{From: from, To: newDummyNode("custom"), Route: customTestRoute{}},
+		Edge{From: from, To: newDummyNode("multi-int-route"), Route: MultiRoute[IntRoute]{9}},
+	)
 
 	got := summarizeOutgoingEdges(edges)
 	want := workflowroute.OutgoingSummary{
@@ -983,11 +986,11 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 		Routes: []workflowroute.Value{
 			{Kind: workflowroute.KindString, Label: `"billing"`},
 			{Kind: workflowroute.KindBool, Label: "true"},
-			{Kind: workflowroute.KindOther, Label: "7"},
+			{Kind: workflowroute.KindInt, Label: "7"},
 			{Kind: workflowroute.KindString, Label: `"a"`},
 			{Kind: workflowroute.KindString, Label: `"b"`},
 			{Kind: workflowroute.KindBool, Label: "false"},
-			{Kind: workflowroute.KindOther, Label: "8"},
+			{Kind: workflowroute.KindInt, Label: "8"},
 			{Kind: workflowroute.KindString, Label: `"dyn"`},
 			{Kind: workflowroute.KindBool, Label: "true"},
 			{Kind: workflowroute.KindOther, Label: "<nil>"},
@@ -997,6 +1000,7 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 			{Kind: workflowroute.KindOther, Label: "workflow.customBoolStringer"},
 			{Kind: workflowroute.KindOther, Label: "[]"},
 			{Kind: workflowroute.KindOther, Label: "workflow.customTestRoute"},
+			{Kind: workflowroute.KindInt, Label: "9"},
 		},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
