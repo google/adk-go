@@ -95,9 +95,11 @@
 //   - The prefix of [Config.ToolNamePrefix] is applied by [Toolset.Tools].
 //     adk-python applies it in a wrapper around the toolset, which ADK Go
 //     does not have.
-//   - An operation with two header parameters that differ only in case, or
-//     one named User-Agent, which the tool sets, is an error, where
-//     adk-python sends both values. A call in which two exploded object
+//   - An operation with two header parameters that differ only in case is an
+//     error, where adk-python sends both values. A header parameter named
+//     User-Agent in any case replaces the tool's default User-Agent when the
+//     model gives a value; adk-python does so only for the exact name and
+//     otherwise sends both. A call in which two exploded object
 //     query parameters produce the same key is an error the model sees,
 //     where adk-python sends the value of the argument it reads last.
 //   - adk-python logs each tool it makes; this package logs nothing.

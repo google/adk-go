@@ -555,6 +555,37 @@ func TestRedactURL(t *testing.T) {
 	}
 }
 
+// TestRunUserAgentParam checks that a header parameter for the User-Agent,
+// in any case, replaces the tool's default when the model gives a value, and
+// leaves the default when it does not.
+func TestRunUserAgentParam(t *testing.T) {
+	for _, name := range []string{"User-Agent", "user-agent"} {
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got = append(got, strings.Join(r.Header.Values("User-Agent"), " | "))
+			}))
+			t.Cleanup(srv.Close)
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: testClient,
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
+				Operation: map[string]any{"operationId": "x", "parameters": []any{
+					map[string]any{"name": name, "in": "header", "schema": map[string]any{"type": "string"}},
+				}, "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+			})
+			if err != nil {
+				t.Fatalf("NewRESTAPITool error = %v", err)
+			}
+			runTool(t, tool, map[string]any{"user_agent": "my-client/1.0"})
+			runTool(t, tool, map[string]any{})
+			if len(got) != 2 || got[0] != "my-client/1.0" || got[1] != userAgent("test_tool") {
+				t.Errorf("User-Agent sent = %q, want [my-client/1.0 %s]", got, userAgent("test_tool"))
+			}
+		})
+	}
+}
+
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))

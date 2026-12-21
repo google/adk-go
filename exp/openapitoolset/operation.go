@@ -112,22 +112,19 @@ func parseOperation(op *openapi3.Operation, preserveNames bool, lim *specLimits)
 
 // checkHeaderParams reports header parameters that name the same header.
 // Header names are case-insensitive, so "X-Id" and "x-id" would be sent as one
-// header with only one of the two values, and a "user-agent" parameter would
-// replace the User-Agent the tool sets. adk-python sends both values as two
+// header with only one of the two values. adk-python sends both values as two
 // headers; here the spec is refused instead, since nothing at call time can
-// tell which value the server should get.
+// tell which value the server should get. A parameter for the User-Agent the
+// tool sets is not a clash: the spec asks for its own value, which replaces
+// the default when the model gives one.
 func checkHeaderParams(params []*apiParameter) error {
-	seen := map[string]string{"User-Agent": ""}
+	seen := map[string]string{}
 	for _, p := range params {
 		if p.location != "header" {
 			continue
 		}
 		key := http.CanonicalHeaderKey(p.originalName)
-		prev, ok := seen[key]
-		switch {
-		case ok && prev == "":
-			return fmt.Errorf("header parameter %q is the %s header the tool sets", p.originalName, key)
-		case ok:
+		if prev, ok := seen[key]; ok {
 			return fmt.Errorf("header parameters %q and %q are the same header", prev, p.originalName)
 		}
 		seen[key] = p.originalName

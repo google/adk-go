@@ -161,8 +161,8 @@ func TestDeclaration(t *testing.T) {
 }
 
 // TestHeaderParamCollisionRefused checks that header parameters naming the
-// same header, or the User-Agent the tool sets, refuse the operation in both
-// constructors instead of sending one of the values at random.
+// same header refuse the operation in both constructors instead of sending
+// one of the values at random.
 func TestHeaderParamCollisionRefused(t *testing.T) {
 	header := func(name string) map[string]any {
 		return map[string]any{"name": name, "in": "header", "schema": map[string]any{"type": "string"}}
@@ -173,8 +173,7 @@ func TestHeaderParamCollisionRefused(t *testing.T) {
 		want    string
 	}{
 		{name: "case only", headers: []any{header("X-Id"), header("x-id")}, want: `header parameters "X-Id" and "x-id" are the same header`},
-		{name: "user agent", headers: []any{header("user-agent")}, want: `header parameter "user-agent" is the User-Agent header the tool sets`},
-		{name: "user agent canonical", headers: []any{header("User-Agent")}, want: `header parameter "User-Agent" is the User-Agent header the tool sets`},
+		{name: "user agent twice", headers: []any{header("User-Agent"), header("user-agent")}, want: `header parameters "User-Agent" and "user-agent" are the same header`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			op := map[string]any{"operationId": "op", "parameters": tc.headers, "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
