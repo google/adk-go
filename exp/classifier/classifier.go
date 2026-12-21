@@ -58,7 +58,8 @@ var (
 	ErrModelFailure = errors.New("classifier: model failed to classify")
 )
 
-// Classifier answers typed questions about an input with probability distributions.
+// Classifier answers typed questions about an input with probability
+// distributions, or with a [RefusalAnswer] when a provider declines to answer.
 //
 // Classify evaluates every question in questions against input and returns a
 // [Response] whose Answers map uses the same question keys. Every
