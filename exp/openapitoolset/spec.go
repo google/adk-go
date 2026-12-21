@@ -41,8 +41,10 @@ type parsedOperation struct {
 }
 
 // httpMethods are the operation keys of a path item, in the order
-// adk-python visits them.
-var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "options", "trace"}
+// adk-python visits them, followed by OpenAPI 3.2's query, which adk-python
+// does not visit: the package reads 3.2 specs, and query is the one standard
+// method 3.2 adds.
+var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "options", "trace", "query"}
 
 // loadSpec parses JSON or YAML text into an OpenAPI document with
 // kin-openapi. Local $ref references are resolved by the loader, and a

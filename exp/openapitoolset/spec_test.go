@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -919,6 +920,49 @@ func TestNewDeeplyNestedSchemaIsLinear(t *testing.T) {
 	}
 	if levels != depth || v["type"] != "string" {
 		t.Errorf("declaration has %d array levels over %v, want %d over a string", levels, v["type"], depth)
+	}
+}
+
+// TestNewQueryOperation checks that an OpenAPI 3.2 query operation gets a
+// tool that sends the QUERY method with its body, after the path's other
+// operations, and that a custom method in additionalOperations gets none.
+func TestNewQueryOperation(t *testing.T) {
+	var gotMethod, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotMethod, gotBody = r.Method, string(b)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"count": 2}`)
+	}))
+	t.Cleanup(srv.Close)
+	spec := `{"openapi": "3.2.0", "info": {"title": "t", "version": "1"}, "servers": [{"url": "` + srv.URL + `"}],
+  "paths": {"/pets": {
+    "get": {"operationId": "list_pets", "responses": {"200": {"description": "ok"}}},
+    "query": {"operationId": "search_pets",
+      "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"kind": {"type": "string"}}}}}},
+      "responses": {"200": {"description": "ok"}}},
+    "additionalOperations": {"PURGE": {"operationId": "purge_pets", "responses": {"200": {"description": "ok"}}}}}}}`
+	ts, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
+	if err != nil {
+		t.Fatalf("New error = %v", err)
+	}
+	var names []string
+	for _, tl := range ts.tools {
+		names = append(names, tl.Name())
+	}
+	if diff := cmp.Diff([]string{"list_pets", "search_pets"}, names); diff != "" {
+		t.Errorf("tools mismatch (-want +got):\n%s", diff)
+	}
+	tl, ok := ts.Tool("search_pets")
+	if !ok {
+		t.Fatal("tool search_pets missing")
+	}
+	if got := tl.Endpoint().Method; got != "query" {
+		t.Errorf("endpoint method = %q, want query", got)
+	}
+	res := runTool(t, tl, map[string]any{"kind": "cat"})
+	if gotMethod != "QUERY" || gotBody != `{"kind":"cat"}` || res["count"] != float64(2) {
+		t.Errorf("sent %s %s, result %v; want QUERY {\"kind\":\"cat\"} and count 2", gotMethod, gotBody, res)
 	}
 }
 

@@ -112,6 +112,9 @@
 //   - There is no allow_private_network_access, and requests are not checked
 //     against private, loopback or metadata targets. Restrict egress in
 //     [Config.HTTPClient] instead.
+//   - An OpenAPI 3.2 query operation gets a tool, sent with the QUERY
+//     method, where adk-python ignores it. Custom methods in a 3.2 path
+//     item's additionalOperations get none, in both.
 //   - adk-python never follows redirects. Here [Config.HTTPClient] must set
 //     CheckRedirect, and redirects are followed as it decides; returning
 //     [http.ErrUseLastResponse] matches adk-python.
