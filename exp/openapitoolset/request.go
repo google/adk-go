@@ -60,10 +60,10 @@ type preparedRequest struct {
 	headers map[string]string
 	cookies map[string]string
 	// body is the encoded request body, or nil for none. contentType is its
-	// Content-Type, left empty for multipart so net/http sets the boundary.
+	// Content-Type; for multipart it carries the boundary the body was
+	// written with.
 	body        []byte
 	contentType string
-	multipart   bool
 }
 
 var pathPlaceholder = regexp.MustCompile(`\{([^}]+)\}`)
@@ -316,7 +316,6 @@ func (t *RESTAPITool) buildBody(req *preparedRequest, args map[string]any) error
 		}
 		req.body = body
 		req.contentType = contentType
-		req.multipart = true
 	case base == "application/octet-stream" || base == "text/plain":
 		body, err := encodeRawBody(bodyData, params["charset"])
 		if err != nil {

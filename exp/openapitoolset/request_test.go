@@ -449,9 +449,6 @@ func TestPrepareRequestMultipart(t *testing.T) {
 	if req.contentType == "multipart/form-data" || req.contentType == "" {
 		t.Errorf("content type = %q, want one carrying a boundary", req.contentType)
 	}
-	if !req.multipart {
-		t.Error("multipart flag not set")
-	}
 }
 
 func TestPrepareRequestPathParam(t *testing.T) {
