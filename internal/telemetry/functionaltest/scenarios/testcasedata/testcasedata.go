@@ -102,6 +102,14 @@ func ExperimentalCase144(s Scenario) Case {
 	return Case{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv144, Experimental: true}
 }
 
+// NoContentCases returns s under no_content for both schema versions.
+func NoContentCases(s Scenario) []Case {
+	return []Case{
+		{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv136},
+		{Scenario: s, Capture: noContent, SchemaVersion: otelSemconv144},
+	}
+}
+
 // Case144 returns s without experimental telemetry under no_content and
 // otel_semconv_1_44.
 func Case144(s Scenario) Case {

@@ -27,6 +27,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/model"
 )
@@ -145,7 +146,7 @@ func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	attrs := c.attributes(responseModel)
 	histogramAttrs := attrs
 	if c.err != nil {
-		histogramAttrs = append(slices.Clip(attrs), ErrorType(c.err))
+		histogramAttrs = append(slices.Clip(attrs), errortype.Attribute(c.err))
 	}
 	histogram := metric.WithAttributes(histogramAttrs...)
 	inst := inst()
