@@ -195,11 +195,12 @@ func serve(addr string) (*http.Server, error) {
 }
 
 // explain renders a registry failure as something a human can act on. The
-// service reports a denial as a screenful of JSON, so unwrap the typed
-// [agentregistry.APIError] and keep the parts that identify the fix.
+// typed [agentregistry.APIError] names only the HTTP status in its message;
+// the service's reason is in the JSON envelope in its Body, so unwrap it and
+// keep the parts that identify the fix.
 //
 // It returns text, not an error: wrapping the result back into one with %w
-// would re-append the envelope it exists to suppress.
+// would repeat the status line after the reason.
 func explain(err error) string {
 	var apiErr *agentregistry.APIError
 	if !errors.As(err, &apiErr) {

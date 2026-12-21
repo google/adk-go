@@ -1321,8 +1321,15 @@ func TestRunLiveHandler_DropsPeerThatStopsReading(t *testing.T) {
 	}
 	// With a cap of one, this handshake succeeds only if the stalled peer's
 	// slot was released.
-	dialLive(t, wsURL)
-	if elapsed := time.Since(start); elapsed >= maxExit {
+	secondConn := dialLive(t, wsURL)
+	elapsed := time.Since(start)
+
+	// Close the second client connection and wait for
+	// its server-side handler to finish before asserting or exiting.
+	_ = secondConn.Close()
+	waitForHandlerExit(t, exits)
+
+	if elapsed >= maxExit {
 		t.Fatalf("second session admitted after %v, want before %v", elapsed, maxExit)
 	}
 }

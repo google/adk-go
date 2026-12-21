@@ -36,7 +36,7 @@ type ServiceConfig struct {
 	vertexaiutil.AgentEngineData
 	// StateKeySessionLastUpdateTime controls the process of the generation of memories.
 	// If set to "", the whole session is used to generate the memories.
-	// If provided, the value is treated as a key for Session State. Retrieved value (time.Time is expected) is used to filter the events to the most recent ones.
+	// If provided, the value is treated as a key for Session State. Retrieved value (time.Time or an RFC3339 string) is used to filter the events to the most recent ones.
 	// Warning! The value for State under this key should be set as soon as possible (for instance, during the BeforeRunCallback)
 	StateKeySessionLastUpdateTime string
 	WaitForCompletion             bool
@@ -44,6 +44,9 @@ type ServiceConfig struct {
 
 // NewService creates a new instance of Memory Service supported by VertexAI MemoryBank.
 func NewService(ctx context.Context, config *ServiceConfig) (memory.Service, error) {
+	if config == nil {
+		return nil, fmt.Errorf("config cannot be nil")
+	}
 	client, err := newVertexAIClient(ctx, &vertexAIClientConfig{
 		AgentEngineData:   config.AgentEngineData,
 		waitForCompletion: config.WaitForCompletion,
@@ -61,6 +64,9 @@ var _ memory.Service = &vertexAIService{}
 
 // AddSessionToMemory implements [memory.Service].
 func (v *vertexAIService) AddSessionToMemory(ctx context.Context, s session.Session) error {
+	if s == nil {
+		return fmt.Errorf("session is nil")
+	}
 	var err error
 	if v.stateKeySessionLastUpdateTime == "" {
 		// add the whole session
@@ -77,16 +83,27 @@ func (v *vertexAIService) AddSessionToMemory(ctx context.Context, s session.Sess
 		return fmt.Errorf("state.Get(%s) failed: %w", v.stateKeySessionLastUpdateTime, err)
 	}
 
-	tm, ok := t.(time.Time)
-	if !ok {
-		return fmt.Errorf("want type time.Time, got : %T (%v)", t, t)
+	var tm time.Time
+	switch val := t.(type) {
+	case time.Time:
+		tm = val
+	case string:
+		// Session backends using JSON/structpb persistence reload time.Time values as RFC3339 strings.
+		parsed, err := time.Parse(time.RFC3339Nano, val)
+		if err != nil {
+			// time.Parse returns a *time.ParseError containing the input string, so return a constant diagnostic without wrapping it.
+			return fmt.Errorf("invalid last-update timestamp: expected RFC3339 string")
+		}
+		tm = parsed
+	default:
+		return fmt.Errorf("want type time.Time or RFC3339 string, got %T", t)
 	}
 	err = v.client.addEventsNewerThan(ctx, s, tm)
 	if err != nil {
 		return fmt.Errorf("v.client.addEventsNewerThan failed: %w", err)
 	}
 
-	return err
+	return nil
 }
 
 // SearchMemory implements [memory.Service].
