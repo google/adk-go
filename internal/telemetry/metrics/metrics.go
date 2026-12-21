@@ -18,15 +18,10 @@ package metrics
 
 import (
 	"context"
-	"errors"
-	"strconv"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
-	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/version"
@@ -131,10 +126,13 @@ type instruments struct {
 	invokeAgentInferenceCalls    metric.Int64Histogram
 	invokeAgentToolCalls         metric.Int64Histogram
 	invokeAgentTokens            tokenHistograms
+	invokeAgentSkillLoads        metric.Int64Histogram
 	invokeWorkflowTokens         tokenHistograms
 	invokeWorkflowInferenceCalls metric.Int64Histogram
 	invokeWorkflowToolCalls      metric.Int64Histogram
 	invokeWorkflowCompactions    metric.Int64Histogram
+	invokeWorkflowSkillLoads     metric.Int64Histogram
+	skillLoads                   metric.Int64Counter
 }
 
 // newInstruments creates every instrument on one meter of the given provider.
@@ -196,7 +194,11 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("{tool_call}"),
 			metric.WithDescription("The number of tool calls a GenAI agent makes during a single invocation."),
 			metric.WithExplicitBucketBoundaries(callCountBuckets...))),
-		invokeAgentTokens:    newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeAgentTokens: newTokenHistograms(m, "adk.experimental.invoke_agent", "one agent invocation"),
+		invokeAgentSkillLoads: created(m.Int64Histogram("adk.experimental.invoke_agent.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of skill loads over one agent invocation."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
 		invokeWorkflowTokens: newTokenHistograms(m, "adk.experimental.invoke_workflow", "one workflow invocation, across every agent that ran in it"),
 		invokeWorkflowInferenceCalls: created(m.Int64Histogram("adk.experimental.invoke_workflow.inference_calls",
 			metric.WithUnit("1"),
@@ -210,6 +212,13 @@ func newInstruments(mp metric.MeterProvider) instruments {
 			metric.WithUnit("1"),
 			metric.WithDescription("Number of conversation compactions over one workflow invocation, across every agent that ran in it. Counts every summary produced, including one the runner then discards because a newer turn changed the session meanwhile. Recorded whether or not the workflow compacted, so the share of turns that do is readable off the unnested datapoints."),
 			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		invokeWorkflowSkillLoads: created(m.Int64Histogram("adk.experimental.invoke_workflow.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of skill loads over one workflow invocation, across every agent that ran in it."),
+			metric.WithExplicitBucketBoundaries(experimentalCallCountBuckets...))),
+		skillLoads: created(m.Int64Counter("adk.experimental.skill.loads",
+			metric.WithUnit("1"),
+			metric.WithDescription("Number of times a skill was loaded. Counts the attempt, so a load that resolved no skill is counted too, under its `error.type`."))),
 	}
 }
 
@@ -230,14 +239,4 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 	i := newInstruments(mp)
 	original := instrumentsOverride.Swap(&i)
 	t.Cleanup(func() { instrumentsOverride.Store(original) })
-}
-
-// ErrorType returns the semconv error.type attribute for err, preferring an
-// API status code when err wraps a genai.APIError. Mirrors ADK Python:
-// https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
-func ErrorType(err error) attribute.KeyValue {
-	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
-		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
-	}
-	return semconv.ErrorType(err)
 }

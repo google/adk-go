@@ -35,7 +35,10 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/skilltelemetry"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/internal/version"
@@ -301,13 +304,14 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
-// ExecuteToolSpan tracks an active execute_tool span and records
-// gen_ai.execute_tool.duration when ended.
+// ExecuteToolSpan tracks an active execute_tool span, applies any attached
+// skill span telemetry, and records gen_ai.execute_tool.duration when ended.
 type ExecuteToolSpan struct {
 	timed     timedSpan
 	toolName  string
 	toolType  tooltype.Type
 	agentName string
+	scope     *toolscope.Scope
 }
 
 // RecordError records a non-canceled error on the span and notes the first
@@ -316,9 +320,17 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End ends the span, counts the tool call against the enclosing agent and
-// workflow scopes, and records gen_ai.execute_tool.duration.
+// End applies any attached skill span attributes, ends the span, counts the
+// tool call (and any skill load) against the enclosing agent and workflow
+// scopes, and records gen_ai.execute_tool.duration and
+// adk.experimental.skill.loads.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	sk := s.scope.Skill()
+	if s.timed.span.IsRecording() {
+		if attrs := skilltelemetry.SpanAttributes(sk); len(attrs) > 0 {
+			s.timed.span.SetAttributes(attrs...)
+		}
+	}
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)
 		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
@@ -328,6 +340,10 @@ func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
 			Duration:  d,
 			Err:       err,
 		})
+		if sk.Kind == toolscope.SkillKindLoad {
+			metrics.CountSkillLoad(s.timed.ctx)
+			metrics.RecordSkillLoad(s.timed.ctx, s.agentName, sk.Name, err)
+		}
 	}
 }
 
@@ -359,11 +375,14 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
+	scope := toolscope.New()
+	spanCtx = toolscope.NewContext(spanCtx, scope)
 	return spanCtx, &ExecuteToolSpan{
 		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		toolName:  toolName,
 		toolType:  typ,
 		agentName: params.AgentName,
+		scope:     scope,
 	}
 }
 
@@ -439,7 +458,7 @@ func RecordError(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	if !useLegacySchema() {
-		span.SetAttributes(metrics.ErrorType(err))
+		span.SetAttributes(errortype.Attribute(err))
 	}
 }
 
