@@ -35,8 +35,12 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/skilltelemetry"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -262,7 +266,9 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 	if params.Response == nil {
 		return attrs
 	}
-	attrs = append(attrs, gcpVertexAgentEventID.String(params.EventID))
+	if params.EventID != "" {
+		attrs = append(attrs, gcpVertexAgentEventID.String(params.EventID))
+	}
 	if model := params.responseModel(); model != "" {
 		attrs = append(attrs, semconv.GenAIResponseModel(model))
 	}
@@ -300,13 +306,14 @@ type StartExecuteToolSpanParams struct {
 	Tool any
 }
 
-// ExecuteToolSpan tracks an active execute_tool span and records
-// gen_ai.execute_tool.duration when ended.
+// ExecuteToolSpan tracks an active execute_tool span, applies any attached
+// skill span telemetry, and records gen_ai.execute_tool.duration when ended.
 type ExecuteToolSpan struct {
 	timed     timedSpan
 	toolName  string
 	toolType  tooltype.Type
 	agentName string
+	scope     *toolscope.Scope
 }
 
 // RecordError records a non-canceled error on the span and notes the first
@@ -315,9 +322,17 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End ends the span, counts the tool call against the enclosing agent, and
-// records gen_ai.execute_tool.duration.
+// End applies any attached skill span attributes, ends the span, counts the
+// tool call (and any skill load) against the enclosing agent and workflow
+// scopes, and records gen_ai.execute_tool.duration and
+// adk.experimental.skill.loads.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
+	sk := s.scope.Skill()
+	if s.timed.span.IsRecording() {
+		if attrs := skilltelemetry.SpanAttributes(sk); len(attrs) > 0 {
+			s.timed.span.SetAttributes(attrs...)
+		}
+	}
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)
 		metrics.RecordExecuteToolDuration(s.timed.ctx, metrics.ExecuteToolParams{
@@ -327,6 +342,10 @@ func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
 			Duration:  d,
 			Err:       err,
 		})
+		if sk.Kind == toolscope.SkillKindLoad {
+			metrics.CountSkillLoad(s.timed.ctx)
+			metrics.RecordSkillLoad(s.timed.ctx, s.agentName, sk.Name, err)
+		}
 	}
 }
 
@@ -358,11 +377,14 @@ func StartExecuteToolSpan(ctx context.Context, params StartExecuteToolSpanParams
 	if !legacy && params.Args != nil && span.IsRecording() && captureContentOnSpans() {
 		span.SetAttributes(spanContentAttributes([]contentAttr{{genAIToolCallArguments, toolPayload(params.Args)}})...)
 	}
+	scope := toolscope.New()
+	spanCtx = toolscope.NewContext(spanCtx, scope)
 	return spanCtx, &ExecuteToolSpan{
 		timed:     timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		toolName:  toolName,
 		toolType:  typ,
 		agentName: params.AgentName,
+		scope:     scope,
 	}
 }
 
@@ -389,7 +411,9 @@ func TraceToolResult(span *ExecuteToolSpan, params TraceToolResultParams) {
 
 	var functionResponse *genai.FunctionResponse
 	if params.ResponseEvent != nil {
-		attributes = append(attributes, gcpVertexAgentEventID.String(params.ResponseEvent.ID))
+		if params.ResponseEvent.ID != "" {
+			attributes = append(attributes, gcpVertexAgentEventID.String(params.ResponseEvent.ID))
+		}
 		if c := params.ResponseEvent.LLMResponse.Content; c != nil && len(c.Parts) > 0 {
 			functionResponse = c.Parts[0].FunctionResponse
 		}
@@ -438,7 +462,7 @@ func RecordError(span trace.Span, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
 	if !useLegacySchema() {
-		span.SetAttributes(metrics.ErrorType(err))
+		span.SetAttributes(errortype.Attribute(err))
 	}
 }
 
@@ -456,6 +480,13 @@ func RecordPanic(span trace.Span, err error) {
 // the test ends.
 func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProvider) {
 	metrics.OverrideMeterForTesting(t, mp)
+}
+
+// CountCompaction records one produced compaction summary against every
+// enclosing workflow scope when experimental workflow compaction metrics are
+// enabled.
+func CountCompaction(ctx context.Context) {
+	workflowscope.FromContext(ctx).AddCompaction()
 }
 
 // StartTrace starts a new span with the given name.

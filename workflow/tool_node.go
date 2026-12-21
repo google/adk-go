@@ -143,8 +143,8 @@ func (n *ToolNode) runTool(toolCtx agent.Context, input any) (any, error) {
 // runRecovered runs the tool and turns a panic in it into the
 // *toolinternal.PanicError a panicking function tool returns, as
 // Flow.callTool does, so that the panic fails the node instead of escaping
-// to a runner that drops the PanicError from the error (the scheduler) or
-// does not recover it at all (the dynamic scheduler, the parallel worker).
+// to a runner that drops the PanicError from the error (the scheduler, the
+// parallel worker) or does not recover it at all (the dynamic scheduler).
 func (n *ToolNode) runRecovered(runnable runnableTool, toolCtx agent.Context, toolInput any) (output map[string]any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
