@@ -40,6 +40,10 @@ type MCPClient interface {
 	ListTools(context.Context) ([]*mcp.Tool, error)
 }
 
+// maxToolListPages bounds the tools/list pages read from one server, as
+// adk-python does.
+const maxToolListPages = 100
+
 // connectionRefresher wraps an MCP client/transport and handles automatic reconnection.
 // It implements MCPClient and transparently retries operations after reconnecting
 // when the underlying session fails.
@@ -210,9 +214,12 @@ func (c *connectionRefresher) CallTool(ctx context.Context, params *mcp.CallTool
 // ListTools lists all available tools from the MCP server, handling pagination
 // and automatically reconnecting if needed. Per MCP spec, cursors do not persist
 // across sessions, so pagination restarts from scratch after reconnection.
+// A server that repeats a cursor or never stops sending new ones would keep it
+// here forever, so it then stops with the tools read so far.
 func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	cursor := ""
+	seenCursors := make(map[string]bool)
 	hasReconnected := false
 
 	for {
@@ -229,16 +236,27 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 			// On reconnection, restart pagination from scratch per MCP spec.
 			hasReconnected = true
 			cursor = ""
+			clear(seenCursors)
 			tools = nil
 			continue
 		}
 
+		// The server did not advance, so this page repeats one already read.
+		if seenCursors[resp.NextCursor] {
+			log.Printf("MCP server repeated a tools/list cursor; stopping after %d tools", len(tools)) //nolint:forbidigo // pre-slog call site
+			break
+		}
 		tools = append(tools, resp.Tools...)
 
 		if resp.NextCursor == "" {
 			break
 		}
 		cursor = resp.NextCursor
+		seenCursors[cursor] = true
+		if len(seenCursors) == maxToolListPages {
+			log.Printf("MCP server sent more than %d tools/list pages; stopping after %d tools", maxToolListPages, len(tools)) //nolint:forbidigo // pre-slog call site
+			break
+		}
 	}
 
 	return tools, nil
