@@ -82,6 +82,16 @@ type Toolset interface {
 // first one's. When the user answers in a new message, the next model
 // call finds the credential.
 //
+// A credential the user gives in an answer lasts only for the invocation of
+// the message that carries it, unless the runner's credential service (see
+// [google.golang.org/adk/v2/runner.Config]) saves it. Without a credential
+// service, a client answers all the sign-in requests of one event in one
+// message, and ADK asks again in each later message that needs the toolset.
+// A tool call in the toolset that the user confirms, or gives its own
+// credential to, in a later message then finds no credential: the confirmed
+// call fails with an error naming the toolset, and the call given a
+// credential gets the tool-not-found response.
+//
 // AuthConfig returns nil when the toolset needs no credential. It must be safe
 // for concurrent use, and the toolset must not change a config after
 // returning it.

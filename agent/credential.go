@@ -17,6 +17,7 @@ package agent
 import (
 	"errors"
 
+	"google.golang.org/adk/v2/internal/adkcontext"
 	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
@@ -46,21 +47,35 @@ func LoadCredential(ctx Context, config *toolauth.Config) (*toolauth.Credential,
 	if config == nil {
 		return nil, errNilCredentialConfig
 	}
-	return svc.LoadCredential(ctx, ctx.AppName(), ctx.UserID(), config)
+	return svc.LoadCredential(credentialContext{ctx}, ctx.AppName(), ctx.UserID(), config)
 }
 
-// SaveCredential saves config.ExchangedAuthCredential to the credential
-// service of ctx's invocation, the one its runner was configured with
-// (runner.Config's CredentialService), under the invocation's app name and
-// user ID and config's key. It replaces any credential saved under that key.
-// A nil ExchangedAuthCredential erases the saved credential, so a later
-// [LoadCredential] with the same key returns none.
+// credentialContext is the context a credential service receives from
+// LoadCredential and SaveCredential: the caller's Context, which also answers
+// adkcontext.StateKey with the caller's session state, so a service that
+// derives a context from it to pass on still reaches that state.
+type credentialContext struct{ Context }
+
+func (c credentialContext) Value(key any) any {
+	if key == adkcontext.StateKey {
+		return c.State()
+	}
+	return c.Context.Value(key)
+}
+
+// SaveCredential saves cred to the credential service of ctx's invocation,
+// the one its runner was configured with (runner.Config's CredentialService),
+// under the invocation's app name and user ID and config's key. It replaces
+// any credential saved under that key; a nil cred erases it, so a later
+// [LoadCredential] with the same key returns none. SaveCredential never
+// changes config and ignores its ExchangedAuthCredential, so one config can
+// serve every call and user at once.
 //
 // It returns the error "credential service is not initialized", without
 // reading config, when the invocation has no credential service; that check
 // comes before the check of config. A nil config is an error. Otherwise it
 // returns the error of the service's SaveCredential unchanged.
-func SaveCredential(ctx Context, config *toolauth.Config) error {
+func SaveCredential(ctx Context, config *toolauth.Config, cred *toolauth.Credential) error {
 	svc := icredentialservice.FromContext(ctx)
 	if svc == nil {
 		return errNoCredentialService
@@ -68,7 +83,9 @@ func SaveCredential(ctx Context, config *toolauth.Config) error {
 	if config == nil {
 		return errNilCredentialConfig
 	}
-	return svc.SaveCredential(ctx, ctx.AppName(), ctx.UserID(), config)
+	withCred := *config
+	withCred.ExchangedAuthCredential = cred
+	return svc.SaveCredential(credentialContext{ctx}, ctx.AppName(), ctx.UserID(), &withCred)
 }
 
 // ResolvedCredential returns the credential toolset authentication resolved

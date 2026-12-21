@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -38,6 +39,9 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/oauth2"
 
+	"google.golang.org/adk/v2/internal/clientcert/clientcerttest"
+	"google.golang.org/adk/v2/internal/googlemtls"
+	"google.golang.org/adk/v2/internal/googlemtls/googlemtlstest"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
 
@@ -47,23 +51,27 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func stubDiscoveryMTLSMode(t *testing.T, val string) {
+// stubClientCertSource makes googlemtls transports created during the test
+// take their client certificate source from src. When via is non-nil, their
+// mTLS requests go where via's transport sends requests, trusting the same
+// roots, and bypass any proxy.
+func stubClientCertSource(t *testing.T, src func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error), via *http.Client) {
 	t.Helper()
-	orig := discoveryGetenv
-	discoveryGetenv = func(key string) string {
-		if key == envUseMTLSEndpoint {
-			return val
+	var configure func(*http.Transport)
+	if via != nil {
+		viaTr := via.Transport.(*http.Transport)
+		configure = func(tr *http.Transport) {
+			tr.Proxy = nil
+			tr.DialContext = viaTr.DialContext
+			tr.TLSClientConfig.RootCAs = viaTr.TLSClientConfig.RootCAs
+			t.Cleanup(tr.CloseIdleConnections)
 		}
-		return orig(key)
 	}
-	t.Cleanup(func() { discoveryGetenv = orig })
+	t.Cleanup(googlemtls.SetTestHooks(src, configure))
 }
 
-func stubClientCertSource(t *testing.T, fn func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error)) {
-	t.Helper()
-	prev := discoveryClientCertSource
-	discoveryClientCertSource = fn
-	t.Cleanup(func() { discoveryClientCertSource = prev })
+func noClientCert() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+	return nil, nil
 }
 
 func TestDiscoverAuthServerMetadata_WellKnownOrderAndFallbacks(t *testing.T) {
@@ -267,9 +275,7 @@ func TestDiscoverAuthServerMetadata_WellKnownOrderAndFallbacks(t *testing.T) {
 	})
 
 	t.Run("normalizes mtls.googleapis.com hosts across issuer, authorization, token, and registration endpoints", func(t *testing.T) {
-		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-			return nil, nil
-		})
+		stubClientCertSource(t, noClientCert, nil)
 		client := &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				if r.URL.Path != "/.well-known/oauth-authorization-server" {
@@ -347,9 +353,7 @@ func TestDiscoverAuthServerMetadata_IssuerValidationAndInvalidInputs(t *testing.
 	})
 
 	t.Run("issuer comparison accepts trailing slashes and plain-host mtls equivalence and rejects mix-up hosts", func(t *testing.T) {
-		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-			return nil, nil
-		})
+		stubClientCertSource(t, noClientCert, nil)
 		tests := []struct {
 			name         string
 			issuerURL    string
@@ -384,6 +388,12 @@ func TestDiscoverAuthServerMetadata_IssuerValidationAndInvalidInputs(t *testing.
 				metaIssuer:   "https://auth.googleapis.com",
 				wantAccepted: true,
 				wantIssuer:   "https://auth.googleapis.com",
+			},
+			{
+				name:         "mtls lookalike issuer spelled with U+0130 does not match plain googleapis metadata issuer",
+				issuerURL:    "https://auth.mtls.googleap\u0130s.com",
+				metaIssuer:   "https://auth.googleapis.com",
+				wantAccepted: false,
 			},
 			{
 				name:         "mix-up different host rejected",
@@ -591,8 +601,16 @@ func makeTestCert(t *testing.T, cn string, dnsNames []string, extKeyUsage x509.E
 
 func newOfflineMTLSServer(t *testing.T, dnsNames []string, handler http.Handler) (*httptest.Server, *http.Client) {
 	t.Helper()
+	return newOfflineMTLSServerWithConnState(t, dnsNames, handler, nil)
+}
+
+// newOfflineMTLSServerWithConnState is newOfflineMTLSServer with connState
+// set as the server's http.Server.ConnState.
+func newOfflineMTLSServerWithConnState(t *testing.T, dnsNames []string, handler http.Handler, connState func(net.Conn, http.ConnState)) (*httptest.Server, *http.Client) {
+	t.Helper()
 	serverCert, serverLeaf := makeTestCert(t, "test-server", dnsNames, x509.ExtKeyUsageServerAuth)
 	srv := httptest.NewUnstartedServer(handler)
+	srv.Config.ConnState = connState
 	srv.TLS = &tls.Config{
 		Certificates: []tls.Certificate{serverCert},
 		ClientAuth:   tls.RequestClientCert,
@@ -629,15 +647,8 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 	}
 
 	t.Run("plain googleapis issuer with valid client cert presents cert and rewrites request host to mtls", func(t *testing.T) {
-		stubDiscoveryMTLSMode(t, "")
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
 		var probeCalls atomic.Int32
-		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				probeCalls.Add(1)
-				return &clientCert, nil
-			}, nil
-		})
-
 		var (
 			mu        sync.Mutex
 			seenHosts []string
@@ -659,6 +670,12 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"issuer":"https://auth.mtls.googleapis.com","authorization_endpoint":"https://accounts.mtls.googleapis.com/auth","token_endpoint":"https://oauth2.mtls.googleapis.com/token"}`)
 		}))
+		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				probeCalls.Add(1)
+				return &clientCert, nil
+			}, nil
+		}, client)
 		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 		got, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com")
@@ -685,13 +702,7 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 	})
 
 	t.Run("plain googleapis issuer with explicit port preserves port when rewriting host to mtls", func(t *testing.T) {
-		stubDiscoveryMTLSMode(t, "")
-		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-				return &clientCert, nil
-			}, nil
-		})
-
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
 		var (
 			mu      sync.Mutex
 			gotHost string
@@ -707,6 +718,11 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"issuer":"https://auth.mtls.googleapis.com:8443","authorization_endpoint":"https://accounts.mtls.googleapis.com:8443/auth","token_endpoint":"https://oauth2.mtls.googleapis.com:8443/token"}`)
 		}))
+		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &clientCert, nil
+			}, nil
+		}, client)
 		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 		got, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com:8443")
@@ -729,14 +745,41 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 		}
 	})
 
-	t.Run("custom RoundTripper cannot attach client cert so request stays on plain googleapis host", func(t *testing.T) {
-		stubDiscoveryMTLSMode(t, "")
+	t.Run("closes its mtls connections when it returns", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+		var open atomic.Int32
+		_, client := newOfflineMTLSServerWithConnState(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"issuer":"https://auth.googleapis.com","authorization_endpoint":"https://auth.googleapis.com/auth","token_endpoint":"https://auth.googleapis.com/token"}`)
+		}), func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				open.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				open.Add(-1)
+			}
+		})
 		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
 			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				return &clientCert, nil
 			}, nil
-		})
+		}, client)
+		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
+		if _, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com"); err != nil {
+			t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for open.Load() != 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := open.Load(); n != 0 {
+			t.Errorf("%d server connections still open 5s after discovery returned, want 0", n)
+		}
+	})
+
+	t.Run("custom RoundTripper does not carry Google API requests, which present the client cert on the mtls host", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
 		var (
 			mu        sync.Mutex
 			gotHost   string
@@ -756,8 +799,15 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"issuer":"https://auth.googleapis.com","authorization_endpoint":"https://accounts.googleapis.com/auth","token_endpoint":"https://oauth2.googleapis.com/token"}`)
 		}))
+		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &clientCert, nil
+			}, nil
+		}, baseClient)
+		var customCalls atomic.Int32
 		wrappedClient := &http.Client{
 			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				customCalls.Add(1)
 				return baseClient.Transport.RoundTrip(r)
 			}),
 		}
@@ -767,11 +817,14 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 		if err != nil {
 			t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
 		}
-		if gotHost != "auth.googleapis.com" {
-			t.Errorf("request host = %q, want %q", gotHost, "auth.googleapis.com")
+		if gotHost != "auth.mtls.googleapis.com" {
+			t.Errorf("request host = %q, want %q", gotHost, "auth.mtls.googleapis.com")
 		}
-		if peerCount != 0 {
-			t.Errorf("peer cert count = %d, want 0", peerCount)
+		if peerCount != 1 {
+			t.Errorf("peer cert count = %d, want 1", peerCount)
+		}
+		if n := customCalls.Load(); n != 0 {
+			t.Errorf("custom RoundTripper calls = %d, want 0", n)
 		}
 		want := &AuthServerMetadata{
 			Issuer:                "https://auth.googleapis.com",
@@ -823,13 +876,7 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				stubDiscoveryMTLSMode(t, tt.mtlsEnv)
-				stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-						return &clientCert, nil
-					}, nil
-				})
-
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", tt.mtlsEnv)
 				var (
 					mu      sync.Mutex
 					gotHost string
@@ -845,6 +892,11 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":"https://auth.googleapis.com/auth","token_endpoint":"https://auth.googleapis.com/token"}`, tt.wantMetaIss)
 				}))
+				stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						return &clientCert, nil
+					}, nil
+				}, client)
 				ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 				got, err := DiscoverAuthServerMetadata(ctx, tt.issuerURL)
@@ -864,17 +916,46 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 		}
 	})
 
-	t.Run("unavailable, failing, or empty client cert falls back to plain TLS on original host", func(t *testing.T) {
+	t.Run("unavailable client cert keeps plain TLS on original host", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+		var (
+			mu        sync.Mutex
+			gotHost   string
+			peerCount int
+		)
+		_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotHost = r.Host
+			if r.TLS != nil {
+				peerCount = len(r.TLS.PeerCertificates)
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"issuer":"https://auth.googleapis.com","authorization_endpoint":"https://auth.googleapis.com/auth","token_endpoint":"https://auth.googleapis.com/token"}`)
+		}))
+		stubClientCertSource(t, noClientCert, client)
+		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
+
+		got, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com")
+		if err != nil {
+			t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+		}
+		if gotHost != "auth.googleapis.com" {
+			t.Errorf("request host = %q, want %q", gotHost, "auth.googleapis.com")
+		}
+		if peerCount != 0 {
+			t.Errorf("peer cert count = %d, want 0", peerCount)
+		}
+		if got.Issuer != "https://auth.googleapis.com" {
+			t.Errorf("Issuer = %q, want %q", got.Issuer, "https://auth.googleapis.com")
+		}
+	})
+
+	t.Run("failing client cert source or callback fails discovery without serving a request", func(t *testing.T) {
 		tests := []struct {
 			name   string
 			source func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error)
 		}{
-			{
-				name: "Source returns nil",
-				source: func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-					return nil, nil
-				},
-			},
 			{
 				name: "Source returns error",
 				source: func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
@@ -889,72 +970,72 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 					}, nil
 				},
 			},
-			{
-				name: "callback returns empty certificate",
-				source: func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-						return &tls.Certificate{}, nil
-					}, nil
-				},
-			},
-			{
-				name: "callback returns nil certificate",
-				source: func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-						return nil, nil
-					}, nil
-				},
-			},
 		}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				stubDiscoveryMTLSMode(t, "")
-				stubClientCertSource(t, tt.source)
-
-				var (
-					mu        sync.Mutex
-					gotHost   string
-					peerCount int
-				)
-				_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					mu.Lock()
-					gotHost = r.Host
-					if r.TLS != nil {
-						peerCount = len(r.TLS.PeerCertificates)
-					}
-					mu.Unlock()
+				t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+				var served atomic.Int32
+				_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					served.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = io.WriteString(w, `{"issuer":"https://auth.googleapis.com","authorization_endpoint":"https://auth.googleapis.com/auth","token_endpoint":"https://auth.googleapis.com/token"}`)
 				}))
+				stubClientCertSource(t, tt.source, client)
 				ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 				got, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com")
-				if err != nil {
-					t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+				if !errors.Is(err, ErrDiscoveryFailed) {
+					t.Fatalf("DiscoverAuthServerMetadata() = %+v, %v; want ErrDiscoveryFailed", got, err)
 				}
-				if gotHost != "auth.googleapis.com" {
-					t.Errorf("request host = %q, want %q", gotHost, "auth.googleapis.com")
-				}
-				if peerCount != 0 {
-					t.Errorf("peer cert count = %d, want 0", peerCount)
-				}
-				if got.Issuer != "https://auth.googleapis.com" {
-					t.Errorf("Issuer = %q, want %q", got.Issuer, "https://auth.googleapis.com")
+				if n := served.Load(); n != 0 {
+					t.Errorf("server served %d requests, want 0", n)
 				}
 			})
 		}
 	})
 
+	t.Run("empty certificate from the callback goes to the mtls host without presenting a cert", func(t *testing.T) {
+		t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+		var (
+			mu        sync.Mutex
+			gotHost   string
+			peerCount int
+		)
+		_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			gotHost = r.Host
+			if r.TLS != nil {
+				peerCount = len(r.TLS.PeerCertificates)
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"issuer":"https://auth.googleapis.com","authorization_endpoint":"https://auth.googleapis.com/auth","token_endpoint":"https://auth.googleapis.com/token"}`)
+		}))
+		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+				return &tls.Certificate{}, nil
+			}, nil
+		}, client)
+		ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
+
+		got, err := DiscoverAuthServerMetadata(ctx, "https://auth.googleapis.com")
+		if err != nil {
+			t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+		}
+		if gotHost != "auth.mtls.googleapis.com" {
+			t.Errorf("request host = %q, want %q", gotHost, "auth.mtls.googleapis.com")
+		}
+		if peerCount != 0 {
+			t.Errorf("peer cert count = %d, want 0", peerCount)
+		}
+		if got.Issuer != "https://auth.googleapis.com" {
+			t.Errorf("Issuer = %q, want %q", got.Issuer, "https://auth.googleapis.com")
+		}
+	})
+
 	t.Run("non-Google, HTTP, userinfo, and backslash authority URLs never invoke clientcert.Source or present a cert", func(t *testing.T) {
 		t.Run("non-Google HTTPS host", func(t *testing.T) {
-			var sourceCalls atomic.Int32
-			stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-				sourceCalls.Add(1)
-				return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-					return &clientCert, nil
-				}, nil
-			})
 			var peerCount int
 			_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.TLS != nil {
@@ -963,6 +1044,13 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"issuer":"https://idp.example","authorization_endpoint":"https://idp.example/auth","token_endpoint":"https://idp.example/token"}`)
 			}))
+			var sourceCalls atomic.Int32
+			stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+				sourceCalls.Add(1)
+				return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+					return &clientCert, nil
+				}, nil
+			}, client)
 			ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 			if _, err := DiscoverAuthServerMetadata(ctx, "https://idp.example"); err != nil {
@@ -983,7 +1071,7 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 				return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 					return &clientCert, nil
 				}, nil
-			})
+			}, nil)
 			var serverHits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				serverHits.Add(1)
@@ -1018,13 +1106,6 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 				`https://evil.example\auth.googleapis.com`,
 				`https://evil.example\@auth.googleapis.com`,
 			} {
-				var sourceCalls atomic.Int32
-				stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
-					sourceCalls.Add(1)
-					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-						return &clientCert, nil
-					}, nil
-				})
 				var peerCount int
 				_, client := newOfflineMTLSServer(t, allDNS, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.TLS != nil {
@@ -1032,6 +1113,13 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 					}
 					http.NotFound(w, r)
 				}))
+				var sourceCalls atomic.Int32
+				stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
+					sourceCalls.Add(1)
+					return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+						return &clientCert, nil
+					}, nil
+				}, client)
 				ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
 
 				_, _ = DiscoverAuthServerMetadata(ctx, issuerURL)
@@ -1045,7 +1133,7 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 		})
 	})
 
-	t.Run("plainGoogleAPIsURL leaves bare mtls.googleapis.com unchanged and rewrites nested mtls once", func(t *testing.T) {
+	t.Run("plainGoogleAPIsURL leaves bare mtls.googleapis.com and non-ASCII names unchanged and rewrites nested mtls once", func(t *testing.T) {
 		tests := []struct {
 			in   string
 			want string
@@ -1069,6 +1157,14 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			{
 				in:   "https://idp.example/auth",
 				want: "https://idp.example/auth",
+			},
+			{
+				in:   "https://accounts.mtls.googleap\u0130s.com/auth",
+				want: "https://accounts.mtls.googleap\u0130s.com/auth",
+			},
+			{
+				in:   "https://[fe80::1%25a.mtls.googleapis.com]/token",
+				want: "https://[fe80::1%25a.mtls.googleapis.com]/token",
 			},
 		}
 		for _, tt := range tests {
@@ -1251,4 +1347,179 @@ func TestWithDiscoveredEndpoints_PreservesSetURLsKeyAndOriginal(t *testing.T) {
 			t.Errorf("original CredentialKey mutated to %q", orig.CredentialKey)
 		}
 	})
+}
+
+// dialServer returns a transport that sends every connection to srv and
+// trusts its certificate. A non-empty serverName replaces the TLS server name
+// net/http would derive from the request's host.
+func dialServer(t *testing.T, srv *googlemtlstest.Server, serverName string) *http.Transport {
+	t.Helper()
+	addr := srv.Listener.Addr().String()
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{RootCAs: srv.Roots, ServerName: serverName, MinVersion: tls.VersionTLS12},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	return tr
+}
+
+// servedRequests returns the requests srv has recorded so far.
+func servedRequests(srv *googlemtlstest.Server) []googlemtlstest.Request {
+	var reqs []googlemtlstest.Request
+	for {
+		select {
+		case r := <-srv.Requests:
+			reqs = append(reqs, r)
+		default:
+			return reqs
+		}
+	}
+}
+
+// An issuer host spelled with U+0130 lowercases to a *.googleapis.com name,
+// but net/http dials its IDNA form, which is another host. The client
+// certificate the environment configures is not presented to it.
+func TestDiscoverAuthServerMetadata_NonASCIIGoogleAPIsLookalikeGetsNoClientCert(t *testing.T) {
+	if !clientcerttest.Isolate(t) {
+		return
+	}
+	srv := googlemtlstest.NewServer(t)
+	srv.Route(t)
+	// The server's certificate names only Google API hosts.
+	client := &http.Client{Transport: dialServer(t, srv, "auth.googleapis.com")}
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
+
+	got, err := DiscoverAuthServerMetadata(ctx, "https://evil.googleap\u0130s.com")
+	if !errors.Is(err, ErrDiscoveryFailed) {
+		t.Fatalf("DiscoverAuthServerMetadata() = %+v, %v; want ErrDiscoveryFailed", got, err)
+	}
+	reqs := servedRequests(srv)
+	if len(reqs) == 0 {
+		t.Fatal("no discovery request reached the server")
+	}
+	for _, r := range reqs {
+		if r.PeerCerts != 0 {
+			t.Errorf("server saw %+v, want no client certificate", r)
+		}
+	}
+}
+
+// mtls.googleapis.com has no mTLS name of its own, so discovery requests for
+// it keep that host while presenting the environment's client certificate.
+func TestDiscoverAuthServerMetadata_BareMTLSHostIsNotRewritten(t *testing.T) {
+	if !clientcerttest.Isolate(t) {
+		return
+	}
+	srv := googlemtlstest.NewServer(t)
+	srv.Route(t)
+	client := &http.Client{Transport: dialServer(t, srv, "")}
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, client)
+
+	// The server answers 204 with no body, which holds no metadata.
+	got, err := DiscoverAuthServerMetadata(ctx, "https://mtls.googleapis.com")
+	if !errors.Is(err, ErrDiscoveryFailed) {
+		t.Fatalf("DiscoverAuthServerMetadata() = %+v, %v; want ErrDiscoveryFailed", got, err)
+	}
+	reqs := servedRequests(srv)
+	if len(reqs) != 2 {
+		t.Fatalf("server saw %d requests, want 2: %+v", len(reqs), reqs)
+	}
+	leaf := googlemtlstest.Fingerprint(clientcerttest.HomeCertificate(t))
+	for _, r := range reqs {
+		want := googlemtlstest.Request{Host: "mtls.googleapis.com", ServerName: "mtls.googleapis.com", PeerCerts: 1, Leaf: leaf}
+		if r != want {
+			t.Errorf("server saw %+v, want %+v", r, want)
+		}
+	}
+}
+
+// net/http runs the TLS handshake with an https proxy using the transport's
+// TLS config, so a proxy that asks for a client certificate would get the one
+// meant for the Google API host. Discovery requests that present the
+// certificate refuse such a proxy.
+func TestDiscoverAuthServerMetadata_HTTPSProxyIsNotOfferedClientCert(t *testing.T) {
+	if !clientcerttest.Isolate(t) {
+		return
+	}
+	proxy := googlemtlstest.NewServer(t)
+	orig := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = orig })
+	def := dialServer(t, proxy, "")
+	// The proxy's name is one the proxy's certificate covers.
+	def.Proxy = func(*http.Request) (*url.URL, error) { return url.Parse("https://proxy.googleapis.com") }
+	def.TLSClientConfig.ServerName = ""
+	http.DefaultTransport = def
+
+	got, err := DiscoverAuthServerMetadata(t.Context(), "https://auth.googleapis.com")
+	if !errors.Is(err, ErrDiscoveryFailed) {
+		t.Fatalf("DiscoverAuthServerMetadata() = %+v, %v; want ErrDiscoveryFailed", got, err)
+	}
+	for _, r := range servedRequests(proxy) {
+		if r.PeerCerts != 0 {
+			t.Errorf("proxy saw %+v, want no client certificate", r)
+		}
+	}
+}
+
+// metadataServer answers every request with status and a metadata document
+// naming the server as its issuer, followed by pad spaces.
+func metadataServer(t *testing.T, status, pad int) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":%q,"token_endpoint":%q}`, srv.URL, srv.URL+"/auth", srv.URL+"/token")
+		_, _ = io.WriteString(w, strings.Repeat(" ", pad))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDiscoverAuthServerMetadata_RejectsMetadataInUnacceptedResponses(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		pad    int
+	}{
+		{name: "300 without a redirect", status: http.StatusMultipleChoices},
+		{name: "404", status: http.StatusNotFound},
+		{name: "500", status: http.StatusInternalServerError},
+		{name: "200 with a body over 1 MiB", status: http.StatusOK, pad: maxDiscoveryBodyBytes},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := metadataServer(t, tt.status, tt.pad)
+
+			got, err := DiscoverAuthServerMetadata(t.Context(), srv.URL)
+			if !errors.Is(err, ErrDiscoveryFailed) || got != nil {
+				t.Errorf("DiscoverAuthServerMetadata() = %+v, %v; want nil, ErrDiscoveryFailed", got, err)
+			}
+		})
+	}
+}
+
+func TestDiscoverAuthServerMetadata_AcceptsBodyOfExactly1MiB(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		doc := fmt.Sprintf(`{"issuer":%q,"authorization_endpoint":"https://idp.example/auth","token_endpoint":"https://idp.example/token"}`, srv.URL)
+		_, _ = io.WriteString(w, doc+strings.Repeat(" ", maxDiscoveryBodyBytes-len(doc)))
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := DiscoverAuthServerMetadata(t.Context(), srv.URL)
+	if err != nil {
+		t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+	}
+	want := &AuthServerMetadata{
+		Issuer:                srv.URL,
+		AuthorizationEndpoint: "https://idp.example/auth",
+		TokenEndpoint:         "https://idp.example/token",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+	}
 }

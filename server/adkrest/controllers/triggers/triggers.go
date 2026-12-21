@@ -34,6 +34,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/compactionvalidate"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
@@ -46,12 +47,13 @@ import (
 // RetriableRunner runs an agent with retry semantics. Each delivery gets one
 // session, which its retries share.
 type RetriableRunner struct {
-	sessionService  session.Service
-	agentLoader     agent.Loader
-	memoryService   memory.Service
-	artifactService artifact.Service
-	pluginConfig    runner.PluginConfig
-	triggerConfig   TriggerConfig
+	sessionService    session.Service
+	agentLoader       agent.Loader
+	memoryService     memory.Service
+	artifactService   artifact.Service
+	credentialService credentialservice.Service
+	pluginConfig      runner.PluginConfig
+	triggerConfig     TriggerConfig
 
 	eventsCompactionConfig *compaction.Config
 }
@@ -67,8 +69,11 @@ type ControllerConfig struct {
 	AgentLoader     agent.Loader
 	MemoryService   memory.Service
 	ArtifactService artifact.Service
-	PluginConfig    runner.PluginConfig
-	TriggerConfig   TriggerConfig
+	// CredentialService is the credential service of the runners the
+	// trigger controllers build; nil means they have none.
+	CredentialService credentialservice.Service
+	PluginConfig      runner.PluginConfig
+	TriggerConfig     TriggerConfig
 
 	// Compaction enables context compaction for the runners a trigger
 	// controller creates, replacing older session events with summaries.
@@ -118,6 +123,7 @@ func newRetriableRunner(cfg ControllerConfig) *RetriableRunner {
 		agentLoader:            cfg.AgentLoader,
 		memoryService:          cfg.MemoryService,
 		artifactService:        cfg.ArtifactService,
+		credentialService:      cfg.CredentialService,
 		pluginConfig:           cfg.PluginConfig,
 		triggerConfig:          cfg.TriggerConfig,
 		eventsCompactionConfig: cfg.Compaction,
@@ -159,13 +165,14 @@ func (r *RetriableRunner) RunAgent(ctx context.Context, appName, userID, message
 	}
 
 	runR, err := runner.New(runner.Config{
-		AppName:         appName,
-		Agent:           curAgent,
-		SessionService:  r.sessionService,
-		MemoryService:   r.memoryService,
-		ArtifactService: r.artifactService,
-		PluginConfig:    r.pluginConfig,
-		Compaction:      r.eventsCompactionConfig,
+		AppName:           appName,
+		Agent:             curAgent,
+		SessionService:    r.sessionService,
+		MemoryService:     r.memoryService,
+		ArtifactService:   r.artifactService,
+		CredentialService: r.credentialService,
+		PluginConfig:      r.pluginConfig,
+		Compaction:        r.eventsCompactionConfig,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create runner: %w", err)

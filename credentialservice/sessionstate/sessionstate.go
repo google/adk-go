@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"google.golang.org/adk/v2/credentialservice"
+	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
@@ -52,9 +53,9 @@ import (
 // is for.
 //
 // The service reaches the session state through the context its methods
-// receive, which must have a State method that returns a non-nil
-// [session.State]. The context that agent.LoadCredential and
-// agent.SaveCredential pass is one in every run, so use the service through
+// receive: the context agent.LoadCredential and agent.SaveCredential pass in
+// every run, or a context derived from it, such as one a service wrapping
+// this one adds a deadline or a trace span to. So use the service through
 // them, from a tool or a callback of a run. Both methods ignore appName and
 // userID: the session already belongs to one app and one user.
 //
@@ -75,8 +76,10 @@ import (
 // returned credential changes nothing in the state.
 //
 // Both methods return an error when config is nil, when config.Key fails, when
-// the key uses an "app:" or "user:" prefix, or when ctx has no State method or
-// its State method returns nil. An error of
+// the key uses an "app:" or "user:" prefix, or when ctx carries no session
+// state: it is neither the context agent.LoadCredential and
+// agent.SaveCredential pass nor derived from it, and has no State method that
+// returns a non-nil [session.State]. An error of
 // the state read other than [session.ErrStateKeyNotExist], and an error of
 // the state write, is returned wrapped, so [errors.Is] finds its cause. A
 // state validator that refuses the write (a workflow node whose state schema
@@ -156,12 +159,17 @@ func credentialKey(config *toolauth.Config) (string, error) {
 	return key, nil
 }
 
-// stateOf returns the session state that ctx carries.
+// stateOf returns the session state that ctx carries: its State method's, else
+// the state under adkcontext.StateKey, which a context derived from the one
+// agent.LoadCredential or agent.SaveCredential passed still holds.
 func stateOf(ctx context.Context) (session.State, error) {
 	if p, ok := ctx.(stateProvider); ok {
 		if st := p.State(); st != nil {
 			return st, nil
 		}
+	}
+	if st, ok := ctx.Value(adkcontext.StateKey).(session.State); ok && st != nil {
+		return st, nil
 	}
 	return nil, fmt.Errorf("credentialservice: session state service: context %T has no session state; call it through agent.LoadCredential or agent.SaveCredential", ctx)
 }

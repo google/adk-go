@@ -54,8 +54,8 @@ func NewBaseTool(cfg Config, handler BaseHandler) (tool.Tool, error) {
 	if handler == nil {
 		return nil, fmt.Errorf("authtool: tool %q: handler must not be nil: %w", cfg.Name, functiontool.ErrInvalidArgument)
 	}
-	if cfg.RequireConfirmation || cfg.RequireConfirmationProvider != nil {
-		return nil, fmt.Errorf("authtool: tool %q: NewBaseTool does not support RequireConfirmation or RequireConfirmationProvider: %w", cfg.Name, functiontool.ErrInvalidArgument)
+	if err := checkNoConfirmation(cfg, "NewBaseTool"); err != nil {
+		return nil, err
 	}
 	for _, s := range []*jsonschema.Schema{cfg.InputSchema, cfg.OutputSchema} {
 		if s == nil {

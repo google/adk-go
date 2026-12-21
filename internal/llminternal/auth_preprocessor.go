@@ -48,7 +48,7 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 			}
 		}
 		agentName := ctx.Agent().Name()
-		answers, orderedIDs := credentialAnswers(events, agentName)
+		answers := credentialAnswers(events)
 		if len(answers) == 0 {
 			return
 		}
@@ -60,7 +60,7 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		dropResumedRequests(events, agentName, requests)
 		// Store the answer in session state directly rather than through an
 		// event so it is never persisted or streamed.
-		authorized, err := storeCredentialAnswers(ctx.Session().State(), requests, answers, orderedIDs)
+		authorized, err := storeCredentialAnswers(ctx.Session().State(), requests, answers)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -78,13 +78,15 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 		for _, t := range f.Tools {
 			tools[t.Name()] = t
 		}
-		deferToToolsetAuth, err := f.toolsetAuth.checkMissingRerunTool(parts, tools)
-		if err != nil {
-			yield(nil, err)
-			return
-		}
-		if deferToToolsetAuth {
-			return
+		// A resumed call whose toolset has no credential gets the tool-not-found
+		// response from handleFunctionCalls, while the other calls run. When a
+		// toolset's credential failed to resolve, the step stops before any
+		// call runs instead.
+		if f.toolsetAuth != nil && f.toolsetAuth.err != nil {
+			if err := f.toolsetAuth.missingRerunToolError(parts, tools); err != nil {
+				yield(nil, err)
+				return
+			}
 		}
 		callContent := &genai.Content{Parts: parts, Role: genai.RoleModel}
 		ev, err := f.handleFunctionCalls(ctx, tools, &model.LLMResponse{
@@ -117,76 +119,25 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 }
 
 // credentialAnswers returns the answers to adk_request_credential calls by
-// call ID and their application order when the latest event with content is
-// the user's. Any later event means the answers were already handled earlier
-// in the invocation. When the latest user turn answered toolset sign-in
-// requests for agentName, answers from any intermediate toolset sign-in turns
-// and non-toolset credential answers from the immediately preceding user turn
-// are included in chronological order so newer answers win on key collisions.
-func credentialAnswers(events []*session.Event, agentName string) (map[string]map[string]any, []string) {
-	for idx, ev := range slices.Backward(events) {
+// call ID, when the latest event with content is the user's. Any later event
+// means the answers were already handled earlier in the invocation.
+func credentialAnswers(events []*session.Event) map[string]map[string]any {
+	for _, ev := range slices.Backward(events) {
 		if ev.Content == nil {
 			continue
 		}
 		if ev.Author != "user" {
-			return nil, nil
+			return nil
 		}
-		latest := map[string]map[string]any{}
+		answers := map[string]map[string]any{}
 		for _, resp := range utils.FunctionResponses(ev.Content) {
 			if resp.Name == toolauth.RequestCredentialFunctionCallName {
-				latest[resp.ID] = resp.Response
+				answers[resp.ID] = resp.Response
 			}
 		}
-		if len(latest) == 0 {
-			return nil, nil
-		}
-		toolsetCallIDs := toolsetAuthCallIDs(events, agentName)
-		if !isToolsetAuthAnswerEvent(ev, toolsetCallIDs) {
-			return latest, slices.Sorted(maps.Keys(latest))
-		}
-		prevIdx, intermediateIdxs := toolsetAuthChain(events, idx, agentName, toolsetCallIDs)
-		answers := map[string]map[string]any{}
-		var rawOrder []string
-		collect := func(content *genai.Content, skipToolset bool) {
-			var ids []string
-			perEvent := map[string]map[string]any{}
-			for _, resp := range utils.FunctionResponses(content) {
-				if resp.Name != toolauth.RequestCredentialFunctionCallName {
-					continue
-				}
-				if skipToolset && toolsetCallIDs[resp.ID] {
-					continue
-				}
-				perEvent[resp.ID] = resp.Response
-			}
-			for _, id := range slices.Sorted(maps.Keys(perEvent)) {
-				answers[id] = perEvent[id]
-				ids = append(ids, id)
-			}
-			rawOrder = append(rawOrder, ids...)
-		}
-		if prevIdx >= 0 {
-			collect(events[prevIdx].Content, true)
-		}
-		for _, m := range intermediateIdxs {
-			collect(events[m].Content, false)
-		}
-		collect(ev.Content, false)
-		// Keep each call ID at its latest position so newer turns override
-		// older ones if two answers share a credential key.
-		seen := make(map[string]bool, len(answers))
-		orderedIDs := make([]string, 0, len(answers))
-		for _, id := range slices.Backward(rawOrder) {
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
-			orderedIDs = append(orderedIDs, id)
-		}
-		slices.Reverse(orderedIDs)
-		return answers, orderedIDs
+		return answers
 	}
-	return nil, nil
+	return nil
 }
 
 // issuedCredentialRequests returns, by call ID, the arguments of the
@@ -239,11 +190,11 @@ func dropResumedRequests(events []*session.Event, agentName string, requests map
 	}
 }
 
-// storeCredentialAnswers stores each answer to a request in requests in
-// orderedIDs order and returns the credential keys it stored.
-func storeCredentialAnswers(state session.State, requests map[string]*toolauth.ToolArguments, answers map[string]map[string]any, orderedIDs []string) (map[string]bool, error) {
+// storeCredentialAnswers stores each answer to a request in requests and
+// returns the credential keys it stored.
+func storeCredentialAnswers(state session.State, requests map[string]*toolauth.ToolArguments, answers map[string]map[string]any) (map[string]bool, error) {
 	authorized := map[string]bool{}
-	for _, id := range orderedIDs {
+	for _, id := range slices.Sorted(maps.Keys(answers)) {
 		req, ok := requests[id]
 		if !ok {
 			continue

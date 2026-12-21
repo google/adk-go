@@ -22,12 +22,15 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/credentialservice/sessionstate"
 	icontext "google.golang.org/adk/v2/internal/context"
+	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
@@ -804,4 +807,44 @@ func TestExplicitScopedKeys(t *testing.T) {
 			})
 		}
 	})
+}
+
+// derivingService hands each call to inner through a context derived from the
+// one it gets, as a service that adds a deadline or a trace span does.
+type derivingService struct{ inner credentialservice.Service }
+
+func (s derivingService) LoadCredential(ctx context.Context, appName, userID string, config *toolauth.Config) (*toolauth.Credential, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return s.inner.LoadCredential(ctx, appName, userID, config)
+}
+
+func (s derivingService) SaveCredential(ctx context.Context, appName, userID string, config *toolauth.Config) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	return s.inner.SaveCredential(ctx, appName, userID, config)
+}
+
+// A service that wraps the session-state service and derives the context it
+// passes on still reaches the session state when a tool or callback uses it
+// through agent.SaveCredential and agent.LoadCredential.
+func TestWrappedServiceThatDerivesTheContext(t *testing.T) {
+	actions := &session.EventActions{StateDelta: map[string]any{}}
+	ic := icontext.NewInvocationContext(
+		icredentialservice.WithService(t.Context(), derivingService{inner: sessionstate.New()}),
+		icontext.InvocationContextParams{Session: freshSession(t)},
+	)
+	ctx := agent.NewCallbackContext(ic, actions)
+	cfg := keyConfig("k1", nil, nil)
+
+	if err := agent.SaveCredential(ctx, cfg, oauthCredential("client-1", "at-1")); err != nil {
+		t.Fatalf("SaveCredential() error = %v", err)
+	}
+	got, err := agent.LoadCredential(ctx, cfg)
+	if err != nil {
+		t.Fatalf("LoadCredential() error = %v", err)
+	}
+	if got == nil || got.OAuth2 == nil || got.OAuth2.AccessToken != "at-1" {
+		t.Errorf("LoadCredential() = %+v, want access token at-1", got)
+	}
 }

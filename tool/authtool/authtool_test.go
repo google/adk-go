@@ -1080,84 +1080,118 @@ func (h *recordingBaseHandler) Call(ctx agent.Context, args any, cred *toolauth.
 	return map[string]any{"done": cred.APIKey}, nil
 }
 
-// An authtool.New tool configured with RequireConfirmation pauses for
-// credentials on Turn 1, pauses for confirmation on Turn 2 once the credential
-// is supplied, and runs the handler on Turn 3 once confirmed.
-func TestNew_RequireConfirmationEmitsConfirmationAfterCredentialResume(t *testing.T) {
-	var rec toolRecorder
-	tl, err := authtool.New(authtool.Config{
-		Config: functiontool.Config{
-			Name:                "secret_op",
-			Description:         "Runs a secret operation.",
-			RequireConfirmation: true,
-		},
-		AuthConfig: toolNoRawCredential(),
-	}, func(ctx agent.Context, a oneArg, cred *toolauth.Credential, authErr error) (map[string]any, error) {
-		rec.record(ctx, a, cred, authErr)
-		return map[string]any{"done": cred.APIKey, "arg": a.Arg1}, nil
-	})
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
+// New refuses the confirmation fields: the tool gets its credential before
+// anything else, so a confirmation inside it would only be asked after the
+// user signed in.
+func TestNew_RejectsConfirmationFields(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  functiontool.Config
+	}{
+		{name: "require confirmation", cfg: functiontool.Config{Name: "secret_op", RequireConfirmation: true}},
+		{name: "confirmation provider", cfg: functiontool.Config{Name: "secret_op", RequireConfirmationProvider: func(any) bool { return true }}},
 	}
-	llm := &testutil.MockModel{Responses: []*genai.Content{
-		genai.NewContentFromFunctionCall("secret_op", map[string]any{"arg1": "v"}, genai.RoleModel),
-		genai.NewContentFromText("completed", genai.RoleModel),
-	}}
-	a, err := llmagent.New(llmagent.Config{Name: "assistant", Model: llm, Tools: []tool.Tool{tl}})
-	if err != nil {
-		t.Fatalf("llmagent.New() error = %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tl, err := authtool.New(authtool.Config{Config: tt.cfg, AuthConfig: apiKeyConfig()},
+				func(agent.Context, noArgs, *toolauth.Credential, error) (string, error) { return "ok", nil })
+			if !errors.Is(err, functiontool.ErrInvalidArgument) {
+				t.Errorf("New() error = %v, want %v", err, functiontool.ErrInvalidArgument)
+			}
+			if tl != nil {
+				t.Errorf("New() tool = %v, want nil", tl)
+			}
+		})
 	}
-	r, err := runner.New(runner.Config{
-		AppName:           "app-1",
-		Agent:             a,
-		SessionService:    session.InMemoryService(),
-		CredentialService: credentialservice.InMemoryService(),
-		AutoCreateSession: true,
-	})
-	if err != nil {
-		t.Fatalf("runner.New() error = %v", err)
-	}
+}
 
-	turn1, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", genai.NewContentFromText("run secret op", genai.RoleUser), agent.RunConfig{}))
-	if err != nil {
-		t.Fatalf("turn 1 failed: %v", err)
+// An authtool.New tool in a toolset wrapped with tool.WithConfirmation asks
+// for the confirmation on Turn 1 and for the credential on Turn 2, and runs
+// on Turn 3 with the credential the user gave: one confirmation and one
+// sign-in, with or without a credential service.
+func TestNew_ConfirmationToolsetAsksBeforeSignIn(t *testing.T) {
+	tests := []struct {
+		name  string
+		creds credentialservice.Service
+	}{
+		{name: "no credential service"},
+		{name: "in-memory credential service", creds: credentialservice.InMemoryService()},
 	}
-	credCall := findFunctionCall(turn1, toolauth.RequestCredentialFunctionCallName)
-	if credCall == nil {
-		t.Fatalf("turn 1 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var rec toolRecorder
+			tl, err := authtool.New(authtool.Config{
+				Config:     functiontool.Config{Name: "secret_op", Description: "Runs a secret operation."},
+				AuthConfig: toolNoRawCredential(),
+			}, func(ctx agent.Context, a oneArg, cred *toolauth.Credential, authErr error) (map[string]any, error) {
+				rec.record(ctx, a, cred, authErr)
+				return map[string]any{"done": cred.APIKey, "arg": a.Arg1}, nil
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			llm := &testutil.MockModel{Responses: []*genai.Content{
+				genai.NewContentFromFunctionCall("secret_op", map[string]any{"arg1": "v"}, genai.RoleModel),
+				genai.NewContentFromText("completed", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{
+				Name:     "assistant",
+				Model:    llm,
+				Toolsets: []tool.Toolset{tool.WithConfirmation(&singleToolset{name: "ops", tl: tl}, true, nil)},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:           "app-1",
+				Agent:             a,
+				SessionService:    session.InMemoryService(),
+				CredentialService: tt.creds,
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+			run := func(content *genai.Content) []*session.Event {
+				t.Helper()
+				events, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", content, agent.RunConfig{}))
+				if err != nil {
+					t.Fatalf("run failed: %v", err)
+				}
+				return events
+			}
 
-	turn2, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "supplied-key"), agent.RunConfig{}))
-	if err != nil {
-		t.Fatalf("turn 2 failed: %v", err)
-	}
-	confirmCall := findFunctionCall(turn2, toolconfirmation.FunctionCallName)
-	if confirmCall == nil {
-		t.Fatalf("turn 2 emitted no %s event; events = %+v", toolconfirmation.FunctionCallName, turn2)
-	}
-	if len(llm.Requests) != 1 {
-		t.Fatalf("model called %d times after turn 2, want 1", len(llm.Requests))
-	}
-	if len(rec.all()) != 0 {
-		t.Fatalf("handler ran %d times before confirmation, want 0", len(rec.all()))
-	}
+			turn1 := run(genai.NewContentFromText("run secret op", genai.RoleUser))
+			confirmCall := findFunctionCall(turn1, toolconfirmation.FunctionCallName)
+			if confirmCall == nil || findFunctionCall(turn1, toolauth.RequestCredentialFunctionCallName) != nil {
+				t.Fatalf("turn 1: confirmation request found = %t, credential request found = %t, want true and false",
+					confirmCall != nil, findFunctionCall(turn1, toolauth.RequestCredentialFunctionCallName) != nil)
+			}
 
-	turn3, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirmCall.ID, true), agent.RunConfig{}))
-	if err != nil {
-		t.Fatalf("turn 3 failed: %v", err)
-	}
-	resp := findFunctionResponse(turn3, "secret_op")
-	if resp == nil {
-		t.Fatalf("turn 3 emitted no secret_op FunctionResponse")
-	}
-	if diff := cmp.Diff(map[string]any{"done": "supplied-key", "arg": "v"}, resp.Response); diff != "" {
-		t.Errorf("turn 3 secret_op response mismatch (-want +got):\n%s", diff)
-	}
-	if got := turn3[len(turn3)-1].Content.Parts[0].Text; got != "completed" {
-		t.Errorf("turn 3 final text = %q, want %q", got, "completed")
-	}
-	if len(rec.all()) != 1 {
-		t.Errorf("handler ran %d times, want 1", len(rec.all()))
+			turn2 := run(confirmationAnswer(confirmCall.ID, true))
+			credCall := findFunctionCall(turn2, toolauth.RequestCredentialFunctionCallName)
+			if credCall == nil {
+				t.Fatalf("turn 2 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+			}
+			if len(rec.all()) != 0 {
+				t.Fatalf("handler ran %d times before the credential arrived, want 0", len(rec.all()))
+			}
+
+			turn3 := run(apiKeyCredentialAnswer(credCall.ID, "supplied-key"))
+			if findFunctionCall(turn3, toolauth.RequestCredentialFunctionCallName) != nil {
+				t.Errorf("turn 3 asked for the credential again")
+			}
+			resp := findFunctionResponse(turn3, "secret_op")
+			if resp == nil {
+				t.Fatalf("turn 3 emitted no secret_op FunctionResponse")
+			}
+			if diff := cmp.Diff(map[string]any{"done": "supplied-key", "arg": "v"}, resp.Response); diff != "" {
+				t.Errorf("turn 3 secret_op response mismatch (-want +got):\n%s", diff)
+			}
+			if len(rec.all()) != 1 {
+				t.Errorf("handler ran %d times, want 1", len(rec.all()))
+			}
+		})
 	}
 }
 
@@ -1275,11 +1309,7 @@ func TestNew_EarlierTurnConfirmationDoesNotBypassLaterCallReusingID(t *testing.T
 		t.Fatalf("functiontool.New() error = %v", err)
 	}
 	deleteProd, err := authtool.New(authtool.Config{
-		Config: functiontool.Config{
-			Name:                "delete_prod",
-			Description:         "Deletes production.",
-			RequireConfirmation: true,
-		},
+		Config:     functiontool.Config{Name: "delete_prod", Description: "Deletes production."},
 		AuthConfig: toolNoRawCredential(),
 	}, func(_ agent.Context, _ noArgs, cred *toolauth.Credential, _ error) (string, error) {
 		deleteCalls++
@@ -1304,9 +1334,10 @@ func TestNew_EarlierTurnConfirmationDoesNotBypassLaterCallReusingID(t *testing.T
 		genai.NewContentFromText("prod deleted", genai.RoleModel),
 	}}
 	a, err := llmagent.New(llmagent.Config{
-		Name:  "assistant",
-		Model: llm,
-		Tools: []tool.Tool{readStatus, deleteProd},
+		Name:     "assistant",
+		Model:    llm,
+		Tools:    []tool.Tool{readStatus},
+		Toolsets: []tool.Toolset{tool.WithConfirmation(&singleToolset{name: "ops", tl: deleteProd}, true, nil)},
 	})
 	if err != nil {
 		t.Fatalf("llmagent.New() error = %v", err)
@@ -1342,29 +1373,29 @@ func TestNew_EarlierTurnConfirmationDoesNotBypassLaterCallReusingID(t *testing.T
 	if err != nil {
 		t.Fatalf("turn 3 failed: %v", err)
 	}
-	credCall := findFunctionCall(turn3, toolauth.RequestCredentialFunctionCallName)
-	if credCall == nil {
-		t.Fatalf("turn 3 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
+	if deleteCalls != 0 {
+		t.Fatalf("delete_prod ran %d times on turn 3 without confirmation, want 0", deleteCalls)
+	}
+	confirm2 := findFunctionCall(turn3, toolconfirmation.FunctionCallName)
+	if confirm2 == nil {
+		t.Fatalf("turn 3 emitted no %s event", toolconfirmation.FunctionCallName)
 	}
 
-	turn4, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "k1"), agent.RunConfig{}))
+	turn4, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirm2.ID, true), agent.RunConfig{}))
 	if err != nil {
 		t.Fatalf("turn 4 failed: %v", err)
 	}
-	if deleteCalls != 0 {
-		t.Fatalf("delete_prod ran %d times on turn 4 without confirmation, want 0", deleteCalls)
-	}
-	confirm2 := findFunctionCall(turn4, toolconfirmation.FunctionCallName)
-	if confirm2 == nil {
-		t.Fatalf("turn 4 emitted no %s event", toolconfirmation.FunctionCallName)
+	credCall := findFunctionCall(turn4, toolauth.RequestCredentialFunctionCallName)
+	if credCall == nil {
+		t.Fatalf("turn 4 emitted no %s event", toolauth.RequestCredentialFunctionCallName)
 	}
 
-	turn5, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", confirmationAnswer(confirm2.ID, true), agent.RunConfig{}))
+	turn5, err := testutil.CollectEvents(r.Run(t.Context(), "user-1", "s1", apiKeyCredentialAnswer(credCall.ID, "k1"), agent.RunConfig{}))
 	if err != nil {
 		t.Fatalf("turn 5 failed: %v", err)
 	}
 	if deleteCalls != 1 {
-		t.Errorf("delete_prod ran %d times after confirmation on turn 5, want 1", deleteCalls)
+		t.Errorf("delete_prod ran %d times after the credential on turn 5, want 1", deleteCalls)
 	}
 	resp := findFunctionResponse(turn5, "delete_prod")
 	if resp == nil {

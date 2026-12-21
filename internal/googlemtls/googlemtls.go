@@ -159,6 +159,18 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return mtls.RoundTrip(req)
 }
 
+// CloseIdleConnections closes the idle connections of the mTLS transport. It
+// leaves base's connections alone, since base is often shared, as
+// http.DefaultTransport is.
+func (t *transport) CloseIdleConnections() {
+	t.mu.Lock()
+	mtls := t.mtls
+	t.mu.Unlock()
+	if mtls != nil {
+		mtls.CloseIdleConnections()
+	}
+}
+
 func (t *transport) plain() http.RoundTripper {
 	if t.base != nil {
 		return t.base
@@ -274,6 +286,11 @@ func isGoogleAPI(u *url.URL) bool {
 func isHTTPS(u *url.URL) bool {
 	return u != nil && strings.EqualFold(u.Scheme, "https")
 }
+
+// ASCIIName reports whether host is written as an ASCII name, the only
+// spelling of a host that [NewTransport] and [Twins] treat as a Google API
+// host (see asciiName).
+func ASCIIName(host string) bool { return asciiName(host) }
 
 // asciiName reports whether host is written as an ASCII name. Other
 // spellings can end in .googleapis.com, or lowercase alike, and be different

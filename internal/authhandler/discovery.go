@@ -16,7 +16,6 @@ package authhandler
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,13 +23,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
 
-	"google.golang.org/adk/v2/internal/clientcert"
+	"google.golang.org/adk/v2/internal/googlemtls"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
 
@@ -41,13 +39,7 @@ const (
 	maxDiscoveryBodyBytes = 1 << 20
 	googleAPIsSuffix      = ".googleapis.com"
 	mtlsGoogleAPIsSuffix  = ".mtls.googleapis.com"
-	envUseMTLSEndpoint    = "GOOGLE_API_USE_MTLS_ENDPOINT"
 )
-
-var noMTLSGoogleAPIsSuffixes = []string{
-	".us.rep.googleapis.com",
-	".eu.rep.googleapis.com",
-}
 
 // ErrDiscoveryFailed reports that no well-known endpoint returned an accepted
 // OAuth2 authorization server metadata document for the configured issuer URL.
@@ -64,11 +56,7 @@ type AuthServerMetadata struct {
 	RegistrationEndpoint  string
 }
 
-var (
-	discoveryTimeout          = DiscoveryTimeout
-	discoveryClientCertSource = clientcert.Source
-	discoveryGetenv           = os.Getenv
-)
+var discoveryTimeout = DiscoveryTimeout
 
 // DiscoverAuthServerMetadata fetches and validates OAuth2 authorization server
 // metadata from the issuer's well-known URLs. It returns (meta, nil) on the
@@ -93,12 +81,9 @@ func DiscoverAuthServerMetadata(ctx context.Context, issuerURL string) (*AuthSer
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-
-	certAttached := false
-	if clientCert := probeGoogleClientCert(issuerURL); clientCert != nil {
-		var cleanup func()
-		cleanup, certAttached = attachClientCert(&client, clientCert)
-		defer cleanup()
+	if !hasUserinfo(issuerURL) {
+		client.Transport = googlemtls.NewTransport(baseClient.Transport)
+		defer client.CloseIdleConnections()
 	}
 
 	expectedIssuer := strings.TrimRight(plainGoogleAPIsURL(issuerURL), "/")
@@ -107,11 +92,7 @@ func DiscoverAuthServerMetadata(ctx context.Context, issuerURL string) (*AuthSer
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("authhandler: OAuth2 metadata discovery: %w", err)
 		}
-		requestURL := endpoint
-		if certAttached {
-			requestURL = effectiveGoogleAPIsEndpoint(endpoint)
-		}
-		meta, err := fetchMetadataEndpoint(ctx, &client, requestURL, expectedIssuer, timeout)
+		meta, err := fetchMetadataEndpoint(ctx, &client, endpoint, expectedIssuer, timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -125,43 +106,12 @@ func DiscoverAuthServerMetadata(ctx context.Context, issuerURL string) (*AuthSer
 	return nil, ErrDiscoveryFailed
 }
 
-func probeGoogleClientCert(issuerURL string) *tls.Certificate {
-	if !isGoogleAPIsURL(issuerURL) {
-		return nil
-	}
-	src, err := discoveryClientCertSource()
-	if err != nil || src == nil {
-		return nil
-	}
-	cert, err := src(&tls.CertificateRequestInfo{})
-	if err != nil || cert == nil || len(cert.Certificate) == 0 {
-		return nil
-	}
-	return cert
-}
-
-func attachClientCert(client *http.Client, cert *tls.Certificate) (func(), bool) {
-	var baseTr *http.Transport
-	switch tr := client.Transport.(type) {
-	case nil:
-		baseTr, _ = http.DefaultTransport.(*http.Transport)
-	case *http.Transport:
-		baseTr = tr
-	default:
-		return func() {}, false
-	}
-	if baseTr == nil {
-		return func() {}, false
-	}
-	tr := baseTr.Clone()
-	if tr.TLSClientConfig == nil {
-		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-	}
-	tr.TLSClientConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-		return cert, nil
-	}
-	client.Transport = tr
-	return tr.CloseIdleConnections, true
+// hasUserinfo reports whether issuerURL carries userinfo. The well-known URLs
+// drop it, so they are not the URL the issuer names, and discovery for such an
+// issuer never presents the client certificate.
+func hasUserinfo(issuerURL string) bool {
+	u, err := url.Parse(issuerURL)
+	return err == nil && u.User != nil
 }
 
 func wellKnownEndpoints(issuerURL string) ([]string, bool) {
@@ -306,81 +256,13 @@ func WithDiscoveredEndpoints(cfg *toolauth.Config, key string, meta *AuthServerM
 	return &out
 }
 
-func isGoogleAPIsURL(rawURL string) bool {
-	if rawURL == "" {
-		return false
-	}
-	_, rest, ok := strings.Cut(rawURL, "://")
-	if !ok {
-		return false
-	}
-	authority := rest
-	if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
-		authority = authority[:idx]
-	}
-	if strings.ContainsAny(authority, "@\\") {
-		return false
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "https" || u.User != nil || strings.Contains(u.Host, `\`) {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return len(host) > len(googleAPIsSuffix) && strings.HasSuffix(host, googleAPIsSuffix)
-}
-
-func isMultiRegionGoogleAPIsHost(host string) bool {
-	lower := strings.ToLower(host)
-	for _, suffix := range noMTLSGoogleAPIsSuffixes {
-		if strings.HasSuffix(lower, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
-func isNonMTLSGoogleAPIsEndpoint(rawURL string) bool {
-	if rawURL == "" {
-		return false
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
-	return len(host) > len(googleAPIsSuffix) &&
-		strings.HasSuffix(host, googleAPIsSuffix) &&
-		!strings.Contains(host, mtlsGoogleAPIsSuffix) &&
-		!isMultiRegionGoogleAPIsHost(host)
-}
-
-func effectiveGoogleAPIsEndpoint(rawURL string) string {
-	if !isNonMTLSGoogleAPIsEndpoint(rawURL) {
-		return rawURL
-	}
-	if strings.EqualFold(discoveryGetenv(envUseMTLSEndpoint), "never") {
-		return rawURL
-	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	host := strings.ToLower(u.Hostname())
-	newHost := host[:len(host)-len(googleAPIsSuffix)] + mtlsGoogleAPIsSuffix
-	if port := u.Port(); port != "" {
-		u.Host = net.JoinHostPort(newHost, port)
-	} else {
-		u.Host = newHost
-	}
-	return u.String()
-}
-
+// plainGoogleAPIsURL returns rawURL with a *.mtls.googleapis.com host replaced
+// by the *.googleapis.com host of the same name, keeping the port. Only ASCII
+// host names are replaced (see googlemtls.ASCIIName); every other URL is
+// returned unchanged.
 func plainGoogleAPIsURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || !googlemtls.ASCIIName(u.Hostname()) {
 		return rawURL
 	}
 	host := strings.ToLower(u.Hostname())

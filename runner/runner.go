@@ -75,7 +75,10 @@ type Config struct {
 	//
 	// Nil, the default, means the invocations have no credential service:
 	// those calls return the error "credential service is not initialized",
-	// whatever service the context passed to Run or RunLive carries.
+	// whatever service the context passed to Run or RunLive carries, and a
+	// credential the user gives in an answer lasts only for the invocation of
+	// the message that carries it, so a sign-in does not carry over to later
+	// messages (see [google.golang.org/adk/v2/tool.AuthenticatedToolset]).
 	// [NewInMemory] sets none either.
 	//
 	// optional

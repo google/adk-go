@@ -50,38 +50,22 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 			}
 		}
 		agentName := ctx.Agent().Name()
-		toolsetCallIDs := toolsetAuthCallIDs(events, agentName)
 		confirmationResponses := make(map[string]toolconfirmation.ToolConfirmation)
-		for idx, event := range slices.Backward(events) {
+		for _, event := range slices.Backward(events) {
 			// Find the first event authored by user
 			if event.Author != "user" {
 				continue
 			}
-			var answerEvents []*session.Event
-			if isToolsetAuthAnswerEvent(event, toolsetCallIDs) {
-				prevIdx, intermediateIdxs := toolsetAuthChain(events, idx, agentName, toolsetCallIDs)
-				if prevIdx >= 0 {
-					answerEvents = append(answerEvents, events[prevIdx])
+			for _, funcResp := range utils.FunctionResponses(event.Content) {
+				if funcResp.Name != toolconfirmation.FunctionCallName {
+					continue
 				}
-				for _, m := range intermediateIdxs {
-					answerEvents = append(answerEvents, events[m])
+				tc, err := decodeToolConfirmation(event.ID, funcResp.Response)
+				if err != nil {
+					yield(nil, err)
+					return
 				}
-				answerEvents = append(answerEvents, event)
-			} else {
-				answerEvents = []*session.Event{event}
-			}
-			for _, ansEv := range answerEvents {
-				for _, funcResp := range utils.FunctionResponses(ansEv.Content) {
-					if funcResp.Name != toolconfirmation.FunctionCallName {
-						continue
-					}
-					tc, err := decodeToolConfirmation(ansEv.ID, funcResp.Response)
-					if err != nil {
-						yield(nil, err)
-						return
-					}
-					confirmationResponses[funcResp.ID] = tc
-				}
+				confirmationResponses[funcResp.ID] = tc
 			}
 			break
 		}
@@ -253,12 +237,8 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 					toolsmap[t.Name()] = t
 				}
 			}
-			deferToToolsetAuth, err := f.toolsetAuth.checkMissingRerunTool(parts, toolsmap)
-			if err != nil {
+			if err := f.toolsetAuth.missingRerunToolError(parts, toolsmap); err != nil {
 				yield(nil, err)
-				return
-			}
-			if deferToToolsetAuth {
 				return
 			}
 			ev, err := f.handleFunctionCalls(ctx, toolsmap, &model.LLMResponse{

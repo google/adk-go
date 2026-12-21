@@ -119,6 +119,12 @@ func (m *CredentialManager) RegisterCredentialExchanger(credType toolauth.Creden
 
 // GetAuthCredential loads, exchanges, and refreshes the credential.
 //
+// Check the credential before the error, as with io.Reader: when an exchange
+// or a refresh fails on a credential that still works, GetAuthCredential
+// returns that credential together with the error, so a caller that returns
+// on any error drops a working credential. A nil credential with a nil error
+// means the user has to authorize: call [CredentialManager.RequestCredential].
+//
 // ctx must be a tool's context. An API-key or HTTP credential is returned as
 // a deep copy of the config's raw credential. Any other credential comes from
 // the first of: the runner's credential service (ignoring a stored OAuth2 or
@@ -464,12 +470,10 @@ func (m *CredentialManager) exchange(ctx agent.Context, cfg *toolauth.Config, cr
 	return out, exchanged, err
 }
 
-// save stores cred in the credential service through a copy of the effective
-// config, which never carries a user's credential.
+// save stores cred in the credential service under the key of cfg, the
+// effective config.
 func (m *CredentialManager) save(ctx agent.Context, cfg *toolauth.Config, cred *toolauth.Credential) error {
-	copyCfg := *cfg
-	copyCfg.ExchangedAuthCredential = cred
-	if err := agent.SaveCredential(ctx, &copyCfg); err != nil {
+	if err := agent.SaveCredential(ctx, cfg, cred); err != nil {
 		return fmt.Errorf("authtool: save credential: %w", err)
 	}
 	return nil
@@ -479,10 +483,23 @@ func (m *CredentialManager) save(ctx agent.Context, cfg *toolauth.Config, cred *
 //
 // It records the request on the response of the tool call ctx belongs to using
 // [CredentialManager.AuthConfig] (carrying any discovered OAuth2 flow URLs and
-// the pinned pre-discovery credential key), and returns an error when ctx has
-// no function call ID.
+// the pinned pre-discovery credential key). When an OAuth2 scheme sets
+// toolauth.Scheme.IssuerURL and omits required flow URLs that no earlier call
+// discovered, RequestCredential discovers them first, as
+// [CredentialManager.GetAuthCredential] does. It returns an error when the
+// config's key cannot be derived, when that discovery fails (wrapping
+// [ErrInvalidConfig]) or ctx is canceled during it, or when ctx has no
+// function call ID.
 func (m *CredentialManager) RequestCredential(ctx agent.Context) error {
-	return authhandler.RecordAuthRequest(ctx.FunctionCallID(), ctx.Actions(), m.AuthConfig())
+	key, err := m.cfg.Key()
+	if err != nil {
+		return fmt.Errorf("authtool: credential key: %w", err)
+	}
+	cfg, err := m.discoverConfig(ctx, key)
+	if err != nil {
+		return err
+	}
+	return authhandler.RecordAuthRequest(ctx.FunctionCallID(), ctx.Actions(), cfg)
 }
 
 func knownSchemeType(t toolauth.SchemeType) bool {

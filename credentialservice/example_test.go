@@ -54,12 +54,11 @@ func ExampleInMemoryService() {
 			}
 			// A real tool obtains the token here, for example by asking the
 			// user to sign in.
-			obtained := *cfg
-			obtained.ExchangedAuthCredential = &toolauth.Credential{
+			obtained := &toolauth.Credential{
 				AuthType: toolauth.CredentialTypeHTTP,
 				HTTP:     &toolauth.HTTPAuth{Scheme: "bearer", Credentials: toolauth.HTTPCredentials{Token: "token-of-" + ctx.UserID()}},
 			}
-			if err := agent.SaveCredential(ctx, &obtained); err != nil {
+			if err := agent.SaveCredential(ctx, cfg, obtained); err != nil {
 				return nil, err
 			}
 			return map[string]any{"credential": "obtained and saved"}, nil

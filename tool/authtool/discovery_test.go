@@ -434,7 +434,7 @@ func TestCredentialManager_DiscoveryConcurrentUsersAndAuthConfigRace(t *testing.
 			}
 			reqCtx := newToolContext(t, nil)
 			reqCtx.userID = userID
-			if err := m.RequestCredential(reqCtx); err != nil && !strings.Contains(err.Error(), "no OAuth2 flow declares an authorization endpoint") {
+			if err := m.RequestCredential(reqCtx); err != nil {
 				errs <- fmt.Errorf("%s RequestCredential() error = %w", userID, err)
 			}
 		}()
@@ -710,4 +710,49 @@ func TestCredentialManager_DiscoverySkippedWhenValidStoredTokenExists(t *testing
 			t.Errorf("custom exchanger saw TokenURL = %q, want %q", seenTokenURL, tokSrv.URL)
 		}
 	})
+}
+
+// RequestCredential asks the user with the authorization endpoint discovered
+// from the issuer, also when no earlier GetAuthCredential discovered it:
+// before any lookup, and after a usable stored token let GetAuthCredential skip
+// discovery.
+func TestRequestCredential_DiscoversMissingEndpoints(t *testing.T) {
+	tests := []struct {
+		name     string
+		getFirst bool
+	}{
+		{name: "before any lookup"},
+		{name: "after a stored token skipped discovery", getFirst: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			metaSrv := newDiscoveryMetadataServer(t, "https://idp.example/token")
+			cfg := discoveryCodeConfig(metaSrv.URL)
+			svc := newFakeService()
+			svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{AccessToken: "stored-access"}))
+			ctx := newToolContext(t, svc)
+			m := newManager(t, cfg)
+			if tt.getFirst {
+				cred, err := m.GetAuthCredential(ctx)
+				if err != nil || accessToken(cred) != "stored-access" {
+					t.Fatalf("GetAuthCredential() = %q, %v, want %q, nil", accessToken(cred), err, "stored-access")
+				}
+				if got := metaSrv.count(); got != 0 {
+					t.Fatalf("metadata requests after GetAuthCredential = %d, want 0", got)
+				}
+			}
+
+			if err := m.RequestCredential(ctx); err != nil {
+				t.Fatalf("RequestCredential() error = %v", err)
+			}
+
+			req, ok := ctx.actions.RequestedAuthConfigs["call-1"]
+			if !ok {
+				t.Fatalf("RequestedAuthConfigs has no entry for call-1")
+			}
+			if got, want := req.AuthScheme.Flows.AuthorizationCode.AuthorizationURL, metaSrv.URL+"/auth"; got != want {
+				t.Errorf("requested AuthorizationURL = %q, want %q", got, want)
+			}
+		})
+	}
 }

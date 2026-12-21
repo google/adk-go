@@ -61,9 +61,11 @@ type Func[TArgs, TResults any] func(ctx agent.Context, args TArgs, cred *toolaut
 // TArgs and TResults follow the rules of [functiontool.New], and the tool's
 // declaration is the one [functiontool.New] would build for them: the
 // credential is not one of its parameters. New returns (nil, err) when
-// [functiontool.New] refuses cfg or handler's types, when
-// ResponseForAuthRequired has another type than those [Config] names, or when
-// AuthConfig's AuthScheme is not zero but has no Type.
+// [functiontool.New] refuses cfg or handler's types, when cfg sets
+// RequireConfirmation or RequireConfirmationProvider (wrap the tool's toolset
+// with [tool.WithConfirmation] instead, which asks for the confirmation before
+// the credential), when ResponseForAuthRequired has another type than those
+// [Config] names, or when AuthConfig's AuthScheme is not zero but has no Type.
 //
 // On each call with an AuthConfig, the tool first gets the credential from
 // its [CredentialManager] ([CredentialManager.GetAuthCredential]), before the
@@ -75,6 +77,9 @@ type Func[TArgs, TResults any] func(ctx agent.Context, args TArgs, cred *toolaut
 // The tool is safe for concurrent use. Each call's credential reaches only
 // that call's handler.
 func New[TArgs, TResults any](cfg Config, handler Func[TArgs, TResults]) (tool.Tool, error) {
+	if err := checkNoConfirmation(cfg, "New"); err != nil {
+		return nil, err
+	}
 	inner, err := functiontool.New(cfg.Config, func(ctx agent.Context, args TArgs) (TResults, error) {
 		cred, authErr := callAuthFrom(ctx)
 		return handler(ctx, args, cred, authErr)
@@ -87,4 +92,14 @@ func New[TArgs, TResults any](cfg Config, handler Func[TArgs, TResults]) (tool.T
 		return nil, fmt.Errorf("authtool: functiontool.New returned %T, which lacks a function tool's methods", inner)
 	}
 	return newAuthTool(it, cfg)
+}
+
+// checkNoConfirmation refuses cfg's confirmation fields. An authenticated tool
+// gets its credential before the tool runs, so a confirmation inside the tool
+// would be asked only after the user signed in.
+func checkNoConfirmation(cfg Config, constructor string) error {
+	if cfg.RequireConfirmation || cfg.RequireConfirmationProvider != nil {
+		return fmt.Errorf("authtool: tool %q: %s does not support RequireConfirmation or RequireConfirmationProvider: %w", cfg.Name, constructor, functiontool.ErrInvalidArgument)
+	}
+	return nil
 }

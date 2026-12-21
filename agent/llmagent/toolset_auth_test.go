@@ -1292,15 +1292,18 @@ func TestToolsetAuth_RerunListsToolsetsWithResolvedCredentials(t *testing.T) {
 		{
 			// The toolset's credential is a user answer with no credential
 			// service, so it is absent on the step that answers the tool's
-			// request. The rerun skips the unauthenticated toolset and lets
-			// toolsetAuthProcessor prompt for sign-in instead of recording a
-			// tool-not-found response.
-			name:            "toolset credential gone on the resume step",
-			config:          &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "tsa-key"},
-			newTool:         tsaNeedsEUC,
-			signIn:          tsaBearerAnswer,
-			answer:          tsaAPIKeyAnswer,
-			want:            []string{"assistant: call adk_request_credential"},
+			// request. The rerun skips the unauthenticated toolset, so the
+			// resumed call gets the tool-not-found response, and
+			// toolsetAuthProcessor then asks for the toolset's sign-in.
+			name:    "toolset credential gone on the resume step",
+			config:  &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "tsa-key"},
+			newTool: tsaNeedsEUC,
+			signIn:  tsaBearerAnswer,
+			answer:  tsaAPIKeyAnswer,
+			want: []string{
+				"assistant: response needs_euc {\"error\":\"Invoking `needs_euc()` failed as no tool with that name is available. The tools you can call are: none. You could retry, but it is IMPORTANT that you only call a tool from that list.\"}",
+				"assistant: call adk_request_credential",
+			},
 			wantRequests:    []string{"_adk_toolset_auth_keyed"},
 			wantModelTools:  [][]string{{"needs_euc"}},
 			wantConfigCalls: 3,
@@ -1987,9 +1990,7 @@ func TestToolsetAuth_DiscoveryForClientCredentialsAndAuthCode(t *testing.T) {
 				if cred == nil {
 					return map[string]any{"status": "pending"}, authflow.RequestCredential(ctx, tsaToolCredential)
 				}
-				evictCfg := *sharedCfg
-				evictCfg.ExchangedAuthCredential = nil
-				if err := agent.SaveCredential(ctx, &evictCfg); err != nil {
+				if err := agent.SaveCredential(ctx, sharedCfg, nil); err != nil {
 					return nil, err
 				}
 				return map[string]any{"status": "evicted"}, nil
@@ -2304,7 +2305,7 @@ func (s *tsaStrictAuthToolsetWithTools) Tools(ctx agent.ReadonlyContext) ([]tool
 	return s.tools, nil
 }
 
-func TestToolsetAuth_ConfirmedToolOwnedByPendingToolsetPromptsAndResumes(t *testing.T) {
+func TestToolsetAuth_ConfirmedToolOwnedByPendingToolsetFailsWithoutCredential(t *testing.T) {
 	var confirmedRuns atomic.Int32
 	gated, err := functiontool.New(functiontool.Config{
 		Name:                "gated_op",
@@ -2366,23 +2367,21 @@ func TestToolsetAuth_ConfirmedToolOwnedByPendingToolsetPromptsAndResumes(t *test
 	listsBeforeResume := strictTS.listCalls.Load()
 
 	// Turn 3 confirms gated_op while strict_calendar has no credential (temp: expired
-	// and no CredentialService is configured). The run must prompt for toolset sign-in
-	// instead of returning an error or burning the confirmation.
+	// and no CredentialService is configured). The run fails with an error naming
+	// gated_op and strict_calendar, without listing strict_calendar, running
+	// gated_op or recording a response for it.
 	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
 		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
 	}}}}
 	turn3, err := tsaRunAll(t, r, confirmMsg)
-	if err != nil {
-		t.Fatalf("turn 3 error = %v (events: %v); want toolset sign-in prompt", err, tsaTranscript(t, turn3))
-	}
-	if diff := cmp.Diff([]tsaCall{{"_adk_toolset_auth_strict_calendar", "strict-key", ""}}, tsaCalls(t, turn3)); diff != "" {
-		t.Fatalf("turn 3 credential requests mismatch (-want +got):\n%s", diff)
+	if err == nil || !strings.Contains(err.Error(), `tool "gated_op" is not registered`) || !strings.Contains(err.Error(), "strict_calendar") {
+		t.Fatalf("turn 3 error = %v (events: %v); want an error naming gated_op and strict_calendar", err, tsaTranscript(t, turn3))
 	}
 	if got := strictTS.listCalls.Load(); got != listsBeforeResume {
 		t.Errorf("strictTS.Tools called %d times during unauthenticated resume, want 0 new calls", got-listsBeforeResume)
 	}
 	if got := confirmedRuns.Load(); got != 0 {
-		t.Errorf("gated_op ran %d times before sign-in, want 0", got)
+		t.Errorf("gated_op ran %d times, want 0", got)
 	}
 	for _, ev := range turn3 {
 		for _, p := range ev.Content.Parts {
@@ -2390,23 +2389,6 @@ func TestToolsetAuth_ConfirmedToolOwnedByPendingToolsetPromptsAndResumes(t *test
 				t.Errorf("unexpected FunctionResponse persisted for gated_op: %v", p.FunctionResponse.Response)
 			}
 		}
-	}
-
-	// Turn 4 answers the toolset sign-in request; gated_op must resume with turn 3's
-	// confirmation and the model must finish the turn.
-	turn4, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn3))
-	if err != nil {
-		t.Fatalf("turn 4 failed: %v (events: %v)", err, tsaTranscript(t, turn4))
-	}
-	if got := confirmedRuns.Load(); got != 1 {
-		t.Errorf("gated_op ran %d times after sign-in, want 1", got)
-	}
-	wantTranscript := []string{
-		`assistant: response gated_op {"status":"ran"}`,
-		`assistant: text done`,
-	}
-	if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn4)); diff != "" {
-		t.Errorf("turn 4 transcript mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -2470,16 +2452,16 @@ func TestToolsetAuth_PendingToolsetConfirmationNotResurrectedAfterPlainText(t *t
 		t.Fatalf("turn 2 asked for no confirmation: %v", tsaTranscript(t, turn2))
 	}
 
-	// Turn 3 confirms gated_op while strict_calendar is pending, triggering a toolset sign-in prompt.
+	// Turn 3 confirms gated_op while strict_calendar is pending, so the
+	// confirmation fails.
 	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
 		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
 	}}}}
-	if _, err := tsaRunAll(t, r, confirmMsg); err != nil {
-		t.Fatalf("turn 3 failed: %v", err)
+	if _, err := tsaRunAll(t, r, confirmMsg); err == nil || !strings.Contains(err.Error(), `tool "gated_op" is not registered`) {
+		t.Fatalf("turn 3 error = %v, want an error naming gated_op", err)
 	}
 
-	// Turn 4 sends plain text instead of answering the toolset sign-in request;
-	// strict_calendar asks again.
+	// Turn 4 sends plain text, and strict_calendar asks for sign-in.
 	turn4, err := tsaRunAll(t, r, genai.NewContentFromText("actually never mind", genai.RoleUser))
 	if err != nil {
 		t.Fatalf("turn 4 failed: %v", err)
@@ -2488,8 +2470,8 @@ func TestToolsetAuth_PendingToolsetConfirmationNotResurrectedAfterPlainText(t *t
 		t.Fatalf("turn 4 credential requests mismatch (-want +got):\n%s", diff)
 	}
 
-	// Turn 5 answers turn 4's toolset sign-in request. Because plain text
-	// intervened on turn 4, turn 3's confirmation must not run gated_op.
+	// Turn 5 answers turn 4's toolset sign-in request; turn 3's confirmation
+	// must not run gated_op.
 	turn5, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn4))
 	if err != nil {
 		t.Fatalf("turn 5 failed: %v", err)
@@ -2503,7 +2485,7 @@ func TestToolsetAuth_PendingToolsetConfirmationNotResurrectedAfterPlainText(t *t
 }
 
 func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing.T) {
-	t.Run("ready auth tool response before deferred confirmation resumes after toolset sign-in", func(t *testing.T) {
+	t.Run("ready auth tool runs before the confirmed toolset tool fails", func(t *testing.T) {
 		var plainRuns, gatedRuns atomic.Int32
 		plainAuth, err := functiontool.New(functiontool.Config{
 			Name:        "plain_auth",
@@ -2596,9 +2578,9 @@ func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing
 			t.Fatalf("turn 2 missing auth or confirmation request: %v", tsaTranscript(t, turn2))
 		}
 
-		// Turn 3 answers both plain_auth's credential and gated_op's confirmation.
-		// plain_auth executes and yields its FunctionResponse; gated_op defers and
-		// toolsetAuthProcessor prompts for strict_calendar.
+		// Turn 3 answers both plain_auth's credential and gated_op's confirmation
+		// while strict_calendar has no credential. plain_auth runs and yields its
+		// FunctionResponse, then gated_op's confirmation fails.
 		authResp := maps.Clone(authReqCall.Args["authConfig"].(map[string]any))
 		authResp["exchangedAuthCredential"] = map[string]any{"authType": "apiKey", "apiKey": "user-key"}
 		combined := &genai.Content{
@@ -2609,8 +2591,8 @@ func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing
 			},
 		}
 		turn3, err := tsaRunAll(t, r, combined)
-		if err != nil {
-			t.Fatalf("turn 3 failed: %v", err)
+		if err == nil || !strings.Contains(err.Error(), `tool "gated_op" is not registered`) || !strings.Contains(err.Error(), "strict_calendar") {
+			t.Fatalf("turn 3 error = %v, want an error naming gated_op and strict_calendar", err)
 		}
 		if got := plainRuns.Load(); got != 1 {
 			t.Errorf("plain_auth runs after turn 3 = %d, want 1", got)
@@ -2618,32 +2600,12 @@ func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing
 		if got := gatedRuns.Load(); got != 0 {
 			t.Errorf("gated_op runs after turn 3 = %d, want 0", got)
 		}
-		if diff := cmp.Diff([]tsaCall{{"_adk_toolset_auth_strict_calendar", "strict-key", ""}}, tsaCalls(t, turn3)); diff != "" {
-			t.Fatalf("turn 3 credential requests mismatch (-want +got):\n%s", diff)
-		}
-
-		// Turn 4 answers strict_calendar's sign-in request; gated_op must resume
-		// with turn 3's confirmation while plain_auth does not re-run.
-		turn4, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn3))
-		if err != nil {
-			t.Fatalf("turn 4 failed: %v", err)
-		}
-		if got := plainRuns.Load(); got != 1 {
-			t.Errorf("plain_auth runs after turn 4 = %d, want 1", got)
-		}
-		if got := gatedRuns.Load(); got != 1 {
-			t.Errorf("gated_op runs after turn 4 = %d, want 1", got)
-		}
-		wantTranscript := []string{
-			`assistant: response gated_op {"status":"gated_ran"}`,
-			`assistant: text done`,
-		}
-		if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn4)); diff != "" {
-			t.Errorf("turn 4 transcript mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff([]string{`assistant: response plain_auth {"status":"plain_ran"}`}, tsaTranscript(t, turn3)); diff != "" {
+			t.Errorf("turn 3 transcript mismatch (-want +got):\n%s", diff)
 		}
 	})
 
-	t.Run("ready auth tool ending invocation still emits deferred toolset prompt", func(t *testing.T) {
+	t.Run("confirmed toolset tool still fails after the ready auth tool asks again", func(t *testing.T) {
 		secondCredCfg := &toolauth.Config{
 			AuthScheme:    toolauth.Scheme{Type: toolauth.SchemeTypeAPIKey, In: "header", Name: "X-Second-Key"},
 			CredentialKey: "second-euc-key",
@@ -2751,10 +2713,10 @@ func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing
 			t.Fatalf("turn 2 missing auth or confirmation request: %v", tsaTranscript(t, turn2))
 		}
 
-		// Turn 3 answers plain_auth's first credential (causing plain_auth to ask for
-		// a second credential and end the invocation) and confirms gated_op. Turn 3
-		// must emit both plain_auth's second credential request and strict_calendar's
-		// toolset sign-in request.
+		// Turn 3 answers plain_auth's first credential and confirms gated_op while
+		// strict_calendar has no credential. plain_auth asks for its second
+		// credential, which ends the invocation, and gated_op's confirmation
+		// still fails.
 		authResp1 := maps.Clone(authReqCall.Args["authConfig"].(map[string]any))
 		authResp1["exchangedAuthCredential"] = map[string]any{"authType": "apiKey", "apiKey": "first-key"}
 		combined := &genai.Content{
@@ -2765,186 +2727,19 @@ func TestToolsetAuth_MixedTurnReadyToolAndPendingToolsetConfirmedTool(t *testing
 			},
 		}
 		turn3, err := tsaRunAll(t, r, combined)
-		if err != nil {
-			t.Fatalf("turn 3 failed: %v", err)
+		if err == nil || !strings.Contains(err.Error(), `tool "gated_op" is not registered`) || !strings.Contains(err.Error(), "strict_calendar") {
+			t.Fatalf("turn 3 error = %v, want an error naming gated_op and strict_calendar", err)
 		}
-		turn3Reqs := tsaRequests(turn3)
-		if len(turn3Reqs) != 2 {
-			t.Fatalf("turn 3 credential requests = %d (%v), want 2", len(turn3Reqs), tsaCalls(t, turn3))
+		if diff := cmp.Diff([]tsaCall{{"call-plain", "second-euc-key", ""}}, tsaCalls(t, turn3)); diff != "" {
+			t.Errorf("turn 3 credential requests mismatch (-want +got):\n%s", diff)
 		}
-		var plainReq2, tsReq *genai.FunctionCall
-		for _, req := range turn3Reqs {
-			args := tsaRequestArgs(t, req)
-			if args.FunctionCallID == "_adk_toolset_auth_strict_calendar" {
-				tsReq = req
-			} else {
-				plainReq2 = req
-			}
+		if got := plainRuns.Load(); got != 0 {
+			t.Errorf("plain_auth runs after turn 3 = %d, want 0", got)
 		}
-		if plainReq2 == nil || tsReq == nil {
-			t.Fatalf("turn 3 requests = %v, want both plain_auth second credential and _adk_toolset_auth_strict_calendar", tsaCalls(t, turn3))
-		}
-
-		// Turn 4 answers both credential requests from turn 3; both plain_auth and
-		// gated_op must complete and the model must finish the turn.
-		authResp2 := maps.Clone(plainReq2.Args["authConfig"].(map[string]any))
-		authResp2["exchangedAuthCredential"] = map[string]any{"authType": "apiKey", "apiKey": "second-key"}
-		tsResp := maps.Clone(tsReq.Args["authConfig"].(map[string]any))
-		tsResp["exchangedAuthCredential"] = map[string]any{"authType": "http", "http": map[string]any{
-			"scheme": "bearer", "credentials": map[string]any{"token": "tok-1"},
-		}}
-		turn4Answer := &genai.Content{
-			Role: genai.RoleUser,
-			Parts: []*genai.Part{
-				{FunctionResponse: &genai.FunctionResponse{ID: plainReq2.ID, Name: toolauth.RequestCredentialFunctionCallName, Response: authResp2}},
-				{FunctionResponse: &genai.FunctionResponse{ID: tsReq.ID, Name: toolauth.RequestCredentialFunctionCallName, Response: tsResp}},
-			},
-		}
-		turn4, err := tsaRunAll(t, r, turn4Answer)
-		if err != nil {
-			t.Fatalf("turn 4 failed: %v", err)
-		}
-		if got := plainRuns.Load(); got != 1 {
-			t.Errorf("plain_auth runs after turn 4 = %d, want 1", got)
-		}
-		if got := gatedRuns.Load(); got != 1 {
-			t.Errorf("gated_op runs after turn 4 = %d, want 1", got)
-		}
-		wantTranscript := []string{
-			`assistant: response plain_auth {"status":"plain_ran"}`,
-			`assistant: response gated_op {"status":"gated_ran"}`,
-			`assistant: text done`,
-		}
-		if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn4)); diff != "" {
-			t.Errorf("turn 4 transcript mismatch (-want +got):\n%s", diff)
+		if got := gatedRuns.Load(); got != 0 {
+			t.Errorf("gated_op runs after turn 3 = %d, want 0", got)
 		}
 	})
-}
-
-func TestToolsetAuth_MultiToolsetSequentialSignInResumesPendingCall(t *testing.T) {
-	var gatedRuns atomic.Int32
-	gated, err := functiontool.New(functiontool.Config{
-		Name:                "gated_op",
-		Description:         "Needs confirmation.",
-		RequireConfirmation: true,
-	}, func(agent.Context, struct{}) (map[string]any, error) {
-		gatedRuns.Add(1)
-		return map[string]any{"status": "ran"}, nil
-	})
-	if err != nil {
-		t.Fatalf("functiontool.New: %v", err)
-	}
-
-	ts1 := &tsaStrictAuthToolsetWithTools{
-		name: "ts1",
-		key:  "ts1-key",
-		cfg: func(int) *toolauth.Config {
-			return &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "ts1-key"}
-		},
-	}
-	ts2 := &tsaStrictAuthToolsetWithTools{
-		name:  "ts2",
-		key:   "ts2-key",
-		tools: []tool.Tool{gated},
-		cfg: func(int) *toolauth.Config {
-			return &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "ts2-key"}
-		},
-	}
-	llm := &testutil.MockModel{Responses: []*genai.Content{
-		genai.NewContentFromFunctionCall("gated_op", map[string]any{}, genai.RoleModel),
-		genai.NewContentFromText("done", genai.RoleModel),
-	}}
-	root := tsaAgent(t, llmagent.Config{
-		Name:     "assistant",
-		Model:    llm,
-		Toolsets: []tool.Toolset{ts1, ts2},
-	})
-	svc := session.InMemoryService()
-	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
-		t.Fatalf("session.Create: %v", err)
-	}
-	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc})
-	if err != nil {
-		t.Fatalf("runner.New: %v", err)
-	}
-
-	bearerPart := func(call *genai.FunctionCall, tok string) *genai.Part {
-		resp := maps.Clone(call.Args["authConfig"].(map[string]any))
-		resp["exchangedAuthCredential"] = map[string]any{"authType": "http", "http": map[string]any{
-			"scheme": "bearer", "credentials": map[string]any{"token": tok},
-		}}
-		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
-			ID: call.ID, Name: toolauth.RequestCredentialFunctionCallName, Response: resp,
-		}}
-	}
-
-	// Turn 1 prompts for both ts1 and ts2; Turn 2 answers both so gated_op asks for confirmation.
-	turn1, err := tsaRunAll(t, r, genai.NewContentFromText("run gated_op", genai.RoleUser))
-	if err != nil {
-		t.Fatalf("turn 1 failed: %v", err)
-	}
-	reqs1 := tsaRequests(turn1)
-	if len(reqs1) != 2 {
-		t.Fatalf("turn 1 requests = %d, want 2", len(reqs1))
-	}
-	turn2, err := tsaRunAll(t, r, &genai.Content{
-		Role:  genai.RoleUser,
-		Parts: []*genai.Part{bearerPart(reqs1[0], "tok-ts1"), bearerPart(reqs1[1], "tok-ts2")},
-	})
-	if err != nil {
-		t.Fatalf("turn 2 failed: %v", err)
-	}
-	var confirmID string
-	for _, ev := range turn2 {
-		for _, p := range ev.Content.Parts {
-			if p.FunctionCall != nil && p.FunctionCall.Name == "adk_request_confirmation" {
-				confirmID = p.FunctionCall.ID
-			}
-		}
-	}
-	if confirmID == "" {
-		t.Fatalf("turn 2 asked for no confirmation: %v", tsaTranscript(t, turn2))
-	}
-
-	// Turn 3 confirms gated_op while both ts1 and ts2 lack credentials -> prompts for both.
-	confirmMsg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
-		ID: confirmID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true},
-	}}}}
-	turn3, err := tsaRunAll(t, r, confirmMsg)
-	if err != nil {
-		t.Fatalf("turn 3 failed: %v", err)
-	}
-	reqs3 := tsaRequests(turn3)
-	if len(reqs3) != 2 {
-		t.Fatalf("turn 3 requests = %d (%v), want 2", len(reqs3), tsaCalls(t, turn3))
-	}
-
-	// Turn 4 answers ONLY ts1; ts2 stays pending and prompts again.
-	turn4, err := tsaRunAll(t, r, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{bearerPart(reqs3[0], "tok-ts1")}})
-	if err != nil {
-		t.Fatalf("turn 4 failed: %v", err)
-	}
-	reqs4 := tsaRequests(turn4)
-	if diff := cmp.Diff([]tsaCall{{"_adk_toolset_auth_ts2", "ts2-key", ""}}, tsaCalls(t, turn4)); diff != "" {
-		t.Fatalf("turn 4 requests mismatch (-want +got):\n%s", diff)
-	}
-
-	// Turn 5 answers ONLY ts2; ts1's answer from turn 4 must survive so both
-	// toolsets resolve without ping-ponging and gated_op runs once.
-	turn5, err := tsaRunAll(t, r, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{bearerPart(reqs4[0], "tok-ts2")}})
-	if err != nil {
-		t.Fatalf("turn 5 failed: %v", err)
-	}
-	if got := gatedRuns.Load(); got != 1 {
-		t.Errorf("gated_op runs after turn 5 = %d, want 1", got)
-	}
-	wantTranscript := []string{
-		`assistant: response gated_op {"status":"ran"}`,
-		`assistant: text done`,
-	}
-	if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn5)); diff != "" {
-		t.Errorf("turn 5 transcript mismatch (-want +got):\n%s", diff)
-	}
 }
 
 func TestToolsetAuth_MultiToolsetSequentialSignInAfterNormalToolTurn(t *testing.T) {
@@ -2959,8 +2754,9 @@ func TestToolsetAuth_MultiToolsetSequentialSignInAfterNormalToolTurn(t *testing.
 	}
 
 	// Step 1 uses API keys so setup_op runs and produces a normal agent turn;
-	// step 2+ switches both toolsets to HTTP bearer without a CredentialService,
-	// forcing sequential sign-in immediately after a normal agent event.
+	// step 2+ switches both toolsets to HTTP bearer, forcing sequential sign-in
+	// immediately after a normal agent event. The credential service keeps each
+	// sign-in for the turns that follow.
 	ts1 := &tsaStrictAuthToolsetWithTools{
 		name: "ts1",
 		key:  "ts1-key",
@@ -2995,7 +2791,7 @@ func TestToolsetAuth_MultiToolsetSequentialSignInAfterNormalToolTurn(t *testing.
 	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
 		t.Fatalf("session.Create: %v", err)
 	}
-	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc})
+	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc, CredentialService: credentialservice.InMemoryService()})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
 	}
@@ -3030,183 +2826,14 @@ func TestToolsetAuth_MultiToolsetSequentialSignInAfterNormalToolTurn(t *testing.
 		t.Fatalf("turn 2 requests mismatch (-want +got):\n%s", diff)
 	}
 
-	// Turn 3 answers ONLY ts2; ts1 from turn 2 must still be retained even though
-	// setup_op's agent turn preceded the toolset sign-in chain.
+	// Turn 3 answers ONLY ts2; the credential service still holds ts1 from
+	// turn 2, so the model runs.
 	turn3, err := tsaRunAll(t, r, &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{bearerPart(reqs2[0], "tok-ts2")}})
 	if err != nil {
 		t.Fatalf("turn 3 failed: %v", err)
 	}
 	if diff := cmp.Diff([]string{`assistant: text done`}, tsaTranscript(t, turn3)); diff != "" {
 		t.Errorf("turn 3 transcript mismatch (-want +got):\n%s", diff)
-	}
-}
-
-func TestToolsetAuth_MixedConfirmationAndToolsetSignInAnswerTurn(t *testing.T) {
-	var plainRuns, gatedRuns atomic.Int32
-	gated, err := functiontool.New(functiontool.Config{
-		Name:                "gated_op",
-		Description:         "Needs confirmation.",
-		RequireConfirmation: true,
-	}, func(agent.Context, struct{}) (map[string]any, error) {
-		gatedRuns.Add(1)
-		return map[string]any{"status": "gated_ran"}, nil
-	})
-	if err != nil {
-		t.Fatalf("functiontool.New(gated_op): %v", err)
-	}
-
-	strictTS := &tsaStrictAuthToolsetWithTools{
-		name:  "strict_calendar",
-		key:   "strict-key",
-		tools: []tool.Tool{gated},
-		cfg: func(int) *toolauth.Config {
-			return &toolauth.Config{AuthScheme: toolauth.Scheme{Type: toolauth.SchemeTypeHTTP, Scheme: "bearer"}, CredentialKey: "strict-key"}
-		},
-	}
-	plainTool, err := functiontool.New(functiontool.Config{
-		Name:        "plain_auth",
-		Description: "Needs a tool credential, then confirmation.",
-	}, func(ctx agent.Context, _ struct{}) (map[string]any, error) {
-		if _, err := ctx.State().Get("plain_auth_done"); err != nil {
-			cred, err := authflow.GetAuthResponse(ctx, tsaToolCredential)
-			if err != nil {
-				return nil, err
-			}
-			if cred == nil {
-				return map[string]any{"status": "pending_auth"}, authflow.RequestCredential(ctx, tsaToolCredential)
-			}
-			if err := ctx.State().Set("plain_auth_done", true); err != nil {
-				return nil, err
-			}
-		}
-		if ctx.ToolConfirmation() == nil {
-			if err := ctx.RequestConfirmation("confirm plain_auth", nil); err != nil {
-				return nil, err
-			}
-			return map[string]any{"status": "pending_confirm"}, nil
-		}
-		plainRuns.Add(1)
-		return map[string]any{"status": "plain_ran"}, nil
-	})
-	if err != nil {
-		t.Fatalf("functiontool.New(plainTool): %v", err)
-	}
-
-	parallelCalls := &genai.Content{
-		Role: genai.RoleModel,
-		Parts: []*genai.Part{
-			{FunctionCall: &genai.FunctionCall{ID: "call-plain", Name: "plain_auth", Args: map[string]any{}}},
-			{FunctionCall: &genai.FunctionCall{ID: "call-gated", Name: "gated_op", Args: map[string]any{}}},
-		},
-	}
-	llm := &testutil.MockModel{Responses: []*genai.Content{
-		parallelCalls,
-		genai.NewContentFromText("done", genai.RoleModel),
-	}}
-	root := tsaAgent(t, llmagent.Config{
-		Name:     "assistant",
-		Model:    llm,
-		Tools:    []tool.Tool{plainTool},
-		Toolsets: []tool.Toolset{strictTS},
-	})
-	svc := session.InMemoryService()
-	if _, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u", SessionID: "s"}); err != nil {
-		t.Fatalf("session.Create: %v", err)
-	}
-	r, err := runner.New(runner.Config{AppName: "app", Agent: root, SessionService: svc})
-	if err != nil {
-		t.Fatalf("runner.New: %v", err)
-	}
-
-	turn1, err := tsaRunAll(t, r, genai.NewContentFromText("go", genai.RoleUser))
-	if err != nil {
-		t.Fatalf("turn 1 failed: %v", err)
-	}
-	turn2, err := tsaRunAll(t, r, tsaBearerAnswer(t, turn1))
-	if err != nil {
-		t.Fatalf("turn 2 failed: %v", err)
-	}
-	var authReqCall *genai.FunctionCall
-	var confirm1ID string
-	for _, ev := range turn2 {
-		for _, p := range ev.Content.Parts {
-			if p.FunctionCall == nil {
-				continue
-			}
-			switch p.FunctionCall.Name {
-			case toolauth.RequestCredentialFunctionCallName:
-				authReqCall = p.FunctionCall
-			case "adk_request_confirmation":
-				confirm1ID = p.FunctionCall.ID
-			}
-		}
-	}
-	if authReqCall == nil || confirm1ID == "" {
-		t.Fatalf("turn 2 missing auth or confirmation request: %v", tsaTranscript(t, turn2))
-	}
-
-	// Turn 3 answers plain_auth's credential (emitting confirm2) and confirms gated_op
-	// (deferring to toolsetAuthProcessor, emitting tsReq3).
-	authResp := maps.Clone(authReqCall.Args["authConfig"].(map[string]any))
-	authResp["exchangedAuthCredential"] = map[string]any{"authType": "apiKey", "apiKey": "user-key"}
-	turn3, err := tsaRunAll(t, r, &genai.Content{
-		Role: genai.RoleUser,
-		Parts: []*genai.Part{
-			{FunctionResponse: &genai.FunctionResponse{ID: authReqCall.ID, Name: toolauth.RequestCredentialFunctionCallName, Response: authResp}},
-			{FunctionResponse: &genai.FunctionResponse{ID: confirm1ID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true}}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("turn 3 failed: %v", err)
-	}
-	var confirm2ID string
-	var tsReq3 *genai.FunctionCall
-	for _, ev := range turn3 {
-		for _, p := range ev.Content.Parts {
-			if p.FunctionCall == nil {
-				continue
-			}
-			switch p.FunctionCall.Name {
-			case "adk_request_confirmation":
-				confirm2ID = p.FunctionCall.ID
-			case toolauth.RequestCredentialFunctionCallName:
-				tsReq3 = p.FunctionCall
-			}
-		}
-	}
-	if confirm2ID == "" || tsReq3 == nil {
-		t.Fatalf("turn 3 missing confirm2 or tsReq3: %v", tsaTranscript(t, turn3))
-	}
-
-	// Turn 4 answers BOTH confirm2 and tsReq3 in one message; both plain_auth and
-	// turn 3's deferred gated_op must execute.
-	tsResp := maps.Clone(tsReq3.Args["authConfig"].(map[string]any))
-	tsResp["exchangedAuthCredential"] = map[string]any{"authType": "http", "http": map[string]any{
-		"scheme": "bearer", "credentials": map[string]any{"token": "tok-1"},
-	}}
-	turn4, err := tsaRunAll(t, r, &genai.Content{
-		Role: genai.RoleUser,
-		Parts: []*genai.Part{
-			{FunctionResponse: &genai.FunctionResponse{ID: confirm2ID, Name: "adk_request_confirmation", Response: map[string]any{"confirmed": true}}},
-			{FunctionResponse: &genai.FunctionResponse{ID: tsReq3.ID, Name: toolauth.RequestCredentialFunctionCallName, Response: tsResp}},
-		},
-	})
-	if err != nil {
-		t.Fatalf("turn 4 failed: %v", err)
-	}
-	if got := plainRuns.Load(); got != 1 {
-		t.Errorf("plain_auth runs = %d, want 1", got)
-	}
-	if got := gatedRuns.Load(); got != 1 {
-		t.Errorf("gated_op runs = %d, want 1", got)
-	}
-	wantTranscript := []string{
-		`assistant: response plain_auth {"status":"plain_ran"}`,
-		`assistant: response gated_op {"status":"gated_ran"}`,
-		`assistant: text done`,
-	}
-	if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn4)); diff != "" {
-		t.Errorf("turn 4 transcript mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -3529,7 +3156,7 @@ func TestToolsetAuth_FailingSoleToolsetDoesNotBurnConfirmation(t *testing.T) {
 	}
 }
 
-func TestToolsetAuth_AuthPreprocessorPendingOrFailingToolsetDoesNotBurnResumedCall(t *testing.T) {
+func TestToolsetAuth_AuthPreprocessorRerunWithPendingOrFailingToolset(t *testing.T) {
 	errDown := errors.New("credential service down")
 	tests := []struct {
 		name      string
@@ -3609,9 +3236,18 @@ func TestToolsetAuth_AuthPreprocessorPendingOrFailingToolsetDoesNotBurnResumedCa
 				return
 			}
 
-			// Pending toolset prompts for sign-in without listing or burning needs_euc.
+			// With the toolset pending, the resumed needs_euc gets the
+			// tool-not-found response without the toolset being listed, and the
+			// toolset asks for sign-in.
 			if err != nil {
 				t.Fatalf("turn 2 error = %v (events: %v); want toolset sign-in prompt", err, tsaTranscript(t, turn2))
+			}
+			wantTurn2 := []string{
+				"assistant: response needs_euc {\"error\":\"Invoking `needs_euc()` failed as no tool with that name is available. The tools you can call are: none. You could retry, but it is IMPORTANT that you only call a tool from that list.\"}",
+				"assistant: call adk_request_credential",
+			}
+			if diff := cmp.Diff(wantTurn2, tsaTranscript(t, turn2)); diff != "" {
+				t.Errorf("turn 2 transcript mismatch (-want +got):\n%s", diff)
 			}
 			if diff := cmp.Diff([]tsaCall{{"_adk_toolset_auth_strict_ts", "strict-key", ""}}, tsaCalls(t, turn2)); diff != "" {
 				t.Fatalf("turn 2 credential requests mismatch (-want +got):\n%s", diff)
@@ -3619,27 +3255,17 @@ func TestToolsetAuth_AuthPreprocessorPendingOrFailingToolsetDoesNotBurnResumedCa
 			if got := strictTS.listCalls.Load(); got != listsBeforeResume {
 				t.Errorf("strictTS.Tools called %d times during pending rerun, want 0 new calls", got-listsBeforeResume)
 			}
-			for _, ev := range turn2 {
-				for _, p := range ev.Content.Parts {
-					if p.FunctionResponse != nil && p.FunctionResponse.Name == "needs_euc" {
-						t.Errorf("unexpected FunctionResponse persisted for needs_euc: %v", p.FunctionResponse.Response)
-					}
-				}
-			}
 
-			// Answering the toolset sign-in resumes needs_euc with turn 2's tool credential.
+			// Answering the toolset sign-in does not run needs_euc again, and the
+			// model finishes the turn.
 			turn3, err := tsaRunAll(t, tr.r, tsaBearerAnswer(t, turn2))
 			if err != nil {
 				t.Fatalf("turn 3 error = %v (events: %v); want nil", err, tsaTranscript(t, turn3))
 			}
-			wantTranscript := []string{
-				`assistant: response needs_euc {"status":"ran"}`,
-				`assistant: text done`,
-			}
-			if diff := cmp.Diff(wantTranscript, tsaTranscript(t, turn3)); diff != "" {
+			if diff := cmp.Diff([]string{`assistant: text done`}, tsaTranscript(t, turn3)); diff != "" {
 				t.Errorf("turn 3 transcript mismatch (-want +got):\n%s", diff)
 			}
-			if diff := cmp.Diff([]string{"needs_euc:asks", "needs_euc:ran"}, rec.get("tool runs")); diff != "" {
+			if diff := cmp.Diff([]string{"needs_euc:asks"}, rec.get("tool runs")); diff != "" {
 				t.Errorf("tool runs mismatch (-want +got):\n%s", diff)
 			}
 		})

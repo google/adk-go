@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1602,5 +1603,45 @@ func TestGetAuthCredential_ConcurrentRevocationSerializesAndEvicts(t *testing.T)
 	loads, saves := svc.counts()
 	if loads != 2 || saves != 1 {
 		t.Errorf("service counts = (%d loads, %d saves), want (2, 1)", loads, saves)
+	}
+}
+
+// When the call's context is canceled while the refresh of the fallback auth
+// response is in flight, GetAuthCredential returns the cancellation and no
+// credential, and does not save the expired fallback.
+func TestGetAuthCredential_CancelDuringFallbackRefresh(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var tokenRequests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if tokenRequests.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		cancel()
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"server_error"}`))
+	}))
+	t.Cleanup(ts.Close)
+	cfg := codeConfig(ts.URL)
+	svc := newFakeService()
+	svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
+		ClientID: "client-1", ClientSecret: "secret-1",
+		AccessToken: "stale-access", RefreshToken: "revoked-r", ExpiresAt: 1,
+	}))
+	tctx := newToolContextFrom(t, ctx, svc)
+	putAuthResponse(t, tctx, *oauthCred(toolauth.OAuth2Auth{
+		AccessToken: "fallback-stale", RefreshToken: "r-other", ExpiresAt: 1,
+	}))
+
+	cred, err := newManager(t, cfg).GetAuthCredential(tctx)
+
+	if cred != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("GetAuthCredential() = %q, %v, want no credential and context.Canceled", accessToken(cred), err)
+	}
+	if got := accessToken(svc.stored(t, cfg)); got == "fallback-stale" {
+		t.Errorf("stored access token = %q, want the expired fallback not saved", got)
 	}
 }

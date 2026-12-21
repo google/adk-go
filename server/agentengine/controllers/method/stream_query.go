@@ -213,6 +213,7 @@ func (s *streamQueryHandler) run(ctx context.Context, req *models.StreamQueryReq
 		SessionService:    config.SessionService,
 		MemoryService:     config.MemoryService,
 		ArtifactService:   config.ArtifactService,
+		CredentialService: config.CredentialService,
 		PluginConfig:      config.PluginConfig,
 		Compaction:        config.Compaction,
 		AutoCreateSession: true,

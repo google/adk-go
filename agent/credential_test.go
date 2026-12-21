@@ -121,8 +121,14 @@ var credentialOps = []struct {
 }{
 	{name: "load", call: agent.LoadCredential},
 	{name: "save", call: func(ctx agent.Context, cfg *toolauth.Config) (*toolauth.Credential, error) {
-		return nil, agent.SaveCredential(ctx, cfg)
+		return nil, agent.SaveCredential(ctx, cfg, savedCredential)
 	}},
+}
+
+// savedCredential is the credential the save operation of credentialOps saves.
+var savedCredential = &toolauth.Credential{
+	AuthType: toolauth.CredentialTypeOAuth2,
+	OAuth2:   &toolauth.OAuth2Auth{ClientID: "client-b", AccessToken: "at-b"},
 }
 
 func TestCredentialCallsWithoutService(t *testing.T) {
@@ -195,13 +201,45 @@ func TestCredentialCallsPassInvocationIdentity(t *testing.T) {
 				if call.method != op.name || call.appName != "app-1" || call.userID != "user-1" {
 					t.Errorf("service call = %s(%q, %q), want %s(%q, %q)", call.method, call.appName, call.userID, op.name, "app-1", "user-1")
 				}
-				if call.config != cfg {
+				if op.name == "load" && call.config != cfg {
 					t.Error("service received a different config, want the caller's")
+				}
+				if op.name == "save" && (call.config.CredentialKey != cfg.CredentialKey || call.config.ExchangedAuthCredential != savedCredential) {
+					t.Errorf("service saved key %q with credential %+v, want key %q with the given credential", call.config.CredentialKey, call.config.ExchangedAuthCredential, cfg.CredentialKey)
 				}
 				if op.name == "load" && got != stored {
 					t.Errorf("load credential = %+v, want the service's credential %+v", got, stored)
 				}
 			})
+		}
+	})
+}
+
+// SaveCredential saves the credential it is given, a nil one erasing, and
+// leaves the caller's config and its exchanged credential as they were.
+func TestSaveCredentialLeavesConfigUnchanged(t *testing.T) {
+	sess := newTestSession(t)
+	svc := &fakeCredentialService{}
+	goCtx := icredentialservice.WithService(t.Context(), svc)
+	forEachContext(t, sess, services{goCtx: goCtx}, func(t *testing.T, c namedContext) {
+		for _, cred := range []*toolauth.Credential{savedCredential, nil} {
+			svc.calls = nil
+			cfg := credentialConfig()
+			before := cfg.ExchangedAuthCredential
+
+			if err := agent.SaveCredential(c.ctx, cfg, cred); err != nil {
+				t.Fatalf("SaveCredential() error = %v", err)
+			}
+
+			if len(svc.calls) != 1 {
+				t.Fatalf("service received %d calls, want 1", len(svc.calls))
+			}
+			if got := svc.calls[0].config.ExchangedAuthCredential; got != cred {
+				t.Errorf("service saved %+v, want %+v", got, cred)
+			}
+			if cfg.ExchangedAuthCredential != before {
+				t.Errorf("caller's ExchangedAuthCredential = %+v after SaveCredential, want %+v", cfg.ExchangedAuthCredential, before)
+			}
 		}
 	})
 }

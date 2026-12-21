@@ -54,8 +54,7 @@ func ExampleNew() {
 	signIn, err := functiontool.New(functiontool.Config{Name: "sign_in", Description: "Signs the user in."},
 		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
 			// A real tool obtains the tokens here, from the OAuth2 flow.
-			signedIn := *cfg
-			signedIn.ExchangedAuthCredential = &toolauth.Credential{
+			signedIn := &toolauth.Credential{
 				AuthType: toolauth.CredentialTypeOAuth2,
 				OAuth2: &toolauth.OAuth2Auth{
 					ClientID:     "calendar-client",
@@ -63,7 +62,7 @@ func ExampleNew() {
 					AccessToken:  "access-token-1",
 				},
 			}
-			if err := agent.SaveCredential(ctx, &signedIn); err != nil {
+			if err := agent.SaveCredential(ctx, cfg, signedIn); err != nil {
 				return nil, err
 			}
 			return map[string]any{"signed_in": true}, nil

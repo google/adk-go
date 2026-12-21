@@ -199,17 +199,22 @@ func ExampleNewCredentialManager() {
 	calendar, err := functiontool.New(functiontool.Config{Name: "list_events", Description: "Lists the user's calendar events."},
 		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
 			cred, err := manager.GetAuthCredential(ctx)
-			if err != nil {
-				return nil, err
-			}
 			if cred == nil {
+				if err != nil {
+					return nil, err
+				}
 				if err := manager.RequestCredential(ctx); err != nil {
 					return nil, err
 				}
 				return map[string]any{"status": "waiting for the user to sign in"}, nil
 			}
 			// A real tool calls the calendar API with cred.OAuth2.AccessToken.
-			return map[string]any{"events": "standup", "signed_in": cred.OAuth2.AccessToken != ""}, nil
+			result := map[string]any{"events": "standup", "signed_in": cred.OAuth2.AccessToken != ""}
+			if err != nil {
+				// The refresh failed, but the token works until it expires.
+				result["refresh_failed"] = true
+			}
+			return result, nil
 		})
 	if err != nil {
 		log.Fatal(err)
@@ -301,10 +306,16 @@ func ExampleCredentialManager_AuthConfig() {
 	report, err := functiontool.New(functiontool.Config{Name: "get_report", Description: "Fetches a report."},
 		func(ctx agent.Context, _ struct{}) (map[string]any, error) {
 			cred, err := manager.GetAuthCredential(ctx)
-			if err != nil {
+			if cred == nil && err != nil {
 				return nil, err
 			}
-			return map[string]any{"token_ready": cred != nil && cred.OAuth2.AccessToken != ""}, nil
+			result := map[string]any{"token_ready": cred != nil && cred.OAuth2.AccessToken != ""}
+			if err != nil {
+				// The token request failed; cred is the client credential
+				// without a token.
+				result["exchange_failed"] = true
+			}
+			return result, nil
 		})
 	if err != nil {
 		log.Fatal(err)

@@ -26,15 +26,12 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/authhandler"
-	"google.golang.org/adk/v2/internal/converters"
 	icredentialservice "google.golang.org/adk/v2/internal/credentialservice"
-	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/authtool"
 	"google.golang.org/adk/v2/tool/toolauth"
-	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 // toolsetAuthIDPrefix starts the functionCallId of a toolset's credential
@@ -99,7 +96,6 @@ type toolsetAuthStep struct {
 	pending         []authRequest
 	pendingToolsets map[int]bool
 	unlistedNames   []string
-	deferredRerun   bool
 	stateDelta      map[string]any
 	err             error
 }
@@ -123,163 +119,28 @@ func (s *toolsetAuthStep) pendingNames() []string {
 	return s.unlistedNames
 }
 
-// checkMissingRerunTool reports whether any resumed call in parts is absent
-// from tools while at least one authenticated toolset was skipped for lacking
-// a credential. It returns an error wrapping s.err when s.err is non-nil, or
-// deferToToolsetAuth=true when s.err is nil and pending toolset requests exist
-// so toolsetAuthProcessor prompts for sign-in instead of failing.
-func (s *toolsetAuthStep) checkMissingRerunTool(parts []*genai.Part, tools map[string]tool.Tool) (deferToToolsetAuth bool, err error) {
+// missingRerunToolError returns an error naming the first resumed call in
+// parts whose tool is absent from tools while at least one authenticated
+// toolset was skipped for lacking a credential, or nil when there is none.
+// The error wraps s.err when a toolset's credential failed to resolve.
+func (s *toolsetAuthStep) missingRerunToolError(parts []*genai.Part, tools map[string]tool.Tool) error {
 	pendingNames := s.pendingNames()
 	if len(pendingNames) == 0 {
-		return false, nil
+		return nil
 	}
 	for _, p := range parts {
 		if p == nil || p.FunctionCall == nil {
 			continue
 		}
-		if _, ok := tools[p.FunctionCall.Name]; !ok {
-			if s.err != nil {
-				return false, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s: %w", p.FunctionCall.Name, strings.Join(pendingNames, ", "), s.err)
-			}
-			if len(s.pending) > 0 {
-				s.deferredRerun = true
-				return true, nil
-			}
-			return false, fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", "))
-		}
-	}
-	return false, nil
-}
-
-// toolsetAuthCallIDs returns the call IDs of adk_request_credential calls from
-// agentName whose target functionCallId carries toolsetAuthIDPrefix.
-func toolsetAuthCallIDs(events []*session.Event, agentName string) map[string]bool {
-	var ids map[string]bool
-	for _, ev := range events {
-		if ev.Author != agentName {
+		if _, ok := tools[p.FunctionCall.Name]; ok {
 			continue
 		}
-		for _, call := range utils.FunctionCalls(ev.Content) {
-			if call.Name != toolauth.RequestCredentialFunctionCallName {
-				continue
-			}
-			args, err := converters.FromMapStructure[toolauth.ToolArguments](call.Args)
-			if err != nil || !strings.HasPrefix(args.FunctionCallID, toolsetAuthIDPrefix) {
-				continue
-			}
-			if ids == nil {
-				ids = map[string]bool{}
-			}
-			ids[call.ID] = true
+		if s.err != nil {
+			return fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s: %w", p.FunctionCall.Name, strings.Join(pendingNames, ", "), s.err)
 		}
+		return fmt.Errorf("tool %q is not registered; toolsets with no credential whose tools may be missing: %s", p.FunctionCall.Name, strings.Join(pendingNames, ", "))
 	}
-	return ids
-}
-
-// isToolsetAuthRequestEvent reports whether ev comes from agentName and holds
-// only toolset credential request function calls.
-func isToolsetAuthRequestEvent(ev *session.Event, agentName string, toolsetCallIDs map[string]bool) bool {
-	if ev.Author != agentName || ev.Content == nil || len(ev.Content.Parts) == 0 {
-		return false
-	}
-	for _, p := range ev.Content.Parts {
-		if p == nil || p.FunctionCall == nil || !toolsetCallIDs[p.FunctionCall.ID] {
-			return false
-		}
-	}
-	return true
-}
-
-// isAgentFunctionResponseEvent reports whether ev comes from agentName and
-// holds only FunctionResponse parts from resumed tool calls.
-func isAgentFunctionResponseEvent(ev *session.Event, agentName string) bool {
-	if ev.Author != agentName || ev.Content == nil || len(ev.Content.Parts) == 0 {
-		return false
-	}
-	for _, p := range ev.Content.Parts {
-		if p == nil || p.FunctionResponse == nil {
-			return false
-		}
-	}
-	return true
-}
-
-// isAgentProtocolRequestEvent reports whether ev comes from agentName and holds
-// only ADK credential or confirmation request function calls.
-func isAgentProtocolRequestEvent(ev *session.Event, agentName string) bool {
-	if ev.Author != agentName || ev.Content == nil || len(ev.Content.Parts) == 0 {
-		return false
-	}
-	for _, p := range ev.Content.Parts {
-		if p == nil || p.FunctionCall == nil {
-			return false
-		}
-		if p.FunctionCall.Name != toolauth.RequestCredentialFunctionCallName &&
-			p.FunctionCall.Name != toolconfirmation.FunctionCallName {
-			return false
-		}
-	}
-	return true
-}
-
-// isToolsetAuthAnswerEvent reports whether ev is a user event whose parts are
-// exclusively ADK credential or confirmation responses and include at least
-// one answer for a toolset credential request in toolsetCallIDs.
-func isToolsetAuthAnswerEvent(ev *session.Event, toolsetCallIDs map[string]bool) bool {
-	if ev.Author != "user" || ev.Content == nil || len(ev.Content.Parts) == 0 {
-		return false
-	}
-	hasToolsetAnswer := false
-	for _, p := range ev.Content.Parts {
-		if p == nil || p.FunctionResponse == nil {
-			return false
-		}
-		if p.FunctionResponse.Name != toolauth.RequestCredentialFunctionCallName &&
-			p.FunctionResponse.Name != toolconfirmation.FunctionCallName {
-			return false
-		}
-		if p.FunctionResponse.Name == toolauth.RequestCredentialFunctionCallName && toolsetCallIDs[p.FunctionResponse.ID] {
-			hasToolsetAnswer = true
-		}
-	}
-	return hasToolsetAnswer
-}
-
-// toolsetAuthChain walks backward from a toolset sign-in answer at startIdx
-// across contiguous toolset sign-in request/answer turns (including same-turn
-// resumed tool responses or protocol requests emitted in the same invocation as
-// a toolset sign-in prompt). It returns the index of the immediately preceding
-// user event (or -1 if a non-toolset agent event intervened or none exists) and
-// the chronological indices of any intermediate toolset-auth answer turns.
-func toolsetAuthChain(events []*session.Event, startIdx int, agentName string, toolsetCallIDs map[string]bool) (prevUserIdx int, intermediateAnswerIdxs []int) {
-	activeReqInvID := ""
-	for i := startIdx - 1; i >= 0; i-- {
-		ev := events[i]
-		if ev.Content == nil || len(ev.Content.Parts) == 0 {
-			continue
-		}
-		if isToolsetAuthRequestEvent(ev, agentName, toolsetCallIDs) {
-			activeReqInvID = ev.InvocationID
-			continue
-		}
-		if activeReqInvID != "" && ev.InvocationID == activeReqInvID &&
-			(isAgentFunctionResponseEvent(ev, agentName) || isAgentProtocolRequestEvent(ev, agentName)) {
-			continue
-		}
-		if isToolsetAuthAnswerEvent(ev, toolsetCallIDs) {
-			activeReqInvID = ""
-			intermediateAnswerIdxs = append(intermediateAnswerIdxs, i)
-			continue
-		}
-		if ev.Author == "user" {
-			slices.Reverse(intermediateAnswerIdxs)
-			return i, intermediateAnswerIdxs
-		}
-		slices.Reverse(intermediateAnswerIdxs)
-		return -1, intermediateAnswerIdxs
-	}
-	slices.Reverse(intermediateAnswerIdxs)
-	return -1, intermediateAnswerIdxs
+	return nil
 }
 
 // takeToolsetAuthStateDelta returns and clears durable session-state writes

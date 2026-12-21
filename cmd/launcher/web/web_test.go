@@ -37,6 +37,7 @@ import (
 
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/session"
@@ -209,6 +210,9 @@ func TestApplyServiceDefaultsFillsEmptyConfig(t *testing.T) {
 	if config.MemoryService == nil {
 		t.Error("MemoryService is nil after applyServiceDefaults, want a default in-memory service")
 	}
+	if config.CredentialService == nil {
+		t.Error("CredentialService is nil after applyServiceDefaults, want a default in-memory service")
+	}
 }
 
 // TestApplyServiceDefaultsKeepsSuppliedServices covers the partial cases too:
@@ -216,16 +220,22 @@ func TestApplyServiceDefaultsFillsEmptyConfig(t *testing.T) {
 // supplying one must not stop the other two from being defaulted.
 func TestApplyServiceDefaultsKeepsSuppliedServices(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		supplySession  bool
-		supplyArtifact bool
-		supplyMemory   bool
+		name             string
+		supplySession    bool
+		supplyArtifact   bool
+		supplyMemory     bool
+		supplyCredential bool
 	}{
 		{
-			name:           "all supplied",
-			supplySession:  true,
-			supplyArtifact: true,
-			supplyMemory:   true,
+			name:             "all supplied",
+			supplySession:    true,
+			supplyArtifact:   true,
+			supplyMemory:     true,
+			supplyCredential: true,
+		},
+		{
+			name:             "only credential supplied",
+			supplyCredential: true,
 		},
 		{
 			name:          "only session supplied",
@@ -243,9 +253,10 @@ func TestApplyServiceDefaultsKeepsSuppliedServices(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			config := &launcher.Config{}
 			var (
-				wantSession  session.Service
-				wantArtifact artifact.Service
-				wantMemory   memory.Service
+				wantSession    session.Service
+				wantArtifact   artifact.Service
+				wantMemory     memory.Service
+				wantCredential credentialservice.Service
 			)
 			if tc.supplySession {
 				wantSession = session.InMemoryService()
@@ -259,12 +270,17 @@ func TestApplyServiceDefaultsKeepsSuppliedServices(t *testing.T) {
 				wantMemory = memory.InMemoryService()
 				config.MemoryService = wantMemory
 			}
+			if tc.supplyCredential {
+				wantCredential = credentialservice.InMemoryService()
+				config.CredentialService = wantCredential
+			}
 
 			applyServiceDefaults(config)
 
 			assertService(t, "SessionService", config.SessionService, wantSession)
 			assertService(t, "ArtifactService", config.ArtifactService, wantArtifact)
 			assertService(t, "MemoryService", config.MemoryService, wantMemory)
+			assertService(t, "CredentialService", config.CredentialService, wantCredential)
 		})
 	}
 }
@@ -284,22 +300,23 @@ func TestApplyServiceDefaultsLogsWhatItDefaulted(t *testing.T) {
 		{
 			name:   "nothing supplied",
 			config: &launcher.Config{},
-			want:   []string{"session", "artifact", "memory"},
+			want:   []string{"session", "artifact", "memory", "credential"},
 		},
 		{
 			name:    "only session supplied",
 			config:  &launcher.Config{SessionService: session.InMemoryService()},
-			want:    []string{"artifact", "memory"},
+			want:    []string{"artifact", "memory", "credential"},
 			notWant: []string{"session"},
 		},
 		{
 			name: "all supplied",
 			config: &launcher.Config{
-				SessionService:  session.InMemoryService(),
-				ArtifactService: artifact.InMemoryService(),
-				MemoryService:   memory.InMemoryService(),
+				SessionService:    session.InMemoryService(),
+				ArtifactService:   artifact.InMemoryService(),
+				MemoryService:     memory.InMemoryService(),
+				CredentialService: credentialservice.InMemoryService(),
 			},
-			notWant: []string{"session", "artifact", "memory"},
+			notWant: []string{"session", "artifact", "memory", "credential"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

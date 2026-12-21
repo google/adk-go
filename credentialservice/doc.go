@@ -21,8 +21,8 @@
 // implementation decides what else scopes it. [InMemoryService] keeps one
 // credential per app name, user ID and key, so credentials of different apps
 // or users never meet. The session-state service keeps it under the key in
-// the state of the invocation's session, and a key with an explicit "user:"
-// or "app:" prefix is shared as the session service shares such state keys.
+// the state of the invocation's session and refuses keys with an explicit
+// "user:" or "app:" prefix, so its credentials never leave the session.
 //
 // A runner takes a [Service] in its CredentialService configuration field and
 // makes it available to every invocation it starts. Tools and callbacks reach
