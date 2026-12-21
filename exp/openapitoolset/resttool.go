@@ -374,7 +374,10 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	}
 	body, truncated, err := readBody(resp, maxResponseBytes)
 	if err != nil {
-		return nil, fmt.Errorf("openapitoolset: read response for tool %q: %w", t.name, err)
+		// client.Do returns once the headers arrive, so a timeout or a
+		// dropped connection while the body is read surfaces here, and is
+		// the transport error the model sees as for one before the headers.
+		return t.errorResponse(requestErrorMessage(err)), nil
 	}
 	if truncated {
 		return tooLarge, nil

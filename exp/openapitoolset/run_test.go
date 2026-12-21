@@ -363,6 +363,67 @@ func TestRunResponseDeclaredTooLarge(t *testing.T) {
 // TestRunHeadLargeContentLength checks that a HEAD response, whose
 // Content-Length is the size of the body a GET would return, is not refused
 // by the size limit but reported as the empty body it has.
+// TestRunBodyReadFailureIsError checks that a 2xx response whose body fails
+// partway, after client.Do has returned with the headers, reaches the model
+// as {"error"} like any other transport error, not as a Go error.
+func TestRunBodyReadFailureIsError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// after runs once the headers and part of the body are sent.
+		after func(w http.ResponseWriter, r *http.Request)
+		want  string
+	}{
+		{
+			name: "timeout",
+			after: func(_ http.ResponseWriter, r *http.Request) {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(5 * time.Second):
+				}
+			},
+			want: "Request timed out.",
+		},
+		{
+			name: "connection dropped",
+			after: func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err == nil {
+					_ = conn.Close()
+				}
+			},
+			want: "the request could not be completed: unexpected EOF",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "100")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, `{"partial":`)
+				w.(http.Flusher).Flush()
+				tc.after(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: &http.Client{Timeout: 200 * time.Millisecond, CheckRedirect: refuseRedirects},
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
+				Operation:  map[string]any{"operationId": "x", "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tool.run(context.Background(), map[string]any{}, nil)
+			if err != nil {
+				t.Fatalf("run returned Go error %v, want an error response", err)
+			}
+			if e, _ := got["error"].(string); !strings.HasSuffix(e, tc.want) {
+				t.Errorf("result = %v, want an error ending in %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))
