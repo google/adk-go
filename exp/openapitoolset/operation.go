@@ -17,6 +17,7 @@ package openapitoolset
 import (
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -103,7 +104,35 @@ func parseOperation(op *openapi3.Operation, preserveNames bool) ([]*apiParameter
 	}
 	params = append(params, body...)
 	dedupeParamNames(params)
+	if err := checkHeaderParams(params); err != nil {
+		return nil, nil, err
+	}
 	return params, info, nil
+}
+
+// checkHeaderParams reports header parameters that name the same header.
+// Header names are case-insensitive, so "X-Id" and "x-id" would be sent as one
+// header with only one of the two values, and a "user-agent" parameter would
+// replace the User-Agent the tool sets. adk-python sends both values as two
+// headers; here the spec is refused instead, since nothing at call time can
+// tell which value the server should get.
+func checkHeaderParams(params []*apiParameter) error {
+	seen := map[string]string{"User-Agent": ""}
+	for _, p := range params {
+		if p.location != "header" {
+			continue
+		}
+		key := http.CanonicalHeaderKey(p.originalName)
+		prev, ok := seen[key]
+		switch {
+		case ok && prev == "":
+			return fmt.Errorf("header parameter %q is the %s header the tool sets", p.originalName, key)
+		case ok:
+			return fmt.Errorf("header parameters %q and %q are the same header", prev, p.originalName)
+		}
+		seen[key] = p.originalName
+	}
+	return nil
 }
 
 var parameterLocations = map[string]bool{"query": true, "header": true, "path": true, "cookie": true}

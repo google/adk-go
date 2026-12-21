@@ -770,3 +770,48 @@ func TestRunRedirectFollowsCheckRedirect(t *testing.T) {
 		})
 	}
 }
+
+// TestRunQuerySpreadCollision checks that two exploded object parameters
+// whose properties produce the same query key give the model an error and
+// send nothing, instead of sending one of the values depending on map order,
+// and that objects with distinct properties are both sent.
+func TestRunQuerySpreadCollision(t *testing.T) {
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.RawQuery)
+	}))
+	t.Cleanup(srv.Close)
+	object := func(name string) map[string]any {
+		return map[string]any{"name": name, "in": "query", "style": "form", "explode": true, "schema": map[string]any{
+			"type": "object", "properties": map[string]any{"a": map[string]any{"type": "string"}, "b": map[string]any{"type": "string"}},
+		}}
+	}
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: testClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
+		Operation: map[string]any{
+			"operationId": "x", "parameters": []any{object("first"), object("second")},
+			"responses": map[string]any{"200": map[string]any{"description": "ok"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for range 20 {
+		got := runTool(t, tool, map[string]any{"first": map[string]any{"a": "1"}, "second": map[string]any{"a": "2"}})
+		want := `Query parameters "first" and "second" both produce the same query key.`
+		if e, _ := got["error"].(string); !strings.Contains(e, want) {
+			t.Fatalf("result = %v, want an error containing %q", got, want)
+		}
+	}
+	if len(requests) != 0 {
+		t.Errorf("server got %d requests (%q), want none", len(requests), requests)
+	}
+
+	got := runTool(t, tool, map[string]any{"first": map[string]any{"a": "1"}, "second": map[string]any{"b": "2"}})
+	if _, isErr := got["error"]; isErr || len(requests) != 1 || requests[0] != "a=1&b=2" {
+		t.Errorf("result = %v, requests = %q; want one request with a=1&b=2", got, requests)
+	}
+}

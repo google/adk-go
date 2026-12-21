@@ -90,21 +90,20 @@ func (t *RESTAPITool) prepareRequest(args map[string]any) (*preparedRequest, err
 		}
 	}
 
-	byPyName := make(map[string]*apiParameter, len(t.params))
-	for _, p := range t.params {
-		byPyName[p.pyName] = p
-	}
-
 	pathParams := map[string]string{}
 	query := url.Values{}
 	spread := map[string]bool{}
 	headers := map[string]string{"User-Agent": userAgent(t.name)}
 	cookies := map[string]string{}
 
-	for k, v := range filled {
-		p := byPyName[k]
-		if p == nil {
-			continue // An argument that is not a known parameter is ignored.
+	// Parameters are applied in the operation's order, never in the
+	// arguments' map order, so that a call always builds the same request.
+	// An argument that is not a parameter is ignored.
+	spreadBy := map[string]*apiParameter{}
+	for _, p := range t.params {
+		v, ok := filled[p.pyName]
+		if !ok {
+			continue
 		}
 		switch p.location {
 		case "path":
@@ -123,13 +122,21 @@ func (t *RESTAPITool) prepareRequest(args map[string]any) (*preparedRequest, err
 					query[entry.key] = entry.values
 					delete(spread, entry.key)
 				case !otherNames[entry.key]:
+					// Two exploded objects with a property of the same name
+					// would each set the key. The key comes from the
+					// model's value, so it is not named in the error.
+					if other := spreadBy[entry.key]; other != nil && other != p {
+						return nil, &inputValidationError{fmt.Sprintf(
+							"Query parameters %q and %q both produce the same query key.", other.pyName, p.pyName)}
+					}
+					spreadBy[entry.key] = p
 					query[entry.key] = entry.values
 					spread[entry.key] = true
 				}
 			}
 		case "header":
 			if v != nil {
-				headers[p.originalName] = paramString(v)
+				headers[http.CanonicalHeaderKey(p.originalName)] = paramString(v)
 			}
 		case "cookie":
 			if v != nil {

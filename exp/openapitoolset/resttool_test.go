@@ -15,6 +15,7 @@
 package openapitoolset
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -156,5 +157,63 @@ func TestDeclaration(t *testing.T) {
 	props := schema["properties"].(map[string]any)
 	if _, ok := props["calendar_id"]; !ok {
 		t.Errorf("calendar_id missing from %v", props)
+	}
+}
+
+// TestHeaderParamCollisionRefused checks that header parameters naming the
+// same header, or the User-Agent the tool sets, refuse the operation in both
+// constructors instead of sending one of the values at random.
+func TestHeaderParamCollisionRefused(t *testing.T) {
+	header := func(name string) map[string]any {
+		return map[string]any{"name": name, "in": "header", "schema": map[string]any{"type": "string"}}
+	}
+	for _, tc := range []struct {
+		name    string
+		headers []any
+		want    string
+	}{
+		{name: "case only", headers: []any{header("X-Id"), header("x-id")}, want: `header parameters "X-Id" and "x-id" are the same header`},
+		{name: "user agent", headers: []any{header("user-agent")}, want: `header parameter "user-agent" is the User-Agent header the tool sets`},
+		{name: "user agent canonical", headers: []any{header("User-Agent")}, want: `header parameter "User-Agent" is the User-Agent header the tool sets`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			op := map[string]any{"operationId": "op", "parameters": tc.headers, "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
+			_, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: testClient,
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: "http://example.com", Path: "/x", Method: "get"},
+				Operation:  op,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("NewRESTAPITool error = %v, want one containing %q", err, tc.want)
+			}
+
+			spec, err := json.Marshal(map[string]any{
+				"openapi": "3.0.3", "info": map[string]any{"title": "t", "version": "1"},
+				"paths": map[string]any{"/x": map[string]any{"get": op}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = New(Config{Spec: spec, HTTPClient: testClient})
+			if err == nil || !strings.Contains(err.Error(), "GET /x") || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("New error = %v, want one naming GET /x and containing %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestHeaderParamsDistinctAccepted(t *testing.T) {
+	op := map[string]any{"operationId": "op", "parameters": []any{
+		map[string]any{"name": "X-Id", "in": "header", "schema": map[string]any{"type": "string"}},
+		map[string]any{"name": "X-Trace", "in": "header", "schema": map[string]any{"type": "string"}},
+	}, "responses": map[string]any{"200": map[string]any{"description": "ok"}}}
+	if _, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: testClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: "http://example.com", Path: "/x", Method: "get"},
+		Operation:  op,
+	}); err != nil {
+		t.Errorf("NewRESTAPITool error = %v", err)
 	}
 }
