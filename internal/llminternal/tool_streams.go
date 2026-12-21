@@ -16,15 +16,112 @@ package llminternal
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
+
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/internal/toolinternal"
 )
+
+type activeTask struct {
+	callID string
+	cancel context.CancelFunc
+}
+
+// toolStreams tracks and runs active streaming tool invocations for a live run.
+type toolStreams struct {
+	sendFn      func(agent.LiveRequest) error
+	mu          sync.Mutex
+	activeTools map[string][]activeTask
+}
+
+func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
+	return &toolStreams{sendFn: send}
+}
+
+func (ts *toolStreams) register(toolName, callID string, cancel context.CancelFunc) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.activeTools == nil {
+		ts.activeTools = make(map[string][]activeTask)
+	}
+	ts.activeTools[toolName] = append(ts.activeTools[toolName], activeTask{
+		callID: callID,
+		cancel: cancel,
+	})
+}
+
+func (ts *toolStreams) unregister(toolName, callID string) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	tasks, exists := ts.activeTools[toolName]
+	if !exists {
+		return
+	}
+	for i, task := range tasks {
+		if task.callID == callID {
+			ts.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
+			break
+		}
+	}
+	if len(ts.activeTools[toolName]) == 0 {
+		delete(ts.activeTools, toolName)
+	}
+}
+
+func (ts *toolStreams) cancelAllFor(toolName string) bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	tasks, exists := ts.activeTools[toolName]
+	if !exists || len(tasks) == 0 {
+		return false
+	}
+	for _, task := range tasks {
+		task.cancel()
+	}
+	delete(ts.activeTools, toolName)
+	return true
+}
+
+func (ts *toolStreams) run(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, cancel context.CancelFunc) {
+	defer func() {
+		ts.unregister(streamTool.Name(), callID)
+		cancel()
+	}()
+	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
+		select {
+		case <-toolCtx.Done():
+			return
+		default:
+		}
+		if err != nil {
+			fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+			return
+		}
+		if ts.sendFn == nil {
+			continue
+		}
+		updatedContent := &genai.Content{
+			Role: "user",
+			Parts: []*genai.Part{
+				{
+					Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+				},
+			},
+		}
+		if err := ts.sendFn(agent.LiveRequest{Content: updatedContent}); err != nil {
+			fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+			return
+		}
+	}
+}
 
 // collectStream runs streamTool synchronously for a non-live turn, aggregating
 // its emitted chunks into a single result map.

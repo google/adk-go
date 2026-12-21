@@ -147,6 +147,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	live := CloneLiveRunConfig(runCfg.Live)
 
 	sess := newLiveSessionImpl()
+	streams := newToolStreams(sess.Send)
 	var audioCache *AudioCacheManager
 	if live.SaveLiveBlob {
 		audioCache = NewAudioCacheManager()
@@ -520,7 +521,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 						currentBackoff = policy.initialBackoff
 					}
 					if len(fnCalls) > 0 {
-						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, sess)
+						respEv, err := f.handleLiveFunctionCalls(ctx, tools, &callResp, streams)
 						if err != nil {
 							sess.pushError(err)
 							cleanup()
