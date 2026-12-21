@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package calltelemetry_test
+package traced_test
 
 import (
 	"context"
@@ -29,7 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/exp/calltelemetry"
+	"google.golang.org/adk/v2/exp/traced"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/toolinternal"
@@ -113,7 +113,7 @@ func TestGenerateContent(t *testing.T) {
 			exporter, ic, parent := record(t)
 			m := &scriptLLM{responses: tc.responses}
 			var got int
-			for resp, err := range calltelemetry.GenerateContent(ic, m, &model.LLMRequest{}, tc.stream) {
+			for resp, err := range traced.GenerateContent(ic, m, &model.LLMRequest{}, tc.stream) {
 				if err != nil || resp == nil {
 					t.Fatalf("GenerateContent yielded %v, %v", resp, err)
 				}
@@ -162,7 +162,7 @@ func TestGenerateContentSkipsEmptyResponsesInTheLegacySchema(t *testing.T) {
 	_, ic, _ := record(t)
 	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "1")
 	m := &scriptLLM{responses: []*model.LLMResponse{nil, text("hi", genai.FinishReasonStop)}}
-	for _, err := range calltelemetry.GenerateContent(ic, m, &model.LLMRequest{}, false) {
+	for _, err := range traced.GenerateContent(ic, m, &model.LLMRequest{}, false) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -174,7 +174,7 @@ func TestGenerateContentPassesOnTheModelsError(t *testing.T) {
 	failed := errors.New("model failed")
 	m := &scriptLLM{err: failed}
 	var got []error
-	for resp, err := range calltelemetry.GenerateContent(ic, m, &model.LLMRequest{}, false) {
+	for resp, err := range traced.GenerateContent(ic, m, &model.LLMRequest{}, false) {
 		if resp != nil {
 			t.Errorf("GenerateContent yielded response %v, want none", resp)
 		}
@@ -220,7 +220,7 @@ func TestRunTool(t *testing.T) {
 			exporter, ic, parent := record(t)
 			var ranIn trace.SpanContext
 			call := &genai.FunctionCall{ID: "call-1", Name: "roll_die", Args: map[string]any{"sides": 6}}
-			result, err := calltelemetry.RunTool(ic, tc.tool, call, func(ctx agent.InvocationContext) (map[string]any, error) {
+			result, err := traced.RunTool(ic, tc.tool, call, func(ctx agent.InvocationContext) (map[string]any, error) {
 				ranIn = trace.SpanContextFromContext(ctx)
 				return tc.result, tc.err
 			})
@@ -275,7 +275,7 @@ func TestRunToolEndsTheSpanOfACallThatPanics(t *testing.T) {
 				t.Errorf("recovered %v, want run's panic to continue", p)
 			}
 		}()
-		_, _ = calltelemetry.RunTool(ic, nil, &genai.FunctionCall{ID: "call-1", Name: "roll_die"}, func(agent.InvocationContext) (map[string]any, error) {
+		_, _ = traced.RunTool(ic, nil, &genai.FunctionCall{ID: "call-1", Name: "roll_die"}, func(agent.InvocationContext) (map[string]any, error) {
 			panic("boom")
 		})
 	}()

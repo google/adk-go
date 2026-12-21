@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package calltelemetry records the model and tool calls of an agent that
+// Package traced records the model and tool calls of an agent that
 // makes them itself, rather than through llmagent, with the spans, log records
 // and metrics llmagent records for its own calls.
 //
@@ -22,7 +22,7 @@
 //
 // EXPERIMENTAL: this package is not yet stable API. Anything here may change or
 // be removed in a later version without notice.
-package calltelemetry
+package traced
 
 import (
 	"context"
