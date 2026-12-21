@@ -293,9 +293,9 @@ func (t *RESTAPITool) run(ctx context.Context, args map[string]any, extraHeaders
 }
 
 // requestErrorMessage turns a transport error into a message for the model
-// without leaking the full request URL. A timeout is named; any other error
-// is reduced to its cause, which carries the dialed address but not the URL's
-// query.
+// without leaking a request URL. A timeout is named; any other error is
+// reduced to its cause, with the URL of every request in it cut to its scheme
+// and host.
 func requestErrorMessage(err error) string {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -305,10 +305,55 @@ func requestErrorMessage(err error) string {
 		return "Request timed out."
 	}
 	// Strip the *url.Error wrapper, whose Error() prints the full request URL.
+	msg := err.Error()
 	if urlErr, ok := errors.AsType[*url.Error](err); ok {
-		return fmt.Sprintf("the request could not be completed: %v", urlErr.Err)
+		msg = urlErr.Err.Error()
 	}
-	return fmt.Sprintf("the request could not be completed: %v", err)
+	// The cause can hold more *url.Errors, from requests the caller's
+	// transport made itself: an OAuth2 token source fetching a token, say.
+	// Their URLs, query and path included, would otherwise reach the model,
+	// and a token request's query or path can carry a client secret or a user
+	// ID. url.Error.Error() writes its URL with %q, so each is found by its
+	// quoted form and replaced.
+	for _, u := range urlErrors(err) {
+		msg = strings.ReplaceAll(msg, strconv.Quote(u.URL), strconv.Quote(redactURL(u.URL)))
+	}
+	return "the request could not be completed: " + msg
+}
+
+// urlErrors returns every *url.Error in err's chain, following both
+// Unwrap() error and Unwrap() []error.
+func urlErrors(err error) []*url.Error {
+	var found []*url.Error
+	var walk func(error)
+	walk = func(err error) {
+		if err == nil {
+			return
+		}
+		if u, ok := err.(*url.Error); ok {
+			found = append(found, u)
+		}
+		switch x := err.(type) {
+		case interface{ Unwrap() error }:
+			walk(x.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, e := range x.Unwrap() {
+				walk(e)
+			}
+		}
+	}
+	walk(err)
+	return found
+}
+
+// redactURL returns raw's scheme and host, without its user info, path,
+// query or fragment, or "<url>" when raw does not parse as an absolute URL.
+func redactURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<url>"
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // readBody reads the body of resp, at most maxBytes of it when maxBytes is

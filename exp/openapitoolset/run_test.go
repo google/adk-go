@@ -488,6 +488,73 @@ func TestRunResponseWithoutRequest(t *testing.T) {
 	}
 }
 
+// tokenTransport fetches a token from tokenURL before each request, as an
+// OAuth2 token source does, and returns that request's error through wrap.
+type tokenTransport struct {
+	tokenURL string
+	wrap     func(error) error
+}
+
+func (rt tokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := http.Get(rt.tokenURL)
+	if err != nil {
+		return nil, rt.wrap(err)
+	}
+	_ = resp.Body.Close()
+	return http.DefaultTransport.RoundTrip(r)
+}
+
+// TestRunTransportErrorRedactsNestedURLs checks that the URL of a request the
+// caller's transport makes itself, such as a token fetch, reaches the model
+// cut to scheme and host, however the transport wraps its error.
+func TestRunTransportErrorRedactsNestedURLs(t *testing.T) {
+	// Nothing listens on port 1, so the token fetch fails at once.
+	const tokenURL = "http://127.0.0.1:1/oauth/token?client_secret=s3cr3t&user=alice"
+	for _, tc := range []struct {
+		name string
+		wrap func(error) error
+	}{
+		{name: "wrapped", wrap: func(err error) error { return fmt.Errorf("fetch token: %w", err) }},
+		{name: "joined", wrap: func(err error) error { return errors.Join(errors.New("fetch token"), err) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: &http.Client{Transport: tokenTransport{tokenURL, tc.wrap}, CheckRedirect: refuseRedirects},
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: "http://example.com", Path: "/pets/123", Method: "get"},
+				Operation:  map[string]any{"operationId": "x", "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, _ := runTool(t, tool, map[string]any{})["error"].(string)
+			for _, leaked := range []string{"client_secret", "s3cr3t", "alice", "/oauth/token", "/pets/123"} {
+				if strings.Contains(e, leaked) {
+					t.Errorf("error for the model contains %q", leaked)
+				}
+			}
+			for _, want := range []string{"fetch token", `"http://127.0.0.1:1"`, "connection refused"} {
+				if !strings.Contains(e, want) {
+					t.Errorf("error for the model lacks %q", want)
+				}
+			}
+		})
+	}
+}
+
+func TestRedactURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://user:pw@api.example.com:8443/v1/token?secret=x#f": "https://api.example.com:8443",
+		"http://127.0.0.1:1/oauth/token":                           "http://127.0.0.1:1",
+		"/relative/path?secret=x":                                  "<url>",
+		"%zz":                                                      "<url>",
+	} {
+		if got := redactURL(raw); got != want {
+			t.Errorf("redactURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))

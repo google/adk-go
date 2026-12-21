@@ -67,6 +67,11 @@ type Config struct {
 	// 10, and an error after it: net/http applies its own limit of 10 only
 	// when CheckRedirect is nil, so one that always returns nil follows a
 	// redirect loop until the request times out or its context ends.
+	//
+	// An error the client returns reaches the model as the tool's result.
+	// The URLs of requests in it are cut to scheme and host, but other text
+	// is passed on, so a transport that adds credentials must not put them,
+	// or a token endpoint's response, in its errors.
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
