@@ -28,6 +28,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 )
@@ -35,11 +36,11 @@ import (
 // captureMessageContentEnvVar is the OpenTelemetry-spec env var that says where
 // ADK may record full message content. Defined by
 // https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/.
-const captureMessageContentEnvVar = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+const captureMessageContentEnvVar = telemetryenv.CaptureMessageContent
 
 // adkTelemetrySchemaVersionOptIn selects otel_semconv_1_36 ("1") or the default otel_semconv_1_44 ("2").
 // Unlike ADK Python, the default is otel_semconv_1_44 everywhere.
-const adkTelemetrySchemaVersionOptIn = "ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN"
+const adkTelemetrySchemaVersionOptIn = telemetryenv.SchemaVersionOptIn
 
 const otelSemconv136 = "otel_semconv_1_36"
 

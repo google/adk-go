@@ -1330,3 +1330,66 @@ func TestDatabaseService_ListTieBreaksByUserThenID(t *testing.T) {
 		t.Errorf("List() order = %v, want %v", got, want)
 	}
 }
+
+func Test_databaseService_AppendEventZeroTimestamp(t *testing.T) {
+	t0 := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	svc := emptyService(t)
+
+	if _, err := svc.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t0 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	}); err != nil {
+		t.Fatalf("Create(s1) error = %v", err)
+	}
+	c2, err := svc.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t1 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+	})
+	if err != nil {
+		t.Fatalf("Create(s2) error = %v", err)
+	}
+
+	ev := &session.Event{
+		ID:           "e1",
+		Author:       "user",
+		InvocationID: "inv1",
+	}
+	appendCtx := platform.WithTimeProvider(t.Context(), func() time.Time { return t2 })
+	if err := svc.AppendEvent(appendCtx, c2.Session, ev); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	if got := c2.Session.LastUpdateTime(); !got.Equal(t2) {
+		t.Errorf("LastUpdateTime() = %v, want %v", got, t2)
+	}
+
+	listed, err := svc.List(t.Context(), &session.ListRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	var gotIDs []string
+	for _, sess := range listed.Sessions {
+		gotIDs = append(gotIDs, sess.ID())
+	}
+	if want := []string{"s1", "s2"}; !slices.Equal(gotIDs, want) {
+		t.Errorf("List() order = %v, want %v", gotIDs, want)
+	}
+
+	got, err := svc.Get(t.Context(), &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+		After:     t1.Add(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Session.Events().Len() != 1 {
+		t.Errorf("Get(After) returned %d events, want 1", got.Session.Events().Len())
+	}
+}
