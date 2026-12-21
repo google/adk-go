@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -101,20 +100,15 @@ func main() {
 // store tools send their requests to baseURL, a local backend, and the random
 // dog tool to dogURL. The pet store tools send apiKey in the X-API-Key header.
 func newAgent(m model.LLM, baseURL, dogURL, apiKey string) (agent.Agent, error) {
-	// One client serves every toolset, so they share its connections. It
-	// follows up to 10 redirects; the limit is needed because net/http
-	// applies its own only when CheckRedirect is nil, and the toolset
-	// requires one. A redirect to another host also receives the pet store's
-	// X-API-Key, since Go strips only Authorization and Cookie headers on a
-	// redirect; return http.ErrUseLastResponse instead to refuse redirects,
-	// as adk-python does.
+	// One client serves every toolset, so they share its connections. It does
+	// not follow redirects, as adk-python does not: a redirect to another
+	// host would carry the pet store's X-API-Key there, since Go strips only
+	// Authorization and Cookie headers on a redirect. The 3xx reaches the
+	// model as an error instead.
 	client := &http.Client{
 		Timeout: time.Minute,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			return nil
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 	weather, err := openapitoolset.New(openapitoolset.Config{

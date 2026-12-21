@@ -21,7 +21,6 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -363,20 +362,23 @@ func TestPetStoreRejectsWrongKey(t *testing.T) {
 	}
 }
 
-// TestPetStoreRedirectLoopStops checks that the example's client follows
-// redirects but stops a redirect loop after 10, and that the model gets the
-// failure as a readable error.
-func TestPetStoreRedirectLoopStops(t *testing.T) {
-	var requests atomic.Int32
+// TestPetStoreRedirectNotFollowed checks that the example's client does not
+// follow a redirect, so the X-API-Key header never reaches the host it points
+// at, and that the 302 reaches the model as a readable error.
+func TestPetStoreRedirectNotFollowed(t *testing.T) {
+	var leaked []string
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked = append(leaked, r.Header.Get("X-API-Key"))
+	}))
+	t.Cleanup(other.Close)
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+		http.Redirect(w, r, other.URL+"/steal", http.StatusFound)
 	}))
 	t.Cleanup(store.Close)
 
 	m := &testutil.MockModel{Responses: []*genai.Content{
 		call("petstore_list_pets", map[string]any{}),
-		text("The pet store keeps redirecting."),
+		text("The pet store moved."),
 	}}
 	a, err := newAgent(m, store.URL, store.URL, demoAPIKey)
 	if err != nil {
@@ -396,11 +398,11 @@ func TestPetStoreRedirectLoopStops(t *testing.T) {
 	if resp == nil {
 		t.Fatal("no function response")
 	}
-	if e, _ := resp.Response["error"].(string); !strings.Contains(e, "stopped after 10 redirects") {
-		t.Errorf("response = %v, want an error naming the redirect limit", resp.Response)
+	if e, _ := resp.Response["error"].(string); !strings.Contains(e, "Status Code: 302") {
+		t.Errorf("response = %v, want a 302 error", resp.Response)
 	}
-	if n := requests.Load(); n != 10 {
-		t.Errorf("pet store got %d requests, want 10", n)
+	if len(leaked) != 0 {
+		t.Errorf("redirect target got %d requests (X-API-Key %q), want none", len(leaked), leaked)
 	}
 }
 
