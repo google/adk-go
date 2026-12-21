@@ -70,6 +70,44 @@ func NormalizeSchema(schema any) (map[string]any, error) {
 	return result, nil
 }
 
+// NormalizeToolSchema preserves a JSON Schema supplied as-is, while adapting
+// the type names in a genai.Schema to OpenAI's lower-case spelling.
+func NormalizeToolSchema(schema any) (map[string]any, error) {
+	result, err := NormalizeSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := schema.(*genai.Schema); ok {
+		lowercaseGenAISchemaTypes(result)
+	}
+	return result, nil
+}
+
+// Only visit the schema-bearing fields of genai.Schema. A literal example or
+// default can contain its own "type" key, which is input data rather than schema.
+func lowercaseGenAISchemaTypes(schema map[string]any) {
+	if name, ok := schema["type"].(string); ok {
+		schema["type"] = strings.ToLower(name)
+	}
+	if properties, ok := schema["properties"].(map[string]any); ok {
+		for _, property := range properties {
+			if child, ok := property.(map[string]any); ok {
+				lowercaseGenAISchemaTypes(child)
+			}
+		}
+	}
+	if items, ok := schema["items"].(map[string]any); ok {
+		lowercaseGenAISchemaTypes(items)
+	}
+	if anyOf, ok := schema["anyOf"].([]any); ok {
+		for _, choice := range anyOf {
+			if child, ok := choice.(map[string]any); ok {
+				lowercaseGenAISchemaTypes(child)
+			}
+		}
+	}
+}
+
 // preserveSchemaNumbers keeps numeric constraints as raw JSON. The OpenAI SDK
 // otherwise serializes json.Number values as strings.
 func preserveSchemaNumbers(val any) any {
