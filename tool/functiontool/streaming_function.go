@@ -168,7 +168,7 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 			if validationFailed {
 				failBeforeHandler(err)
 			} else {
-				yield("", &handlerError{err: err})
+				yield("", unmarkPreflight(err))
 			}
 			return
 		}
@@ -200,16 +200,20 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 		}
 
 		for res, err := range f.handler(ctx, input) {
-			// A handler may return a captured preflight error. Only that
-			// marker needs hiding; keep ordinary errors intact for callbacks.
-			if _, marked := err.(*toolerror.BeforeHandler); marked {
-				err = &handlerError{err: err}
-			}
-			if !yield(res, err) {
+			if !yield(res, unmarkPreflight(err)) {
 				return
 			}
 		}
 	}
+}
+
+// A decoder or handler can return a captured preflight error. Hide only
+// that marker from the live classifier, keeping ordinary errors intact.
+func unmarkPreflight(err error) error {
+	if _, marked := err.(*toolerror.BeforeHandler); marked {
+		return &handlerError{err: err}
+	}
+	return err
 }
 
 // handlerError keeps application errors from handlers and JSON conversions opaque

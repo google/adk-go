@@ -113,16 +113,24 @@ func (s *liveSessionImpl) waitPendingSent(ctx context.Context, callID string) bo
 	s.mu.Lock()
 	ch, ok := s.pendingSent[callID]
 	s.mu.Unlock()
-	if !ok {
-		return true
+	if ok {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		case <-s.done:
+			return false
+		}
 	}
+	// Acknowledgment may have removed the gate before the waiter ran, or
+	// raced with a stop. In both cases cancellation takes precedence.
 	select {
-	case <-ch:
-		return true
 	case <-ctx.Done():
 		return false
 	case <-s.done:
 		return false
+	default:
+		return true
 	}
 }
 

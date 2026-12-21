@@ -508,6 +508,30 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 	}
 }
 
+// The sender can acknowledge a batch before a scheduled waiter looks up
+// its gate. A prior stop or close must still prevent handler side effects.
+func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
+	for _, name := range []string{"canceled", "closed", "active"} {
+		t.Run(name, func(t *testing.T) {
+			sess := newLiveSessionImpl()
+			defer func() { _ = sess.Close() }()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sess.expectPendingSent("call_1")
+			switch name {
+			case "canceled":
+				cancel()
+			case "closed":
+				_ = sess.Close()
+			}
+			sess.markPendingSent(&genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1"}}}})
+			if got := sess.waitPendingSent(ctx, "call_1"); got != (name == "active") {
+				t.Errorf("allowed stream to start = %t, want %t", got, !got)
+			}
+		})
+	}
+}
+
 // blockedPendingMarshal holds the sender inside the pending response's actual
 // serialization, after dequeue but before the socket write can finish.
 type blockedPendingMarshal struct {
@@ -580,7 +604,7 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 			f.AfterToolCallbacks = []AfterToolCallback{
 				func(_ agent.Context, _ tool.Tool, _, result map[string]any, err error) (map[string]any, error) {
 					// Simulate a plugin rewriting the published call after the
-					// tool starts but before the pending event is constructed.
+					// tool is registered but before the pending event is constructed.
 					select {
 					case call := <-publishedCall:
 						call.ID = "edited_call"
@@ -669,6 +693,62 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("follow-up did not arrive after the pending writer finished")
 			}
+		})
+	}
+}
+
+// A sibling call must be able to acquire the same resource before the batch
+// can send its pending response. Waiting inside yield holds the resource
+// indefinitely, since that response depends on the sibling finishing.
+func TestLiveStreamStartsAfterPending(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stop=%t", stop), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var resource sync.Mutex
+				started := false
+				lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"},
+					func(agent.Context, map[string]any) iter.Seq2[string, error] {
+						return func(yield func(string, error) bool) {
+							resource.Lock()
+							defer resource.Unlock()
+							started = true
+							yield("chunk", nil)
+						}
+					})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := newLiveInvocationContext(t)
+				defer cancel()
+				sess := newTestLiveSession(t, nil)
+				resp := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
+					{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "lookup", Args: map[string]any{}}},
+				}}}
+				event, err := (&Flow{}).handleLiveFunctionCalls(ctx, map[string]tool.Tool{"lookup": lookup}, resp, sess)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if !resource.TryLock() {
+					t.Error("stream holds the resource a sibling needs to finish before the pending response")
+				} else {
+					resource.Unlock()
+				}
+				if started {
+					t.Error("stream started before the pending response")
+				}
+				if stop {
+					if !sess.CancelAllStreamingTools("lookup") {
+						t.Fatal("stream was not registered while waiting")
+					}
+					synctest.Wait()
+				}
+				sess.markPendingSent(event.LLMResponse.Content)
+				synctest.Wait()
+				if started == stop {
+					t.Errorf("stream started = %t, want %t", started, !stop)
+				}
+			})
 		})
 	}
 }

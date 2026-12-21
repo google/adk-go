@@ -36,11 +36,16 @@ import (
 // liveToolFailure returns the follow-up, after verifying the pending event.
 func liveToolFailure(t *testing.T, lookup tool.Tool, input map[string]any, confirmation *toolconfirmation.ToolConfirmation) *genai.FunctionResponse {
 	t.Helper()
+	return liveToolFailureWithID(t, lookup, input, confirmation, "call_1")
+}
+
+func liveToolFailureWithID(t *testing.T, lookup tool.Tool, input map[string]any, confirmation *toolconfirmation.ToolConfirmation, callID string) *genai.FunctionResponse {
+	t.Helper()
 	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockAgent{name: "a"}})
-	response := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: lookup.Name(), Args: input}}}}}
+	response := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: callID, Name: lookup.Name(), Args: input}}}}}
 	sess := newLiveSessionImpl()
 	t.Cleanup(func() { _ = sess.Close() })
-	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{"call_1": confirmation}, sess)
+	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{callID: confirmation}, sess)
 	if err != nil {
 		t.Fatal("unexpected flow error")
 	}
@@ -54,13 +59,30 @@ func liveToolFailure(t *testing.T, lookup tool.Tool, input map[string]any, confi
 			t.Fatal("missing failure response")
 		}
 		result := request.Content.Parts[0].FunctionResponse
-		if result.ID != "call_1" || result.Name != lookup.Name() {
+		if result.ID != callID || result.Name != lookup.Name() {
 			t.Fatal("incorrect failure attribution")
 		}
 		return result
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing live failure follow-up")
 		return nil
+	}
+}
+
+func TestLiveValidationWithoutWireID(t *testing.T) {
+	type args struct {
+		Value string `json:"value"`
+	}
+	lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"}, func(agent.Context, args) iter.Seq2[string, error] {
+		t.Error("handler ran despite invalid arguments")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := liveToolFailureWithID(t, lookup, map[string]any{"value": 1}, nil, "")
+	if message, _ := result.Response["error"].(string); !strings.Contains(message, "string") {
+		t.Error("missing schema error when the model omitted the call ID")
 	}
 }
 
@@ -127,8 +149,32 @@ type privateDecoderArgs struct {
 	Value string `json:"value"`
 }
 
+var errPrivateDecoder = errors.New("private application decoder detail")
+
 func (*privateDecoderArgs) UnmarshalJSON([]byte) error {
-	return errors.New("private application decoder detail")
+	return errPrivateDecoder
+}
+
+func TestStreamingDecoderPreservesErrorIdentity(t *testing.T) {
+	lookup, err := functiontool.NewStreaming(functiontool.Config{Name: "lookup"}, func(agent.Context, privateDecoderArgs) iter.Seq2[string, error] {
+		t.Fatal("handler ran despite a decoding error")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	stream := lookup.(interface {
+		RunStream(agent.Context, any) iter.Seq2[string, error]
+	})
+	for _, err := range stream.RunStream(agent.NewToolContext(ctx, "call_1", &session.EventActions{}, nil), map[string]any{"value": "valid"}) {
+		if err != errPrivateDecoder {
+			t.Error("direct streaming caller lost decoder error identity")
+		}
+		return
+	}
+	t.Fatal("missing decoder error")
 }
 
 func TestLiveStreamingToolSanitizesArgumentDecoderErrors(t *testing.T) {

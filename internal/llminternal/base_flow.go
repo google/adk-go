@@ -1228,26 +1228,23 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
 			cancel()
 		}()
-		waited := false
+		// Wait before entering the iterator. A stream can hold a lock across
+		// yield that a sibling needs to finish the batch and send pending.
+		if !liveSess.waitPendingSent(cancelCtx, callID) {
+			return
+		}
 		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
 			select {
 			case <-cancelCtx.Done():
 				return
 			default:
 			}
-			// The model must receive the pending response before any follow-up.
-			if !waited {
-				waited = true
-				if !liveSess.waitPendingSent(cancelCtx, callID) {
-					return
-				}
-			}
 			if err != nil {
 				errorContent := &genai.Content{
 					Role: "user",
 					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
 						ID: callID, Name: streamTool.Name(),
-						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), callID, err)},
+						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), cancelToolCtx.FunctionCallID(), err)},
 					}}},
 				}
 				// A failed send means the session is already closing.
