@@ -59,6 +59,23 @@ jobs:
       # TODO: re-pin to a tagged release once upstream tags one past v1.0.4.
       uses: golang/govulncheck-action@31f7c5463448f83528bd771c2d978d940080c9fd # master, post-v1.0.4 (Node 24)
       with:
+           # Clear govulncheck-action's default go-version-input ('stable') so
+           # actions/setup-go honors go-version-file instead of overriding it,
+           # and disable check-latest so setup-go avoids inheriting
+           # govulncheck-action's check-latest: true default.
+           go-version-input: ''
+           check-latest: false
            go-version-file: ${{ matrix.module }}/go.mod
            work-dir: ${{ matrix.module }}
            repo-checkout: true
+
+    - name: Record Go and govulncheck versions
+      if: always()
+      continue-on-error: true
+      run: |
+        go version
+        if command -v govulncheck >/dev/null 2>&1; then
+          govulncheck -version
+        else
+          echo "govulncheck is not installed"
+        fi

@@ -20,18 +20,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"iter"
 	"log"
 	"maps"
-	"net"
 	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
@@ -43,6 +39,7 @@ import (
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -242,705 +239,6 @@ func stampAgentNameLabel(ctx agent.InvocationContext, req *model.LLMRequest) {
 	req.Config = &cfg
 }
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
-}
-
-type liveSessionImpl struct {
-	inputCh     chan agent.LiveRequest
-	outputCh    chan eventOrError
-	done        chan struct{}
-	closeOnce   sync.Once
-	audioMgr    *AudioCacheManager
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
-	// finalErr buffers one terminal error for recvIter to deliver after
-	// done is closed: the iterator cannot rely on outputCh (unbuffered)
-	// once Close has been called, because the consumer may be parked in Send.
-	finalMu  sync.Mutex
-	finalErr error
-}
-
-func (s *liveSessionImpl) setFinalError(err error) {
-	s.finalMu.Lock()
-	defer s.finalMu.Unlock()
-	if s.finalErr == nil {
-		s.finalErr = err
-	}
-}
-
-func (s *liveSessionImpl) takeFinalError() error {
-	s.finalMu.Lock()
-	defer s.finalMu.Unlock()
-	err := s.finalErr
-	s.finalErr = nil
-	return err
-}
-
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeTools == nil {
-		s.activeTools = make(map[string][]activeTask)
-	}
-	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
-}
-
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
-		return
-	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
-		delete(s.activeTools, toolName)
-	}
-}
-
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
-	for _, task := range tasks {
-		task.cancel()
-	}
-	delete(s.activeTools, toolName)
-	return true
-}
-
-type eventOrError struct {
-	event *session.Event
-	err   error
-}
-
-func newLiveSessionImpl() *liveSessionImpl {
-	return &liveSessionImpl{
-		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
-		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
-	}
-}
-
-func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
-	select {
-	case s.inputCh <- req:
-		return nil
-	case <-s.done:
-		return io.EOF
-	}
-}
-
-func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
-	return func(yield func(*session.Event, error) bool) {
-		for {
-			if err := s.takeFinalError(); err != nil {
-				// Deliver the buffered terminal error; no more events follow.
-				_ = yield(nil, err)
-				return
-			}
-			select {
-			case res := <-s.outputCh:
-				if !yield(res.event, res.err) {
-					return
-				}
-			case <-s.done:
-				// done closing and finalErr being set are not ordered with
-				// the iterator's first check, so drain the terminal error
-				// here too instead of dropping it.
-				if err := s.takeFinalError(); err != nil {
-					_ = yield(nil, err)
-				}
-				return
-			}
-		}
-	}
-}
-
-func (s *liveSessionImpl) Close() error {
-	s.closeOnce.Do(func() {
-		close(s.done)
-	})
-	return nil
-}
-
-func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
-	select {
-	case s.outputCh <- eventOrError{event: ev}:
-		return true
-	case <-s.done:
-		return false
-	}
-}
-
-func (s *liveSessionImpl) pushError(err error) bool {
-	select {
-	case s.outputCh <- eventOrError{err: err}:
-		return true
-	case <-s.done:
-		return false
-	}
-}
-
-// tornDown reports whether the session was closed or the invocation canceled.
-func tornDown(ctx context.Context, sess *liveSessionImpl) bool {
-	select {
-	case <-sess.done:
-		return true
-	case <-ctx.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-// waitBeforeReconnect paces a reconnect, reporting whether it should go ahead.
-// Teardown during the wait cuts it short, so Close stays prompt.
-//
-// The re-check after the timer matters: select picks uniformly among ready
-// cases, so a teardown landing as the timer fires would otherwise report
-// "proceed" half the time and dial a socket nobody reads.
-func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Duration) bool {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-t.C:
-		return !tornDown(ctx, sess)
-	case <-sess.done:
-		return false
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// isResumable reports whether a live-connection error means the socket is
-// gone and the flow should reconnect, rather than surface the error and stop.
-//
-// Both the reader and the sender goroutine report into the same errChan and
-// the flow acts on whichever arrives first, so the two must classify the same
-// connection loss the same way. They do not produce the same text. The reader
-// usually sees the websocket close ("close 1006 ... unexpected EOF"), and on a
-// reset it can get the raw socket error instead. The sender sees the raw
-// socket write failure, whose wording is platform-specific ("write: broken
-// pipe" on Linux, "wsasend: An established connection was aborted by the
-// software in your host machine." on Windows), and over wss:// it arrives
-// wrapped by crypto/tls. Matching the *net.OpError by type rather than by text
-// gives a dropped or reset connection the same verdict on both goroutines and
-// on every platform.
-//
-// A timed-out connection does not always get one verdict, because the kernel
-// reports the timeout to only one call. On Linux every later call sees a
-// closed connection instead: a read gets EOF, which gorilla reports as
-// close 1006, and a write gets EPIPE, and both resume. The call that does get
-// ETIMEDOUT is fatal if gorilla/websocket hides it, which it does for any
-// net.Error whose Temporary() is true (hideTempErr). That is the case for a
-// read over ws:// or wss:// and for a write over ws://. crypto/tls wraps a
-// failed write in an error whose Temporary() is always false, so a timed-out
-// write over wss:// keeps the *net.OpError and resumes. So on Linux a
-// timed-out connection resumes or ends depending on which goroutine reaches
-// errChan first, unless the timeout lands on a wss:// write. On Windows the
-// timeout is WSAETIMEDOUT (10060) and the other call gets WSAECONNRESET
-// (10054). Go treats neither as temporary, so both keep the *net.OpError and
-// the connection resumes whichever goroutine reports first.
-func isResumable(err error) bool {
-	if err == nil {
-		return false
-	}
-	if err == io.EOF {
-		return true
-	}
-	// A failed read or write on the underlying socket of an already-established
-	// connection. The dial lives on a different path, which handles its own
-	// errors, so reaching here means a live connection dropped.
-	if _, ok := errors.AsType[*net.OpError](err); ok {
-		return true
-	}
-	// Match the close code rather than the text: gorilla puts the socket
-	// addresses in its error text, so a port such as 41008 would match "1008".
-	var closeErr *websocket.CloseError
-	if errors.As(err, &closeErr) && closeErr.Code == websocket.ClosePolicyViolation {
-		return true
-	}
-	errStr := err.Error()
-	return strings.Contains(errStr, "broken pipe") ||
-		strings.Contains(errStr, "connection reset") ||
-		strings.Contains(errStr, "EOF") ||
-		strings.Contains(errStr, "GoAway")
-}
-
-// hasRealtimeInput reports whether v should be passed to SendRealtime. A nil
-// pointer of one of the types LiveRequest.RealtimeInput documents carries no
-// input, as a None field in adk-python does.
-func hasRealtimeInput(v any) bool {
-	switch v := v.(type) {
-	case nil:
-		return false
-	case *genai.Blob:
-		return v != nil
-	case *genai.ActivityStart:
-		return v != nil
-	case *genai.ActivityEnd:
-		return v != nil
-	}
-	return true
-}
-
-// isEmptyLiveResponse reports whether r carries nothing worth an event, as
-// the response built from the Live API's setupComplete does. adk-python's live
-// flow skips the same responses.
-func isEmptyLiveResponse(r *model.LLMResponse) bool {
-	return r.Content == nil && r.ErrorCode == "" && !r.Interrupted && !r.TurnComplete &&
-		r.InputTranscription == nil && r.OutputTranscription == nil && r.UsageMetadata == nil &&
-		r.SessionResumptionHandle == "" && r.GroundingMetadata == nil
-}
-
-func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
-	clientProvider, ok := f.Model.(interface {
-		Client() *genai.Client
-	})
-	if !ok {
-		return nil, nil, fmt.Errorf("model does not support live connection")
-	}
-	client := clientProvider.Client()
-
-	runCfg := runconfig.FromContext(ctx)
-	if runCfg == nil || runCfg.Live == nil {
-		return nil, nil, fmt.Errorf("live run config not found")
-	}
-
-	sess := newLiveSessionImpl()
-
-	go func() {
-		defer func() {
-			_ = sess.Close()
-		}()
-
-		nreq := &model.LLMRequest{
-			Model: f.Model.Name(),
-		}
-		for ev, err := range f.preprocess(ctx, nreq) {
-			if err != nil {
-				sess.pushError(err)
-				return
-			}
-			if ev != nil {
-				if !sess.pushEvent(ev) {
-					return
-				}
-			}
-		}
-
-		// The reconnect loop writes the resumption handle into this config, so
-		// it needs its own copy: the caller may reuse its LiveRunConfig.
-		sessionResumption := runCfg.Live.SessionResumption
-		if sessionResumption != nil {
-			sessionResumption = new(*sessionResumption)
-		}
-
-		liveConnectConfig := &genai.LiveConnectConfig{
-			ResponseModalities:       runCfg.Live.ResponseModalities,
-			SpeechConfig:             runCfg.Live.SpeechConfig,
-			SystemInstruction:        nreq.Config.SystemInstruction,
-			Tools:                    nreq.Config.Tools,
-			SessionResumption:        sessionResumption,
-			InputAudioTranscription:  runCfg.Live.InputAudioTranscription,
-			OutputAudioTranscription: runCfg.Live.OutputAudioTranscription,
-			RealtimeInputConfig:      runCfg.Live.RealtimeInputConfig,
-		}
-		// Leave affective dialog and proactivity unset for the models
-		// IsGemini3xLive matches. Affective dialog is not supported on them,
-		// and proactive audio is either always on (Gemini 3.8 Live, where
-		// sending proactive_audio: false is an error) or not supported
-		// (Gemini 3.1 Flash Live). Live Translate is excluded by
-		// IsGemini3xLive and still gets both.
-		if !googlellm.IsGemini3xLive(f.Model.Name()) {
-			if runCfg.Live.EnableAffectiveDialog {
-				liveConnectConfig.EnableAffectiveDialog = new(true)
-			}
-			liveConnectConfig.Proactivity = runCfg.Live.Proactivity
-		}
-
-		iCtx, isIContext := ctx.(*icontext.InvocationContext)
-
-		policy := f.reconnect
-		if policy == nil {
-			policy = defaultLiveReconnectPolicy()
-		}
-		// reconnectAttempts counts consecutive reconnects since a connection
-		// last worked and drives the backoff; a connection works by delivering
-		// content or by outliving healthyUptime. shortLivedReconnects counts
-		// only the connections that died inside healthyUptime, and never
-		// resets.
-		reconnectAttempts := 0
-		shortLivedReconnects := 0
-		currentBackoff := policy.initialBackoff
-		// lastConnWasBrief records whether the connection that just dropped
-		// died inside healthyUptime. A connection the server cycles after
-		// minutes of service is routine, so it spends neither budget and clears
-		// the consecutive one; charging it would let a long call die of old
-		// age.
-		lastConnWasBrief := false
-		var lastErr error
-		// isReconnect is false only for the very first dial; every path back to
-		// the loop top sets it. It is what makes a first-ever connect failure
-		// fatal while a failed redial is charged to the budget.
-		isReconnect := false
-
-		for {
-			if isReconnect {
-				reconnectAttempts++
-				if lastConnWasBrief {
-					shortLivedReconnects++
-				}
-				if reconnectAttempts > policy.maxAttempts {
-					// Resumable errors are swallowed while retrying, so
-					// without this the caller's stream just goes quiet.
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d consecutive attempts delivered no content", policy.maxAttempts), lastErr))
-					return
-				}
-				if shortLivedReconnects > policy.maxTotal {
-					sess.pushError(liveReconnectGaveUpError(
-						fmt.Sprintf("%d short-lived connections in one invocation", policy.maxTotal), lastErr))
-					return
-				}
-				sleepDuration := policy.jittered(currentBackoff)
-				currentBackoff = policy.nextBackoff(currentBackoff)
-
-				log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
-					reconnectAttempts, policy.maxAttempts, shortLivedReconnects, sleepDuration)
-				if !waitBeforeReconnect(ctx, sess, sleepDuration) {
-					// Cancellation reports itself, matching the consumer
-					// loop's ctx.Done arm; Close is a clean teardown.
-					if err := ctx.Err(); err != nil {
-						sess.pushError(err)
-					}
-					return
-				}
-			}
-			if isIContext {
-				handle := iCtx.LiveSessionResumptionHandle()
-				if handle != "" {
-					if liveConnectConfig.SessionResumption == nil {
-						liveConnectConfig.SessionResumption = &genai.SessionResumptionConfig{}
-					}
-					liveConnectConfig.SessionResumption.Handle = handle
-					if googlellm.GetGoogleLLMVariant(f.Model) == genai.BackendVertexAI {
-						liveConnectConfig.SessionResumption.Transparent = true
-					}
-				}
-			}
-			// TODO(kdroste): refactor underlying context
-			connCtx, cancelConn := context.WithCancel(ctx)
-
-			if liveConnectConfig.SessionResumption != nil {
-				log.Printf("connecting with live session handle: %s\n", liveConnectConfig.SessionResumption.Handle) //nolint:forbidigo // pre-slog call site
-			}
-			liveSession, err := client.Live.Connect(connCtx, f.Model.Name(), liveConnectConfig)
-			if err != nil {
-				cancelConn()
-				log.Printf("failed to connect live session: %v\n", err) //nolint:forbidigo // pre-slog call site
-				if isReconnect {
-					// genai returns without closing the socket it dialed when
-					// the setup write fails, and it dials with a context-less
-					// dialer, so cancelConn cannot release it either. Each
-					// budgeted redial against such an endpoint strands one fd
-					// until the process exits; the bounds above cap how many.
-					lastErr = err
-					lastConnWasBrief = true
-					continue
-				}
-				sess.pushError(fmt.Errorf("failed to connect live session: %w", err))
-				return
-			}
-
-			connectedAt := time.Now()
-			liveConn := googlellm.NewLiveConnection(liveSession, f.Model.Name())
-
-			cleanup := func() {
-				cancelConn()
-				_ = liveConn.Close()
-			}
-
-			eventsChan := make(chan *session.Event)
-			// Producers must guard sends with connCtx: once a reconnect (or any
-			// teardown) abandons this unbuffered channel, cleanup's cancelConn is
-			// what unblocks them (issue #1152).
-			errChan := make(chan liveConnError)
-
-			// Send preprocessed content directly to model if any exists after
-			// early preprocessing, unless this connection resumes a session: the
-			// server restores that session's history from the handle, so
-			// replaying it would put the conversation in twice and, when it ends
-			// on a user turn, have the model answer that turn again. This
-			// matches adk-python, which skips send_history while it holds a
-			// resumption handle (live/_live_llm_flow.py).
-			resuming := liveConnectConfig.SessionResumption != nil && liveConnectConfig.SessionResumption.Handle != ""
-			if len(nreq.Contents) > 0 && !resuming {
-				if err := liveConn.SendHistory(ctx, nreq.Contents); err != nil {
-					log.Printf("failed to send history: %v\n", err) //nolint:forbidigo // pre-slog call site
-					sess.pushError(err)
-					// cleanup, not a bare return: genai dials the live socket
-					// with a context-less websocket.DefaultDialer.Dial, and
-					// nothing in the SDK watches a context, so only an explicit
-					// Close releases it. Returning without cleanup strands the
-					// connection for the life of the process.
-					cleanup()
-					return
-				}
-			}
-
-			// Reading from model loop
-			go func() {
-				for {
-					resp, err := liveConn.Recv(connCtx)
-					if err != nil {
-						select {
-						case errChan <- liveConnError{err: err, at: time.Now()}:
-						case <-connCtx.Done():
-						}
-						return
-					}
-					if resp != nil {
-						if resp.SessionResumptionHandle != "" {
-							if isIContext {
-								log.Printf("received session resumption handle: %s\n", resp.SessionResumptionHandle) //nolint:forbidigo // pre-slog call site
-								iCtx.SetLiveSessionResumptionHandle(resp.SessionResumptionHandle)
-							}
-						}
-						if runCfg.Live.SaveLiveBlob && resp.Content != nil {
-							for _, part := range resp.Content.Parts {
-								if part.InlineData != nil {
-									sess.audioMgr.CacheOutput(ctx, part.InlineData.Data, part.InlineData.MIMEType)
-								}
-							}
-						}
-						if isEmptyLiveResponse(resp) {
-							continue
-						}
-						ev := session.NewEvent(ctx, ctx.InvocationID())
-						ev.Author = ctx.Agent().Name()
-						ev.LLMResponse = *resp
-						select {
-						case eventsChan <- ev:
-						case <-connCtx.Done():
-							return
-						}
-					}
-				}
-			}()
-
-			// Sending to model loop
-			go func() {
-				for {
-					select {
-					case <-connCtx.Done():
-						return
-					case req, ok := <-sess.inputCh:
-						if !ok {
-							return
-						}
-						if req.Content != nil {
-							if err := liveConn.SendContent(connCtx, req.Content); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-						}
-						if hasRealtimeInput(req.RealtimeInput) {
-							if blob, ok := req.RealtimeInput.(*genai.Blob); ok {
-								sess.audioMgr.CacheInput(ctx, blob.Data, blob.MIMEType)
-							}
-							if err := liveConn.SendRealtime(connCtx, req.RealtimeInput); err != nil {
-								select {
-								case errChan <- liveConnError{err: err, at: time.Now()}:
-								case <-connCtx.Done():
-								}
-								return
-							}
-						}
-					}
-				}
-			}()
-
-			// pendingSend holds a function response awaiting delivery to the
-			// model, queued on sess.inputCh so the sender goroutine is the
-			// connection's only writer; a direct write from this loop races
-			// it and panics (#1819). It is declared inside the per-connection
-			// loop, so a response pending when the connection drops is
-			// discarded with the socket: carrying one across needs the value
-			// to survive until the write is confirmed, which stays open on
-			// #1819.
-			var pendingSend *genai.Content
-
-			reconnect := false
-			for !reconnect {
-				// Arm the inputCh send only while a response is pending, and
-				// hold further events until it is delivered, so a second tool
-				// response cannot overwrite the first (nil channel cases never
-				// fire in a select).
-				eventCase := eventsChan
-				var inputCase chan agent.LiveRequest
-				var inputReq agent.LiveRequest
-				if pendingSend != nil {
-					inputCase = sess.inputCh
-					inputReq = agent.LiveRequest{Content: pendingSend}
-					eventCase = nil
-				}
-				select {
-				case ev := <-eventCase:
-					fnCalls := utils.FunctionCalls(ev.LLMResponse.Content)
-					var tools map[string]tool.Tool
-					if len(fnCalls) > 0 {
-						tools = make(map[string]tool.Tool, len(f.Tools))
-						for _, t := range f.Tools {
-							tools[t.Name()] = t
-						}
-						ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(ev.LLMResponse.Content, tools)
-					}
-					if !sess.pushEvent(ev) {
-						cleanup()
-						return
-					}
-					// Content proves this connection is serving, so the
-					// consecutive budget starts over; shortLivedReconnects does
-					// not, which is what bounds a backend that serves one frame
-					// per connection and then hangs up.
-					if ev != nil && ev.LLMResponse.Content != nil {
-						reconnectAttempts = 0
-						currentBackoff = policy.initialBackoff
-					}
-					// Flush caches if needed
-					if runCfg.Live.SaveLiveBlob {
-						var flushUser, flushModel bool
-						if ev.LLMResponse.Interrupted {
-							flushModel = true
-						}
-						if ev.LLMResponse.TurnComplete {
-							flushUser = true
-							flushModel = true
-						}
-						if flushUser || flushModel {
-							flushedEvents, err := sess.audioMgr.FlushCaches(ctx, flushUser, flushModel)
-							if err != nil {
-								sess.pushError(err)
-								cleanup()
-								return
-							}
-							for _, fev := range flushedEvents {
-								if !sess.pushEvent(fev) {
-									cleanup()
-									return
-								}
-							}
-						}
-					}
-					if len(fnCalls) > 0 {
-						respEv, err := f.handleFunctionCalls(ctx, tools, &ev.LLMResponse, nil, sess)
-						if err != nil {
-							sess.pushError(err)
-							cleanup()
-							return
-						}
-						if respEv != nil {
-							if !sess.pushEvent(respEv) {
-								cleanup()
-								return
-							}
-							// Check if task_completed was invoked.
-							var isTaskCompleted bool
-							if respEv.LLMResponse.Content != nil {
-								for _, part := range respEv.LLMResponse.Content.Parts {
-									if part.FunctionResponse != nil && part.FunctionResponse.Name == "task_completed" {
-										isTaskCompleted = true
-										break
-									}
-								}
-							}
-							if isTaskCompleted {
-								time.Sleep(100 * time.Millisecond)
-								cleanup()
-								return
-							}
-							// Queue the function response for the sender
-							// goroutine, the connection's only writer.
-							pendingSend = respEv.LLMResponse.Content
-						}
-					}
-				case inputCase <- inputReq:
-					pendingSend = nil
-				case ce := <-errChan:
-					if isResumable(ce.err) {
-						log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-						lastErr = ce.err
-						// Score the connection's life from where the error was
-						// produced, not from here: this loop also runs tools
-						// and blocks on the caller, and crediting that time as
-						// uptime would let a flapping backend pass as healthy.
-						lastConnWasBrief = ce.at.Sub(connectedAt) < policy.healthyUptime
-						if !lastConnWasBrief {
-							// The connection served for as long as a healthy
-							// one does, which is the only evidence a session
-							// the model has nothing to say on ever produces.
-							// Without this the consecutive budget ends such a
-							// call after maxAttempts of the cycles the Live API
-							// performs as ordinary lifecycle.
-							reconnectAttempts = 0
-							currentBackoff = policy.initialBackoff
-						}
-						reconnect = true
-						break // Break the select
-					}
-					// pushError would park here until the consumer pulls from
-					// outputCh, but the consumer may already be blocked in Send,
-					// which only Close can release. Buffer the terminal error so
-					// the iterator can deliver it; the deferred Close above ends
-					// waits in Send and recvIter when this goroutine returns.
-					sess.setFinalError(ce.err)
-					cleanup()
-					return
-				case <-sess.done:
-					cleanup()
-					return
-				case <-ctx.Done():
-					sess.pushError(ctx.Err())
-					cleanup()
-					return
-				}
-				if reconnect {
-					break // Break the for loop
-				}
-			}
-
-			// Cleanup before reconnecting
-			cleanup()
-
-			if !reconnect {
-				break
-			}
-			isReconnect = true
-		}
-	}()
-
-	return sess, sess.recvIter(), nil
-}
-
 func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		if f.Model == nil {
@@ -995,6 +293,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			// This is needed for the code executor to trigger another loop according to
 			// adk-python src/google/adk/flows/llm_flows/base_llm_flow.py BaseLlmFlow._postprocess_async.
 			if resp.Content == nil && resp.ErrorCode == "" && !resp.Interrupted && resp.GroundingMetadata == nil {
+				resp.dropped = true
 				continue
 			}
 
@@ -1022,7 +321,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 			// Handle function calls.
 
-			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil, nil)
+			ev, err := f.handleFunctionCalls(ctx, tools, resp.LLMResponse, nil)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -1152,7 +451,7 @@ func toolsetPreprocess(ctx agent.InvocationContext, req *model.LLMRequest) error
 }
 
 func newResponseWithEventID(ctx context.Context, resp *model.LLMResponse) *responseWithEventID {
-	return &responseWithEventID{resp, platform.NewUUID(ctx)}
+	return &responseWithEventID{LLMResponse: resp, eventID: platform.NewUUID(ctx)}
 }
 
 func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, stateDelta map[string]any, artifactDelta map[string]int64) iter.Seq2[*responseWithEventID, error] {
@@ -1208,10 +507,8 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 					yield(nil, err)
 					return
 				}
-				resp = &responseWithEventID{
-					LLMResponse: cbResp,
-					eventID:     resp.eventID,
-				}
+				resp.LLMResponse = cbResp
+				resp.recovered = true
 				err = cbErr
 			}
 			// Function call ID is optional in genai API and some models do not use the field.
@@ -1226,10 +523,9 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 			}
 
 			if callbackResp != nil {
-				resp := &responseWithEventID{
-					LLMResponse: inheritModelFields(resp.LLMResponse, callbackResp),
-					eventID:     resp.eventID,
-				}
+				// generateContent decides whether the event id ends from this
+				// value once yield returns, so store the emitted response on it.
+				resp.LLMResponse = keepCacheMetadata(resp.LLMResponse, callbackResp)
 				if !yield(resp, nil) {
 					return
 				}
@@ -1249,70 +545,44 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 	}
 }
 
-// inheritModelFields carries fields that describe the model call, rather than
-// the response content, from a response onto the after-model callback's
-// replacement for it.
+// keepCacheMetadata carries CacheMetadata from original onto replacement when
+// replacement leaves it unset.
 //
-// A callback that rebuilds the response, for example to scrub its text, is
-// still answering the same model call. If the replacement drops Partial, every
-// streamed delta looks final: SSE clients render each delta as a complete
-// turn and the runner persists each one as a separate session event. If it
-// drops TurnComplete, clients never see the turn end. If it drops
-// UsageMetadata, the call disappears from token accounting, and context
-// caching, which sizes a cache from the previous prompt's token count, never
-// creates one. If it drops CacheMetadata, the session loses track of the cache
-// the call used: the next turn creates another instead of reusing it.
-//
-// Partial and TurnComplete are plain bools, so an unset value cannot be told
-// apart from an explicit false; a delta is never final while the stream
-// continues, so a partial original keeps its replacement partial, and a
-// response that ended the turn keeps its replacement ending it. UsageMetadata
-// and CacheMetadata set on the replacement are respected. The replacement is
-// copied rather than modified, and returned as is when nothing needs filling.
-//
-// adk-python carries the first three fields but not the cache state
-// (flows/llm_flows/core/_finalizer.py, _inherit_unset_model_fields), so a
-// callback that replaces every reply leaves it caching nothing.
-func inheritModelFields(original, replacement *model.LLMResponse) *model.LLMResponse {
-	if original == nil {
-		return replacement
-	}
-	inheritPartial := original.Partial && !replacement.Partial
-	inheritTurnComplete := original.TurnComplete && !replacement.TurnComplete
-	inheritUsage := original.UsageMetadata != nil && replacement.UsageMetadata == nil
-	inheritCache := original.CacheMetadata != nil && replacement.CacheMetadata == nil
-	if !inheritPartial && !inheritTurnComplete && !inheritUsage && !inheritCache {
+// CacheMetadata tracks the session's active context cache; without it, a
+// callback that rewrites or fills in a reply causes the runner to delete or
+// recreate the cache on the next turn. It copies replacement rather than
+// mutating it, and returns replacement as is when nothing needs copying.
+func keepCacheMetadata(original, replacement *model.LLMResponse) *model.LLMResponse {
+	if original == nil || original.CacheMetadata == nil || replacement.CacheMetadata != nil {
 		return replacement
 	}
 	merged := *replacement
-	if inheritPartial {
-		merged.Partial = true
-	}
-	if inheritTurnComplete {
-		merged.TurnComplete = true
-	}
-	if inheritUsage {
-		merged.UsageMetadata = original.UsageMetadata
-	}
-	if inheritCache {
-		merged.CacheMetadata = original.CacheMetadata
-	}
+	merged.CacheMetadata = original.CacheMetadata
 	return &merged
 }
 
+// responseWithEventID pairs a response with the id of the event it belongs to.
+// callLLM updates LLMResponse on callback replacements and sets recovered when
+// an on-model-error callback supplies a response; runOneStep sets dropped when
+// it skips an empty response. generateContent reads these fields after yield
+// returns to decide whether the event id ends.
 type responseWithEventID struct {
 	*model.LLMResponse
-	eventID string
+	eventID   string
+	recovered bool
+	dropped   bool
 }
 
 // generateContent wraps the LLM call with tracing and logging.
 // The generate_content span should cover only calls to LLM. Plugins and callbacks should be outside of this span.
 func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, useStream bool) iter.Seq2[*responseWithEventID, error] {
+	backend := googlellm.GetGoogleLLMVariant(m)
 	params := telemetry.GenerateContentParams{
 		ModelName:    m.Name(),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
-		Backend:      googlellm.GetGoogleLLMVariant(m),
+		Backend:      backend,
+		Provider:     genaiprovider.Resolve(m, backend),
 		Stream:       useStream,
 	}
 	response := func(r *responseWithEventID) (*model.LLMResponse, string) { return r.LLMResponse, r.eventID }
@@ -1320,10 +590,12 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 		ctx := ctx.WithContext(spanCtx)
 		return func(yield func(*responseWithEventID, error) bool) {
 			// The partial chunks of a streamed response share one event id with
-			// the response that completes them. A complete response ends the id,
-			// and so does an error, because an on-model-error callback may turn
-			// it into a saved event. A new id is drawn when the next response
-			// arrives, never ahead of one.
+			// the response that completes them. An unrecovered error or an
+			// emitted complete response ends the id; a dropped empty response
+			// keeps it open. Whether the response was recovered, dropped, or
+			// left partial is read after yield returns, because on-model-error
+			// and after-model callbacks can replace it. A new id is drawn when
+			// the next response arrives, never ahead of one.
 			var eventID string
 			for resp, err := range m.GenerateContent(ctx, req, useStream) {
 				if resp == nil && err == nil {
@@ -1333,11 +605,13 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 				if eventID == "" {
 					eventID = platform.NewUUID(ctx)
 				}
-				if !yield(&responseWithEventID{resp, eventID}, err) {
+				emitted := &responseWithEventID{LLMResponse: resp, eventID: eventID}
+				if !yield(emitted, err) {
 					return
 				}
-				// resp is non-nil whenever err is nil; the empty case is skipped above.
-				if err != nil || !resp.Partial {
+				// emitted.LLMResponse is non-nil whenever err is nil or
+				// emitted.recovered is true; the empty case is skipped above.
+				if (err != nil && !emitted.recovered) || (!emitted.dropped && !emitted.Partial) {
 					eventID = ""
 				}
 			}
@@ -1568,11 +842,20 @@ func marshalJSONNoHTMLEscape(v any) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// handleFunctionCalls calls the functions and returns the function response event.
+// handleFunctionCalls calls the functions for a unary turn and returns the
+// merged function response event.
 //
 // TODO: accept filters to include/exclude function calls.
 // TODO: check feasibility of running tool.Run concurrently.
-func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess agent.LiveSession) (mergedEvent *session.Event, err error) {
+func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, toolConfirmations, nil)
+}
+
+func (f *Flow) handleLiveFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, liveSess *liveSessionImpl) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, nil, liveSess)
+}
+
+func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess *liveSessionImpl) (mergedEvent *session.Event, err error) {
 	fnCalls := utils.FunctionCalls(resp.Content)
 	// adk-python lists tools in declaration order; toolsDict is a map, so the
 	// names are sorted to keep the not-found error text deterministic.
@@ -1596,201 +879,22 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	for i, fnCall := range fnCalls {
 		tasks[i] = func(taskCtx context.Context) {
 			sctx, span := telemetry.StartExecuteToolSpan(taskCtx, telemetry.StartExecuteToolSpanParams{
-				ToolName: fnCall.Name,
-				Args:     fnCall.Args,
+				ToolName:  fnCall.Name,
+				Args:      fnCall.Args,
+				AgentName: ctx.Agent().Name(),
+				Tool:      toolsDict[fnCall.Name],
 			})
-			defer span.End()
-			toolCallCtx := ctx.WithContext(sctx)
-			var confirmation *toolconfirmation.ToolConfirmation
-			if toolConfirmations != nil {
-				confirmation = toolConfirmations[fnCall.ID]
-			}
-			toolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
-			// The callbacks and the tool may edit the arguments; the function
-			// call event keeps the ones the model sent. A call without args
-			// reaches them as an empty map, so a tool that returns its args, as
-			// set_model_response does, returns an object rather than nil.
-			args := cloneArgs(fnCall.Args)
-
-			var result map[string]any
-			var curTool tool.Tool
-			if fnCall.Name == "stop_streaming" {
-				funcToStop, _ := fnCall.Args["function_name"].(string)
-				var status string
-				if impl, ok := liveSess.(*liveSessionImpl); ok && impl.CancelAllStreamingTools(funcToStop) {
-					status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
-				} else {
-					status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
+			completed := false
+			defer func() {
+				if !completed {
+					telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+						Error: errToolCallPanicked,
+					})
 				}
-				result = map[string]any{"status": status}
-			} else {
-				var found bool
-				curTool, found = toolsDict[fnCall.Name]
-				if !found {
-					// Before-tool callbacks may answer a call to a tool that does not
-					// exist. Their answer then goes through the on-tool-error and
-					// after-tool callbacks, as for a tool that exists.
-					missing := &fakeTool{name: fnCall.Name}
-					var err error
-					result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
-					if result != nil || err != nil {
-						result = f.finishToolCall(toolCtx, missing, args, result, err)
-					} else {
-						// Nothing answered and no tool runs, so the after-tool
-						// callbacks are skipped.
-						lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
-						result, err = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
-						switch {
-						case err == lookupErr: // No on-tool-error callback answered.
-							result = toolNotFoundResponse(fnCall.Name, toolNames)
-						case err != nil:
-							errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
-							result = map[string]any{"error": errText}
-						}
-					}
-				} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-					if liveSess != nil {
-						result = map[string]any{"status": "The function is running asynchronously and the results are pending."}
-						cancelCtx, cancel := toolCtx.WithAgentCancel()
-						cancelToolCtx := &cancelledToolContext{
-							Context:   toolCtx,
-							cancelCtx: cancelCtx,
-						}
-						if impl, ok := liveSess.(*liveSessionImpl); ok {
-							impl.RegisterStreamingTool(streamTool.Name(), fnCall.ID, cancel)
-						}
-						go func() {
-							defer func() {
-								if impl, ok := liveSess.(*liveSessionImpl); ok {
-									impl.UnregisterStreamingTool(streamTool.Name(), fnCall.ID)
-								}
-								cancel()
-							}()
-							for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, args) {
-								select {
-								case <-cancelCtx.Done():
-									return
-								default:
-								}
-								if err != nil {
-									fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-								updatedContent := &genai.Content{
-									Role: "user",
-									Parts: []*genai.Part{
-										{
-											Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
-										},
-									},
-								}
-								if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-									fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-									return
-								}
-							}
-						}()
-					} else {
-						var sb strings.Builder
-						for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
-							if err != nil {
-								errText, _ := toolinternal.ModelErrorText(streamTool.Name(), err)
-								result = map[string]any{"error": errText}
-								break
-							}
-							sb.WriteString(chunk)
-						}
-						if result == nil {
-							result = map[string]any{"result": sb.String()}
-						}
-					}
-				} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
-					err := newToolNotFoundError(fnCall.Name, toolNames)
-					result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
-					if err != nil {
-						errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
-						result = map[string]any{"error": errText}
-					}
-				} else {
-					result = f.callTool(toolCtx, funcTool, args)
-				}
-			}
-
-			if result == nil {
-				if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
-					return
-				}
-				if curTool != nil && curTool.IsLongRunning() {
-					return
-				}
-				result = map[string]any{"result": nil}
-			}
-
-			parts := []*genai.Part{
-				{
-					FunctionResponse: &genai.FunctionResponse{
-						ID:       fnCall.ID,
-						Name:     fnCall.Name,
-						Response: result,
-					},
-				},
-			}
-			// SkipSummarization causes the parent agent loop to terminate on this
-			// event (see session.Event.IsFinalResponse) without the LLM ever
-			// seeing the function response. Since most UIs don't render function
-			// response parts, attach the result as a visible text part so it
-			// isn't silently dropped from the terminal event.
-			//
-			// This only applies to tools that opt in via
-			// SkipSummarizationResultDisplayer (agenttool): SkipSummarization is
-			// also set by tools whose result is an internal detail never meant
-			// for display - e.g. a pending tool confirmation (see
-			// RequestedToolConfirmations above) or a UI/widget tool's
-			// acknowledgement - and those must not have their result leaked into
-			// a visible text part.
-			if actions := toolCtx.Actions(); actions.SkipSummarization {
-				if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
-					if text, ok := displayableToolResultText(result); ok {
-						parts = append(parts, &genai.Part{Text: text})
-					}
-				}
-			}
-
-			ev := session.NewEvent(ctx, ctx.InvocationID())
-			ev.LLMResponse = model.LLMResponse{
-				Content: &genai.Content{
-					Role:  "user",
-					Parts: parts,
-				},
-			}
-			ev.Author = ctx.Agent().Name()
-			ev.Branch = ctx.Branch()
-			ev.Actions = *toolCtx.Actions()
-			// A tool handler holds this EventActions for the whole call, and
-			// everything on it lands on the persisted event. Compaction is the
-			// framework's to write: see session.EventActions.Compaction.
-			ev.Actions.Compaction = nil
-
-			traceTool := curTool
-			if traceTool == nil {
-				traceTool = &fakeTool{name: fnCall.Name}
-			}
-			var toolErr error
-			resultErr := result["error"]
-			if resultErr != nil {
-				if err, ok := resultErr.(error); ok {
-					toolErr = err
-				} else if errStr, ok := resultErr.(string); ok {
-					toolErr = errors.New(errStr)
-				}
-			}
-			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
-				Description:   traceTool.Description(),
-				ResponseEvent: ev,
-				Error:         toolErr,
-			})
-
-			fnResponseEvents[i] = ev
+				span.End()
+			}()
+			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess)
+			completed = true
 		}
 	}
 	platform.RunTasks(ctx, tasks)
@@ -1799,6 +903,166 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 		return mergedEvent, err
 	}
 	return mergedEvent, nil
+}
+
+var errToolCallPanicked = errors.New("tool call panicked")
+
+func (f *Flow) executeFunctionCall(
+	toolCallCtx agent.InvocationContext,
+	span *telemetry.ExecuteToolSpan,
+	toolsDict map[string]tool.Tool,
+	toolNames []string,
+	fnCall *genai.FunctionCall,
+	toolConfirmations map[string]*toolconfirmation.ToolConfirmation,
+	liveSess *liveSessionImpl,
+) *session.Event {
+	var confirmation *toolconfirmation.ToolConfirmation
+	if toolConfirmations != nil {
+		confirmation = toolConfirmations[fnCall.ID]
+	}
+	toolCtx := agent.NewToolContext(toolCallCtx, fnCall.ID, &session.EventActions{StateDelta: make(map[string]any)}, confirmation)
+	// The callbacks and the tool may edit the arguments; the function
+	// call event keeps the ones the model sent. A call without args
+	// reaches them as an empty map, so a tool that returns its args, as
+	// set_model_response does, returns an object rather than nil.
+	args := cloneArgs(fnCall.Args)
+
+	var result map[string]any
+	// toolRunErr preserves the original Go error behind result["error"] so
+	// telemetry sees its real type and can distinguish cancellation.
+	var toolRunErr error
+	var curTool tool.Tool
+	if fnCall.Name == "stop_streaming" {
+		funcToStop, _ := fnCall.Args["function_name"].(string)
+		var status string
+		if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
+			status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
+		} else {
+			status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
+		}
+		result = map[string]any{"status": status}
+	} else {
+		var found bool
+		curTool, found = toolsDict[fnCall.Name]
+		if !found {
+			// Before-tool callbacks may answer a call to a tool that does not
+			// exist. Their answer then goes through the on-tool-error and
+			// after-tool callbacks, as for a tool that exists.
+			missing := &fakeTool{name: fnCall.Name}
+			var err error
+			result, err = f.runBeforeToolCallbacks(toolCtx, missing, args)
+			if result != nil || err != nil {
+				result, toolRunErr = f.finishToolCall(toolCtx, missing, args, result, err)
+			} else {
+				// Nothing answered and no tool runs, so the after-tool
+				// callbacks are skipped.
+				lookupErr := newToolNotFoundError(fnCall.Name, toolNames)
+				result, err = f.runOnToolErrorCallbacks(toolCtx, missing, args, lookupErr)
+				switch {
+				case err == lookupErr: // No on-tool-error callback answered.
+					result, toolRunErr = toolNotFoundResponse(fnCall.Name, toolNames), err
+				case err != nil:
+					errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+					result, toolRunErr = map[string]any{"error": errText}, err
+				}
+			}
+		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
+			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
+		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
+			err := newToolNotFoundError(fnCall.Name, toolNames)
+			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
+			if err != nil {
+				errText, _ := toolinternal.ModelErrorText(fnCall.Name, err)
+				result, toolRunErr = map[string]any{"error": errText}, err
+			}
+		} else {
+			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+		}
+	}
+
+	if result == nil {
+		if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
+			return nil
+		}
+		if curTool != nil && curTool.IsLongRunning() {
+			return nil
+		}
+		result = map[string]any{"result": nil}
+	}
+
+	parts := []*genai.Part{
+		{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:       fnCall.ID,
+				Name:     fnCall.Name,
+				Response: result,
+			},
+		},
+	}
+	// SkipSummarization causes the parent agent loop to terminate on this
+	// event (see session.Event.IsFinalResponse) without the LLM ever
+	// seeing the function response. Since most UIs don't render function
+	// response parts, attach the result as a visible text part so it
+	// isn't silently dropped from the terminal event.
+	//
+	// This only applies to tools that opt in via
+	// SkipSummarizationResultDisplayer (agenttool): SkipSummarization is
+	// also set by tools whose result is an internal detail never meant
+	// for display - e.g. a pending tool confirmation (see
+	// RequestedToolConfirmations above) or a UI/widget tool's
+	// acknowledgement - and those must not have their result leaked into
+	// a visible text part.
+	if actions := toolCtx.Actions(); actions.SkipSummarization {
+		if displayer, ok := curTool.(toolinternal.SkipSummarizationResultDisplayer); ok && displayer.DisplayResultOnSkipSummarization() {
+			if text, ok := displayableToolResultText(result); ok {
+				parts = append(parts, &genai.Part{Text: text})
+			}
+		}
+	}
+
+	ev := session.NewEvent(toolCallCtx, toolCallCtx.InvocationID())
+	ev.LLMResponse = model.LLMResponse{
+		Content: &genai.Content{
+			Role:  "user",
+			Parts: parts,
+		},
+	}
+	ev.Author = toolCallCtx.Agent().Name()
+	ev.Branch = toolCallCtx.Branch()
+	ev.Actions = *toolCtx.Actions()
+	// A tool handler holds this EventActions for the whole call, and
+	// everything on it lands on the persisted event. Compaction is the
+	// framework's to write: see session.EventActions.Compaction.
+	ev.Actions.Compaction = nil
+
+	traceTool := curTool
+	if traceTool == nil {
+		traceTool = &fakeTool{name: fnCall.Name}
+	}
+	toolErr := toolRunErr
+	resultErr := result["error"]
+	if toolErr == nil && resultErr != nil {
+		if err, ok := resultErr.(error); ok {
+			toolErr = err
+		} else if errStr, ok := resultErr.(string); ok {
+			toolErr = errors.New(errStr)
+		}
+	}
+	// A HITL confirmation pause is expected control flow, not a tool failure.
+	if errors.Is(toolErr, tool.ErrConfirmationRequired) {
+		toolErr = nil
+	}
+	// A recovered panic's own text holds the panic value and the stack.
+	if p, ok := errors.AsType[*toolinternal.PanicError](toolErr); ok {
+		toolErr = p.Redacted()
+	}
+	telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+		Description:   traceTool.Description(),
+		ResponseEvent: ev,
+		Error:         toolErr,
+	})
+
+	return ev
 }
 
 func (f *Flow) runOnToolErrorCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any, err error) (map[string]any, error) {
@@ -1880,7 +1144,9 @@ func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fAr
 	})
 }
 
-func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) map[string]any {
+// callTool runs the tool and its callbacks, returning the function response
+// map and the underlying error if result["error"] was produced from one.
+func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, fArgs map[string]any) (map[string]any, error) {
 	response, err := f.runBeforeToolCallbacks(toolCtx, tool, fArgs)
 	if response == nil && err == nil {
 		response, err = recoverToolPanic(toolCtx, tool.Name(), "", func() (map[string]any, error) {
@@ -1890,10 +1156,112 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) (map[string]any, error) {
+	// A streaming tool goes through the same callback pipeline as a plain
+	// function tool, in live mode and outside it, as it does in adk-python.
+	// A callback that answers the call or fails it keeps the stream from starting.
+	response, cbErr := f.runBeforeToolCallbacks(toolCtx, streamTool, args)
+	if response != nil || cbErr != nil {
+		// A callback answered the call, so the tool never runs.
+		return f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
+	}
+
+	if liveSess == nil {
+		var sb strings.Builder
+		var runErr error
+		for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
+			if err != nil {
+				runErr = err
+				break
+			}
+			sb.WriteString(chunk)
+		}
+		var streamed map[string]any
+		if runErr == nil {
+			streamed = map[string]any{"result": sb.String()}
+		}
+		return f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+	}
+
+	cancelCtx, cancel := toolCtx.WithAgentCancel()
+	cancelToolCtx := &cancelledToolContext{
+		Context:   toolCtx,
+		cancelCtx: cancelCtx,
+	}
+	// The stream outlives this call, so it gets its own copy of the arguments:
+	// the before-tool callbacks' rewrites reach it, but a callback that keeps
+	// args, or an after-tool callback that edits them, never shares a map with
+	// the background goroutine.
+	streamArgs := cloneArgs(args)
+	// Registering before the after-tool callbacks run keeps a stop_streaming
+	// call from the same batch able to find this call, as it was before the
+	// callbacks ran here.
+	liveSess.RegisterStreamingTool(streamTool.Name(), callID, cancel)
+	// The after-tool callbacks see the pending-result placeholder the model
+	// gets, and one that fails the call stops the stream before it starts.
+	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
+	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
+	if cbErr != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		cancel()
+		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
+		return map[string]any{"error": errText}, cbErr
+	}
+	// A stop_streaming call in the same batch can run while the after-tool
+	// callbacks do. It finds this tool registered, cancels it and reports
+	// success, so the stream must not start once they return.
+	if cancelCtx.Err() != nil {
+		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+		return response, nil
+	}
+	go func() {
+		defer func() {
+			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
+			cancel()
+		}()
+		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
+			select {
+			case <-cancelCtx.Done():
+				return
+			default:
+			}
+			if err != nil {
+				fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				return
+			}
+			updatedContent := &genai.Content{
+				Role: "user",
+				Parts: []*genai.Part{
+					{
+						Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
+					},
+				},
+			}
+			if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
+				fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+				return
+			}
+		}
+	}()
+	return response, nil
+}
+
 // finishToolCall passes the error of a tool call to the on-tool-error
 // callbacks and its outcome to the after-tool callbacks, and returns the
-// function response for the model.
-func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) map[string]any {
+// function response for the model along with any remaining error.
+func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
+	response, err = f.finishToolCallResult(toolCtx, tool, fArgs, response, err)
+	if err != nil {
+		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
+		return map[string]any{"error": errText}, err
+	}
+	return response, nil
+}
+
+// finishToolCallResult is finishToolCall without the final step of turning an
+// error into a function response, for a caller that acts on the error itself:
+// a live streaming tool does not start when a callback has failed its call.
+func (f *Flow) finishToolCallResult(toolCtx agent.Context, tool tool.Tool, fArgs, response map[string]any, err error) (map[string]any, error) {
 	pluginManager := pluginManagerFromContext(toolCtx)
 	var errorResponse map[string]any
 	var cbErr error
@@ -1922,11 +1290,7 @@ func (f *Flow) finishToolCall(toolCtx agent.Context, tool tool.Tool, fArgs, resp
 		err = alteredErr
 	}
 
-	if err != nil {
-		errText, _ := toolinternal.ModelErrorText(tool.Name(), err)
-		return map[string]any{"error": errText}
-	}
-	return response
+	return response, err
 }
 
 // cloneArgs returns a copy of a function call's arguments for the callbacks

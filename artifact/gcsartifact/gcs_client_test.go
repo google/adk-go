@@ -93,3 +93,86 @@ func TestObjectWrapperIfNotExist(t *testing.T) {
 		})
 	}
 }
+
+// TestObjectWrapperNewReaderAt checks that newReaderAt pins the XML read to
+// the requested generation via the generation query parameter, and rejects
+// non-positive generations without sending a request.
+func TestObjectWrapperNewReaderAt(t *testing.T) {
+	t.Run("positive generation pins read", func(t *testing.T) {
+		t.Setenv("STORAGE_EMULATOR_HOST", "")
+		var gotGen string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotGen = r.URL.Query().Get("generation")
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("X-Goog-Generation", "42")
+			w.Header().Set("X-Goog-Metageneration", "1")
+			if _, err := io.WriteString(w, "hello"); err != nil {
+				t.Errorf("writing response failed: %v", err)
+			}
+		}))
+		defer srv.Close()
+
+		client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL+"/storage/v1/"), option.WithoutAuthentication())
+		if err != nil {
+			t.Fatalf("storage.NewClient() failed: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := client.Close(); err != nil {
+				t.Errorf("client.Close() failed: %v", err)
+			}
+		})
+
+		obj := (&gcsClientWrapper{client: client}).bucket("bucket").object("obj")
+		rc, err := obj.newReaderAt(t.Context(), 42)
+		if err != nil {
+			t.Fatalf("newReaderAt(42) failed: %v", err)
+		}
+		defer func() { _ = rc.Close() }()
+		body, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("ReadAll() failed: %v", err)
+		}
+		if string(body) != "hello" {
+			t.Errorf("body = %q, want %q", body, "hello")
+		}
+		if gotGen != "42" {
+			t.Errorf("generation query = %q, want %q", gotGen, "42")
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		gen  int64
+	}{
+		{"zero rejected", 0},
+		{"negative rejected", -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STORAGE_EMULATOR_HOST", "")
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			client, err := storage.NewClient(t.Context(), option.WithEndpoint(srv.URL+"/storage/v1/"), option.WithoutAuthentication())
+			if err != nil {
+				t.Fatalf("storage.NewClient() failed: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := client.Close(); err != nil {
+					t.Errorf("client.Close() failed: %v", err)
+				}
+			})
+
+			obj := (&gcsClientWrapper{client: client}).bucket("bucket").object("obj")
+			if _, err := obj.newReaderAt(t.Context(), tc.gen); err == nil {
+				t.Errorf("newReaderAt(%d) succeeded, want error", tc.gen)
+			}
+			if calls != 0 {
+				t.Errorf("newReaderAt(%d) made %d HTTP calls, want 0", tc.gen, calls)
+			}
+		})
+	}
+}

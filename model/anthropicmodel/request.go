@@ -29,6 +29,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/option"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -63,6 +64,10 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	systemBlocks = applyCacheBreakpoints(m.promptCache, systemBlocks, messages, tools)
+	// Appended after the cache breakpoints, so the breakpoint stays on the
+	// last block of the conversation rather than on this synthetic turn,
+	// which the next request will not repeat.
+	messages = appendContinuation(messages)
 
 	outputConfig, unwrapOutput, err := buildOutputConfigParam(m.effort, req.Config)
 	if err != nil {
@@ -111,6 +116,19 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	return params, reqOpts, unwrapOutput, nil
+}
+
+// appendContinuation appends a user turn with converters.ContinuationPrompt
+// when messages end on an assistant turn. Claude rejects a conversation that
+// ends on an assistant message for models without prefill support, which a
+// LoopAgent's later iterations and sub-agent hand-offs produce. adk-python
+// appends the same turn (models/anthropic_llm.py, via
+// BaseLlm._maybe_append_user_content).
+func appendContinuation(messages []anthropic.MessageParam) []anthropic.MessageParam {
+	if len(messages) == 0 || messages[len(messages)-1].Role != anthropic.MessageParamRoleAssistant {
+		return messages
+	}
+	return append(messages, anthropic.NewUserMessage(anthropic.NewTextBlock(converters.ContinuationPrompt)))
 }
 
 func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockParam {
@@ -186,7 +204,13 @@ func (m *anthropicModel) buildMessages(
 		// Coalesce adjacent messages with the same role so conversation turns
 		// strictly alternate between user and assistant.
 		if len(messages) > 0 && messages[len(messages)-1].Role == role {
-			merged := append(messages[len(messages)-1].Content, blocks...)
+			prev := messages[len(messages)-1].Content
+			if role == anthropic.MessageParamRoleAssistant && isThinkingBlock(blocks[0]) {
+				// The blocks are ordered above. Only replace earlier thinking
+				// when the new turn supplies thinking of its own.
+				prev = slices.DeleteFunc(prev, isThinkingBlock)
+			}
+			merged := append(prev, blocks...)
 			if role == anthropic.MessageParamRoleAssistant {
 				merged = orderAssistantBlocks(merged)
 			}
@@ -206,13 +230,17 @@ func (m *anthropicModel) buildMessages(
 	return messages, nil
 }
 
+func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {
+	return b.OfThinking != nil || b.OfRedactedThinking != nil
+}
+
 // orderAssistantBlocks places thinking and redacted_thinking blocks before
 // text and tool_use blocks on assistant turns, as required by Claude.
 func orderAssistantBlocks(blocks []anthropic.ContentBlockParamUnion) []anthropic.ContentBlockParamUnion {
 	var thinkingBlocks []anthropic.ContentBlockParamUnion
 	var otherBlocks []anthropic.ContentBlockParamUnion
 	for _, b := range blocks {
-		if b.OfThinking != nil || b.OfRedactedThinking != nil {
+		if isThinkingBlock(b) {
 			thinkingBlocks = append(thinkingBlocks, b)
 		} else {
 			otherBlocks = append(otherBlocks, b)
@@ -254,6 +282,14 @@ func (m *anthropicModel) convertContentParts(
 				continue
 			}
 			if len(part.ThoughtSignature) > 0 {
+				if part.PartMetadata[contentBlockTypeMetadataKey] == "thinking" {
+					// The part came from a thinking block with empty text (see
+					// convertContentBlock); replay the block the model sent.
+					// Its signature is not redacted data, and some backends
+					// reject it inside a redacted_thinking block.
+					blocks = append(blocks, anthropic.NewThinkingBlock(string(part.ThoughtSignature), part.Text))
+					continue
+				}
 				blocks = append(blocks, anthropic.NewRedactedThinkingBlock(string(part.ThoughtSignature)))
 				continue
 			}
@@ -456,6 +492,15 @@ func (m *anthropicModel) convertFunctionResponsePart(
 	textContent := serializeFunctionResponseData(fr.Response)
 	mediaBlocks := m.convertFunctionResponseMedia(ctx, modelID, role, fr.Parts)
 
+	// The Messages API rejects a tool_result with is_error set unless its content
+	// is non-empty and all text, and the rejected result would stay in the
+	// history. So a failed result that carries media is sent unmarked, keeping the
+	// media, and one whose text comes out blank is sent as the whole response.
+	isError := isErrorResponse(fr.Response) && len(mediaBlocks) == 0
+	if isError && strings.TrimSpace(textContent) == "" {
+		textContent = formatArbitraryValue(fr.Response)
+	}
+
 	var resultContent []anthropic.ToolResultBlockParamContentUnion
 	if textContent != "" {
 		resultContent = append(resultContent, anthropic.ToolResultBlockParamContentUnion{
@@ -468,9 +513,31 @@ func (m *anthropicModel) convertFunctionResponsePart(
 		OfToolResult: &anthropic.ToolResultBlockParam{
 			ToolUseID: toolUseID,
 			Content:   resultContent,
-			IsError:   anthropic.Bool(false),
+			IsError:   anthropic.Bool(isError),
 		},
 	}
+}
+
+// isErrorResponse reports whether a function response describes a failed tool
+// call.
+//
+// The agent flow reports a failed call to the model as {"error": <message>}
+// and nothing else, so only that shape counts: a successful result that has an
+// "error" field beside its data, such as a measurement's error margin, is not
+// a failure. isError and is_error, which a failed MCP CallToolResult carries,
+// count only when true. adk-python (models/anthropic_llm.py) takes any truthy
+// value; requiring a boolean keeps a result such as {"is_error": "false"} from
+// being read as a failure.
+func isErrorResponse(resp map[string]any) bool {
+	if msg, ok := resp["error"].(string); ok && msg != "" && len(resp) == 1 {
+		return true
+	}
+	for _, key := range []string{"isError", "is_error"} {
+		if failed, _ := resp[key].(bool); failed {
+			return true
+		}
+	}
+	return false
 }
 
 func serializeFunctionResponseData(respData map[string]any) string {

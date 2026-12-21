@@ -21,15 +21,18 @@ import (
 
 	"go.opentelemetry.io/otel/log"
 	lognoop "go.opentelemetry.io/otel/log/noop"
+	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+
+	"google.golang.org/adk/v2/internal/telemetry/metrics"
 )
 
-// A goroutine an earlier test left running can start spans, emit logs and
-// read the capture mode while a later test swaps the providers or calls
-// ApplyEnv. Under -race this fails unless all three are synchronized.
+// A goroutine an earlier test left running can start spans, emit logs, record
+// metrics and read the capture mode while a later test swaps the providers or
+// calls ApplyEnv. Under -race this fails unless all four are synchronized.
 func TestOverrideConcurrentWithUse(t *testing.T) {
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
@@ -43,6 +46,7 @@ func TestOverrideConcurrentWithUse(t *testing.T) {
 			_, span := StartTrace(context.Background(), "background")
 			span.End()
 			_ = otelLogger()
+			metrics.RecordExecuteToolDuration(context.Background(), metrics.ExecuteToolParams{ToolName: "bg"})
 			_ = contentCapture()
 		}
 	})
@@ -50,6 +54,7 @@ func TestOverrideConcurrentWithUse(t *testing.T) {
 		t.Run("override", func(t *testing.T) {
 			OverrideTracerForTesting(t, noop.NewTracerProvider())
 			OverrideLoggerForTesting(t, lognoop.NewLoggerProvider())
+			OverrideMeterForTesting(t, metricnoop.NewMeterProvider())
 			ApplyEnv()
 		})
 	}
