@@ -59,8 +59,8 @@ var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "opt
 // parameters dropped without a word, leaving tools with untyped arguments and
 // no server; a document with no version, such as one that is not a spec at
 // all, would give a toolset with no tools.
-func loadSpec(data []byte) (*openapi3.T, error) {
-	if err := checkYAMLAliases(data); err != nil {
+func loadSpec(data []byte, lim *specLimits) (*openapi3.T, error) {
+	if err := checkYAMLAliases(data, &lim.aliases); err != nil {
 		return nil, err
 	}
 	loader := openapi3.NewLoader()
@@ -76,24 +76,12 @@ func loadSpec(data []byte) (*openapi3.T, error) {
 	return doc, nil
 }
 
-// maxAliasNodes caps how many nodes the YAML aliases in a spec may add when
-// they are expanded. The YAML decoder kin-openapi uses builds a separate copy
-// of the anchored node for every alias it meets, so a spec of under a
-// kilobyte whose anchors each alias the one before nine times expands to
-// hundreds of millions of nodes and exhausts memory inside the loader, before
-// [maxExpandedNodes] is checked. The decoder's own alias limit is a ratio of
-// aliases to nodes, which that shape stays far below. Real specs that use
-// anchors add a few hundred nodes at most.
-const maxAliasNodes = 100_000
-
-var errTooManyAliasNodes = fmt.Errorf("its YAML aliases expand to more than %d nodes", maxAliasNodes)
-
-// checkYAMLAliases returns errTooManyAliasNodes when expanding the aliases in
-// data would add more than maxAliasNodes nodes. It parses data into a node
-// tree, where an alias stays a pointer to its anchor, and computes each
-// anchor's expanded size once. JSON has no aliases, so a JSON document is not
+// checkYAMLAliases spends what expanding the aliases in data would add from
+// b, and returns b's error once it is spent. It parses data into a node
+// tree, where an alias stays a pointer to its anchor, and measures each
+// anchor's expansion once. JSON has no aliases, so a JSON document is not
 // parsed twice; data that does not parse is left for the loader to report.
-func checkYAMLAliases(data []byte) error {
+func checkYAMLAliases(data []byte, b *budget) error {
 	if json.Valid(data) {
 		return nil
 	}
@@ -101,59 +89,59 @@ func checkYAMLAliases(data []byte) error {
 	if err := yaml.Unmarshal(data, &root); err != nil {
 		return nil
 	}
-	c := aliasCounter{sizes: map[*yaml.Node]int{}, open: map[*yaml.Node]bool{}}
-	if !c.walk(&root) {
-		return errTooManyAliasNodes
+	c := aliasCounter{
+		budget: b,
+		sizes:  map[*yaml.Node]amount{},
+		open:   map[*yaml.Node]bool{},
 	}
-	return nil
+	return c.walk(&root)
 }
 
-// aliasCounter adds up the nodes a YAML tree's aliases expand to.
+// aliasCounter spends what a YAML tree's aliases expand to from a budget.
 type aliasCounter struct {
-	// added is the number of nodes the aliases met so far add.
-	added int
-	// sizes holds the expanded size of each node already measured, capped at
-	// maxAliasNodes+1.
-	sizes map[*yaml.Node]int
+	budget *budget
+	// sizes holds the expansion of each node already measured.
+	sizes map[*yaml.Node]amount
 	// open holds the nodes being measured, so that an anchor whose value
 	// aliases itself, which the decoder rejects, does not recurse forever.
 	open map[*yaml.Node]bool
 }
 
-// walk visits the nodes of the tree at n as written, adding the expanded size
-// of each alias's anchor. It reports false once the aliases add more than
-// maxAliasNodes nodes.
-func (c *aliasCounter) walk(n *yaml.Node) bool {
+// walk visits the nodes of the tree at n as written and spends the expansion
+// of each alias's anchor, returning the budget's error once it is spent.
+func (c *aliasCounter) walk(n *yaml.Node) error {
 	if n.Kind == yaml.AliasNode {
-		c.added += c.size(n.Alias)
-		return c.added <= maxAliasNodes
+		return c.budget.spend(c.size(n.Alias))
 	}
 	for _, child := range n.Content {
-		if !c.walk(child) {
-			return false
+		if err := c.walk(child); err != nil {
+			return err
 		}
 	}
-	return true
+	return nil
 }
 
-// size returns how many nodes n expands to with its aliases followed, capped
-// at maxAliasNodes+1 so that the count cannot overflow.
-func (c *aliasCounter) size(n *yaml.Node) int {
+// size returns how many nodes, and bytes of keys and scalar values, n
+// expands to with its aliases followed. Each count stops just past
+// [aliasLimit], so that it cannot overflow.
+func (c *aliasCounter) size(n *yaml.Node) amount {
 	if n == nil || c.open[n] {
-		return 1
+		return amount{nodes: 1}
 	}
 	if s, ok := c.sizes[n]; ok {
 		return s
 	}
 	c.open[n] = true
 	defer delete(c.open, n)
-	s := 1
+	s := amount{nodes: 1, bytes: len(n.Value)}
 	if n.Kind == yaml.AliasNode {
 		s = c.size(n.Alias)
 	} else {
 		for _, child := range n.Content {
-			if s += c.size(child); s > maxAliasNodes {
-				s = maxAliasNodes + 1
+			cs := c.size(child)
+			s.nodes = min(s.nodes+cs.nodes, aliasLimit.nodes+1)
+			s.bytes = min(s.bytes+cs.bytes, aliasLimit.bytes+1)
+			if s.nodes > aliasLimit.nodes || s.bytes > aliasLimit.bytes {
 				break
 			}
 		}
@@ -170,7 +158,7 @@ var errUnsupportedVersion = errors.New("not a supported OpenAPI 3 document")
 // parseSpec turns an OpenAPI document into its operations. It is
 // adk-python's OpenApiSpecParser.parse: each method of each path is parsed,
 // in the order of the spec.
-func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) {
+func parseSpec(doc *openapi3.T, preserveNames bool, lim *specLimits) ([]*parsedOperation, error) {
 	// The first server's URL, as adk-python takes it.
 	var baseURL string
 	if len(doc.Servers) > 0 && doc.Servers[0] != nil {
@@ -182,7 +170,6 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	paths := doc.Paths.Map()
 
 	var ops []*parsedOperation
-	budget := newSchemaBudget()
 	for _, path := range orderedKeys(paths, pathItemOrigin) {
 		pathItem := paths[path]
 		if pathItem == nil {
@@ -193,7 +180,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 			if op == nil {
 				continue
 			}
-			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, preserveNames, budget)
+			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, preserveNames, lim)
 			if err != nil {
 				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
 			}
@@ -203,7 +190,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	return ops, nil
 }
 
-func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool, budget *schemaBudget) (*parsedOperation, error) {
+func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool, lim *specLimits) (*parsedOperation, error) {
 	// Each operation gets its own copy: the path item's parameters are added
 	// to it, and the path item is shared by its methods.
 	opCopy := *op
@@ -235,7 +222,7 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 		return nil, errors.New("operation ID is missing")
 	}
 
-	parameters, body, err := parseOperation(op, preserveNames, budget)
+	parameters, body, err := parseOperation(op, preserveNames, lim)
 	if err != nil {
 		return nil, err
 	}

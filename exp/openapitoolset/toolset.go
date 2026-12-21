@@ -91,9 +91,8 @@ type Toolset struct {
 // CheckRedirect is not set, when the spec is not an OpenAPI 3.0, 3.1 or 3.2 document in JSON or YAML
 // (a Swagger 2.0 document, or one without an "openapi" version, included),
 // uses a reference to another document or one that points at nothing, has an
-// operation that cannot be parsed, has YAML aliases that expand to more than
-// a fixed number of nodes, or has argument schemas that, with their
-// references inlined, exceed a fixed size, one at a time or all together.
+// operation that cannot be parsed, or is larger than the limits in the
+// package documentation allow.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,
@@ -118,11 +117,14 @@ func New(cfg Config) (*Toolset, error) {
 	if err := checkHTTPClient("Config", cfg.HTTPClient); err != nil {
 		return nil, err
 	}
-	spec, err := cfg.loadSpec()
+	// One set of limits covers loading and parsing, so they bound the spec
+	// as a whole.
+	lim := newSpecLimits()
+	spec, err := cfg.loadSpec(lim)
 	if err != nil {
 		return nil, err
 	}
-	ops, err := parseSpec(spec, cfg.PreservePropertyNames)
+	ops, err := parseSpec(spec, cfg.PreservePropertyNames, lim)
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: %w", err)
 	}
@@ -147,7 +149,7 @@ func New(cfg Config) (*Toolset, error) {
 	return &Toolset{tools: tools, listed: listed, filter: cfg.ToolFilter}, nil
 }
 
-func (cfg *Config) loadSpec() (*openapi3.T, error) {
+func (cfg *Config) loadSpec(lim *specLimits) (*openapi3.T, error) {
 	var data []byte
 	switch {
 	case len(cfg.Spec) > 0 && len(cfg.SpecMap) > 0:
@@ -165,7 +167,7 @@ func (cfg *Config) loadSpec() (*openapi3.T, error) {
 	default:
 		return nil, errors.New("openapitoolset: set Config.Spec or Config.SpecMap")
 	}
-	doc, err := loadSpec(data)
+	doc, err := loadSpec(data, lim)
 	if err != nil {
 		if len(cfg.SpecMap) > 0 {
 			return nil, fmt.Errorf("openapitoolset: Config.SpecMap: %w", err)

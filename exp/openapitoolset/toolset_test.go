@@ -61,7 +61,7 @@ func TestNewFromYAML(t *testing.T) {
 }
 
 func TestNewFromSpecMap(t *testing.T) {
-	doc, err := loadSpec(loadFixture(t))
+	doc, err := loadSpec(loadFixture(t), newSpecLimits())
 	if err != nil {
 		t.Fatal(err)
 	}

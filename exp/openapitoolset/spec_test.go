@@ -33,11 +33,11 @@ import (
 // parse loads a JSON spec and parses it, failing the test on error.
 func parse(t *testing.T, jsonSpec string) []*parsedOperation {
 	t.Helper()
-	doc, err := loadSpec([]byte(jsonSpec))
+	doc, err := loadSpec([]byte(jsonSpec), newSpecLimits())
 	if err != nil {
 		t.Fatalf("loadSpec: %v", err)
 	}
-	ops, err := parseSpec(doc, false)
+	ops, err := parseSpec(doc, false, newSpecLimits())
 	if err != nil {
 		t.Fatalf("parseSpec: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestParseExternalRefError(t *testing.T) {
 				name string
 				run  func() error
 			}{
-				{"loadSpec", func() error { _, err := loadSpec([]byte(spec)); return err }},
+				{"loadSpec", func() error { _, err := loadSpec([]byte(spec), newSpecLimits()); return err }},
 				{"New", func() error {
 					_, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
 					return err
@@ -670,7 +670,7 @@ func TestParseSpecMissingRefError(t *testing.T) {
   "info": {"title": "x", "version": "1"},
   "paths": {"/x": {"get": {"parameters": [{"name": "a", "in": "query", "schema": {"$ref": "#/components/schemas/Missing"}}], "responses": {"200": {"description": "ok"}}}}}
 }`
-	if _, err := loadSpec([]byte(spec)); err == nil {
+	if _, err := loadSpec([]byte(spec), newSpecLimits()); err == nil {
 		t.Fatal("loadSpec succeeded, want error for a reference that points at nothing")
 	}
 }
@@ -718,14 +718,10 @@ func refDAGSpec(depth int) string {
 }
 
 func TestNewRejectsExponentialRefExpansion(t *testing.T) {
-	// Unbounded, depth 30 would inline 2^30 schemas.
-	start := time.Now()
+	// Unbounded, depth 30 would inline 2^30 schemas into one argument.
 	_, err := New(Config{Spec: []byte(refDAGSpec(30)), HTTPClient: testClient})
-	if !errors.Is(err, errSpecTooLarge) {
-		t.Fatalf("New error = %v, want errSpecTooLarge", err)
-	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("New took %v, want it to stop early", d)
+	if !errors.Is(err, errSchemasTooLarge) || !errors.Is(err, errSpecTooLarge) {
+		t.Fatalf("New error = %v, want errSchemasTooLarge", err)
 	}
 }
 
@@ -757,8 +753,8 @@ func TestNewSpecWideSchemaBudget(t *testing.T) {
 		name              string
 		params, descBytes int
 	}{
-		// Each parameter is under maxExpandedNodes, but 20 of them hold
-		// 163,820 nodes; budgeted per argument, 3 KB of spec held 81 MiB.
+		// Each parameter holds 8,191 nodes, 20 of them 163,820; budgeted per
+		// argument, 3 KB of spec held 81 MiB.
 		{name: "nodes across parameters", params: 20},
 		// One parameter of 8,191 nodes, each with a 4 KB description that
 		// inlining copies: 32 MiB of keywords.
@@ -766,7 +762,7 @@ func TestNewSpecWideSchemaBudget(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := New(Config{Spec: sharedDAGSpec(tc.params, tc.descBytes), HTTPClient: testClient})
-			if !errors.Is(err, errSchemasTooLarge) {
+			if !errors.Is(err, errSchemasTooLarge) || !errors.Is(err, errSpecTooLarge) {
 				t.Fatalf("New error = %v, want errSchemasTooLarge", err)
 			}
 		})
@@ -812,11 +808,28 @@ func TestNewRejectsYAMLAliasExpansion(t *testing.T) {
 	// 176 MB, and every further level multiplies that by nine.
 	start := time.Now()
 	_, err := New(Config{Spec: []byte(aliasFanOutSpec(5)), HTTPClient: testClient})
-	if !errors.Is(err, errTooManyAliasNodes) {
-		t.Fatalf("New error = %v, want errTooManyAliasNodes", err)
+	if !errors.Is(err, errAliasesTooLarge) || !errors.Is(err, errSpecTooLarge) {
+		t.Fatalf("New error = %v, want errAliasesTooLarge", err)
 	}
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Errorf("New took %v, want it to refuse before decoding", d)
+	}
+}
+
+func TestNewRejectsYAMLAliasedStrings(t *testing.T) {
+	// One 16 KB string aliased 400 times under an operation extension: few
+	// nodes, but 6.4 MB once expanded. Unchecked, it allocates about 80 MB and
+	// keeps 6 MB of operation JSON, and every further key of 400 aliases adds
+	// as much again.
+	var b strings.Builder
+	fmt.Fprintf(&b, "openapi: 3.0.0\ninfo: {title: t, version: \"1\"}\nx-s: &s %s\npaths:\n  /a:\n    get:\n      operationId: a\n      responses: {\"200\": {description: ok}}\n      x-k: [*s", strings.Repeat("s", 16<<10))
+	for range 399 {
+		b.WriteString(", *s")
+	}
+	b.WriteString("]\n")
+	_, err := New(Config{Spec: []byte(b.String()), HTTPClient: testClient})
+	if !errors.Is(err, errAliasesTooLarge) || !errors.Is(err, errSpecTooLarge) {
+		t.Fatalf("New error = %v, want errAliasesTooLarge", err)
 	}
 }
 

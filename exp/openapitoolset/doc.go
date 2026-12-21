@@ -64,14 +64,13 @@
 //     version, or a newer release kin-openapi does not list yet. adk-python
 //     reads any document as OpenAPI 3, which drops a Swagger spec's parameter
 //     types, host and body parameters.
-//   - Inlining the references of one argument's schema may produce at most a
-//     fixed number of schema nodes; the argument schemas of a whole spec
-//     together may hold at most a fixed number of nodes and bytes; and
-//     expanding a YAML spec's aliases may add at most a fixed number of
-//     nodes. So a small spec whose schemas each refer to or alias the next
-//     several times, or whose many arguments refer to one large schema,
-//     cannot exhaust memory; a spec over any of the caps is an error.
-//     adk-python has none of them.
+//   - A spec is refused when reading it would produce more than these
+//     limits allow, so that a small spec cannot exhaust memory: its YAML
+//     aliases may add at most 100,000 nodes or 1 MiB of keys and values when
+//     expanded, and the argument schemas of the whole spec, with their
+//     references inlined, may hold at most 100,000 nodes or 16 MiB of
+//     keywords together. Real specs use a small fraction of each. adk-python
+//     has neither limit.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
 //   - A cookie parameter whose value has a '"', ';', '\', control or

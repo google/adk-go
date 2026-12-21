@@ -120,7 +120,7 @@ func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 			return nil, fmt.Errorf("openapitoolset: operation: %w", err)
 		}
 	}
-	params, body, err := parseOperation(op, false, newSchemaBudget())
+	params, body, err := parseOperation(op, false, newSpecLimits())
 	if err != nil {
 		return nil, fmt.Errorf("openapitoolset: operation: %w", err)
 	}

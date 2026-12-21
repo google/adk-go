@@ -25,6 +25,10 @@ and net/http applies its own limit only without one. The key goes along to the
 host a redirect points at; returning `http.ErrUseLastResponse` from
 `CheckRedirect` refuses redirects instead, as adk-python does.
 
+To make a tool from one operation without a spec, or to send an operation to a
+server of its own, see [`resttool`](resttool/README.md), which uses
+`openapitoolset.NewRESTAPITool`.
+
 ## How it works
 
 ```mermaid

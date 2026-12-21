@@ -36,7 +36,7 @@ func decodeOp(t *testing.T, jsonOp string) *openapi3.Operation {
 // parseOp decodes a JSON operation object and parses its parameters.
 func parseOp(t *testing.T, jsonOp string, preserveNames bool) []*apiParameter {
 	t.Helper()
-	params, _, err := parseOperation(decodeOp(t, jsonOp), preserveNames, newSchemaBudget())
+	params, _, err := parseOperation(decodeOp(t, jsonOp), preserveNames, newSpecLimits())
 	if err != nil {
 		t.Fatalf("parseOperation: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestParseOperationFalseSchemaError(t *testing.T) {
 	}
 	for name, op := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := parseOperation(decodeOp(t, op), false, newSchemaBudget())
+			_, _, err := parseOperation(decodeOp(t, op), false, newSpecLimits())
 			if !errors.Is(err, errFalseSchema) {
 				t.Fatalf("parseOperation error = %v, want errFalseSchema", err)
 			}
