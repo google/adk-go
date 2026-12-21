@@ -46,7 +46,10 @@ func (s Scenario) Variant() string { return string(s.Failure) }
 func (s Scenario) WantErr() bool { return s.Failure == InferenceError }
 
 // Matrix returns every failure mode under every capture mode and schema
-// version.
+// version, plus targeted experimental opt-in cases for the default variant.
 func Matrix() []testcasedata.Case {
-	return testcasedata.Matrix(Scenario{NoFailure}, Scenario{InferenceError}, Scenario{ToolError})
+	return append(
+		testcasedata.Matrix(Scenario{NoFailure}, Scenario{InferenceError}, Scenario{ToolError}),
+		testcasedata.ExperimentalCases(Scenario{NoFailure})...,
+	)
 }

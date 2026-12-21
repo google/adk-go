@@ -1202,6 +1202,10 @@ func copyPart(p *genai.Part) *genai.Part {
 	out.CodeExecutionResult = clone(p.CodeExecutionResult)
 	out.ExecutableCode = clone(p.ExecutableCode)
 	out.VideoMetadata = clone(p.VideoMetadata)
+	out.DocumentMetadata = clone(p.DocumentMetadata)
+	out.SpreadsheetMetadata = clone(p.SpreadsheetMetadata)
+	out.AudioMetadata = clone(p.AudioMetadata)
+	out.ImageMetadata = clone(p.ImageMetadata)
 	out.ToolCall = clone(p.ToolCall)
 	out.ToolResponse = clone(p.ToolResponse)
 	out.PartMetadata = maps.Clone(p.PartMetadata)
@@ -1237,6 +1241,10 @@ func isZeroPart(p *genai.Part) bool {
 		p.ExecutableCode == nil &&
 		p.CodeExecutionResult == nil &&
 		p.VideoMetadata == nil &&
+		p.DocumentMetadata == nil &&
+		p.SpreadsheetMetadata == nil &&
+		p.AudioMetadata == nil &&
+		p.ImageMetadata == nil &&
 		p.MediaResolution == nil &&
 		p.AudioTranscription == nil &&
 		p.SpeechMetadata == nil &&

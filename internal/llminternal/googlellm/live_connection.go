@@ -127,6 +127,10 @@ func withoutThoughtSignature(part *genai.Part) (*genai.Part, bool) {
 	rest.MediaResolution = nil
 	rest.MediaProcessing = ""
 	rest.SpeechMetadata = nil
+	rest.DocumentMetadata = nil
+	rest.SpreadsheetMetadata = nil
+	rest.AudioMetadata = nil
+	rest.ImageMetadata = nil
 	if reflect.ValueOf(rest).IsZero() {
 		return nil, false
 	}
@@ -194,7 +198,7 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 			}
 		}
 
-		if IsGemini3xLive(c.modelName) || isGemini35LiveTranslate(c.modelName) {
+		if IsGemini3xLive(c.modelName) || isGeminiLiveTranslate(c.modelName) {
 			if strings.HasPrefix(v.MIMEType, "image/") {
 				return c.sdkSession.SendRealtimeInput(genai.LiveRealtimeInput{
 					Video: v,
