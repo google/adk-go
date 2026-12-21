@@ -874,6 +874,11 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
 
+	var liveSessionID string
+	if liveSess != nil {
+		liveSessionID = resp.LiveSessionID
+	}
+
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
 	tasks := make([]func(context.Context), len(fnCalls))
@@ -894,7 +899,7 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 				}
 				span.End()
 			}()
-			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess)
+			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess, liveSessionID)
 			completed = true
 		}
 	}
@@ -916,6 +921,7 @@ func (f *Flow) executeFunctionCall(
 	fnCall *genai.FunctionCall,
 	toolConfirmations map[string]*toolconfirmation.ToolConfirmation,
 	liveSess *liveSessionImpl,
+	liveSessionID string,
 ) *session.Event {
 	var confirmation *toolconfirmation.ToolConfirmation
 	if toolConfirmations != nil {
@@ -1027,6 +1033,7 @@ func (f *Flow) executeFunctionCall(
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: liveSessionID,
 	}
 	ev.Author = toolCallCtx.Agent().Name()
 	ev.Branch = toolCallCtx.Branch()
@@ -1434,6 +1441,7 @@ func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Even
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: result.LiveSessionID,
 	}
 	result.Actions = *actions
 	return result, nil
