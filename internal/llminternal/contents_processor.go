@@ -597,6 +597,21 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		}
 	}
 
+	// One response event can answer calls from several model turns, for example
+	// a client posting the results of two long running tools in one message.
+	// Each call event then takes only its own responses, and the last one also
+	// takes the parts that answer no call.
+	callIDs := make(map[string]bool)
+	lastCallEventIndex := make(map[int]int)
+	for i, event := range events {
+		for _, call := range utils.FunctionCalls(event.Content) {
+			callIDs[call.ID] = true
+			if index, found := callIDToResponseEventIndex[call.ID]; found {
+				lastCallEventIndex[index] = i
+			}
+		}
+	}
+
 	// Index of the last event when it is a function response, otherwise -1.
 	// Only a response event's index can appear in callIDToResponseEventIndex,
 	// so leaving this at -1 makes the relocation below a no-op for every
@@ -610,7 +625,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	// answered by the last event; it is appended after everything else.
 	var resultEvents, tailEvents []*session.Event
 
-	for _, event := range events {
+	for i, event := range events {
 		// If the event contains responses, skip it. It will be handled
 		// when we process its corresponding call event.
 		if len(utils.FunctionResponses(event.Content)) > 0 {
@@ -647,7 +662,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		case 1:
 			// A single unique response event, so use it directly.
 			for index := range responseEventIndicesSet { // A trick to get the single key
-				pair = append(pair, events[index])
+				pair = append(pair, responsesForCalls(events[index], calls, callIDs, lastCallEventIndex[index] == i))
 			}
 		default:
 			// Multiple response events exist for that function call so we merge them.
@@ -666,8 +681,8 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 
 			// Collect the actual event objects to be merged.
 			eventsToMerge := make([]*session.Event, len(sortedIndices))
-			for i, index := range sortedIndices {
-				eventsToMerge[i] = events[index]
+			for j, index := range sortedIndices {
+				eventsToMerge[j] = responsesForCalls(events[index], calls, callIDs, lastCallEventIndex[index] == i)
 			}
 
 			// Merge the events into a single response.
@@ -686,6 +701,26 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	}
 
 	return append(resultEvents, tailEvents...), nil
+}
+
+// responsesForCalls returns event without the responses that answer a call
+// other than calls. Parts that answer none of callIDs are kept only if
+// keepOthers is set. An event that needs no change is returned as is.
+func responsesForCalls(event *session.Event, calls []*genai.FunctionCall, callIDs map[string]bool, keepOthers bool) *session.Event {
+	drop := func(part *genai.Part) bool {
+		if part == nil || part.FunctionResponse == nil || !callIDs[part.FunctionResponse.ID] {
+			return !keepOthers
+		}
+		return !slices.ContainsFunc(calls, func(call *genai.FunctionCall) bool {
+			return call.ID == part.FunctionResponse.ID
+		})
+	}
+	if !slices.ContainsFunc(event.Content.Parts, drop) {
+		return event
+	}
+	narrowed := cloneEvent(event)
+	narrowed.Content.Parts = slices.DeleteFunc(narrowed.Content.Parts, drop)
+	return narrowed
 }
 
 // mergeFunctionResponseEvents merges a list of function response events into one.
