@@ -798,3 +798,22 @@ func TestLiveStreamStartsAfterPending(t *testing.T) {
 		})
 	}
 }
+
+func TestLiveResponseSnapshotCycles(t *testing.T) {
+	m := map[string]any{}
+	m["self"] = m
+	list := make([]any, 1)
+	list[0] = list
+	for _, value := range []any{m, list} {
+		snapshot := cloneArgs(map[string]any{"result": value})
+		if _, err := json.Marshal(snapshot); err == nil {
+			t.Error("cyclic tool output should still fail serialization")
+		}
+	}
+	values := []any{"first", "second"}
+	snapshot := cloneArgs(map[string]any{"short": values[:1], "long": values})
+	values[0] = "edited"
+	if short, long := snapshot["short"].([]any), snapshot["long"].([]any); len(short) != 1 || len(long) != 2 || short[0] != "first" || long[0] != "first" {
+		t.Error("copied response lost slice bounds or shares data with the original")
+	}
+}

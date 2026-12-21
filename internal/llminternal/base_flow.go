@@ -23,6 +23,7 @@ import (
 	"iter"
 	"log"
 	"maps"
+	"reflect"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -1207,27 +1208,47 @@ func (f *Flow) finishToolCallResult(toolCtx agent.Context, tool tool.Tool, fArgs
 // map becomes an empty one, so a callback can add an argument to a call that
 // had none.
 func cloneArgs(args map[string]any) map[string]any {
-	out := make(map[string]any, len(args))
-	for k, v := range args {
-		out[k] = cloneArgValue(v)
+	if args == nil {
+		return map[string]any{}
 	}
-	return out
+	return cloneArgValue(args, make(map[containerRef]any)).(map[string]any)
 }
 
-func cloneArgValue(v any) any {
+// A callback can return cyclic data. Preserve cycles so the JSON encoder
+// can reject them normally instead of exhausting the stack during copying.
+type containerRef struct {
+	ptr    uintptr
+	length int // -1 for maps; slices can share a start but differ in length.
+}
+
+func cloneArgValue(v any, seen map[containerRef]any) any {
 	switch t := v.(type) {
 	case map[string]any:
 		if t == nil {
 			return t
 		}
-		return cloneArgs(t)
+		ref := containerRef{reflect.ValueOf(t).Pointer(), -1}
+		if out, ok := seen[ref]; ok {
+			return out
+		}
+		out := make(map[string]any, len(t))
+		seen[ref] = out
+		for k, value := range t {
+			out[k] = cloneArgValue(value, seen)
+		}
+		return out
 	case []any:
 		if t == nil {
 			return t
 		}
+		ref := containerRef{reflect.ValueOf(t).Pointer(), len(t)}
+		if out, ok := seen[ref]; ok {
+			return out
+		}
 		out := make([]any, len(t))
+		seen[ref] = out
 		for i, e := range t {
-			out[i] = cloneArgValue(e)
+			out[i] = cloneArgValue(e, seen)
 		}
 		return out
 	}
