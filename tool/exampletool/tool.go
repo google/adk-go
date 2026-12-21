@@ -16,7 +16,9 @@
 package exampletool
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -147,6 +149,21 @@ const (
 	functionResponseSuffix = "\n```\n"
 )
 
+// functionResponseJSON renders resp as JSON, leaving out unset fields, as
+// adk-python's _function_response_json does. Printing the struct with %v would
+// put Go syntax and pointer addresses into the system instruction, which then
+// differs from one process to the next. A value JSON cannot encode falls back
+// to %v rather than failing the request.
+func functionResponseJSON(resp *genai.FunctionResponse) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(resp); err != nil {
+		return fmt.Sprintf("%v", resp)
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
 // Converts a list of examples to a string that can be used in a system instruction.
 func buildExamplesSystemInstruction(examples []*Example, model string) string {
 	var sb strings.Builder
@@ -202,7 +219,7 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 					if isGemini {
 						prefix = functionPrefix
 					}
-					fmt.Fprintf(&sb, "%s%v%s", prefix, part.FunctionResponse, functionResponseSuffix)
+					fmt.Fprintf(&sb, "%s%s%s", prefix, functionResponseJSON(part.FunctionResponse), functionResponseSuffix)
 				} else if part.Text != "" {
 					// SANITIZATION: Again, protect the boundary tags
 					safeText := strings.ReplaceAll(part.Text, "End few-shot", "[PROTECTED]")
