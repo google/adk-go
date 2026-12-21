@@ -1050,6 +1050,94 @@ func TestParallelWorker_RetryEmitsSpanPerAttempt(t *testing.T) {
 	}
 }
 
+// A panic in the wrapped node fails its item with the same generic error the
+// scheduler reports (see TestScheduler_RunNodePanicDetailOnSpanOnly), instead
+// of ending the process from the worker's goroutine. The attempt's span is
+// marked failed with that error under every configuration, and the panic value
+// and the stack are recorded on it only when content capture on spans is
+// enabled. A wrapped node that emits its own span has a no-op invoke_node
+// stand-in, so the record goes to a dedicated node_panic span.
+func TestParallelWorker_PanicDetailOnSpanOnly(t *testing.T) {
+	tests := []struct {
+		name     string
+		config   NodeConfig
+		wantSpan string
+	}{
+		{"plain node records on its invoke_node span", defaultNodeConfig, "invoke_node boom"},
+		{"EmitsOwnSpan node records on a dedicated node_panic span", NodeConfig{EmitsOwnSpan: true}, "node_panic"},
+	}
+	for _, capture := range []string{"", "EVENT_ONLY", "SPAN_ONLY"} {
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("capture=%q/%s", capture, tc.name), func(t *testing.T) {
+				setSpanContentCapture(t, capture)
+				spanExp := tracetest.NewInMemoryExporter()
+				telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp)))
+
+				node := NewFunctionNode("boom", func(agent.Context, string) (string, error) {
+					panic("secret-user-data-123")
+				}, tc.config)
+				pw, err := NewParallelWorker("parallel", node, 0, defaultNodeConfig)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gotErr := drainErr(t, pw.Run(agent.NewContext(newMockCtx(t)), []any{"x"}))
+				const wantErr = `node "boom" panicked`
+				if gotErr.Error() != wantErr {
+					t.Errorf("Run() error = %.200q, want %q", gotErr.Error(), wantErr)
+				}
+
+				spans := spanExp.GetSpans()
+				if len(spans) != 1 {
+					t.Fatalf("got %d spans, want 1", len(spans))
+				}
+				s := spans[0]
+				if s.Name != tc.wantSpan || s.Status.Code != codes.Error || s.Status.Description != wantErr {
+					t.Errorf("span %q status = %v %.200q, want span %q with status Error %q", s.Name, s.Status.Code, s.Status.Description, tc.wantSpan, wantErr)
+				}
+				// One exception event for the generic error, and one for the
+				// panic detail when it is captured.
+				wantExceptions := 1
+				if capture == "SPAN_ONLY" {
+					wantExceptions = 2
+				}
+				exceptions := 0
+				for _, ev := range s.Events {
+					if ev.Name == "exception" {
+						exceptions++
+					}
+				}
+				if exceptions != wantExceptions {
+					t.Errorf("span %q has %d exception events, want %d", s.Name, exceptions, wantExceptions)
+				}
+				checkPanicDetailOnSpans(t, spans, "secret-user-data-123", capture == "SPAN_ONLY")
+			})
+		}
+	}
+}
+
+// A panicked attempt is retried under RetryConfig like a failed one, so a
+// later attempt can still complete the item.
+func TestParallelWorker_RetriesPanickedAttempt(t *testing.T) {
+	var attempts atomic.Int32
+	wrapped := NewFunctionNode("flaky", func(ctx agent.Context, in string) (string, error) {
+		if attempts.Add(1) == 1 {
+			panic("boom")
+		}
+		return in, nil
+	}, defaultNodeConfig)
+
+	pw, err := NewParallelWorker("parallel", wrapped, 0, NodeConfig{RetryConfig: &RetryConfig{MaxAttempts: 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	drain(t, pw.Run(agent.NewContext(newMockCtx(t)), []any{"x"}))
+	if got := attempts.Load(); got != 2 {
+		t.Errorf("got %d attempts, want 2", got)
+	}
+}
+
 func TestParallelWorker_MaxConcurrencyFailFast(t *testing.T) {
 	const nItems = 5
 	var started atomic.Int32
