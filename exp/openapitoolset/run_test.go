@@ -376,9 +376,6 @@ func TestRunResponseDeclaredTooLarge(t *testing.T) {
 	}
 }
 
-// TestRunHeadLargeContentLength checks that a HEAD response, whose
-// Content-Length is the size of the body a GET would return, is not refused
-// by the size limit but reported as the empty body it has.
 // TestRunBodyReadFailureIsError checks that a 2xx response whose body fails
 // partway, after client.Do has returned with the headers, reaches the model
 // as {"error"} like any other transport error, not as a Go error.
@@ -619,6 +616,9 @@ func TestRunCookiesInStableOrder(t *testing.T) {
 	}
 }
 
+// TestRunHeadLargeContentLength checks that a HEAD response, whose
+// Content-Length is the size of the body a GET would return, is not refused
+// by the size limit but reported as the empty body it has.
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))

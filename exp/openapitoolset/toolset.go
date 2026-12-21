@@ -75,8 +75,12 @@ type Config struct {
 	HTTPClient *http.Client
 
 	// HeaderProvider, when set, is called for each request and its headers are
-	// set on the request, overriding any the tool set. Use it for request
-	// metadata such as a correlation ID.
+	// set on the request, overriding any the tool set. Use it for credentials,
+	// such as an API key or a bearer token, since the toolset applies none of
+	// the spec's security schemes, and for request metadata such as a
+	// correlation ID. Its headers go to whatever host the request reaches, so
+	// a redirect the client follows carries them; see HTTPClient's
+	// CheckRedirect.
 	HeaderProvider func(agent.ReadonlyContext) (map[string]string, error)
 }
 

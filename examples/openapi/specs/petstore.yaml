@@ -13,9 +13,12 @@
 # limitations under the License.
 
 # A pet store API with API-key authentication, path and array query
-# parameters, a referenced JSON request body, and an operation that is
-# deliberately exempt from authentication. {{BASE_URL}} is replaced with the
-# address of the local backend when the example starts.
+# parameters, a referenced JSON request body, and an operation the backend
+# does not authenticate. The toolset applies no security scheme, so the
+# example's HeaderProvider sends the X-API-Key header on every request, that
+# one included; the security entries here are documentation only.
+# {{BASE_URL}} is replaced with the address of the local backend when the
+# example starts.
 openapi: 3.0.3
 info:
   title: Pet Store API
@@ -92,7 +95,7 @@ paths:
   /health:
     get:
       operationId: getHealth
-      description: Reports whether the store is up. Needs no API key.
+      description: Reports whether the store is up. The store does not check the API key here.
       security: []
       responses:
         "200":

@@ -101,8 +101,11 @@ type RESTAPITool struct {
 }
 
 // NewRESTAPITool returns a tool for the operation in cfg. It fails when
-// cfg.Name, cfg.HTTPClient or its CheckRedirect is not set, or when the operation cannot be
-// parsed, for example when a schema in it is the boolean false.
+// cfg.Name, cfg.HTTPClient or its CheckRedirect is not set, or when the
+// operation cannot be parsed: for example when the schema of a parameter, of
+// the request body or of a property of an object body is the boolean false,
+// which no argument could satisfy (a false schema nested deeper is kept), or
+// when its argument schemas exceed the limits in the package documentation.
 func NewRESTAPITool(cfg RESTAPIToolConfig) (*RESTAPITool, error) {
 	if cfg.Name == "" {
 		return nil, errors.New("openapitoolset: RESTAPIToolConfig.Name is required")

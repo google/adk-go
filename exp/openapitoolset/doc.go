@@ -111,7 +111,11 @@
 //     or split the spec so that each part has its server at the root.
 //   - There is no allow_private_network_access, and requests are not checked
 //     against private, loopback or metadata targets. Restrict egress in
-//     [Config.HTTPClient] instead.
+//     [Config.HTTPClient] instead. adk-python resolves the host and pins the
+//     address it checked; Go cannot swap the dialer inside a caller's
+//     RoundTripper, so doing the same would mean replacing the caller's
+//     transport, which [Config.HTTPClient] promises to use as given.
+//     tool/mcptoolset and agent/remoteagent leave egress to the caller too.
 //   - An OpenAPI 3.2 query operation gets a tool, sent with the QUERY
 //     method, where adk-python ignores it. Custom methods in a 3.2 path
 //     item's additionalOperations get none, in both.

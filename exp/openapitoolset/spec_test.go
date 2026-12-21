@@ -891,25 +891,38 @@ paths:
 }
 
 func TestNewDeeplyNestedSchemaIsLinear(t *testing.T) {
-	// 1,000 nested items, 25 KB of JSON: when each level encoded the whole
-	// subtree below it, New took 15 s and allocated 7.6 GB.
-	const depth = 1000
-	schema := `{"type": "string"}`
-	for range depth {
-		schema = `{"type": "array", "items": ` + schema + `}`
-	}
-	spec := `{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+	// When each level encoded the whole subtree below it, 1,000 nested items
+	// (25 KB of JSON) took 15 s and 7.6 GB. Allocations are counted rather
+	// than time measured, so the test does not depend on machine load: with
+	// linear work, doubling the depth about doubles them, while the old
+	// quadratic work quadrupled them.
+	nested := func(depth int) []byte {
+		schema := `{"type": "string"}`
+		for range depth {
+			schema = `{"type": "array", "items": ` + schema + `}`
+		}
+		return []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
   "paths": {"/x": {"post": {"operationId": "x",
     "requestBody": {"content": {"application/json": {"schema":
       {"type": "object", "properties": {"v": ` + schema + `}}}}},
-    "responses": {"200": {"description": "ok"}}}}}}`
-	start := time.Now()
-	ts, err := New(Config{Spec: []byte(spec), HTTPClient: testClient})
+    "responses": {"200": {"description": "ok"}}}}}}`)
+	}
+	allocs := func(depth int) float64 {
+		spec := nested(depth)
+		return testing.AllocsPerRun(1, func() {
+			if _, err := New(Config{Spec: spec, HTTPClient: testClient}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if small, large := allocs(500), allocs(1000); large > 3*small {
+		t.Errorf("New allocated %.0f times at depth 1000 and %.0f at depth 500, want about twice as many", large, small)
+	}
+
+	const depth = 1000
+	ts, err := New(Config{Spec: nested(depth), HTTPClient: testClient})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("New took %v, want well under 3s", d)
 	}
 	tl, _ := ts.Tool("x")
 	v, _ := tl.Declaration().ParametersJsonSchema.(map[string]any)["properties"].(map[string]any)["v"].(map[string]any)
