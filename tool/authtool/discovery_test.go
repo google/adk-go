@@ -321,8 +321,8 @@ func TestCredentialManager_DiscoveryFailureRetryAndCancellation(t *testing.T) {
 		if !strings.Contains(err.Error(), wantErrText) {
 			t.Errorf("GetAuthCredential() error = %q, want substring %q", err.Error(), wantErrText)
 		}
-		if loads, saves := svc.counts(); loads != 0 || saves != 0 {
-			t.Errorf("service calls = %d loads, %d saves, want 0, 0", loads, saves)
+		if _, saves := svc.counts(); saves != 0 {
+			t.Errorf("service saves = %d, want 0", saves)
 		}
 		if m.AuthConfig() != cfg {
 			t.Errorf("AuthConfig() after failed discovery changed from original cfg")
@@ -513,9 +513,18 @@ func TestCredentialManager_DiscoveryDoesNotMutateSharedConfig(t *testing.T) {
 		t.Errorf("m2.AuthConfig() TokenURL before m2 runs = %q, want empty", got)
 	}
 
+	// m2 with the populated service uses the stored token without another discovery call.
 	cred2, err := m2.GetAuthCredential(newToolContext(t, svc))
 	if err != nil || accessToken(cred2) != "cc-access" {
-		t.Fatalf("m2.GetAuthCredential() = %s, %v, want cc-access, nil", accessToken(cred2), err)
+		t.Fatalf("m2.GetAuthCredential(populated) = %s, %v, want cc-access, nil", accessToken(cred2), err)
+	}
+	if got := metaSrv.count(); got != 1 {
+		t.Errorf("metadata requests after m2 with populated service = %d, want 1", got)
+	}
+	// Against an empty service, m2 discovers independently without mutating sharedCC.
+	cred2Empty, err := m2.GetAuthCredential(newToolContext(t, newFakeService()))
+	if err != nil || accessToken(cred2Empty) != "cc-access" {
+		t.Fatalf("m2.GetAuthCredential(empty) = %s, %v, want cc-access, nil", accessToken(cred2Empty), err)
 	}
 	if got := metaSrv.count(); got != 2 {
 		t.Errorf("metadata requests across m1 and m2 = %d, want 2", got)
@@ -634,4 +643,71 @@ func TestCredentialManager_DiscoveryRefreshesExpiringStoredCredential(t *testing
 	if got := cfg.AuthScheme.Flows.AuthorizationCode.TokenURL; got != "" {
 		t.Errorf("caller cfg TokenURL mutated to %q, want empty", got)
 	}
+}
+
+// Verifies that an unexpired stored access token skips metadata discovery on
+// a fresh CredentialManager even when the metadata server is failing, while a
+// custom exchanger still triggers discovery so it receives discovered URLs.
+func TestCredentialManager_DiscoverySkippedWhenValidStoredTokenExists(t *testing.T) {
+	t.Run("valid stored token skips discovery even when metadata server fails", func(t *testing.T) {
+		metaSrv := newDiscoveryMetadataServer(t, "https://unused.example/token")
+		metaSrv.fail.Store(true)
+
+		cfg := discoveryCodeConfig(metaSrv.URL)
+		svc := newFakeService()
+		svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
+			ClientID:     "client-1",
+			ClientSecret: "secret-1",
+			AccessToken:  "valid-access",
+			RefreshToken: "r-1",
+			ExpiresAt:    fixedNow.Unix() + 3600,
+		}))
+
+		m := newManager(t, cfg)
+		cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
+		if err != nil {
+			t.Fatalf("GetAuthCredential() error = %v, want nil", err)
+		}
+		if got := accessToken(cred); got != "valid-access" {
+			t.Errorf("GetAuthCredential() access token = %q, want %q", got, "valid-access")
+		}
+		if got := metaSrv.count(); got != 0 {
+			t.Errorf("metadata requests = %d, want 0", got)
+		}
+	})
+
+	t.Run("custom exchanger still runs discovery before Exchange", func(t *testing.T) {
+		tokSrv := newTokenServer(t)
+		metaSrv := newDiscoveryMetadataServer(t, tokSrv.URL)
+
+		cfg := discoveryCodeConfig(metaSrv.URL)
+		svc := newFakeService()
+		svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
+			ClientID:     "client-1",
+			ClientSecret: "secret-1",
+			AccessToken:  "valid-access",
+			ExpiresAt:    fixedNow.Unix() + 3600,
+		}))
+
+		var seenTokenURL string
+		m := newManager(t, cfg)
+		m.RegisterCredentialExchanger(toolauth.CredentialTypeOAuth2, funcExchanger{fn: func(_ agent.Context, c *toolauth.Config, cred *toolauth.Credential) (*toolauth.Credential, bool, error) {
+			seenTokenURL = c.AuthScheme.Flows.AuthorizationCode.TokenURL
+			return cred, false, nil
+		}})
+
+		cred, err := m.GetAuthCredential(newToolContextWithClock(t, svc, func() time.Time { return fixedNow }))
+		if err != nil {
+			t.Fatalf("GetAuthCredential() error = %v", err)
+		}
+		if got := accessToken(cred); got != "valid-access" {
+			t.Errorf("GetAuthCredential() access token = %q, want %q", got, "valid-access")
+		}
+		if got := metaSrv.count(); got != 1 {
+			t.Errorf("metadata requests = %d, want 1", got)
+		}
+		if seenTokenURL != tokSrv.URL {
+			t.Errorf("custom exchanger saw TokenURL = %q, want %q", seenTokenURL, tokSrv.URL)
+		}
+	})
 }

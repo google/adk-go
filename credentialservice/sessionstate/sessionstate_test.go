@@ -755,38 +755,53 @@ func TestConcurrentUse(t *testing.T) {
 }
 
 func TestExplicitScopedKeys(t *testing.T) {
-	tests := []struct {
-		key           string
-		wantSameUser  bool
-		wantOtherUser bool
-	}{
-		{key: "user:github", wantSameUser: true, wantOtherUser: false},
-		{key: "app:github", wantSameUser: true, wantOtherUser: true},
-		{key: "temp:github", wantSameUser: false, wantOtherUser: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.key, func(t *testing.T) {
-			svc := session.InMemoryService()
-			s1 := newSession(t, svc, "u1", "s1")
-			newSession(t, svc, "u1", "s2")
-			newSession(t, svc, "u2", "s3")
-			cfg := keyConfig(tt.key, oauthCredential("c", "at-1"), nil)
-			ctx, actions := callContext(t, s1)
-			save(t, ctx, cfg)
-			ev := session.NewEvent(t.Context(), "inv")
-			ev.Actions.StateDelta = actions.StateDelta
-			if err := svc.AppendEvent(t.Context(), s1, ev); err != nil {
-				t.Fatalf("AppendEvent() error = %v", err)
-			}
+	t.Run("rejects app and user prefixes", func(t *testing.T) {
+		for _, key := range []string{"app:github", "user:github"} {
+			t.Run(key, func(t *testing.T) {
+				svc := session.InMemoryService()
+				s1 := newSession(t, svc, "u1", "s1")
+				cfg := keyConfig(key, oauthCredential("c", "at-1"), nil)
+				ctx, actions := callContext(t, s1)
+				cs := sessionstate.New()
 
-			sameUserCtx, _ := callContext(t, getSession(t, svc, "u1", "s2"))
-			otherUserCtx, _ := callContext(t, getSession(t, svc, "u2", "s3"))
-			if got := load(t, sameUserCtx, cfg); (got != nil) != tt.wantSameUser {
-				t.Errorf("found through another session of the same user = %t, want %t", got != nil, tt.wantSameUser)
-			}
-			if got := load(t, otherUserCtx, cfg); (got != nil) != tt.wantOtherUser {
-				t.Errorf("found through a session of another user = %t, want %t", got != nil, tt.wantOtherUser)
-			}
-		})
-	}
+				if err := cs.SaveCredential(ctx, "app", "u1", cfg); err == nil {
+					t.Errorf("SaveCredential(%q) error = nil, want error", key)
+				}
+				if len(actions.StateDelta) != 0 {
+					t.Errorf("SaveCredential(%q) wrote state delta %v, want empty", key, actions.StateDelta)
+				}
+				if got, err := cs.LoadCredential(ctx, "app", "u1", cfg); err == nil || got != nil {
+					t.Errorf("LoadCredential(%q) = (%+v, %v), want (nil, error)", key, got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("allows temp and unprefixed keys within one session", func(t *testing.T) {
+		for _, key := range []string{"temp:github", "github"} {
+			t.Run(key, func(t *testing.T) {
+				svc := session.InMemoryService()
+				s1 := newSession(t, svc, "u1", "s1")
+				newSession(t, svc, "u1", "s2")
+				newSession(t, svc, "u2", "s3")
+				cfg := keyConfig(key, oauthCredential("c", "at-1"), nil)
+				ctx, actions := callContext(t, s1)
+				save(t, ctx, cfg)
+				ev := session.NewEvent(t.Context(), "inv")
+				ev.Actions.StateDelta = actions.StateDelta
+				if err := svc.AppendEvent(t.Context(), s1, ev); err != nil {
+					t.Fatalf("AppendEvent() error = %v", err)
+				}
+
+				sameUserCtx, _ := callContext(t, getSession(t, svc, "u1", "s2"))
+				otherUserCtx, _ := callContext(t, getSession(t, svc, "u2", "s3"))
+				if got := load(t, sameUserCtx, cfg); got != nil {
+					t.Errorf("found through another session of the same user = %+v, want nil", got)
+				}
+				if got := load(t, otherUserCtx, cfg); got != nil {
+					t.Errorf("found through a session of another user = %+v, want nil", got)
+				}
+			})
+		}
+	})
 }

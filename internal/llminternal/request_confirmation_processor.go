@@ -49,26 +49,39 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 				events = append(events, e)
 			}
 		}
+		agentName := ctx.Agent().Name()
+		toolsetCallIDs := toolsetAuthCallIDs(events, agentName)
 		confirmationResponses := make(map[string]toolconfirmation.ToolConfirmation)
-		for _, event := range slices.Backward(events) {
+		for idx, event := range slices.Backward(events) {
 			// Find the first event authored by user
 			if event.Author != "user" {
 				continue
 			}
-			responses := utils.FunctionResponses(event.Content)
-			if len(responses) == 0 {
-				return
+			var answerEvents []*session.Event
+			if isToolsetAuthAnswerEvent(event, toolsetCallIDs) {
+				prevIdx, intermediateIdxs := toolsetAuthChain(events, idx, agentName, toolsetCallIDs)
+				if prevIdx >= 0 {
+					answerEvents = append(answerEvents, events[prevIdx])
+				}
+				for _, m := range intermediateIdxs {
+					answerEvents = append(answerEvents, events[m])
+				}
+				answerEvents = append(answerEvents, event)
+			} else {
+				answerEvents = []*session.Event{event}
 			}
-			for _, funcResp := range responses {
-				if funcResp.Name != toolconfirmation.FunctionCallName {
-					continue
+			for _, ansEv := range answerEvents {
+				for _, funcResp := range utils.FunctionResponses(ansEv.Content) {
+					if funcResp.Name != toolconfirmation.FunctionCallName {
+						continue
+					}
+					tc, err := decodeToolConfirmation(ansEv.ID, funcResp.Response)
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					confirmationResponses[funcResp.ID] = tc
 				}
-				tc, err := decodeToolConfirmation(event.ID, funcResp.Response)
-				if err != nil {
-					yield(nil, err)
-					return
-				}
-				confirmationResponses[funcResp.ID] = tc
 			}
 			break
 		}
@@ -88,7 +101,6 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 			}
 		}
 
-		agentName := ctx.Agent().Name()
 		var toolsmap map[string]tool.Tool
 
 		// Detect tampered confirmations before resuming any tool.
@@ -241,8 +253,12 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 					toolsmap[t.Name()] = t
 				}
 			}
-			if err := f.toolsetAuth.checkMissingRerunTool(parts, toolsmap); err != nil {
+			deferToToolsetAuth, err := f.toolsetAuth.checkMissingRerunTool(parts, toolsmap)
+			if err != nil {
 				yield(nil, err)
+				return
+			}
+			if deferToToolsetAuth {
 				return
 			}
 			ev, err := f.handleFunctionCalls(ctx, toolsmap, &model.LLMResponse{

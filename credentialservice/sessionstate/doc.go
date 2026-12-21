@@ -18,9 +18,10 @@
 //
 // A credential is stored under the key of its auth config
 // ([google.golang.org/adk/v2/tool/toolauth.Config.Key]) in the state of the
-// session that saves it, without the OAuth2 client secret of the agent. The
-// session service decides who else sees it: a key with an explicit "user:" or
-// "app:" prefix is shared as the session service shares such state keys.
+// session that saves it, without the OAuth2 client secret of the agent. Keys
+// prefixed with "app:" or "user:" are rejected; use a dedicated
+// [google.golang.org/adk/v2/credentialservice.Service] to share credentials
+// across sessions.
 //
 // Non-in-memory implementations live in sub-packages beside
 // [google.golang.org/adk/v2/credentialservice.InMemoryService].

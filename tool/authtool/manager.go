@@ -44,8 +44,11 @@ var ErrInvalidConfig = errors.New("authtool: invalid auth config")
 // CredentialManager is safe for concurrent use. Calls of
 // [CredentialManager.GetAuthCredential] for the same app name, user ID and
 // credential key run one at a time, across every CredentialManager of the
-// process, so that two tools sharing one config redeem a code or request a
-// token only once.
+// process, so that concurrent callers sharing a live
+// [google.golang.org/adk/v2/credentialservice.Service] (or sharing one
+// invocation) redeem a code or request a token only once. Services backed by
+// per-invocation state snapshots (such as session state) cannot observe
+// updates written concurrently by another invocation.
 type CredentialManager struct {
 	cfg *toolauth.Config
 
@@ -146,7 +149,9 @@ func (m *CredentialManager) RegisterCredentialExchanger(credType toolauth.Creden
 // the user has to authorize; the caller then calls
 // [CredentialManager.RequestCredential]. When an OAuth2 scheme sets
 // [toolauth.Scheme.IssuerURL] and omits required flow URLs, GetAuthCredential
-// discovers the missing endpoints from the issuer's well-known metadata on
+// checks the credential service first and skips metadata discovery when a
+// stored credential is already usable without exchange or refresh. Otherwise
+// it discovers the missing endpoints from the issuer's well-known metadata on
 // first lookup into an immutable copy whose CredentialKey stays pinned to the
 // pre-discovery key, leaving the caller's config unchanged and caching the
 // resolved copy on m. It returns (nil, err) when the config is invalid or
@@ -175,26 +180,33 @@ func (m *CredentialManager) GetAuthCredential(ctx agent.Context) (*toolauth.Cred
 	}
 	defer unlock()
 
-	cfg, err := m.resolveConfig(ctx, key)
-	if err != nil {
+	if err := m.validateConfig(); err != nil {
 		return nil, err
 	}
-	raw := cfg.RawAuthCredential
-	if isReady(raw) {
-		return raw.Clone(), nil
+	if isReady(m.cfg.RawAuthCredential) {
+		return m.cfg.RawAuthCredential.Clone(), nil
 	}
 
 	hasService := icredentialservice.FromContext(ctx) != nil
 	var cred *toolauth.Credential
 	if hasService {
-		loaded, err := agent.LoadCredential(ctx, cfg)
+		loaded, err := agent.LoadCredential(ctx, m.AuthConfig())
 		if err != nil {
 			return nil, fmt.Errorf("authtool: load credential: %w", err)
 		}
 		if !hasUnredeemedAuthCode(loaded) {
 			cred = loaded
 		}
+		if m.canUseWithoutDiscovery(cred, platform.Now(ctx)) {
+			return cred, nil
+		}
 	}
+
+	cfg, err := m.discoverConfig(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	raw := cfg.RawAuthCredential
 	fromAuthResponse := false
 	if cred == nil {
 		answered, err := m.loadAuthResponse(ctx, cfg, key)
@@ -481,50 +493,82 @@ func knownSchemeType(t toolauth.SchemeType) bool {
 	return false
 }
 
-// resolveConfig validates m.cfg, discovers missing OAuth2 flow URLs from
-// Scheme.IssuerURL into a cached immutable copy when needed, and refuses
-// unsupported service-account credentials. Errors for invalid configs or failed
-// discovery wrap [ErrInvalidConfig]; parent context cancellation and
-// service-account refusals do not.
-func (m *CredentialManager) resolveConfig(ctx agent.Context, key string) (*toolauth.Config, error) {
+// validateConfig checks m.cfg statically before any credential lookup or
+// network discovery. Invalid configs wrap [ErrInvalidConfig]; unsupported
+// service-account credentials do not.
+func (m *CredentialManager) validateConfig() error {
 	scheme, raw := &m.cfg.AuthScheme, m.cfg.RawAuthCredential
 	if raw == nil && (scheme.Type == toolauth.SchemeTypeOAuth2 || scheme.Type == toolauth.SchemeTypeOpenIDConnect) {
-		return nil, fmt.Errorf("%w: raw_auth_credential is required for auth_scheme type %s", ErrInvalidConfig, scheme.Type)
+		return fmt.Errorf("%w: raw_auth_credential is required for auth_scheme type %s", ErrInvalidConfig, scheme.Type)
 	}
 	if raw != nil && raw.OAuth2 == nil &&
 		(raw.AuthType == toolauth.CredentialTypeOAuth2 || raw.AuthType == toolauth.CredentialTypeOpenIDConnect) {
-		return nil, fmt.Errorf("%w: auth_config.raw_credential.oauth2 required for credential type %s", ErrInvalidConfig, raw.AuthType)
+		return fmt.Errorf("%w: auth_config.raw_credential.oauth2 required for credential type %s", ErrInvalidConfig, raw.AuthType)
 	}
+	if missingOAuthInfo(scheme) && scheme.IssuerURL == "" {
+		return fmt.Errorf("%w: OAuth scheme info is missing, and auto-discovery has failed to fill them in", ErrInvalidConfig)
+	}
+	if raw != nil && raw.AuthType == toolauth.CredentialTypeServiceAccount {
+		return errors.New("service account is not supported")
+	}
+	return nil
+}
 
-	cfg := m.cfg
+// canUseWithoutDiscovery reports whether a stored credential is ready to
+// return as is, needing neither an exchange nor a token refresh and therefore
+// no OAuth2 metadata discovery.
+func (m *CredentialManager) canUseWithoutDiscovery(cred *toolauth.Credential, now time.Time) bool {
+	if cred == nil {
+		return false
+	}
+	m.mu.RLock()
+	ex := m.exchangers[cred.AuthType]
+	m.mu.RUnlock()
+	if ex != nil {
+		if _, builtin := ex.(OAuth2CredentialExchanger); !builtin {
+			return false
+		}
+		if cred.OAuth2 == nil || cred.OAuth2.AccessToken == "" {
+			return false
+		}
+	}
+	if cred.AuthType == toolauth.CredentialTypeOAuth2 || cred.AuthType == toolauth.CredentialTypeOpenIDConnect {
+		if cred.OAuth2 == nil || refreshNeeded(cred.OAuth2, now) {
+			return false
+		}
+	}
+	return true
+}
+
+// discoverConfig returns the cached resolved config or discovers missing
+// OAuth2 flow URLs from Scheme.IssuerURL into an immutable copy cached on m.
+// Discovery failures wrap [ErrInvalidConfig]; parent context cancellation does
+// not.
+func (m *CredentialManager) discoverConfig(ctx agent.Context, key string) (*toolauth.Config, error) {
 	m.mu.RLock()
 	resolved := m.resolved
 	m.mu.RUnlock()
 	if resolved != nil {
-		cfg = resolved
-	} else if missingOAuthInfo(scheme) {
-		if scheme.IssuerURL == "" {
+		return resolved, nil
+	}
+	scheme := &m.cfg.AuthScheme
+	if !missingOAuthInfo(scheme) {
+		return m.cfg, nil
+	}
+	meta, err := authhandler.DiscoverAuthServerMetadata(ctx, scheme.IssuerURL)
+	if err != nil {
+		if errors.Is(err, authhandler.ErrDiscoveryFailed) {
 			return nil, fmt.Errorf("%w: OAuth scheme info is missing, and auto-discovery has failed to fill them in", ErrInvalidConfig)
 		}
-		meta, err := authhandler.DiscoverAuthServerMetadata(ctx, scheme.IssuerURL)
-		if err != nil {
-			if errors.Is(err, authhandler.ErrDiscoveryFailed) {
-				return nil, fmt.Errorf("%w: OAuth scheme info is missing, and auto-discovery has failed to fill them in", ErrInvalidConfig)
-			}
-			return nil, err
-		}
-		candidate := authhandler.WithDiscoveredEndpoints(m.cfg, key, meta)
-		m.mu.Lock()
-		if m.resolved == nil {
-			m.resolved = candidate
-		}
-		cfg = m.resolved
-		m.mu.Unlock()
+		return nil, err
 	}
-
-	if raw != nil && raw.AuthType == toolauth.CredentialTypeServiceAccount {
-		return nil, errors.New("service account is not supported")
+	candidate := authhandler.WithDiscoveredEndpoints(m.cfg, key, meta)
+	m.mu.Lock()
+	if m.resolved == nil {
+		m.resolved = candidate
 	}
+	cfg := m.resolved
+	m.mu.Unlock()
 	return cfg, nil
 }
 

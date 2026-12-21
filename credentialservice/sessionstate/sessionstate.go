@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/session"
@@ -33,13 +34,14 @@ import (
 // of different sessions never meet, and one session holds one credential per
 // key.
 //
-// An explicit [toolauth.Config.CredentialKey] is used as it is, and the
-// session service gives its prefix the usual meaning of a state key: a key
-// that starts with "user:" is shared by all sessions of the same user, a key
-// that starts with "app:" is shared by all sessions of the app, whatever the
-// user, and a key that starts with "temp:" is not kept in the stored session
-// after the invocation. Do not give a credential an "app:" key unless
-// every user of the app may use it.
+// An explicit [toolauth.Config.CredentialKey] must stay within the session:
+// keys prefixed with "temp:" are discarded after the invocation, while keys
+// prefixed with "app:" or "user:" are rejected. App-scoped state can be
+// overwritten across users by client-supplied state deltas, and user-scoped
+// session state is read from per-invocation snapshots that cannot serialize
+// concurrent token refreshes across sessions. Use [credentialservice.InMemoryService]
+// or a dedicated user-scoped [credentialservice.Service] to share credentials
+// across sessions.
 //
 // The session state may be readable by anything that can read the session
 // (for example the session-read endpoints of a server), so use this service
@@ -72,8 +74,9 @@ import (
 // an object that is not a valid credential is an error. Changing the
 // returned credential changes nothing in the state.
 //
-// Both methods return an error when config is nil, when config.Key fails, or
-// when ctx has no State method or its State method returns nil. An error of
+// Both methods return an error when config is nil, when config.Key fails, when
+// the key uses an "app:" or "user:" prefix, or when ctx has no State method or
+// its State method returns nil. An error of
 // the state read other than [session.ErrStateKeyNotExist], and an error of
 // the state write, is returned wrapped, so [errors.Is] finds its cause. A
 // state validator that refuses the write (a workflow node whose state schema
@@ -146,6 +149,9 @@ func credentialKey(config *toolauth.Config) (string, error) {
 	key, err := config.Key()
 	if err != nil {
 		return "", fmt.Errorf("credentialservice: %w", err)
+	}
+	if strings.HasPrefix(key, session.KeyPrefixApp) || strings.HasPrefix(key, session.KeyPrefixUser) {
+		return "", fmt.Errorf("credentialservice: session state credential key %q must not use %q or %q prefix", key, session.KeyPrefixApp, session.KeyPrefixUser)
 	}
 	return key, nil
 }

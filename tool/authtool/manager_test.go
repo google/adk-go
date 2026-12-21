@@ -213,6 +213,7 @@ func TestGetAuthCredential_UnsupportedInputs(t *testing.T) {
 		cfg           *toolauth.Config
 		want          string
 		wantConfigErr bool
+		wantLoads     int
 	}{
 		{
 			name:          "custom scheme",
@@ -225,6 +226,7 @@ func TestGetAuthCredential_UnsupportedInputs(t *testing.T) {
 			cfg:           withIssuer,
 			want:          "OAuth scheme info is missing, and auto-discovery has failed to fill them in",
 			wantConfigErr: true,
+			wantLoads:     1,
 		},
 		{
 			name: "service account",
@@ -245,8 +247,8 @@ func TestGetAuthCredential_UnsupportedInputs(t *testing.T) {
 			if cred != nil {
 				t.Errorf("GetAuthCredential() credential = %+v, want nil", cred)
 			}
-			if loads, saves := svc.counts(); loads != 0 || saves != 0 {
-				t.Errorf("service calls = %d loads, %d saves, want none", loads, saves)
+			if loads, saves := svc.counts(); loads != tt.wantLoads || saves != 0 {
+				t.Errorf("service calls = %d loads, %d saves, want %d, 0", loads, saves, tt.wantLoads)
 			}
 		})
 	}

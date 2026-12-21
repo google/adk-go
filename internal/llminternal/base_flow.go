@@ -424,6 +424,9 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 			// RequestConfirmationRequestProcessor) have had a chance to act on
 			// the latest user message.
 			if ctx.Ended() && (i+1 >= len(f.RequestProcessors) || reflect.ValueOf(f.RequestProcessors[i+1]).Pointer() != reflect.ValueOf(RequestConfirmationRequestProcessor).Pointer()) {
+				if f.toolsetAuth != nil && f.toolsetAuth.deferredRerun && len(f.toolsetAuth.pending) > 0 {
+					f.yieldPendingToolsetAuth(ctx, f.toolsetAuth, yield)
+				}
 				return
 			}
 		}
