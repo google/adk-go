@@ -22,12 +22,13 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
-	"go.opentelemetry.io/otel/log/global"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 )
@@ -35,11 +36,11 @@ import (
 // captureMessageContentEnvVar is the OpenTelemetry-spec env var that says where
 // ADK may record full message content. Defined by
 // https://opentelemetry.io/docs/specs/semconv/registry/attributes/gen-ai/.
-const captureMessageContentEnvVar = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
+const captureMessageContentEnvVar = telemetryenv.CaptureMessageContent
 
 // adkTelemetrySchemaVersionOptIn selects otel_semconv_1_36 ("1") or the default otel_semconv_1_44 ("2").
 // Unlike ADK Python, the default is otel_semconv_1_44 everywhere.
-const adkTelemetrySchemaVersionOptIn = "ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN"
+const adkTelemetrySchemaVersionOptIn = telemetryenv.SchemaVersionOptIn
 
 const otelSemconv136 = "otel_semconv_1_36"
 
@@ -125,7 +126,7 @@ func captureContentOnSpans() bool {
 	return mode == captureSpanOnly || mode == captureSpanAndEvent
 }
 
-var defaultLoggerProvider = global.GetLoggerProvider()
+var defaultLoggerProvider = otel.GetLoggerProvider()
 
 // loggerOverride is atomic because goroutines a test leaves behind can still
 // be logging when the next test swaps the provider.
@@ -255,18 +256,12 @@ func logUserMessage(ctx context.Context, logger log.Logger, content *genai.Conte
 }
 
 // GenAISystemAttr returns the gen_ai.system attribute for a backend, and
-// whether this repo can name one.
+// whether one is known. The v1 schema's log records and the compaction spans
+// share it.
 //
-// The single definition, so telemetry that reports a provider agrees with
-// itself. It reports false for a provider it cannot identify, since naming the
-// wrong one is worse than saying nothing.
-//
-// Ref: https://github.com/open-telemetry/semantic-conventions/blob/v1.36.0/docs/registry/attributes/gen-ai.md#gen-ai-system well-known values.
-// GenAISystemAttr reports the semconv gen_ai.system attribute for a Google
-// backend, and whether one is known at all.
-//
-// Split out so the compaction spans can set the same attribute the rest of the
-// telemetry does, rather than deriving it a second way.
+// gen_ai.system is deprecated: new code reports gen_ai.provider.name from
+// genaiprovider.Resolve. It keeps its values for backward compatibility.
+// Delete it when the v1 format is removed.
 func GenAISystemAttr(variant genai.Backend) (attribute.KeyValue, bool) {
 	switch variant {
 	case genai.BackendVertexAI:

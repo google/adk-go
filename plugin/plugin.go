@@ -18,10 +18,13 @@
 package plugin
 
 import (
+	"context"
+
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -186,8 +189,12 @@ func (p *Plugin) OnToolErrorCallback() llmagent.OnToolErrorCallback {
 	return p.onToolErrorCallback
 }
 
-// OnUserMessageCallback is invoked when the user sends a message, and may
-// return a replacement message.
+// OnUserMessageCallback is invoked when the user sends a message to Run, and may
+// return a replacement message. The replacement is what the session stores and
+// what InvocationContext.UserContent returns. The user message does not pass
+// through [OnEventCallback], and RunLive bypasses this callback. See
+// examples/redaction for redacting both user messages and agent events before
+// they are stored.
 type OnUserMessageCallback func(agent.InvocationContext, *genai.Content) (*genai.Content, error)
 
 // BeforeRunCallback is invoked before a run starts, and may return content that
@@ -228,4 +235,38 @@ type AfterRunCallback func(agent.InvocationContext)
 type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 
 // OnEventCallback is invoked for each event, and may return a replacement event.
+// The replacement is what the caller receives and, for non-partial events, what
+// the session stores.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
+
+// pluginLister decouples package plugin from internal/plugininternal to avoid
+// an import cycle. Unlike adk-python, which exposes
+// invocation_context.plugin_manager directly (invocation_context.py:224), Go
+// keeps PluginManager internal and exposes the active plugins through ctx so
+// agent.InvocationContext stays backward-compatible.
+type pluginLister interface {
+	Plugins() []*Plugin
+}
+
+// FromContext returns a shallow copy of the plugins active on the runner
+// driving ctx, in registration order. It returns nil if ctx is nil or carries
+// no plugins.
+//
+// Custom agents that run models or tools outside ADK's built-in LLM loop can
+// pass an [agent.InvocationContext], an [agent.Context], or any context derived
+// from them to FromContext and invoke callbacks (such as model and tool hooks)
+// on the runner's plugins without requiring callers to register plugins
+// separately.
+//
+// FromContext is safe for concurrent use. The runner owns the returned plugins'
+// lifecycle; callers must not call [Plugin.Close] on them.
+func FromContext(ctx context.Context) []*Plugin {
+	if ctx == nil {
+		return nil
+	}
+	pm, ok := ctx.Value(plugincontext.PluginManagerCtxKey).(pluginLister)
+	if !ok {
+		return nil
+	}
+	return pm.Plugins()
+}

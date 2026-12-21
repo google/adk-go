@@ -17,6 +17,7 @@ package plugininternal
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/otel/trace"
@@ -83,6 +84,16 @@ func (pm *PluginManager) HasPlugins() bool {
 		return false
 	}
 	return len(pm.plugins) > 0
+}
+
+// Plugins returns a shallow copy of the registered plugins in registration
+// order, or nil if no plugins are registered. It is safe to call on a nil
+// PluginManager.
+func (pm *PluginManager) Plugins() []*plugin.Plugin {
+	if pm == nil || len(pm.plugins) == 0 {
+		return nil
+	}
+	return slices.Clone(pm.plugins)
 }
 
 // RunOnUserMessageCallback runs the OnUserMessageCallback for all plugins.

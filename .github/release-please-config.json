@@ -72,7 +72,7 @@
       "component": "plugin/agentanalytics",
       "include-component-in-tag": true,
       "tag-separator": "/",
-      "bump-minor-pre-major": true,
+      "make-latest": false,
       "changelog-sections": [
         {
           "type": "feat",
