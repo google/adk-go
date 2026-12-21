@@ -108,7 +108,7 @@ func TestContentsRequestProcessor_ForeignThoughts(t *testing.T) {
 			ctx := compactionInvocationCtx(t, "testAgent", events, false)
 			got := foreignThoughtRequestContents(t, events, ctx)
 			want := append([]*genai.Content{user.Content}, tc.want...)
-			if !cmp.Equal(wantWithContinuation(want), got) {
+			if !cmp.Equal(want, got) {
 				t.Error("request contents did not preserve the expected public and own-agent parts")
 			}
 		})
@@ -296,7 +296,7 @@ func TestContentsRequestProcessor_ForeignThoughtCurrentTurn(t *testing.T) {
 				want = append(want, current.Content)
 			}
 			want = append(want, tc.wantTail...)
-			if !cmp.Equal(wantWithContinuation(want), got) {
+			if !cmp.Equal(want, got) {
 				t.Error("request contents selected the wrong current-turn boundary")
 			}
 		})

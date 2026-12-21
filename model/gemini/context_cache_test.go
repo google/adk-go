@@ -1231,6 +1231,57 @@ func TestGenerateContent_ContextCacheCreateBody(t *testing.T) {
 	}
 }
 
+// TestGenerateContent_ContextCacheCreateStripsPartMetadataOnVertexAI checks
+// that a cache creation on the Vertex AI backend drops PartMetadata from the
+// cached prefix: the genai SDK rejects such parts before the request is
+// sent, so a recorded create call proves the strip happened. The caller's
+// parts keep their PartMetadata.
+func TestGenerateContent_ContextCacheCreateStripsPartMetadataOnVertexAI(t *testing.T) {
+	api := &fakeCacheAPI{expireTime: cacheTestNow.Add(time.Hour)}
+	srv := httptest.NewServer(http.HandlerFunc(api.serve))
+	t.Cleanup(srv.Close)
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		url := *req.URL
+		url.Scheme = "http"
+		url.Host = strings.TrimPrefix(srv.URL, "http://")
+		clone.URL = &url
+		return http.DefaultTransport.RoundTrip(clone)
+	})
+	m, err := NewModel(t.Context(), "test-model", &genai.ClientConfig{
+		Backend:    genai.BackendVertexAI,
+		Project:    "test-project",
+		Location:   "us-central1",
+		HTTPClient: &http.Client{Transport: transport},
+	})
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	gm := m.(*geminiModel)
+
+	req := cacheTestRequest(&model.ContextCacheConfig{})
+	req.Contents[1].Parts[0].PartMetadata = map[string]any{"origin": "caller"}
+	req.PreviousPromptTokenCount = 5000
+	req.CacheMetadata = &model.CacheMetadata{Fingerprint: fingerprintOf(gm, req, 2), ContentsCount: 2}
+
+	generateOnce(t, cacheTestContext(t), gm, req)
+
+	if len(api.creates) != 1 {
+		t.Fatalf("caches created = %d, want 1", len(api.creates))
+	}
+	contents, _ := api.creates[0]["contents"].([]any)
+	if len(contents) != 2 {
+		t.Fatalf("cached contents = %d, want 2", len(contents))
+	}
+	part, _ := contents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)
+	if _, ok := part["partMetadata"]; ok {
+		t.Errorf("cached part = %v, want no partMetadata on the Vertex AI backend", part)
+	}
+	if got := req.Contents[1].Parts[0].PartMetadata; got == nil {
+		t.Error("caller's part lost its PartMetadata; the strip must copy, not mutate")
+	}
+}
+
 // TestGenerateContent_ContextCacheCleanupSurvivesCancellation checks that a
 // cache is still deleted when the request's context is canceled, which is
 // when a consumer abandons a stream.
