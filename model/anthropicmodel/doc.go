@@ -134,6 +134,7 @@
 //	| Seed                         | Rejected |
 //	| SafetySettings               | Rejected |
 //	| CachedContent                | Rejected (use ClientConfig.PromptCache) |
+//	| CacheControl                 | Rejected (ClientConfig.PromptCache sets Claude prompt caching) |
 //	| Labels                       | Rejected for any label other than adk_agent_name; adk_agent_name, which the agent flow adds to every request, is ignored |
 //	| MediaResolution              | Rejected |
 //	| SpeechConfig                 | Rejected |
@@ -316,7 +317,12 @@
 //     synthetic tool declaration. Non-object root schemas are wrapped in a
 //     single-property object for `output_config.format` and unwrapped on the
 //     final response text (holding back wrapped partial text deltas during
-//     streaming).
+//     streaming). Keywords `output_config.format` does not accept, such as
+//     `minimum`, `maxLength`, `nullable` or `propertyOrdering`, are removed
+//     and appended to the schema's `description` as `{keyword: value}`, as
+//     Anthropic's SDK helpers do. Claude sees them as guidance but does not
+//     enforce them, so a `nullable` field never comes back as `null`. `oneOf`
+//     is sent as `anyOf` unless the schema already has `anyOf`.
 //   - Strict `ThinkingLevel` rejection: Setting
 //     `ThinkingConfig.ThinkingLevel` returns an error wrapping
 //     [ErrInvalidConfig] naming `ThinkingLevel`, whereas `adk-python` logs a

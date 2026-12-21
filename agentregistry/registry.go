@@ -57,8 +57,9 @@ type Config struct {
 // Client is a client for the Google Cloud Agent Registry.
 type Client struct {
 	requester requester
-	// httpClient is the client used for registry calls; the factory helpers
-	// reuse it for egress to *.googleapis.com endpoints (parity with adk-python).
+	// httpClient is the client used for registry calls. MCPToolset reuses it
+	// for egress to https://*.googleapis.com endpoints; egressClient says how
+	// that differs from adk-python.
 	httpClient *http.Client
 }
 
