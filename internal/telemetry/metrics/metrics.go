@@ -18,15 +18,10 @@ package metrics
 
 import (
 	"context"
-	"errors"
-	"strconv"
 	"sync/atomic"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
-	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/internal/version"
@@ -230,14 +225,4 @@ func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProv
 	i := newInstruments(mp)
 	original := instrumentsOverride.Swap(&i)
 	t.Cleanup(func() { instrumentsOverride.Store(original) })
-}
-
-// ErrorType returns the semconv error.type attribute for err, preferring an
-// API status code when err wraps a genai.APIError. Mirrors ADK Python:
-// https://github.com/google/adk-python/blob/ed030cbf431ef6c12a2b3a75dcc7aff08378cb82/src/google/adk/telemetry/tracing.py#L183-L198
-func ErrorType(err error) attribute.KeyValue {
-	if apiErr, ok := errors.AsType[genai.APIError](err); ok {
-		return semconv.ErrorTypeKey.String(strconv.Itoa(apiErr.Code))
-	}
-	return semconv.ErrorType(err)
 }
