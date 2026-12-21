@@ -660,8 +660,11 @@ func parseMediaType(mediaType string) (string, map[string]string) {
 // string is encoded in the charset the media type names, as adk-python does
 // with str.encode, and is an input validation error when the charset is
 // unknown or cannot represent it; without a charset, or for UTF-8, it is sent
-// as is. Charsets are looked up by their IANA names, so "iso-8859-1" is
-// Latin-1 rather than the windows-1252 an HTML parser would use.
+// as is. Charsets are looked up by their IANA names, as Python's codecs read
+// them, so "iso-8859-1" is Latin-1. Responses are decoded with the WHATWG
+// mapping browsers use instead (see readBody), which reads "iso-8859-1" as
+// windows-1252: the two differ only in 0x80-0x9F, which Latin-1 text rarely
+// uses, and the WHATWG mapping knows more labels.
 func encodeRawBody(v any, charsetLabel string) ([]byte, error) {
 	s, ok := v.(string)
 	label := strings.ToLower(strings.TrimSpace(charsetLabel))

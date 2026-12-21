@@ -359,8 +359,12 @@ func redactURL(raw string) string {
 // readBody reads the body of resp, at most maxBytes of it when maxBytes is
 // positive, and returns it as UTF-8 text. The body is decoded from the charset
 // its Content-Type names, as httpx's Response.text does; one without a charset,
-// or with one that is UTF-8 or unknown, is returned as it was sent. The body is
-// not sniffed for an encoding, which would misread UTF-8 JSON as windows-1252.
+// or with one that is UTF-8 or unknown, is returned as it was sent. The label
+// is looked up with the WHATWG mapping browsers use, which knows more labels
+// than the IANA index request bodies are encoded with (see encodeRawBody) but
+// reads "iso-8859-1" and "us-ascii" as windows-1252, where httpx reads them as
+// Latin-1 and ASCII. The body is not sniffed for an encoding, which would
+// misread UTF-8 JSON as windows-1252.
 // An empty body is not an error.
 func readBody(resp *http.Response, maxBytes int64) (body []byte, truncated bool, err error) {
 	var r io.Reader = resp.Body
