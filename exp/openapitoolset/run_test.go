@@ -586,6 +586,39 @@ func TestRunUserAgentParam(t *testing.T) {
 	}
 }
 
+// TestRunCookiesInStableOrder checks that a call sends its cookies in the
+// same order every time, sorted by name, rather than in map order.
+func TestRunCookiesInStableOrder(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Header.Get("Cookie"))
+	}))
+	t.Cleanup(srv.Close)
+	cookie := func(name string) map[string]any {
+		return map[string]any{"name": name, "in": "cookie", "schema": map[string]any{"type": "string"}}
+	}
+	tool, err := NewRESTAPITool(RESTAPIToolConfig{
+		HTTPClient: testClient,
+		Name:       "test_tool",
+		Endpoint:   Endpoint{BaseURL: srv.URL, Path: "/x", Method: "get"},
+		Operation: map[string]any{
+			"operationId": "x", "parameters": []any{cookie("zeta"), cookie("alpha"), cookie("mid")},
+			"responses": map[string]any{"200": map[string]any{"description": "ok"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		runTool(t, tool, map[string]any{"zeta": "3", "alpha": "1", "mid": "2"})
+	}
+	for i, c := range got {
+		if c != "alpha=1; mid=2; zeta=3" {
+			t.Fatalf("call %d sent Cookie %q, want %q", i, c, "alpha=1; mid=2; zeta=3")
+		}
+	}
+}
+
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))

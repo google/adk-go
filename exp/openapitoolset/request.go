@@ -352,8 +352,9 @@ func (p *preparedRequest) httpRequest(ctx context.Context) (*http.Request, error
 	if p.contentType != "" {
 		req.Header.Set("Content-Type", p.contentType)
 	}
-	for k, v := range p.cookies {
-		req.AddCookie(&http.Cookie{Name: k, Value: v})
+	// Sorted, so that a call always sends its cookies in the same order.
+	for _, k := range slices.Sorted(maps.Keys(p.cookies)) {
+		req.AddCookie(&http.Cookie{Name: k, Value: p.cookies[k]})
 	}
 	return req, nil
 }
