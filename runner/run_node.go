@@ -169,7 +169,7 @@ func (r *Runner) runNode(
 	// Resume (HITL continuation) vs Run (fresh): a resume is a turn whose
 	// function response answers a node waiting on an open interrupt. The
 	// paused state comes from session history, not a persisted blob.
-	state, err := wf.ReconstructRunState(storedSession, ictx.InvocationID())
+	state, err := wf.ReconstructRunState(storedSession, ictx.InvocationID(), workflow.ResponseIDs(msg)...)
 	if err != nil {
 		yield(nil, fmt.Errorf("failed to reconstruct workflow run state: %w", err))
 		return
