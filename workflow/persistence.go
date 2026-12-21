@@ -368,7 +368,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
 					sf.finished = false
 				}
-				sf.resolved[fr.ID] = unwrapResponse(fr.Response)
+				sf.resolved[fr.ID] = unwrapResponse(fr.Response, sf.schemas[fr.ID])
 				sf.resolvedCount[fr.ID]++
 			}
 			continue
@@ -874,12 +874,17 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 // unwrapResponse extracts the original value from a FunctionResponse
 // payload. A sole single-key wrapper — {"result": v} (adk-python),
 // {"response": v} or {"payload": v} (adk-go) — is unwrapped, with
-// string values JSON-parsed when possible; anything else passes
-// through. Mirrors adk-python _unwrap_response, extended with the
-// adk-go keys for cross-runtime sessions.
-func unwrapResponse(data map[string]any) any {
+// string values JSON-parsed when possible. An object schema that declares
+// its own result field keeps that field as part of the reply, as in
+// adk-python's RequestInput resume.
+func unwrapResponse(data map[string]any, schema *jsonschema.Schema) any {
 	if len(data) != 1 {
 		return data
+	}
+	if _, ok := data["result"]; ok && schema != nil && schema.Type == "object" {
+		if resultSchema := schema.Properties["result"]; resultSchema != nil {
+			return unwrapDeclaredResult(data, schema, resultSchema)
+		}
 	}
 	for _, key := range []string{"result", "response", "payload"} {
 		v, ok := data[key]
@@ -896,4 +901,68 @@ func unwrapResponse(data map[string]any) any {
 		return v
 	}
 	return data
+}
+
+// A frontend can wrap the text of a complete JSON reply in result.
+// For text fields, use the decoded object only if its keys match the
+// response schema. Other JSON text is part of the result string.
+func unwrapDeclaredResult(data map[string]any, schema, resultSchema *jsonschema.Schema) any {
+	text, ok := data["result"].(string)
+	if !ok {
+		return data
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(text), &decoded); err != nil {
+		return data
+	}
+	object, ok := decoded.(map[string]any)
+	if !ok {
+		return data
+	}
+	if schemaExpectsReplyText(resultSchema) {
+		if len(object) == 0 {
+			return data
+		}
+		for key := range object {
+			if _, ok := schema.Properties[key]; !ok {
+				return data
+			}
+		}
+	}
+	return object
+}
+
+// schemaExpectsReplyText mirrors adk-python's check for an explicit
+// string type with optional null, including flat anyOf/oneOf schemas.
+func schemaExpectsReplyText(schema *jsonschema.Schema) bool {
+	options := schema.AnyOf
+	if len(options) == 0 {
+		options = schema.OneOf
+	}
+	if schema.Type != "" || len(schema.Types) > 0 {
+		options = []*jsonschema.Schema{schema}
+	}
+	acceptsString := false
+	for _, option := range options {
+		if option == nil {
+			return false
+		}
+		types := option.Types
+		if option.Type != "" {
+			types = []string{option.Type}
+		}
+		if len(types) == 0 {
+			return false
+		}
+		for _, typ := range types {
+			switch typ {
+			case "string":
+				acceptsString = true
+			case "null":
+			default:
+				return false
+			}
+		}
+	}
+	return acceptsString
 }

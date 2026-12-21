@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
@@ -240,19 +241,86 @@ func TestWorkflowAgent_Resume_NoMatchingResponse(t *testing.T) {
 // the handler unchanged (the validator coerces but here the
 // shape already matches).
 func TestWorkflowAgent_Resume_SchemaValidation_Pass(t *testing.T) {
-	var handlerInput atomic.Value
-	asker := newAskerNode("approval", "decide", approvalSchema())
-	handler := newMapHandlerNode("handler", &handlerInput)
+	for _, key := range []string{"payload", "result"} {
+		t.Run(key, func(t *testing.T) {
+			var handlerInput atomic.Value
+			asker := newAskerNode("approval", "decide", approvalSchema())
+			handler := newMapHandlerNode("handler", &handlerInput)
+			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+			sess := newFakeSession()
 
-	a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
-	sess := newFakeSession()
+			runFreshTurn(t, sess, a, "x")
+			reply := resumeMessage("approval", nil)
+			reply.Parts[0].FunctionResponse.Response = map[string]any{key: map[string]any{"approved": true}}
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
 
-	runFreshTurn(t, sess, a, "x")
-	drainAgent(t, sess, a.Run(newMockCtx(sess, a, resumeMessage("approval", map[string]any{"approved": true}))), nil)
+			got, ok := handlerInput.Load().(map[string]any)
+			if !ok || got["approved"] != true {
+				t.Errorf("handler input = %T, want map with approved=true", handlerInput.Load())
+			}
+		})
+	}
+}
 
-	got, ok := handlerInput.Load().(map[string]any)
-	if !ok || got["approved"] != true {
-		t.Errorf("handler input = %v, want map with approved=true", handlerInput.Load())
+func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
+	stringSchema := &jsonschema.Schema{Type: "string"}
+	objectResult := map[string]any{"approved": true}
+	for _, tc := range []struct {
+		name         string
+		resultSchema *jsonschema.Schema
+		value        any
+		want         map[string]any
+	}{
+		{name: "string field", resultSchema: stringSchema, value: "approved", want: map[string]any{"result": "approved"}},
+		{name: "encoded object reply", resultSchema: stringSchema, value: "{\"result\":\"approved\"}", want: map[string]any{"result": "approved"}},
+		{
+			name:         "literal JSON with an undeclared field",
+			resultSchema: stringSchema,
+			value:        `{"result":"approved","extra":true}`,
+			want:         map[string]any{"result": `{"result":"approved","extra":true}`},
+		},
+		{name: "literal empty object", resultSchema: stringSchema, value: "{}", want: map[string]any{"result": "{}"}},
+		{name: "literal JSON null", resultSchema: stringSchema, value: "null", want: map[string]any{"result": "null"}},
+		{name: "object field", resultSchema: &jsonschema.Schema{Type: "object"}, value: objectResult, want: map[string]any{"result": objectResult}},
+		{
+			name:         "nullable string field",
+			resultSchema: &jsonschema.Schema{Types: []string{"null", "string"}},
+			value:        "{\"extra\":true}",
+			want:         map[string]any{"result": "{\"extra\":true}"},
+		},
+		{
+			name:         "string or null alternatives",
+			resultSchema: &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Type: "string"}, {Type: "null"}}},
+			value:        "{}",
+			want:         map[string]any{"result": "{}"},
+		},
+		{
+			name:         "encoded object with an additional field",
+			resultSchema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Type: "string"}, {Type: "object"}}},
+			value:        "{\"result\":\"approved\",\"extra\":true}",
+			want:         map[string]any{"result": "approved", "extra": true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handlerInput atomic.Value
+			asker := newAskerNode("approval", "decide", &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"result": tc.resultSchema},
+				Required:   []string{"result"},
+			})
+			handler := newMapHandlerNode("handler", &handlerInput)
+			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+			sess := newFakeSession()
+
+			runFreshTurn(t, sess, a, "start")
+			reply := resumeMessage("approval", nil)
+			reply.Parts[0].FunctionResponse.Response = map[string]any{"result": tc.value}
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+
+			if got := handlerInput.Load(); !cmp.Equal(got, tc.want) {
+				t.Errorf("handler input (%T) does not match the expected reply object", got)
+			}
+		})
 	}
 }
 
