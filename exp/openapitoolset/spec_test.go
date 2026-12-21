@@ -729,6 +729,54 @@ func TestNewRejectsExponentialRefExpansion(t *testing.T) {
 	}
 }
 
+// sharedDAGSpec returns a spec whose one operation has params query
+// parameters, each referring to the same 12-level schema DAG of 8,191 nodes,
+// every schema in it carrying a description of descBytes bytes.
+func sharedDAGSpec(params, descBytes int) []byte {
+	desc := strings.Repeat("d", descBytes)
+	var b strings.Builder
+	b.WriteString(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+  "paths": {"/x": {"get": {"operationId": "x", "parameters": [`)
+	for i := range params {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"name": "q%d", "in": "query", "schema": {"$ref": "#/components/schemas/S0"}}`, i)
+	}
+	b.WriteString(`], "responses": {"200": {"description": "ok"}}}}},
+  "components": {"schemas": {`)
+	for i := range 12 {
+		fmt.Fprintf(&b, `"S%d": {"type": "object", "description": %q, "properties": {"a": {"$ref": "#/components/schemas/S%d"}, "b": {"$ref": "#/components/schemas/S%d"}}},`, i, desc, i+1, i+1)
+	}
+	b.WriteString(`"S12": {"type": "string"}}}}`)
+	return []byte(b.String())
+}
+
+func TestNewSpecWideSchemaBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		params, descBytes int
+	}{
+		// Each parameter is under maxExpandedNodes, but 20 of them hold
+		// 163,820 nodes; budgeted per argument, 3 KB of spec held 81 MiB.
+		{name: "nodes across parameters", params: 20},
+		// One parameter of 8,191 nodes, each with a 4 KB description that
+		// inlining copies: 32 MiB of keywords.
+		{name: "bytes of keywords", params: 1, descBytes: 4 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(Config{Spec: sharedDAGSpec(tc.params, tc.descBytes), HTTPClient: testClient})
+			if !errors.Is(err, errSchemasTooLarge) {
+				t.Fatalf("New error = %v, want errSchemasTooLarge", err)
+			}
+		})
+	}
+	// The same shape under both totals loads.
+	if _, err := New(Config{Spec: sharedDAGSpec(2, 100), HTTPClient: testClient}); err != nil {
+		t.Errorf("New with 2 parameters error = %v, want nil", err)
+	}
+}
+
 func TestNewAcceptsSharedRefsUnderCap(t *testing.T) {
 	// 2^10 copies is well under the cap and loads.
 	ts, err := New(Config{Spec: []byte(refDAGSpec(10)), HTTPClient: testClient})

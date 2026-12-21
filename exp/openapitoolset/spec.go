@@ -182,6 +182,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	paths := doc.Paths.Map()
 
 	var ops []*parsedOperation
+	budget := newSchemaBudget()
 	for _, path := range orderedKeys(paths, pathItemOrigin) {
 		pathItem := paths[path]
 		if pathItem == nil {
@@ -192,7 +193,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 			if op == nil {
 				continue
 			}
-			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, preserveNames)
+			parsed, err := parseSpecOperation(op, pathItem, path, method, baseURL, preserveNames, budget)
 			if err != nil {
 				return nil, fmt.Errorf("%s %s: %w", strings.ToUpper(method), path, err)
 			}
@@ -202,7 +203,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool) ([]*parsedOperation, error) 
 	return ops, nil
 }
 
-func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool) (*parsedOperation, error) {
+func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool, budget *schemaBudget) (*parsedOperation, error) {
 	// Each operation gets its own copy: the path item's parameters are added
 	// to it, and the path item is shared by its methods.
 	opCopy := *op
@@ -234,7 +235,7 @@ func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, pat
 		return nil, errors.New("operation ID is missing")
 	}
 
-	parameters, body, err := parseOperation(op, preserveNames)
+	parameters, body, err := parseOperation(op, preserveNames, budget)
 	if err != nil {
 		return nil, err
 	}

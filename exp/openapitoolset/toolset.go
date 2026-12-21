@@ -92,8 +92,8 @@ type Toolset struct {
 // (a Swagger 2.0 document, or one without an "openapi" version, included),
 // uses a reference to another document or one that points at nothing, has an
 // operation that cannot be parsed, has YAML aliases that expand to more than
-// a fixed number of nodes, or has an argument whose schema, with its
-// references inlined, exceeds a fixed size.
+// a fixed number of nodes, or has argument schemas that, with their
+// references inlined, exceed a fixed size, one at a time or all together.
 //
 // Each method of each path becomes a tool named after the operation's
 // operationId in snake_case, or after its path and method when it has none,

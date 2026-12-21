@@ -95,12 +95,13 @@ func schemaRefOrigin(s *openapi3.SchemaRef) *openapi3.Origin {
 // which no argument could then satisfy, it is an error, while inside one, as
 // in a tuple's "items": false, it is kept as false. This is where adk-python's
 // _schema_from_openapi rejects it. A schema whose inlined form exceeds
-// [maxExpandedNodes] schemas is an error.
-func schemaMap(s *openapi3.SchemaRef) (map[string]any, error) {
+// [maxExpandedNodes] schemas is an error, and so is one that takes spec past
+// what is left of its [schemaBudget].
+func schemaMap(s *openapi3.SchemaRef, spec *schemaBudget) (map[string]any, error) {
 	if isFalseSchema(s) {
 		return nil, errFalseSchema
 	}
-	v, err := (&schemaConverter{stack: map[*openapi3.Schema]bool{}, budget: maxExpandedNodes}).convert(s)
+	v, err := (&schemaConverter{stack: map[*openapi3.Schema]bool{}, budget: maxExpandedNodes, spec: spec}).convert(s)
 	if err != nil {
 		return nil, err
 	}
@@ -113,12 +114,39 @@ var errFalseSchema = errors.New("uses an unsatisfiable false schema")
 // may produce. A schema reached through several references is
 // copied once for each, so a few kilobytes of schemas that each refer to the
 // next twice expand to 2^depth copies: 18 levels allocate gigabytes. Real
-// specs stay far below the cap. Together with [maxAliasNodes], which bounds
-// the copies YAML aliases make while the spec is loaded, it keeps a small
-// spec from exhausting memory. adk-python has no such cap.
+// specs stay far below the cap. Together with [maxSpecNodes] and
+// [maxSpecBytes], which bound all the arguments of a spec, and
+// [maxAliasNodes], which bounds the copies YAML aliases make while the spec
+// is loaded, it keeps a small spec from exhausting memory. adk-python has no
+// such cap.
 const maxExpandedNodes = 10_000
 
 var errSpecTooLarge = fmt.Errorf("inlining its references produces more than %d nodes", maxExpandedNodes)
+
+// maxSpecNodes and maxSpecBytes cap the argument schemas of a whole spec, or
+// of a tool made on its own, with their references inlined: how many schema
+// nodes they hold, and how many bytes their own keywords encode to. Without
+// them every argument gets [maxExpandedNodes] anew, so a few kilobytes of
+// parameters that each refer to the same large schema hold memory in
+// proportion to their number, and nodes that each carry a long description
+// are counted as one each. The Stripe and GitHub specs use under a fifth of
+// the nodes and an eighth of the bytes.
+const (
+	maxSpecNodes = 100_000
+	maxSpecBytes = 16 << 20
+)
+
+var errSchemasTooLarge = fmt.Errorf("its argument schemas, with their references inlined, exceed %d nodes or %d bytes in total", maxSpecNodes, maxSpecBytes)
+
+// schemaBudget is what is left of [maxSpecNodes] and [maxSpecBytes] for the
+// argument schemas still to be converted.
+type schemaBudget struct {
+	nodes, bytes int
+}
+
+func newSchemaBudget() *schemaBudget {
+	return &schemaBudget{nodes: maxSpecNodes, bytes: maxSpecBytes}
+}
 
 // isFalseSchema reports whether s is the boolean schema false.
 func isFalseSchema(s *openapi3.SchemaRef) bool {
@@ -131,6 +159,8 @@ type schemaConverter struct {
 	// budget is how many more schemas may be converted; see
 	// [maxExpandedNodes].
 	budget int
+	// spec is the budget shared by every schema of the spec or tool.
+	spec *schemaBudget
 }
 
 // convert returns the JSON schema s holds: a map, or the boolean false for
@@ -147,6 +177,9 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 	}
 	if c.budget--; c.budget < 0 {
 		return nil, errSpecTooLarge
+	}
+	if c.spec.nodes--; c.spec.nodes < 0 {
+		return nil, errSchemasTooLarge
 	}
 	v := s.Value
 	if v.Always != nil {
@@ -170,6 +203,9 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 	b, err := json.Marshal(ownKeywords(v))
 	if err != nil {
 		return nil, err
+	}
+	if c.spec.bytes -= len(b); c.spec.bytes < 0 {
+		return nil, errSchemasTooLarge
 	}
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil {

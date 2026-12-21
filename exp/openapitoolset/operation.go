@@ -93,12 +93,12 @@ type requestBodyInfo struct {
 // the request body is sent. It is adk-python's OperationParser
 // (openapi_spec_parser/operation_parser.py). The body info is nil when the
 // operation has no request body.
-func parseOperation(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
-	params, err := operationParameters(op, preserveNames)
+func parseOperation(op *openapi3.Operation, preserveNames bool, budget *schemaBudget) ([]*apiParameter, *requestBodyInfo, error) {
+	params, err := operationParameters(op, preserveNames, budget)
 	if err != nil {
 		return nil, nil, err
 	}
-	body, info, err := requestBodyParameters(op, preserveNames)
+	body, info, err := requestBodyParameters(op, preserveNames, budget)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,7 +137,7 @@ func checkHeaderParams(params []*apiParameter) error {
 
 var parameterLocations = map[string]bool{"query": true, "header": true, "path": true, "cookie": true}
 
-func operationParameters(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, error) {
+func operationParameters(op *openapi3.Operation, preserveNames bool, budget *schemaBudget) ([]*apiParameter, error) {
 	var params []*apiParameter
 	for i, ref := range op.Parameters {
 		// A reference left unresolved is skipped rather than rejected, as in
@@ -152,7 +152,7 @@ func operationParameters(op *openapi3.Operation, preserveNames bool) ([]*apiPara
 		if !parameterLocations[p.In] {
 			return nil, fmt.Errorf("parameter %q has an unsupported location", p.Name)
 		}
-		schema, err := schemaMap(p.Schema)
+		schema, err := schemaMap(p.Schema, budget)
 		if err != nil {
 			return nil, fmt.Errorf("parameter %q: %w", p.Name, err)
 		}
@@ -175,7 +175,7 @@ func operationParameters(op *openapi3.Operation, preserveNames bool) ([]*apiPara
 // requestBodyParameters returns the arguments for the first media type of
 // the request body, plus how it is sent: an object's properties, one argument
 // "array" for an array, and one argument for anything else.
-func requestBodyParameters(op *openapi3.Operation, preserveNames bool) ([]*apiParameter, *requestBodyInfo, error) {
+func requestBodyParameters(op *openapi3.Operation, preserveNames bool, budget *schemaBudget) ([]*apiParameter, *requestBodyInfo, error) {
 	if op.RequestBody == nil {
 		return nil, nil, nil
 	}
@@ -191,7 +191,7 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool) ([]*apiPa
 	if media == nil {
 		return nil, nil, fmt.Errorf("request body media type %q must be an object", mediaType)
 	}
-	schema, err := schemaMap(media.Schema)
+	schema, err := schemaMap(media.Schema, budget)
 	if err != nil {
 		return nil, nil, fmt.Errorf("request body media type %q: %w", mediaType, err)
 	}
