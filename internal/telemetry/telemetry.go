@@ -37,6 +37,7 @@ import (
 	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/internal/version"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -315,8 +316,8 @@ func (s *ExecuteToolSpan) RecordError(err error) {
 	s.timed.recordError(err)
 }
 
-// End ends the span, counts the tool call against the enclosing agent, and
-// records gen_ai.execute_tool.duration.
+// End ends the span, counts the tool call against the enclosing agent and
+// workflow scopes, and records gen_ai.execute_tool.duration.
 func (s *ExecuteToolSpan) End(options ...trace.SpanEndOption) {
 	if d, err, ok := s.timed.end(options...); ok {
 		metrics.CountToolCall(s.timed.ctx)
@@ -456,6 +457,13 @@ func RecordPanic(span trace.Span, err error) {
 // the test ends.
 func OverrideMeterForTesting(t interface{ Cleanup(func()) }, mp metric.MeterProvider) {
 	metrics.OverrideMeterForTesting(t, mp)
+}
+
+// CountCompaction records one produced compaction summary against every
+// enclosing workflow scope when experimental workflow compaction metrics are
+// enabled.
+func CountCompaction(ctx context.Context) {
+	workflowscope.FromContext(ctx).AddCompaction()
 }
 
 // StartTrace starts a new span with the given name.

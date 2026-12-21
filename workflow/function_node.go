@@ -57,12 +57,20 @@ func (n *FunctionNode) StateFieldNames() []string {
 	return n.stateFieldNames
 }
 
-// NewFunctionNode creates a new node wrapping a custom function using generics to automatically infer input and output types.
+// NewFunctionNode creates a node wrapping a custom function.
+// The input and output Go types are inferred from the function signature.
+// It does not automatically generate JSON schemas. Use
+// NewFunctionNodeWithSchema to provide input or output schemas when
+// schema-based conversion or validation is required.
 func NewFunctionNode[IN, OUT any](name string, fn func(ctx agent.Context, input IN) (OUT, error), cfg NodeConfig) *FunctionNode {
 	return newFunctionNodeWithResolvedSchemas[IN, OUT](name, fn, nil, nil, cfg)
 }
 
-// NewFunctionNodeWithSchema creates a new node wrapping a custom function using generics to automatically infer input and output types.
+// NewFunctionNodeWithSchema creates a node wrapping a custom function
+// with optional input and output JSON schemas.
+// The input and output Go types are inferred from the function signature.
+// JSON schemas are not generated automatically; provide schemas explicitly
+// when schema-based validation is required.
 func NewFunctionNodeWithSchema[IN, OUT any](name string, fn func(ctx agent.Context, input IN) (OUT, error), inputSchema, outputSchema *jsonschema.Schema, cfg NodeConfig) (*FunctionNode, error) {
 	var ischema *jsonschema.Resolved
 	var err error
@@ -88,13 +96,20 @@ func NewFunctionNodeWithSchema[IN, OUT any](name string, fn func(ctx agent.Conte
 // body may emit intermediate events (HITL prompts, progress, state
 // deltas) before returning. See EmittingFunctionFn for the pause
 // contract.
+//
+// The input and output Go types are inferred from the function signature.
+// It does not automatically generate JSON schemas. Use
+// NewEmittingFunctionNodeWithSchema when schema-based validation is
+// required.
 func NewEmittingFunctionNode[IN, OUT any](name string, fn EmittingFunctionFn[IN, OUT], cfg NodeConfig) *FunctionNode {
 	return newEmittingFunctionNodeWithResolvedSchemas[IN, OUT](name, fn, nil, nil, cfg)
 }
 
-// NewEmittingFunctionNodeWithSchema is the explicit-schema variant of
-// NewEmittingFunctionNode. A nil schema is inferred from the
-// corresponding generic type.
+// NewEmittingFunctionNodeWithSchema creates a streaming FunctionNode with
+// optional input and output JSON schemas.
+// The input and output Go types are inferred from the function signature.
+// JSON schemas are not generated automatically; provide schemas explicitly
+// when schema-based validation is required.
 func NewEmittingFunctionNodeWithSchema[IN, OUT any](name string, fn EmittingFunctionFn[IN, OUT], inputSchema, outputSchema *jsonschema.Schema, cfg NodeConfig) (*FunctionNode, error) {
 	var ischema *jsonschema.Resolved
 	var err error
@@ -255,11 +270,16 @@ func newFunctionNodeWithResolvedSchemas[IN, OUT any](name string, fn func(ctx ag
 				// the assertion-hit path so schema constraints (e.g. maxLength) are enforced regardless.
 				typedInput, err = typeutil.ConvertToWithJSONSchema[any, IN](input, inputSchema)
 				if err != nil {
-					return nil, fmt.Errorf("new function node: invalid input type, expected %T: %w", new(IN), err)
+					return nil, fmt.Errorf("new function node: invalid input type, expected %s: %w", reflect.TypeFor[IN]().String(), err)
 				}
 			} else if inputSchema != nil {
 				if err = typeutil.ValidateWithJSONSchema(typedInput, inputSchema); err != nil {
-					return nil, fmt.Errorf("function node %s: validation failed for input %T: %w", name, new(IN), err)
+					return nil, fmt.Errorf(
+						"function node %s: validation failed for input %s: %w",
+						name,
+						reflect.TypeFor[IN]().String(),
+						err,
+					)
 				}
 			}
 			output, err = fn(ctx, typedInput)
@@ -292,12 +312,17 @@ func newEmittingFunctionNodeWithResolvedSchemas[IN, OUT any](name string, fn Emi
 				// the assertion-hit path so schema constraints (e.g. maxLength) are enforced regardless.
 				converted, err := typeutil.ConvertToWithJSONSchema[any, IN](input, inputSchema)
 				if err != nil {
-					return nil, fmt.Errorf("new function node: invalid input type, expected %T: %w", new(IN), err)
+					return nil, fmt.Errorf("new function node: invalid input type, expected %s: %w", reflect.TypeFor[IN]().String(), err)
 				}
 				t = converted
 			} else if inputSchema != nil {
 				if err := typeutil.ValidateWithJSONSchema(t, inputSchema); err != nil {
-					return nil, fmt.Errorf("function node %s: validation failed for input %T: %w", name, new(IN), err)
+					return nil, fmt.Errorf(
+						"function node %s: validation failed for input %s: %w",
+						name,
+						reflect.TypeFor[IN]().String(),
+						err,
+					)
 				}
 			}
 			typedInput = t
