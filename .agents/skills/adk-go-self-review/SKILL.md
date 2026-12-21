@@ -158,9 +158,12 @@ Findings are claims, not facts. Verify each one yourself before acting.
 4. If applying findings changed behavior rather than wording, review the
    updated diff again.
 
-Then answer the PR template's two questions from what you actually found: what
-behaves differently for someone on the current release, and which test fails
-with the source change reverted.
+Then fill in the PR template's checkable fields from what you actually found:
+the Solution table (whether it is core, breaks compilation, changes runtime
+behavior, or depends on other features or PRs), what behaves differently for
+someone on the current release, which test fails with the source change
+reverted (or that existing tests stay green for a behavior-preserving refactor),
+and whether other places in the codebase have the same problem.
 
 ## Every revision, not just the first
 

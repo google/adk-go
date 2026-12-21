@@ -31,5 +31,11 @@ func (Scenario) Variant() string { return "" }
 // WantErr implements [testcasedata.Scenario].
 func (Scenario) WantErr() bool { return false }
 
-// Matrix returns the scenario under every capture mode and schema version.
-func Matrix() []testcasedata.Case { return testcasedata.Matrix(Scenario{}) }
+// Matrix returns the scenario under every capture mode and schema version,
+// plus targeted experimental opt-in cases.
+func Matrix() []testcasedata.Case {
+	return append(
+		testcasedata.Matrix(Scenario{}),
+		testcasedata.ExperimentalCases(Scenario{})...,
+	)
+}
