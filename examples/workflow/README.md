@@ -11,19 +11,21 @@ go run ./examples/workflow/<name>/ console
 ```
 
 Samples marked **LLM? Yes** call Gemini and need credentials. Set
-`GOOGLE_API_KEY` for [`complex`](./complex) and [`routing/llm`](./routing/llm).
-For [`dynamic/llm`](./dynamic/llm) and [`dynamic/use_as_output`](./dynamic/use_as_output),
-set `GOOGLE_API_KEY` or use Vertex AI Application Default Credentials.
+`GOOGLE_API_KEY` for [`complex`](./complex), [`routing/llm`](./routing/llm),
+[`dynamic/llm`](./dynamic/llm), and [`dynamic/use_as_output`](./dynamic/use_as_output).
 
 ```bash
-# Gemini API key
+unset GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE
 export GOOGLE_API_KEY=...
+```
 
-# or Vertex AI via gcloud ADC for dynamic/llm and dynamic/use_as_output
+For `dynamic/use_as_output`, you can use Vertex AI Application Default Credentials instead.
+
+```bash
 gcloud auth application-default login
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT=your-project
-export GOOGLE_CLOUD_LOCATION=your-region
+export GOOGLE_CLOUD_LOCATION=global
 ```
 
 ## Examples
