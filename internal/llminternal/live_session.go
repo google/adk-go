@@ -34,7 +34,6 @@ type liveSessionImpl struct {
 	outputCh    chan eventOrError
 	done        chan struct{}
 	closeOnce   sync.Once
-	audioMgr    *AudioCacheManager
 	mu          sync.Mutex
 	activeTools map[string][]activeTask
 	// finalErr buffers one terminal error for recvIter to deliver after
@@ -114,7 +113,6 @@ func newLiveSessionImpl() *liveSessionImpl {
 		inputCh:  make(chan agent.LiveRequest),
 		outputCh: make(chan eventOrError),
 		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
 	}
 }
 

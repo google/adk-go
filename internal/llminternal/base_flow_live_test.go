@@ -1586,16 +1586,8 @@ func TestRunLive_SaveLiveBlobFlushOrder(t *testing.T) {
 				return false
 			})
 
-			if !tc.saveLiveBlob {
-				impl := sess.(*liveSessionImpl)
-				impl.audioMgr.mu.Lock()
-				inLen := len(impl.audioMgr.inputCache)
-				outLen := len(impl.audioMgr.outputCache)
-				impl.audioMgr.mu.Unlock()
-				if inLen != 0 || outLen != 0 {
-					t.Errorf("with SaveLiveBlob=false, audio caches = (in=%d, out=%d), want (0, 0)", inLen, outLen)
-				}
-			}
+			// When SaveLiveBlob is false, RunLive leaves audioCache nil so any
+			// accidental caching or flushing call panics immediately.
 
 			_ = sess.Close()
 			for {
@@ -2238,7 +2230,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 			defer cancel()
 
 			sess := newLiveSessionImpl()
-			sess.audioMgr.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
+			audioCache := NewAudioCacheManager()
+			audioCache.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
 
 			if tc.cancelCtx {
 				cancel()
@@ -2248,7 +2241,7 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 			}
 
 			cleanedUp := false
-			ok := flushLiveAudio(ctx, sess, false, func() { cleanedUp = true })
+			ok := flushLiveAudio(ctx, sess, audioCache, false, func() { cleanedUp = true })
 			if ok {
 				t.Error("flushLiveAudio() = true, want false on pre-torn-down state")
 			}
