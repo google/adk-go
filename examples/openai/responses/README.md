@@ -57,8 +57,10 @@ export OPENAI_MODEL=llama3.1
 go run ./examples/openai/responses console
 ```
 
-The console streams tokens by default; add `-streaming_mode none` for
-block-at-a-time output.
+The console streams tokens by default when standard output is a character
+device, such as a terminal. With a pipe or a file, it requests the full
+response. Use `-streaming_mode sse` to enable streaming or
+`-streaming_mode none` to disable it.
 
 ## Example session
 
