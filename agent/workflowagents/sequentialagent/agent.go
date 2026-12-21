@@ -26,10 +26,10 @@ package sequentialagent
 import (
 	"fmt"
 	"iter"
-	"log"
 	"sync"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/utils"
@@ -265,14 +265,14 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 					// A failed sub-agent ends the sequence, as in Run.
 					if !yield(ev, err) || err != nil {
 						if err := subSess.Close(); err != nil {
-							log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
+							adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", adklog.AgentNameKey, subAgent.Name(), "error", err)
 						}
 						return
 					}
 				}
 			}
 			if err := subSess.Close(); err != nil {
-				log.Printf("error closing sub-session: %v\n", err) //nolint:forbidigo // pre-slog call site
+				adklog.FromContext(ctx).WarnContext(ctx, "could not close a live sub-session", adklog.AgentNameKey, subAgent.Name(), "error", err)
 			}
 		}
 	}

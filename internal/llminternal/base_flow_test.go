@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"log/slog"
 	"maps"
 	"strings"
 	"testing"
@@ -31,6 +32,8 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
@@ -1871,7 +1874,8 @@ func TestFlowRunPartialLastEvent(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			ctx := runconfig.ToContext(t.Context(), &runconfig.RunConfig{
+			logger, rec := adklogtest.New()
+			ctx := runconfig.ToContext(adklog.NewContext(t.Context(), logger), &runconfig.RunConfig{
 				StreamingMode: runconfig.StreamingModeSSE,
 			})
 
@@ -1903,25 +1907,23 @@ func TestFlowRunPartialLastEvent(t *testing.T) {
 			const safetyLimit = 50
 			eventsCount := 0
 
-			logOutput := captureLog(t, func() {
-				for ev, err := range f.Run(invCtx) {
-					if err != nil {
-						gotErr = err
-						break
-					}
-					eventsCount++
-					if eventsCount > safetyLimit {
-						t.Fatalf("Flow.Run() did not terminate: yielded >%d events", safetyLimit)
-					}
-					if ev != nil && ev.Content != nil {
-						for _, p := range ev.Content.Parts {
-							if p.Text != "" {
-								gotTexts = append(gotTexts, p.Text)
-							}
+			for ev, err := range f.Run(invCtx) {
+				if err != nil {
+					gotErr = err
+					break
+				}
+				eventsCount++
+				if eventsCount > safetyLimit {
+					t.Fatalf("Flow.Run() did not terminate: yielded >%d events", safetyLimit)
+				}
+				if ev != nil && ev.Content != nil {
+					for _, p := range ev.Content.Parts {
+						if p.Text != "" {
+							gotTexts = append(gotTexts, p.Text)
 						}
 					}
 				}
-			})
+			}
 
 			if gotErr != nil {
 				t.Errorf("Flow.Run() returned unexpected error: %v", gotErr)
@@ -1931,10 +1933,17 @@ func TestFlowRunPartialLastEvent(t *testing.T) {
 				t.Errorf("Flow.Run() text mismatch (-want +got):\n%s", diff)
 			}
 
-			wantLog := fmt.Sprintf("adk: agent %q (invocation %q): step ended on a partial event from %q; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history\n",
-				invCtx.Agent().Name(), invCtx.InvocationID(), tc.wantLogAuthor)
-			if logOutput != wantLog {
-				t.Errorf("Flow.Run() log mismatch:\nwant: %q\ngot:  %q", wantLog, logOutput)
+			wantRecords := []adklogtest.Record{{
+				Level:   slog.LevelWarn,
+				Message: "step ended on a partial event; the producer did not close its stream with an aggregated final event, so the turn will not appear in session history",
+				Attrs: map[string]any{
+					"gen_ai.agent.name": invCtx.Agent().Name(),
+					"invocation_id":     invCtx.InvocationID(),
+					"author":            tc.wantLogAuthor,
+				},
+			}}
+			if diff := cmp.Diff(wantRecords, rec.Records()); diff != "" {
+				t.Errorf("Flow.Run() log records mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

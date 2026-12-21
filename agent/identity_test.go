@@ -15,14 +15,13 @@
 package agent
 
 import (
-	"bytes"
 	"context"
-	"log"
-	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/adklog"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -187,14 +186,8 @@ func TestIdentityFromBrokenWrapper(t *testing.T) {
 // log on every Session() call, so reading the session to find the identity would
 // put one log line on every authenticated request.
 func TestIdentityThroughWrapperDoesNotLogPerLookup(t *testing.T) {
-	var buf bytes.Buffer
-	out := log.Writer()
-	flags := log.Flags()
-	log.SetOutput(&buf)
-	log.SetFlags(0)
-	t.Cleanup(func() { log.SetOutput(out); log.SetFlags(flags) })
-
-	ic := &invocationContext{Context: t.Context(), session: matrixOwner("u")}
+	logger, rec := adklogtest.New()
+	ic := &invocationContext{Context: adklog.NewContext(t.Context(), logger), session: matrixOwner("u")}
 	// A tool context re-derived from a tool context: the outer one's invocation
 	// is the inner wrapper, which is the shape that reads a wrapper's session.
 	toolCtx := NewToolContext(NewToolContext(ic, "a", nil, nil), "b", nil, nil)
@@ -202,8 +195,8 @@ func TestIdentityThroughWrapperDoesNotLogPerLookup(t *testing.T) {
 	if _, ok := IdentityFromContext(toolCtx); !ok {
 		t.Fatal("IdentityFromContext() ok = false, want the invocation's identity")
 	}
-	if got := buf.String(); strings.Contains(got, "Session()") {
-		t.Errorf("resolving the identity logged %q; it must not read a wrapper's session", got)
+	if msgs := rec.Messages(); len(msgs) != 0 {
+		t.Errorf("resolving the identity logged %q; it must not read a wrapper's session", msgs)
 	}
 }
 

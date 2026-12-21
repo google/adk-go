@@ -29,6 +29,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog/adklogtest"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
@@ -127,10 +128,12 @@ func TestRunner_RunLive_NilEventYieldedTerminatesRun(t *testing.T) {
 			},
 		}
 
+		logger, rec := adklogtest.New()
 		r, err := New(Config{
 			AppName:        appName,
 			Agent:          mockLive,
 			SessionService: sessionService,
+			Logger:         logger,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -169,6 +172,10 @@ func TestRunner_RunLive_NilEventYieldedTerminatesRun(t *testing.T) {
 			}
 		case <-time.After(time.Second):
 			t.Fatal("RunLive() did not terminate after a nil event")
+		}
+		// The error is yielded, so logging it too would record it twice.
+		if msgs := rec.Messages(); len(msgs) != 0 {
+			t.Errorf("RunLive() logged %q, want the yielded error left to the caller", msgs)
 		}
 		if got := invocationSpan(t, exp).Status.Code; got != codes.Error {
 			t.Errorf("invocation span status = %v, want Error", got)

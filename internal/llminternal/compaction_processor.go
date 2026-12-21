@@ -16,17 +16,15 @@ package llminternal
 
 import (
 	"context"
-	"fmt"
 	"iter"
-	"log"
 	"slices"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
-	"google.golang.org/adk/v2/session/compaction"
 )
 
 // CompactionRequestProcessor runs token-threshold tail-retention compaction
@@ -113,7 +111,8 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 		}
 		if compactioninternal.RangeRacedSince(latest, before, summary) {
 			finish(nil, "another compaction covering the same events landed while summarizing")
-			log.Printf("adk: discarding a tail-retention summary because the session changed inside its range while summarizing") //nolint:forbidigo // pre-slog call site
+			adklog.FromContext(ctx).WarnContext(ctx, "discarding a tail-retention summary",
+				"reason", "the session changed inside its range while summarizing")
 			return
 		}
 
@@ -132,7 +131,8 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 		// exported surface at compaction.Config.TokenThreshold.
 		if !compactioninternal.SanitizeSummary(summary) {
 			finish(nil, "the summary held nothing usable")
-			log.Printf("adk: discarding a tail-retention summary because it held no usable content") //nolint:forbidigo // pre-slog call site
+			adklog.FromContext(ctx).WarnContext(ctx, "discarding a tail-retention summary",
+				"reason", "it held no usable content")
 			return
 		}
 
@@ -163,13 +163,14 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 		// stored and claims a range wider than it summarized until this lands.
 		repairCtx, cancelRepair := compactioninternal.RepairContext(ctx)
 		defer cancelRepair()
+		logger := adklog.FromContext(ctx)
 		if latest, err := compactioninternal.ReloadSession(repairCtx, rt.SessionService(), sess); err != nil {
-			log.Printf("adk: could not re-read the session to check a stored compaction for stragglers: %v", err) //nolint:forbidigo // pre-slog call site
+			logger.ErrorContext(ctx, "could not re-read the session to check a stored compaction for stragglers", "error", err)
 		} else if repair := compactioninternal.RepairAfterAppend(summary, before, latest); repair != nil {
 			if err := rt.SessionService().AppendEvent(repairCtx, sess, repair); err != nil {
-				log.Printf("adk: could not store a corrected compaction record: %v", err) //nolint:forbidigo // pre-slog call site
+				logger.ErrorContext(ctx, "could not store a corrected compaction record", "error", err)
 			} else {
-				log.Printf("adk: corrected a tail-retention record that would have covered %d event(s) it did not summarize", //nolint:forbidigo // pre-slog call site
+				logger.WarnContext(ctx, "corrected a tail-retention record that covered events it did not summarize", "events",
 					len(repair.Actions.Compaction.ExcludedEvents)-len(summary.Actions.Compaction.ExcludedEvents))
 			}
 		}
@@ -196,23 +197,7 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 // rather than only in an aborted turn. The post-invocation pass still surfaces
 // its own failures to the caller, since nothing is mid-flight there.
 func degrade(ctx context.Context, stage string, err error) {
-	log.Printf("adk: %v; continuing with an uncompacted prompt", compactionFailure(stage, err)) //nolint:forbidigo // pre-slog call site
-}
-
-// compactionFailure marks err as a compaction failure at the named stage.
-//
-// The cause is rendered with %v rather than wrapped with %w, deliberately. This
-// error is yielded into the flow's error channel, which reaches the workflow
-// scheduler, and the scheduler tests for a context.Canceled chain before
-// anything else and drops the error when it finds one. A summarizer that failed
-// because its own context was canceled would therefore end the turn with no
-// answer, no events and no error at all: the most confusing outcome available.
-//
-// Cutting the chain keeps the cause in the message and keeps the error matchable
-// as [compaction.ErrCompaction], at the cost of errors.Is against the cause. For
-// a bookkeeping failure that is the right way round.
-func compactionFailure(stage string, err error) error {
-	return fmt.Errorf("%w: %s: %v", compaction.ErrCompaction, stage, err)
+	adklog.FromContext(ctx).WarnContext(ctx, "compaction failed; continuing with an uncompacted prompt", "stage", stage, "error", err)
 }
 
 // promptTokenEstimator returns a [compactioninternal.TokenCounter] that approximates
@@ -245,6 +230,7 @@ func promptTokenEstimator(ctx agent.InvocationContext) compactioninternal.TokenC
 			allEvents = slices.Collect(ctx.Session().Events().All())
 		}
 		contents, err := buildContentsDefaultWithCallSource(
+			ctx,
 			ctx.Agent().Name(),
 			ctx.Branch(),
 			ctx.IsolationScope(),

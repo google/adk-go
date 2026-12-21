@@ -19,11 +19,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
-	"log"
 
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/adklog"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
@@ -120,7 +120,7 @@ func (r *Runner) runNode(
 	}
 	defer func() {
 		if err := compactOnce(); err != nil {
-			log.Printf("adk: %v", err) //nolint:forbidigo // pre-slog call site
+			adklog.FromContext(ctx).ErrorContext(ctx, "post-invocation compaction failed", "error", err)
 		}
 	}()
 

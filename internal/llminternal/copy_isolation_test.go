@@ -54,7 +54,7 @@ func isolationHistory() []*session.Event {
 
 func buildIsolationContents(t *testing.T, events []*session.Event) []*genai.Content {
 	t.Helper()
-	contents, err := buildContentsDefault("agent", "", "", events, false, nil)
+	contents, err := buildContentsDefault(t.Context(), "agent", "", "", events, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
