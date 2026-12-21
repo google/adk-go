@@ -179,13 +179,29 @@ func TestStorableNumbers(t *testing.T) {
 	}
 }
 
+// TestRunJSONWithTrailingDataIsText checks that a body with anything but
+// whitespace after its JSON value is returned as text, as json.loads rejects
+// it in adk-python, a stray closing bracket included.
 func TestRunJSONWithTrailingDataIsText(t *testing.T) {
-	tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `{"a": 1} junk`)
-	}, nil)
-	res := runTool(t, tool, map[string]any{})
-	if diff := cmp.Diff(map[string]any{"text": `{"a": 1} junk`}, res); diff != "" {
-		t.Errorf("result mismatch (-want +got):\n%s", diff)
+	for _, tc := range []struct {
+		body string
+		want map[string]any
+	}{
+		{body: `{"a": 1}}`, want: map[string]any{"text": `{"a": 1}}`}},
+		{body: `[1, 2]]`, want: map[string]any{"text": `[1, 2]]`}},
+		{body: `{"a": 1} junk`, want: map[string]any{"text": `{"a": 1} junk`}},
+		{body: `{"a": 1} {"b": 2}`, want: map[string]any{"text": `{"a": 1} {"b": 2}`}},
+		{body: `{"a": 1},`, want: map[string]any{"text": `{"a": 1},`}},
+		{body: "{\"a\": 1}\n \t", want: map[string]any{"a": float64(1)}},
+	} {
+		t.Run(tc.body, func(t *testing.T) {
+			tool, _ := newServerTool(t, func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}, nil)
+			if diff := cmp.Diff(tc.want, runTool(t, tool, map[string]any{})); diff != "" {
+				t.Errorf("result mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
