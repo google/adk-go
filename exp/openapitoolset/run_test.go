@@ -424,6 +424,54 @@ func TestRunBodyReadFailureIsError(t *testing.T) {
 	}
 }
 
+// responseTransport answers every request with resp, without setting
+// resp.Request, as a fake or caching RoundTripper may.
+type responseTransport struct{ resp func() *http.Response }
+
+func (rt responseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return rt.resp(), nil
+}
+
+// TestRunResponseWithoutRequest checks that a response a RoundTripper builds
+// without Request set is handled, for HEAD and for other methods.
+func TestRunResponseWithoutRequest(t *testing.T) {
+	for _, tc := range []struct {
+		method        string
+		contentLength int64
+		want          map[string]any
+	}{
+		{method: "get", contentLength: 11, want: map[string]any{"ok": true}},
+		{method: "head", contentLength: 5 * maxResponseBytes, want: map[string]any{"text": "", "message": "The response body was empty. Status Code: 200"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			body := `{"ok":true}`
+			if tc.method == "head" {
+				body = ""
+			}
+			client := &http.Client{CheckRedirect: refuseRedirects, Transport: responseTransport{func() *http.Response {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(strings.NewReader(body)),
+					ContentLength: tc.contentLength,
+				}
+			}}}
+			tool, err := NewRESTAPITool(RESTAPIToolConfig{
+				HTTPClient: client,
+				Name:       "test_tool",
+				Endpoint:   Endpoint{BaseURL: "http://example.com", Path: "/x", Method: tc.method},
+				Operation:  map[string]any{"operationId": "x", "responses": map[string]any{"200": map[string]any{"description": "ok"}}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, runTool(t, tool, map[string]any{})); diff != "" {
+				t.Errorf("result mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestRunHeadLargeContentLength(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(5*maxResponseBytes))

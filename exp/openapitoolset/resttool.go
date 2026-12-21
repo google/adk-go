@@ -365,11 +365,12 @@ func (t *RESTAPITool) mapResponse(resp *http.Response) (map[string]any, error) {
 	// not decode, and the model could not use one that size anyway. A
 	// declared length over the limit is refused before anything is read,
 	// except for HEAD, whose Content-Length is the size a GET would return
-	// while its body is always empty.
+	// while its body is always empty. The method is the tool's own, since
+	// resp.Request is nil when a RoundTripper builds the response itself.
 	tooLarge := t.errorResponse(fmt.Sprintf(
 		"Status Code: %d, the response body is larger than the %d bytes the tool reads.",
 		resp.StatusCode, maxResponseBytes))
-	if resp.Request.Method != http.MethodHead && resp.ContentLength > maxResponseBytes {
+	if !strings.EqualFold(t.endpoint.Method, http.MethodHead) && resp.ContentLength > maxResponseBytes {
 		return tooLarge, nil
 	}
 	body, truncated, err := readBody(resp, maxResponseBytes)
