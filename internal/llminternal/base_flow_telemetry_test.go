@@ -699,6 +699,19 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			wantSpanCode:  codes.Unset,
 		},
 		{
+			name: "confirmation rejected uses named error type",
+			tools: map[string]tool.Tool{
+				"confirm_tool": mustFuncTool(t, "confirm_tool", func(agent.Context, emptyArgs) (string, error) {
+					return "", fmt.Errorf("error tool %q %w", "confirm_tool", tool.ErrConfirmationRejected)
+				}),
+			},
+			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
+			wantSpanCount: 1,
+			wantToolType:  "function",
+			wantErrorType: "TOOL_CONFIRMATION_REJECTED",
+			wantSpanCode:  codes.Error,
+		},
+		{
 			name: "deferred response tool leaves span unset",
 			tools: map[string]tool.Tool{
 				"defer_tool": deferringTool{},
