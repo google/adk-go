@@ -708,7 +708,7 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 			calls:         []*genai.FunctionCall{{ID: "1", Name: "confirm_tool"}},
 			wantSpanCount: 1,
 			wantToolType:  "function",
-			wantErrorType: "tool_confirmation_rejected",
+			wantErrorType: "TOOL_CONFIRMATION_REJECTED",
 			wantSpanCode:  codes.Error,
 		},
 		{

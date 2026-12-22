@@ -37,7 +37,6 @@ import (
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
-	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
@@ -1024,8 +1023,6 @@ func (f *Flow) executeFunctionCall(
 	// A HITL confirmation pause is expected control flow, not a tool failure.
 	if errors.Is(toolErr, tool.ErrConfirmationRequired) {
 		toolErr = nil
-	} else if errors.Is(toolErr, tool.ErrConfirmationRejected) {
-		toolErr = errortype.With(toolErr, "tool_confirmation_rejected")
 	}
 	// A recovered panic's own text holds the panic value and the stack.
 	if p, ok := errors.AsType[*toolinternal.PanicError](toolErr); ok {
