@@ -76,6 +76,30 @@ func LowercaseTypes(schema any) {
 	})
 }
 
+// NullableToJSONSchema rewrites the OpenAPI "nullable" keyword of a marshaled
+// genai.Schema in place as JSON Schema, which has no such keyword: the type,
+// enum and anyOf of a nullable schema also accept null. On the root it is only
+// removed, since tool arguments and structured output have to be an object.
+func NullableToJSONSchema(schema map[string]any) {
+	delete(schema, "nullable")
+	Walk(schema, func(node map[string]any) {
+		nullable, _ := node["nullable"].(bool)
+		delete(node, "nullable")
+		if !nullable {
+			return
+		}
+		if typ, ok := node["type"].(string); ok && typ != "null" {
+			node["type"] = []any{typ, "null"}
+		}
+		if enum, ok := node["enum"].([]any); ok {
+			node["enum"] = append(enum, nil)
+		}
+		if anyOf, ok := node["anyOf"].([]any); ok {
+			node["anyOf"] = append(anyOf, map[string]any{"type": "null"})
+		}
+	})
+}
+
 // GeminiToJSONSchema converts a Gemini Schema into a JSON Schema map.
 func GeminiToJSONSchema(schema *genai.Schema) (map[string]any, error) {
 	if schema == nil {

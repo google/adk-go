@@ -78,6 +78,57 @@ func TestLowercaseTypesSkipsUnrecognizedLocations(t *testing.T) {
 	}
 }
 
+func TestNullableToJSONSchema(t *testing.T) {
+	schema := map[string]any{
+		"type":     "object",
+		"nullable": true,
+		"properties": map[string]any{
+			"nullable": map[string]any{"type": "string", "nullable": true},
+			"off":      map[string]any{"type": "string", "nullable": false},
+			"enum":     map[string]any{"type": "string", "enum": []any{"a"}, "nullable": true},
+			"union": map[string]any{
+				"anyOf":    []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}},
+				"nullable": true,
+			},
+			"list": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "number", "nullable": true},
+			},
+			"literal": map[string]any{"type": "object", "default": map[string]any{"nullable": true}},
+			"null":    map[string]any{"type": "null", "nullable": true},
+			"untyped": map[string]any{"nullable": true},
+		},
+	}
+	want := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"nullable": map[string]any{"type": []any{"string", "null"}},
+			"off":      map[string]any{"type": "string"},
+			"enum":     map[string]any{"type": []any{"string", "null"}, "enum": []any{"a", nil}},
+			"union": map[string]any{
+				"anyOf": []any{
+					map[string]any{"type": "string"},
+					map[string]any{"type": "integer"},
+					map[string]any{"type": "null"},
+				},
+			},
+			"list": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": []any{"number", "null"}},
+			},
+			"literal": map[string]any{"type": "object", "default": map[string]any{"nullable": true}},
+			"null":    map[string]any{"type": "null"},
+			"untyped": map[string]any{},
+		},
+	}
+
+	schemautil.NullableToJSONSchema(schema)
+
+	if diff := cmp.Diff(want, schema); diff != "" {
+		t.Errorf("NullableToJSONSchema() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestGeminiToJSONSchema(t *testing.T) {
 	tests := []struct {
 		name    string

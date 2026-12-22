@@ -117,6 +117,24 @@ func TestToolInputSchemaPreservesLiteralValues(t *testing.T) {
 	}
 }
 
+func TestToolInputSchemaNullableParameter(t *testing.T) {
+	data := marshalToolInputSchema(t, &genai.FunctionDeclaration{Name: "save", Parameters: &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"note": {Type: genai.TypeString, Nullable: new(true)}},
+	}})
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	want := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"note": map[string]any{"type": []any{"string", "null"}}},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("schema mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestBuildToolInputSchemaContent(t *testing.T) {
 	props := map[string]any{"q": map[string]any{"type": "string"}}
 	for _, tc := range []struct {

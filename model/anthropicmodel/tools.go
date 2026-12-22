@@ -290,6 +290,9 @@ func buildToolInputSchema(decl *genai.FunctionDeclaration) (anthropic.ToolInputS
 	}
 
 	schemautil.LowercaseTypes(schemaMap)
+	if decl.ParametersJsonSchema == nil {
+		schemautil.NullableToJSONSchema(schemaMap)
+	}
 
 	var out anthropic.ToolInputSchemaParam
 	if props, ok := schemaMap["properties"]; ok && props != nil {

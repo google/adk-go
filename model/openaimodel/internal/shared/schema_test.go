@@ -56,6 +56,17 @@ func TestSchemaToMap(t *testing.T) {
 			},
 		},
 		{
+			name: "nullable property",
+			schema: &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"note": {Type: genai.TypeString, Nullable: new(true)}},
+			},
+			want: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"note": map[string]any{"type": []any{"string", "null"}}},
+			},
+		},
+		{
 			name:    "invalid type",
 			schema:  &genai.Schema{Example: make(chan int)},
 			wantErr: true,

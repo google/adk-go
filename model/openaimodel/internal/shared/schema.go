@@ -238,7 +238,7 @@ func cloneSchemaValue(val any) any {
 }
 
 // SchemaToMap converts a genai schema to the JSON-schema map both APIs take,
-// with its type names lowercased.
+// with its type names lowercased and "nullable" written as a null type.
 func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if schema == nil {
 		return nil, nil
@@ -252,5 +252,6 @@ func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 		return nil, fmt.Errorf("openai: unmarshal schema: %w", err)
 	}
 	schemautil.LowercaseTypes(result)
+	schemautil.NullableToJSONSchema(result)
 	return result, nil
 }
