@@ -563,15 +563,14 @@ func buildLiveConnectConfig(modelName string, reqConfig *genai.GenerateContentCo
 	// and proactive audio is either always on (Gemini 3.8 Live, where
 	// sending proactive_audio: false is an error) or not supported
 	// (Gemini 3.1 Flash Live). Live Translate is excluded by
-	// IsGemini3xLive and still gets both. The exception is a Live model
-	// whose name has no version number: it is newer than 3.x and, as in
-	// adk-python's flows/llm_flows/basic.py, keeps the proactivity
-	// settings other than proactive audio.
+	// IsGemini3xLive and still gets both. The exception is Gemini 4 and
+	// later, which, as in adk-python's flows/llm_flows/basic.py, keeps the
+	// proactivity settings other than proactive audio.
 	switch {
 	case !googlellm.IsGemini3xLive(modelName):
 		cfg.EnableAffectiveDialog = liveRunConfig.EnableAffectiveDialog
 		cfg.Proactivity = liveRunConfig.Proactivity
-	case googlellm.IsUnnumberedGeminiLive(modelName) && liveRunConfig.Proactivity != nil:
+	case googlellm.IsGemini4OrNewerLive(modelName) && liveRunConfig.Proactivity != nil:
 		proactivity := *liveRunConfig.Proactivity
 		proactivity.ProactiveAudio = nil
 		if proactivity != (genai.ProactivityConfig{}) {

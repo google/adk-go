@@ -311,11 +311,20 @@ func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 			live:  &agent.LiveRunConfig{EnableAffectiveDialog: new(true)},
 			want:  map[string]any{},
 		},
-		// A Live model whose name has no version number drops only proactive
-		// audio, while Gemini 3.x Live drops the whole proactivity config.
+		// Gemini 4 Live, and a Live model whose name has no version number, drop
+		// only proactive audio, while Gemini 3.x Live drops the whole proactivity config.
 		{
 			name:  "unnumbered live keeps proactive video",
 			model: "gemini-flash-live-latest",
+			live: &agent.LiveRunConfig{
+				EnableAffectiveDialog: new(true),
+				Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true), ProactiveVideo: new(true)},
+			},
+			want: map[string]any{"proactivity": map[string]any{"proactiveVideo": true}},
+		},
+		{
+			name:  "gemini 4 live keeps proactive video",
+			model: "gemini-4-live",
 			live: &agent.LiveRunConfig{
 				EnableAffectiveDialog: new(true),
 				Proactivity:           &genai.ProactivityConfig{ProactiveAudio: new(true), ProactiveVideo: new(true)},

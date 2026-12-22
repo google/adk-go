@@ -98,12 +98,12 @@ func TestIsGeminiModel(t *testing.T) {
 // predate Gemini 3.
 func TestGeminiVersionChecks(t *testing.T) {
 	testCases := []struct {
-		model          string
-		gemini2Plus    bool // IsGemini2OrAbove
-		gemini25Lower  bool // IsGemini25OrLower
-		gemini3xLive   bool // IsGemini3xLive
-		liveTranslate  bool // isGeminiLiveTranslate
-		unnumberedLive bool // IsUnnumberedGeminiLive
+		model           string
+		gemini2Plus     bool // IsGemini2OrAbove
+		gemini25Lower   bool // IsGemini25OrLower
+		gemini3xLive    bool // IsGemini3xLive
+		liveTranslate   bool // isGeminiLiveTranslate
+		gemini4PlusLive bool // IsGemini4OrNewerLive
 	}{
 		// Numbered.
 		{"gemini-1.5-pro", false, true, false, false, false},
@@ -112,6 +112,12 @@ func TestGeminiVersionChecks(t *testing.T) {
 		{"gemini-3-pro-preview", true, false, false, false, false},
 		{"gemini-3.1-flash-live-preview", true, false, true, false, false},
 		{"gemini-3.5-live-translate-preview", true, false, false, true, false},
+		{"gemini-3-live", true, false, true, false, false},
+		{"gemini-4-live", true, false, true, false, true},
+		{"models/gemini-4.5-flash-live-preview", true, false, true, false, true},
+		{"gemini-10-live", true, false, true, false, true},
+		{"gemini-4-live-translate-preview", true, false, false, true, false},
+		{"gemini-4-pro", true, false, false, false, false},
 		// No version number.
 		{"gemini-flash-latest", true, false, false, false, false},
 		{"gemini-pro-latest", true, false, false, false, false},
@@ -161,8 +167,8 @@ func TestGeminiVersionChecks(t *testing.T) {
 		if got := isGeminiLiveTranslate(tc.model); got != tc.liveTranslate {
 			t.Errorf("isGeminiLiveTranslate(%q) = %v, want %v", tc.model, got, tc.liveTranslate)
 		}
-		if got := IsUnnumberedGeminiLive(tc.model); got != tc.unnumberedLive {
-			t.Errorf("IsUnnumberedGeminiLive(%q) = %v, want %v", tc.model, got, tc.unnumberedLive)
+		if got := IsGemini4OrNewerLive(tc.model); got != tc.gemini4PlusLive {
+			t.Errorf("IsGemini4OrNewerLive(%q) = %v, want %v", tc.model, got, tc.gemini4PlusLive)
 		}
 	}
 }
