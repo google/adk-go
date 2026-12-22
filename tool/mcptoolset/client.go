@@ -243,7 +243,6 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 
 		// The server did not advance, so this page repeats one already read.
 		if seenCursors[resp.NextCursor] {
-			log.Printf("MCP server repeated a tools/list cursor; stopping after %d tools", len(tools)) //nolint:forbidigo // pre-slog call site
 			break
 		}
 		tools = append(tools, resp.Tools...)
@@ -254,7 +253,6 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 		cursor = resp.NextCursor
 		seenCursors[cursor] = true
 		if len(seenCursors) == maxToolListPages {
-			log.Printf("MCP server sent more than %d tools/list pages; stopping after %d tools", maxToolListPages, len(tools)) //nolint:forbidigo // pre-slog call site
 			break
 		}
 	}
