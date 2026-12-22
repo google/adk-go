@@ -15,8 +15,6 @@
 package memory_test
 
 import (
-	"context"
-	"errors"
 	"sync"
 	"testing"
 
@@ -28,7 +26,7 @@ import (
 
 func deleteMemory(t *testing.T, svc memory.Service, appName, userID, memoryID string) {
 	t.Helper()
-	if err := memory.DeleteMemory(t.Context(), svc, &memory.DeleteRequest{
+	if err := svc.DeleteMemory(t.Context(), &memory.DeleteRequest{
 		AppName: appName, UserID: userID, MemoryID: memoryID,
 	}); err != nil {
 		t.Fatalf("DeleteMemory(%q) error = %v", memoryID, err)
@@ -84,52 +82,6 @@ func TestDeleteMemory_NoMatchIsNoop(t *testing.T) {
 	}
 }
 
-type acceptingDeleter struct{ eventlessService }
-
-func (acceptingDeleter) DeleteMemory(context.Context, *memory.DeleteRequest) error { return nil }
-
-func TestDeleteMemory_Errors(t *testing.T) {
-	err := memory.DeleteMemory(t.Context(), eventlessService{}, &memory.DeleteRequest{MemoryID: "e1"})
-	if !errors.Is(err, memory.ErrDeleteUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
-		t.Errorf("DeleteMemory() unsupported error = %v, want ErrDeleteUnsupported wrapping errors.ErrUnsupported", err)
-	}
-
-	for _, tt := range []struct {
-		name    string
-		call    func(ctx context.Context) error
-		wantErr string
-	}{
-		{
-			name: "nil service",
-			call: func(ctx context.Context) error {
-				return memory.DeleteMemory(ctx, nil, &memory.DeleteRequest{})
-			},
-			wantErr: "memory: service must not be nil",
-		},
-		{
-			name: "nil request to a Deleter that accepts it",
-			call: func(ctx context.Context) error {
-				return memory.DeleteMemory(ctx, acceptingDeleter{}, nil)
-			},
-			wantErr: "memory: DeleteRequest must not be nil",
-		},
-		{
-			name: "Deleter nil request",
-			call: func(ctx context.Context) error {
-				return memory.InMemoryService().(memory.Deleter).DeleteMemory(ctx, nil)
-			},
-			wantErr: "memory: DeleteRequest must not be nil",
-		},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.call(t.Context())
-			if err == nil || err.Error() != tt.wantErr {
-				t.Errorf("error = %v, want %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
 func TestDeleteMemory_ConcurrentWithSearchAndAdd(t *testing.T) {
 	svc := memory.InMemoryService()
 	addSession(t, svc, "s1", memoryTextEvent("e1", "alpha"))
@@ -138,7 +90,7 @@ func TestDeleteMemory_ConcurrentWithSearchAndAdd(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 20 {
 		wg.Go(func() {
-			if err := memory.DeleteMemory(ctx, svc, &memory.DeleteRequest{AppName: "app", UserID: "user", MemoryID: "e1"}); err != nil {
+			if err := svc.DeleteMemory(ctx, &memory.DeleteRequest{AppName: "app", UserID: "user", MemoryID: "e1"}); err != nil {
 				t.Errorf("DeleteMemory() error = %v", err)
 			}
 		})
@@ -148,7 +100,7 @@ func TestDeleteMemory_ConcurrentWithSearchAndAdd(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			if err := memory.AddEventsToMemory(ctx, svc, &memory.AddEventsRequest{
+			if err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
 				AppName: "app", UserID: "user", SessionID: "s2", Events: []*session.Event{memoryTextEvent("e1", "alpha")},
 			}); err != nil {
 				t.Errorf("AddEventsToMemory() error = %v", err)

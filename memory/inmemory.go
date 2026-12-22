@@ -40,10 +40,9 @@ const maxSearchResults = 10
 // Searches return at most ten entries, ranked by the number of distinct query
 // words they match. Ties follow session insertion order, then event order.
 //
-// The returned Service also implements [EventAdder]. AddEventsToMemory appends
-// to the bucket of req.SessionID and keeps the first stored event of each
-// non-empty event ID in that bucket; AddSessionToMemory replaces the bucket of
-// the session.
+// AddEventsToMemory appends to the bucket of req.SessionID and keeps the first
+// stored event of each non-empty event ID in that bucket; AddSessionToMemory
+// replaces the bucket of the session.
 //
 // Both add methods skip nil events and events whose content is nil or holds
 // no non-nil part; such an event does not reserve its ID. Thought parts are
@@ -66,23 +65,18 @@ const maxSearchResults = 10
 // Returned entries carry the stored event's ID, Author, Timestamp and
 // CustomMetadata. They share the event's parts and metadata with the service
 // and with the events that were added, so callers must not modify them.
-// AddSessionToMemory, AddEventsToMemory and SearchMemory return an error for a
-// nil session or request.
+// AddSessionToMemory, AddEventsToMemory, DeleteMemory and SearchMemory return an
+// error for a nil session or request.
 //
-// The returned Service also implements [Deleter]. DeleteMemory removes every
-// stored event of the user whose ID is the given memory ID, in every session
-// bucket, and remembers the ID so that adding the same session or events again
-// does not restore it.
+// DeleteMemory removes every stored event of the user whose ID is the given
+// memory ID, in every session bucket, and remembers the ID so that adding the
+// same session or events again does not restore it. AddMemory is not supported
+// and returns [ErrAddMemoryUnsupported].
 func InMemoryService() Service {
 	return &inMemoryService{
 		store: make(map[key]*userMemories),
 	}
 }
-
-var (
-	_ EventAdder = (*inMemoryService)(nil)
-	_ Deleter    = (*inMemoryService)(nil)
-)
 
 type key struct {
 	appName, userID string
@@ -208,6 +202,10 @@ func (s *inMemoryService) ensureUserBucket(k key, sk sessionKey) *userMemories {
 		v.sessions[sk] = nil
 	}
 	return v
+}
+
+func (s *inMemoryService) AddMemory(context.Context, *AddMemoryRequest) error {
+	return ErrAddMemoryUnsupported
 }
 
 func (s *inMemoryService) DeleteMemory(ctx context.Context, req *DeleteRequest) error {
