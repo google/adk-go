@@ -51,6 +51,7 @@
                   "role": "assistant"
                 }
               ],
+              "gen_ai.provider.name": "gcp.gemini",
               "gen_ai.request.model": "mock",
               "gen_ai.response.finish_reasons": [
                 "tool_call"
@@ -61,7 +62,11 @@
                   "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\".",
                   "type": "text"
                 }
-              ]
+              ],
+              "gen_ai.usage.cache_read.input_tokens": 40,
+              "gen_ai.usage.input_tokens": 100,
+              "gen_ai.usage.output_tokens": 25,
+              "gen_ai.usage.reasoning.output_tokens": 5
             },
             "status": "UNSET",
             "children": [],
@@ -99,6 +104,7 @@
                       "role": "assistant"
                     }
                   ],
+                  "gen_ai.provider.name": "gcp.gemini",
                   "gen_ai.request.model": "mock",
                   "gen_ai.response.finish_reasons": [
                     "tool_call"
@@ -109,7 +115,11 @@
                       "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\".",
                       "type": "text"
                     }
-                  ]
+                  ],
+                  "gen_ai.usage.cache_read.input_tokens": 40,
+                  "gen_ai.usage.input_tokens": 100,
+                  "gen_ai.usage.output_tokens": 25,
+                  "gen_ai.usage.reasoning.output_tokens": 5
                 }
               }
             ]
@@ -118,6 +128,7 @@
             "name": "execute_tool some_delegate_agent",
             "attributes": {
               "gcp.vertex.agent.event_id": "PRESENT",
+              "gen_ai.agent.name": "some_delegating_agent",
               "gen_ai.operation.name": "execute_tool",
               "gen_ai.tool.call.arguments": {
                 "request": "delegate this"
@@ -171,6 +182,7 @@
                           "role": "assistant"
                         }
                       ],
+                      "gen_ai.provider.name": "gcp.gemini",
                       "gen_ai.request.model": "mock",
                       "gen_ai.response.finish_reasons": [
                         "stop"
@@ -181,7 +193,11 @@
                           "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegate_agent\". The description about you is \"A delegate agent.\".",
                           "type": "text"
                         }
-                      ]
+                      ],
+                      "gen_ai.usage.cache_read.input_tokens": 30,
+                      "gen_ai.usage.input_tokens": 70,
+                      "gen_ai.usage.output_tokens": 13,
+                      "gen_ai.usage.reasoning.output_tokens": 3
                     },
                     "status": "UNSET",
                     "children": [],
@@ -216,6 +232,7 @@
                               "role": "assistant"
                             }
                           ],
+                          "gen_ai.provider.name": "gcp.gemini",
                           "gen_ai.request.model": "mock",
                           "gen_ai.response.finish_reasons": [
                             "stop"
@@ -226,7 +243,11 @@
                               "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegate_agent\". The description about you is \"A delegate agent.\".",
                               "type": "text"
                             }
-                          ]
+                          ],
+                          "gen_ai.usage.cache_read.input_tokens": 30,
+                          "gen_ai.usage.input_tokens": 70,
+                          "gen_ai.usage.output_tokens": 13,
+                          "gen_ai.usage.reasoning.output_tokens": 3
                         }
                       }
                     ]
@@ -290,6 +311,7 @@
                   "role": "assistant"
                 }
               ],
+              "gen_ai.provider.name": "gcp.gemini",
               "gen_ai.request.model": "mock",
               "gen_ai.response.finish_reasons": [
                 "stop"
@@ -300,7 +322,11 @@
                   "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\".",
                   "type": "text"
                 }
-              ]
+              ],
+              "gen_ai.usage.cache_read.input_tokens": 60,
+              "gen_ai.usage.input_tokens": 150,
+              "gen_ai.usage.output_tokens": 50,
+              "gen_ai.usage.reasoning.output_tokens": 15
             },
             "status": "UNSET",
             "children": [],
@@ -359,6 +385,7 @@
                       "role": "assistant"
                     }
                   ],
+                  "gen_ai.provider.name": "gcp.gemini",
                   "gen_ai.request.model": "mock",
                   "gen_ai.response.finish_reasons": [
                     "stop"
@@ -369,7 +396,11 @@
                       "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_delegating_agent\". The description about you is \"A delegating agent.\".",
                       "type": "text"
                     }
-                  ]
+                  ],
+                  "gen_ai.usage.cache_read.input_tokens": 60,
+                  "gen_ai.usage.input_tokens": 150,
+                  "gen_ai.usage.output_tokens": 50,
+                  "gen_ai.usage.reasoning.output_tokens": 15
                 }
               }
             ]
@@ -379,5 +410,174 @@
       }
     ],
     "logs": []
+  },
+  "metric_points": {
+    "gen_ai.client.inference.duration": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock"
+        },
+        "value": "PRESENT"
+      }
+    ],
+    "gen_ai.client.inference.operation.input_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock"
+        },
+        "value": 320
+      }
+    ],
+    "gen_ai.client.inference.operation.output_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock"
+        },
+        "value": 88
+      }
+    ],
+    "gen_ai.client.inference.time_to_first_chunk": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock"
+        },
+        "value": "PRESENT"
+      }
+    ],
+    "gen_ai.client.inference.usage.cache_read.input_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock",
+          "gen_ai.token.modality": "text"
+        },
+        "value": 130
+      }
+    ],
+    "gen_ai.client.inference.usage.input_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock",
+          "gen_ai.token.modality": "text"
+        },
+        "value": 320
+      }
+    ],
+    "gen_ai.client.inference.usage.output_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock",
+          "gen_ai.token.modality": "text"
+        },
+        "value": 65
+      },
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock",
+          "gen_ai.token.modality": "unknown"
+        },
+        "value": 23
+      }
+    ],
+    "gen_ai.client.inference.usage.reasoning.output_tokens": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "mock",
+          "gen_ai.response.model": "mock",
+          "gen_ai.token.modality": "unknown"
+        },
+        "value": 23
+      }
+    ],
+    "gen_ai.execute_tool.duration": [
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegating_agent",
+          "gen_ai.tool.name": "some_delegate_agent"
+        },
+        "value": "PRESENT"
+      }
+    ],
+    "gen_ai.invoke_agent.duration": [
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegate_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": "PRESENT"
+      },
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegating_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": "PRESENT"
+      }
+    ],
+    "gen_ai.invoke_agent.inference_calls": [
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegate_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": 1
+      },
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegating_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": 2
+      }
+    ],
+    "gen_ai.invoke_agent.tool_calls": [
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegate_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": 0
+      },
+      {
+        "attributes": {
+          "gen_ai.agent.name": "some_delegating_agent",
+          "gen_ai.operation.name": "invoke_agent"
+        },
+        "value": 1
+      }
+    ],
+    "gen_ai.invoke_workflow.duration": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "invoke_workflow",
+          "gen_ai.workflow.name": "some_delegating_agent"
+        },
+        "value": "PRESENT"
+      }
+    ]
   }
 }

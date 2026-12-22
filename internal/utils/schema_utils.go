@@ -164,3 +164,20 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 	}
 	return outputMap, nil
 }
+
+// ValidateOutputValue parses an output JSON value and validates its shape
+// against the schema, including schemas for arrays and primitive values.
+func ValidateOutputValue(output string, schema *genai.Schema) (any, error) {
+	var value any
+	if err := json.Unmarshal([]byte(output), &value); err != nil {
+		return nil, fmt.Errorf("failed to parse output JSON: %w", err)
+	}
+	ok, err := matchType(value, schema, false)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("output type mismatch: expected schema type %s, got %T", schema.Type, value)
+	}
+	return value, nil
+}

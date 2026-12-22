@@ -24,6 +24,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -180,15 +181,11 @@ func (p *loggingPlugin) onEvent(ctx agent.InvocationContext, event *session.Even
 	var funcCalls []string
 	var funcResponses []string
 
-	if event.Content != nil {
-		for _, part := range event.Content.Parts {
-			if part.FunctionCall != nil {
-				funcCalls = append(funcCalls, part.FunctionCall.Name)
-			}
-			if part.FunctionResponse != nil {
-				funcResponses = append(funcResponses, part.FunctionResponse.Name)
-			}
-		}
+	for fc := range event.FunctionCalls() {
+		funcCalls = append(funcCalls, fc.Name)
+	}
+	for fr := range event.FunctionResponses() {
+		funcResponses = append(funcResponses, fr.Name)
 	}
 
 	if len(funcCalls) > 0 {
@@ -244,7 +241,9 @@ func (p *loggingPlugin) beforeModel(ctx agent.Context, req *model.LLMRequest) (*
 		// Assuming SystemInstruction is a Content object with parts
 		sysInstruction := ""
 		for _, part := range req.Config.SystemInstruction.Parts {
-			sysInstruction += part.Text
+			if part != nil {
+				sysInstruction += part.Text
+			}
 		}
 		if cut, ok := truncate(sysInstruction, 200); ok {
 			sysInstruction = cut + "..."
@@ -287,8 +286,11 @@ func (p *loggingPlugin) afterModel(ctx agent.Context, resp *model.LLMResponse, e
 		}
 
 		if resp.UsageMetadata != nil {
-			p.log(fmt.Sprintf("   Token Usage - Input: %d, Output: %d",
-				resp.UsageMetadata.PromptTokenCount, resp.UsageMetadata.CandidatesTokenCount))
+			// The same totals the client inference metrics report: input includes
+			// the tool-use prompt tokens and output includes the reasoning tokens,
+			// so a debug log reconciles with the trace (#3041).
+			usage := tokenusage.FromResponses([]*model.LLMResponse{resp})
+			p.log(fmt.Sprintf("   Token Usage - Input: %d, Output: %d", usage.Input, usage.Output))
 		}
 	}
 

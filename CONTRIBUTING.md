@@ -14,6 +14,7 @@ We'd love to accept your patches and contributions to this project.
 -   [Contribution workflow](#contribution-workflow)
     -   [Finding Issues to Work On](#finding-issues-to-work-on)
     -   [Requirement for PRs](#requirement-for-prs)
+    -   [Pull request description](#pull-request-description)
     -   [Checks to run before you open a PR](#checks-to-run-before-you-open-a-pr)
     -   [Large or Complex Changes](#large-or-complex-changes)
     -   [Testing Requirements](#testing-requirements)
@@ -94,12 +95,21 @@ file's import block out of sync between the two branches.
 
 A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
-parsed out of a title — or while a backport pull request for it is open. Close
-that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A
-`backport/v1/pr-<n>` branch with no open pull request — its pull request was
-closed, a run died before opening one, or someone finishing a conflict by hand
-has not opened it yet — is skipped with a warning rather than failing the run.
+parsed out of a title — or while a backport pull request for it is open.
+
+-   **Decline a backport:** Close the backport PR without merging and leave its
+    branch in place. The next `--pr` run removes `v1-needed` from the original
+    PR, deletes the branch if its tip still matches the closed PR, and comments
+    on the original. If branch deletion fails, check the remaining branch
+    before deleting it. Re-add `v1-needed` once the branch is gone if the
+    backport is needed again.
+-   **Regenerate a backport:** Delete its `backport/v1/pr-<n>` branch without
+    removing `v1-needed`. GitHub closes the backport PR when its branch is
+    deleted, and the next `--pr` run replays the original PR.
+
+A leftover branch whose tip does not match a closed, unmerged backport PR is
+still skipped with a warning rather than failing the run. This can happen when
+a run died before opening a PR or someone is finishing a conflict by hand.
 Open its pull request if the branch holds a finished backport, delete the
 branch to have the PR replayed, or drop `v1-needed` from the original if it
 does not need a backport after all.
@@ -250,8 +260,8 @@ information on using pull requests.
 -   All PRs, other than small documentation or typo fixes, must have an Issue
     associated. If a relevant issue doesn't exist, please create one first, then
     reference it from the PR description with `Closes: #<number>` or
-    `Related: #<number>`. Describe the problem and the solution in the PR
-    description as well, following the structure of our issue templates. For
+    `Related: #<number>`. Fill in the pull request template as described under
+    [Pull request description](#pull-request-description). For
     the release notes to link the issue a PR fixes, the merged commit message
     must also end with a line such as `Fixes #<number>`. On a single-commit PR,
     end your commit message with it. On a PR with several commits, the
@@ -279,6 +289,50 @@ information on using pull requests.
 -   Please include a `testing plan` section in your PR to talk about how you
     will test. This will save time for PR review. See `Testing Requirements`
     section for more details.
+
+### Pull request description
+
+Write the pull request description for a reviewer who knows ADK but has not
+seen this part of the code. Put plain words first, and introduce Go type,
+function, and file names in Solution, Behavior change, Testing Plan, and
+Additional context, where a reviewer looks for them.
+
+-   **Usage example:** While Problem explains the general gap, Usage example
+    tells one concrete user scenario as a short story in plain words (no code):
+    who is building what, what they do, what happens today, and what changes
+    with this PR.
+-   **Is it core?:** Answer yes when the change reaches every user of a main
+    ADK flow — such as agent execution, the runner loop, sessions, or the
+    default Gemini model backend — without opting in. Answer no when it only
+    touches an optional package, tool, plugin, or opt-in setting.
+-   **Breaks code at compile time?:** Answer yes if Go code that builds on the
+    current release could stop building after this change (for example, changing
+    a signature, removing an exported symbol, or adding a method on an embedded
+    type that can trigger an ambiguous selector). State what stops building and
+    why.
+-   **Changes behavior at runtime?:** Answer yes if existing code still builds
+    but can produce different results, errors, or side effects, and point to
+    Behavior change. Bug fixes that alter an observable result count as yes.
+-   **Depends on what?:** Name any other ADK components, features, or unmerged
+    pull requests this change relies on so reviewers can see what must already
+    be in place and what it touches. Write "Nothing" if it stands on its own.
+-   **Prompt:** If you used a coding agent, paste the initial prompt you wrote
+    for it inside a fenced `text` code block (using a fence longer than any
+    backtick fence inside the prompt, and with any secrets or private data
+    removed) so reviewers can see the original intent without triggering
+    GitHub mentions or auto-links. Delete this section if you did not use a
+    coding agent or do not have the prompt.
+-   **Behavior change:** For each change, state what an existing user sees
+    today, what they see after upgrading, and the test that shows it. Write
+    "Nothing" with one sentence on why if existing users see no difference.
+-   **With your source change reverted and your tests kept, which test fails?:**
+    Name the test and what it reports. For a new feature, a test that fails to
+    compile without the new API is valid. For a behavior-preserving refactor,
+    state that existing tests stay green.
+-   **Other places with the same problem:** Under Additional context, list
+    other places in the codebase that share the same bug or pattern and say
+    whether this PR fixes them. Write "None" and state what you searched for
+    when no other instances exist, or "N/A" for standalone new features.
 
 ### Checks to run before you open a PR
 
@@ -396,6 +450,24 @@ otherwise read the relevant `SKILL.md` before starting that kind of work.
 -   **`adk-sample-creator`** — authoring or reworking a runnable example under
     `examples/`: directory layout, `main.go` anatomy, the README template with
     its diagram and transcript, and the checks to run before opening the PR.
+
+One skill is for applications built on ADK Go rather than for this repo:
+
+-   **`adk-go-agent-builder`** — writing code that imports
+    `google.golang.org/adk/v2`: which callback or plugin hook to use, what each
+    one's return value does, what gets stored in the session, and the traps that
+    compile and pass tests but misbehave at runtime. It ships in the module, but
+    no agent loads skills from the module cache, so a project that depends on
+    ADK Go has to copy it into its own skills directory:
+
+    ```bash
+    mkdir -p .agents/skills
+    cp -r "$(go list -m -f '{{.Dir}}' google.golang.org/adk/v2)/.agents/skills/adk-go-agent-builder" .agents/skills/
+    chmod -R u+w .agents/skills/adk-go-agent-builder
+    ```
+
+    The module cache is read-only, and `cp` keeps those permissions, so the
+    `chmod` is what lets a later copy replace this one after an upgrade.
 
 `AGENTS.md` carries the rest of the project context an agent needs.
 

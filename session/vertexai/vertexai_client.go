@@ -403,16 +403,47 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// and keeps transcriptions in raw_event only, so this does the same.
 		event.InputTranscription != nil ||
 		event.OutputTranscription != nil ||
+		// No SessionEvent column holds the live session id.
+		event.LiveSessionID != "" ||
 		// A context-compaction summary lives entirely on Actions.Compaction:
 		// its Content is nil and it has no state or artifact delta, so without
 		// raw_event nothing about it reaches the backend. On reload the session
 		// would hold neither the summary nor any record that compaction ran,
 		// and the same range would be summarized again on every trigger.
 		event.Actions.Compaction != nil ||
+		// createAiplatformpbEventActions only maps StateDelta, ArtifactDelta,
+		// and RequestedAuthConfigs; the remaining EventActions fields have no
+		// structured column mapping here and would be lost on reload.
+		event.Actions.TransferToAgent != "" ||
+		event.Actions.Escalate ||
+		event.Actions.SkipSummarization ||
+		len(event.Actions.RequestedToolConfirmations) > 0 ||
 		// Context cache state has no column either. Without it the next
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.
-		event.CacheMetadata != nil
+		event.CacheMetadata != nil ||
+		// PartMetadata on a content part has no column either:
+		// aiplatformpb.Part carries only the part data, the thought flag and
+		// the thought signature. anthropicmodel records the original block
+		// type there for a thinking block with empty text, so without
+		// raw_event the part reloads without it and replays as a
+		// redacted_thinking block instead of a thinking block.
+		contentHasPartMetadata(event.Content)
+}
+
+// contentHasPartMetadata reports whether any part of the content carries
+// PartMetadata, which the structured SessionEvent content columns cannot
+// represent.
+func contentHasPartMetadata(content *genai.Content) bool {
+	if content == nil {
+		return false
+	}
+	for _, part := range content.Parts {
+		if part != nil && len(part.PartMetadata) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // eventToRawEvent serializes a session.Event into a structpb.Struct for
@@ -478,7 +509,7 @@ func (c *vertexAiClient) listSessionEvents(ctx context.Context, appName, session
 		Parent: sessionNameByID(sessionID, c, reasoningEngine),
 	}
 	if !after.IsZero() {
-		eventsRpcReq.Filter = fmt.Sprintf("timestamp>=%q", after.Format("2006-01-02T15:04:05-07:00"))
+		eventsRpcReq.Filter = fmt.Sprintf("timestamp>=%q", after.Format("2006-01-02T15:04:05.999999999-07:00"))
 	}
 	it := c.rpcClient.ListEvents(ctx, eventsRpcReq)
 	for {

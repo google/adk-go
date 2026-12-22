@@ -16,6 +16,7 @@ package mcptoolset_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1522,12 +1523,12 @@ func TestAuthRedirectPolicy(t *testing.T) {
 			wantErr:  "refusing redirect",
 		},
 		{
-			// Without Auth nothing is installed: net/http follows the hop
-			// and strips nothing, because nothing set Authorization.
-			name:          "cross host without Auth",
-			crossHost:     true,
-			noAuth:        true,
-			wantTargetHit: true,
+			// Without Auth the toolset installs no policy, and go-sdk's own
+			// refuses a hop out of the request's origin.
+			name:      "cross host without Auth",
+			crossHost: true,
+			noAuth:    true,
+			wantErr:   "redirect not followed",
 		},
 	}
 	for _, tc := range tests {
@@ -1721,14 +1722,103 @@ func TestAuthRedirectStandaloneStream(t *testing.T) {
 	}
 }
 
+// TestRedirectWithoutAuth covers go-sdk's own redirect policy, which applies
+// when there is no Auth and the HTTP client sets no CheckRedirect. A hop out
+// of the request's origin is refused on every request the SDK sends, and the
+// error must not carry the Location's query string, including where the SDK
+// formats the refusal into the text of another error.
+func TestRedirectWithoutAuth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// redirect reports whether the endpoint redirects r.
+		redirect  func(r *http.Request) bool
+		transport func(endpoint string) mcp.Transport
+	}{
+		{
+			name:     "streamable requests",
+			redirect: func(*http.Request) bool { return true },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.StreamableClientTransport{Endpoint: endpoint}
+			},
+		},
+		{
+			// The SDK retries the standalone stream's GET, then fails the
+			// session with the refusal formatted into its error's text.
+			name:     "streamable standalone stream",
+			redirect: func(r *http.Request) bool { return r.Method == http.MethodGet },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.StreamableClientTransport{Endpoint: endpoint, MaxRetries: 1}
+			},
+		},
+		{
+			name:     "SSE",
+			redirect: func(*http.Request) bool { return true },
+			transport: func(endpoint string) mcp.Transport {
+				return &mcp.SSEClientTransport{Endpoint: endpoint}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var otherHits atomic.Int32
+			other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				otherHits.Add(1)
+			}))
+			defer other.Close()
+			mcpServer := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+			mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil)
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.redirect(r) {
+					// Shaped like an SSO bounce: the error must not echo it.
+					http.Redirect(w, r, other.URL+"/cb?code=SECRET-CODE&state=xyz", http.StatusTemporaryRedirect)
+					return
+				}
+				mcpHandler.ServeHTTP(w, r)
+			}))
+			defer endpoint.Close()
+
+			// httptest listens on 127.0.0.1; naming the endpoint localhost
+			// makes the hop to other leave the origin.
+			ts, err := mcptoolset.New(mcptoolset.Config{
+				Transport: tc.transport(strings.Replace(endpoint.URL, "127.0.0.1", "localhost", 1) + "/mcp"),
+			})
+			if err != nil {
+				t.Fatalf("mcptoolset.New() error = %v", err)
+			}
+			defer func() { _ = ts.(io.Closer).Close() }()
+			_, err = ts.Tools(icontext.NewReadonlyContext(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})))
+			if err == nil || !strings.Contains(err.Error(), "redirect not followed") {
+				t.Errorf("Tools() error = %v, want it to contain %q", err, "redirect not followed")
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
+				t.Errorf("Tools() error = %v, want it not to carry the Location's query string", err)
+			}
+			if n := otherHits.Load(); n != 0 {
+				t.Errorf("redirect target received %d requests, want none", n)
+			}
+		})
+	}
+}
+
 // TestAuthRedirectLocationStaysOut covers the exits from the toolset other
 // than a first call's error: Close, which sends a DELETE through the same
 // client, the log line a reconnect writes when the old session's Close
 // fails, a call on a session that is already up, and the error of a
 // reconnect that is itself redirected. A refused redirect on any of them
-// must not carry the server's Location.
+// must not carry the server's Location. Without Auth the refusal is go-sdk's
+// own.
 func TestAuthRedirectLocationStaysOut(t *testing.T) {
-	const token = "user-tok"
+	t.Run("Auth", func(t *testing.T) {
+		testRedirectLocationStaysOut(t, auth.StaticToken("user-tok"), "refusing redirect")
+	})
+	t.Run("no Auth", func(t *testing.T) {
+		testRedirectLocationStaysOut(t, nil, "redirect not followed")
+	})
+}
+
+// testRedirectLocationStaysOut runs TestAuthRedirectLocationStaysOut with
+// provider as Config.Auth, expecting refusal in the errors.
+func testRedirectLocationStaysOut(t *testing.T, provider auth.CredentialProvider, refusal string) {
 	var mu sync.Mutex
 	var otherHits int
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1779,7 +1869,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 	defer endpoint.Close()
 
 	t.Run("Close", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1787,7 +1877,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 			t.Fatalf("Tools() error = %v", err)
 		}
 		err = ts.(io.Closer).Close()
-		if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Errorf("Close() error = %v, want the refusal", err)
 		}
 		if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
@@ -1800,7 +1890,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		prev := log.Writer()
 		log.SetOutput(&logged)
 		defer log.SetOutput(prev)
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1820,7 +1910,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		}
 	})
 	t.Run("call on an established session", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1832,7 +1922,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		redirectPosts.Store(true)
 		defer redirectPosts.Store(false)
 		_, err = ts.Tools(icontext.NewReadonlyContext(inv))
-		if err == nil || !strings.Contains(err.Error(), "refusing redirect") {
+		if err == nil || !strings.Contains(err.Error(), refusal) {
 			t.Errorf("Tools() error = %v, want the refusal", err)
 		}
 		if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
@@ -1841,7 +1931,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 	})
 
 	t.Run("reconnect redirected to another host", func(t *testing.T) {
-		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: auth.StaticToken(token)})
+		ts, err := mcptoolset.New(mcptoolset.Config{Endpoint: endpoint.URL + "/mcp", Auth: provider})
 		if err != nil {
 			t.Fatalf("mcptoolset.New() error = %v", err)
 		}
@@ -1857,7 +1947,7 @@ func TestAuthRedirectLocationStaysOut(t *testing.T) {
 		}()
 		dropPosts.Store(true)
 		_, err = ts.Tools(icontext.NewReadonlyContext(inv))
-		for _, want := range []string{"reconnection also failed", "refusing redirect"} {
+		for _, want := range []string{"reconnection also failed", refusal} {
 			if err == nil || !strings.Contains(err.Error(), want) {
 				t.Errorf("Tools() error = %v, want it to contain %q", err, want)
 			}
@@ -2011,5 +2101,96 @@ func TestAuthRedirectCap(t *testing.T) {
 				t.Errorf("longest chain reached hop %d, want %d", got, tc.wantMaxHop)
 			}
 		})
+	}
+}
+
+func TestElicitationHandler(t *testing.T) {
+	const (
+		loginURL      = "https://idp.example.com/login"
+		elicitationID = "elicitation-1"
+	)
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name:        "gateway_tool",
+		Description: "elicits a login before responding",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// Protocol version 2026-07-28 forbids server-initiated
+		// elicitation/create while serving a request (SEP-2322); the server
+		// returns InputRequests and the client retries with InputResponses.
+		res, ok := req.Params.InputResponses["login"].(*mcp.ElicitResult)
+		if !ok {
+			return &mcp.CallToolResult{
+				InputRequests: mcp.InputRequestMap{
+					"login": &mcp.ElicitParams{
+						Mode:          "url",
+						Message:       "please log in",
+						URL:           loginURL,
+						ElicitationID: elicitationID,
+					},
+				},
+			}, nil
+		}
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "elicitation " + res.Action + "ed"}},
+		}, nil
+	})
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	if _, err := server.Connect(t.Context(), serverTransport, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotURL, gotMode string
+	ts, err := mcptoolset.New(mcptoolset.Config{
+		Transport: clientTransport,
+		ElicitationHandler: func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			gotURL, gotMode = req.Params.URL, req.Params.Mode
+			return &mcp.ElicitResult{Action: "accept"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Failed to create MCP tool set: %v", err)
+	}
+	t.Cleanup(func() { _ = ts.(io.Closer).Close() })
+
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	tools, err := ts.Tools(icontext.NewReadonlyContext(invCtx))
+	if err != nil {
+		t.Fatalf("Tools call failed: %v", err)
+	}
+	toolCtx := agent.NewToolContext(invCtx, "", nil, nil)
+
+	fnTool := tools[0].(toolinternal.FunctionTool)
+	result, err := fnTool.Run(toolCtx, map[string]any{})
+	if err != nil {
+		t.Fatalf("Tool call failed: %v", err)
+	}
+
+	if gotURL != loginURL {
+		t.Errorf("Elicitation handler got URL %q, want %q", gotURL, loginURL)
+	}
+	if gotMode != "url" {
+		t.Errorf("Elicitation handler got mode %q, want %q", gotMode, "url")
+	}
+	want := map[string]any{"output": "elicitation accepted"}
+	if diff := cmp.Diff(want, result); diff != "" {
+		t.Errorf("Tool result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestNewRejectsElicitationHandlerWithCustomClient(t *testing.T) {
+	clientTransport, _ := mcp.NewInMemoryTransports()
+
+	_, err := mcptoolset.New(mcptoolset.Config{
+		Client:    mcp.NewClient(&mcp.Implementation{Name: "custom", Version: "v1.0.0"}, nil),
+		Transport: clientTransport,
+		ElicitationHandler: func(ctx context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+			return &mcp.ElicitResult{Action: "decline"}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected error when combining ElicitationHandler with a custom Client, got nil")
 	}
 }
