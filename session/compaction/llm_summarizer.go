@@ -396,12 +396,20 @@ func (s *LLMSummarizer) truncateTo(text string, cap int) string {
 	if len(text) <= cap {
 		return text
 	}
-	if utf8.RuneCountInString(text) <= cap {
+	runeCount := utf8.RuneCountInString(text)
+	if runeCount <= cap {
 		return text
 	}
 	runes := []rune(text)
-	return fmt.Sprintf("%s... [truncated %d chars]",
-		string(runes[:cap]), len(runes)-cap)
+	suffix := fmt.Sprintf("... [truncated %d chars]", len(runes)-cap)
+	// When shrinking below s.maxToolContentChars (or when truncation is
+	// disabled), avoid cutting a part that already satisfies the configured
+	// cap if the truncation suffix would make it at least as long.
+	if (s.maxToolContentChars < 0 || (cap < s.maxToolContentChars && runeCount <= s.maxToolContentChars)) &&
+		cap+len(suffix) >= runeCount {
+		return text
+	}
+	return string(runes[:cap]) + suffix
 }
 
 // stringify renders tool arguments and responses for the transcript.

@@ -1101,6 +1101,34 @@ func TestShrinkPassFitsToolResponsesWithEscapedNewlines(t *testing.T) {
 	}
 }
 
+func TestShrinkPassDoesNotExpandShortParts(t *testing.T) {
+	t.Parallel()
+
+	const budget = 600
+	var events []*session.Event
+	for i := range 30 {
+		events = append(events, newEvent(fmt.Sprintf("short-%d", i), "inv1", i+1, "user",
+			&genai.Part{Text: "ok"}))
+	}
+	for i := range 2 {
+		events = append(events, newEvent(fmt.Sprintf("big-%d", i), "inv1", 31+i, "user",
+			&genai.Part{Text: strings.Repeat("x", 1000)}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:              m,
+		PromptTemplate:     ConversationHistoryPlaceholder,
+		MaxTranscriptChars: budget,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > budget {
+		t.Errorf("rendered transcript has %d runes, want <= %d", got, budget)
+	}
+	if strings.Contains(prompt, "user: ... [truncated 2 chars]") {
+		t.Errorf("shrink pass expanded short \"ok\" turn:\n%s", prompt)
+	}
+}
+
 func TestDefaultPromptRequiresFactsBeCarriedForwardVerbatim(t *testing.T) {
 	t.Parallel()
 
