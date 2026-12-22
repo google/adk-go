@@ -874,7 +874,7 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 
 // validateStoredResponse distinguishes a result field from a FunctionResponse wrapper.
 func validateStoredResponse(data map[string]any, schema *jsonschema.Schema) (any, error) {
-	unwrapped := unwrapResponse(data)
+	unwrapped := unwrapResponse(data, !expectsText(schema))
 	result, ok := data["result"]
 	if schema == nil || len(data) != 1 || !ok || !declaresResponseField(schema, "result") {
 		return validateResumeResponse(unwrapped, schema)
@@ -922,13 +922,40 @@ func declaresResponseField(schema *jsonschema.Schema, key string) bool {
 	return def != nil && def.Properties[key] != nil
 }
 
+// expectsText reports whether schema accepts only strings, or strings and
+// null. Decoding a text answer for it would turn "94103" into a number that
+// the schema rejects. Mirrors adk-python _schema_expects_text.
+func expectsText(schema *jsonschema.Schema) bool {
+	if schema == nil {
+		return false
+	}
+	types := schema.Types
+	if schema.Type != "" {
+		types = []string{schema.Type}
+	}
+	if len(types) == 0 {
+		options := schema.AnyOf
+		if len(options) == 0 {
+			options = schema.OneOf
+		}
+		for _, option := range options {
+			if option == nil || option.Type == "" {
+				return false
+			}
+			types = append(types, option.Type)
+		}
+	}
+	return slices.Contains(types, "string") &&
+		!slices.ContainsFunc(types, func(t string) bool { return t != "string" && t != "null" })
+}
+
 // unwrapResponse extracts the original value from a FunctionResponse
 // payload. A sole single-key wrapper — {"result": v} (adk-python),
 // {"response": v} or {"payload": v} (adk-go) — is unwrapped, with
-// string values JSON-parsed when possible; anything else passes
-// through. Mirrors adk-python _unwrap_response, extended with the
+// string values JSON-parsed when possible if parseJSON is set; anything
+// else passes through. Mirrors adk-python _unwrap_response, extended with the
 // adk-go keys for cross-runtime sessions.
-func unwrapResponse(data map[string]any) any {
+func unwrapResponse(data map[string]any, parseJSON bool) any {
 	if len(data) != 1 {
 		return data
 	}
@@ -937,7 +964,7 @@ func unwrapResponse(data map[string]any) any {
 		if !ok {
 			continue
 		}
-		if s, isStr := v.(string); isStr {
+		if s, isStr := v.(string); isStr && parseJSON {
 			var parsed any
 			if err := json.Unmarshal([]byte(s), &parsed); err == nil {
 				return parsed
