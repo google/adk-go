@@ -30,71 +30,71 @@ import (
 	"google.golang.org/adk/v2/internal/toolinternal"
 )
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
+type toolStream struct {
+	toolName string
+	cancel   context.CancelFunc
 }
 
 // toolStreams tracks and runs active streaming tool invocations for a live run.
 type toolStreams struct {
-	sendFn      func(agent.LiveRequest) error
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
+	sendFn  func(agent.LiveRequest) error
+	mu      sync.Mutex
+	streams map[*toolStream]struct{}
 }
 
 func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
 	return &toolStreams{sendFn: send}
 }
 
-func (ts *toolStreams) register(toolName, callID string, cancel context.CancelFunc) {
+func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
+	stream := &toolStream{toolName: toolName, cancel: cancel}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.activeTools == nil {
-		ts.activeTools = make(map[string][]activeTask)
+	if ts.streams == nil {
+		ts.streams = make(map[*toolStream]struct{})
 	}
-	ts.activeTools[toolName] = append(ts.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
+	ts.streams[stream] = struct{}{}
+	return stream
 }
 
-func (ts *toolStreams) unregister(toolName, callID string) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	tasks, exists := ts.activeTools[toolName]
-	if !exists {
+func (ts *toolStreams) finish(stream *toolStream) {
+	if stream == nil {
 		return
 	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			ts.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(ts.activeTools[toolName]) == 0 {
-		delete(ts.activeTools, toolName)
+	ts.mu.Lock()
+	delete(ts.streams, stream)
+	ts.mu.Unlock()
+	if stream.cancel != nil {
+		stream.cancel()
 	}
 }
 
 func (ts *toolStreams) cancelAllFor(toolName string) bool {
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	tasks, exists := ts.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
+	var toCancel []*toolStream
+	for stream := range ts.streams {
+		if stream.toolName == toolName {
+			toCancel = append(toCancel, stream)
+			delete(ts.streams, stream)
+		}
+	}
+	ts.mu.Unlock()
+	if len(toCancel) == 0 {
 		return false
 	}
-	for _, task := range tasks {
-		task.cancel()
+	for _, stream := range toCancel {
+		if stream.cancel != nil {
+			stream.cancel()
+		}
 	}
-	delete(ts.activeTools, toolName)
 	return true
 }
 
-func (ts *toolStreams) run(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, cancel context.CancelFunc) {
-	defer func() {
-		ts.unregister(streamTool.Name(), callID)
-		cancel()
-	}()
+func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	defer ts.finish(stream)
+	if toolCtx.Err() != nil {
+		return
+	}
 	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
 		select {
 		case <-toolCtx.Done():
