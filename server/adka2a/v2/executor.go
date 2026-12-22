@@ -243,6 +243,11 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
 			return
 		}
+		// A custom A2APartConverter's output is limited too, as in adk-python.
+		if content.Parts, err = toUserParts(content.Parts); err != nil {
+			yield(nil, err)
+			return
+		}
 
 		executorPlugin, err := newExecutorPlugin()
 		if err != nil {
