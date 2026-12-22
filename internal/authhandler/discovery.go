@@ -37,6 +37,7 @@ const DiscoveryTimeout = 5 * time.Second
 
 const (
 	maxDiscoveryBodyBytes = 1 << 20
+	maxDrainBytes         = 4 << 10
 	googleAPIsSuffix      = ".googleapis.com"
 	mtlsGoogleAPIsSuffix  = ".mtls.googleapis.com"
 )
@@ -169,6 +170,10 @@ func fetchMetadataEndpoint(ctx context.Context, client *http.Client, endpoint, e
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		// Read the rejected body, up to a cap, so the next well-known URL can
+		// reuse this connection rather than dialing, and for an mTLS host
+		// handshaking, again.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 		return nil, nil
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDiscoveryBodyBytes+1))

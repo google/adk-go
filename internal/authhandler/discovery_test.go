@@ -64,7 +64,6 @@ func stubClientCertSource(t *testing.T, src func() (func(*tls.CertificateRequest
 			tr.Proxy = nil
 			tr.DialContext = viaTr.DialContext
 			tr.TLSClientConfig.RootCAs = viaTr.TLSClientConfig.RootCAs
-			tr.MaxConnsPerHost = viaTr.MaxConnsPerHost
 			t.Cleanup(tr.CloseIdleConnections)
 		}
 	}
@@ -671,10 +670,6 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"issuer":"https://auth.mtls.googleapis.com","authorization_endpoint":"https://accounts.mtls.googleapis.com/auth","token_endpoint":"https://oauth2.mtls.googleapis.com/token"}`)
 		}))
-		// Counting handshakes needs both discovery requests on one connection.
-		// Without a per-host limit, the second request can dial again while the
-		// first connection is still on its way back to the idle pool.
-		client.Transport.(*http.Transport).MaxConnsPerHost = 1
 		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
 			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				probeCalls.Add(1)
@@ -1526,5 +1521,47 @@ func TestDiscoverAuthServerMetadata_AcceptsBodyOfExactly1MiB(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDiscoverAuthServerMetadata_NextWellKnownURLReusesTheConnection(t *testing.T) {
+	var newConns atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/oauth-authorization-server" {
+			w.WriteHeader(http.StatusNotFound)
+			w.(http.Flusher).Flush()
+			// The body arrives after the transport stops waiting to drain a body
+			// closed unread, so only a caller that reads it keeps the connection.
+			time.Sleep(200 * time.Millisecond)
+			_, _ = io.WriteString(w, "not found")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"authorization_endpoint":"https://idp.example/auth","token_endpoint":"https://idp.example/token"}`, srv.URL)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	ctx := context.WithValue(t.Context(), oauth2.HTTPClient, srv.Client())
+
+	got, err := DiscoverAuthServerMetadata(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("DiscoverAuthServerMetadata() error = %v", err)
+	}
+	want := &AuthServerMetadata{
+		Issuer:                srv.URL,
+		AuthorizationEndpoint: "https://idp.example/auth",
+		TokenEndpoint:         "https://idp.example/token",
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("metadata mismatch (-want +got):\n%s", diff)
+	}
+	if n := newConns.Load(); n != 1 {
+		t.Errorf("server connections = %d, want 1", n)
 	}
 }
