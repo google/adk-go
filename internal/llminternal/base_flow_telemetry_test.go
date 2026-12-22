@@ -754,7 +754,7 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 				flow = &Flow{}
 			}
 			if tc.live {
-				_, err = flow.handleLiveFunctionCalls(invCtx, tc.tools, resp, newTestLiveSession(t, nil))
+				_, err = flow.handleLiveFunctionCalls(invCtx, tc.tools, resp, newToolStreams(nil))
 			} else {
 				_, err = flow.handleFunctionCalls(invCtx, tc.tools, resp, nil)
 			}

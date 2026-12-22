@@ -59,6 +59,12 @@ func TestConnectionURI(t *testing.T) {
 			Interfaces: []Interface{{URL: "https://custom.example", ProtocolBinding: bindingGRPC}},
 		},
 	}
+	// adk-python test_get_connection_uri_filtering (:541): a protocol of
+	// another type, with no binding, listed before the A2A one.
+	customFirst := []Protocol{
+		{Type: "CUSTOM", Interfaces: []Interface{{URL: "https://custom.example"}}},
+		{Type: "A2A_AGENT", Interfaces: []Interface{{URL: "https://my-agent.example", ProtocolBinding: bindingHTTPJSON}}},
+	}
 
 	tests := []struct {
 		name         string
@@ -136,6 +142,29 @@ func TestConnectionURI(t *testing.T) {
 			protocols: agentProtocols,
 			transport: a2a.TransportProtocol("UNKNOWN"),
 			wantOK:    false,
+		},
+		{
+			name:         "type filter skips a preceding protocol of another type",
+			protocols:    customFirst,
+			protocolType: "A2A_AGENT",
+			wantURL:      "https://my-agent.example",
+			wantBinding:  a2a.TransportProtocolHTTPJSON,
+			wantOK:       true,
+		},
+		{
+			name:        "transport filter skips a preceding protocol without that binding",
+			protocols:   customFirst,
+			transport:   a2a.TransportProtocolHTTPJSON,
+			wantURL:     "https://my-agent.example",
+			wantBinding: a2a.TransportProtocolHTTPJSON,
+			wantOK:      true,
+		},
+		{
+			name:         "type and transport filter with no match",
+			protocols:    customFirst,
+			protocolType: "A2A_AGENT",
+			transport:    a2a.TransportProtocolJSONRPC,
+			wantOK:       false,
 		},
 		{
 			name:      "empty returns not ok",

@@ -3060,6 +3060,16 @@ func TestGenerateContentConfigValidation(t *testing.T) {
 			wantField: "CachedContent",
 		},
 		{
+			name:      "cache_control",
+			cfg:       &genai.GenerateContentConfig{CacheControl: &genai.RequestCacheControl{Mode: genai.RequestCacheControlModeOff}},
+			wantField: "CacheControl",
+		},
+		{
+			name:      "cache_control_without_mode",
+			cfg:       &genai.GenerateContentConfig{CacheControl: &genai.RequestCacheControl{}},
+			wantField: "CacheControl",
+		},
+		{
 			name:      "labels",
 			cfg:       &genai.GenerateContentConfig{Labels: map[string]string{"env": "prod"}},
 			wantField: "Labels",
@@ -3614,6 +3624,11 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 		// Verify wrapped non-object root schema hoists $defs and definitions to the
 		// wrapper root and rewrites root-relative $ref pointers (# and #/...) while
 		// preserving #/$defs/... and #/definitions/... pointers.
+		defaultValue := map[string]any{
+			"type":    "object",
+			"$ref":    "#/items",
+			"channel": map[string]any{"type": "HTTP"},
+		}
 		defsReq := &model.LLMRequest{
 			Contents: genai.Text("List cities"),
 			Config: &genai.GenerateContentConfig{
@@ -3621,6 +3636,7 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 				ResponseJsonSchema: map[string]any{
 					"type": "array",
 					"items": map[string]any{
+						"default": defaultValue,
 						"anyOf": []any{
 							map[string]any{"type": "string"},
 							map[string]any{"$ref": "#/$defs/CityAlias"},
@@ -3661,6 +3677,9 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 			t.Errorf("expected definitions removed from properties.result, got %+v", resultSchema)
 		}
 		itemsMap, _ := resultSchema["items"].(map[string]any)
+		if !cmp.Equal(itemsMap["default"], defaultValue) {
+			t.Error("wrapping the output schema changed the literal default")
+		}
 		anyOfSlice, _ := itemsMap["anyOf"].([]any)
 		if len(anyOfSlice) != 5 {
 			t.Fatalf("len(anyOf) = %d, want 5", len(anyOfSlice))
@@ -4928,6 +4947,7 @@ func TestGenaiConfigReflectionCompleteness(t *testing.T) {
 		"ContinuationToken":          true,
 		"GenerationOutputConfig":     true,
 		"Store":                      true,
+		"CacheControl":               true,
 	})
 
 	assertFieldsMatch(t, reflect.TypeFor[genai.HTTPOptions](), map[string]bool{

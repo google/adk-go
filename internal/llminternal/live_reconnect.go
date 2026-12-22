@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net"
 	"strings"
@@ -55,6 +56,10 @@ const (
 // The package is internal, so a caller outside the module reaches this only as
 // message text. Exposing a public sentinel is a separate API decision.
 var errLiveReconnectExhausted = errors.New("live session: reconnect budget exhausted")
+
+// errLiveSessionClosed indicates the live session closed cleanly during a
+// reconnect wait and should stop without surfacing an error.
+var errLiveSessionClosed = errors.New("live session closed")
 
 // liveReconnectGaveUpError builds the error handed to the caller when a bound
 // fires. bound names which one, so a flapping backend is distinguishable from a
@@ -147,29 +152,96 @@ func (p *liveReconnectPolicy) jittered(d time.Duration) time.Duration {
 	return max(spread, 0)
 }
 
-// waitBeforeReconnect paces a reconnect, reporting whether it should go ahead.
-// Teardown during the wait cuts it short, so Close stays prompt.
-//
-// The re-check after the timer matters: select picks uniformly among ready
-// cases, so a teardown landing as the timer fires would otherwise report
-// "proceed" half the time and dial a socket nobody reads.
-func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Duration) bool {
+// liveReconnector enforces reconnect retry budgets and backoff pacing for one
+// Flow.RunLive invocation.
+type liveReconnector struct {
+	policy *liveReconnectPolicy
+	// attempts counts consecutive reconnects since a connection last worked and
+	// drives the backoff; shortLived counts only failed dials and connections
+	// that died inside healthyUptime, and never resets.
+	attempts       int
+	shortLived     int
+	currentBackoff time.Duration
+}
+
+func newLiveReconnector(policy *liveReconnectPolicy) *liveReconnector {
+	if policy == nil {
+		policy = defaultLiveReconnectPolicy()
+	}
+	return &liveReconnector{
+		policy:         policy,
+		currentBackoff: policy.initialBackoff,
+	}
+}
+
+// wait applies the reconnect policy after a failed redial (uptime == 0) or a
+// resumable connection drop and sleeps the backoff delay before the next dial.
+// It returns nil to proceed, errLiveSessionClosed if stop closes during
+// backoff, or a terminal error when a retry bound fires or ctx is canceled.
+func (r *liveReconnector) wait(ctx context.Context, stop <-chan struct{}, cause error, uptime time.Duration, deliveredContent bool) error {
+	brief := uptime <= 0 || uptime < r.policy.healthyUptime
+	if deliveredContent || !brief {
+		// Content proves this connection served, and outliving healthyUptime is
+		// the only evidence an idle session produces. Either clears the
+		// consecutive counter and backoff; shortLived never resets, which is
+		// what bounds a backend that serves one frame per connection and hangs up.
+		r.attempts = 0
+		r.currentBackoff = r.policy.initialBackoff
+	}
+	r.attempts++
+	if brief {
+		r.shortLived++
+	}
+	if r.attempts > r.policy.maxAttempts {
+		// Resumable errors are swallowed while retrying, so without this the
+		// caller's stream just goes quiet.
+		return liveReconnectGaveUpError(
+			fmt.Sprintf("%d consecutive attempts delivered no content", r.policy.maxAttempts), cause)
+	}
+	if r.shortLived > r.policy.maxTotal {
+		return liveReconnectGaveUpError(
+			fmt.Sprintf("%d short-lived connections in one invocation", r.policy.maxTotal), cause)
+	}
+	sleepDuration := r.policy.jittered(r.currentBackoff)
+	r.currentBackoff = r.policy.nextBackoff(r.currentBackoff)
+
+	log.Printf("live session: reconnect attempt %d/%d (%d short-lived) in %v", //nolint:forbidigo // pre-slog call site
+		r.attempts, r.policy.maxAttempts, r.shortLived, sleepDuration)
+	return waitBeforeReconnect(ctx, stop, sleepDuration)
+}
+
+// waitBeforeReconnect sleeps for d before the next reconnect dial. It returns
+// nil when the delay completes without teardown, errLiveSessionClosed if stop
+// closes, or ctx.Err() if ctx was canceled.
+func waitBeforeReconnect(ctx context.Context, stop <-chan struct{}, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-t.C:
-		return !tornDown(ctx, sess)
-	case <-sess.done:
-		return false
+		// Re-check: select picks randomly if t.C and teardown are ready together.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-stop:
+			return errLiveSessionClosed
+		default:
+			return nil
+		}
 	case <-ctx.Done():
-		return false
+		return ctx.Err()
+	case <-stop:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errLiveSessionClosed
 	}
 }
 
 // isResumable reports whether a live-connection error means the socket is
 // gone and the flow should reconnect, rather than surface the error and stop.
 //
-// Both the reader and the sender goroutine report into the same errChan and
+// Both the reader and the sender goroutine report into the same errCh and
 // the flow acts on whichever arrives first, so the two must classify the same
 // connection loss the same way. They do not produce the same text. The reader
 // usually sees the websocket close ("close 1006 ... unexpected EOF"), and on a
@@ -191,7 +263,7 @@ func waitBeforeReconnect(ctx context.Context, sess *liveSessionImpl, d time.Dura
 // failed write in an error whose Temporary() is always false, so a timed-out
 // write over wss:// keeps the *net.OpError and resumes. So on Linux a
 // timed-out connection resumes or ends depending on which goroutine reaches
-// errChan first, unless the timeout lands on a wss:// write. On Windows the
+// errCh first, unless the timeout lands on a wss:// write. On Windows the
 // timeout is WSAETIMEDOUT (10060) and the other call gets WSAECONNRESET
 // (10054). Go treats neither as temporary, so both keep the *net.OpError and
 // the connection resumes whichever goroutine reports first.
