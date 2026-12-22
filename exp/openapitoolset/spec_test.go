@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 // parse loads a JSON spec and parses it, failing the test on error.
@@ -976,6 +977,56 @@ func TestNewQueryOperation(t *testing.T) {
 	res := runTool(t, tl, map[string]any{"kind": "cat"})
 	if gotMethod != "QUERY" || gotBody != `{"kind":"cat"}` || res["count"] != float64(2) {
 		t.Errorf("sent %s %s, result %v; want QUERY {\"kind\":\"cat\"} and count 2", gotMethod, gotBody, res)
+	}
+}
+
+// TestNewRecursiveRefWithSiblings checks that a recursive schema referenced
+// by $refs with sibling keywords, which OpenAPI 3.1 allows and for which
+// kin-openapi makes a separate copy per $ref, is cut at the repeat as in 3.0,
+// where the siblings are dropped and the copies shared; and that a schema
+// referenced twice side by side, not nested, is expanded both times.
+func TestNewRecursiveRefWithSiblings(t *testing.T) {
+	spec := func(version string) []byte {
+		var props []string
+		for i := range 8 {
+			props = append(props, fmt.Sprintf(`"r%d": {"$ref": "#/components/schemas/Issue", "description": "rel"}`, i))
+		}
+		return []byte(`{"openapi": "` + version + `", "info": {"title": "t", "version": "1"},
+  "paths": {"/i": {"post": {"operationId": "x",
+    "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Issue"}}}},
+    "responses": {"200": {"description": "ok"}}}}},
+  "components": {"schemas": {
+    "Tag": {"type": "object", "properties": {"name": {"type": "string"}}},
+    "Issue": {"type": "object", "properties": {
+      "first": {"$ref": "#/components/schemas/Tag", "description": "a"},
+      "second": {"$ref": "#/components/schemas/Tag", "description": "b"},
+      ` + strings.Join(props, ", ") + `}}}}}`)
+	}
+	declaration := func(version string) map[string]any {
+		ts, err := New(Config{Spec: spec(version), HTTPClient: testClient})
+		if err != nil {
+			t.Fatalf("New(%s) error = %v", version, err)
+		}
+		tl, _ := ts.Tool("x")
+		return tl.Declaration().ParametersJsonSchema.(map[string]any)
+	}
+	got := declaration("3.1.0")
+	props := got["properties"].(map[string]any)
+	for i := range 8 {
+		if r := props[fmt.Sprintf("r%d", i)].(map[string]any); r["type"] != nil {
+			t.Errorf("r%d = %v, want the cycle cut", i, r)
+		}
+	}
+	for _, name := range []string{"first", "second"} {
+		if tag := props[name].(map[string]any); tag["type"] != "object" || tag["properties"] == nil {
+			t.Errorf("%s = %v, want Tag expanded", name, tag)
+		}
+	}
+	// 3.0 drops $ref siblings, so only the descriptions differ.
+	want := declaration("3.0.3")
+	ignoreDescriptions := cmpopts.IgnoreMapEntries(func(k string, _ any) bool { return k == "description" })
+	if diff := cmp.Diff(want, got, ignoreDescriptions); diff != "" {
+		t.Errorf("3.1 declaration differs from 3.0 beyond descriptions (-3.0 +3.1):\n%s", diff)
 	}
 }
 

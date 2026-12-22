@@ -102,6 +102,7 @@ func schemaMap(s *openapi3.SchemaRef, lim *specLimits) (map[string]any, error) {
 	}
 	c := &schemaConverter{
 		stack:  map[*openapi3.Schema]bool{},
+		refs:   map[string]bool{},
 		budget: &lim.schemas,
 	}
 	v, err := c.convert(s)
@@ -119,8 +120,10 @@ func isFalseSchema(s *openapi3.SchemaRef) bool {
 }
 
 type schemaConverter struct {
-	// stack holds the schemas being converted, to break reference cycles.
+	// stack holds the schemas being converted, and refs the $ref targets
+	// being expanded, to break reference cycles.
 	stack map[*openapi3.Schema]bool
+	refs  map[string]bool
 	// budget is shared by every argument of the spec or tool.
 	budget *budget
 }
@@ -147,11 +150,21 @@ func (c *schemaConverter) convert(s *openapi3.SchemaRef) (any, error) {
 		}
 		return false, nil
 	}
-	if c.stack[v] {
+	// A cycle is cut where a schema repeats on the current path, found by
+	// pointer or by $ref target. The target is needed for OpenAPI 3.1 and
+	// later, where a $ref may have sibling keywords: kin-openapi then gives
+	// each such $ref its own merged copy of the target, so a recursive schema
+	// referenced with a description, say, never repeats a pointer, and would
+	// be unrolled until the budget ran out, where 3.0 shares one pointer.
+	if c.stack[v] || (s.Ref != "" && c.refs[s.Ref]) {
 		return map[string]any{}, nil
 	}
 	c.stack[v] = true
 	defer delete(c.stack, v)
+	if s.Ref != "" {
+		c.refs[s.Ref] = true
+		defer delete(c.refs, s.Ref)
+	}
 
 	// The schema's own keywords come from kin-openapi's encoding; its
 	// sub-schemas are then added in their converted form, since the encoding
