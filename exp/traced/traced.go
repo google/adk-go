@@ -45,14 +45,20 @@ import (
 // empty responses some models yield. The call is recorded as llmagent records
 // one: a generate_content span, a child of the span in ctx, with its log
 // records and inference metrics. m gets ctx with that span.
+//
+// A model that wraps another, such as one that adds retries, can have an
+// Unwrap() model.LLM method returning the model it wraps. The span then names
+// the provider and backend of the innermost model, which a wrapper outside ADK
+// cannot report itself.
 func GenerateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
-	backend := googlellm.GetGoogleLLMVariant(m)
+	served := innermost(m)
+	backend := googlellm.GetGoogleLLMVariant(served)
 	params := telemetry.GenerateContentParams{
 		ModelName:    m.Name(),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
 		Backend:      backend,
-		Provider:     genaiprovider.Resolve(m, backend),
+		Provider:     genaiprovider.Resolve(served, backend),
 		Stream:       stream,
 	}
 	response := func(r *model.LLMResponse) (*model.LLMResponse, string) { return r, "" }
@@ -68,6 +74,21 @@ func GenerateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 			}
 		}
 	})
+}
+
+// innermost follows m's Unwrap methods to the model that serves its calls.
+func innermost(m model.LLM) model.LLM {
+	for {
+		w, ok := m.(interface{ Unwrap() model.LLM })
+		if !ok {
+			return m
+		}
+		inner := w.Unwrap()
+		if inner == nil {
+			return m
+		}
+		m = inner
+	}
 }
 
 // RunTool runs call, a call of t, with run and returns run's result. t is nil
