@@ -15,6 +15,7 @@
 package openapitoolset
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -59,6 +60,16 @@ func TestNewRejectsRefOutsideComponent(t *testing.T) {
 		// kin-openapi built with Go 1.26 matches $ref without regard to case.
 		{name: "$REF in JSON", spec: jsonDiamondSpec("", "$REF")},
 		{name: "$REF in YAML", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths: {}\ncomponents:\n  schemas:\n    S: {$REF: '#/x-d/l0'}\nx-d: {l0: {type: string}}\n")},
+		// kin-openapi takes an alias key's anchor name as the key when the
+		// alias stands for a mapping.
+		{name: "YAML key alias of a mapping anchored $ref", spec: yamlDiamondSpec("x-k: &$ref {a: b}\n", func(to string) string { return "*$ref : '" + to + "'" })},
+		// The decoder reads a !!binary scalar as its base64-decoded text.
+		{name: "YAML !!binary value", spec: yamlDiamondSpec("", func(to string) string {
+			return "$ref: !!binary " + base64.StdEncoding.EncodeToString([]byte(to))
+		})},
+		{name: "YAML !!binary key", spec: yamlDiamondSpec("", func(to string) string {
+			return "!!binary " + base64.StdEncoding.EncodeToString([]byte("$ref")) + " : '" + to + "'"
+		})},
 		{name: "into paths", spec: []byte("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\npaths:\n  /a:\n    get:\n      operationId: a\n      parameters: [{name: q, in: query, schema: {type: string}}]\n      responses: {\"200\": {description: ok}}\n  /b:\n    get:\n      operationId: b\n      parameters: [{$ref: '#/paths/~1a/get/parameters/0'}]\n      responses: {\"200\": {description: ok}}\n")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +88,20 @@ func aliasKeyDiamondSpec() []byte {
 	b.WriteString("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\nx-k: &k '$ref'\npaths: {}\ncomponents:\n  schemas:\n    S: {*k : '#/x-d/l0'}\nx-d:\n")
 	for i := range 14 {
 		fmt.Fprintf(&b, "  l%d: {type: object, properties: {a: {*k : '#/x-d/l%d'}, b: {*k : '#/x-d/l%d'}}}\n", i, i+1, i+1)
+	}
+	b.WriteString("  l14: {type: string}\n")
+	return []byte(b.String())
+}
+
+// yamlDiamondSpec returns a YAML spec with a 14-level diamond under the
+// extension x-d, each reference written by ref, and extra written before
+// paths.
+func yamlDiamondSpec(extra string, ref func(to string) string) []byte {
+	var b strings.Builder
+	b.WriteString("openapi: 3.0.3\ninfo: {title: t, version: \"1\"}\n" + extra + "paths: {}\ncomponents:\n  schemas:\n    S: {" + ref("#/x-d/l0") + "}\nx-d:\n")
+	for i := range 14 {
+		next := fmt.Sprintf("#/x-d/l%d", i+1)
+		fmt.Fprintf(&b, "  l%d: {type: object, properties: {a: {%s}, b: {%s}}}\n", i, ref(next), ref(next))
 	}
 	b.WriteString("  l14: {type: string}\n")
 	return []byte(b.String())

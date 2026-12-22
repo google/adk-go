@@ -16,11 +16,13 @@ package openapitoolset
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -199,10 +201,9 @@ func (w *yamlShape) walk(n *yaml.Node, depth int) error {
 		}
 	}
 	for i, child := range n.Content {
-		if n.Kind == yaml.MappingNode && i%2 == 1 && isRefKey(unalias(n.Content[i-1]).Value) {
-			v := unalias(child)
-			if v.Kind == yaml.ScalarNode {
-				w.shape.ref(v.Value)
+		if n.Kind == yaml.MappingNode && i%2 == 1 && slices.ContainsFunc(texts(n.Content[i-1]), isRefKey) {
+			for _, s := range texts(child) {
+				w.shape.ref(s)
 			}
 		}
 		if err := w.walk(child, depth); err != nil {
@@ -212,12 +213,31 @@ func (w *yamlShape) walk(n *yaml.Node, depth int) error {
 	return nil
 }
 
-// unalias returns the node an alias stands for, as the decoder reads it, or n
-// itself when it is not an alias. Keys are unaliased as well as values: a key
-// written as an alias of "$ref" is a $ref.
-func unalias(n *yaml.Node) *yaml.Node {
+// texts returns every string kin-openapi may read from n as a mapping key or
+// a $ref value, so that a key is taken for "$ref" and a value checked as a
+// $ref whichever of them kin-openapi uses:
+//
+//   - n's own text. For an alias that is its anchor's name, which kin-openapi
+//     uses as the key when the alias stands for a mapping or a sequence, so
+//     {*$ref : ...} with "&$ref {a: b}" is a $ref.
+//   - For an alias of a scalar, or a scalar, the scalar's text, as the decoder
+//     reads an alias.
+//   - For a !!binary scalar, its text base64-decoded, as the decoder reads it
+//     into a string: "!!binary I2...", which checkRef would not take for a
+//     local reference, can decode to "#/...".
+func texts(n *yaml.Node) []string {
+	out := []string{n.Value}
 	for n.Kind == yaml.AliasNode && n.Alias != nil {
 		n = n.Alias
 	}
-	return n
+	if n.Kind != yaml.ScalarNode {
+		return out
+	}
+	out = append(out, n.Value)
+	if n.ShortTag() == "!!binary" {
+		if b, err := base64.StdEncoding.DecodeString(strings.Join(strings.Fields(n.Value), "")); err == nil {
+			out = append(out, string(b))
+		}
+	}
+	return out
 }
