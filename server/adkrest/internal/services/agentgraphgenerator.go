@@ -407,8 +407,8 @@ func buildGraph(toolsets *toolsetLister, graph, parentGraph *gographviz.Graph, i
 	}
 	llmAgent, ok := instance.(llmagentinternal.Agent)
 	if ok {
-		tools := llmagentinternal.Reveal(llmAgent).Tools
-		for _, tool := range tools {
+		state := llmagentinternal.Reveal(llmAgent)
+		for _, tool := range state.Tools {
 			err = drawNode(toolsets, graph, parentGraph, tool, highlightedPairs, visitedNodes, theme)
 			if err != nil {
 				return fmt.Errorf("draw tool node: %w", err)
@@ -418,16 +418,16 @@ func buildGraph(toolsets *toolsetLister, graph, parentGraph *gographviz.Graph, i
 				return fmt.Errorf("draw tool edge: %w", err)
 			}
 		}
-		for _, toolset := range llmagentinternal.Reveal(llmAgent).Toolsets {
+		for i, toolset := range state.Toolsets {
 			if toolset == nil {
 				continue
 			}
-			tsTools, tsErr := toolsets.tools(agent, toolset)
+			tsTools, tsErr := toolsets.tools(agent, state, i, toolset)
 			if tsErr != nil {
-				// Unlike adk-python (which awaits canonical_tools() without a timeout or
-				// error handling), skip a toolset that fails, panics, or exceeds
-				// toolsetWaitBudget so one broken or slow toolset does not fail the
-				// graph or hit the web launcher's 15s write timeout.
+				// Like adk-python (llm_agent.py:204-225, which catches Exception and
+				// returns []), skip a toolset that fails; unlike adk-python, also bound
+				// waiting by toolsetWaitBudget and recover panics so one broken or slow
+				// toolset does not fail the graph or hit the web launcher's 15s write timeout.
 				logSkippedToolset(toolsets.ctx, agent, toolset, tsErr)
 				continue
 			}
@@ -471,7 +471,7 @@ func GetAgentGraph(ctx context.Context, agent agent.Agent, highlightedPairs [][]
 // and an MCP toolset connects to its server. It waits for them at most
 // toolsetWaitBudget and leaves out, and logs, a toolset that has not listed its
 // tools by then or cannot list them outside a run. Each listing's context is
-// bounded by toolsetWaitBudget and detached from caller cancellation.
+// bounded by toolsetListTimeout and detached from caller cancellation.
 func GetAgentGraphWithTheme(ctx context.Context, agent agent.Agent, highlightedPairs [][]string, theme Theme) (string, error) {
 	graph := gographviz.NewGraph()
 	if err := graph.SetName("AgentGraph"); err != nil {

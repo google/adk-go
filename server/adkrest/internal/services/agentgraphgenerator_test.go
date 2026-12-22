@@ -1141,9 +1141,8 @@ func buildGraphWithin(t *testing.T, ctx context.Context, root agent.Agent, limit
 }
 
 // startingToolset stands in for a slow toolset that is still starting: it
-// lists its tool once ready is closed. Canceling its listing context aborts
-// the in-flight attempt cleanly and removes it from running so later calls can
-// retry without waiting on a stuck listing.
+// lists its tool once ready is closed, or returns ctx.Err() if its listing
+// context is canceled.
 type startingToolset struct {
 	ready chan struct{}
 	calls atomic.Int32
@@ -1627,5 +1626,52 @@ func TestAgentGraphQuotesNamesThatAreNotDOTIdentifiers(t *testing.T) {
 	hl := lookupEdge(t, g, `"root-agent"`, `"resolve-library-id"`)
 	if hl == nil || hl.Attrs["color"] != LightGreen || hl.Attrs["dir"] != "back" {
 		t.Errorf("highlighted edge = %v, want color %s and dir back\n%s", hl, LightGreen, dot)
+	}
+}
+
+type valueFuncToolset struct {
+	name  string
+	calls *atomic.Int32
+	fn    func() []tool.Tool
+}
+
+func (v valueFuncToolset) Name() string { return v.name }
+
+func (v valueFuncToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	v.calls.Add(1)
+	return v.fn(), nil
+}
+
+// TestAgentGraphValueToolsetWithFuncFieldNotListedTwice pins that a value-type
+// toolset holding a non-nil func field reuses its prestarted listing instead of
+// calling Tools twice or timing out behind a slower sibling toolset.
+func TestAgentGraphValueToolsetWithFuncFieldNotListedTwice(t *testing.T) {
+	shortenToolsetWait(t, 50*time.Millisecond)
+	shortenToolsetListTimeout(t, 5*time.Second)
+
+	var calls atomic.Int32
+	fast := valueFuncToolset{
+		name:  "value_func",
+		calls: &calls,
+		fn:    func() []tool.Tool { return []tool.Tool{&mockTool{name: "value_func_tool"}} },
+	}
+	slow, _ := newStartingToolset(t)
+
+	root, err := llmagent.New(llmagent.Config{
+		Name:     "root",
+		Model:    &dummyLLM{},
+		Toolsets: []tool.Toolset{slow, fast},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dot := buildGraphWithin(t, context.Background(), root, 5*time.Second)
+	g := parseGraph(t, dot)
+	if lookupEdge(t, g, "root", "value_func_tool") == nil {
+		t.Errorf("missing edge root -> value_func_tool\n%s", dot)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Errorf("valueFuncToolset.Tools() called %d times, want 1", got)
 	}
 }

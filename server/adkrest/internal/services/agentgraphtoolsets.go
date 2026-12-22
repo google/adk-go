@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
-	"reflect"
 	"time"
 
 	"google.golang.org/genai"
@@ -56,12 +55,13 @@ var (
 // when the graph stopped waiting for it.
 var errStillListing = errors.New("toolset was still listing its tools")
 
-// toolsetUse is one agent's use of one toolset. A toolset can list different
-// tools for different agents (tool.FilterToolset on ctx.AgentName(), for
-// example), so its tools are listed per use.
-type toolsetUse struct {
-	agent   agent.Agent
-	toolset tool.Toolset
+// toolsetKey identifies one toolset slot on one llmagent instance during a
+// single graph walk. Using the agent's internal State pointer and slice index
+// avoids comparing toolset values, which panics for uncomparable structs and
+// fails reflect.DeepEqual when a value-type toolset holds a non-nil func field.
+type toolsetKey struct {
+	state *llmagentinternal.State
+	index int
 }
 
 // toolsetListing is one call to Toolset.Tools. done is closed once the call has
@@ -72,38 +72,15 @@ type toolsetListing struct {
 	err   error
 }
 
-type unkeyableListing struct {
-	use     toolsetUse
-	listing *toolsetListing
-}
-
-// keyable reports whether use can be a map key. A toolset or agent of an
-// uncomparable type, such as a struct holding a slice, would panic as one.
-func (use toolsetUse) keyable() (ok bool) {
-	defer func() {
-		if recover() != nil {
-			ok = false
-		}
-	}()
-	return use == use
-}
-
-func sameToolsetUse(a, b toolsetUse) bool {
-	if a.keyable() && b.keyable() {
-		return a == b
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-// listTools starts listing use's tools on a goroutine bounded by
+// listTools starts listing toolset's tools for a on a goroutine bounded by
 // toolsetListTimeout rather than ctx's cancellation or toolsetWaitBudget, so a
 // client disconnect or a fast graph response does not abort a slow-starting
 // toolset, while a server that never answers is still canceled after
 // toolsetListTimeout.
-func listTools(ctx context.Context, use toolsetUse) *toolsetListing {
+func listTools(ctx context.Context, a agent.Agent, toolset tool.Toolset) *toolsetListing {
 	l := &toolsetListing{done: make(chan struct{})}
 	listBase, cancelList := context.WithTimeout(context.WithoutCancel(ctx), toolsetListTimeout)
-	listCtx := newGraphContext(listBase, use.agent)
+	listCtx := newGraphContext(listBase, a)
 	go func() {
 		defer cancelList()
 		defer func() {
@@ -114,7 +91,7 @@ func listTools(ctx context.Context, use toolsetUse) *toolsetListing {
 			}
 			close(l.done)
 		}()
-		l.tools, l.err = use.toolset.Tools(listCtx)
+		l.tools, l.err = toolset.Tools(listCtx)
 	}()
 	return l
 }
@@ -125,29 +102,15 @@ type toolsetLister struct {
 	ctx context.Context
 	// waiting is done once the graph has waited toolsetWaitBudget.
 	waiting context.Context
-	// started holds the listings start began, by use.
-	started          map[toolsetUse]*toolsetListing
-	startedUnkeyable []unkeyableListing
+	// started holds the listings start began, keyed by agent state and toolset index.
+	started map[toolsetKey]*toolsetListing
 }
 
 // newToolsetLister returns a lister for one graph built for ctx. Its budget
 // starts now. Call stop once the graph is built.
 func newToolsetLister(ctx context.Context) (l *toolsetLister, stop context.CancelFunc) {
 	waiting, stop := context.WithTimeout(ctx, toolsetWaitBudget)
-	return &toolsetLister{ctx: ctx, waiting: waiting, started: map[toolsetUse]*toolsetListing{}}, stop
-}
-
-func (l *toolsetLister) findStarted(use toolsetUse) (*toolsetListing, bool) {
-	if use.keyable() {
-		listing, ok := l.started[use]
-		return listing, ok
-	}
-	for _, entry := range l.startedUnkeyable {
-		if sameToolsetUse(entry.use, use) {
-			return entry.listing, true
-		}
-	}
-	return nil, false
+	return &toolsetLister{ctx: ctx, waiting: waiting, started: map[toolsetKey]*toolsetListing{}}, stop
 }
 
 // start begins listing the toolsets of every llmagent in the tree under root,
@@ -158,20 +121,16 @@ func (l *toolsetLister) start(root agent.Agent) {
 		return
 	}
 	if llmAgent, ok := root.(llmagentinternal.Agent); ok {
-		for _, toolset := range llmagentinternal.Reveal(llmAgent).Toolsets {
+		state := llmagentinternal.Reveal(llmAgent)
+		for i, toolset := range state.Toolsets {
 			if toolset == nil {
 				continue
 			}
-			use := toolsetUse{agent: root, toolset: toolset}
-			if _, ok := l.findStarted(use); ok {
+			key := toolsetKey{state: state, index: i}
+			if _, ok := l.started[key]; ok {
 				continue
 			}
-			listing := listTools(l.ctx, use)
-			if use.keyable() {
-				l.started[use] = listing
-			} else {
-				l.startedUnkeyable = append(l.startedUnkeyable, unkeyableListing{use: use, listing: listing})
-			}
+			l.started[key] = listTools(l.ctx, root, toolset)
 		}
 	}
 	for _, sub := range root.SubAgents() {
@@ -182,11 +141,10 @@ func (l *toolsetLister) start(root agent.Agent) {
 // tools returns the tools toolset lists for a, waiting for them until the
 // graph's budget runs out. It returns errStillListing if they are not ready by
 // then.
-func (l *toolsetLister) tools(a agent.Agent, toolset tool.Toolset) ([]tool.Tool, error) {
-	use := toolsetUse{agent: a, toolset: toolset}
-	listing, ok := l.findStarted(use)
+func (l *toolsetLister) tools(a agent.Agent, state *llmagentinternal.State, index int, toolset tool.Toolset) ([]tool.Tool, error) {
+	listing, ok := l.started[toolsetKey{state: state, index: index}]
 	if !ok {
-		listing = listTools(l.ctx, use)
+		listing = listTools(l.ctx, a, toolset)
 	}
 	select {
 	case <-listing.done:
