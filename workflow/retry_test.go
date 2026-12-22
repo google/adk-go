@@ -81,6 +81,30 @@ func TestCalculateDelayWithJitter(t *testing.T) {
 	}
 }
 
+func TestCalculateDelayJitterLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		attempt int
+		limit   time.Duration
+		draw    float64
+		want    time.Duration
+	}{
+		{"below limit", 2, 9 * time.Second, 0.75, 2500 * time.Millisecond},
+		{"crosses limit only with jitter", 4, 9 * time.Second, 0.875, 8250 * time.Millisecond},
+		{"backoff above limit", 5, 9 * time.Second, 0.75, 7500 * time.Millisecond},
+		{"negative offset", 5, 9 * time.Second, 0, 3 * time.Second},
+		{"no limit", 5, 0, 0.75, 20 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &RetryConfig{InitialDelay: time.Second, BackoffFactor: 2, MaxDelay: tt.limit, Jitter: 0.5}
+			got := calculateDelay(cfg, tt.attempt, func() float64 { return tt.draw })
+			if got != tt.want {
+				t.Errorf("delay = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestShouldRetry(t *testing.T) {
 	errTest := errors.New("test error")
 
