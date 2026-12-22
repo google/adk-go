@@ -18,24 +18,40 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/url"
 	"regexp"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
 
-// componentRef matches a $ref that names a whole component of a standard
-// type, the only local target a spec may refer to; see limits.go.
-var componentRef = regexp.MustCompile(`^#/components/(schemas|responses|parameters|examples|requestBodies|headers|securitySchemes|links|callbacks|pathItems)/[^/]+$`)
+// componentRef matches the decoded fragment of a $ref that names a whole
+// component, the only local target a spec may refer to; see limits.go. The
+// sections are those kin-openapi's Components holds as typed fields: it keeps
+// any other, OpenAPI 3.1's pathItems included, as untyped extension data.
+var componentRef = regexp.MustCompile(`^/components/(schemas|parameters|headers|requestBodies|responses|securitySchemes|examples|links|callbacks)/[^/]+$`)
 
 // checkRef returns an error wrapping errRefTarget when ref is a local
 // reference that does not name a whole component. Other references are left
-// to the loader, which refuses those to another document.
+// to the loader, which refuses those to another document. The fragment is
+// matched as kin-openapi reads it: url.Parse percent-decodes it before it is
+// split on "/", so "X%2Fexample" is two path segments, not one name.
 func checkRef(ref string) error {
-	if strings.HasPrefix(ref, "#") && !componentRef.MatchString(ref) {
+	if !strings.HasPrefix(ref, "#") {
+		return nil
+	}
+	if u, err := url.Parse(ref); err != nil || !componentRef.MatchString(u.Fragment) {
 		return fmt.Errorf("%w: %q", errRefTarget, ref)
 	}
 	return nil
+}
+
+// isRefKey reports whether key names a $ref as a decoder may read it: the
+// legacy encoding/json kin-openapi uses when built with Go 1.26 matches
+// object keys to its Ref field without regard to case.
+func isRefKey(key string) bool {
+	return strings.EqualFold(key, "$ref")
 }
 
 // checkShape checks data before kin-openapi decodes it, against what the
@@ -101,11 +117,18 @@ func (sh *shape) checkJSON(data []byte) error {
 	}
 	refNext := false
 	dec := json.NewDecoder(bytes.NewReader(data))
+	// Numbers stay text: json.Valid accepts 1e400, which a float64 cannot
+	// hold, and a Token error there would end the scan early.
+	dec.UseNumber()
 	for {
 		tok, err := dec.Token()
-		if err != nil {
-			// io.EOF at the end; data is valid JSON, so nothing else.
+		if err == io.EOF {
 			return nil
+		}
+		if err != nil {
+			// data is valid JSON, so this does not happen; refuse rather
+			// than leave the rest unchecked.
+			return fmt.Errorf("openapitoolset: checking the spec: %w", err)
 		}
 		d, isDelim := tok.(json.Delim)
 		switch n := len(stack); {
@@ -113,7 +136,8 @@ func (sh *shape) checkJSON(data []byte) error {
 			stack = stack[:n-1]
 			valueDone()
 		case n > 0 && stack[n-1].keyNext:
-			refNext = tok == "$ref"
+			key, _ := tok.(string)
+			refNext = isRefKey(key)
 			if n == 1 && stack[0].object && tok == "openapi" {
 				sh.hasVersion = true
 			}
@@ -175,11 +199,8 @@ func (w *yamlShape) walk(n *yaml.Node, depth int) error {
 		}
 	}
 	for i, child := range n.Content {
-		if n.Kind == yaml.MappingNode && i%2 == 1 && n.Content[i-1].Value == "$ref" {
-			v := child
-			if v.Kind == yaml.AliasNode && v.Alias != nil {
-				v = v.Alias
-			}
+		if n.Kind == yaml.MappingNode && i%2 == 1 && isRefKey(unalias(n.Content[i-1]).Value) {
+			v := unalias(child)
 			if v.Kind == yaml.ScalarNode {
 				w.shape.ref(v.Value)
 			}
@@ -189,4 +210,14 @@ func (w *yamlShape) walk(n *yaml.Node, depth int) error {
 		}
 	}
 	return nil
+}
+
+// unalias returns the node an alias stands for, as the decoder reads it, or n
+// itself when it is not an alias. Keys are unaliased as well as values: a key
+// written as an alias of "$ref" is a $ref.
+func unalias(n *yaml.Node) *yaml.Node {
+	for n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	return n
 }

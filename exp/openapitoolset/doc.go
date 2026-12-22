@@ -73,7 +73,8 @@
 //     use a small fraction of each. adk-python has none of these limits.
 //   - A local $ref must name a whole component, as
 //     #/components/schemas/Pet, and may not point inside one, into paths or
-//     into an extension. kin-openapi decodes the untyped data such a $ref can
+//     into an extension. OpenAPI 3.1's components/pathItems does not count,
+//     since kin-openapi keeps it as untyped data. kin-openapi decodes the untyped data such a $ref can
 //     reach anew for each reference, which a small spec can make take minutes;
 //     adk-python follows any local JSON pointer. Real specs refer to whole
 //     components only.
