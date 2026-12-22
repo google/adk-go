@@ -108,3 +108,57 @@ func TestResolve_Reporter(t *testing.T) {
 		}
 	}
 }
+
+// fnWrapper is a non-comparable value-receiver model.LLM wrapper: comparing
+// two values panics, so cycle protection cannot use == or a map.
+type fnWrapper struct {
+	fakeModel
+	unwrap func() model.LLM
+}
+
+func (w fnWrapper) Unwrap() model.LLM { return w.unwrap() }
+
+func wrapChain(leaf model.LLM, depth int) model.LLM {
+	m := leaf
+	for i := range depth {
+		inner := m
+		m = fnWrapper{
+			fakeModel: fakeModel{fmt.Sprintf("w%d", depth-i)},
+			unwrap:    func() model.LLM { return inner },
+		}
+	}
+	return m
+}
+
+func TestInnermost(t *testing.T) {
+	if got := genaiprovider.Innermost(nil); got != nil {
+		t.Fatalf("Innermost(nil) = %v, want nil", got)
+	}
+
+	var self fnWrapper
+	self = fnWrapper{fakeModel: fakeModel{"self"}, unwrap: func() model.LLM { return self }}
+
+	var cycleA, cycleB fnWrapper
+	cycleA = fnWrapper{fakeModel: fakeModel{"a"}, unwrap: func() model.LLM { return cycleB }}
+	cycleB = fnWrapper{fakeModel: fakeModel{"b"}, unwrap: func() model.LLM { return cycleA }}
+
+	for _, tc := range []struct {
+		name string
+		m    model.LLM
+		want string
+	}{
+		{"plain", fakeModel{"leaf"}, "leaf"},
+		{"nil inner", fnWrapper{fakeModel: fakeModel{"outer"}, unwrap: func() model.LLM { return nil }}, "outer"},
+		{"at depth cap", wrapChain(fakeModel{"leaf"}, 64), "leaf"},
+		{"past depth cap", wrapChain(fakeModel{"leaf"}, 65), "w65"},
+		{"self cycle", self, "self"},
+		{"two-hop cycle", cycleA, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := genaiprovider.Innermost(tc.m)
+			if got == nil || got.Name() != tc.want {
+				t.Errorf("Innermost(%s) = %v, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}

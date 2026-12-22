@@ -58,6 +58,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -101,6 +102,16 @@ type Config struct {
 	// backup should accept what the primary does: if the primary reports
 	// [model.Capabilities.AcceptsOutputSchemaAndTools] and a backup does not,
 	// the backup is sent an output schema alongside tools.
+	//
+	// Before each model is called, the request's labels and HTTP options are
+	// passed through that model's [model.RunLabelsFilter] and
+	// [model.RunHTTPOptionsFilter], so each model gets what it would get as
+	// the agent's own model. By then the flow has merged agent.RunConfig's
+	// options with the agent's own GenerateContentConfig, so a model from
+	// model/anthropicmodel or model/openaimodel drops the labels and HTTP
+	// option fields it cannot send, even ones set on the agent's own config,
+	// instead of reporting them as an error. adk-python's connectors ignore
+	// them too.
 	//
 	// adk-python also accepts model names here. To build a model from a name,
 	// call [model.NewLLM] first.
@@ -216,10 +227,12 @@ func (m *fallbackModel) GenAIProvider() genaiprovider.Name {
 //
 // Each call sets req.Model to the name of the model being called, since the
 // models read it to choose what to call. This replaces a name that a
-// BeforeModelCallback put there, as adk-python does. Before a model other than
-// the last is called, the request's Contents slice and Config are saved, and
-// put back if the call fails and the next model is tried. The model that
-// serves the call keeps its edits, and req.Model is left naming it.
+// BeforeModelCallback put there, as adk-python does. The labels and HTTP
+// options in req.Config are filtered for that model, as [Config.Models]
+// describes. Before a model other than the last is called, the request's
+// Contents slice and Config are saved, and put back if the call fails and the
+// next model is tried. The model that serves the call keeps its edits, and
+// req.Model is left naming it.
 func (m *fallbackModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
 		last := len(m.models) - 1
@@ -232,6 +245,7 @@ func (m *fallbackModel) GenerateContent(ctx context.Context, req *model.LLMReque
 				pristine = takeSnapshot(req)
 			}
 			req.Model = delegate.Name()
+			req.Config = runOptionsFor(delegate, req.Config)
 
 			committed := false
 			status, fallBack := 0, false
@@ -266,6 +280,36 @@ func (m *fallbackModel) GenerateContent(ctx context.Context, req *model.LLMReque
 			pristine.restore(req)
 		}
 	}
+}
+
+// runOptionsFor returns cfg with its labels and HTTP options passed through
+// llm's run filters, on a shallow copy, so that a model that refuses them is
+// not sent them while the others still are. The label the flow adds under
+// model.AgentNameLabel is always kept.
+func runOptionsFor(llm model.LLM, cfg *genai.GenerateContentConfig) *genai.GenerateContentConfig {
+	if cfg == nil {
+		return nil
+	}
+	lf, lok := llm.(model.RunLabelsFilter)
+	hf, hok := llm.(model.RunHTTPOptionsFilter)
+	if !lok && !hok {
+		return cfg
+	}
+	c := *cfg
+	if lok && len(c.Labels) > 0 {
+		kept := maps.Clone(lf.RunLabels(c.Labels))
+		if v, ok := c.Labels[model.AgentNameLabel]; ok {
+			if kept == nil {
+				kept = map[string]string{}
+			}
+			kept[model.AgentNameLabel] = v
+		}
+		c.Labels = kept
+	}
+	if hok && c.HTTPOptions != nil {
+		c.HTTPOptions = hf.RunHTTPOptions(c.HTTPOptions)
+	}
+	return &c
 }
 
 // shouldFallBack reports whether err moves a call on to the next model, and
