@@ -24,18 +24,41 @@ import (
 	"google.golang.org/genai"
 )
 
+// isUnion reports whether schema is an AnyOf union with no Type of its own.
+func isUnion(schema *genai.Schema) bool {
+	t := genai.Type(strings.ToUpper(string(schema.Type)))
+	return (t == "" || t == genai.TypeUnspecified) && len(schema.AnyOf) > 0
+}
+
 // matchType checks if the value matches the schema type.
 func matchType(value any, schema *genai.Schema, isInput bool) (bool, error) {
 	if schema == nil {
 		return false, fmt.Errorf("schema is nil")
 	}
 
-	if value == nil {
-		return schema.Nullable != nil && *schema.Nullable, nil
+	if value == nil && schema.Nullable != nil && *schema.Nullable {
+		return true, nil
+	}
+
+	// A schema that sets Type keeps validating against Type alone.
+	if isUnion(schema) {
+		for _, branch := range schema.AnyOf {
+			// An object branch reports a mismatch as an error, so an error
+			// rules out only that branch.
+			if ok, _ := matchType(value, branch, isInput); ok {
+				return true, nil
+			}
+		}
+		return false, nil
 	}
 
 	// Convert type to upper case to match the type in the schema.
-	switch genai.Type(strings.ToUpper(string(schema.Type))) {
+	schemaType := genai.Type(strings.ToUpper(string(schema.Type)))
+	if value == nil {
+		return schemaType == genai.TypeNULL, nil
+	}
+
+	switch schemaType {
 	case genai.TypeString:
 		_, ok := value.(string)
 		return ok, nil
@@ -76,6 +99,8 @@ func matchType(value any, schema *genai.Schema, isInput bool) (bool, error) {
 		}
 		err := ValidateMapOnSchema(obj, schema, isInput)
 		return err == nil, err
+	case genai.TypeNULL:
+		return false, nil
 	default:
 		return false, fmt.Errorf("unsupported type: %s", schema.Type)
 	}
@@ -106,6 +131,9 @@ func ValidateMapOnSchema(args map[string]any, schema *genai.Schema, isInput bool
 		ok, err := matchType(value, propSchema, isInput)
 		if err != nil {
 			return fmt.Errorf("%s arg: '%q' validation failed: %w", argType, key, err)
+		}
+		if !ok && isUnion(propSchema) {
+			return fmt.Errorf("%s arg: '%q' matches none of the %d anyOf schemas, got %T", argType, key, len(propSchema.AnyOf), value)
 		}
 		if !ok {
 			return fmt.Errorf("%s arg: '%q' type mismatch, expected schema type %s, got value %v of type %T", argType, key, propSchema.Type, value, value)
