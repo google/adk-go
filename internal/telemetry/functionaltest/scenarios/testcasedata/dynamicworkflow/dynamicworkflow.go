@@ -50,13 +50,16 @@ func (s Scenario) Variant() string { return string(s.Failure) }
 func (s Scenario) WantErr() bool { return s.Failure != NoFailure }
 
 // Matrix returns every failure mode under every capture mode and schema
-// version.
+// version, plus a targeted experimental opt-in case for the default variant.
 func Matrix() []testcasedata.Case {
-	return testcasedata.Matrix(
-		Scenario{NoFailure},
-		Scenario{StaticNodeError},
-		Scenario{DynamicNodeError},
-		Scenario{FirstAgentError},
-		Scenario{SecondAgentError},
+	return append(
+		testcasedata.Matrix(
+			Scenario{NoFailure},
+			Scenario{StaticNodeError},
+			Scenario{DynamicNodeError},
+			Scenario{FirstAgentError},
+			Scenario{SecondAgentError},
+		),
+		testcasedata.ExperimentalCase144(Scenario{NoFailure}),
 	)
 }

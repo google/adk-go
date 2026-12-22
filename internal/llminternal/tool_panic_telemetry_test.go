@@ -204,21 +204,14 @@ func TestLiveStreamingToolPanicIsRecordedOnItsOwnSpan(t *testing.T) {
 				Agent:        &mockAgent{name: "agent_1"},
 			})
 
-			liveSess := newLiveSessionImpl()
-			liveSess.activeTools = make(map[string][]activeTask)
-			if _, err := (&Flow{}).handleLiveFunctionCalls(invCtx, toolsDict, resp, liveSess); err != nil {
+			streams := newToolStreams(nil)
+			if _, err := (&Flow{}).handleLiveFunctionCalls(invCtx, toolsDict, resp, streams); err != nil {
 				t.Fatalf("handleLiveFunctionCalls() error = %v", err)
 			}
 			// The stream runs in its own goroutine. It is done once it has
 			// deregistered itself, which it does as it unwinds.
 			deadline := time.Now().Add(5 * time.Second)
-			for {
-				liveSess.mu.Lock()
-				running := len(liveSess.activeTools["custom_stream"])
-				liveSess.mu.Unlock()
-				if running == 0 {
-					break
-				}
+			for trackedStreamCountFor(streams, "custom_stream") != 0 {
 				if time.Now().After(deadline) {
 					t.Fatal("the streaming tool is still registered after it panicked")
 				}

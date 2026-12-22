@@ -63,10 +63,12 @@ type SkipSummarizationResultDisplayer interface {
 	DisplayResultOnSkipSummarization() bool
 }
 
-// PanicError is a panic recovered from a tool's handler, or from a callback
-// that ran for a call of the tool. Its message includes the panic value and the
+// PanicError is a panic recovered from a tool's handler, from a callback that
+// ran for a call of the tool, or from a plugin's lifecycle callback, which has
+// no tool behind it at all. Its message includes the panic value and the
 // stack, so callbacks and plugins can record them, but the flow must not show
-// it to the model.
+// it to the model, and neither must an error that leaves the process: use
+// Redacted for those.
 type PanicError struct {
 	msg string
 	// redacted is msg without the panic value and the stack.
@@ -90,6 +92,19 @@ func NewCallbackPanicError(callback, toolName string, value any, stack []byte) *
 
 func newPanicError(redacted string, value any, stack []byte) *PanicError {
 	return &PanicError{msg: fmt.Sprintf("%s: %v\nstack: %s", redacted, value, stack), redacted: redacted}
+}
+
+// NewPluginPanicError returns the error for the value a plugin's callback
+// panicked with, recovered at the stack given. callback is the kind of
+// callback, such as "BeforeRunCallback".
+//
+// A plugin's callback is not tied to one tool, so the message names the plugin
+// instead. It is still a *PanicError, because a plugin runs for a sub-agent
+// call as well: agenttool starts its sub-runner with the parent's plugins, so
+// the error reaches the parent's flow as a tool error, and ModelErrorText has
+// to recognize it there.
+func NewPluginPanicError(pluginName, callback string, value any, stack []byte) *PanicError {
+	return newPanicError(fmt.Sprintf("plugin %q panicked in %s", pluginName, callback), value, stack)
 }
 
 func (e *PanicError) Error() string { return e.msg }

@@ -26,13 +26,11 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
-	"google.golang.org/adk/v2/internal/adkcontext"
 	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
@@ -762,39 +760,6 @@ func toolNotFoundResponse(toolName string, availableTools []string) map[string]a
 	return map[string]any{"error": fmt.Sprintf("Invoking `%s()` failed as no tool with that name is available. The tools you can call are: %s. You could retry, but it is IMPORTANT that you only call a tool from that list.", toolName, available)}
 }
 
-type cancelledToolContext struct {
-	agent.Context
-	// Marker: this is one of ADK's own context types, so the identity procedure
-	// asks it rather than reading a session it does not have. Without it the
-	// procedure would fall back to the embedded tool context's Session(), which
-	// is nil by design, and a streaming tool that re-derives its context would
-	// lose the acting user.
-	adkcontext.Marker
-	cancelCtx context.Context
-}
-
-func (c *cancelledToolContext) Done() <-chan struct{} {
-	return c.cancelCtx.Done()
-}
-
-func (c *cancelledToolContext) Err() error {
-	return c.cancelCtx.Err()
-}
-
-func (c *cancelledToolContext) Deadline() (deadline time.Time, ok bool) {
-	return c.cancelCtx.Deadline()
-}
-
-func (c *cancelledToolContext) Value(key any) any {
-	// Fails closed rather than dereferencing: this type carries the identity
-	// marker, so the identity procedure asks it directly, and that ask can arrive
-	// from inside http.RoundTripper where net/http does not recover.
-	if c == nil || c.cancelCtx == nil {
-		return nil
-	}
-	return c.cancelCtx.Value(key)
-}
-
 // displayableToolResultText renders a tool result as text for the case where
 // SkipSummarization suppresses the LLM's own summary of it. It returns
 // ok=false for results that carry nothing worth showing: error responses,
@@ -851,11 +816,11 @@ func (f *Flow) handleFunctionCalls(ctx agent.InvocationContext, toolsDict map[st
 	return f.executeFunctionCalls(ctx, toolsDict, resp, toolConfirmations, nil)
 }
 
-func (f *Flow) handleLiveFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, liveSess *liveSessionImpl) (*session.Event, error) {
-	return f.executeFunctionCalls(ctx, toolsDict, resp, nil, liveSess)
+func (f *Flow) handleLiveFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, streams *toolStreams) (*session.Event, error) {
+	return f.executeFunctionCalls(ctx, toolsDict, resp, nil, streams)
 }
 
-func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, liveSess *liveSessionImpl) (mergedEvent *session.Event, err error) {
+func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[string]tool.Tool, resp *model.LLMResponse, toolConfirmations map[string]*toolconfirmation.ToolConfirmation, streams *toolStreams) (mergedEvent *session.Event, err error) {
 	fnCalls := utils.FunctionCalls(resp.Content)
 	// adk-python lists tools in declaration order; toolsDict is a map, so the
 	// names are sorted to keep the not-found error text deterministic.
@@ -872,6 +837,11 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 	}
 
 	fnResponseEvents := make([]*session.Event, len(fnCalls))
+
+	var liveSessionID string
+	if streams != nil {
+		liveSessionID = resp.LiveSessionID
+	}
 
 	// Tool calls run via the context's task runner: concurrent goroutines by
 	// default, or a caller-installed runner (platform.WithTaskRunner).
@@ -893,7 +863,7 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 				}
 				span.End()
 			}()
-			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, liveSess)
+			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, streams, liveSessionID)
 			completed = true
 		}
 	}
@@ -914,7 +884,8 @@ func (f *Flow) executeFunctionCall(
 	toolNames []string,
 	fnCall *genai.FunctionCall,
 	toolConfirmations map[string]*toolconfirmation.ToolConfirmation,
-	liveSess *liveSessionImpl,
+	streams *toolStreams,
+	liveSessionID string,
 ) *session.Event {
 	var confirmation *toolconfirmation.ToolConfirmation
 	if toolConfirmations != nil {
@@ -935,7 +906,7 @@ func (f *Flow) executeFunctionCall(
 	if fnCall.Name == "stop_streaming" {
 		funcToStop, _ := fnCall.Args["function_name"].(string)
 		var status string
-		if liveSess != nil && liveSess.CancelAllStreamingTools(funcToStop) {
+		if streams != nil && streams.cancelAllFor(funcToStop) {
 			status = fmt.Sprintf("Successfully stopped all running instances of %s", funcToStop)
 		} else {
 			status = fmt.Sprintf("No active streaming function named %s found", funcToStop)
@@ -967,7 +938,7 @@ func (f *Flow) executeFunctionCall(
 				}
 			}
 		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, liveSess)
+			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, args, streams)
 		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 			err := newToolNotFoundError(fnCall.Name, toolNames)
 			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -1026,6 +997,7 @@ func (f *Flow) executeFunctionCall(
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: liveSessionID,
 	}
 	ev.Author = toolCallCtx.Agent().Name()
 	ev.Branch = toolCallCtx.Branch()
@@ -1142,30 +1114,6 @@ func recordRecoveredToolPanic(toolCtx agent.Context, err error) {
 	telemetry.RecordPanic(trace.SpanFromContext(toolCtx), panicErr)
 }
 
-// recoverStreamPanic returns the stream of streamTool with a panic in it turned
-// into the error a panicking streaming function tool yields.
-func recoverStreamPanic(streamTool toolinternal.StreamingFunctionTool, toolCtx agent.Context, args any) iter.Seq2[string, error] {
-	return func(yield func(string, error) bool) {
-		// Consumer panics must propagate, and a stopped consumer cannot receive errors.
-		canYield := true
-		callerYield := yield
-		yield = func(chunk string, err error) bool {
-			canYield = false
-			canYield = callerYield(chunk, err)
-			return canYield
-		}
-		defer func() {
-			if r := recover(); r != nil {
-				if !canYield {
-					panic(r)
-				}
-				yield("", toolinternal.NewPanicError(streamTool.Name(), r, debug.Stack()))
-			}
-		}()
-		streamTool.RunStream(toolCtx, args)(yield)
-	}
-}
-
 func (f *Flow) runBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any) (map[string]any, error) {
 	return recoverToolPanic(toolCtx, tool.Name(), "BeforeTool", func() (map[string]any, error) {
 		if pluginManager := pluginManagerFromContext(toolCtx); pluginManager != nil {
@@ -1189,7 +1137,7 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
-func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, liveSess *liveSessionImpl) (map[string]any, error) {
+func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any, streams *toolStreams) (map[string]any, error) {
 	// A streaming tool goes through the same callback pipeline as a plain
 	// function tool, in live mode and outside it, as it does in adk-python.
 	// A callback that answers the call or fails it keeps the stream from starting.
@@ -1199,95 +1147,25 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		return f.finishToolCall(toolCtx, streamTool, args, response, cbErr)
 	}
 
-	if liveSess == nil {
-		var sb strings.Builder
-		var runErr error
-		for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
-			if err != nil {
-				runErr = err
-				break
-			}
-			sb.WriteString(chunk)
-		}
-		// The stream reports a panic as an error rather than raising it,
-		// whether it was recovered in the tool or in recoverStreamPanic, so
-		// neither reaches recoverToolPanic. The live branch below reads the
-		// same stream and records its own, on a span of its own.
-		recordRecoveredToolPanic(toolCtx, runErr)
-		var streamed map[string]any
-		if runErr == nil {
-			streamed = map[string]any{"result": sb.String()}
-		}
-		return f.finishToolCall(toolCtx, streamTool, args, streamed, runErr)
+	if streams == nil {
+		streamed, err := collectStream(toolCtx, streamTool, args)
+		return f.finishToolCall(toolCtx, streamTool, args, streamed, err)
 	}
 
-	cancelCtx, cancel := toolCtx.WithAgentCancel()
-	cancelToolCtx := &cancelledToolContext{
-		Context:   toolCtx,
-		cancelCtx: cancelCtx,
-	}
 	// The stream outlives this call, so it gets its own copy of the arguments:
 	// the before-tool callbacks' rewrites reach it, but a callback that keeps
 	// args, or an after-tool callback that edits them, never shares a map with
 	// the background goroutine.
 	streamArgs := cloneArgs(args)
-	// Registering before the after-tool callbacks run keeps a stop_streaming
-	// call from the same batch able to find this call, as it was before the
-	// callbacks ran here.
-	liveSess.RegisterStreamingTool(streamTool.Name(), callID, cancel)
 	// The after-tool callbacks see the pending-result placeholder the model
 	// gets, and one that fails the call stops the stream before it starts.
 	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
 	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
 	if cbErr != nil {
-		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
-		cancel()
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 		return map[string]any{"error": errText}, cbErr
 	}
-	// A stop_streaming call in the same batch can run while the after-tool
-	// callbacks do. It finds this tool registered, cancels it and reports
-	// success, so the stream must not start once they return.
-	if cancelCtx.Err() != nil {
-		liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
-		return response, nil
-	}
-	go func() {
-		defer func() {
-			liveSess.UnregisterStreamingTool(streamTool.Name(), callID)
-			cancel()
-		}()
-		for chunk, err := range recoverStreamPanic(streamTool, cancelToolCtx, streamArgs) {
-			select {
-			case <-cancelCtx.Done():
-				return
-			default:
-			}
-			if err != nil {
-				// This goroutine outlives the call that started it, so the
-				// tool's span has usually ended by the time the stream fails,
-				// and a span that has ended records nothing. RecordPanicSpan
-				// opens a span for the panic instead, which is what it is for.
-				if panicErr, ok := err.(*toolinternal.PanicError); ok {
-					telemetry.RecordPanicSpan(cancelToolCtx, panicErr.Redacted(), panicErr)
-				}
-				fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-				return
-			}
-			updatedContent := &genai.Content{
-				Role: "user",
-				Parts: []*genai.Part{
-					{
-						Text: fmt.Sprintf("Function %s returned: %s", streamTool.Name(), chunk),
-					},
-				},
-			}
-			if err := liveSess.Send(agent.LiveRequest{Content: updatedContent}); err != nil {
-				fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
-				return
-			}
-		}
-	}()
+	streams.start(toolCtx, streamTool, streamArgs)
 	return response, nil
 }
 
@@ -1447,6 +1325,7 @@ func mergeParallelFunctionResponseEvents(events []*session.Event) (*session.Even
 			Role:  "user",
 			Parts: parts,
 		},
+		LiveSessionID: result.LiveSessionID,
 	}
 	result.Actions = *actions
 	return result, nil
@@ -1538,8 +1417,3 @@ type pluginManager interface {
 	RunAfterToolCallback(ctx agent.Context, t tool.Tool, args, result map[string]any, err error) (map[string]any, error)
 	RunOnToolErrorCallback(ctx agent.Context, t tool.Tool, args map[string]any, err error) (map[string]any, error)
 }
-
-// Asserted rather than left to the [adkcontext.Marker] embed: dropping the embed
-// would also drop the import, breaking the build for an unrelated reason. This
-// fails on the type.
-var _ adkcontext.Source = (*cancelledToolContext)(nil)
