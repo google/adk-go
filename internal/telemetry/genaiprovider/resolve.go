@@ -24,13 +24,15 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+const maxUnwrapDepth = 64
+
 // Innermost follows m's Unwrap() model.LLM methods to the model that serves
-// its calls. A model that wraps another, such as one that adds retries, names
-// the model it wraps that way, so telemetry can report that model's provider
-// and backend: a wrapper outside ADK cannot forward [Reporter], whose type is
-// internal.
+// its calls, stopping after a fixed depth so a cyclic Unwrap chain cannot hang.
+// A model that wraps another, such as one that adds retries, names the model
+// it wraps that way, so telemetry can report that model's provider and backend:
+// a wrapper outside ADK cannot forward [Reporter], whose type is internal.
 func Innermost(m model.LLM) model.LLM {
-	for {
+	for range maxUnwrapDepth {
 		w, ok := m.(interface{ Unwrap() model.LLM })
 		if !ok {
 			return m
@@ -41,6 +43,7 @@ func Innermost(m model.LLM) model.LLM {
 		}
 		m = inner
 	}
+	return m
 }
 
 // Resolve is the gen_ai.provider.name of a call to m on backend: the one m
