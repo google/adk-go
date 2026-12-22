@@ -273,8 +273,12 @@ func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
 		}
 	}
 	text := resultSchema(&jsonschema.Schema{Type: "string"})
+	optionalText := &jsonschema.Schema{Type: "object", Properties: text.Properties}
+	objectField := resultSchema(&jsonschema.Schema{Type: "object"})
 	approved := map[string]any{"result": "approved"}
 	object := map[string]any{"approved": true}
+	objectReply := map[string]any{"result": object}
+	nested := map[string]any{"result": objectReply}
 	for _, tc := range []struct {
 		name    string
 		schema  *jsonschema.Schema
@@ -284,11 +288,37 @@ func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
 	}{
 		{name: "string field", schema: text, reply: approved, want: approved},
 		{name: "nullable object", schema: nullable, reply: approved, want: approved},
+		{name: "object field", schema: objectField, reply: objectReply, want: objectReply},
+		{name: "both objects valid", schema: objectField, reply: nested, want: nested},
 		{
-			name:   "object field",
-			schema: resultSchema(&jsonschema.Schema{Type: "object"}),
-			reply:  map[string]any{"result": object},
-			want:   map[string]any{"result": object},
+			name:   "optional object field",
+			schema: &jsonschema.Schema{Type: "object", Properties: objectField.Properties},
+			reply:  objectReply,
+			want:   objectReply,
+		},
+		{
+			name:   "optional string field with literal empty object",
+			schema: optionalText,
+			reply:  map[string]any{"result": "{}"},
+			want:   map[string]any{"result": "{}"},
+		},
+		{
+			name: "root ref declares result",
+			schema: &jsonschema.Schema{
+				Ref:  "#/$defs/Decision",
+				Defs: map[string]*jsonschema.Schema{"Decision": text},
+			},
+			reply: approved,
+			want:  approved,
+		},
+		{
+			name: "root ref to an optional result field",
+			schema: &jsonschema.Schema{
+				Ref:         "#/definitions/Decision",
+				Definitions: map[string]*jsonschema.Schema{"Decision": optionalText},
+			},
+			reply: map[string]any{"result": "{}"},
+			want:  map[string]any{"result": "{}"},
 		},
 		{name: "literal empty object", schema: text, reply: map[string]any{"result": "{}"}, want: map[string]any{"result": "{}"}},
 		{name: "literal JSON null", schema: text, reply: map[string]any{"result": "null"}, want: map[string]any{"result": "null"}},
@@ -302,10 +332,16 @@ func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
 		{name: "wrapper without a result field", schema: approvalSchema(), reply: map[string]any{"result": object}, want: object},
 		{name: "encoded object", schema: text, reply: map[string]any{"result": `{"result":"approved"}`}, want: approved},
 		{
-			name:   "encoded object with allowed extra field",
+			name:   "JSON text with an undeclared field stays literal",
 			schema: text,
 			reply:  map[string]any{"result": `{"result":"approved","extra":true}`},
-			want:   map[string]any{"result": "approved", "extra": true},
+			want:   map[string]any{"result": `{"result":"approved","extra":true}`},
+		},
+		{
+			name:    "neither the field nor the wrapped value is valid",
+			schema:  text,
+			reply:   map[string]any{"result": true},
+			wantErr: workflow.ErrInvalidResumeResponse,
 		},
 		{
 			name:    "undeclared result is a wrapper",
@@ -315,7 +351,7 @@ func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
 		},
 		{
 			name:    "payload is a wrapper even with a result field",
-			schema:  &jsonschema.Schema{Type: "object", Properties: text.Properties},
+			schema:  optionalText,
 			reply:   map[string]any{"payload": "approved"},
 			wantErr: workflow.ErrInvalidResumeResponse,
 		},

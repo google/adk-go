@@ -594,19 +594,9 @@ func validateResolved(scan *nodeScanState) (map[string]any, error) {
 		if _, done := scan.consumed[id]; done {
 			continue
 		}
-		resp := unwrapResponse(data)
-		if sc := scan.schemas[id]; sc != nil {
-			validated, err := validateResumeResponse(resp, sc)
-			// A single result can also be a field of the answer. Prefer a valid
-			// unwrapped reply so existing Go clients can still wrap whole objects.
-			_, hasResult := data["result"]
-			if err != nil && len(data) == 1 && hasResult && sc.Properties["result"] != nil {
-				validated, err = validateResumeResponse(data, sc)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
-			}
-			resp = validated
+		resp, err := validateStoredResponse(data, scan.schemas[id])
+		if err != nil {
+			return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
 		}
 		resumed[id] = resp
 	}
@@ -880,6 +870,56 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 		}
 	}
 	return nil
+}
+
+// validateStoredResponse distinguishes a result field from a FunctionResponse wrapper.
+func validateStoredResponse(data map[string]any, schema *jsonschema.Schema) (any, error) {
+	unwrapped := unwrapResponse(data)
+	result, ok := data["result"]
+	if schema == nil || len(data) != 1 || !ok || !declaresResponseField(schema, "result") {
+		return validateResumeResponse(unwrapped, schema)
+	}
+
+	// Validating the unwrapped object first can silently drop an optional result.
+	// Prefer a complete answer entered as JSON text as in adk-python, but
+	// keep the literal string if the decoded object fails validation.
+	first, fallback := any(data), unwrapped
+	if _, text := result.(string); text && isObjectAnswer(unwrapped, schema) {
+		first, fallback = unwrapped, data
+	}
+	if valid, err := validateResumeResponse(first, schema); err == nil {
+		return valid, nil
+	}
+	// Go clients can also wrap an entire object with its own result field.
+	return validateResumeResponse(fallback, schema)
+}
+
+func isObjectAnswer(value any, schema *jsonschema.Schema) bool {
+	object, _ := value.(map[string]any)
+	if len(object) == 0 {
+		return false
+	}
+	for key := range object {
+		if !declaresResponseField(schema, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolved.Schema keeps the original root, so check direct references to
+// local definitions when looking up the fields of an answer.
+func declaresResponseField(schema *jsonschema.Schema, key string) bool {
+	if schema.Properties[key] != nil {
+		return true
+	}
+	var def *jsonschema.Schema
+	if name, ok := strings.CutPrefix(schema.Ref, "#/$defs/"); ok {
+		def = schema.Defs[name]
+	} else if name, ok := strings.CutPrefix(schema.Ref, "#/definitions/"); ok {
+		def = schema.Definitions[name]
+	}
+	return def != nil && def.Properties[key] != nil
 }
 
 // unwrapResponse extracts the original value from a FunctionResponse
