@@ -20,8 +20,8 @@ import (
 )
 
 // The limits on what reading a spec may produce, so that a small spec from
-// an untrusted source cannot exhaust memory. A spec is small next to what it
-// can expand to in three ways:
+// an untrusted source cannot exhaust memory or time. A spec is small next to
+// what it can expand to, or cost, in five ways:
 //
 //   - The YAML decoder kin-openapi uses builds a separate copy of the anchored
 //     node for every alias it meets. Anchors that each alias the one before
@@ -36,6 +36,15 @@ import (
 //   - Every argument is inlined on its own, so many arguments that refer to one
 //     large schema hold it many times over, and a node that carries a long
 //     description weighs more than its count.
+//   - kin-openapi decodes untyped data, such as an extension, an example or a
+//     default, into a schema anew for every $ref that points into it, so
+//     $refs into such data that each refer to the next twice cost 2^depth
+//     decodes: 14 levels in 1.3 KB take a second. A $ref must therefore name
+//     a whole component, which is never untyped data, and is checked before
+//     the spec is decoded; real specs refer to nothing else.
+//   - kin-openapi's decoding is quadratic in nesting depth, so a 50 KB spec
+//     nested 1,000 levels deep takes seconds. The depth is checked before the
+//     spec is decoded, against [maxDepth].
 //
 // Nodes and bytes are both counted, since either alone can be kept small while
 // the other grows. Real specs stay far below every limit: the Stripe spec's
@@ -61,8 +70,19 @@ var (
 	specLimit = amount{nodes: 100_000, bytes: 16 << 20}
 )
 
+// maxDepth is how deeply a spec's objects and arrays may nest, aliases
+// followed. The Stripe spec nests 26 levels, the GitHub spec 22.
+const maxDepth = 64
+
 // errSpecTooLarge is wrapped by the error of every limit.
 var errSpecTooLarge = errors.New("spec too large")
+
+// errSpecTooDeep is the error for a spec that nests deeper than maxDepth.
+var errSpecTooDeep = fmt.Errorf("%w: it nests objects and arrays more than %d levels deep", errSpecTooLarge, maxDepth)
+
+// errRefTarget is wrapped by the error for a local $ref that does not name a
+// whole component.
+var errRefTarget = errors.New("a $ref must name a whole component, as #/components/<type>/<name>")
 
 var (
 	errAliasesTooLarge = fmt.Errorf("%w: its YAML aliases expand to more than %d nodes or %d bytes",

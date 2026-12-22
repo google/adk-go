@@ -28,6 +28,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/getkin/kin-openapi/openapi3"
+
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 )
@@ -891,49 +893,44 @@ paths:
 	}
 }
 
-func TestNewDeeplyNestedSchemaIsLinear(t *testing.T) {
+func TestSchemaMapDeeplyNestedIsLinear(t *testing.T) {
 	// When each level encoded the whole subtree below it, 1,000 nested items
-	// (25 KB of JSON) took 15 s and 7.6 GB. Allocations are counted rather
-	// than time measured, so the test does not depend on machine load: with
-	// linear work, doubling the depth about doubles them, while the old
-	// quadratic work quadrupled them.
-	nested := func(depth int) []byte {
-		schema := `{"type": "string"}`
+	// took 15 s and 7.6 GB. Specs that deep are refused before loading (see
+	// maxDepth), so the schema is built in Go and converted directly.
+	// Allocations are counted rather than time measured, so the test does not
+	// depend on machine load: with linear work, doubling the depth about
+	// doubles them, while the old quadratic work quadrupled them.
+	nested := func(depth int) *openapi3.SchemaRef {
+		s := &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"string"}}}
 		for range depth {
-			schema = `{"type": "array", "items": ` + schema + `}`
+			s = &openapi3.SchemaRef{Value: &openapi3.Schema{Type: &openapi3.Types{"array"}, Items: s}}
 		}
-		return []byte(`{"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
-  "paths": {"/x": {"post": {"operationId": "x",
-    "requestBody": {"content": {"application/json": {"schema":
-      {"type": "object", "properties": {"v": ` + schema + `}}}}},
-    "responses": {"200": {"description": "ok"}}}}}}`)
+		return s
 	}
 	allocs := func(depth int) float64 {
-		spec := nested(depth)
+		s := nested(depth)
 		return testing.AllocsPerRun(1, func() {
-			if _, err := New(Config{Spec: spec, HTTPClient: testClient}); err != nil {
+			if _, err := schemaMap(s, newSpecLimits()); err != nil {
 				t.Fatal(err)
 			}
 		})
 	}
 	if small, large := allocs(500), allocs(1000); large > 3*small {
-		t.Errorf("New allocated %.0f times at depth 1000 and %.0f at depth 500, want about twice as many", large, small)
+		t.Errorf("schemaMap allocated %.0f times at depth 1000 and %.0f at depth 500, want about twice as many", large, small)
 	}
 
 	const depth = 1000
-	ts, err := New(Config{Spec: nested(depth), HTTPClient: testClient})
+	v, err := schemaMap(nested(depth), newSpecLimits())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tl, _ := ts.Tool("x")
-	v, _ := tl.Declaration().ParametersJsonSchema.(map[string]any)["properties"].(map[string]any)["v"].(map[string]any)
 	levels := 0
 	for v["type"] == "array" {
 		v, _ = v["items"].(map[string]any)
 		levels++
 	}
 	if levels != depth || v["type"] != "string" {
-		t.Errorf("declaration has %d array levels over %v, want %d over a string", levels, v["type"], depth)
+		t.Errorf("schema has %d array levels over %v, want %d over a string", levels, v["type"], depth)
 	}
 }
 

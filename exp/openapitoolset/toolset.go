@@ -97,9 +97,10 @@ type Toolset struct {
 
 // New parses the spec in cfg into one tool per operation, reading it with
 // kin-openapi's [openapi3.Loader]. It fails when cfg.HTTPClient or its
-// CheckRedirect is not set, when the spec is not an OpenAPI 3.0, 3.1 or 3.2 document in JSON or YAML
-// (a Swagger 2.0 document, or one without an "openapi" version, included),
-// uses a reference to another document or one that points at nothing, has an
+// CheckRedirect is not set, when the spec is not an OpenAPI 3.0, 3.1 or 3.2
+// document in JSON or YAML (a Swagger 2.0 document, or one without an
+// "openapi" version, included), uses a reference to another document, one
+// that points at nothing or one that does not name a whole component, has an
 // operation that cannot be parsed, or is larger than the limits in the
 // package documentation allow.
 //

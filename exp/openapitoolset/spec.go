@@ -62,7 +62,7 @@ var httpMethods = []string{"get", "post", "put", "delete", "patch", "head", "opt
 // no server; a document with no version, such as one that is not a spec at
 // all, would give a toolset with no tools.
 func loadSpec(data []byte, lim *specLimits) (*openapi3.T, error) {
-	if err := checkYAMLAliases(data, &lim.aliases); err != nil {
+	if err := checkShape(data, lim); err != nil {
 		return nil, err
 	}
 	loader := openapi3.NewLoader()
@@ -76,27 +76,6 @@ func loadSpec(data []byte, lim *specLimits) (*openapi3.T, error) {
 		return nil, fmt.Errorf("%w: openapi version %q", errUnsupportedVersion, doc.OpenAPI)
 	}
 	return doc, nil
-}
-
-// checkYAMLAliases spends what expanding the aliases in data would add from
-// b, and returns b's error once it is spent. It parses data into a node
-// tree, where an alias stays a pointer to its anchor, and measures each
-// anchor's expansion once. JSON has no aliases, so a JSON document is not
-// parsed twice; data that does not parse is left for the loader to report.
-func checkYAMLAliases(data []byte, b *budget) error {
-	if json.Valid(data) {
-		return nil
-	}
-	var root yaml.Node
-	if err := yaml.Unmarshal(data, &root); err != nil {
-		return nil
-	}
-	c := aliasCounter{
-		budget: b,
-		sizes:  map[*yaml.Node]amount{},
-		open:   map[*yaml.Node]bool{},
-	}
-	return c.walk(&root)
 }
 
 // aliasCounter spends what a YAML tree's aliases expand to from a budget.

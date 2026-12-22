@@ -64,13 +64,19 @@
 //     version, or a newer release kin-openapi does not list yet. adk-python
 //     reads any document as OpenAPI 3, which drops a Swagger spec's parameter
 //     types, host and body parameters.
-//   - A spec is refused when reading it would produce more than these
-//     limits allow, so that a small spec cannot exhaust memory: its YAML
-//     aliases may add at most 100,000 nodes or 1 MiB of keys and values when
-//     expanded, and the argument schemas of the whole spec, with their
-//     references inlined, may hold at most 100,000 nodes or 16 MiB of
-//     keywords together. Real specs use a small fraction of each. adk-python
-//     has neither limit.
+//   - A spec is refused when reading it would cost more than these limits
+//     allow, so that a small spec cannot exhaust memory or time: its objects
+//     and arrays may nest at most 64 levels deep; its YAML aliases may add at
+//     most 100,000 nodes or 1 MiB of keys and values when expanded; and the
+//     argument schemas of the whole spec, with their references inlined, may
+//     hold at most 100,000 nodes or 16 MiB of keywords together. Real specs
+//     use a small fraction of each. adk-python has none of these limits.
+//   - A local $ref must name a whole component, as
+//     #/components/schemas/Pet, and may not point inside one, into paths or
+//     into an extension. kin-openapi decodes the untyped data such a $ref can
+//     reach anew for each reference, which a small spec can make take minutes;
+//     adk-python follows any local JSON pointer. Real specs refer to whole
+//     components only.
 //   - [RESTAPITool.Operation] leaves the operation's $ref references in place,
 //     where adk-python inlines them.
 //   - A cookie parameter whose value has a '"', ';', '\', control or
