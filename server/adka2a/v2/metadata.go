@@ -49,6 +49,7 @@ func withoutInternalMetadata(meta map[string]any) map[string]any {
 var (
 	customMetaTaskIDKey    = ToADKMetaKey("task_id")
 	customMetaContextIDKey = ToADKMetaKey("context_id")
+	customMetaResponseKey  = ToADKMetaKey("response")
 
 	metadataEscalateKey        = ToA2AMetaKey("escalate")
 	metadataTransferToAgentKey = ToA2AMetaKey("transfer_to_agent")

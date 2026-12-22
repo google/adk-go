@@ -18,13 +18,16 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"log/slog"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
@@ -436,6 +439,9 @@ func TestExecutor_Callbacks(t *testing.T) {
 				return fmt.Errorf("fail!")
 			},
 			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				if err == nil || err.Error() != "fail!" {
+					return fmt.Errorf("got err = %v, want %q", err, "fail!")
+				}
 				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("bar"))
 				return nil
 			},
@@ -462,9 +468,31 @@ func TestExecutor_Callbacks(t *testing.T) {
 			},
 		},
 		{
+			name: "intercept multi-llm failure",
+			events: []*session.Event{
+				{LLMResponse: model.LLMResponse{ErrorCode: "418", ErrorMessage: "I'm a teapot"}},
+				{LLMResponse: model.LLMResponse{ErrorCode: "500", ErrorMessage: "second error"}},
+			},
+			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				if err == nil {
+					return fmt.Errorf("expected non-nil error in AfterExecuteCallback")
+				}
+				finalUpdate.Status.Message = a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("intercepted: "+err.Error()))
+				return nil
+			},
+			wantEvents: []a2a.Event{
+				a2a.NewStatusUpdateEvent(task, a2a.TaskStateWorking, nil),
+				newFinalStatusUpdate(task, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(`intercepted: llm error response (code 418): "I'm a teapot"`))),
+			},
+		},
+		{
 			name:               "intercept session setup failure",
 			createSessionFails: true,
 			afterExecution: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+				want := "failed to create a session: session creation failed"
+				if err == nil || err.Error() != want {
+					return fmt.Errorf("got err = %v, want %q", err, want)
+				}
 				eventCount := 0
 				for range ctx.ReadonlyState().All() {
 					eventCount++
@@ -1118,35 +1146,72 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 		afterEvent         AfterEventCallback
 		exposeErrorDetails bool
 		wantErrorText      string
+		wantWarnCount      int
+		wantCallbackErr    string
 	}{
 		{
 			name:               "session setup failure exposes details",
 			createSessionFails: true,
 			exposeErrorDetails: true,
 			wantErrorText:      "failed to create a session: session creation failed",
+			wantCallbackErr:    "failed to create a session: session creation failed",
 		},
 		{
 			name:               "session setup failure redacted by default",
 			createSessionFails: true,
 			wantErrorText:      "agent run failed",
+			wantWarnCount:      1,
+			wantCallbackErr:    "failed to create a session: session creation failed",
 		},
 		{
 			name:               "agent run failure exposes details",
 			agentRunFails:      fmt.Errorf("database connection refused"),
 			exposeErrorDetails: true,
 			wantErrorText:      "agent run failed: database connection refused",
+			wantCallbackErr:    "database connection refused",
 		},
 		{
-			name:          "agent run failure redacted by default",
-			agentRunFails: fmt.Errorf("database connection refused"),
-			wantErrorText: "agent run failed",
+			name:            "agent run failure redacted by default",
+			agentRunFails:   fmt.Errorf("database connection refused"),
+			wantErrorText:   "agent run failed",
+			wantWarnCount:   1,
+			wantCallbackErr: "database connection refused",
 		},
 		{
 			name: "llm failure always relays error response",
 			events: []*session.Event{
 				{LLMResponse: model.LLMResponse{ErrorCode: "503", ErrorMessage: "model overloaded"}},
 			},
-			wantErrorText: `llm error response (code 503): "model overloaded"`,
+			wantErrorText:   `llm error response (code 503): "model overloaded"`,
+			wantCallbackErr: `llm error response (code 503): "model overloaded"`,
+		},
+		{
+			name: "relayed remote agent failure redacted by default",
+			events: []*session.Event{
+				{
+					LLMResponse: model.LLMResponse{
+						ErrorMessage:   "agent run failed: downstream db secret",
+						CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+					},
+				},
+			},
+			wantErrorText:   "agent run failed",
+			wantWarnCount:   1,
+			wantCallbackErr: "downstream db secret",
+		},
+		{
+			name: "relayed remote agent failure exposes details",
+			events: []*session.Event{
+				{
+					LLMResponse: model.LLMResponse{
+						ErrorMessage:   "agent run failed: downstream db secret",
+						CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+					},
+				},
+			},
+			exposeErrorDetails: true,
+			wantErrorText:      `llm error response: "agent run failed: downstream db secret"`,
+			wantCallbackErr:    "downstream db secret",
 		},
 		{
 			name: "processor failure exposes details",
@@ -1158,6 +1223,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			},
 			exposeErrorDetails: true,
 			wantErrorText:      "processor failed: plugin aborted execution",
+			wantCallbackErr:    "plugin aborted execution",
 		},
 		{
 			name: "processor failure redacted by default",
@@ -1167,21 +1233,31 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			afterEvent: func(ctx ExecutorContext, event *session.Event, processed *a2a.TaskArtifactUpdateEvent) error {
 				return fmt.Errorf("plugin aborted execution")
 			},
-			wantErrorText: "agent run failed",
+			wantErrorText:   "agent run failed",
+			wantWarnCount:   1,
+			wantCallbackErr: "plugin aborted execution",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			warns := &warnLogRecorder{}
+			ctx := log.AttachLogger(t.Context(), slog.New(warns))
+
 			agent, err := newEventReplayAgent(tc.events, tc.agentRunFails)
 			if err != nil {
 				t.Fatalf("newEventReplayAgent() error = %v, want nil", err)
 			}
 			sessionService := &testSessionService{Service: session.InMemoryService(), createErr: tc.createSessionFails}
 			runnerConfig := runner.Config{AppName: agent.Name(), Agent: agent, SessionService: sessionService}
+			var gotCallbackErr error
 			executor := NewExecutor(ExecutorConfig{
 				RunnerConfig:       runnerConfig,
 				AfterEventCallback: tc.afterEvent,
+				AfterExecuteCallback: func(ctx ExecutorContext, finalUpdate *a2a.TaskStatusUpdateEvent, err error) error {
+					gotCallbackErr = err
+					return nil
+				},
 				ExposeErrorDetails: tc.exposeErrorDetails,
 			})
 
@@ -1193,7 +1269,7 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			}
 
 			var finalStatus *a2a.TaskStatusUpdateEvent
-			for event, err := range executor.Execute(t.Context(), reqCtx) {
+			for event, err := range executor.Execute(ctx, reqCtx) {
 				if err != nil {
 					t.Fatalf("executor.Execute() error = %v, want nil", err)
 				}
@@ -1215,6 +1291,16 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			isErr, _ := finalStatus.Status.Message.Parts[0].Metadata[metadataIsErrMessageKey].(bool)
 			if !isErr {
 				t.Errorf("metadataIsErrMessageKey = %v, want true", isErr)
+			}
+			if gotCallbackErr == nil || !strings.Contains(gotCallbackErr.Error(), tc.wantCallbackErr) {
+				t.Errorf("AfterExecuteCallback err = %v, want containing %q", gotCallbackErr, tc.wantCallbackErr)
+			}
+			gotWarns := warns.agentRunFailedWarns()
+			if len(gotWarns) != tc.wantWarnCount {
+				t.Fatalf("got %d warn logs, want %d", len(gotWarns), tc.wantWarnCount)
+			}
+			if tc.wantWarnCount > 0 && !strings.Contains(gotWarns[0].errText, tc.wantCallbackErr) {
+				t.Errorf("logged error = %q, want containing %q", gotWarns[0].errText, tc.wantCallbackErr)
 			}
 		})
 	}

@@ -169,10 +169,15 @@ type ExecutorConfig struct {
 	A2AExecutionCleanupCallback A2AExecutionCleanupCallback
 
 	// ExposeErrorDetails controls whether raw error details from a failed agent run
-	// are sent to the peer in the final failed task status message.
+	// (including relayed failures from remote A2A sub-agents) are sent to the peer
+	// in the final failed task status message.
 	// When false (the default), a generic message ("agent run failed") is sent to
 	// avoid exposing internal details across trust domains. The original error is
 	// logged server-side and passed to AfterExecuteCallback.
+	//
+	// Model error responses (events carrying an LLMResponse ErrorCode or ErrorMessage
+	// from a model backend rather than a remote A2A peer) are still relayed to the
+	// peer without emitting a redaction warning log, matching adk-python.
 	//
 	// Note that this only applies to task status updates. Errors yielded directly by
 	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered

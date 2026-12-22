@@ -15,11 +15,16 @@
 package adka2a
 
 import (
+	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
@@ -575,24 +580,242 @@ func makeTerminalEvents(processor *eventProcessor) []a2a.Event {
 	return result
 }
 
+type recordedWarn struct {
+	message string
+	errText string
+}
+
+type warnLogRecorder struct {
+	mu      sync.Mutex
+	records []recordedWarn
+}
+
+func (r *warnLogRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *warnLogRecorder) Handle(_ context.Context, rec slog.Record) error {
+	if rec.Level != slog.LevelWarn {
+		return nil
+	}
+	var errText string
+	rec.Attrs(func(attr slog.Attr) bool {
+		if attr.Key == "error" {
+			errText = attr.Value.String()
+			return false
+		}
+		return true
+	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, recordedWarn{message: rec.Message, errText: errText})
+	return nil
+}
+
+func (r *warnLogRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *warnLogRecorder) WithGroup(string) slog.Handler      { return r }
+
+func (r *warnLogRecorder) agentRunFailedWarns() []recordedWarn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []recordedWarn
+	for _, rec := range r.records {
+		if rec.message == "agent run failed" {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func TestEventProcessor_MakeTaskFailedEvent(t *testing.T) {
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
 	cause := errors.New("internal db connection refused")
 
-	t.Run("redacted by default", func(t *testing.T) {
+	t.Run("redacted by default logs warning", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
 		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
-		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		event := processor.makeTaskFailedEvent(ctx, cause, nil)
 		if got := event.Status.Message.Parts[0].Text(); got != "agent run failed" {
 			t.Fatalf("task status message = %q, want %q", got, "agent run failed")
 		}
+		gotWarns := warns.agentRunFailedWarns()
+		if len(gotWarns) != 1 {
+			t.Fatalf("got %d warn logs, want 1", len(gotWarns))
+		}
+		if gotWarns[0].errText != cause.Error() {
+			t.Fatalf("logged error = %q, want %q", gotWarns[0].errText, cause.Error())
+		}
 	})
 
-	t.Run("exposed when configured", func(t *testing.T) {
+	t.Run("exposed when configured skips warning", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
 		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), true)
-		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		event := processor.makeTaskFailedEvent(ctx, cause, nil)
 		if got := event.Status.Message.Parts[0].Text(); got != cause.Error() {
 			t.Fatalf("task status message = %q, want %q", got, cause.Error())
+		}
+		if gotWarns := warns.agentRunFailedWarns(); len(gotWarns) != 0 {
+			t.Fatalf("got %d warn logs, want 0", len(gotWarns))
+		}
+	})
+}
+
+func TestEventProcessor_RemoteAgentErrorRedaction(t *testing.T) {
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
+
+	testCases := []struct {
+		name               string
+		event              *session.Event
+		exposeErrorDetails bool
+		wantArtifact       bool
+		wantParts          []string
+		wantWarnCount      int
+		wantWarnContain    string
+		wantCauseContain   string
+	}{
+		{
+			name: "ADK remote peer failure redacted by default",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorMessage:   "agent run failed: internal db connection refused",
+					CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+				},
+			},
+			wantParts:        []string{"agent run failed"},
+			wantWarnCount:    1,
+			wantWarnContain:  "internal db connection refused",
+			wantCauseContain: "internal db connection refused",
+		},
+		{
+			name: "non-ADK remote peer plain text failure stripped and redacted by default",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content:        genai.NewContentFromText("postgres://user:pass@10.0.0.5:5432/db", genai.RoleModel),
+					ErrorMessage:   "postgres://user:pass@10.0.0.5:5432/db",
+					CustomMetadata: map[string]any{customMetaContextIDKey: "remote-ctx-1"},
+				},
+			},
+			wantParts:        []string{"agent run failed"},
+			wantWarnCount:    1,
+			wantWarnContain:  "postgres://user:pass@10.0.0.5:5432/db",
+			wantCauseContain: "postgres://user:pass@10.0.0.5:5432/db",
+		},
+		{
+			name: "remote peer failure via response metadata redacted while keeping extra non-error part",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content:        genai.NewContentFromText("additional details", genai.RoleModel),
+					ErrorMessage:   "agent run failed: upstream unauthorized",
+					CustomMetadata: map[string]any{customMetaResponseKey: map[string]any{"id": "t-1"}},
+				},
+			},
+			wantArtifact:     true,
+			wantParts:        []string{"agent run failed", "additional details"},
+			wantWarnCount:    1,
+			wantWarnContain:  "upstream unauthorized",
+			wantCauseContain: "upstream unauthorized",
+		},
+		{
+			name: "remote peer failure exposed when configured",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorMessage:   "agent run failed: internal db connection refused",
+					CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+				},
+			},
+			exposeErrorDetails: true,
+			wantParts:          []string{`llm error response: "agent run failed: internal db connection refused"`},
+			wantWarnCount:      0,
+			wantCauseContain:   "internal db connection refused",
+		},
+		{
+			name: "model backend LLM error stays relayed even when redacted",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorCode:    "503",
+					ErrorMessage: "model overloaded",
+				},
+			},
+			wantParts:        []string{`llm error response (code 503): "model overloaded"`},
+			wantWarnCount:    0,
+			wantCauseContain: "model overloaded",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			warns := &warnLogRecorder{}
+			ctx := log.AttachLogger(t.Context(), slog.New(warns))
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), tc.exposeErrorDetails)
+
+			artifact, err := processor.process(ctx, tc.event)
+			if err != nil {
+				t.Fatalf("processor.process() error = %v, want nil", err)
+			}
+			if (artifact != nil) != tc.wantArtifact {
+				t.Fatalf("processor.process() artifact = %v, wantArtifact=%v", artifact, tc.wantArtifact)
+			}
+			if processor.failedCause == nil || !strings.Contains(processor.failedCause.Error(), tc.wantCauseContain) {
+				t.Fatalf("failedCause = %v, want containing %q", processor.failedCause, tc.wantCauseContain)
+			}
+
+			finalStatus := processor.makeFinalStatusUpdate()
+			if finalStatus == nil || finalStatus.Status.State != a2a.TaskStateFailed {
+				t.Fatalf("finalStatus = %v, want TaskStateFailed", finalStatus)
+			}
+			gotParts := finalStatus.Status.Message.Parts
+			if len(gotParts) != len(tc.wantParts) {
+				t.Fatalf("len(Parts) = %d, want %d (%v)", len(gotParts), len(tc.wantParts), gotParts)
+			}
+			for i, wantText := range tc.wantParts {
+				if gotParts[i].Text() != wantText {
+					t.Fatalf("Parts[%d].Text() = %q, want %q", i, gotParts[i].Text(), wantText)
+				}
+			}
+
+			gotWarns := warns.agentRunFailedWarns()
+			if len(gotWarns) != tc.wantWarnCount {
+				t.Fatalf("got %d warn logs, want %d", len(gotWarns), tc.wantWarnCount)
+			}
+			if tc.wantWarnCount > 0 && !strings.Contains(gotWarns[0].errText, tc.wantWarnContain) {
+				t.Fatalf("logged error = %q, want containing %q", gotWarns[0].errText, tc.wantWarnContain)
+			}
+		})
+	}
+
+	t.Run("second non-ADK remote peer failure still strips raw error from artifact", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+
+		first := &session.Event{
+			LLMResponse: model.LLMResponse{
+				ErrorMessage:   "agent run failed: first failure",
+				CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+			},
+		}
+		second := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content:        genai.NewContentFromText("postgres://secret-second-failure", genai.RoleModel),
+				ErrorMessage:   "postgres://secret-second-failure",
+				CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-2"},
+			},
+		}
+		if _, err := processor.process(ctx, first); err != nil {
+			t.Fatalf("first processor.process() error = %v", err)
+		}
+		artifact, err := processor.process(ctx, second)
+		if err != nil {
+			t.Fatalf("second processor.process() error = %v", err)
+		}
+		if artifact != nil {
+			t.Fatalf("second processor.process() artifact = %v, want nil (raw error text must be stripped)", artifact)
+		}
+		finalStatus := processor.makeFinalStatusUpdate()
+		if len(finalStatus.Status.Message.Parts) != 1 || finalStatus.Status.Message.Parts[0].Text() != "agent run failed" {
+			t.Fatalf("finalStatus parts = %v, want single redacted part", finalStatus.Status.Message.Parts)
 		}
 	})
 }
