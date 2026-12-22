@@ -1612,6 +1612,7 @@ func TestGetAuthCredential_ConcurrentRevocationSerializesAndEvicts(t *testing.T)
 func TestGetAuthCredential_CancelDuringFallbackRefresh(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	release := make(chan struct{})
 	var tokenRequests atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1621,10 +1622,12 @@ func TestGetAuthCredential_CancelDuringFallbackRefresh(t *testing.T) {
 			return
 		}
 		cancel()
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"server_error"}`))
+		// Hold the answer until the test has its result, so the refresh is
+		// still in flight when the cancellation lands.
+		<-release
 	}))
 	t.Cleanup(ts.Close)
+	t.Cleanup(func() { close(release) })
 	cfg := codeConfig(ts.URL)
 	svc := newFakeService()
 	svc.put(t, cfg, oauthCred(toolauth.OAuth2Auth{
