@@ -420,6 +420,49 @@ func TestSaveZeroByteArtifact(t *testing.T) {
 	}
 }
 
+func TestDisplayNameRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		displayName string
+		custom      map[string]any
+		wantCustom  map[string]any
+	}{
+		{"no custom metadata", "Q3 report.pdf", nil, map[string]any{}},
+		{"with custom metadata", "Q3 report.pdf", map[string]any{"k": "v"}, map[string]any{"k": "v"}},
+		{"reserved key is ignored", "", map[string]any{"adkDisplayName": "x"}, map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newGCSServiceForTesting("display-name")
+			req := saveReq()
+			req.Part.InlineData.DisplayName = tc.displayName
+			req.CustomMetadata = tc.custom
+			if _, err := svc.Save(t.Context(), req); err != nil {
+				t.Fatalf("Save() error = %v", err)
+			}
+
+			loaded, err := svc.Load(t.Context(), &artifact.LoadRequest{
+				AppName: "app", UserID: "user", SessionID: "session", FileName: "file",
+			})
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if diff := cmp.Diff(req.Part, loaded.Part); diff != "" {
+				t.Errorf("Load() part mismatch (-want +got):\n%s", diff)
+			}
+
+			version, err := svc.GetArtifactVersion(t.Context(), &artifact.GetArtifactVersionRequest{
+				AppName: "app", UserID: "user", SessionID: "session", FileName: "file",
+			})
+			if err != nil {
+				t.Fatalf("GetArtifactVersion() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantCustom, version.ArtifactVersion.CustomMetadata); diff != "" {
+				t.Errorf("custom metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestGCSLegacyOneBasedObjects verifies that buckets written under the earlier
 // 1-based numbering (objects /1, /2 with no /0) continue working without
 // migration: nil addresses the latest version, explicit 0 reports not-found
