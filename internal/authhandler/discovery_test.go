@@ -64,6 +64,7 @@ func stubClientCertSource(t *testing.T, src func() (func(*tls.CertificateRequest
 			tr.Proxy = nil
 			tr.DialContext = viaTr.DialContext
 			tr.TLSClientConfig.RootCAs = viaTr.TLSClientConfig.RootCAs
+			tr.MaxConnsPerHost = viaTr.MaxConnsPerHost
 			t.Cleanup(tr.CloseIdleConnections)
 		}
 	}
@@ -670,6 +671,10 @@ func TestDiscoverAuthServerMetadata_GoogleMTLSClientCertAndPlainHostEdges(t *tes
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"issuer":"https://auth.mtls.googleapis.com","authorization_endpoint":"https://accounts.mtls.googleapis.com/auth","token_endpoint":"https://oauth2.mtls.googleapis.com/token"}`)
 		}))
+		// Counting handshakes needs both discovery requests on one connection.
+		// Without a per-host limit, the second request can dial again while the
+		// first connection is still on its way back to the idle pool.
+		client.Transport.(*http.Transport).MaxConnsPerHost = 1
 		stubClientCertSource(t, func() (func(*tls.CertificateRequestInfo) (*tls.Certificate, error), error) {
 			return func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 				probeCalls.Add(1)

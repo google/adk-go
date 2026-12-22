@@ -1537,10 +1537,10 @@ func findFunctionCalls(events []*session.Event, name string) []*genai.FunctionCa
 	return out
 }
 
-// Two parallel function calls sharing an ID must not execute without a fresh
-// confirmation when resumed after credentials arrive, even if one of the two
-// confirmations was approved before the credential pause.
-func TestWithConfirmation_ParallelDuplicateCallIDsAskAgainOnCredentialResume(t *testing.T) {
+// Two parallel calls that arrive with one ID get separate IDs, so each keeps its
+// own confirmation: once credentials arrive, only the call the user confirmed
+// runs, and neither call asks for confirmation again.
+func TestWithConfirmation_RepeatedCallIDKeepsItsOwnConfirmationOnCredentialResume(t *testing.T) {
 	var mu sync.Mutex
 	var executed []string
 	actTool, err := authtool.New(authtool.Config{
@@ -1589,6 +1589,17 @@ func TestWithConfirmation_ParallelDuplicateCallIDsAskAgainOnCredentialResume(t *
 	if len(confs) != 2 {
 		t.Fatalf("turn 1 emitted %d %s calls, want 2", len(confs), toolconfirmation.FunctionCallName)
 	}
+	dangerCall, err := toolconfirmation.OriginalCallFrom(confs[0])
+	if err != nil {
+		t.Fatalf("OriginalCallFrom(confs[0]) error = %v", err)
+	}
+	safeCall, err := toolconfirmation.OriginalCallFrom(confs[1])
+	if err != nil {
+		t.Fatalf("OriginalCallFrom(confs[1]) error = %v", err)
+	}
+	if dangerCall.ID == safeCall.ID {
+		t.Fatalf("both act_op calls kept ID %q, want the repeated ID replaced", dangerCall.ID)
+	}
 
 	turn2Msg := &genai.Content{
 		Role: genai.RoleUser,
@@ -1613,11 +1624,11 @@ func TestWithConfirmation_ParallelDuplicateCallIDsAskAgainOnCredentialResume(t *
 	mu.Lock()
 	gotExecuted := slices.Clone(executed)
 	mu.Unlock()
-	if len(gotExecuted) != 0 {
-		t.Fatalf("act_op executed %v on turn 3 without fresh confirmation, want none", gotExecuted)
+	if diff := cmp.Diff([]string{"safe:k1"}, gotExecuted); diff != "" {
+		t.Errorf("act_op runs after turn 3 mismatch (-want +got):\n%s", diff)
 	}
 	reConfs := findFunctionCalls(turn3, toolconfirmation.FunctionCallName)
-	if len(reConfs) != 2 {
-		t.Fatalf("turn 3 emitted %d %s calls, want 2", len(reConfs), toolconfirmation.FunctionCallName)
+	if len(reConfs) != 0 {
+		t.Errorf("turn 3 emitted %d %s calls, want 0", len(reConfs), toolconfirmation.FunctionCallName)
 	}
 }
