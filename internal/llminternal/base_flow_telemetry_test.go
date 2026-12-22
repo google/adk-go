@@ -474,7 +474,14 @@ type staticToken struct{}
 
 func (staticToken) Token() (*oauth2.Token, error) { return &oauth2.Token{AccessToken: "t"}, nil }
 
-// The provider follows the platform serving Claude, not its name.
+// wrappingModel serves calls with the model it embeds, but only through the
+// model.LLM methods, as a wrapper outside ADK does, and names it with Unwrap.
+type wrappingModel struct{ model.LLM }
+
+func (w wrappingModel) Unwrap() model.LLM { return w.LLM }
+
+// The provider follows the platform serving Claude, not its name, also through
+// a wrapper that names Claude with Unwrap.
 func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
 	t.Cleanup(telemetry.ApplyEnv)
 	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
@@ -485,18 +492,27 @@ func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	for _, tc := range []struct {
-		cfg  anthropicmodel.ClientConfig
-		want string
+		cfg     anthropicmodel.ClientConfig
+		wrapped bool
+		want    string
 	}{
-		{anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendAnthropic, APIKey: "k", BaseURL: server.URL}, "anthropic"},
-		{anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendVertex, Project: "p", Location: "us-east5", BaseURL: server.URL, TokenSource: staticToken{}}, "gcp.vertex_ai"},
+		{cfg: anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendAnthropic, APIKey: "k", BaseURL: server.URL}, want: "anthropic"},
+		{cfg: anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendVertex, Project: "p", Location: "us-east5", BaseURL: server.URL, TokenSource: staticToken{}}, want: "gcp.vertex_ai"},
+		{cfg: anthropicmodel.ClientConfig{Backend: anthropicmodel.BackendVertex, Project: "p", Location: "us-east5", BaseURL: server.URL, TokenSource: staticToken{}}, wrapped: true, want: "gcp.vertex_ai"},
 	} {
-		t.Run(string(tc.cfg.Backend), func(t *testing.T) {
+		name := string(tc.cfg.Backend)
+		if tc.wrapped {
+			name += "_wrapped"
+		}
+		t.Run(name, func(t *testing.T) {
 			spans := tracetest.NewInMemoryExporter()
 			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
 			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5", tc.cfg)
 			if err != nil {
 				t.Fatalf("NewModel() error = %v", err)
+			}
+			if tc.wrapped {
+				m = wrappingModel{m}
 			}
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
 			for _, err := range generateContent(ctx, m, &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hello", genai.RoleUser)}}, false) {
@@ -519,6 +535,42 @@ func TestGenerateContentProviderFollowsAnthropicBackend(t *testing.T) {
 				t.Errorf("gen_ai.provider.name = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// vertexModel is a Gemini model on Vertex AI, which reports its backend
+// rather than its provider.
+type vertexModel struct{ *mockModelForTest }
+
+func (vertexModel) GetGoogleLLMVariant() genai.Backend { return genai.BackendVertexAI }
+
+// A wrapped Gemini model's provider follows the backend the wrapped model
+// reports.
+func TestGenerateContentProviderOfAWrappedGeminiModel(t *testing.T) {
+	spans := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+	gemini := vertexModel{&mockModelForTest{
+		name: "gemini-2.5-flash",
+		generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+			return func(yield func(*model.LLMResponse, error) bool) {
+				yield(&model.LLMResponse{Content: genai.NewContentFromText("hi", genai.RoleModel)}, nil)
+			}
+		},
+	}}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	for _, err := range generateContent(ctx, wrappingModel{gemini}, &model.LLMRequest{}, false) {
+		if err != nil {
+			t.Fatalf("generateContent() error = %v", err)
+		}
+	}
+	var got string
+	for _, kv := range spans.GetSpans()[0].Attributes {
+		if kv.Key == "gen_ai.provider.name" {
+			got = kv.Value.AsString()
+		}
+	}
+	if got != "gcp.vertex_ai" {
+		t.Errorf("gen_ai.provider.name = %q, want gcp.vertex_ai", got)
 	}
 }
 

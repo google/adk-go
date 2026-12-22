@@ -24,6 +24,25 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
+// Innermost follows m's Unwrap() model.LLM methods to the model that serves
+// its calls. A model that wraps another, such as one that adds retries, names
+// the model it wraps that way, so telemetry can report that model's provider
+// and backend: a wrapper outside ADK cannot forward [Reporter], whose type is
+// internal.
+func Innermost(m model.LLM) model.LLM {
+	for {
+		w, ok := m.(interface{ Unwrap() model.LLM })
+		if !ok {
+			return m
+		}
+		inner := w.Unwrap()
+		if inner == nil {
+			return m
+		}
+		m = inner
+	}
+}
+
 // Resolve is the gen_ai.provider.name of a call to m on backend: the one m
 // reports when it is a [Reporter], else named by the model name, else by the
 // provider segment of an Apigee path, else by the backend, else unknown.
