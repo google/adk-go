@@ -28,7 +28,6 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
-	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -156,10 +155,8 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		if liveRunConfig.SaveLiveBlob {
 			audioCache = NewAudioCacheManager()
 		}
-		iCtx, _ := ctx.(*icontext.InvocationContext)
 		r := &liveRun{
 			flow:       f,
-			iCtx:       iCtx,
 			sess:       sess,
 			streams:    newToolStreams(sess.Send),
 			audioCache: audioCache,
@@ -175,7 +172,6 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 // optional audio cache (audioCache), and resolved tool lookup map.
 type liveRun struct {
 	flow       *Flow
-	iCtx       *icontext.InvocationContext
 	sess       *liveSessionImpl
 	streams    *toolStreams
 	audioCache *AudioCacheManager
@@ -210,9 +206,6 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 	reconnector := newLiveReconnector(r.flow.reconnect)
 
 	for firstConnect := true; ; firstConnect = false {
-		if r.iCtx != nil {
-			connectCfg.SessionResumption = resumptionConfig(connectCfg.SessionResumption, r.iCtx.LiveSessionResumptionHandle(), isVertexAI)
-		}
 		var handle string
 		if connectCfg.SessionResumption != nil {
 			handle = connectCfg.SessionResumption.Handle
@@ -227,6 +220,7 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 		}
 
 		res := r.newConnLoop().dialAndServe(ctx, client, connectCfg, history)
+		connectCfg.SessionResumption = resumptionConfig(connectCfg.SessionResumption, res.resumptionHandle, isVertexAI)
 		if res.dialErr != nil && firstConnect {
 			r.sess.setFinalError(fmt.Errorf("failed to connect live session: %w", res.dialErr))
 			return
@@ -328,19 +322,22 @@ type liveConnResult struct {
 	resumableErr     error
 	uptime           time.Duration
 	deliveredContent bool
+	resumptionHandle string
 }
 
 // liveConnLoop owns one live WebSocket connection from dial and initial
 // history replay through directional server-receive/server-send pump teardown.
 // A fresh liveConnLoop is created for each dial so per-connection channels and
-// state cannot leak across reconnects; fields are immutable once the pumps
-// start.
+// state cannot leak across reconnects.
 type liveConnLoop struct {
 	run           *liveRun
 	conn          *googlellm.LiveConnection
 	liveSessionID string
 	eventsCh      chan *session.Event
 	errCh         chan liveConnError
+	// latestHandle is written only by receiveFromServer and read in
+	// dialAndServe's defer after wg.Wait() joins receiveFromServer.
+	latestHandle string
 }
 
 func (r *liveRun) newConnLoop() *liveConnLoop {
@@ -361,7 +358,7 @@ func (r *liveRun) newConnLoop() *liveConnLoop {
 // context-less dialer) and joins both pumps before returning, so an old
 // sendToServer pump can never outlive the connection or compete with a
 // reconnected one on sess.inputCh.
-func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.Client, connectCfg *genai.LiveConnectConfig, history []*genai.Content) liveConnResult {
+func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.Client, connectCfg *genai.LiveConnectConfig, history []*genai.Content) (res liveConnResult) {
 	// TODO(kdroste): refactor underlying context
 	connCtx, cancelConn := context.WithCancel(ctx)
 
@@ -387,6 +384,7 @@ func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.C
 		// websocket.DefaultDialer.Dial, so only Close releases it.
 		_ = c.conn.Close()
 		wg.Wait()
+		res.resumptionHandle = c.latestHandle
 	}()
 
 	if len(history) > 0 {
@@ -481,9 +479,9 @@ func (c *liveConnLoop) receiveFromServer(ctx agent.InvocationContext, connCtx co
 		if resp.LiveSessionID == "" {
 			resp.LiveSessionID = c.liveSessionID
 		}
-		if h := resp.SessionResumptionHandle; h != "" && c.run.iCtx != nil {
+		if h := resp.SessionResumptionHandle; h != "" {
 			log.Printf("received session resumption handle: %s\n", h) //nolint:forbidigo // pre-slog call site
-			c.run.iCtx.SetLiveSessionResumptionHandle(h)
+			c.latestHandle = h
 		}
 		if isEmptyLiveResponse(resp) {
 			continue
