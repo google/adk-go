@@ -838,7 +838,11 @@ func TestLiveResponseSnapshotCycles(t *testing.T) {
 func TestStopWhileLiveFailureWaitsForSender(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sess := newLiveSessionImpl()
-		defer sess.Close()
+		defer func() {
+			if err := sess.Close(); err != nil {
+				t.Errorf("close live session: %v", err)
+			}
+		}()
 		streams := newToolStreams(sess.send)
 		inv, cancel := newLiveInvocationContext(t)
 		defer cancel()
@@ -868,6 +872,7 @@ func TestStopWhileLiveFailureWaitsForSender(t *testing.T) {
 		}
 	})
 }
+
 func TestTypedLiveResponseSnapshot(t *testing.T) {
 	fields := map[string][]string{"key": {"original"}}
 	result := cloneArgs(map[string]any{"fields": fields})
