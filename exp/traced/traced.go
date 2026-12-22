@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
@@ -140,6 +141,8 @@ func toolResult(t tool.Tool, call *genai.FunctionCall, result map[string]any, er
 	}
 	if errors.Is(err, tool.ErrConfirmationRequired) {
 		err = nil
+	} else if errors.Is(err, tool.ErrConfirmationRejected) {
+		err = errortype.With(err, "tool_confirmation_rejected")
 	}
 	// A recovered panic's own text holds the panic value and the stack.
 	if p, ok := errors.AsType[*toolinternal.PanicError](err); ok {

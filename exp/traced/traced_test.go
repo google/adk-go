@@ -264,12 +264,14 @@ func TestRunTool(t *testing.T) {
 		wantStatus      codes.Code
 		wantDescription string
 		wantMessage     string
+		wantErrorType   string
 	}{
 		{name: "result", tool: die, result: map[string]any{"roll": 4}, wantStatus: codes.Unset, wantDescription: "Rolls a die."},
 		{name: "error", tool: die, err: errors.New("no dice"), wantStatus: codes.Error, wantDescription: "Rolls a die.", wantMessage: "no dice"},
 		{name: "error string in the result", tool: die, result: map[string]any{"error": "bad sides"}, wantStatus: codes.Error, wantDescription: "Rolls a die.", wantMessage: "bad sides"},
 		{name: "error value in the result", tool: die, result: map[string]any{"error": errors.New("bad sides")}, wantStatus: codes.Error, wantDescription: "Rolls a die.", wantMessage: "bad sides"},
 		{name: "confirmation asked", tool: die, err: tool.ErrConfirmationRequired, wantStatus: codes.Unset, wantDescription: "Rolls a die."},
+		{name: "confirmation rejected", tool: die, err: fmt.Errorf("error tool %q %w", "roll_die", tool.ErrConfirmationRejected), wantStatus: codes.Error, wantDescription: "Rolls a die.", wantMessage: `error tool "roll_die" call is rejected`, wantErrorType: "tool_confirmation_rejected"},
 		{name: "canceled", tool: die, err: fmt.Errorf("roll: %w", context.Canceled), wantStatus: codes.Unset, wantDescription: "Rolls a die."},
 		{name: "recovered panic", tool: die, err: panicked, wantStatus: codes.Error, wantDescription: "Rolls a die.", wantMessage: panicked.Redacted().Error()},
 		{name: "no such tool", result: map[string]any{"error": "no tool"}, wantStatus: codes.Error, wantDescription: "Tool not found", wantMessage: "no tool"},
@@ -306,6 +308,9 @@ func TestRunTool(t *testing.T) {
 			}
 			if tc.tool != nil {
 				want["gen_ai.tool.type"] = "function"
+			}
+			if tc.wantErrorType != "" {
+				want["error.type"] = tc.wantErrorType
 			}
 			if tc.wantStatus == codes.Unset && tc.result != nil {
 				want["gen_ai.tool.call.result"] = `{"roll":4}`
