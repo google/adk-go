@@ -58,6 +58,9 @@ type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUp
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error)
 
 // GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
+// Input-required processing can filter long-running calls and responses from
+// Content.Parts without changing the event ID. A part's index in this slice
+// may differ from its index in the stored event.
 // Implementations should generally remember to leverage adka2a.ToA2APart for default conversions
 // nil returns are considered intentionally dropped parts.
 type GenAIPartConverter func(ctx context.Context, adkEvent *session.Event, part *genai.Part) (*a2a.Part, error)
