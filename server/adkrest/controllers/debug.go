@@ -139,7 +139,7 @@ func (c *DebugAPIController) EventGraphHandler(rw http.ResponseWriter, req *http
 		SessionID: sessionID.ID,
 	})
 	if err != nil {
-		http.Error(rw, err.Error(), http.StatusBadRequest)
+		writeSessionServiceError(rw, err)
 		return
 	}
 	eventID := vars["event_id"]
