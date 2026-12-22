@@ -53,6 +53,21 @@ func newToolStreams(send func(context.Context, agent.LiveRequest) error) *toolSt
 	return &toolStreams{sendFn: send}
 }
 
+// start registers streamTool and launches its background stream goroutine.
+// Registration completes synchronously before start returns so an immediate
+// cancelAllFor call finds the stream even before its goroutine is scheduled.
+func (ts *toolStreams) start(invocation agent.InvocationContext, wireID string, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	// The dispatch task may end while its stream is still running.
+	cancelCtx, cancel := context.WithCancel(invocation)
+	cancelToolCtx := &cancelledToolContext{
+		Context:   toolCtx,
+		cancelCtx: cancelCtx,
+	}
+	stream := ts.register(streamTool.Name(), cancel)
+	stream.wireID = wireID
+	go ts.run(stream, cancelToolCtx, streamTool, args)
+}
+
 func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
 	stream := &toolStream{toolName: toolName, cancel: cancel, pending: ts.pending}
 	ts.mu.Lock()
@@ -249,6 +264,11 @@ func (c *cancelledToolContext) Value(key any) any {
 	if c == nil || c.cancelCtx == nil {
 		return nil
 	}
+	if c.Context != nil {
+		if v := context.WithoutCancel(c.Context).Value(key); v != nil {
+			return v
+		}
+	}
 	return c.cancelCtx.Value(key)
 }
 
@@ -256,3 +276,14 @@ func (c *cancelledToolContext) Value(key any) any {
 // would also drop the import, breaking the build for an unrelated reason. This
 // fails on the type.
 var _ adkcontext.Source = (*cancelledToolContext)(nil)
+
+// Child contexts follow the stream lifetime rather than the dispatch task.
+func (c *cancelledToolContext) WithAgentCancel() (agent.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(c)
+	return &cancelledToolContext{Context: c.Context, cancelCtx: ctx}, cancel
+}
+
+func (c *cancelledToolContext) WithAgentTimeout(timeout time.Duration) (agent.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(c, timeout)
+	return &cancelledToolContext{Context: c.Context, cancelCtx: ctx}, cancel
+}

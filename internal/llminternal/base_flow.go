@@ -1120,42 +1120,20 @@ func (f *Flow) callStreamingTool(invocation agent.InvocationContext, toolCtx age
 		return f.finishToolCall(toolCtx, streamTool, args, streamed, err)
 	}
 
-	// A task runner may cancel the dispatch task as soon as this call
-	// returns. The stream belongs to the invocation, not the dispatch task.
-	cancelCtx, cancel := context.WithCancel(invocation)
-	cancelToolCtx := &cancelledToolContext{
-		Context:   toolCtx,
-		cancelCtx: cancelCtx,
-	}
 	// The stream outlives this call, so it gets its own copy of the arguments:
 	// the before-tool callbacks' rewrites reach it, but a callback that keeps
 	// args, or an after-tool callback that edits them, never shares a map with
 	// the background goroutine.
 	streamArgs := cloneArgs(args)
-	// Registering before the after-tool callbacks run keeps a stop_streaming
-	// call from the same batch able to find this call, as it was before the
-	// callbacks ran here.
-	stream := streams.register(streamTool.Name(), cancel)
 	// The after-tool callbacks see the pending-result placeholder the model
 	// gets, and one that fails the call stops the stream before it starts.
 	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
 	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
 	if cbErr != nil {
-		streams.finish(stream)
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 		return map[string]any{"error": errText}, cbErr
 	}
-	// A stop_streaming call in the same batch can run while the after-tool
-	// callbacks do. It finds this tool registered, cancels it and reports
-	// success, so the stream must not start once they return.
-	if cancelCtx.Err() != nil {
-		streams.finish(stream)
-		return response, nil
-	}
-	// NewToolContext generates an ID when the request omits it. A response
-	// must carry the original ID, including an empty one.
-	stream.wireID = wireID
-	go streams.run(stream, cancelToolCtx, streamTool, streamArgs)
+	streams.start(invocation, wireID, toolCtx, streamTool, streamArgs)
 	return response, nil
 }
 
@@ -1252,6 +1230,18 @@ func cloneArgValue(v reflect.Value, seen map[containerRef]reflect.Value) reflect
 				out.Field(i).Set(cloneArgValue(v.Field(i), seen))
 			}
 		}
+		return out
+	case reflect.Pointer:
+		if v.IsNil() || v.Type().Implements(reflect.TypeFor[json.Marshaler]()) {
+			return v
+		}
+		ref := containerRef{v.Type(), v.Pointer(), 0}
+		if out, ok := seen[ref]; ok {
+			return out
+		}
+		out := reflect.New(v.Type().Elem()).Convert(v.Type())
+		seen[ref] = out
+		out.Elem().Set(cloneArgValue(v.Elem(), seen))
 		return out
 	case reflect.Map, reflect.Slice:
 		if v.IsNil() {

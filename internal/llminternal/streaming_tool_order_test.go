@@ -909,3 +909,41 @@ func TestLiveStreamOutlivesDispatchTask(t *testing.T) {
 		}
 	})
 }
+
+func TestLivePointerSnapshot(t *testing.T) {
+	type detail struct {
+		Labels []string
+		Next   *detail
+	}
+	src := &detail{Labels: []string{"original"}}
+	src.Next = src
+	got := cloneArgs(map[string]any{"detail": src})["detail"].(*detail)
+	src.Labels[0] = "edited"
+	if got.Labels[0] != "original" || got.Next != got {
+		t.Fatal("pointer snapshot shared labels or broke the cycle")
+	}
+}
+
+func TestStreamChildLifetime(t *testing.T) {
+	type taskKey struct{}
+	parent, end := newLiveInvocationContext(t)
+	defer end()
+	task, finish := context.WithCancel(context.WithValue(parent, taskKey{}, "task"))
+	stream, stop := context.WithCancel(parent)
+	defer stop()
+	ctx := &cancelledToolContext{Context: agent.NewToolContext(parent.WithContext(task), "call", &session.EventActions{}, nil), cancelCtx: stream}
+	finish()
+	child, cancel := ctx.WithAgentCancel()
+	defer cancel()
+	timed, expire := ctx.WithAgentTimeout(time.Minute)
+	defer expire()
+	for _, c := range []agent.Context{ctx, child, timed} {
+		if c.Err() != nil || c.Value(taskKey{}) != "task" {
+			t.Fatal("lost task values or inherited dispatch cancellation")
+		}
+	}
+	stop()
+	if child.Err() == nil || timed.Err() == nil {
+		t.Fatal("stream cancellation did not reach its children")
+	}
+}
