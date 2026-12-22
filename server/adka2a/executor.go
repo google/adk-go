@@ -269,17 +269,21 @@ func NewExecutor(config ExecutorConfig) *Executor {
 			for i, card := range subAgentCards {
 				legacySubAgentCards[i] = a2av0.FromV1AgentCard(card)
 			}
-			legacyEvent, err := a2av0.FromV1Event(result)
-			if err != nil {
-				log.Warn(ctx, "failed to convert SendMessageResult to legacy format", "error", err)
-				config.A2AExecutionCleanupCallback(ctx, legacyReqCtx, legacySubAgentCards, nil, errors.Join(cause, fmt.Errorf("SendMessageResult conversion failed: %w", err)))
-				return
-			}
-			legacyResult, ok := legacyEvent.(a2a.SendMessageResult)
-			if !ok {
-				log.Warn(ctx, "conversion result is not a2a.SendMessageResult", "type", fmt.Sprintf("%T", legacyResult))
-				config.A2AExecutionCleanupCallback(ctx, legacyReqCtx, legacySubAgentCards, nil, errors.Join(cause, fmt.Errorf("conversion result is not a2a.SendMessageResult: %T", legacyEvent)))
-				return
+			var legacyResult a2a.SendMessageResult
+			if !isNilV2Result(result) {
+				legacyEvent, err := a2av0.FromV1Event(result)
+				if err != nil {
+					log.Warn(ctx, "failed to convert SendMessageResult to legacy format", "error", err)
+					config.A2AExecutionCleanupCallback(ctx, legacyReqCtx, legacySubAgentCards, nil, errors.Join(cause, fmt.Errorf("SendMessageResult conversion failed: %w", err)))
+					return
+				}
+				var ok bool
+				legacyResult, ok = legacyEvent.(a2a.SendMessageResult)
+				if !ok {
+					log.Warn(ctx, "conversion result is not a2a.SendMessageResult", "type", fmt.Sprintf("%T", legacyEvent))
+					config.A2AExecutionCleanupCallback(ctx, legacyReqCtx, legacySubAgentCards, nil, errors.Join(cause, fmt.Errorf("conversion result is not a2a.SendMessageResult: %T", legacyEvent)))
+					return
+				}
 			}
 			config.A2AExecutionCleanupCallback(ctx, legacyReqCtx, legacySubAgentCards, legacyResult, cause)
 		}
@@ -348,19 +352,51 @@ func (e *Executor) Cleanup(ctx context.Context, reqCtx *a2asrv.RequestContext, r
 		return
 	}
 
-	v2Event, err := a2av0.ToV1Event(result)
-	if err != nil {
-		log.Warn(ctx, "failed to convert result to v2 event", "error", err)
-		return
-	}
+	var v2Result a2av2.SendMessageResult
+	if !isNilLegacyResult(result) {
+		v2Event, err := a2av0.ToV1Event(result)
+		if err != nil {
+			log.Warn(ctx, "failed to convert result to v2 event", "error", err)
+			return
+		}
 
-	v2Result, ok := v2Event.(a2av2.SendMessageResult)
-	if !ok {
-		log.Warn(ctx, "converted event is not SendMessageResult", "type", fmt.Sprintf("%T", v2Event))
-		return
+		var ok bool
+		v2Result, ok = v2Event.(a2av2.SendMessageResult)
+		if !ok {
+			log.Warn(ctx, "converted event is not SendMessageResult", "type", fmt.Sprintf("%T", v2Event))
+			return
+		}
 	}
 
 	e.impl.Cleanup(ctx, execCtx, v2Result, cause)
+}
+
+func isNilLegacyResult(result a2a.SendMessageResult) bool {
+	if result == nil {
+		return true
+	}
+	switch v := result.(type) {
+	case *a2a.Task:
+		return v == nil
+	case *a2a.Message:
+		return v == nil
+	default:
+		return false
+	}
+}
+
+func isNilV2Result(result a2av2.SendMessageResult) bool {
+	if result == nil {
+		return true
+	}
+	switch v := result.(type) {
+	case *a2av2.Task:
+		return v == nil
+	case *a2av2.Message:
+		return v == nil
+	default:
+		return false
+	}
 }
 
 // ExecutorContext provides read-only information about the context of an A2A agent execution.
