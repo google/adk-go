@@ -37,10 +37,13 @@ const present = "PRESENT"
 
 // nonDeterministicAttributes are attributes whose value changes run to run.
 var nonDeterministicAttributes = map[string]bool{
-	"gcp.vertex.agent.event_id":      true,
-	"gen_ai.tool.call.id":            true,
-	"gen_ai.conversation.id":         true,
-	"gcp.vertex.agent.invocation_id": true,
+	"gcp.vertex.agent.event_id":         true,
+	"gen_ai.tool.call.id":               true,
+	"gen_ai.conversation.id":            true,
+	"gcp.vertex.agent.invocation_id":    true,
+	"gen_ai.compaction.result_event_id": true,
+	"gen_ai.compaction.start_timestamp": true,
+	"gen_ai.compaction.end_timestamp":   true,
 }
 
 // jsonStringAttributes are span attributes holding a JSON string. A golden

@@ -42,13 +42,17 @@ type streamTranslator struct {
 	functionArgs map[string]*strings.Builder
 	itemToCallID map[string]string
 	itemToName   map[string]string
+	// Complete calls whose IDs came from item_id. The aggregator retains the
+	// call pointers, and the same ID string can also be a provider call_id.
+	itemIDFallbacks map[*genai.FunctionCall]bool
 }
 
 func newStreamTranslator() *streamTranslator {
 	return &streamTranslator{
-		functionArgs: make(map[string]*strings.Builder),
-		itemToCallID: make(map[string]string),
-		itemToName:   make(map[string]string),
+		functionArgs:    make(map[string]*strings.Builder),
+		itemToCallID:    make(map[string]string),
+		itemToName:      make(map[string]string),
+		itemIDFallbacks: make(map[*genai.FunctionCall]bool),
 	}
 }
 
@@ -169,9 +173,9 @@ func (t *streamTranslator) emitFunctionCall(done oairesponses.ResponseFunctionCa
 	}
 	delete(t.functionArgs, done.ItemID)
 
-	callID := done.ItemID
-	if mapped, ok := t.itemToCallID[done.ItemID]; ok {
-		callID = mapped
+	callID, hasCallID := t.itemToCallID[done.ItemID]
+	if !hasCallID {
+		callID = done.ItemID
 	}
 	delete(t.itemToCallID, done.ItemID)
 
@@ -191,11 +195,9 @@ func (t *streamTranslator) emitFunctionCall(done oairesponses.ResponseFunctionCa
 		// Match the blocking path: JSON null means the call takes no arguments.
 		args = map[string]any{}
 	}
-	return &genai.Part{
-		FunctionCall: &genai.FunctionCall{
-			Name: name,
-			ID:   callID,
-			Args: args,
-		},
-	}, nil
+	call := &genai.FunctionCall{Name: name, ID: callID, Args: args}
+	if !hasCallID {
+		t.itemIDFallbacks[call] = true
+	}
+	return &genai.Part{FunctionCall: call}, nil
 }

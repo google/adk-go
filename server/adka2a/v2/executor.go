@@ -31,6 +31,7 @@ import (
 	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
 )
@@ -45,7 +46,14 @@ type AfterEventCallback func(ctx ExecutorContext, event *session.Event, processe
 type AfterExecuteCallback func(ctx ExecutorContext, finalEvent *a2a.TaskStatusUpdateEvent, err error) error
 
 // A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-// Implementations should generally remember to leverage adka2a.ToGenAiPart for default conversions
+// For the parts it does not convert itself, an implementation should call
+// [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
+// default policy): [ToGenAIPart] denies every file URI unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+// The converter runs before BeforeExecuteCallback, in the request's context,
+// so a predicate it reaches through ToGenAIPartWithPolicy does not see values
+// the callback adds. The executor's own check of the converter's parts, when
+// FileURIPolicy is set, runs after the callback.
 // nil returns are considered intentionally dropped parts.
 type A2APartConverter func(ctx context.Context, a2aEvent a2a.Event, part *a2a.Part) (*genai.Part, error)
 
@@ -105,6 +113,10 @@ type ExecutorConfig struct {
 
 	// BeforeExecuteCallback is the callback which will be called before an execution is started.
 	// It can be used to instrument a context or prevent the execution by returning an error.
+	// It runs after the caller's message is converted and RunnerProvider is called, and before the
+	// message's file URIs are checked: FileURIPolicy sees the context the callback returns, and a
+	// message it rejects is never checked. The callback must not modify execCtx.Message, which the
+	// task history shares. The agent gets the message converted before the callback ran.
 	BeforeExecuteCallback BeforeExecuteCallback
 
 	// AfterEventCallback is the callback which will be called after an ADK event is successfully converted to an A2A event.
@@ -118,9 +130,30 @@ type ExecutorConfig struct {
 	AfterExecuteCallback AfterExecuteCallback
 
 	// A2APartConverter is a custom converter for converting A2A parts to GenAI parts.
-	// Implementations should generally remember to leverage [adka2a.ToGenAiPart] for default conversions
+	// For the parts it does not convert itself, an implementation should call
+	// [ToGenAIPartWithPolicy] with the configured FileURIPolicy (nil is the
+	// default policy): [ToGenAIPart] denies every file URI unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true".
+	// The converter runs before BeforeExecuteCallback, in the request's context,
+	// so a predicate it reaches through ToGenAIPartWithPolicy does not see
+	// values the callback adds. The executor's own check of the converter's
+	// parts, when FileURIPolicy is set, runs after the callback.
 	// nil returns are considered intentionally dropped parts.
 	A2APartConverter A2APartConverter
+
+	// FileURIPolicy decides which file URIs in the caller's message reach the
+	// model. Nil is the default policy, which denies them all unless the
+	// ADK_ALLOW_ALL_FILE_URIS environment variable is "1" or "true": see
+	// [fileuri.Policy]. When A2APartConverter is set, a nil policy leaves file
+	// URIs to the converter, and a policy set here also checks every part the
+	// converter returns. The executor's check runs in the context
+	// BeforeExecuteCallback returns.
+	//
+	// The policy checks a message when it arrives. Sessions stored before the
+	// upgrade, or before the policy was narrowed, keep the file references
+	// they already hold, and later turns send them to the model again. Replies
+	// from remote agents are checked by the remote agent's own FileURIPolicy.
+	FileURIPolicy *fileuri.Policy
 
 	// GenAIPartConverter is a custom converter for converting GenAI parts to A2A parts.
 	// Implementations should generally remember to leverage [adka2a.ToA2APart] for default conversions
@@ -145,6 +178,28 @@ type ExecutorConfig struct {
 	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered
 	// as transport-level JSON-RPC errors; use [a2asrv.NewErrorSanitizer] to sanitize those.
 	ExposeErrorDetails bool
+
+	// RejectUnauthenticatedToolConfirmations makes the executor reject every
+	// answer to a tool confirmation request that comes from a caller the A2A
+	// server did not authenticate. A caller is authenticated when the
+	// [a2asrv.CallContext] carries a user with Authenticated set and a non-empty
+	// Name, as an authenticating [a2asrv.CallInterceptor] leaves it. This is the
+	// rule that decides whether the request runs as that user's ADK user ID,
+	// and it is checked on the context BeforeExecuteCallback returns.
+	//
+	// A rejected answer is replaced with an adk_request_confirmation function
+	// response of {"confirmed": false} before the agent runs, so the paused tool
+	// call resolves as rejected instead of waiting for another answer, and any
+	// payload the caller sent is discarded. This applies to the parts a custom
+	// A2APartConverter returns as well. The A2A task history still records the
+	// message as the caller sent it. Requests from authenticated callers are
+	// passed on unchanged.
+	//
+	// The default, false, honors answers from any caller, so a deployment that
+	// approves tool calls over A2A without authenticating its callers keeps
+	// working. The option does not decide which authenticated callers may
+	// approve a tool call: an answer from any authenticated caller is honored.
+	RejectUnauthenticatedToolConfirmations bool
 }
 
 var _ a2asrv.AgentExecutor = (*Executor)(nil)
@@ -180,7 +235,10 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("message not provided"))
 			return
 		}
-		content, err := toGenAIContent(ctx, msg, e.config.A2APartConverter)
+		// The agent gets the caller's message as it arrived. Its file URIs are
+		// checked after BeforeExecuteCallback, so a predicate sees the context
+		// the callback returns.
+		content, err := convertMessage(ctx, msg, e.config.A2APartConverter)
 		if err != nil {
 			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
 			return
@@ -207,6 +265,13 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 				yield(nil, fmt.Errorf("before execute: callback returned nil context"))
 				return
 			}
+		}
+		checkContent(ctx, content, e.config.A2APartConverter, e.config.FileURIPolicy)
+
+		// After BeforeExecuteCallback, so the check reads the same context the
+		// ADK user ID is derived from below.
+		if e.config.RejectUnauthenticatedToolConfirmations {
+			rejectUnauthenticatedToolConfirmations(ctx, content)
 		}
 
 		if event, err := HandleInputRequired(execCtx, content); event != nil || err != nil {
