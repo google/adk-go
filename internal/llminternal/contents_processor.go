@@ -599,15 +599,17 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 
 	// One response event can answer calls from several model turns, for example
 	// a client posting the results of two long running tools in one message.
-	// Each call event then takes only its own responses, and the last one also
-	// takes the parts that answer no call.
-	callIDs := make(map[string]bool)
-	lastCallEventIndex := make(map[int]int)
+	// Each call event then takes only its own responses. Parts that answer no
+	// call go with the last call event that still uses that response event as
+	// its final answer, so they are not dropped when a later event supersedes
+	// another call's result.
+	allCallIDs := make(map[string]bool)
+	responseToLastCallEventIndex := make(map[int]int)
 	for i, event := range events {
 		for _, call := range utils.FunctionCalls(event.Content) {
-			callIDs[call.ID] = true
+			allCallIDs[call.ID] = true
 			if index, found := callIDToResponseEventIndex[call.ID]; found {
-				lastCallEventIndex[index] = i
+				responseToLastCallEventIndex[index] = i
 			}
 		}
 	}
@@ -662,7 +664,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		case 1:
 			// A single unique response event, so use it directly.
 			for index := range responseEventIndicesSet { // A trick to get the single key
-				pair = append(pair, responsesForCalls(events[index], calls, callIDs, lastCallEventIndex[index] == i))
+				pair = append(pair, filterResponseEventForCalls(events[index], calls, allCallIDs, responseToLastCallEventIndex[index] == i))
 			}
 		default:
 			// Multiple response events exist for that function call so we merge them.
@@ -682,7 +684,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 			// Collect the actual event objects to be merged.
 			eventsToMerge := make([]*session.Event, len(sortedIndices))
 			for j, index := range sortedIndices {
-				eventsToMerge[j] = responsesForCalls(events[index], calls, callIDs, lastCallEventIndex[index] == i)
+				eventsToMerge[j] = filterResponseEventForCalls(events[index], calls, allCallIDs, responseToLastCallEventIndex[index] == i)
 			}
 
 			// Merge the events into a single response.
@@ -703,24 +705,36 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	return append(resultEvents, tailEvents...), nil
 }
 
-// responsesForCalls returns event without the responses that answer a call
-// other than calls. Parts that answer none of callIDs are kept only if
-// keepOthers is set. An event that needs no change is returned as is.
-func responsesForCalls(event *session.Event, calls []*genai.FunctionCall, callIDs map[string]bool, keepOthers bool) *session.Event {
-	drop := func(part *genai.Part) bool {
-		if part == nil || part.FunctionResponse == nil || !callIDs[part.FunctionResponse.ID] {
-			return !keepOthers
+// filterResponseEventForCalls splits a response event shared by several model
+// turns, returning only the parts that belong to the turn with turnCalls.
+// Responses to another turn's calls are left out, and parts that answer no
+// call in allCallIDs are kept only if keepNonCallParts is set. An event that
+// needs no change is returned as is.
+func filterResponseEventForCalls(responseEvent *session.Event, turnCalls []*genai.FunctionCall, allCallIDs map[string]bool, keepNonCallParts bool) *session.Event {
+	keep := func(part *genai.Part) bool {
+		switch {
+		case part == nil || part.FunctionResponse == nil:
+			return keepNonCallParts
+		case !allCallIDs[part.FunctionResponse.ID]:
+			return keepNonCallParts
+		default:
+			return slices.ContainsFunc(turnCalls, func(call *genai.FunctionCall) bool {
+				return call.ID == part.FunctionResponse.ID
+			})
 		}
-		return !slices.ContainsFunc(calls, func(call *genai.FunctionCall) bool {
-			return call.ID == part.FunctionResponse.ID
-		})
 	}
-	if !slices.ContainsFunc(event.Content.Parts, drop) {
-		return event
+	parts := make([]*genai.Part, 0, len(responseEvent.Content.Parts))
+	for _, part := range responseEvent.Content.Parts {
+		if keep(part) {
+			parts = append(parts, part)
+		}
 	}
-	narrowed := cloneEvent(event)
-	narrowed.Content.Parts = slices.DeleteFunc(narrowed.Content.Parts, drop)
-	return narrowed
+	if len(parts) == len(responseEvent.Content.Parts) {
+		return responseEvent
+	}
+	filtered := cloneEvent(responseEvent)
+	filtered.Content.Parts = parts
+	return filtered
 }
 
 // mergeFunctionResponseEvents merges a list of function response events into one.
