@@ -716,23 +716,23 @@ func TestTornDown(t *testing.T) {
 func TestWaitBeforeReconnect(t *testing.T) {
 	t.Parallel()
 	t.Run("proceeds when nothing tore down", func(t *testing.T) {
-		if !waitBeforeReconnect(t.Context(), newLiveSessionImpl(), time.Millisecond) {
-			t.Error("waitBeforeReconnect = false with a live session and an uncancelled context")
+		if err := waitBeforeReconnect(t.Context(), make(chan struct{}), time.Millisecond); err != nil {
+			t.Errorf("waitBeforeReconnect = %v, want nil with open stop channel and active context", err)
 		}
 	})
 
 	// A teardown that lands as the timer fires leaves the select with two ready
 	// cases, and select picks uniformly among them. Without the re-check after
-	// the timer this reports "proceed" about half the time and dials a socket
-	// nobody reads, so one call proves nothing: repeat until a coin-flip bug
-	// cannot survive.
+	// the timer this returns nil about half the time and dials a socket nobody
+	// reads, so one call proves nothing: repeat until a coin-flip bug cannot
+	// survive.
 	const flips = 200
 	t.Run("refuses a closed session even when the timer is already ready", func(t *testing.T) {
 		for i := range flips {
-			sess := newLiveSessionImpl()
-			_ = sess.Close()
-			if waitBeforeReconnect(t.Context(), sess, 0) {
-				t.Fatalf("iteration %d: proceeded with a closed session", i)
+			stop := make(chan struct{})
+			close(stop)
+			if err := waitBeforeReconnect(t.Context(), stop, 0); !errors.Is(err, errLiveSessionClosed) {
+				t.Fatalf("iteration %d: waitBeforeReconnect = %v, want errLiveSessionClosed", i, err)
 			}
 		}
 	})
@@ -740,11 +740,9 @@ func TestWaitBeforeReconnect(t *testing.T) {
 		for i := range flips {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if waitBeforeReconnect(ctx, newLiveSessionImpl(), 0) {
-				cancel()
-				t.Fatalf("iteration %d: proceeded with a cancelled invocation", i)
+			if err := waitBeforeReconnect(ctx, make(chan struct{}), 0); !errors.Is(err, context.Canceled) {
+				t.Fatalf("iteration %d: waitBeforeReconnect = %v, want context.Canceled", i, err)
 			}
-			cancel()
 		}
 	})
 }
@@ -953,5 +951,77 @@ func TestRunLiveCeilingIgnoresConsumerLatency(t *testing.T) {
 	// session ends far later on the consecutive-attempt bound instead.
 	if !strings.Contains(fmt.Sprint(streamErr), "short-lived connections") {
 		t.Errorf("session ended with %v, want the short-lived-connection ceiling to fire", streamErr)
+	}
+}
+
+func TestResumptionConfig(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		existing   *genai.SessionResumptionConfig
+		handle     string
+		isVertexAI bool
+		want       *genai.SessionResumptionConfig
+	}{
+		{
+			name:       "empty handle keeps nil existing",
+			existing:   nil,
+			handle:     "",
+			isVertexAI: true,
+			want:       nil,
+		},
+		{
+			name:       "empty handle preserves existing handle",
+			existing:   &genai.SessionResumptionConfig{Handle: "prev-handle"},
+			handle:     "",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "prev-handle"},
+		},
+		{
+			name:       "new handle creates config on Gemini API",
+			existing:   nil,
+			handle:     "h1",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "h1"},
+		},
+		{
+			name:       "new handle sets Transparent on Vertex AI",
+			existing:   nil,
+			handle:     "h1",
+			isVertexAI: true,
+			want:       &genai.SessionResumptionConfig{Handle: "h1", Transparent: true},
+		},
+		{
+			name:       "rotates handle without mutating existing and preserves Transparent",
+			existing:   &genai.SessionResumptionConfig{Handle: "h1", Transparent: true},
+			handle:     "h2",
+			isVertexAI: false,
+			want:       &genai.SessionResumptionConfig{Handle: "h2", Transparent: true},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var origCopy genai.SessionResumptionConfig
+			if tc.existing != nil {
+				origCopy = *tc.existing
+			}
+			got := resumptionConfig(tc.existing, tc.handle, tc.isVertexAI)
+			if tc.want == nil {
+				if got != nil {
+					t.Fatalf("resumptionConfig() = %+v, want nil", got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("resumptionConfig() = nil, want %+v", tc.want)
+			}
+			if *got != *tc.want {
+				t.Errorf("resumptionConfig() = %+v, want %+v", *got, *tc.want)
+			}
+			if tc.existing != nil && *tc.existing != origCopy {
+				t.Errorf("existing was mutated: got %+v, want %+v", *tc.existing, origCopy)
+			}
+		})
 	}
 }
