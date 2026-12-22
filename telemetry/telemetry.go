@@ -24,6 +24,14 @@
 // ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN=otel_semconv_1_36 (or 1) restores the
 // format of earlier releases, until at least March 31, 2027.
 // otel_semconv_1_44 (or 2) names the default. Values are case-insensitive.
+//
+// Experimental per-agent, per-workflow, and skill metrics (adk.experimental.*)
+// are off by default. Set ADK_EXPERIMENTAL_TELEMETRY=true (or 1) to enable
+// all of them, or ADK_EXPERIMENTAL_TELEMETRY_FEATURES to a comma-separated
+// list of feature names (token_usage, workflow, compaction, skills).
+// Per-workflow token rollups require workflow and token_usage, skill rollups
+// require workflow and skills, and compaction rollups require workflow and
+// compaction (and are only emitted under otel_semconv_1_44).
 package telemetry
 
 import (
@@ -31,7 +39,6 @@ import (
 	"errors"
 
 	"go.opentelemetry.io/otel"
-	logglobal "go.opentelemetry.io/otel/log/global"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -77,7 +84,7 @@ func (t *Providers) SetGlobalOtelProviders() {
 		otel.SetTracerProvider(t.TracerProvider)
 	}
 	if t.LoggerProvider != nil {
-		logglobal.SetLoggerProvider(t.LoggerProvider)
+		otel.SetLoggerProvider(t.LoggerProvider)
 	}
 	if t.MeterProvider != nil {
 		otel.SetMeterProvider(t.MeterProvider)

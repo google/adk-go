@@ -276,7 +276,7 @@ func responseContent(r generateContentResult) []contentAttr {
 		if r.Response == nil || r.Response.Partial {
 			return nil
 		}
-		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(r.Response, schemaFinishReason(r.Response, r.Error))}}}
+		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(r.Response, schemaFinishReason(r.Response, r.finishErr()))}}}
 	}
 	var msgs messageList
 	for _, resp := range r.responses() {

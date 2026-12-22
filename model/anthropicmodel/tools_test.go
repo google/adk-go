@@ -97,6 +97,26 @@ func TestBuildToolInputSchemaStableKeyOrder(t *testing.T) {
 	}
 }
 
+func TestToolInputSchemaPreservesLiteralValues(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"channel": map[string]any{
+				"enum": []any{map[string]any{"type": "SMS"}, map[string]any{"type": "EMAIL"}},
+			},
+			"protocol": map[string]any{"const": map[string]any{"type": "HTTP"}},
+		},
+	}
+	data := marshalToolInputSchema(t, &genai.FunctionDeclaration{Name: "notify", ParametersJsonSchema: schema})
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal("failed to decode tool input schema")
+	}
+	if !cmp.Equal(got, schema) {
+		t.Error("tool input schema changed literal constraints")
+	}
+}
+
 func TestBuildToolInputSchemaContent(t *testing.T) {
 	props := map[string]any{"q": map[string]any{"type": "string"}}
 	for _, tc := range []struct {

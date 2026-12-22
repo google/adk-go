@@ -41,6 +41,21 @@ func TestSchemaToMap(t *testing.T) {
 			want:   map[string]any{"type": "string"}, // Marshals as "STRING" if using standard json, but we lower it
 		},
 		{
+			name: "literal type fields",
+			schema: &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"type": {Type: genai.TypeString}},
+				Default:    map[string]any{"type": "HTTP"},
+				Example:    map[string]any{"type": "HTTPS"},
+			},
+			want: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"type": map[string]any{"type": "string"}},
+				"default":    map[string]any{"type": "HTTP"},
+				"example":    map[string]any{"type": "HTTPS"},
+			},
+		},
+		{
 			name:    "invalid type",
 			schema:  &genai.Schema{Example: make(chan int)},
 			wantErr: true,
@@ -52,10 +67,9 @@ func TestSchemaToMap(t *testing.T) {
 			got, err := SchemaToMap(tc.schema)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("SchemaToMap() error = %v, wantErr %v", err, tc.wantErr)
-			} else {
-				if got["type"] != tc.want["type"] {
-					t.Fatalf("unexpected map: %+v, want %+v", got, tc.want)
-				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Error("SchemaToMap returned an unexpected schema")
 			}
 		})
 	}
@@ -360,6 +374,46 @@ func TestEnforceStrictOpenAISchema(t *testing.T) {
 		minVal := roundTrip["properties"].(map[string]any)["value"].(map[string]any)["minimum"]
 		if _, isNum := minVal.(float64); !isNum {
 			t.Fatalf("minimum decoded as %T (%v), want numeric JSON value", minVal, minVal)
+		}
+	})
+
+	t.Run("nullable object type array enforces strict schema", func(t *testing.T) {
+		schema := map[string]any{
+			"type": []any{"null", "object"},
+			"properties": map[string]any{
+				"city": map[string]any{"type": "string"},
+				"unit": map[string]any{"type": "string"},
+			},
+			"required": []any{"city"},
+		}
+
+		EnforceStrictOpenAISchema(schema)
+
+		if got := schema["additionalProperties"]; got != false {
+			t.Fatalf("additionalProperties = %v, want false", got)
+		}
+		wantReq := []string{"city", "unit"}
+		if got := schema["required"]; !reflect.DeepEqual(got, wantReq) {
+			t.Fatalf("required = %#v, want %#v", got, wantReq)
+		}
+	})
+
+	t.Run("nullable object string slice type enforces strict schema", func(t *testing.T) {
+		schema := map[string]any{
+			"type": []string{"object", "null"},
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+			},
+		}
+
+		EnforceStrictOpenAISchema(schema)
+
+		if got := schema["additionalProperties"]; got != false {
+			t.Fatalf("additionalProperties = %v, want false", got)
+		}
+		wantReq := []string{"name"}
+		if got := schema["required"]; !reflect.DeepEqual(got, wantReq) {
+			t.Fatalf("required = %#v, want %#v", got, wantReq)
 		}
 	})
 }
