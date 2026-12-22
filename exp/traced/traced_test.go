@@ -32,6 +32,7 @@ import (
 	"google.golang.org/adk/v2/exp/traced"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -187,6 +188,63 @@ func TestGenerateContentPassesOnTheModelsError(t *testing.T) {
 	}
 	if spans := exporter.GetSpans(); len(spans) != 2 || spans[0].Status.Code != codes.Error {
 		t.Errorf("spans = %v, want a failed generate_content, then the parent", spans.Snapshots())
+	}
+}
+
+// reporterLLM reports its provider, as openaimodel does.
+type reporterLLM struct {
+	*scriptLLM
+	provider genaiprovider.Name
+}
+
+func (m reporterLLM) GenAIProvider() genaiprovider.Name { return m.provider }
+
+// backendLLM reports its Google backend, as the gemini model does.
+type backendLLM struct {
+	*scriptLLM
+	backend genai.Backend
+}
+
+func (m backendLLM) GetGoogleLLMVariant() genai.Backend { return m.backend }
+
+// wrapperLLM serves its calls with inner and names it with Unwrap.
+type wrapperLLM struct {
+	*scriptLLM
+	inner model.LLM
+}
+
+func (m wrapperLLM) Unwrap() model.LLM { return m.inner }
+
+func TestGenerateContentNamesTheProviderOfTheWrappedModel(t *testing.T) {
+	done := []*model.LLMResponse{text("hi", genai.FinishReasonStop)}
+	openai := reporterLLM{scriptLLM: &scriptLLM{responses: done}, provider: "openai"}
+	vertex := backendLLM{scriptLLM: &scriptLLM{responses: done}, backend: genai.BackendVertexAI}
+	for _, tc := range []struct {
+		name string
+		m    model.LLM
+		want string
+	}{
+		{"wrapped reporter", wrapperLLM{scriptLLM: &scriptLLM{responses: done}, inner: openai}, "openai"},
+		{"twice wrapped backend", wrapperLLM{scriptLLM: &scriptLLM{responses: done}, inner: wrapperLLM{scriptLLM: &scriptLLM{}, inner: vertex}}, "gcp.vertex_ai"},
+		{"wrapper of nothing", wrapperLLM{scriptLLM: &scriptLLM{responses: done}}, genaiprovider.Resolve(&scriptLLM{}, genai.BackendUnspecified)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter, ic, parent := record(t)
+			for _, err := range traced.GenerateContent(ic, tc.m, &model.LLMRequest{}, false) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			parent.End()
+
+			spans := exporter.GetSpans()
+			if len(spans) != 2 {
+				t.Fatalf("spans = %v, want generate_content, then the parent", spans.Snapshots())
+			}
+			if v, _ := attr(spans[0], "gen_ai.provider.name"); v != tc.want {
+				t.Errorf("gen_ai.provider.name = %q, want %q", v, tc.want)
+			}
+		})
 	}
 }
 
