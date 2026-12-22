@@ -42,7 +42,9 @@
 //
 // [Client.RemoteAgent] resolves a registered A2A agent into a sub-agent.
 // [Client.MCPToolset] resolves a registered MCP server into a toolset; close it
-// as [google.golang.org/adk/v2/tool/mcptoolset.New] describes.
+// as [google.golang.org/adk/v2/tool/mcptoolset.New] describes. Its tools keep
+// their server-side names unless [WithMCPToolNamePrefix] is on, which exposes
+// them as "<server name>_<tool>", as adk-python does.
 //
 // # Authentication to resolved endpoints
 //
@@ -57,7 +59,9 @@
 // # Errors
 //
 // A non-2xx response from the registry is returned as an [*APIError] carrying
-// the status code and body; test for it with [errors.AsType].
+// the status code and body; test for it with [errors.AsType]. Its message
+// holds the status code and text, never the body. The body is raw response
+// content: treat it as customer data.
 //
 // Runnable programs are in examples/agentregistry in the adk-go repository.
 package agentregistry

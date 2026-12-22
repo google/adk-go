@@ -403,12 +403,21 @@ func eventNeedsRawEvent(event *session.Event) bool {
 		// and keeps transcriptions in raw_event only, so this does the same.
 		event.InputTranscription != nil ||
 		event.OutputTranscription != nil ||
+		// No SessionEvent column holds the live session id.
+		event.LiveSessionID != "" ||
 		// A context-compaction summary lives entirely on Actions.Compaction:
 		// its Content is nil and it has no state or artifact delta, so without
 		// raw_event nothing about it reaches the backend. On reload the session
 		// would hold neither the summary nor any record that compaction ran,
 		// and the same range would be summarized again on every trigger.
 		event.Actions.Compaction != nil ||
+		// createAiplatformpbEventActions only maps StateDelta, ArtifactDelta,
+		// and RequestedAuthConfigs; the remaining EventActions fields have no
+		// structured column mapping here and would be lost on reload.
+		event.Actions.TransferToAgent != "" ||
+		event.Actions.Escalate ||
+		event.Actions.SkipSummarization ||
+		len(event.Actions.RequestedToolConfirmations) > 0 ||
 		// Context cache state has no column either. Without it the next
 		// invocation cannot find the cache the last one created, and creates
 		// another while the first stays on the provider until its TTL runs out.

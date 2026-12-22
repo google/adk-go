@@ -3060,6 +3060,16 @@ func TestGenerateContentConfigValidation(t *testing.T) {
 			wantField: "CachedContent",
 		},
 		{
+			name:      "cache_control",
+			cfg:       &genai.GenerateContentConfig{CacheControl: &genai.RequestCacheControl{Mode: genai.RequestCacheControlModeOff}},
+			wantField: "CacheControl",
+		},
+		{
+			name:      "cache_control_without_mode",
+			cfg:       &genai.GenerateContentConfig{CacheControl: &genai.RequestCacheControl{}},
+			wantField: "CacheControl",
+		},
+		{
 			name:      "labels",
 			cfg:       &genai.GenerateContentConfig{Labels: map[string]string{"env": "prod"}},
 			wantField: "Labels",
@@ -4937,6 +4947,7 @@ func TestGenaiConfigReflectionCompleteness(t *testing.T) {
 		"ContinuationToken":          true,
 		"GenerationOutputConfig":     true,
 		"Store":                      true,
+		"CacheControl":               true,
 	})
 
 	assertFieldsMatch(t, reflect.TypeFor[genai.HTTPOptions](), map[string]bool{
