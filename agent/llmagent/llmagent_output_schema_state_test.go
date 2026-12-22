@@ -79,7 +79,7 @@ func outputState(t *testing.T, svc session.Service, sessionID, key string) (any,
 
 func TestOutputKeyWithOutputSchema(t *testing.T) {
 	t.Parallel()
-	schema := &genai.Schema{
+	objectSchema := &genai.Schema{
 		Type: genai.TypeObject,
 		Properties: map[string]*genai.Schema{
 			"city": {Type: genai.TypeString},
@@ -87,25 +87,73 @@ func TestOutputKeyWithOutputSchema(t *testing.T) {
 		Required: []string{"city"},
 	}
 
+	arraySchema := &genai.Schema{Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}}
+
 	tests := []struct {
 		name    string
+		schema  *genai.Schema
 		reply   string
 		want    any
 		wantErr bool
 	}{
 		{
-			name:  "valid object is stored parsed",
-			reply: `{"city":"Paris"}`,
-			want:  map[string]any{"city": "Paris"},
+			name:   "valid object is stored parsed",
+			schema: objectSchema,
+			reply:  `{"city":"Paris"}`,
+			want:   map[string]any{"city": "Paris"},
 		},
 		{
 			name:    "invalid JSON fails the run",
+			schema:  objectSchema,
 			reply:   "not json at all",
 			wantErr: true,
 		},
 		{
 			name:    "object not matching the schema fails the run",
+			schema:  objectSchema,
 			reply:   `{"country":"France"}`,
+			wantErr: true,
+		},
+		{
+			name:   "valid array is stored parsed",
+			schema: arraySchema,
+			reply:  `["red","green"]`,
+			want:   []any{"red", "green"},
+		},
+		{
+			name:    "array with an incompatible item fails the run",
+			schema:  arraySchema,
+			reply:   `["red",1]`,
+			wantErr: true,
+		},
+		{
+			name:    "object under an array schema fails the run",
+			schema:  arraySchema,
+			reply:   `{}`,
+			wantErr: true,
+		},
+		{
+			name:   "valid string is stored without JSON quotes",
+			schema: &genai.Schema{Type: genai.TypeString},
+			reply:  `"red"`,
+			want:   "red",
+		},
+		{
+			name:   "valid number is stored parsed",
+			schema: &genai.Schema{Type: genai.TypeNumber},
+			reply:  `0.25`,
+			want:   0.25,
+		},
+		{
+			name:   "valid boolean is stored parsed",
+			schema: &genai.Schema{Type: genai.TypeBoolean},
+			reply:  `false`,
+			want:   false,
+		},
+		{
+			name:    "fraction under an integer schema fails the run",
+			schema:  &genai.Schema{Type: genai.TypeInteger},
+			reply:   `0.25`,
 			wantErr: true,
 		},
 	}
@@ -116,7 +164,7 @@ func TestOutputKeyWithOutputSchema(t *testing.T) {
 			a, err := llmagent.New(llmagent.Config{
 				Name:         "extract",
 				Model:        outputSchemaReply(tc.reply),
-				OutputSchema: schema,
+				OutputSchema: tc.schema,
 				OutputKey:    "out",
 			})
 			if err != nil {
@@ -134,8 +182,8 @@ func TestOutputKeyWithOutputSchema(t *testing.T) {
 				}
 				return
 			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("state[out] = %#v (%T), want %#v", got, got, tc.want)
+			if !ok || !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("state[out] has type %T, present = %v; want a present %T with the parsed value", got, ok, tc.want)
 			}
 		})
 	}

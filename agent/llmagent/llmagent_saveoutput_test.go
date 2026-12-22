@@ -63,6 +63,11 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 		},
 		Required: []string{"message"},
 	}
+	longRunningCall := createTestEvent("test_agent", "", true)
+	longRunningCall.LongRunningToolIDs = []string{"call_1"}
+	skipSummarization := createTestEvent("test_agent", "", true)
+	skipSummarization.Actions.SkipSummarization = true
+
 	// Define the structure for our test cases
 	testCases := []struct {
 		name             string
@@ -71,6 +76,7 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 		wantStateDelta   map[string]any
 		customEventParts []*genai.Part // For multi-part test
 		wantErr          bool
+		requireFinal     bool
 	}{
 		{
 			name:           "skips when event author differs from agentConfig name",
@@ -121,14 +127,26 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			wantStateDelta: map[string]any{},
 		},
 		{
-			name:        "skips tool turns when validating OutputSchema",
+			name:        "skips final long-running tool call when validating OutputSchema",
 			agentConfig: Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
-			event:       createTestEvent("test_agent", "", true),
+			event:       longRunningCall,
 			customEventParts: []*genai.Part{
 				{Text: "I'll check"},
 				{FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "read_state"}},
 			},
 			wantStateDelta: map[string]any{},
+			requireFinal:   true,
+		},
+		{
+			name:        "skips final tool response when validating OutputSchema",
+			agentConfig: Config{Name: "test_agent", OutputKey: "result", OutputSchema: outputSchema},
+			event:       skipSummarization,
+			customEventParts: []*genai.Part{
+				{Text: "Finished checking"},
+				{FunctionResponse: &genai.FunctionResponse{ID: "call_1", Name: "read_state"}},
+			},
+			wantStateDelta: map[string]any{},
+			requireFinal:   true,
 		},
 		{
 			name:           "skips when event has no content text",
@@ -192,6 +210,10 @@ func TestLlmAgent_MaybeSaveOutputToState(t *testing.T) {
 			// --- Setup for specific cases ---
 			if tc.customEventParts != nil {
 				tc.event.Content = &genai.Content{Role: "model", Parts: tc.customEventParts}
+			}
+
+			if tc.requireFinal && !tc.event.IsFinalResponse() {
+				t.Fatal("test setup: tool turn must be classified as final")
 			}
 
 			// --- Execution ---
