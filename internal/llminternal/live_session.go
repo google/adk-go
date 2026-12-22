@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"io"
 	"iter"
 	"sync"
@@ -65,7 +66,14 @@ func newLiveSessionImpl() *liveSessionImpl {
 }
 
 func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
+	return s.send(context.Background(), req)
+}
+
+// A tool stopped while waiting for the session writer must abandon its follow-up.
+func (s *liveSessionImpl) send(ctx context.Context, req agent.LiveRequest) error {
 	select {
+	case <-ctx.Done():
+		return ctx.Err()
 	case s.inputCh <- req:
 		return nil
 	case <-s.done:

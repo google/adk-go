@@ -46,7 +46,7 @@ func liveToolFailureWithID(t *testing.T, lookup tool.Tool, input map[string]any,
 	response := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: callID, Name: lookup.Name(), Args: input}}}}}
 	sess := newLiveSessionImpl()
 	t.Cleanup(func() { _ = sess.Close() })
-	streams := newToolStreams(sess.Send)
+	streams := newToolStreams(sess.send)
 	gate := streams.beginBatch()
 	event, err := (&Flow{}).executeFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, response, map[string]*toolconfirmation.ToolConfirmation{callID: confirmation}, streams)
 	if err != nil {

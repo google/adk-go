@@ -161,7 +161,7 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 			flow:       f,
 			iCtx:       iCtx,
 			sess:       sess,
-			streams:    newToolStreams(sess.Send),
+			streams:    newToolStreams(sess.send),
 			audioCache: audioCache,
 		}
 		r.streams.done = sess.done

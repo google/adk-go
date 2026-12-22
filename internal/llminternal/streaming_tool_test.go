@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -85,7 +86,7 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(3) // We expect 3 chunks
 
-		streams := newToolStreams(func(req agent.LiveRequest) error {
+		streams := newToolStreams(func(_ context.Context, req agent.LiveRequest) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if req.Content != nil && len(req.Content.Parts) > 0 {
@@ -257,7 +258,7 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 
 	t.Run("live", func(t *testing.T) {
 		sent := make(chan agent.LiveRequest, 1)
-		streams := newToolStreams(func(req agent.LiveRequest) error { sent <- req; return nil })
+		streams := newToolStreams(func(_ context.Context, req agent.LiveRequest) error { sent <- req; return nil })
 		if _, err := (&Flow{}).handleLiveFunctionCalls(newInvCtx(t), toolsDict, resp, streams); err != nil {
 			t.Fatal(err)
 		}
@@ -273,10 +274,7 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 		// panic in it ends the test process.
 		deadline := time.Now().Add(5 * time.Second)
 		for {
-			streams.mu.Lock()
-			running := len(streams.activeTools["custom_stream"])
-			streams.mu.Unlock()
-			if running == 0 {
+			if trackedStreamCount(streams) == 0 {
 				return
 			}
 			if time.Now().After(deadline) {
@@ -453,11 +451,8 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	streams.mu.Lock()
-	tasks, exists := streams.activeTools["count_forever"]
-	streams.mu.Unlock()
-	if !exists || len(tasks) != 2 {
-		t.Fatalf("expected 2 active tasks, found: %v", tasks)
+	if got := trackedStreamCountFor(streams, "count_forever"); got != 2 {
+		t.Fatalf("expected 2 tracked streams, found: %d", got)
 	}
 
 	// A stop before handler entry can legitimately prevent it from starting.
@@ -497,11 +492,8 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 
 	waitForBoth(stopped, "stop")
 
-	streams.mu.Lock()
-	tasksAfter := streams.activeTools["count_forever"]
-	streams.mu.Unlock()
-	if len(tasksAfter) != 0 {
-		t.Errorf("expected registry to be empty after cancellation, got: %v", tasksAfter)
+	if got := trackedStreamCount(streams); got != 0 {
+		t.Errorf("expected registry to be empty after cancellation, got: %d", got)
 	}
 }
 
@@ -572,7 +564,7 @@ func (argEditingStreamTool) RunStream(_ agent.Context, args any) iter.Seq2[strin
 // event.
 func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *testing.T) {
 	sent := make(chan struct{}, 1)
-	streams := newToolStreams(func(agent.LiveRequest) error {
+	streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 		sent <- struct{}{}
 		return nil
 	})
@@ -614,7 +606,7 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 
 	t.Run("a before-tool callback that keeps args", func(t *testing.T) {
 		sent := make(chan struct{}, 1)
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sent <- struct{}{}
 			return nil
 		})
@@ -918,7 +910,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 	t.Run("live mode: before-tool callback keeps the stream from starting", func(t *testing.T) {
 		streamTool, rec := newStreamTool(t, nil)
 		var sends atomic.Int64
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sends.Add(1)
 			return nil
 		})
@@ -945,7 +937,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 		streamTool, _ := newStreamTool(t, nil)
 		var sent sync.WaitGroup
 		sent.Add(1)
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sent.Done()
 			return nil
 		})
@@ -1014,9 +1006,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		var registered bool
 		flow := &Flow{AfterToolCallbacks: []AfterToolCallback{
 			func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
-				streams.mu.Lock()
-				registered = len(streams.activeTools["test_stream"]) == 1
-				streams.mu.Unlock()
+				registered = trackedStreamCountFor(streams, "test_stream") == 1
 				return nil, nil
 			},
 		}}
@@ -1063,10 +1053,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 			if ran.Load() {
 				t.Error("streaming tool started after it was stopped")
 			}
-			streams.mu.Lock()
-			left := len(streams.activeTools["test_stream"])
-			streams.mu.Unlock()
-			if left != 0 {
+			if left := trackedStreamCountFor(streams, "test_stream"); left != 0 {
 				t.Errorf("%d streaming tools still registered, want 0", left)
 			}
 		})
@@ -1101,10 +1088,7 @@ func TestHandleFunctionCalls_LiveStreamingToolAfterCallback(t *testing.T) {
 		if ran.Load() {
 			t.Error("streaming tool ran, want it not to start")
 		}
-		streams.mu.Lock()
-		left := len(streams.activeTools["test_stream"])
-		streams.mu.Unlock()
-		if left != 0 {
+		if left := trackedStreamCount(streams); left != 0 {
 			t.Errorf("%d streaming tools still registered, want 0", left)
 		}
 	})

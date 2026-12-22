@@ -31,67 +31,69 @@ import (
 	"google.golang.org/adk/v2/internal/toolinternal"
 )
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
+type toolStream struct {
+	wireID   string
+	toolName string
+	cancel   context.CancelFunc
+	pending  <-chan struct{}
 }
 
 // toolStreams tracks and runs active streaming tool invocations for a live run.
 type toolStreams struct {
-	sendFn func(agent.LiveRequest) error
+	sendFn func(context.Context, agent.LiveRequest) error
 	done   <-chan struct{}
-	// The live loop sets pending before dispatch and captures it at each
-	// goroutine launch. Workers never read the next batch's channel.
-	pending     chan struct{}
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
+	// The live loop sets pending before dispatch. Each registration captures
+	// its own batch so delayed workers cannot wait on the next batch.
+	pending chan struct{}
+	mu      sync.Mutex
+	streams map[*toolStream]struct{}
 }
 
-func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
+func newToolStreams(send func(context.Context, agent.LiveRequest) error) *toolStreams {
 	return &toolStreams{sendFn: send}
 }
 
-func (ts *toolStreams) register(toolName, callID string, cancel context.CancelFunc) {
+func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
+	stream := &toolStream{toolName: toolName, cancel: cancel, pending: ts.pending}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	if ts.activeTools == nil {
-		ts.activeTools = make(map[string][]activeTask)
+	if ts.streams == nil {
+		ts.streams = make(map[*toolStream]struct{})
 	}
-	ts.activeTools[toolName] = append(ts.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
+	ts.streams[stream] = struct{}{}
+	return stream
 }
 
-func (ts *toolStreams) unregister(toolName, callID string) {
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	tasks, exists := ts.activeTools[toolName]
-	if !exists {
+func (ts *toolStreams) finish(stream *toolStream) {
+	if stream == nil {
 		return
 	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			ts.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(ts.activeTools[toolName]) == 0 {
-		delete(ts.activeTools, toolName)
+	ts.mu.Lock()
+	delete(ts.streams, stream)
+	ts.mu.Unlock()
+	if stream.cancel != nil {
+		stream.cancel()
 	}
 }
 
 func (ts *toolStreams) cancelAllFor(toolName string) bool {
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	tasks, exists := ts.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
+	var toCancel []*toolStream
+	for stream := range ts.streams {
+		if stream.toolName == toolName {
+			toCancel = append(toCancel, stream)
+			delete(ts.streams, stream)
+		}
+	}
+	ts.mu.Unlock()
+	if len(toCancel) == 0 {
 		return false
 	}
-	for _, task := range tasks {
-		task.cancel()
+	for _, stream := range toCancel {
+		if stream.cancel != nil {
+			stream.cancel()
+		}
 	}
-	delete(ts.activeTools, toolName)
 	return true
 }
 
@@ -121,14 +123,11 @@ func (ts *toolStreams) waitPendingSent(ctx context.Context, pending <-chan struc
 	}
 }
 
-func (ts *toolStreams) run(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, cancel context.CancelFunc, pending <-chan struct{}) {
-	defer func() {
-		ts.unregister(streamTool.Name(), callID)
-		cancel()
-	}()
+func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	defer ts.finish(stream)
 	// A stream may hold a lock across yield that a sibling needs to finish
 	// the batch. Wait before entering the iterator.
-	if !ts.waitPendingSent(toolCtx, pending) {
+	if !ts.waitPendingSent(toolCtx, stream.pending) {
 		return
 	}
 	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
@@ -142,12 +141,12 @@ func (ts *toolStreams) run(toolCtx agent.Context, streamTool toolinternal.Stream
 				errorContent := &genai.Content{
 					Role: "user",
 					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
-						ID: callID, Name: streamTool.Name(),
+						ID: stream.wireID, Name: streamTool.Name(),
 						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), toolCtx.FunctionCallID(), err)},
 					}}},
 				}
 				// A failed send means the session is already closing.
-				_ = ts.sendFn(agent.LiveRequest{Content: errorContent})
+				_ = ts.sendFn(toolCtx, agent.LiveRequest{Content: errorContent})
 			}
 			return
 		}
@@ -162,7 +161,7 @@ func (ts *toolStreams) run(toolCtx agent.Context, streamTool toolinternal.Stream
 				},
 			},
 		}
-		if err := ts.sendFn(agent.LiveRequest{Content: updatedContent}); err != nil {
+		if err := ts.sendFn(toolCtx, agent.LiveRequest{Content: updatedContent}); err != nil {
 			fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
 			return
 		}

@@ -32,6 +32,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
@@ -491,7 +492,7 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 				defer func() { _ = sess.Close() }()
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				streams := newToolStreams(sess.Send)
+				streams := newToolStreams(sess.send)
 				streams.done = sess.done
 				gate := streams.beginBatch()
 				result := make(chan bool, 1)
@@ -525,20 +526,32 @@ func TestPendingResponseWaitEndsWithSessionLifecycle(t *testing.T) {
 }
 
 func TestPendingBatchesHaveSeparateAcknowledgments(t *testing.T) {
-	streams := newToolStreams(nil)
-	first := streams.beginBatch()
-	close(first)
-	second := streams.beginBatch()
-	select {
-	case <-first:
-	default:
-		t.Error("first batch still waiting after acknowledgment")
-	}
-	select {
-	case <-second:
-		t.Error("second batch released before acknowledgment")
-	default:
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		streams := newToolStreams(nil)
+		tool := &argsCapturingStreamTool{gotArgs: make(chan any, 2)}
+		first := streams.beginBatch()
+		earlier := streams.register(tool.Name(), nil)
+		close(first)
+		second := streams.beginBatch()
+		later := streams.register(tool.Name(), nil)
+		// Both workers start after the live loop has advanced to batch two.
+		run := func(stream *toolStream, id string) {
+			streams.run(stream, agent.NewToolContext(ctx, id, nil, nil), tool, map[string]any{"id": id})
+		}
+		go run(earlier, "first")
+		go run(later, "second")
+		synctest.Wait()
+		if len(tool.gotArgs) != 1 || (<-tool.gotArgs).(map[string]any)["id"] != "first" {
+			t.Error("only the first batch should run before the second acknowledgment")
+		}
+		close(second)
+		synctest.Wait()
+		if len(tool.gotArgs) != 1 || (<-tool.gotArgs).(map[string]any)["id"] != "second" {
+			t.Error("second batch did not run after acknowledgment")
+		}
+	})
 }
 
 // The sender can acknowledge a batch before a scheduled waiter looks up
@@ -550,7 +563,7 @@ func TestPendingDeliveredBeforeWaiterStarts(t *testing.T) {
 			defer func() { _ = sess.Close() }()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			streams := newToolStreams(sess.Send)
+			streams := newToolStreams(sess.send)
 			streams.done = sess.done
 			gate := streams.beginBatch()
 			switch name {
@@ -653,6 +666,8 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 					}
 					result["blocked_write"] = pending
 					result["nested"] = []any{map[string]any{"value": "original"}}
+					result["typed"] = map[string][]string{"key": {"original"}}
+					result["structured"] = [1]struct{ Labels []string }{{[]string{"original"}}}
 					return result, err
 				},
 			}
@@ -696,6 +711,8 @@ func TestLivePendingWriteMustFinishBeforeFollowUpsProceed(t *testing.T) {
 				}
 				response.ID = "rewritten"
 				response.Response["nested"].([]any)[0].(map[string]any)["value"] = "edited_nested"
+				response.Response["typed"].(map[string][]string)["key"][0] = "edited_nested"
+				response.Response["structured"].([1]struct{ Labels []string })[0].Labels[0] = "edited_nested"
 			case <-time.After(3 * time.Second):
 				t.Fatal("missing pending event")
 			}
@@ -816,4 +833,74 @@ func TestLiveResponseSnapshotCycles(t *testing.T) {
 	if short, long := snapshot["short"].([]any), snapshot["long"].([]any); len(short) != 1 || len(long) != 2 || short[0] != "first" || long[0] != "first" {
 		t.Error("copied response lost slice bounds or shares data with the original")
 	}
+}
+
+func TestStopWhileLiveFailureWaitsForSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sess := newLiveSessionImpl()
+		defer sess.Close()
+		streams := newToolStreams(sess.send)
+		inv, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx := agent.NewToolContext(inv, "call", nil, nil)
+		waiting, stop := ctx.WithAgentCancel()
+		lookup := &failingCustomStream{Tool: &mockFunctionTool{name: "lookup"}, failure: fmt.Errorf("lookup failed")}
+		stream := streams.register(lookup.Name(), stop)
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			streams.run(stream, &cancelledToolContext{Context: ctx, cancelCtx: waiting}, lookup, nil)
+		}()
+		synctest.Wait()
+		if !streams.cancelAllFor(lookup.Name()) {
+			t.Fatal("no worker waiting for the sender")
+		}
+		synctest.Wait()
+		select {
+		case <-exited:
+		default:
+			t.Error("stopped stream is still waiting to send its error")
+		}
+		select {
+		case <-sess.inputCh:
+			t.Error("stopped stream sent a stale response")
+		default:
+		}
+	})
+}
+func TestTypedLiveResponseSnapshot(t *testing.T) {
+	fields := map[string][]string{"key": {"original"}}
+	result := cloneArgs(map[string]any{"fields": fields})
+	fields["key"][0] = "edited"
+	if result["fields"].(map[string][]string)["key"][0] != "original" {
+		t.Error("snapshot shares typed data with caller")
+	}
+}
+
+func TestLiveStreamOutlivesDispatchTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+		ctx = ctx.WithContext(platform.WithTaskRunner(ctx, func(parent context.Context, tasks []func(context.Context)) {
+			for _, task := range tasks {
+				child, done := context.WithCancel(parent)
+				task(child)
+				done()
+			}
+		}))
+		lookup := &argsCapturingStreamTool{gotArgs: make(chan any, 1)}
+		streams := newToolStreams(nil)
+		pending := streams.beginBatch()
+		resp := &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{
+			{FunctionCall: &genai.FunctionCall{ID: "call", Name: lookup.Name()}},
+		}}}
+		if _, err := (&Flow{}).handleLiveFunctionCalls(ctx, map[string]tool.Tool{lookup.Name(): lookup}, resp, streams); err != nil {
+			t.Fatal(err)
+		}
+		close(pending)
+		synctest.Wait()
+		if len(lookup.gotArgs) != 1 {
+			t.Fatal("dispatch task cancellation discarded the pending stream")
+		}
+	})
 }

@@ -864,7 +864,7 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 				}
 				span.End()
 			}()
-			fnResponseEvents[i] = f.executeFunctionCall(ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, streams, liveSessionID)
+			fnResponseEvents[i] = f.executeFunctionCall(ctx, ctx.WithContext(sctx), span, toolsDict, toolNames, fnCall, toolConfirmations, streams, liveSessionID)
 			completed = true
 		}
 	}
@@ -879,7 +879,7 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 var errToolCallPanicked = errors.New("tool call panicked")
 
 func (f *Flow) executeFunctionCall(
-	toolCallCtx agent.InvocationContext,
+	invocation, toolCallCtx agent.InvocationContext,
 	span *telemetry.ExecuteToolSpan,
 	toolsDict map[string]tool.Tool,
 	toolNames []string,
@@ -939,7 +939,7 @@ func (f *Flow) executeFunctionCall(
 				}
 			}
 		} else if streamTool, ok := curTool.(toolinternal.StreamingFunctionTool); ok {
-			result, toolRunErr = f.callStreamingTool(toolCtx, streamTool, fnCall.ID, args, streams)
+			result, toolRunErr = f.callStreamingTool(invocation, toolCtx, streamTool, fnCall.ID, args, streams)
 		} else if funcTool, ok := curTool.(toolinternal.FunctionTool); !ok {
 			err := newToolNotFoundError(fnCall.Name, toolNames)
 			result, err = f.runOnToolErrorCallbacks(toolCtx, &fakeTool{name: fnCall.Name}, args, err)
@@ -1105,7 +1105,7 @@ func (f *Flow) callTool(toolCtx agent.Context, tool toolinternal.FunctionTool, f
 	return f.finishToolCall(toolCtx, tool, fArgs, response, err)
 }
 
-func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, callID string, args map[string]any, streams *toolStreams) (map[string]any, error) {
+func (f *Flow) callStreamingTool(invocation agent.InvocationContext, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, wireID string, args map[string]any, streams *toolStreams) (map[string]any, error) {
 	// A streaming tool goes through the same callback pipeline as a plain
 	// function tool, in live mode and outside it, as it does in adk-python.
 	// A callback that answers the call or fails it keeps the stream from starting.
@@ -1120,7 +1120,9 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 		return f.finishToolCall(toolCtx, streamTool, args, streamed, err)
 	}
 
-	cancelCtx, cancel := toolCtx.WithAgentCancel()
+	// A task runner may cancel the dispatch task as soon as this call
+	// returns. The stream belongs to the invocation, not the dispatch task.
+	cancelCtx, cancel := context.WithCancel(invocation)
 	cancelToolCtx := &cancelledToolContext{
 		Context:   toolCtx,
 		cancelCtx: cancelCtx,
@@ -1133,14 +1135,13 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	// Registering before the after-tool callbacks run keeps a stop_streaming
 	// call from the same batch able to find this call, as it was before the
 	// callbacks ran here.
-	streams.register(streamTool.Name(), callID, cancel)
+	stream := streams.register(streamTool.Name(), cancel)
 	// The after-tool callbacks see the pending-result placeholder the model
 	// gets, and one that fails the call stops the stream before it starts.
 	pending := map[string]any{"status": "The function is running asynchronously and the results are pending."}
 	response, cbErr = f.finishToolCallResult(toolCtx, streamTool, args, pending, nil)
 	if cbErr != nil {
-		streams.unregister(streamTool.Name(), callID)
-		cancel()
+		streams.finish(stream)
 		errText, _ := toolinternal.ModelErrorText(streamTool.Name(), cbErr)
 		return map[string]any{"error": errText}, cbErr
 	}
@@ -1148,10 +1149,13 @@ func (f *Flow) callStreamingTool(toolCtx agent.Context, streamTool toolinternal.
 	// callbacks do. It finds this tool registered, cancels it and reports
 	// success, so the stream must not start once they return.
 	if cancelCtx.Err() != nil {
-		streams.unregister(streamTool.Name(), callID)
+		streams.finish(stream)
 		return response, nil
 	}
-	go streams.run(cancelToolCtx, streamTool, callID, streamArgs, cancel, streams.pending)
+	// NewToolContext generates an ID when the request omits it. A response
+	// must carry the original ID, including an empty one.
+	stream.wireID = wireID
+	go streams.run(stream, cancelToolCtx, streamTool, streamArgs)
 	return response, nil
 }
 
@@ -1211,48 +1215,70 @@ func cloneArgs(args map[string]any) map[string]any {
 	if args == nil {
 		return map[string]any{}
 	}
-	return cloneArgValue(args, make(map[containerRef]any)).(map[string]any)
+	return cloneArgValue(reflect.ValueOf(args), make(map[containerRef]reflect.Value)).Interface().(map[string]any)
 }
 
-// A callback can return cyclic data. Preserve cycles so the JSON encoder
-// can reject them normally instead of exhausting the stack during copying.
+// Preserve cycles so the JSON encoder can reject them normally. Slices may
+// share a start address but expose different numbers of elements.
 type containerRef struct {
+	typ    reflect.Type
 	ptr    uintptr
-	length int // -1 for maps; slices can share a start but differ in length.
+	length int
 }
 
-func cloneArgValue(v any, seen map[containerRef]any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		if t == nil {
-			return t
+// Tool callbacks can return typed maps and slices as well as decoded JSON.
+// Keep their concrete types and leave custom objects to their own marshalers.
+func cloneArgValue(v reflect.Value, seen map[containerRef]reflect.Value) reflect.Value {
+	switch v.Kind() {
+	case reflect.Interface:
+		if v.IsNil() {
+			return v
 		}
-		ref := containerRef{reflect.ValueOf(t).Pointer(), -1}
-		if out, ok := seen[ref]; ok {
-			return out
-		}
-		out := make(map[string]any, len(t))
-		seen[ref] = out
-		for k, value := range t {
-			out[k] = cloneArgValue(value, seen)
+		return cloneArgValue(v.Elem(), seen)
+	case reflect.Array:
+		out := reflect.New(v.Type()).Elem()
+		for i := range v.Len() {
+			out.Index(i).Set(cloneArgValue(v.Index(i), seen))
 		}
 		return out
-	case []any:
-		if t == nil {
-			return t
+	case reflect.Struct:
+		if v.Type().Implements(reflect.TypeFor[json.Marshaler]()) || reflect.PointerTo(v.Type()).Implements(reflect.TypeFor[json.Marshaler]()) {
+			return v
 		}
-		ref := containerRef{reflect.ValueOf(t).Pointer(), len(t)}
-		if out, ok := seen[ref]; ok {
-			return out
+		out := reflect.New(v.Type()).Elem()
+		out.Set(v)
+		for i := range v.NumField() {
+			if out.Field(i).CanSet() {
+				out.Field(i).Set(cloneArgValue(v.Field(i), seen))
+			}
 		}
-		out := make([]any, len(t))
+		return out
+	case reflect.Map, reflect.Slice:
+		if v.IsNil() {
+			return v
+		}
+	default:
+		return v
+	}
+	ref := containerRef{v.Type(), v.Pointer(), v.Len()}
+	if out, ok := seen[ref]; ok {
+		return out
+	}
+	if v.Kind() == reflect.Map {
+		out := reflect.MakeMapWithSize(v.Type(), v.Len())
 		seen[ref] = out
-		for i, e := range t {
-			out[i] = cloneArgValue(e, seen)
+		items := v.MapRange()
+		for items.Next() {
+			out.SetMapIndex(items.Key(), cloneArgValue(items.Value(), seen))
 		}
 		return out
 	}
-	return v
+	out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+	seen[ref] = out
+	for i := range v.Len() {
+		out.Index(i).Set(cloneArgValue(v.Index(i), seen))
+	}
+	return out
 }
 
 func (f *Flow) invokeBeforeToolCallbacks(toolCtx agent.Context, tool tool.Tool, fArgs map[string]any) (map[string]any, error) {
