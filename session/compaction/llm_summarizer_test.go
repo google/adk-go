@@ -1054,6 +1054,53 @@ func TestDefaultSummarizerDoesNotRefuseItsOwnBudget(t *testing.T) {
 	}
 }
 
+func TestShrinkPassFitsEscapedNewlinesWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	var events []*session.Event
+	for i := range 110 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{Text: strings.Repeat("abcd\n", 600)}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars {
+		t.Errorf("rendered transcript has %d runes, want <= %d", got, defaultMaxTranscriptChars)
+	}
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
+	}
+}
+
+func TestShrinkPassFitsToolResponsesWithEscapedNewlines(t *testing.T) {
+	t.Parallel()
+
+	var events []*session.Event
+	for i := range 110 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name:     "read_log",
+				Response: map[string]any{"body": strings.Repeat("abcd\n", 600)},
+			}}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars {
+		t.Errorf("rendered transcript has %d runes, want <= %d", got, defaultMaxTranscriptChars)
+	}
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
+	}
+}
+
 func TestDefaultPromptRequiresFactsBeCarriedForwardVerbatim(t *testing.T) {
 	t.Parallel()
 

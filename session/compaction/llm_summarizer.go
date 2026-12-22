@@ -646,6 +646,32 @@ func (s *LLMSummarizer) shrinkParts(events []*session.Event, transcript string, 
 				transcript, size, partCap = shrunk, utf8.RuneCountInString(shrunk), cap
 			}
 		}
+		// Rendered size can still exceed the budget after the estimate above:
+		// escapeLines doubles line breaks after truncateTo, and thought or tool
+		// labels can exceed author + ": ". When cap=0 fits, binary-search the
+		// largest cap whose rendered output stays within the budget, mirroring
+		// the summary widening search in renderTranscript.
+		if size > s.maxTranscriptChars {
+			hi := partCap
+			if hi < 0 {
+				hi = s.maxTranscriptChars
+			}
+			if hi > 0 {
+				zero := s.formatEvents(events, 0, 0)
+				if zeroSize := utf8.RuneCountInString(zero); zeroSize <= s.maxTranscriptChars {
+					transcript, size, partCap = zero, zeroSize, 0
+					for lo := 0; hi-lo > 1; {
+						mid := lo + (hi-lo)/2
+						shrunk := s.formatEvents(events, mid, mid)
+						if shrunkSize := utf8.RuneCountInString(shrunk); shrunkSize <= s.maxTranscriptChars {
+							lo, transcript, size, partCap = mid, shrunk, shrunkSize, mid
+						} else {
+							hi = mid
+						}
+					}
+				}
+			}
+		}
 	}
 	return transcript, size, partCap
 }
