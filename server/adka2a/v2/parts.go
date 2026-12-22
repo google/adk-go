@@ -97,7 +97,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]*a2a.Part, 
 			}
 			result[i] = r
 		} else if jsonBytes, ok := validateDataPartJSON(part); ok {
-			var data map[string]any
+			var data any
 			if err := json.Unmarshal(jsonBytes, &data); err != nil {
 				return nil, err
 			}
@@ -136,22 +136,58 @@ func toA2AFilePart(v *genai.Part) (*a2a.Part, error) {
 	if v.FileData != nil {
 		r := a2a.NewFileURLPart(a2a.URL(v.FileData.FileURI), v.FileData.MIMEType)
 		r.Filename = v.FileData.DisplayName
+		if err := writeVideoMetadata(r, v); err != nil {
+			return nil, err
+		}
 		return r, nil
 	}
 
 	r := a2a.NewRawPart(v.InlineData.Data)
 	r.MediaType = v.InlineData.MIMEType
 	r.Filename = v.InlineData.DisplayName
-
-	if v.VideoMetadata != nil {
-		data, err := converters.ToMapStructure(v.VideoMetadata)
-		if err != nil {
-			return nil, err
-		}
-		r.SetMeta(a2aPartMetaVideoMetadataKey, data)
+	if err := writeVideoMetadata(r, v); err != nil {
+		return nil, err
 	}
 
 	return r, nil
+}
+
+// writeVideoMetadata carries src's video metadata on dst, the A2A part holding
+// src's media. genai documents the field for a part whose video is in either
+// inline_data or file_data, and adk-python writes it on both, one
+// _media_control_metadata call per branch (part_converter.py:429-439 and
+// :460-470, at adk-python main in December 2026), so a URI part carries it
+// too. The offsets reach the wire rounded to whole seconds, since that is how
+// genai marshals a VideoMetadata duration.
+func writeVideoMetadata(dst *a2a.Part, src *genai.Part) error {
+	if src.VideoMetadata == nil {
+		return nil
+	}
+	data, err := converters.ToMapStructure(src.VideoMetadata)
+	if err != nil {
+		return err
+	}
+	dst.SetMeta(a2aPartMetaVideoMetadataKey, data)
+	return nil
+}
+
+// readVideoMetadata reads back onto dst what writeVideoMetadata put on src.
+func readVideoMetadata(dst *genai.Part, src *a2a.Part) error {
+	vm, ok := src.Metadata[a2aPartMetaVideoMetadataKey]
+	if !ok {
+		return nil
+	}
+	vmJSON, err := json.Marshal(vm)
+	if err != nil {
+		return fmt.Errorf("encode %s part metadata: %w", a2aPartMetaVideoMetadataKey, err)
+	}
+	// genai's offsets are durations and its fps is a number, so a value
+	// that does not fit is rejected rather than dropped. The decode
+	// error can quote the peer's value, so it is not wrapped.
+	if err := json.Unmarshal(vmJSON, &dst.VideoMetadata); err != nil {
+		return fmt.Errorf("decode %s part metadata: want an object whose offsets are durations such as \"1.5s\" and whose fps is a number", a2aPartMetaVideoMetadataKey)
+	}
+	return nil
 }
 
 func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, error) {
@@ -282,7 +318,8 @@ func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 				r.Thought = thought
 			}
 			result[i] = r
-		} else if data := part.Data(); data != nil {
+		} else if _, ok := part.Content.(a2a.Data); ok {
+			// Match the content type: a data part may hold any JSON value, null included.
 			r, err := toGenAIDataPart(part)
 			if err != nil {
 				return nil, err
@@ -311,24 +348,19 @@ func toGenAIFilePart(part *a2a.Part) (*genai.Part, error) {
 	if raw := part.Raw(); raw != nil {
 		data := &genai.Blob{Data: raw, MIMEType: part.MediaType, DisplayName: part.Filename}
 		r := &genai.Part{InlineData: data}
-		if vm, ok := part.Metadata[a2aPartMetaVideoMetadataKey]; ok {
-			vmJSON, err := json.Marshal(vm)
-			if err != nil {
-				return nil, fmt.Errorf("encode %s part metadata: %w", a2aPartMetaVideoMetadataKey, err)
-			}
-			// genai's offsets are durations and its fps is a number, so a value
-			// that does not fit is rejected rather than dropped. The decode
-			// error can quote the peer's value, so it is not wrapped.
-			if err := json.Unmarshal(vmJSON, &r.VideoMetadata); err != nil {
-				return nil, fmt.Errorf("decode %s part metadata: want an object whose offsets are durations such as \"1.5s\" and whose fps is a number", a2aPartMetaVideoMetadataKey)
-			}
+		if err := readVideoMetadata(r, part); err != nil {
+			return nil, err
 		}
 		return r, nil
 	}
 
 	if url := part.URL(); url != "" {
 		data := &genai.FileData{FileURI: string(url), MIMEType: part.MediaType, DisplayName: part.Filename}
-		return &genai.Part{FileData: data}, nil
+		r := &genai.Part{FileData: data}
+		if err := readVideoMetadata(r, part); err != nil {
+			return nil, err
+		}
+		return r, nil
 	}
 
 	return nil, fmt.Errorf("no file content in part")

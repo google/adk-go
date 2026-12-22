@@ -191,6 +191,10 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 		part.FunctionCall.ID = s.currentFunctionID
 	}
 	for _, arg := range part.FunctionCall.PartialArgs {
+		if path, container := closedContainer(arg); container != nil {
+			s.setEmptyContainer(path, container)
+			continue
+		}
 		segments, ok := parseJSONPath(arg.JsonPath)
 		if !ok {
 			continue
@@ -206,6 +210,37 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 	}
 	s.flushTextBufferToSequence()
 	s.flushFunctionCallToSequence()
+}
+
+// closedContainer reports the path and empty value of the array or object that
+// arg closes. Gemini ends a container with a valueless argument whose path has
+// a "[]" or "{}" suffix. The container is nil for any other argument.
+func closedContainer(arg *genai.PartialArg) (path string, container any) {
+	if arg.StringValue != "" || arg.NumberValue != nil || arg.BoolValue != nil || arg.NULLValue != "" {
+		return "", nil
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "[]"); ok {
+		return path, []any{}
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "{}"); ok {
+		return path, map[string]any{}
+	}
+	return "", nil
+}
+
+// setEmptyContainer writes container at path unless the call already has a
+// value there, which means elements were streamed before the closing argument.
+func (s *streamingResponseAggregator) setEmptyContainer(path string, container any) {
+	segments, ok := parseJSONPath(path)
+	if !ok {
+		return
+	}
+	existing, found := valueByPath(s.currentFunctionArgs, segments)
+	// A nil array element is the gap setInto leaves before a later index.
+	isGap := existing == nil && segments[len(segments)-1].isIndex
+	if !found || isGap {
+		s.setValueByPath(segments, container)
+	}
 }
 
 func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.PartialArg, segments []pathSegment) (any, bool) {

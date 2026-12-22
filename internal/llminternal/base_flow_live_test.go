@@ -153,7 +153,7 @@ func blockUntilClientCloses(conn *websocket.Conn) {
 }
 
 // runLiveStacks returns the goroutine stacks still parked inside RunLive's
-// producer/consumer closures, and their count.
+// run/connection loops, and their count.
 func runLiveStacks() (int, string) {
 	// runtime.Stack silently truncates when the dump outgrows buf, which would
 	// hide leaked goroutines and turn this helper into a false pass. Grow until
@@ -169,7 +169,9 @@ func runLiveStacks() (int, string) {
 	}
 	var leaked []string
 	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
-		if strings.Contains(g, "llminternal.(*Flow).RunLive") {
+		if strings.Contains(g, "llminternal.(*Flow).RunLive") ||
+			strings.Contains(g, "llminternal.(*liveRun).") ||
+			strings.Contains(g, "llminternal.(*liveConnLoop).") {
 			leaked = append(leaked, g)
 		}
 	}
@@ -313,7 +315,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 		{
 			// Same connection-loss shape as the case above, but the queued
 			// request carries RealtimeInput rather than Content, so the sender
-			// fails inside SendRealtime — the third errChan send site. Without
+			// fails inside SendRealtime — the third errCh send site. Without
 			// its guard the sender strands just as it does for SendContent.
 			name: "realtime sender error after connection loss does not leak",
 			serveConn: func(connNum int, conn *websocket.Conn) {
@@ -404,7 +406,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 			// A close frame with a non-resumable code must surface as an error
 			// to the caller and terminate the flow after a single connection.
 			//
-			// This case passes with or without the errChan guards: the sender
+			// This case passes with or without the errCh guards: the sender
 			// exits through the existing connCtx.Done() arm, so nothing is
 			// stranded. It pins the terminal-path behavior; it is not a
 			// regression guard for the leak.
@@ -1586,16 +1588,8 @@ func TestRunLive_SaveLiveBlobFlushOrder(t *testing.T) {
 				return false
 			})
 
-			if !tc.saveLiveBlob {
-				impl := sess.(*liveSessionImpl)
-				impl.audioMgr.mu.Lock()
-				inLen := len(impl.audioMgr.inputCache)
-				outLen := len(impl.audioMgr.outputCache)
-				impl.audioMgr.mu.Unlock()
-				if inLen != 0 || outLen != 0 {
-					t.Errorf("with SaveLiveBlob=false, audio caches = (in=%d, out=%d), want (0, 0)", inLen, outLen)
-				}
-			}
+			// When SaveLiveBlob is false, RunLive leaves audioCache nil so any
+			// accidental caching or flushing call panics immediately.
 
 			_ = sess.Close()
 			for {
@@ -2238,7 +2232,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 			defer cancel()
 
 			sess := newLiveSessionImpl()
-			sess.audioMgr.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
+			audioCache := NewAudioCacheManager()
+			audioCache.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
 
 			if tc.cancelCtx {
 				cancel()
@@ -2247,13 +2242,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 				_ = sess.Close()
 			}
 
-			cleanedUp := false
-			ok := flushLiveAudio(ctx, sess, false, func() { cleanedUp = true })
-			if ok {
+			if flushLiveAudio(ctx, sess, audioCache, false) {
 				t.Error("flushLiveAudio() = true, want false on pre-torn-down state")
-			}
-			if !cleanedUp {
-				t.Error("cleanup was not called")
 			}
 			if art.saveCalls != 0 {
 				t.Errorf("saveCalls = %d, want 0 (must not call Save when already torn down)", art.saveCalls)

@@ -22,8 +22,11 @@ import (
 	"iter"
 	"log"
 	"net/http"
+	"strings"
 
 	"google.golang.org/genai"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"google.golang.org/adk/v2/agent"
@@ -63,14 +66,14 @@ func (s *streamingAgentRunWithEventsHandler) Handle(ctx context.Context, rw http
 func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw http.ResponseWriter, payload []byte) error {
 	var req models.StreamingAgentRunWithEventsRequest
 	if err := json.Unmarshal(payload, &req); err != nil {
-		err = fmt.Errorf("json.Unmarshal() failed for models.StreamingAgentRunWithEventsRequest: %w", err)
+		err = fmt.Errorf("%w: json.Unmarshal() failed for models.StreamingAgentRunWithEventsRequest: %w", helper.ErrInvalidRequest, err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}
 
 	runReq, requestedSessionID, err := decodeStreamingAgentRunWithEventsRequest(&req)
 	if err != nil {
-		err = fmt.Errorf("decodeStreamingAgentRunWithEventsRequest() failed: %w", err)
+		err = fmt.Errorf("%w: decodeStreamingAgentRunWithEventsRequest() failed: %w", helper.ErrInvalidRequest, err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}
@@ -165,7 +168,9 @@ func decodeStreamingAgentRunWithEventsRequest(req *models.StreamingAgentRunWithE
 // VertexAISessionService cannot use that resource name as a caller-provided
 // backend session ID. This method treats the incoming session_id as either a
 // backend ADK session ID returned by a previous response, or an external
-// first-turn resource that needs a newly-created backend session.
+// first-turn resource that needs a newly-created backend session. A failure to
+// look up any other ID is returned, unless it reports the session as missing
+// (session.ErrNotFound) or the ID as invalid (INVALID_ARGUMENT).
 func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Context, req *models.StreamingAgentRunWithEventsRunRequest, requestedSessionID string) error {
 	if requestedSessionID == "" {
 		return nil
@@ -187,6 +192,14 @@ func (s *streamingAgentRunWithEventsHandler) ensureBackendSession(ctx context.Co
 	if err == nil && getResp.Session != nil {
 		req.SessionID = getResp.Session.ID()
 		return nil
+	}
+	// Creating a session after any other failure would leave the caller's history
+	// behind without telling them. Vertex AI answers a malformed session name with
+	// INVALID_ARGUMENT. A resource name gets a new session on any failure: a
+	// backend may reject it locally, and it names no backend session whose history
+	// could be lost.
+	if err != nil && !errors.Is(err, session.ErrNotFound) && status.Code(err) != codes.InvalidArgument && !strings.HasPrefix(requestedSessionID, "projects/") {
+		return fmt.Errorf("sessionService.Get() failed: %w", err)
 	}
 
 	createResp, err := s.config.SessionService.Create(ctx, &session.CreateRequest{
