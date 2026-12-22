@@ -3363,7 +3363,9 @@ func responseRowsOf(t *testing.T, content *genai.Content, maxLength int) map[str
 		LLMResponse: model.LLMResponse{Content: content},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	return map[string]map[string]any{
 		EventLLMResponse:   onlyRowOfType(t, rows, EventLLMResponse),
@@ -3655,7 +3657,9 @@ func TestMessageSummaryCodeLabel(t *testing.T) {
 		if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: content}, nil); err != nil {
 			t.Fatalf("AfterModelCallback error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventLLMResponse)
 		want := "Executable code (" + redacted + "): x | Code execution result (" + redacted + "): x"
 		if got, _ := jsonObjectColumn(t, row, columnContent)["response"].(string); got != want {
@@ -3739,7 +3743,9 @@ func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
 		if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: content}, nil); err != nil {
 			t.Fatalf("AfterModelCallback error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventLLMResponse)
 		want := "call: " + atCap + truncationSuffix + " | text: 'done'"
 		if got, _ := jsonObjectColumn(t, row, columnContent)["response"].(string); got != want {
@@ -3784,7 +3790,9 @@ func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		llmRow := onlyRowOfType(t, rows, EventLLMResponse)
@@ -3826,7 +3834,9 @@ func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
 		}, nil); err != nil {
 			t.Fatalf("AfterModelCallback error: %v", err)
 		}
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventLLMResponse)
 		got, _ := jsonObjectColumn(t, row, columnContent)["response"].(string)
@@ -3922,7 +3932,9 @@ func TestResponseMessageSummaryFunctionNameCap(t *testing.T) {
 				}, nil); err != nil {
 					t.Fatalf("AfterModelCallback error: %v", err)
 				}
-				p.AfterRunCallback()(mCtx)
+				if err := p.AfterRunCallback()(mCtx); err != nil {
+					t.Errorf("AfterRunCallback: %v", err)
+				}
 
 				row := onlyRowOfType(t, collectRows(t, requests, untilEventType(EventInvocationCompleted)), EventLLMResponse)
 				if tc.wantContent == "" {

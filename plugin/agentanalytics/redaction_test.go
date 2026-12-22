@@ -889,7 +889,9 @@ func TestRedactJSONAndSmartTruncate(t *testing.T) {
 			}},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		attrs := jsonObjectColumn(t, onlyRowOfType(t, rows, EventStateDelta), "attributes")

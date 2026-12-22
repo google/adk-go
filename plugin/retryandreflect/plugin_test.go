@@ -514,8 +514,8 @@ func TestRetryAndReflect_AfterRunDropsInvocationCounts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() failed: %v", err)
 	}
-	if p.AfterRunCallback() == nil {
-		t.Fatal("expected New to register an AfterRunCallback")
+	if p.AfterRunCallback() == nil || p.OnRunErrorCallback() == nil {
+		t.Fatal("expected New to register an AfterRunCallback and an OnRunErrorCallback")
 	}
 
 	r := &retryAndReflect{
@@ -528,13 +528,32 @@ func TestRetryAndReflect_AfterRunDropsInvocationCounts(t *testing.T) {
 	_, _ = r.onToolError(&mockContext{invocationID: "inv1"}, tl, nil, err)
 	_, _ = r.onToolError(&mockContext{invocationID: "inv2"}, tl, nil, err)
 
-	r.afterRun(newRunContext(t, "inv1"))
+	if err := r.afterRun(newRunContext(t, "inv1")); err != nil {
+		t.Fatalf("afterRun: %v", err)
+	}
 
 	if _, ok := r.scopedFailureCounters["inv1"]; ok {
 		t.Errorf("expected the counts of the ended invocation inv1 to be dropped")
 	}
 	if count := r.scopedFailureCounters["inv2"]["test-tool"]; count != 1 {
 		t.Errorf("expected the counts of invocation inv2 to be kept, got count %d", count)
+	}
+}
+
+func TestRetryAndReflect_OnRunErrorDropsInvocationCounts(t *testing.T) {
+	r := &retryAndReflect{
+		maxRetries:            3,
+		scope:                 Invocation,
+		scopedFailureCounters: make(map[string]map[string]int),
+	}
+	tl := &mockTool{name: "test-tool"}
+	_, _ = r.onToolError(&mockContext{invocationID: "inv1"}, tl, nil, errors.New("some error"))
+
+	// ADK skips AfterRunCallback on a failed run.
+	r.onRunError(newRunContext(t, "inv1"), errors.New("run failed"))
+
+	if _, ok := r.scopedFailureCounters["inv1"]; ok {
+		t.Errorf("expected the counts of the failed invocation inv1 to be dropped")
 	}
 }
 
@@ -613,7 +632,9 @@ func TestRetryAndReflect_AfterRunKeepsCountsOfPausedInvocation(t *testing.T) {
 			}
 			_, _ = r.onToolError(&mockContext{invocationID: "inv1"}, &mockTool{name: "test-tool"}, nil, errors.New("some error"))
 
-			r.afterRun(newRunContext(t, "inv1", tt.events...))
+			if err := r.afterRun(newRunContext(t, "inv1", tt.events...)); err != nil {
+				t.Fatalf("afterRun: %v", err)
+			}
 
 			_, kept := r.scopedFailureCounters["inv1"]
 			if kept != tt.wantKept {
@@ -631,7 +652,9 @@ func TestRetryAndReflect_AfterRunKeepsGlobalCounts(t *testing.T) {
 	}
 	_, _ = r.onToolError(&mockContext{invocationID: "inv1"}, &mockTool{name: "test-tool"}, nil, errors.New("some error"))
 
-	r.afterRun(newRunContext(t, "inv1"))
+	if err := r.afterRun(newRunContext(t, "inv1")); err != nil {
+		t.Fatalf("afterRun: %v", err)
+	}
 
 	if count := r.scopedFailureCounters[globalScopeKey]["test-tool"]; count != 1 {
 		t.Errorf("expected the global counts to be kept, got count %d", count)
@@ -661,7 +684,9 @@ func TestRetryAndReflect_AfterRunDropsCountsOfEveryPerInvocationScope(t *testing
 				t.Fatal("expected the failure to be counted under invocation inv1")
 			}
 
-			r.afterRun(newRunContext(t, "inv1"))
+			if err := r.afterRun(newRunContext(t, "inv1")); err != nil {
+				t.Fatalf("afterRun: %v", err)
+			}
 
 			if _, ok := r.scopedFailureCounters["inv1"]; ok {
 				t.Errorf("expected the counts of the ended invocation inv1 to be dropped")
@@ -700,10 +725,12 @@ func TestRetryAndReflect_AfterRunScansEventsOnlyOfInvocationWithCounts(t *testin
 			_, _ = r.onToolError(&mockContext{invocationID: tt.failedInvocation}, &mockTool{name: "test-tool"}, nil, errors.New("some error"))
 			sess := &eventsCountingSession{Session: newRunContext(t, "inv1").Session()}
 
-			r.afterRun(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			if err := r.afterRun(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
 				Session:      sess,
 				InvocationID: "inv1",
-			}))
+			})); err != nil {
+				t.Fatalf("afterRun: %v", err)
+			}
 
 			if sess.eventsReads != tt.wantEventsReads {
 				t.Errorf("session events read %d times, want %d", sess.eventsReads, tt.wantEventsReads)

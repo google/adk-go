@@ -402,8 +402,9 @@ func TestRunner_RunLive_Callbacks(t *testing.T) {
 			beforeRunCalled = true
 			return nil, nil
 		},
-		AfterRunCallback: func(ctx agent.InvocationContext) {
+		AfterRunCallback: func(ctx agent.InvocationContext) error {
 			afterRunCalled = true
+			return nil
 		},
 	})
 	if err != nil {
@@ -569,8 +570,9 @@ func TestRunner_RunLive_EarlyExitRunsOnEventAndAfterRun(t *testing.T) {
 			modified.Content = redactedReply
 			return &modified, nil
 		},
-		AfterRunCallback: func(agent.InvocationContext) {
+		AfterRunCallback: func(agent.InvocationContext) error {
 			afterRunCalls++
+			return nil
 		},
 	})
 	if err != nil {

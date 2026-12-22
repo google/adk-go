@@ -190,7 +190,9 @@ func TestDocParity_ErrorTracebackAndUnclosedSpanSyntheticError(t *testing.T) {
 			t.Fatalf("OnModelErrorCallback() = %v, %v; want nil, nil", res, err)
 		}
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationError))
 		agentErrRow := onlyRowOfType(t, rows, EventAgentError)
@@ -214,7 +216,9 @@ func TestDocParity_ErrorTracebackAndUnclosedSpanSyntheticError(t *testing.T) {
 		errs.add(p.BeforeRunCallback()(mCtx))
 		errs.add(p.BeforeAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		const wantMsg = `agent "test-agent" execution failed before completion`
 		rows := collectRows(t, requests, untilEventType(EventInvocationError))
@@ -271,7 +275,9 @@ func TestDocParity_PausedLongRunningToolWritesTwoToolCompletedRows(t *testing.T)
 		},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	wantTypes := []string{
@@ -358,7 +364,9 @@ func TestDocParity_AgentResponseExcludesLongRunningToolsAndCompaction(t *testing
 	}
 
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if n := len(rowsOfType(rows, EventAgentResponse)); n != 0 {
@@ -379,7 +387,9 @@ func TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString(t *te
 	if _, err := p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", longResp)}, nil); err != nil {
 		t.Fatalf("AfterModelCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventLLMResponse)
@@ -881,7 +891,9 @@ func TestDocParity_RunnerOTelInvocationSpanLinkage(t *testing.T) {
 		errs.add(p.AfterModelCallback()(mCtx, &model.LLMResponse{Content: textContent("model", "ok")}, nil))
 		errs.add(p.AfterAgentCallback()(mCtx))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Fatalf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		if len(rows) != 6 {
@@ -935,7 +947,9 @@ func TestDocParity_StateDeltaTrimsLeadingWhitespaceBeforeTempPrefix(t *testing.T
 		},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventStateDelta)
@@ -955,7 +969,9 @@ func TestDocParity_HITLInputRequestFromRequestedInput(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("OnEventCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventHITLInputRequest)
@@ -986,7 +1002,9 @@ func TestDocParity_ADKNodeAttributesAndOmissions(t *testing.T) {
 		LLMResponse: model.LLMResponse{Content: textContent("model", "node text answer")},
 	}))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	respRows := rowsOfType(rows, EventAgentResponse)
@@ -1055,7 +1073,9 @@ func TestDocParity_UsageMetadataAndContentUsageShape(t *testing.T) {
 		UsageMetadata: &genai.GenerateContentResponseUsageMetadata{},
 	}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	respRows := rowsOfType(rows, EventLLMResponse)
@@ -1179,7 +1199,9 @@ func TestDocParity_ContentPartsFunctionCallArgsTruncated(t *testing.T) {
 	if _, err := p.AfterModelCallback()(mCtx, resp, nil); err != nil {
 		t.Fatalf("AfterModelCallback() error: %v", err)
 	}
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	row := onlyRowOfType(t, rows, EventLLMResponse)
@@ -1245,7 +1267,9 @@ func TestDocParity_ContentFormatterReceivesTypedModelPayloadsAndSkipsNilContent(
 		Content: textContent("model", "hello"),
 	}, nil))
 	errs.check(t)
-	p.AfterRunCallback()(mCtx)
+	if err := p.AfterRunCallback()(mCtx); err != nil {
+		t.Errorf("AfterRunCallback: %v", err)
+	}
 
 	rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 	if !sawReqType {
@@ -1330,7 +1354,9 @@ func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
 			},
 		}))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		llmRows := rowsOfType(rows, EventLLMResponse)
@@ -1400,7 +1426,9 @@ func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("OnEventCallback(compaction) error: %v", err)
 		}
-		pComp.AfterRunCallback()(ctxComp)
+		if err := pComp.AfterRunCallback()(ctxComp); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		compNameRow := onlyRowOfType(t, collectRows(t, reqComp, untilEventType(EventInvocationCompleted)), EventEventCompaction)
 		if got, _ := jsonObjectColumn(t, compNameRow, columnContent)["compacted_content"].(string); got != wantNames {
 			t.Errorf("EVENT_COMPACTION long-name content.compacted_content = %q, want %q", got, wantNames)
@@ -1453,7 +1481,9 @@ func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
 			},
 		}, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		llmRows := rowsOfType(rows, EventLLMResponse)
@@ -1544,7 +1574,9 @@ func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
 			},
 		}, nil))
 		errs.check(t)
-		p.AfterRunCallback()(mCtx)
+		if err := p.AfterRunCallback()(mCtx); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 
 		rows := collectRows(t, requests, untilEventType(EventInvocationCompleted))
 		llmRows := rowsOfType(rows, EventLLMResponse)
@@ -1602,7 +1634,9 @@ func TestDocParity_ResponseSummaryAndFunctionNameBounds(t *testing.T) {
 		}, nil); err != nil {
 			t.Fatalf("AfterModelCallback(unredacted) error: %v", err)
 		}
-		pUnredacted.AfterRunCallback()(ctxUnredacted)
+		if err := pUnredacted.AfterRunCallback()(ctxUnredacted); err != nil {
+			t.Errorf("AfterRunCallback: %v", err)
+		}
 		unredactedRow := onlyRowOfType(t, collectRows(t, reqUnredacted, untilEventType(EventInvocationCompleted)), EventLLMResponse)
 		wantRaw := "call: " + overCapCall + " api_key=" + secret
 		if got, _ := jsonObjectColumn(t, unredactedRow, columnContent)["response"].(string); got != wantRaw {

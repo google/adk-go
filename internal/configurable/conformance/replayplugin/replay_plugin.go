@@ -67,6 +67,7 @@ func New(allowedBaseDir string) (*plugin.Plugin, error) {
 		Name:                "replay_plugin",
 		BeforeRunCallback:   p.beforeRun,
 		AfterRunCallback:    p.afterRun,
+		OnRunErrorCallback:  p.onRunError,
 		BeforeModelCallback: p.beforeModel,
 		BeforeToolCallback:  p.beforeTool,
 	})
@@ -171,18 +172,25 @@ func (p *replayPlugin) beforeTool(ctx agent.Context, t tool.Tool, args map[strin
 }
 
 // afterRun cleans up the invocation state.
-func (p *replayPlugin) afterRun(ctx agent.InvocationContext) {
+func (p *replayPlugin) afterRun(ctx agent.InvocationContext) error {
 	if ctx.Session() == nil {
-		return
+		return nil
 	}
 	sessionState := ctx.Session().State()
 	on, err := p.isReplayModeOn(sessionState)
 	if err != nil || !on {
-		return
+		return nil
 	}
 	p.mu.Lock()
 	delete(p.invocationStates, ctx.InvocationID())
 	p.mu.Unlock()
+	return nil
+}
+
+// onRunError cleans up the state of a failed run, as afterRun does for a run
+// that did not fail: ADK runs only one of the two for a failed run.
+func (p *replayPlugin) onRunError(ctx agent.InvocationContext, _ error) {
+	_ = p.afterRun(ctx) // afterRun never fails.
 }
 
 // isReplayModeOn checks if replay mode is enabled in the session state and validates the configuration.
