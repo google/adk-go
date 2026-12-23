@@ -61,6 +61,8 @@ type fakeBigQuery struct {
 type fakeResponse struct {
 	status int
 	body   string
+	// bodyFor, when set, gives the body for the request body instead.
+	bodyFor func(requestBody string) string
 }
 
 func newFakeBigQuery(t *testing.T, responses map[string]fakeResponse) *fakeBigQuery {
@@ -94,6 +96,9 @@ func (f *fakeBigQuery) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if resp.status != 0 {
 		w.WriteHeader(resp.status)
+	}
+	if resp.bodyFor != nil {
+		resp.body = resp.bodyFor(string(body))
 	}
 	_, _ = w.Write([]byte(resp.body))
 }
@@ -178,6 +183,18 @@ func newToolContext(t *testing.T, ctx context.Context, state map[string]any) age
 		t.Fatalf("session Create() error = %v", err)
 	}
 	invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{Session: created.Session})
+	return agent.NewToolContext(invCtx, "call-1", &session.EventActions{}, nil)
+}
+
+// newSessionToolContext returns a tool context in the ADK session sessionID of
+// app and user.
+func newSessionToolContext(t *testing.T, app, user, sessionID string) agent.Context {
+	t.Helper()
+	created, err := session.InMemoryService().Create(t.Context(), &session.CreateRequest{AppName: app, UserID: user, SessionID: sessionID})
+	if err != nil {
+		t.Fatalf("session Create() error = %v", err)
+	}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Session: created.Session})
 	return agent.NewToolContext(invCtx, "call-1", &session.EventActions{}, nil)
 }
 
