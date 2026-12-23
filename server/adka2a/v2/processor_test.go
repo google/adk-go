@@ -678,6 +678,7 @@ func TestEventProcessor_PartialLongRunningCallsAreNotRequired(t *testing.T) {
 func TestGenAIPartConverterFilteredEvent(t *testing.T) {
 	reqCtx := &a2asrv.ExecutorContext{TaskID: "task", ContextID: "ctx"}
 	call := &genai.Part{FunctionCall: &genai.FunctionCall{ID: "approval", Name: "approve"}}
+	repeatedCall := &genai.Part{FunctionCall: &genai.FunctionCall{ID: "approval", Name: "approve"}}
 	text := genai.NewPartFromText("waiting")
 	var seen []string
 	converter := func(_ context.Context, event *session.Event, part *genai.Part) (*a2a.Part, error) {
@@ -694,7 +695,7 @@ func TestGenAIPartConverterFilteredEvent(t *testing.T) {
 	processor := newEventProcessor(reqCtx, invocationMeta{}, converter, newLegacyArtifactMaker(reqCtx), false)
 	// The call has already been collected when it reappears alongside text.
 	first := &session.Event{ID: "first", LongRunningToolIDs: []string{"approval"}, LLMResponse: modelResponseFromParts(call)}
-	mixed := &session.Event{ID: "mixed", LongRunningToolIDs: []string{"approval"}, LLMResponse: modelResponseFromParts(call, text)}
+	mixed := &session.Event{ID: "mixed", LongRunningToolIDs: []string{"approval"}, LLMResponse: modelResponseFromParts(repeatedCall, text)}
 	for _, event := range []*session.Event{first, mixed} {
 		if _, err := processor.process(t.Context(), event); err != nil {
 			t.Fatal(err)
@@ -703,7 +704,7 @@ func TestGenAIPartConverterFilteredEvent(t *testing.T) {
 	if diff := cmp.Diff([]string{"first", "mixed"}, seen); diff != "" {
 		t.Errorf("converter event IDs (-want +got):\n%s", diff)
 	}
-	if len(mixed.Content.Parts) != 2 || mixed.Content.Parts[0] != call || mixed.Content.Parts[1] != text {
+	if len(mixed.Content.Parts) != 2 || mixed.Content.Parts[0] != repeatedCall || mixed.Content.Parts[1] != text {
 		t.Error("processing changed the original mixed event")
 	}
 }
