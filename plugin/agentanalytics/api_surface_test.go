@@ -31,6 +31,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -374,14 +375,66 @@ func allExportedStructs() []exportedStructContract {
 }
 
 type exportedStructAST struct {
-	name          string
-	targetName    string
-	isAnonAlias   bool
-	hasUnexported bool
+	name            string
+	targetName      string
+	isAnonAlias     bool
+	isGenericTarget bool
+	hasUnexported   bool
+}
+
+func activeBuildContext() build.Context {
+	var settings []debug.BuildSetting
+	if info, ok := debug.ReadBuildInfo(); ok {
+		settings = info.Settings
+	}
+	return buildContextFromSettings(build.Default, settings)
+}
+
+func buildContextFromSettings(base build.Context, settings []debug.BuildSetting) build.Context {
+	ctx := base
+	ctx.BuildTags = slices.Clone(base.BuildTags)
+	addTag := func(tag string) {
+		if tag != "" && !slices.Contains(ctx.BuildTags, tag) {
+			ctx.BuildTags = append(ctx.BuildTags, tag)
+		}
+	}
+	for _, s := range settings {
+		switch s.Key {
+		case "-tags":
+			for _, tag := range strings.FieldsFunc(s.Value, func(r rune) bool {
+				return r == ',' || r == ' ' || r == '\t'
+			}) {
+				addTag(tag)
+			}
+		case "-race":
+			if s.Value == "true" {
+				addTag("race")
+			}
+		case "-msan":
+			if s.Value == "true" {
+				addTag("msan")
+			}
+		case "-asan":
+			if s.Value == "true" {
+				addTag("asan")
+			}
+		case "CGO_ENABLED":
+			switch s.Value {
+			case "1":
+				ctx.CgoEnabled = true
+			case "0":
+				ctx.CgoEnabled = false
+			}
+		}
+	}
+	return ctx
 }
 
 func parsePackageNonTestFiles(dir, pkgName string) ([]*ast.File, error) {
-	ctx := build.Default
+	return parsePackageNonTestFilesWithContext(dir, pkgName, activeBuildContext())
+}
+
+func parsePackageNonTestFilesWithContext(dir, pkgName string, ctx build.Context) ([]*ast.File, error) {
 	pkg, err := ctx.ImportDir(dir, 0)
 	if err != nil {
 		return nil, fmt.Errorf("importing %s with go/build: %w", dir, err)
@@ -453,7 +506,7 @@ func formatASTExpr(expr ast.Expr) string {
 	return buf.String()
 }
 
-func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (targetName string, isAnonAlias bool) {
+func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (targetName string, isAnonAlias, isGenericTarget bool) {
 	cur := ts
 	seen := map[string]bool{ts.Name.Name: true}
 	for cur.Assign.IsValid() {
@@ -466,10 +519,18 @@ func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (t
 			expr = p.X
 		}
 		if _, ok := expr.(*ast.StructType); ok {
-			return "", true
+			return "", true, false
 		}
-		id, ok := expr.(*ast.Ident)
-		if !ok || seen[id.Name] {
+		var id *ast.Ident
+		switch e := expr.(type) {
+		case *ast.Ident:
+			id = e
+		case *ast.IndexExpr:
+			id, _ = e.X.(*ast.Ident)
+		case *ast.IndexListExpr:
+			id, _ = e.X.(*ast.Ident)
+		}
+		if id == nil || seen[id.Name] {
 			break
 		}
 		next, exists := typeSpecs[id.Name]
@@ -479,10 +540,14 @@ func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (t
 		seen[id.Name] = true
 		cur = next
 	}
-	return cur.Name.Name, false
+	return cur.Name.Name, false, cur.TypeParams != nil && cur.TypeParams.NumFields() > 0
 }
 
 func validateExportedStructEntry(c exportedStructContract, astInfo exportedStructAST) error {
+	return validateExportedStructEntryInPkg(c, astInfo, agentAnalyticsPkgPath)
+}
+
+func validateExportedStructEntryInPkg(c exportedStructContract, astInfo exportedStructAST, wantPkgPath string) error {
 	if c.typ == nil || c.typ.Kind() != reflect.Struct {
 		return fmt.Errorf("entry %q has reflect type %v, want struct", c.name, c.typ)
 	}
@@ -493,9 +558,18 @@ func validateExportedStructEntry(c exportedStructContract, astInfo exportedStruc
 		}
 		return nil
 	}
-	if c.typ.PkgPath() != agentAnalyticsPkgPath || c.typ.Name() != astInfo.targetName {
+	if astInfo.isGenericTarget {
+		if c.typ.PkgPath() != wantPkgPath ||
+			!strings.HasPrefix(c.typ.Name(), astInfo.targetName+"[") ||
+			!strings.HasSuffix(c.typ.Name(), "]") {
+			return fmt.Errorf("entry %q has reflect type %q.%q, want instantiated struct %q.%s[...]",
+				c.name, c.typ.PkgPath(), c.typ.Name(), wantPkgPath, astInfo.targetName)
+		}
+		return nil
+	}
+	if c.typ.PkgPath() != wantPkgPath || c.typ.Name() != astInfo.targetName {
 		return fmt.Errorf("entry %q has reflect type %q.%q, want struct %q.%q",
-			c.name, c.typ.PkgPath(), c.typ.Name(), agentAnalyticsPkgPath, astInfo.targetName)
+			c.name, c.typ.PkgPath(), c.typ.Name(), wantPkgPath, astInfo.targetName)
 	}
 	return nil
 }
@@ -513,6 +587,9 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 			for _, spec := range gd.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
 				if !ok {
+					continue
+				}
+				if ts.Name.Name == "_" {
 					continue
 				}
 				if _, dup := typeSpecs[ts.Name.Name]; dup {
@@ -535,12 +612,13 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 		kind, st, detail := resolveExportedType(ts.Type, typeSpecs, map[string]bool{name: true})
 		switch kind {
 		case resolvedLocalStruct:
-			targetName, isAnonAlias := resolveAliasTarget(ts, typeSpecs)
+			targetName, isAnonAlias, isGenericTarget := resolveAliasTarget(ts, typeSpecs)
 			out = append(out, exportedStructAST{
-				name:          name,
-				targetName:    targetName,
-				isAnonAlias:   isAnonAlias,
-				hasUnexported: structHasUnexportedField(st),
+				name:            name,
+				targetName:      targetName,
+				isAnonAlias:     isAnonAlias,
+				isGenericTarget: isGenericTarget,
+				hasUnexported:   structHasUnexportedField(st),
 			})
 		case resolvedKnownNonStruct:
 			continue
@@ -920,6 +998,150 @@ type AnonAlias = struct {
 				t.Errorf("checkExternalPositional(%s) reported problems: %v", gs.name, problems)
 			}
 		}
+
+		// Instantiated generic struct aliases resolve through IndexExpr and
+		// IndexListExpr and pass reflection validation and literal probes.
+		const genericAliasSrc = `package agentanalytics
+
+type deliveryStats[T any] struct {
+	_     struct{} ` + "`json:\"-\"`" + `
+	Total T
+}
+
+type pairStats[A, B any] struct {
+	_     struct{} ` + "`json:\"-\"`" + `
+	First A
+	Other B
+}
+
+type unguardedGeneric[T any] struct {
+	Total T
+}
+
+type genericAlias[T any] = deliveryStats[T]
+
+type genericAnon[T any] = struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	V T
+}
+
+type DropStats struct {
+	_     struct{} ` + "`json:\"-\"`" + `
+	Total int
+}
+
+type ignoredParam[T any] = DropStats
+
+type DeliveryStats = deliveryStats[int64]
+
+type ChainedDeliveryStats = DeliveryStats
+
+type PairStats = pairStats[int64, string]
+
+type ViaGenericAlias = genericAlias[int64]
+
+type AnonGenericAlias = genericAnon[int64]
+
+type NonGenericViaGenericAlias = ignoredParam[int64]
+
+type DefinedFromGeneric deliveryStats[int64]
+
+type UnguardedGenericAlias = unguardedGeneric[int64]
+`
+		gf, err := parser.ParseFile(fset, "generic_alias_cases.go", genericAliasSrc, 0)
+		if err != nil {
+			t.Fatalf("parser.ParseFile(generic_alias_cases.go): %v", err)
+		}
+		gotGeneric, genericErrs := discoverExportedStructs([]*ast.File{gf}, nil)
+		if len(genericErrs) != 0 {
+			t.Fatalf("discoverExportedStructs(generic_alias_cases) returned unexpected errors: %v", genericErrs)
+		}
+		wantGeneric := []exportedStructAST{
+			{name: "AnonGenericAlias", targetName: "", isAnonAlias: true, hasUnexported: true},
+			{name: "ChainedDeliveryStats", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+			{name: "DefinedFromGeneric", targetName: "DefinedFromGeneric", hasUnexported: true},
+			{name: "DeliveryStats", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+			{name: "DropStats", targetName: "DropStats", hasUnexported: true},
+			{name: "NonGenericViaGenericAlias", targetName: "DropStats", hasUnexported: true},
+			{name: "PairStats", targetName: "pairStats", isGenericTarget: true, hasUnexported: true},
+			{name: "UnguardedGenericAlias", targetName: "unguardedGeneric", isGenericTarget: true, hasUnexported: false},
+			{name: "ViaGenericAlias", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+		}
+		if diff := cmp.Diff(wantGeneric, gotGeneric, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+			t.Fatalf("discoverExportedStructs(generic_alias_cases) mismatch (-want +got):\n%s", diff)
+		}
+
+		testPkgPath := reflect.TypeFor[syntheticDeliveryStatsAlias]().PkgPath()
+		genericValidationCases := []struct {
+			name        string
+			contract    exportedStructContract
+			astInfo     exportedStructAST
+			wantPkgPath string
+			wantErr     bool
+		}{
+			{
+				name:        "single-param generic alias accepted",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+			},
+			{
+				name:        "multi-param generic alias accepted",
+				contract:    exportedStructContract{name: "PairStats", typ: reflect.TypeFor[syntheticPairStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "PairStats", targetName: "syntheticPairStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+			},
+			{
+				name:        "wrong generic base name rejected",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticPairStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "wrong package path rejected",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: agentAnalyticsPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "non-generic struct rejected for generic target",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "DropStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: agentAnalyticsPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "generic struct rejected for non-generic target",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: false, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
+			},
+		}
+		for _, tc := range genericValidationCases {
+			err := validateExportedStructEntryInPkg(tc.contract, tc.astInfo, tc.wantPkgPath)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("%s: validateExportedStructEntryInPkg() error = %v, wantErr %v", tc.name, err, tc.wantErr)
+			}
+		}
+
+		genericPrimary := guardedStruct{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias]()}
+		genericChained := guardedStruct{name: "ChainedDeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias]()}
+		genericPair := guardedStruct{name: "PairStats", typ: reflect.TypeFor[syntheticPairStatsAlias]()}
+		genericProbePkg, err := probePackage([]guardedStruct{genericPrimary, genericChained, genericPair})
+		if err != nil {
+			t.Fatalf("probePackage(generic aliases) failed: %v", err)
+		}
+		for _, gs := range []guardedStruct{genericPrimary, genericChained, genericPair} {
+			if errs := typecheckLiteral(genericProbePkg, gs.name, nil); len(errs) != 0 {
+				t.Errorf("empty literal %s{} failed external type-check: %v", gs.name, errs)
+			}
+			if problems := checkExternalPositional(genericProbePkg, gs); len(problems) != 0 {
+				t.Errorf("checkExternalPositional(%s) reported problems: %v", gs.name, problems)
+			}
+		}
 	})
 
 	t.Run("BuildConstraintAwareDiscovery", func(t *testing.T) {
@@ -1018,6 +1240,229 @@ type UnderscoreIgnored struct {
 			_, errs := discoverExportedStructs([]*ast.File{f1, f2}, nil)
 			if len(errs) == 0 || !strings.Contains(errs[0].Error(), "duplicate type declaration Dup") {
 				t.Fatalf("discoverExportedStructs(duplicate) errs = %v, want duplicate type declaration error", errs)
+			}
+		})
+
+		t.Run("AllowsRepeatedBlankTypeDeclarations", func(t *testing.T) {
+			fset := token.NewFileSet()
+			f1, err := parser.ParseFile(fset, "f1.go", `package agentanalytics
+
+type assertComparable[T comparable] struct{}
+
+type GuardedA struct {
+	_ struct{} `+"`json:\"-\"`"+`
+	X int
+}
+
+type _ = assertComparable[GuardedA]
+type _ = assertComparable[int]
+`, 0)
+			if err != nil {
+				t.Fatalf("parsing f1.go: %v", err)
+			}
+			f2, err := parser.ParseFile(fset, "f2.go", `package agentanalytics
+
+type GuardedB struct {
+	_ struct{} `+"`json:\"-\"`"+`
+	Y string
+}
+
+type _ = assertComparable[GuardedB]
+`, 0)
+			if err != nil {
+				t.Fatalf("parsing f2.go: %v", err)
+			}
+			got, errs := discoverExportedStructs([]*ast.File{f1, f2}, nil)
+			if len(errs) != 0 {
+				t.Fatalf("discoverExportedStructs(repeated blank types) returned unexpected errors: %v", errs)
+			}
+			want := []exportedStructAST{
+				{name: "GuardedA", targetName: "GuardedA", hasUnexported: true},
+				{name: "GuardedB", targetName: "GuardedB", hasUnexported: true},
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
+				t.Fatalf("discoverExportedStructs(repeated blank types) mismatch (-want +got):\n%s", diff)
+			}
+		})
+
+		t.Run("RespectsActiveBuildSettings", func(t *testing.T) {
+			dir := t.TempDir()
+			files := map[string]string{
+				"base.go": `package agentanalytics
+
+type BaseGuarded struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	X int
+}
+`,
+				"race_only.go": `//go:build race
+
+package agentanalytics
+
+type RaceOnlyUnguarded struct {
+	X int
+}
+`,
+				"tagged_only.go": `//go:build custom_guard_tag
+
+package agentanalytics
+
+type TaggedOnlyUnguarded struct {
+	X int
+}
+`,
+				"msan_only.go": `//go:build msan
+
+package agentanalytics
+
+type MsanOnlyUnguarded struct {
+	X int
+}
+`,
+				"asan_only.go": `//go:build asan
+
+package agentanalytics
+
+type AsanOnlyUnguarded struct {
+	X int
+}
+`,
+				"cgo_only.go": `//go:build cgo
+
+package agentanalytics
+
+type CgoOnlyUnguarded struct {
+	X int
+}
+`,
+				"nocgo_only.go": `//go:build !cgo
+
+package agentanalytics
+
+type NoCgoOnlyUnguarded struct {
+	X int
+}
+`,
+			}
+			for name, src := range files {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o600); err != nil {
+					t.Fatalf("writing %s: %v", name, err)
+				}
+			}
+
+			baseCtx := build.Default
+			baseCtx.BuildTags = nil
+			baseCtx.CgoEnabled = true
+
+			cases := []struct {
+				name      string
+				baseCgo   bool
+				settings  []debug.BuildSetting
+				wantNames []string
+			}{
+				{
+					name:      "race enabled discovers race-tagged file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "-race", Value: "true"}},
+					wantNames: []string{"BaseGuarded", "CgoOnlyUnguarded", "RaceOnlyUnguarded"},
+				},
+				{
+					name:      "race false skips race-tagged file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "-race", Value: "false"}},
+					wantNames: []string{"BaseGuarded", "CgoOnlyUnguarded"},
+				},
+				{
+					name:      "custom -tags discovers tagged file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "-tags", Value: "custom_guard_tag,other_tag"}},
+					wantNames: []string{"BaseGuarded", "CgoOnlyUnguarded", "TaggedOnlyUnguarded"},
+				},
+				{
+					name:      "msan enabled discovers msan-tagged file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "-msan", Value: "true"}},
+					wantNames: []string{"BaseGuarded", "CgoOnlyUnguarded", "MsanOnlyUnguarded"},
+				},
+				{
+					name:      "asan enabled discovers asan-tagged file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "-asan", Value: "true"}},
+					wantNames: []string{"AsanOnlyUnguarded", "BaseGuarded", "CgoOnlyUnguarded"},
+				},
+				{
+					name:      "CGO_ENABLED=0 selects !cgo file instead of cgo file",
+					baseCgo:   true,
+					settings:  []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "0"}},
+					wantNames: []string{"BaseGuarded", "NoCgoOnlyUnguarded"},
+				},
+				{
+					name:      "CGO_ENABLED=1 selects cgo file when base has cgo disabled",
+					baseCgo:   false,
+					settings:  []debug.BuildSetting{{Key: "CGO_ENABLED", Value: "1"}},
+					wantNames: []string{"BaseGuarded", "CgoOnlyUnguarded"},
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					base := baseCtx
+					base.CgoEnabled = tc.baseCgo
+					ctx := buildContextFromSettings(base, tc.settings)
+					parsed, err := parsePackageNonTestFilesWithContext(dir, "agentanalytics", ctx)
+					if err != nil {
+						t.Fatalf("parsePackageNonTestFilesWithContext() failed: %v", err)
+					}
+					got, errs := discoverExportedStructs(parsed, nil)
+					if len(errs) != 0 {
+						t.Fatalf("discoverExportedStructs() returned errors: %v", errs)
+					}
+					gotNames := make([]string, 0, len(got))
+					for _, es := range got {
+						gotNames = append(gotNames, es.name)
+					}
+					if diff := cmp.Diff(tc.wantNames, gotNames); diff != "" {
+						t.Fatalf("discovered structs mismatch (-want +got):\n%s", diff)
+					}
+				})
+			}
+		})
+
+		t.Run("MatchesRunningBinaryRaceTag", func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "base.go"), []byte("package agentanalytics\ntype Base struct { _ struct{}\n X int }\n"), 0o600); err != nil {
+				t.Fatalf("writing base.go: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "race_only.go"), []byte("//go:build race\n\npackage agentanalytics\ntype RaceOnly struct { X int }\n"), 0o600); err != nil {
+				t.Fatalf("writing race_only.go: %v", err)
+			}
+			parsed, err := parsePackageNonTestFiles(dir, "agentanalytics")
+			if err != nil {
+				t.Fatalf("parsePackageNonTestFiles() failed: %v", err)
+			}
+			got, errs := discoverExportedStructs(parsed, nil)
+			if len(errs) != 0 {
+				t.Fatalf("discoverExportedStructs() returned errors: %v", errs)
+			}
+			gotNames := make([]string, 0, len(got))
+			for _, es := range got {
+				gotNames = append(gotNames, es.name)
+			}
+
+			raceActive := false
+			if info, ok := debug.ReadBuildInfo(); ok {
+				for _, s := range info.Settings {
+					if s.Key == "-race" && s.Value == "true" {
+						raceActive = true
+						break
+					}
+				}
+			}
+			wantNames := []string{"Base"}
+			if raceActive {
+				wantNames = []string{"Base", "RaceOnly"}
+			}
+			if diff := cmp.Diff(wantNames, gotNames); diff != "" {
+				t.Fatalf("parsePackageNonTestFiles() with raceActive=%v mismatch (-want +got):\n%s", raceActive, diff)
 			}
 		})
 	})
@@ -1635,6 +2080,22 @@ type syntheticUnexportedGuarded struct {
 // SyntheticGuardedAlias exports the exact identifier imported by the external
 // literal probe over unexported syntheticUnexportedGuarded.
 type SyntheticGuardedAlias = syntheticUnexportedGuarded
+
+type syntheticGenericStats[T any] struct {
+	_     struct{} `json:"-"`
+	Total T
+}
+
+type syntheticPairStats[A, B any] struct {
+	_     struct{} `json:"-"`
+	First A
+	Other B
+}
+
+type (
+	syntheticDeliveryStatsAlias = syntheticGenericStats[int64]
+	syntheticPairStatsAlias     = syntheticPairStats[int64, string]
+)
 
 type syntheticNamedPrivateFirst struct {
 	cache int
