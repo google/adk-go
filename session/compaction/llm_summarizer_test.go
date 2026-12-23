@@ -1171,6 +1171,42 @@ func TestShrinkPassComparesEscapedWidthForShortParts(t *testing.T) {
 	}
 }
 
+func TestShrinkPassEnforcesOneRuneFloor(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		newEvent("e0", "inv1", 1, "user", &genai.Part{Text: strings.Repeat("x", 500)}),
+	}
+
+	// Budget 31 fits only cap=0 ("user: ... [truncated 500 chars]"); 32 fits cap=1.
+	tooSmall, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:              &fakeModel{},
+		MaxTranscriptChars: 31,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer(31) error = %v", err)
+	}
+	if got, err := tooSmall.renderTranscript(events); err == nil {
+		t.Errorf("renderTranscript(budget=31) = %q, want error", got)
+	}
+
+	exactOne, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:              &fakeModel{},
+		MaxTranscriptChars: 32,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer(32) error = %v", err)
+	}
+	got, err := exactOne.renderTranscript(events)
+	if err != nil {
+		t.Fatalf("renderTranscript(budget=32) error = %v", err)
+	}
+	const want = "user: x... [truncated 499 chars]"
+	if got != want {
+		t.Errorf("renderTranscript(budget=32) = %q, want %q", got, want)
+	}
+}
+
 func TestDefaultPromptRequiresFactsBeCarriedForwardVerbatim(t *testing.T) {
 	t.Parallel()
 
