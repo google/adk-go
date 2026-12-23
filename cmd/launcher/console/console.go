@@ -206,7 +206,7 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 			}
 
 			fmt.Print("\nAgent -> ")
-			prevText := ""
+			streamed := make(map[streamKey]string)
 			printedContent := false
 			var finalOutput any
 			var collectedEvents []*session.Event
@@ -253,18 +253,26 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 					}
 
 					// In SSE mode, always print partial responses and capture them.
-					if !event.IsFinalResponse() {
+					key := streamKey{author: event.Author, branch: event.Branch}
+					if event.Partial {
 						fmt.Print(text.String())
-						prevText += text.String()
+						streamed[key] += text.String()
 						continue
 					}
 
-					// Only print final response if it doesn't match previously captured text.
-					if text.String() != prevText {
-						fmt.Print(text.String())
+					// An event without text, such as a tool call or its result,
+					// has nothing to print and does not end a stream.
+					if text.Len() == 0 {
+						continue
 					}
 
-					prevText = ""
+					// A complete response repeats the text of the partial ones
+					// before it, whether or not it also calls a tool, so only
+					// print it if it doesn't match the captured text.
+					if text.String() != streamed[key] {
+						fmt.Print(text.String())
+					}
+					delete(streamed, key)
 				}
 			}
 
@@ -286,6 +294,12 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 			fmt.Print("\nUser -> ")
 		}
 	}
+}
+
+// streamKey identifies whose partial responses belong together. Agents that run
+// in parallel interleave their events, so one turn can hold several streams.
+type streamKey struct {
+	author, branch string
 }
 
 // renderOutput formats a node's Output value for the console: strings

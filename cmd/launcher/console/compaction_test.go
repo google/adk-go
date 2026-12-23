@@ -56,11 +56,11 @@ func (c *countingSummarizer) count() int {
 }
 
 // runConsole drives the console launcher over a scripted stdin and returns what
-// it printed.
+// it printed. args are the console command-line flags.
 //
 // The launcher reads os.Stdin directly, so the pipe is swapped in for the
 // duration. Closing the write end ends the loop the way EOF does in a terminal.
-func runConsole(t *testing.T, config *launcher.Config, input string) string {
+func runConsole(t *testing.T, config *launcher.Config, input string, args ...string) string {
 	t.Helper()
 
 	inR, inW, err := os.Pipe()
@@ -97,7 +97,7 @@ func runConsole(t *testing.T, config *launcher.Config, input string) string {
 	}
 
 	l := NewLauncher()
-	if _, err := l.Parse(nil); err != nil {
+	if _, err := l.Parse(args); err != nil {
 		t.Fatalf("Parse() error = %v", err)
 	}
 	runErr := l.Run(t.Context(), config)
