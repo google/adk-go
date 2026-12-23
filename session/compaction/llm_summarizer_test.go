@@ -1068,8 +1068,8 @@ func TestShrinkPassFitsEscapedNewlinesWithinBudget(t *testing.T) {
 		Model:          m,
 		PromptTemplate: ConversationHistoryPlaceholder,
 	}, events)
-	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars {
-		t.Errorf("rendered transcript has %d runes, want <= %d", got, defaultMaxTranscriptChars)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars || got < defaultMaxTranscriptChars-1000 {
+		t.Errorf("rendered transcript has %d runes, want in [%d, %d]", got, defaultMaxTranscriptChars-1000, defaultMaxTranscriptChars)
 	}
 	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
 		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
@@ -1093,8 +1093,8 @@ func TestShrinkPassFitsToolResponsesWithEscapedNewlines(t *testing.T) {
 		Model:          m,
 		PromptTemplate: ConversationHistoryPlaceholder,
 	}, events)
-	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars {
-		t.Errorf("rendered transcript has %d runes, want <= %d", got, defaultMaxTranscriptChars)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars || got < defaultMaxTranscriptChars-1000 {
+		t.Errorf("rendered transcript has %d runes, want in [%d, %d]", got, defaultMaxTranscriptChars-1000, defaultMaxTranscriptChars)
 	}
 	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
 		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
@@ -1105,14 +1105,56 @@ func TestShrinkPassDoesNotExpandShortParts(t *testing.T) {
 	t.Parallel()
 
 	const budget = 600
-	var events []*session.Event
-	for i := range 30 {
-		events = append(events, newEvent(fmt.Sprintf("short-%d", i), "inv1", i+1, "user",
-			&genai.Part{Text: "ok"}))
+	cases := []struct {
+		name                string
+		maxToolContentChars int
+	}{
+		{name: "default cap", maxToolContentChars: 0},
+		{name: "truncation disabled", maxToolContentChars: -1},
 	}
-	for i := range 2 {
-		events = append(events, newEvent(fmt.Sprintf("big-%d", i), "inv1", 31+i, "user",
-			&genai.Part{Text: strings.Repeat("x", 1000)}))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var events []*session.Event
+			for i := range 30 {
+				events = append(events, newEvent(fmt.Sprintf("short-%d", i), "inv1", i+1, "user",
+					&genai.Part{Text: "ok"}))
+			}
+			for i := range 2 {
+				events = append(events, newEvent(fmt.Sprintf("big-%d", i), "inv1", 31+i, "user",
+					&genai.Part{Text: strings.Repeat("x", 1000)}))
+			}
+
+			m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+			prompt := promptFor(t, LLMSummarizerConfig{
+				Model:               m,
+				PromptTemplate:      ConversationHistoryPlaceholder,
+				MaxTranscriptChars:  budget,
+				MaxToolContentChars: tc.maxToolContentChars,
+			}, events)
+			if got := utf8.RuneCountInString(prompt); got > budget {
+				t.Errorf("rendered transcript has %d runes, want <= %d", got, budget)
+			}
+			if strings.Contains(prompt, "user: ... [truncated 2 chars]") {
+				t.Errorf("shrink pass expanded short \"ok\" turn:\n%s", prompt)
+			}
+			if !strings.Contains(prompt, strings.Repeat("x", 100)) {
+				t.Errorf("shrink pass dropped large turn content:\n%s", prompt)
+			}
+		})
+	}
+}
+
+func TestShrinkPassComparesEscapedWidthForShortParts(t *testing.T) {
+	t.Parallel()
+
+	const budget = 4300
+	var events []*session.Event
+	for i := range 100 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{Text: strings.Repeat("\n", 24)}))
 	}
 
 	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
@@ -1124,8 +1166,8 @@ func TestShrinkPassDoesNotExpandShortParts(t *testing.T) {
 	if got := utf8.RuneCountInString(prompt); got > budget {
 		t.Errorf("rendered transcript has %d runes, want <= %d", got, budget)
 	}
-	if strings.Contains(prompt, "user: ... [truncated 2 chars]") {
-		t.Errorf("shrink pass expanded short \"ok\" turn:\n%s", prompt)
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
 	}
 }
 

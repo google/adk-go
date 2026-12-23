@@ -402,14 +402,15 @@ func (s *LLMSummarizer) truncateTo(text string, cap int) string {
 	}
 	runes := []rune(text)
 	suffix := fmt.Sprintf("... [truncated %d chars]", len(runes)-cap)
+	cut := string(runes[:cap]) + suffix
 	// When shrinking below s.maxToolContentChars (or when truncation is
 	// disabled), avoid cutting a part that already satisfies the configured
-	// cap if the truncation suffix would make it at least as long.
-	if (s.maxToolContentChars < 0 || (cap < s.maxToolContentChars && runeCount <= s.maxToolContentChars)) &&
-		cap+len(suffix) >= runeCount {
+	// cap if the truncation suffix would make its escaped form at least as long.
+	if (s.maxToolContentChars < 0 || runeCount <= s.maxToolContentChars) &&
+		utf8.RuneCountInString(escapeLines(text)) <= utf8.RuneCountInString(escapeLines(cut)) {
 		return text
 	}
-	return string(runes[:cap]) + suffix
+	return cut
 }
 
 // stringify renders tool arguments and responses for the transcript.
@@ -656,7 +657,7 @@ func (s *LLMSummarizer) shrinkParts(events []*session.Event, transcript string, 
 		}
 		// Rendered size can still exceed the budget after the estimate above:
 		// escapeLines doubles line breaks after truncateTo, and thought or tool
-		// labels can exceed author + ": ". When cap=0 fits, binary-search the
+		// labels can exceed author + ": ". When cap=1 fits, binary-search the
 		// largest cap whose rendered output stays within the budget, mirroring
 		// the summary widening search in renderTranscript.
 		if size > s.maxTranscriptChars {
@@ -664,11 +665,11 @@ func (s *LLMSummarizer) shrinkParts(events []*session.Event, transcript string, 
 			if hi < 0 {
 				hi = s.maxTranscriptChars
 			}
-			if hi > 0 {
-				zero := s.formatEvents(events, 0, 0)
-				if zeroSize := utf8.RuneCountInString(zero); zeroSize <= s.maxTranscriptChars {
-					transcript, size, partCap = zero, zeroSize, 0
-					for lo := 0; hi-lo > 1; {
+			if hi > 1 {
+				one := s.formatEvents(events, 1, 1)
+				if oneSize := utf8.RuneCountInString(one); oneSize <= s.maxTranscriptChars {
+					transcript, size, partCap = one, oneSize, 1
+					for lo := 1; hi-lo > 1; {
 						mid := lo + (hi-lo)/2
 						shrunk := s.formatEvents(events, mid, mid)
 						if shrunkSize := utf8.RuneCountInString(shrunk); shrunkSize <= s.maxTranscriptChars {
