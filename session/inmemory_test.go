@@ -1017,3 +1017,30 @@ func Test_inMemoryService_AppendEventZeroTimestamp(t *testing.T) {
 		t.Errorf("Get(After) returned %d events, want 1", got.Session.Events().Len())
 	}
 }
+
+// TestInMemoryService_AppendEvent_KeepsLiveSessionID checks that the
+// in-memory service keeps an event's live session id. It fails if
+// AppendEvent copies the response field by field and leaves LiveSessionID
+// out.
+func TestInMemoryService_AppendEvent_KeepsLiveSessionID(t *testing.T) {
+	ctx := t.Context()
+	service := session.InMemoryService()
+	createResp, err := service.Create(ctx, &session.CreateRequest{AppName: "app-live", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	event := &session.Event{ID: "e1", InvocationID: "inv1", Author: "model"}
+	event.LiveSessionID = "live-mem-1"
+
+	if err := service.AppendEvent(ctx, createResp.Session, event); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	got, err := service.Get(ctx, &session.GetRequest{AppName: "app-live", UserID: "user", SessionID: createResp.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got := got.Session.Events().At(0).LiveSessionID; got != "live-mem-1" {
+		t.Errorf("stored LiveSessionID = %q, want \"live-mem-1\"", got)
+	}
+}
