@@ -63,38 +63,38 @@ type Config struct {
 	// BigQuery usage can be attributed to the agent. An [option.WithUserAgent]
 	// in ClientOptions replaces the whole header, including this name. It must
 	// not contain spaces or characters a request header cannot carry.
-	// execute_sql also puts it, adapted to label rules, in a job label (see
-	// JobLabels).
+	// execute_sql and forecast also put it, adapted to label rules, in a job
+	// label (see JobLabels).
 	ApplicationName string
 
 	// Location is the BigQuery location, such as "US" or "europe-west4", that
-	// execute_sql runs queries in and get_job_info looks jobs up in. Unset,
-	// BigQuery picks the location of a query from the tables it reads, and
-	// jobs outside the US and EU multi-regions are not found. With
+	// execute_sql and forecast run queries in and get_job_info looks jobs up
+	// in. Unset, BigQuery picks the location of a query from the tables it
+	// reads, and jobs outside the US and EU multi-regions are not found. With
 	// WriteModeProtected, unset means BigQuery's default location instead
 	// (see WriteModeProtected).
 	Location string
 
-	// ComputeProjectID, when set, is the only project execute_sql runs
-	// queries in, as a guardrail on where compute is billed. The model still
-	// names the project, and a query in any other project fails.
+	// ComputeProjectID, when set, is the only project execute_sql and
+	// forecast run queries in, as a guardrail on where compute is billed. The
+	// model still names the project, and a query in any other project fails.
 	// DefaultProjectID, if also set, must be the same project.
 	ComputeProjectID string
 
-	// MaxQueryResultRows is the most rows execute_sql returns from a query.
+	// MaxQueryResultRows is the most rows execute_sql or forecast returns.
 	// Zero means 50, adk-python's default. When rows are left out, the result
 	// has result_is_likely_truncated set to true. adk-python also sets it when
 	// a query returns exactly this many rows.
 	MaxQueryResultRows int
 
 	// MaximumBytesBilled, when set, limits the bytes a query run by
-	// execute_sql can bill: BigQuery fails a query that would bill more. It
-	// must be at least 10485760 (10 MiB), the least BigQuery bills for a
-	// query.
+	// execute_sql or forecast can bill: BigQuery fails a query that would bill
+	// more. It must be at least 10485760 (10 MiB), the least BigQuery bills for
+	// a query.
 	MaximumBytesBilled int64
 
-	// JobLabels are added to the BigQuery jobs execute_sql creates, for
-	// tracking and monitoring. There can be at most 20, and keys starting
+	// JobLabels are added to the BigQuery jobs execute_sql and forecast create,
+	// for tracking and monitoring. There can be at most 20, and keys starting
 	// with "adk-bigquery-" are reserved for the labels the tools add
 	// themselves: adk-bigquery-tool with the tool name, and
 	// adk-bigquery-application-name with ApplicationName when it is set.
@@ -110,8 +110,8 @@ type Config struct {
 	// SELECT statements, as with WriteModeBlocked.
 	WriteMode WriteMode
 
-	// KMSKeyName, when set, is the Cloud KMS key execute_sql encrypts query
-	// results with, for an organization policy such as
+	// KMSKeyName, when set, is the Cloud KMS key execute_sql and forecast
+	// encrypt query results with, for an organization policy such as
 	// constraints/gcp.restrictNonCmekServices that requires customer-managed
 	// keys. It has the form
 	// projects/{project}/locations/{location}/keyRings/{key_ring}/cryptoKeys/{key},

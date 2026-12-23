@@ -19,9 +19,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"google.golang.org/api/googleapi"
 
 	"google.golang.org/adk/v2/agent"
 )
@@ -79,7 +82,10 @@ func (b *bigQuery) runSQL(ctx agent.Context, call sqlCall) (any, error) {
 	if call.subquery != "" {
 		job, err := b.dryRun(ctx, call.tool, project, projectID, call.subquery, session.queryOptions())
 		if err != nil {
-			return nil, fmt.Errorf("invalid subquery: %w", err)
+			if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && (apiErr.Code == http.StatusBadRequest || apiErr.Code == http.StatusNotFound) {
+				return nil, fmt.Errorf("invalid subquery: %w", err)
+			}
+			return nil, err
 		}
 		if statementType(job) != "SELECT" {
 			return errorDetails("Subquery must be a SELECT statement."), nil

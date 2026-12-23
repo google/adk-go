@@ -98,8 +98,10 @@ func dataSource(data string) (source, subquery string, ok bool) {
 	}
 	upper := strings.ToUpper(strings.TrimSpace(data))
 	if strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH") {
+		// A semicolon is valid at the end of a query, but not inside the call.
+		query := strings.TrimRight(data, "; \t\r\n")
 		// The newline ends a comment on the query's last line.
-		return "(" + data + "\n)", data, true
+		return "(" + query + "\n)", query, true
 	}
 	return "", "", false
 }
