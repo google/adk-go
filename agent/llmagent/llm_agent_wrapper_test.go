@@ -2546,3 +2546,20 @@ func TestProcessLLMAgentOutput_NonObjectSchema(t *testing.T) {
 		t.Errorf("MessageAsOutput is set, want unset for a parsed value")
 	}
 }
+
+func TestProcessLLMAgentOutput_ObjectSchemaWithoutType(t *testing.T) {
+	t.Parallel()
+	schema := &genai.Schema{Properties: map[string]*genai.Schema{"a": {Type: genai.TypeString}}}
+	a := makeLLMAgent(t, "x", withOutputSchema(schema))
+	ev := &session.Event{
+		LLMResponse: model.LLMResponse{
+			Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: `{"a":"b"}`}}},
+		},
+	}
+	if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	if _, ok := ev.Output.(map[string]any); !ok {
+		t.Fatalf("Output = %T, want map[string]any", ev.Output)
+	}
+}

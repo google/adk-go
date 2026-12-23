@@ -297,7 +297,7 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 		if strings.TrimSpace(text) == "" {
 			output = nil
 		} else {
-			if strings.EqualFold(string(state.OutputSchema.Type), string(genai.TypeObject)) {
+			if expectsObjectOutput(state.OutputSchema) {
 				m, err := utils.ValidateOutputSchema(text, state.OutputSchema)
 				if err != nil {
 					return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)

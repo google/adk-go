@@ -630,6 +630,16 @@ func (a *llmAgent) maybeSaveOutput(ctx agent.InvocationContext, event *session.E
 	return a.maybeSaveOutputToArtifact(ctx, event)
 }
 
+// expectsObjectOutput reports whether the reply is validated as a JSON object.
+// A schema with no Type and no AnyOf is treated as an object schema, as it was
+// before non-object schemas were supported.
+func expectsObjectOutput(s *genai.Schema) bool {
+	if s.Type == "" && len(s.AnyOf) == 0 {
+		return true
+	}
+	return strings.EqualFold(string(s.Type), string(genai.TypeObject))
+}
+
 // maybeSaveOutputToState saves the final reply from an ordinary Run.
 func (a *llmAgent) maybeSaveOutputToState(event *session.Event) error {
 	text, ok := a.finalOutputText(event)
@@ -721,7 +731,7 @@ func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event 
 		}
 		var parsed any
 		var err error
-		if strings.EqualFold(string(a.OutputSchema.Type), string(genai.TypeObject)) {
+		if expectsObjectOutput(a.OutputSchema) {
 			parsed, err = utils.ValidateOutputSchema(result, a.OutputSchema)
 		} else {
 			parsed, err = utils.ValidateOutputValue(result, a.OutputSchema)
