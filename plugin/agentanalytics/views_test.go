@@ -3691,6 +3691,7 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 			"agent_rows AS (",
 			"agent_latest AS (",
 			"agent_tool_declarations AS (",
+			"session_agent_prompts AS (",
 			"agent_configs AS (",
 			"agent_maps AS (",
 		} {
@@ -3698,13 +3699,17 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 				t.Errorf("%s missing CTE %q", def.Name, cte)
 			}
 		}
+		wantSessionPromptsJoin := "LEFT JOIN\n      session_agent_prompts AS p\n      ON l.session_id = p.session_id\n      AND l.user_id IS NOT DISTINCT FROM p.user_id\n      AND l.app_name IS NOT DISTINCT FROM p.app_name\n      AND l.agent_id = p.agent_id"
+		if !strings.Contains(def.Query, wantSessionPromptsJoin) {
+			t.Errorf("%s missing four-column NULL-safe session_agent_prompts join", def.Name)
+		}
 		if strings.Contains(def.Query, "USING (") {
 			t.Errorf("%s must use NULL-safe IS NOT DISTINCT FROM join predicates instead of USING (...)", def.Name)
 		}
 	}
 
-	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25487, "9f3ecdb99b7ea17be639ac822d4015c7e01b72ac44e49c0e1b735f76e27324a1")
-	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 24051, "7f2265c8d20b2cf693c3f2c6af2acc1c0695f787e5594aca964425e312841c6a")
+	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 26705, "939caf9c005d71e4dac97e057851409e819512564399d042098a8d2385321f8c")
+	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 25269, "d3b2e93ee89b99346fd33c018a792d1b53ea557ede32ee7e8b036fe5b7615630")
 
 	if !strings.Contains(sessionDef.Query, "session_rollup AS (") {
 		t.Error("v_eval_session missing session_rollup CTE")
@@ -3838,43 +3843,43 @@ func TestEvalViewDefinitions_PayloadColumnDenylistProjection(t *testing.T) {
 	}{
 		{
 			name:              "default",
-			wantSessionLen:    25487,
-			wantSessionSHA256: "9f3ecdb99b7ea17be639ac822d4015c7e01b72ac44e49c0e1b735f76e27324a1",
-			wantTurnLen:       24051,
-			wantTurnSHA256:    "7f2265c8d20b2cf693c3f2c6af2acc1c0695f787e5594aca964425e312841c6a",
+			wantSessionLen:    26705,
+			wantSessionSHA256: "939caf9c005d71e4dac97e057851409e819512564399d042098a8d2385321f8c",
+			wantTurnLen:       25269,
+			wantTurnSHA256:    "d3b2e93ee89b99346fd33c018a792d1b53ea557ede32ee7e8b036fe5b7615630",
 		},
 		{
 			name:              "deny content_parts",
 			denylist:          []string{columnContentParts},
-			wantSessionLen:    25600,
-			wantSessionSHA256: "5a685f4f017b3ca8616cb0673e405a15dc2bc3b148045adf7c308e905617eff2",
-			wantTurnLen:       24164,
-			wantTurnSHA256:    "776c92ece18cac8aaea1e89d0f03305bc3bcdf226e7d04243ca1525db7fc3423",
+			wantSessionLen:    26818,
+			wantSessionSHA256: "c9c7c9719ca33726ad5e1b2b386a1f9367eef27c94238b91165efc096c68c1d7",
+			wantTurnLen:       25382,
+			wantTurnSHA256:    "5e71e2e0f48052eec4e248c9374000947bd93d1a8fbb450f776168be9332cd58",
 		},
 		{
 			name:              "deny attributes",
 			denylist:          []string{columnAttributes},
-			wantSessionLen:    25509,
-			wantSessionSHA256: "c91efa7c1a06008f7df6072b562e6078a4f2b98a37e4acc6e9dc35b7432ec6bd",
-			wantTurnLen:       24073,
-			wantTurnSHA256:    "4544a8e30ba922fe4961162a5b6b28a8619743bc2366185f194ae1811cff11e7",
+			wantSessionLen:    26727,
+			wantSessionSHA256: "62f39afb011268dd6287b78c6923cac80251017b79e6e714412ee609753d02d4",
+			wantTurnLen:       25291,
+			wantTurnSHA256:    "84776537f1d1d31caf5300e32b7c4091b3c902f9c3448c08ad48009e71987681",
 		},
 		{
 			name:              "deny latency_ms",
 			denylist:          []string{columnLatencyMS},
-			wantSessionLen:    25509,
-			wantSessionSHA256: "9c6608d9fadc9cefab8b8823b3500d95c469cbeadf36ce6b33976605244e72d7",
-			wantTurnLen:       24073,
-			wantTurnSHA256:    "44bcc1e58729589a9aa087f48a9b1f23fb3e8460da3a9a060be16bda427a7247",
+			wantSessionLen:    26727,
+			wantSessionSHA256: "5c1343dfb1644acb2b42d8a44cd075d8b708c633b78feb180794ab1c84a40f82",
+			wantTurnLen:       25291,
+			wantTurnSHA256:    "ed2890f5ed03aa9f46a04abf1b955a0ea424b2aa6edce845de847a2c9f764f87",
 		},
 		{
 			name:              "deny all three with custom ViewPrefix",
 			viewPrefix:        "custom_p",
 			denylist:          []string{columnContentParts, columnAttributes, columnLatencyMS},
-			wantSessionLen:    25651,
-			wantSessionSHA256: "3bd69bb227e7747354f08ef336e876a28a65a653ecbb3a0be0bd2261b06dcedb",
-			wantTurnLen:       24215,
-			wantTurnSHA256:    "86b1d3fc6cfa51d87c9e2383528e77a8d2a32c006b7170b5939fc5f485c7530f",
+			wantSessionLen:    26869,
+			wantSessionSHA256: "860891ecfb1c6fb514542fb8dc25fb774ac94bcb9cffb020f7c23b63f1f3f732",
+			wantTurnLen:       25433,
+			wantTurnSHA256:    "bf2cb57a6ac3c87ad893856aeb3c7db0a4e5aefa2ed624f03360502192bf254f",
 		},
 	}
 
@@ -3958,19 +3963,19 @@ func TestViewAndEvalViewDefinitions_TableNameUnicodeAndControlChars(t *testing.T
 			name:              "ASCII space",
 			tableName:         "table 01",
 			wantEvalSHA:       true,
-			wantSessionLen:    25494,
-			wantSessionSHA256: "3c487d61232b53aa5d24d104ea51cc7104cbfd9fe0c97102c1614d869a320681",
-			wantTurnLen:       24058,
-			wantTurnSHA256:    "0dd17a069c48ecebc9b773cdeb3e732f443e18d27671187036ad689e883ec3dc",
+			wantSessionLen:    26712,
+			wantSessionSHA256: "92aadb6d43f5619fecd7c23f910048ba31d597fb264e65c07e76c40b15d3ce25",
+			wantTurnLen:       25276,
+			wantTurnSHA256:    "a9134f4fd9e86934efe7fa9bfa31f41d1114739a02169a81ae95d24c9aaba1fb",
 		},
 		{
 			name:              "Unicode Zs NO-BREAK SPACE",
 			tableName:         "table\u00a001",
 			wantEvalSHA:       true,
-			wantSessionLen:    25495,
-			wantSessionSHA256: "ff4671948a100d12dd9eeb16de828e0be2f8377be693b77fdd59588278114f6d",
-			wantTurnLen:       24059,
-			wantTurnSHA256:    "dcda38d82cda550b0fb71e6617b61e834c46f6858dbf7a6e5a9161d6d6dbe98e",
+			wantSessionLen:    26713,
+			wantSessionSHA256: "3d54d289474a3197b91a697255156261bd89b405614551f2b5a4f2f6ca2f3a17",
+			wantTurnLen:       25277,
+			wantTurnSHA256:    "70fb15ac995c163d4d4c815451fdccdfbc0c1d8b94da3bb87e740e301c4bbf2c",
 		},
 		{
 			name:      "Unicode Zs EM SPACE",
@@ -5068,6 +5073,7 @@ func TestEvalViews_JSONPathCompatibilityWithWrittenRows(t *testing.T) {
 		"$.root_agent_name",
 		"$.static_instruction",
 		"$.sub_agents",
+		"$.system_prompt",
 		"$.text_summary",
 		"$.to_agent",
 		"$.tool",
@@ -5226,6 +5232,7 @@ func TestEvalViews_JSONPathCompatibilityWithWrittenRows(t *testing.T) {
 	checkPath(EventAgentStarting, columnAttributes, "$.root_agent_name")
 	checkPath(EventAgentStarting, columnAttributes, "$.agent_description")
 	checkPath(EventAgentStarting, columnAttributes, "$.sub_agents")
+	checkPath(EventLLMRequest, columnContent, "$.system_prompt")
 	checkPath(EventLLMRequest, columnAttributes, "$.tools")
 	checkPath(EventLLMResponse, columnContent, "$.usage.prompt")
 	checkPath(EventLLMResponse, columnContent, "$.usage.completion")
@@ -5515,6 +5522,12 @@ def udf_chr(code):
     return chr(int(code))
 
 
+def udf_trim(val):
+    if val is None:
+        return None
+    return str(val).strip()
+
+
 class LogicalOrAgg:
     def __init__(self):
         self.seen = False
@@ -5748,7 +5761,7 @@ ALLOWED_SQLITE_PAREN_IDENTS = {
     "JSON_VALUE", "JSON_QUERY", "JSON_QUERY_ARRAY", "JSON_TYPE",
     "TO_JSON_STRING", "TO_JSON", "JSON_OBJECT", "JSON_ARRAY",
     "ARRAY_LENGTH", "REGEXP_CONTAINS", "REGEXP_REPLACE", "SAFE_CAST_INT64",
-    "FORMAT_TIMESTAMP", "CHR", "LOGICAL_OR", "LOGICAL_AND",
+    "FORMAT_TIMESTAMP", "CHR", "TRIM", "LOGICAL_OR", "LOGICAL_AND",
     "ARRAY_CONCAT_AGG", "BQ_ARRAY_AGG",
 }
 
@@ -5979,6 +5992,7 @@ conn.create_function("REGEXP_REPLACE", 3, udf_regexp_replace)
 conn.create_function("SAFE_CAST_INT64", 1, udf_safe_cast_int64)
 conn.create_function("FORMAT_TIMESTAMP", 2, udf_format_timestamp)
 conn.create_function("CHR", 1, udf_chr)
+conn.create_function("TRIM", 1, udf_trim)
 conn.create_aggregate("LOGICAL_OR", 1, LogicalOrAgg)
 conn.create_aggregate("LOGICAL_AND", 1, LogicalAndAgg)
 conn.create_aggregate("ARRAY_CONCAT_AGG", 1, ArrayConcatAgg)
@@ -6143,23 +6157,25 @@ func executeEvalViewSQL(t *testing.T, query string, rows []map[string]any) []eva
 }
 
 type syntheticTurnSpec struct {
-	appName          string
-	userID           string
-	sessionID        string
-	invocationID     string
-	agentName        string
-	agentDesc        string
-	instruction      string
-	toolDecl         *declaredTool
-	toolCallArgs     map[string]any
-	toolCallResult   map[string]any
-	pauseToolID      string
-	userMsg          *genai.Content
-	responseParts    []*genai.Part
-	promptTokens     int32
-	completionTokens int32
-	totalTokens      int32
-	pluginModifier   func(*Config)
+	appName             string
+	userID              string
+	sessionID           string
+	invocationID        string
+	agentName           string
+	agentDesc           string
+	instruction         string
+	instructionProvider llmagent.InstructionProvider
+	systemInstruction   *genai.Content
+	toolDecl            *declaredTool
+	toolCallArgs        map[string]any
+	toolCallResult      map[string]any
+	pauseToolID         string
+	userMsg             *genai.Content
+	responseParts       []*genai.Part
+	promptTokens        int32
+	completionTokens    int32
+	totalTokens         int32
+	pluginModifier      func(*Config)
 }
 
 func emitCallbackTurnRows(t *testing.T, spec syntheticTurnSpec) []map[string]any {
@@ -6178,10 +6194,11 @@ func emitCallbackTurnRows(t *testing.T, spec syntheticTurnSpec) []map[string]any
 	mCtx.functionCallID = "fc-" + spec.invocationID
 
 	rootAg, err := llmagent.New(llmagent.Config{
-		Name:        spec.agentName,
-		Description: spec.agentDesc,
-		Model:       &scriptedLLM{},
-		Instruction: spec.instruction,
+		Name:                spec.agentName,
+		Description:         spec.agentDesc,
+		Model:               &scriptedLLM{},
+		Instruction:         spec.instruction,
+		InstructionProvider: spec.instructionProvider,
 	})
 	if err != nil {
 		t.Fatalf("llmagent.New(%s) error = %v", spec.agentName, err)
@@ -6205,6 +6222,11 @@ func emitCallbackTurnRows(t *testing.T, spec syntheticTurnSpec) []map[string]any
 	llmReq := &model.LLMRequest{
 		Model: "test-model-v1",
 		Tools: reqTools,
+	}
+	if spec.systemInstruction != nil {
+		llmReq.Config = &genai.GenerateContentConfig{
+			SystemInstruction: spec.systemInstruction,
+		}
 	}
 	if spec.userMsg != nil {
 		llmReq.Contents = []*genai.Content{spec.userMsg}
@@ -6294,6 +6316,24 @@ func extractModelResponseTextsFromTrace(t *testing.T, trace map[string]any) []st
 		}
 	}
 	return texts
+}
+
+func extractAgentInstructionFromTrace(t *testing.T, row evalViewExecResultRow, agentID string) string {
+	t.Helper()
+	agentsMap, ok := row.Trace["agents"].(map[string]any)
+	if !ok {
+		t.Fatalf("trace.agents type = %T, want map[string]any", row.Trace["agents"])
+	}
+	agCfg, ok := agentsMap[agentID].(map[string]any)
+	if !ok {
+		keys := slices.Sorted(maps.Keys(agentsMap))
+		t.Fatalf("trace.agents[%q] missing; available agent keys = %v", agentID, keys)
+	}
+	inst, ok := agCfg["instruction"].(string)
+	if !ok {
+		t.Fatalf("trace.agents[%q].instruction type = %T, want string", agentID, agCfg["instruction"])
+	}
+	return inst
 }
 
 func TestEvalViews_SemanticExecution(t *testing.T) {
@@ -7703,6 +7743,547 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 			if gotUser := extractUserTexts(gotSess.Trace); !cmp.Equal(gotUser, []string{tc.wantUser}) {
 				t.Errorf("%s v_eval_session user texts = %#v, want [%q]", tc.sessID, gotUser, tc.wantUser)
 			}
+		}
+	})
+
+	t.Run("system_prompt_fallback", func(t *testing.T) {
+		dynProvider := func(agent.ReadonlyContext) (string, error) {
+			return "dynamic provider output", nil
+		}
+		baseTS := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+		stampTimestamps := func(rows []map[string]any, start time.Time) {
+			for i := range rows {
+				rows[i]["timestamp"] = start.Add(time.Duration(i) * time.Microsecond)
+			}
+		}
+		setSystemPrompt := func(row map[string]any, prompt string) {
+			b, err := json.Marshal(map[string]any{"system_prompt": prompt, "prompt": []any{}})
+			if err != nil {
+				t.Fatalf("json.Marshal(system_prompt) error = %v", err)
+			}
+			row[columnContent] = string(b)
+		}
+
+		// End-to-end plugin callback turns (4 boots cover every Go-emitted payload shape:
+		// InstructionProvider, real GCS offload, static Instruction, and ContentFormatter error).
+		dynTurn0 := emitCallbackTurnRows(t, syntheticTurnSpec{
+			appName:             "fallback-app",
+			userID:              "u-dyn",
+			sessionID:           "sess-dyn",
+			invocationID:        "inv-dyn-0",
+			agentName:           "dyn-agent",
+			agentDesc:           "Dynamic prompt agent",
+			instructionProvider: dynProvider,
+			systemInstruction:   textContent("", "Prompt v1"),
+			userMsg:             textContent("user", "q0"),
+			responseParts:       []*genai.Part{{Text: "a0"}},
+		})
+		stampTimestamps(dynTurn0, baseTS)
+
+		off := &fakeOffloader{}
+		dynTurn2Offload := emitCallbackTurnRows(t, syntheticTurnSpec{
+			appName:             "fallback-app",
+			userID:              "u-dyn",
+			sessionID:           "sess-dyn",
+			invocationID:        "inv-dyn-2-offload",
+			agentName:           "dyn-agent",
+			instructionProvider: dynProvider,
+			systemInstruction:   textContent("", strings.Repeat("Long offloaded system prompt. ", 4)),
+			userMsg:             textContent("user", "q2"),
+			responseParts:       []*genai.Part{{Text: "a2"}},
+			pluginModifier: func(c *Config) {
+				c.GCSOffloader = off
+				c.MaxInlineTextSize = 16
+			},
+		})
+		stampTimestamps(dynTurn2Offload, baseTS.Add(2*time.Second))
+		offloadLLMContent := jsonObjectColumn(t, onlyRowOfType(t, dynTurn2Offload, EventLLMRequest), columnContent)
+		if got, ok := offloadLLMContent["system_prompt"].(string); !ok || got != "" {
+			t.Fatalf("precondition failed: GCS-offloaded LLM_REQUEST system_prompt = (%q, %t), want (\"\", true)", got, ok)
+		}
+
+		staticTurn := emitCallbackTurnRows(t, syntheticTurnSpec{
+			appName:           "fallback-app",
+			userID:            "u-static",
+			sessionID:         "sess-static",
+			invocationID:      "inv-static-0",
+			agentName:         "static-agent",
+			agentDesc:         "Static prompt agent",
+			instruction:       "Static instruction",
+			systemInstruction: textContent("", "Assembled LLM prompt"),
+			userMsg:           textContent("user", "hello"),
+			responseParts:     []*genai.Part{{Text: "hi"}},
+		})
+		stampTimestamps(staticTurn, baseTS)
+
+		fmtFailTurn := emitCallbackTurnRows(t, syntheticTurnSpec{
+			appName:             "fallback-app",
+			userID:              "u-empty",
+			sessionID:           "sess-all-unusable",
+			invocationID:        "inv-unusable-2-fmtfail",
+			agentName:           "dyn-agent",
+			instructionProvider: dynProvider,
+			systemInstruction:   textContent("", "lost to formatter error"),
+			userMsg:             textContent("user", "q2"),
+			responseParts:       []*genai.Part{{Text: "a2"}},
+			pluginModifier: func(c *Config) {
+				c.Logger = &recordingLogger{}
+				c.ContentFormatter = func(payload any, eventType string) (any, error) {
+					if eventType == EventLLMRequest {
+						return nil, errors.New("llm request formatter error")
+					}
+					return payload, nil
+				}
+			},
+		})
+		stampTimestamps(fmtFailTurn, baseTS.Add(2*time.Second))
+
+		// cloneTurn derives a deterministic turn from an Arrow-decoded template without
+		// booting another plugin/gRPC pipeline.
+		type cloneSpec struct {
+			appName      string
+			userID       string
+			nullUserID   bool
+			sessionID    string
+			invocationID string
+			agentName    string
+			start        time.Time
+			systemPrompt *string
+		}
+		cloneTurn := func(tmpl []map[string]any, cs cloneSpec) []map[string]any {
+			if cs.start.IsZero() {
+				cs.start = baseTS
+			}
+			out := make([]map[string]any, len(tmpl))
+			for i, r := range tmpl {
+				cp := cloneEventRow(r)
+				cp["session_id"] = cs.sessionID
+				cp["invocation_id"] = cs.invocationID
+				cp["event_id"] = fmt.Sprintf("%s-%02d", cs.invocationID, i)
+				cp["timestamp"] = cs.start.Add(time.Duration(i) * time.Microsecond)
+				cp["is_truncated"] = false
+				if cs.nullUserID {
+					delete(cp, "user_id")
+				} else if cs.userID != "" {
+					cp["user_id"] = cs.userID
+				}
+				if cs.agentName != "" {
+					cp["agent"] = cs.agentName
+				}
+				if rawAttrs, ok := cp[columnAttributes].(string); ok && rawAttrs != "" {
+					attrs := jsonObjectColumn(t, cp, columnAttributes)
+					if adkMap, ok := attrs["adk"].(map[string]any); ok {
+						if cs.appName == "" {
+							delete(adkMap, "app_name")
+						} else {
+							adkMap["app_name"] = cs.appName
+						}
+					}
+					if cs.agentName != "" {
+						if _, hasRoot := attrs["root_agent_name"]; hasRoot {
+							attrs["root_agent_name"] = cs.agentName
+						}
+					}
+					b, err := json.Marshal(attrs)
+					if err != nil {
+						t.Fatalf("json.Marshal(attrs) error = %v", err)
+					}
+					cp[columnAttributes] = string(b)
+				}
+				if cs.systemPrompt != nil && cp["event_type"] == EventLLMRequest {
+					setSystemPrompt(cp, *cs.systemPrompt)
+				}
+				out[i] = cp
+			}
+			return out
+		}
+		strPtr := func(s string) *string { return &s }
+
+		// 1. Dynamic InstructionProvider across turns: Turn 0 ("Prompt v1", also marked is_truncated=true
+		// to verify truncated LLM_REQUEST rows still supply fallback prompts without degrading eval_ready),
+		// Turn 1 ("Prompt v2"), Turn 2 (GCS offloaded ""), Turn 3 (Unicode whitespace "\t\n \r\u00a0").
+		dynTurn1 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-dyn", sessionID: "sess-dyn",
+			invocationID: "inv-dyn-1", agentName: "dyn-agent",
+			start: baseTS.Add(1 * time.Second), systemPrompt: strPtr("Prompt v2"),
+		})
+		dynTurn3WS := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-dyn", sessionID: "sess-dyn",
+			invocationID: "inv-dyn-3-ws", agentName: "dyn-agent",
+			start: baseTS.Add(3 * time.Second), systemPrompt: strPtr("\t\n \r\u00a0"),
+		})
+
+		// 2. First turn blank falls back to later turn's usable prompt in both views.
+		earlyBlankT0 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-early", sessionID: "sess-early-blank",
+			invocationID: "inv-early-0", agentName: "dyn-agent",
+			start: baseTS, systemPrompt: strPtr(" \t\n\u00a0 "),
+		})
+		earlyBlankT1 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-early", sessionID: "sess-early-blank",
+			invocationID: "inv-early-1", agentName: "dyn-agent",
+			start: baseTS.Add(1 * time.Second), systemPrompt: strPtr("Prompt v2"),
+		})
+
+		// 3. All unusable (missing + LLM_RESPONSE decoy, non-string JSON, [FORMATTER_FAILED]) -> "".
+		unusableMissing := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-empty", sessionID: "sess-all-unusable",
+			invocationID: "inv-unusable-0-missing", agentName: "dyn-agent", start: baseTS,
+		})
+		onlyRowOfType(t, unusableMissing, EventLLMRequest)[columnContent] = `{"prompt":[]}`
+		onlyRowOfType(t, unusableMissing, EventLLMResponse)[columnContent] = `{"system_prompt":"decoy from LLM_RESPONSE","response":"a0"}`
+
+		unusableNonString := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-empty", sessionID: "sess-all-unusable",
+			invocationID: "inv-unusable-1-nonstring", agentName: "dyn-agent", start: baseTS.Add(1 * time.Second),
+		})
+		onlyRowOfType(t, unusableNonString, EventLLMRequest)[columnContent] = `{"system_prompt":123,"prompt":[]}`
+
+		// 4. Non-blank prompt with leading/trailing whitespace is preserved verbatim (untrimmed).
+		const verbatimPrompt = "  Preserve indentation\n\tand trailing spaces  "
+		verbatimRows := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-verbatim", sessionID: "sess-verbatim",
+			invocationID: "inv-verbatim-0", agentName: "dyn-agent", systemPrompt: strPtr(verbatimPrompt),
+		})
+
+		// 5. Multiple LLM_REQUEST calls within one turn: blank 1st skipped, earliest non-blank (2nd) wins over 3rd.
+		multiCallRows := cloneTurn(dynTurn0, cloneSpec{
+			appName: "fallback-app", userID: "u-multicall", sessionID: "sess-multicall",
+			invocationID: "inv-multicall-0", agentName: "dyn-agent", systemPrompt: strPtr(" \t "),
+		})
+		firstCallLLM := onlyRowOfType(t, multiCallRows, EventLLMRequest)
+		firstCallTS := firstCallLLM["timestamp"].(time.Time)
+		secondCallLLM := cloneEventRow(firstCallLLM)
+		secondCallLLM["event_id"] = "evt-multicall-2"
+		secondCallLLM["timestamp"] = firstCallTS.Add(1 * time.Millisecond)
+		setSystemPrompt(secondCallLLM, "Second call prompt")
+		thirdCallLLM := cloneEventRow(firstCallLLM)
+		thirdCallLLM["event_id"] = "evt-multicall-3"
+		thirdCallLLM["timestamp"] = firstCallTS.Add(2 * time.Millisecond)
+		setSystemPrompt(thirdCallLLM, "Third call prompt")
+		multiCallRows = append(multiCallRows, secondCallLLM, thirdCallLLM)
+
+		// 6. Static instruction precedence, empty "" fallback, multi-turn static->empty (verifying
+		// NULLIF in agent_configs lets a later empty AGENT_STARTING fall back to scoped_system_prompt,
+		// matching adk-python), Python callable repr fallback, and attributes.static_instruction precedence.
+		emptyStaticRows := cloneTurn(staticTurn, cloneSpec{
+			appName: "fallback-app", userID: "u-empty-static", sessionID: "sess-empty-static",
+			invocationID: "inv-empty-static-0", agentName: "empty-static-agent",
+			systemPrompt: strPtr("Fallback from empty static"),
+		})
+		onlyRowOfType(t, emptyStaticRows, EventAgentStarting)[columnContent] = `""`
+
+		staticThenEmptyT0 := cloneTurn(staticTurn, cloneSpec{
+			appName: "fallback-app", userID: "u-static-empty", sessionID: "sess-static-then-empty",
+			invocationID: "inv-static-then-empty-0", agentName: "static-agent",
+			start: baseTS, systemPrompt: strPtr("LLM prompt 0"),
+		})
+		onlyRowOfType(t, staticThenEmptyT0, EventAgentStarting)[columnContent] = `"Earlier static"`
+		staticThenEmptyT1 := cloneTurn(staticTurn, cloneSpec{
+			appName: "fallback-app", userID: "u-static-empty", sessionID: "sess-static-then-empty",
+			invocationID: "inv-static-then-empty-1", agentName: "static-agent",
+			start: baseTS.Add(1 * time.Second), systemPrompt: strPtr("LLM prompt 1"),
+		})
+		onlyRowOfType(t, staticThenEmptyT1, EventAgentStarting)[columnContent] = `""`
+
+		pyCallableRows := cloneTurn(staticTurn, cloneSpec{
+			appName: "fallback-app", userID: "u-py-callable", sessionID: "sess-py-callable",
+			invocationID: "inv-py-callable-0", agentName: "py-agent",
+			systemPrompt: strPtr("Prompt after callable repr"),
+		})
+		onlyRowOfType(t, pyCallableRows, EventAgentStarting)[columnContent] = `"<function build_prompt at 0x7f1234abcd>"`
+
+		pyStaticAttrRows := cloneTurn(staticTurn, cloneSpec{
+			appName: "fallback-app", userID: "u-py-static", sessionID: "sess-py-static-attr",
+			invocationID: "inv-py-static-attr-0", agentName: "py-static-agent",
+			systemPrompt: strPtr("LLM prompt should lose to static_instruction"),
+		})
+		pyStaticStart := onlyRowOfType(t, pyStaticAttrRows, EventAgentStarting)
+		pyStaticStart[columnContent] = `"<function build_prompt at 0x7f1234abcd>"`
+		pyStaticAttrs := jsonObjectColumn(t, pyStaticStart, columnAttributes)
+		pyStaticAttrs["static_instruction"] = "Static attr instruction"
+		if b, err := json.Marshal(pyStaticAttrs); err != nil {
+			t.Fatalf("json.Marshal(pyStaticAttrs) error = %v", err)
+		} else {
+			pyStaticStart[columnAttributes] = string(b)
+		}
+
+		// 7. Same session_id + agent_id across users and apps (blank groups must not inherit).
+		isoAppAAlice := cloneTurn(dynTurn0, cloneSpec{
+			appName: "app-a", userID: "alice", sessionID: "shared-sess-iso",
+			invocationID: "inv-iso-a-alice", agentName: "shared-agent", systemPrompt: strPtr("Prompt app-a alice"),
+		})
+		isoAppABobBlank := cloneTurn(dynTurn0, cloneSpec{
+			appName: "app-a", userID: "bob", sessionID: "shared-sess-iso",
+			invocationID: "inv-iso-a-bob-blank", agentName: "shared-agent", systemPrompt: strPtr("   "),
+		})
+		isoAppBAliceBlank := cloneTurn(dynTurn0, cloneSpec{
+			appName: "app-b", userID: "alice", sessionID: "shared-sess-iso",
+			invocationID: "inv-iso-b-alice-blank", agentName: "shared-agent", systemPrompt: strPtr("   "),
+		})
+
+		// 8. Multi-agent isolation within a single invocation (append sub-agent AGENT_STARTING + LLM_REQUEST).
+		multiAgentRows := cloneTurn(dynTurn0, cloneSpec{
+			appName: "multi-app", userID: "u-multi", sessionID: "sess-multi-agent",
+			invocationID: "inv-multi-0", agentName: "root-agent", systemPrompt: strPtr("Root agent prompt"),
+		})
+		rootStart := onlyRowOfType(t, multiAgentRows, EventAgentStarting)
+		rootLLM := onlyRowOfType(t, multiAgentRows, EventLLMRequest)
+		for idx, sub := range []struct {
+			agent  string
+			prompt string
+		}{
+			{agent: "sub-agent", prompt: "Sub agent prompt"},
+			{agent: "blank-sub-agent", prompt: "\t"},
+		} {
+			sStart := cloneEventRow(rootStart)
+			sStart["agent"] = sub.agent
+			sStart["event_id"] = fmt.Sprintf("inv-multi-sub-start-%d", idx)
+			sStart["timestamp"] = baseTS.Add(time.Duration(idx+1) * time.Millisecond)
+			sLLM := cloneEventRow(rootLLM)
+			sLLM["agent"] = sub.agent
+			sLLM["event_id"] = fmt.Sprintf("inv-multi-sub-llm-%d", idx)
+			sLLM["timestamp"] = baseTS.Add(time.Duration(idx+1)*time.Millisecond + time.Microsecond)
+			setSystemPrompt(sLLM, sub.prompt)
+			multiAgentRows = append(multiAgentRows, sStart, sLLM)
+		}
+
+		// 9. SQL NULL user_id and NULL app_name multi-turn fallback, isolated from a non-NULL session.
+		nullT0 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "", nullUserID: true, sessionID: "sess-null-fb",
+			invocationID: "inv-null-fb-0", agentName: "null-agent",
+			start: baseTS, systemPrompt: strPtr("Null-scope prompt v1"),
+		})
+		nullT1Blank := cloneTurn(dynTurn0, cloneSpec{
+			appName: "", nullUserID: true, sessionID: "sess-null-fb",
+			invocationID: "inv-null-fb-1", agentName: "null-agent",
+			start: baseTS.Add(1 * time.Second), systemPrompt: strPtr("   "),
+		})
+		nonNullSameSessBlank := cloneTurn(dynTurn0, cloneSpec{
+			appName: "real-app", userID: "real-user", sessionID: "sess-null-fb",
+			invocationID: "inv-nonnull-fb-0", agentName: "null-agent",
+			start: baseTS.Add(2 * time.Second), systemPrompt: strPtr("  "),
+		})
+
+		// 10. Identical timestamp tie-breaking: same-turn LLM_REQUEST, cross-turn LLM_REQUEST, and AGENT_STARTING.
+		sameTurnTieRows := cloneTurn(dynTurn0, cloneSpec{
+			appName: "tie-app", userID: "u-tie", sessionID: "sess-tie-within-turn",
+			invocationID: "inv-tie-same", agentName: "tie-agent", systemPrompt: strPtr("Later ID"),
+		})
+		laterSameLLM := onlyRowOfType(t, sameTurnTieRows, EventLLMRequest)
+		laterSameLLM["timestamp"] = baseTS
+		laterSameLLM["event_id"] = "evt-z"
+		earlierSameLLM := cloneEventRow(laterSameLLM)
+		earlierSameLLM["event_id"] = "evt-a"
+		setSystemPrompt(earlierSameLLM, "Earlier ID")
+		sameTurnTieRows = append(sameTurnTieRows, earlierSameLLM)
+
+		crossTieT0 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "tie-app", userID: "u-tie", sessionID: "sess-tie-cross-turn",
+			invocationID: "inv-cross-0", agentName: "tie-agent", systemPrompt: strPtr("Later ID cross-turn"),
+		})
+		crossLLM0 := onlyRowOfType(t, crossTieT0, EventLLMRequest)
+		crossLLM0["timestamp"] = baseTS
+		crossLLM0["event_id"] = "evt-200"
+		crossTieT1 := cloneTurn(dynTurn0, cloneSpec{
+			appName: "tie-app", userID: "u-tie", sessionID: "sess-tie-cross-turn",
+			invocationID: "inv-cross-1", agentName: "tie-agent", systemPrompt: strPtr("Earlier ID cross-turn"),
+		})
+		crossLLM1 := onlyRowOfType(t, crossTieT1, EventLLMRequest)
+		crossLLM1["timestamp"] = baseTS
+		crossLLM1["event_id"] = "evt-100"
+		crossTieT2Blank := cloneTurn(dynTurn0, cloneSpec{
+			appName: "tie-app", userID: "u-tie", sessionID: "sess-tie-cross-turn",
+			invocationID: "inv-cross-2-blank", agentName: "tie-agent",
+			start: baseTS.Add(1 * time.Second), systemPrompt: strPtr(""),
+		})
+
+		staticTieRows := cloneTurn(staticTurn, cloneSpec{
+			appName: "tie-app", userID: "u-tie", sessionID: "sess-tie-static",
+			invocationID: "inv-tie-static", agentName: "tie-agent",
+		})
+		lowStatic := onlyRowOfType(t, staticTieRows, EventAgentStarting)
+		lowStatic["timestamp"] = baseTS
+		lowStatic["event_id"] = "evt-a"
+		lowStatic[columnContent] = `"Lower ID static"`
+		highStatic := cloneEventRow(lowStatic)
+		highStatic["event_id"] = "evt-z"
+		highStatic[columnContent] = `"Higher ID static"`
+		staticTieRows = append(staticTieRows, highStatic)
+
+		// Mark dynTurn0's LLM_REQUEST truncated after cloning so only dynTurn0 carries the flag.
+		onlyRowOfType(t, dynTurn0, EventLLMRequest)["is_truncated"] = true
+
+		allRows := slices.Concat(
+			dynTurn0, dynTurn1, dynTurn2Offload, dynTurn3WS,
+			earlyBlankT0, earlyBlankT1,
+			unusableMissing, unusableNonString, fmtFailTurn,
+			verbatimRows,
+			multiCallRows,
+			staticTurn, emptyStaticRows, staticThenEmptyT0, staticThenEmptyT1, pyCallableRows, pyStaticAttrRows,
+			isoAppAAlice, isoAppABobBlank, isoAppBAliceBlank,
+			multiAgentRows,
+			nullT0, nullT1Blank, nonNullSameSessBlank,
+			sameTurnTieRows, crossTieT0, crossTieT1, crossTieT2Blank, staticTieRows,
+		)
+
+		sessByID := make(map[string][]evalViewExecResultRow)
+		for _, r := range executeEvalViewSQL(t, sessionSQL, allRows) {
+			sessByID[r.SessionID] = append(sessByID[r.SessionID], r)
+		}
+		turnByInv := make(map[string]evalViewExecResultRow)
+		for _, r := range executeEvalViewSQL(t, turnSQL, allRows) {
+			if _, dup := turnByInv[r.InvocationID]; dup {
+				t.Fatalf("duplicate v_eval_turn row for invocation_id %q", r.InvocationID)
+			}
+			turnByInv[r.InvocationID] = r
+		}
+
+		onlySess := func(sessID string) evalViewExecResultRow {
+			t.Helper()
+			rows := sessByID[sessID]
+			if len(rows) != 1 {
+				t.Fatalf("v_eval_session[%q] row count = %d, want 1", sessID, len(rows))
+			}
+			return rows[0]
+		}
+
+		// Table-driven assertions for single-row sessions.
+		for _, tc := range []struct {
+			sessID  string
+			agentID string
+			want    string
+		}{
+			{"sess-dyn", "dyn-agent", "Prompt v1"},
+			{"sess-early-blank", "dyn-agent", "Prompt v2"},
+			{"sess-all-unusable", "dyn-agent", ""},
+			{"sess-verbatim", "dyn-agent", verbatimPrompt},
+			{"sess-multicall", "dyn-agent", "Second call prompt"},
+			{"sess-static", "static-agent", "Static instruction"},
+			{"sess-empty-static", "empty-static-agent", "Fallback from empty static"},
+			{"sess-static-then-empty", "static-agent", "LLM prompt 0"},
+			{"sess-py-callable", "py-agent", "Prompt after callable repr"},
+			{"sess-py-static-attr", "py-static-agent", "Static attr instruction"},
+			{"sess-multi-agent", "root-agent", "Root agent prompt"},
+			{"sess-multi-agent", "sub-agent", "Sub agent prompt"},
+			{"sess-multi-agent", "blank-sub-agent", ""},
+			{"sess-tie-within-turn", "tie-agent", "Earlier ID"},
+			{"sess-tie-cross-turn", "tie-agent", "Earlier ID cross-turn"},
+			{"sess-tie-static", "tie-agent", "Higher ID static"},
+		} {
+			if got := extractAgentInstructionFromTrace(t, onlySess(tc.sessID), tc.agentID); got != tc.want {
+				t.Errorf("v_eval_session %s[%s] instruction = %q, want %q", tc.sessID, tc.agentID, got, tc.want)
+			}
+		}
+
+		// Table-driven assertions for v_eval_turn across all scenarios.
+		for _, tc := range []struct {
+			invID   string
+			agentID string
+			want    string
+		}{
+			{"inv-dyn-0", "dyn-agent", "Prompt v1"},
+			{"inv-dyn-1", "dyn-agent", "Prompt v2"},
+			{"inv-dyn-2-offload", "dyn-agent", "Prompt v1"},
+			{"inv-dyn-3-ws", "dyn-agent", "Prompt v1"},
+			{"inv-early-0", "dyn-agent", "Prompt v2"},
+			{"inv-early-1", "dyn-agent", "Prompt v2"},
+			{"inv-unusable-0-missing", "dyn-agent", ""},
+			{"inv-unusable-1-nonstring", "dyn-agent", ""},
+			{"inv-unusable-2-fmtfail", "dyn-agent", ""},
+			{"inv-verbatim-0", "dyn-agent", verbatimPrompt},
+			{"inv-multicall-0", "dyn-agent", "Second call prompt"},
+			{"inv-static-0", "static-agent", "Static instruction"},
+			{"inv-empty-static-0", "empty-static-agent", "Fallback from empty static"},
+			{"inv-static-then-empty-0", "static-agent", "Earlier static"},
+			{"inv-static-then-empty-1", "static-agent", "LLM prompt 1"},
+			{"inv-py-callable-0", "py-agent", "Prompt after callable repr"},
+			{"inv-py-static-attr-0", "py-static-agent", "Static attr instruction"},
+			{"inv-iso-a-alice", "shared-agent", "Prompt app-a alice"},
+			{"inv-iso-a-bob-blank", "shared-agent", ""},
+			{"inv-iso-b-alice-blank", "shared-agent", ""},
+			{"inv-multi-0", "root-agent", "Root agent prompt"},
+			{"inv-multi-0", "sub-agent", "Sub agent prompt"},
+			{"inv-multi-0", "blank-sub-agent", ""},
+			{"inv-null-fb-0", "null-agent", "Null-scope prompt v1"},
+			{"inv-null-fb-1", "null-agent", "Null-scope prompt v1"},
+			{"inv-nonnull-fb-0", "null-agent", ""},
+			{"inv-tie-same", "tie-agent", "Earlier ID"},
+			{"inv-cross-2-blank", "tie-agent", "Earlier ID cross-turn"},
+			{"inv-tie-static", "tie-agent", "Higher ID static"},
+		} {
+			gotRow, ok := turnByInv[tc.invID]
+			if !ok {
+				t.Fatalf("missing v_eval_turn row for %q", tc.invID)
+			}
+			if got := extractAgentInstructionFromTrace(t, gotRow, tc.agentID); got != tc.want {
+				t.Errorf("v_eval_turn %s[%s] instruction = %q, want %q", tc.invID, tc.agentID, got, tc.want)
+			}
+		}
+
+		// Truncated LLM_REQUEST on inv-dyn-0 must keep eval_ready=true and has_truncated_content=false.
+		if dynSess := onlySess("sess-dyn"); !dynSess.EvalReady || dynSess.HasTruncatedContent {
+			t.Errorf("v_eval_session sess-dyn (eval_ready, has_truncated_content) = (%t, %t), want (true, false)", dynSess.EvalReady, dynSess.HasTruncatedContent)
+		}
+		if dynT0 := turnByInv["inv-dyn-0"]; !dynT0.EvalReady || dynT0.HasTruncatedContent {
+			t.Errorf("v_eval_turn inv-dyn-0 (eval_ready, has_truncated_content) = (%t, %t), want (true, false)", dynT0.EvalReady, dynT0.HasTruncatedContent)
+		}
+
+		// Multi-row v_eval_session checks for shared-sess-iso (3 tenants) and sess-null-fb (NULL vs non-NULL).
+		isoSessions := sessByID["shared-sess-iso"]
+		if len(isoSessions) != 3 {
+			t.Fatalf("v_eval_session[shared-sess-iso] row count = %d, want 3", len(isoSessions))
+		}
+		gotIsoInsts := make([]string, 0, len(isoSessions))
+		for _, sr := range isoSessions {
+			gotIsoInsts = append(gotIsoInsts, extractAgentInstructionFromTrace(t, sr, "shared-agent"))
+		}
+		slices.Sort(gotIsoInsts)
+		if diff := cmp.Diff([]string{"", "", "Prompt app-a alice"}, gotIsoInsts); diff != "" {
+			t.Errorf("v_eval_session shared-sess-iso instructions mismatch (-want +got):\n%s", diff)
+		}
+
+		nullSessions := sessByID["sess-null-fb"]
+		if len(nullSessions) != 2 {
+			t.Fatalf("v_eval_session[sess-null-fb] row count = %d, want 2", len(nullSessions))
+		}
+		for _, sr := range nullSessions {
+			got := extractAgentInstructionFromTrace(t, sr, "null-agent")
+			if sr.UserID == nil {
+				if got != "Null-scope prompt v1" {
+					t.Errorf("v_eval_session sess-null-fb NULL user_id instruction = %q, want %q", got, "Null-scope prompt v1")
+				}
+			} else if got != "" {
+				t.Errorf("v_eval_session sess-null-fb user_id=%q instruction = %q, want \"\"", *sr.UserID, got)
+			}
+		}
+
+		// PayloadColumnDenylist=["attributes"] projects attributes as CAST(NULL AS JSON) (making
+		// non-empty $.adk.app_name NULL); cross-turn fallback must still succeed via IS NOT DISTINCT FROM.
+		denyAttrsDefs, err := (Config{
+			ProjectID:             "p",
+			DatasetID:             "d",
+			TableName:             "t",
+			PayloadColumnDenylist: []string{columnAttributes},
+		}).EvalViewDefinitions()
+		if err != nil {
+			t.Fatalf("EvalViewDefinitions(deny attributes) error = %v", err)
+		}
+		denyInput := slices.Concat(dynTurn0, dynTurn3WS)
+		denySessRows := executeEvalViewSQL(t, denyAttrsDefs[0].Query, denyInput)
+		if len(denySessRows) != 1 {
+			t.Fatalf("attributes-denied v_eval_session row count = %d, want 1", len(denySessRows))
+		}
+		if got := extractAgentInstructionFromTrace(t, denySessRows[0], "dyn-agent"); got != "Prompt v1" {
+			t.Errorf("attributes-denied v_eval_session instruction = %q, want %q", got, "Prompt v1")
+		}
+		denyTurnByInv := make(map[string]evalViewExecResultRow)
+		for _, r := range executeEvalViewSQL(t, denyAttrsDefs[1].Query, denyInput) {
+			denyTurnByInv[r.InvocationID] = r
+		}
+		if got := extractAgentInstructionFromTrace(t, denyTurnByInv["inv-dyn-3-ws"], "dyn-agent"); got != "Prompt v1" {
+			t.Errorf("attributes-denied v_eval_turn inv-dyn-3-ws instruction = %q, want %q", got, "Prompt v1")
 		}
 	})
 }
