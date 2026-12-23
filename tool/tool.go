@@ -25,6 +25,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/model"
@@ -35,7 +36,7 @@ import (
 var ErrConfirmationRequired = errors.New("requires confirmation, please approve or reject")
 
 // ErrConfirmationRejected indicated that the tool call confirmation rejected.
-var ErrConfirmationRejected = errors.New("call is rejected")
+var ErrConfirmationRejected = errortype.With(errors.New("call is rejected"), "TOOL_CONFIRMATION_REJECTED")
 
 // Tool defines the interface for a callable tool.
 type Tool interface {
