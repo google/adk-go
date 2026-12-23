@@ -22,6 +22,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 // marshalToolInputSchema returns input_schema as it appears in the serialized
@@ -117,21 +119,61 @@ func TestToolInputSchemaPreservesLiteralValues(t *testing.T) {
 	}
 }
 
+// TestToolInputSchemaNullableParameter covers both places a declaration can
+// carry a nullable schema: functioncallmodifier writes the output of
+// GeminiToJSONSchema to ParametersJsonSchema, and set_model_response a
+// genai.Schema. The root's nullable is dropped.
 func TestToolInputSchemaNullableParameter(t *testing.T) {
-	data := marshalToolInputSchema(t, &genai.FunctionDeclaration{Name: "save", Parameters: &genai.Schema{
+	schema := &genai.Schema{
 		Type:       genai.TypeObject,
+		Nullable:   new(true),
 		Properties: map[string]*genai.Schema{"note": {Type: genai.TypeString, Nullable: new(true)}},
-	}})
-	var got map[string]any
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	jsonSchema, err := schemautil.GeminiToJSONSchema(schema)
+	if err != nil {
+		t.Fatalf("GeminiToJSONSchema() error = %v", err)
 	}
 	want := map[string]any{
 		"type":       "object",
 		"properties": map[string]any{"note": map[string]any{"type": []any{"string", "null"}}},
 	}
+	for _, decl := range []*genai.FunctionDeclaration{
+		{Name: "parameters", Parameters: schema},
+		{Name: "json_schema", ParametersJsonSchema: jsonSchema},
+		{Name: "genai_schema_as_json_schema", ParametersJsonSchema: schema},
+	} {
+		t.Run(decl.Name, func(t *testing.T) {
+			var got map[string]any
+			if err := json.Unmarshal(marshalToolInputSchema(t, decl), &got); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("schema mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Null is not a valid tool input, so a nullable root must not turn its allOf
+// into a union with null.
+func TestToolInputSchemaNullableRootKeepsConstraints(t *testing.T) {
+	allOf := []any{map[string]any{"required": []any{"note"}}}
+	data := marshalToolInputSchema(t, &genai.FunctionDeclaration{Name: "save", ParametersJsonSchema: map[string]any{
+		"type": "object", "allOf": allOf, "nullable": true,
+	}})
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	want := map[string]any{"type": "object", "properties": map[string]any{}, "allOf": allOf}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("schema mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUnwrapOutputSchemaTextNull(t *testing.T) {
+	if got := unwrapOutputSchemaText(`{"result": null}`); got != "null" {
+		t.Errorf("unwrapOutputSchemaText() = %q, want null", got)
 	}
 }
 

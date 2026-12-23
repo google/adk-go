@@ -318,11 +318,11 @@
 //     single-property object for `output_config.format` and unwrapped on the
 //     final response text (holding back wrapped partial text deltas during
 //     streaming). Keywords `output_config.format` does not accept, such as
-//     `minimum`, `maxLength`, `nullable` or `propertyOrdering`, are removed
-//     and appended to the schema's `description` as `{keyword: value}`, as
-//     Anthropic's SDK helpers do. Claude sees them as guidance but does not
-//     enforce them, so a `nullable` field never comes back as `null`. `oneOf`
-//     is sent as `anyOf` unless the schema already has `anyOf`.
+//     `minimum`, `maxLength` or `propertyOrdering`, are removed and appended
+//     to the schema's `description` as `{keyword: value}`, as Anthropic's SDK
+//     helpers do. Claude sees them as guidance but does not enforce them.
+//     `oneOf` is sent as `anyOf` unless the schema already has `anyOf`, and
+//     `nullable` as a schema that also accepts `null`.
 //   - Strict `ThinkingLevel` rejection: Setting
 //     `ThinkingConfig.ThinkingLevel` returns an error wrapping
 //     [ErrInvalidConfig] naming `ThinkingLevel`, whereas `adk-python` logs a

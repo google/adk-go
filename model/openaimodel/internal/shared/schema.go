@@ -53,7 +53,8 @@ func ResponseFormatName(schema *genai.Schema) string {
 }
 
 // NormalizeSchema round-trips a JSON schema of any Go shape into a map,
-// keeping its numbers as written.
+// keeping its numbers as written. Type names and "nullable" are rewritten as in
+// SchemaToMap, since a genai schema can be passed as a JSON schema too.
 func NormalizeSchema(schema any) (map[string]any, error) {
 	if schema == nil {
 		return nil, ErrEmptyJSONSchema
@@ -69,6 +70,7 @@ func NormalizeSchema(schema any) (map[string]any, error) {
 		return nil, fmt.Errorf("openai: unmarshal json schema: %w", err)
 	}
 	preserveSchemaNumbers(result)
+	toJSONSchema(result)
 	return result, nil
 }
 
@@ -251,7 +253,14 @@ func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if err := json.Unmarshal(bytes, &result); err != nil {
 		return nil, fmt.Errorf("openai: unmarshal schema: %w", err)
 	}
-	schemautil.LowercaseTypes(result)
-	schemautil.NullableToJSONSchema(result)
+	toJSONSchema(result)
 	return result, nil
+}
+
+// toJSONSchema rewrites genai's type names and "nullable" in place. The root's
+// "nullable" is only removed, since OpenAI takes no root other than an object.
+func toJSONSchema(schema map[string]any) {
+	schemautil.LowercaseTypes(schema)
+	delete(schema, "nullable")
+	schemautil.NullableToJSONSchema(schema)
 }

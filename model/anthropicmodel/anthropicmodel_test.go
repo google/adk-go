@@ -3828,7 +3828,7 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"type": "object",
 				"properties": {
 					"label": {"type": "string", "enum": ["spam", "ham"], "description": "{format: enum}"},
-					"note": {"type": "string", "description": "{nullable: true}"},
+					"note": {"type": ["string", "null"]},
 					"probability": {"type": "number", "description": "Confidence in the label.\n\n{maximum: 1, minimum: 0}"},
 					"tags": {
 						"type": "array",
@@ -3839,6 +3839,58 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"required": ["label", "probability"],
 				"additionalProperties": false,
 				"description": "{propertyOrdering: [\"label\",\"probability\"]}"
+			}`,
+		},
+		{
+			name: "nullable_properties",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"address": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"city": map[string]any{"type": "string"}},
+							"nullable":   true,
+						},
+						"color": map[string]any{"type": "string", "enum": []any{"red"}, "nullable": true},
+						"id":    map[string]any{"oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}, "nullable": true},
+						"name":  map[string]any{"type": "string", "not": map[string]any{"const": ""}, "nullable": true},
+						"owner": map[string]any{"$ref": "#/$defs/Owner", "nullable": true},
+						"tag":   map[string]any{"type": "string", "nullable": false},
+					},
+					"$defs": map[string]any{"Owner": map[string]any{"type": "string"}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"address": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false},
+					"color": {"type": ["string", "null"], "enum": ["red", null]},
+					"id": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+					"name": {"type": ["string", "null"], "description": "{not: {\"const\":\"\"}}"},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"tag": {"type": "string"}
+				},
+				"additionalProperties": false,
+				"$defs": {"Owner": {"type": "string"}}
+			}`,
+		},
+		{
+			name: "nullable_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseSchema: &genai.Schema{
+					Type:       genai.TypeObject,
+					Nullable:   new(true),
+					Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false}
+				},
+				"required": ["result"],
+				"additionalProperties": false
 			}`,
 		},
 		{

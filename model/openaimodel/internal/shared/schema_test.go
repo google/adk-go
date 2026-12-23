@@ -21,6 +21,8 @@ import (
 	"testing"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 func TestSchemaToMap(t *testing.T) {
@@ -125,6 +127,42 @@ func TestNormalizeSchema(t *testing.T) {
 			}
 			if !tc.wantErr && got["type"] != tc.want["type"] {
 				t.Fatalf("NormalizeSchema() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNormalizeSchemaNullable covers the nullable schemas ADK itself passes as
+// JSON schemas: functioncallmodifier's come from GeminiToJSONSchema, and
+// set_model_response's is a genai.Schema. The root's nullable is dropped.
+func TestNormalizeSchemaNullable(t *testing.T) {
+	schema := &genai.Schema{
+		Type:     genai.TypeObject,
+		Nullable: new(true),
+		Properties: map[string]*genai.Schema{
+			"note":  {Type: genai.TypeString, Nullable: new(true)},
+			"empty": {Type: genai.TypeNULL, Nullable: new(true)},
+		},
+	}
+	jsonSchema, err := schemautil.GeminiToJSONSchema(schema)
+	if err != nil {
+		t.Fatalf("GeminiToJSONSchema() error = %v", err)
+	}
+	want := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"note":  map[string]any{"type": []any{"string", "null"}},
+			"empty": map[string]any{"type": "null"},
+		},
+	}
+	for name, input := range map[string]any{"json schema": jsonSchema, "genai schema": schema} {
+		t.Run(name, func(t *testing.T) {
+			got, err := NormalizeSchema(input)
+			if err != nil {
+				t.Fatalf("NormalizeSchema() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("NormalizeSchema() = %#v, want %#v", got, want)
 			}
 		})
 	}

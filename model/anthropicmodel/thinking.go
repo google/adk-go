@@ -122,7 +122,10 @@ func buildOutputFormatSchema(cfg *genai.GenerateContentConfig) (map[string]any, 
 			schemaMap["type"] = "object"
 		}
 	}
+	// Moving first keeps a keyword Claude rejects, such as not, out of the
+	// anyOf that a nullable schema can become.
 	moveUnsupportedSchemaKeywords(schemaMap)
+	schemautil.NullableToJSONSchema(schemaMap)
 	schemautil.Walk(schemaMap, normalizeOutputSchemaObject)
 	if rootType, _ := schemaMap["type"].(string); rootType == "object" {
 		return schemaMap, false, nil
@@ -162,8 +165,10 @@ func rewriteWrappedSchemaRef(schema map[string]any) {
 // accepts in output_config.format. It is supportedSchemaKeys from
 // anthropic-sdk-go's schemautil.go without "oneOf", plus "default" and
 // "definitions", following
-// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations.
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations,
+// and "nullable", which buildOutputFormatSchema rewrites afterwards.
 var supportedOutputSchemaKeywords = map[string]bool{
+	"nullable":             true,
 	"$ref":                 true,
 	"$defs":                true,
 	"definitions":          true,
@@ -293,7 +298,8 @@ func formatSchemaKeywordValue(v any) string {
 }
 
 func normalizeOutputSchemaObject(schema map[string]any) {
-	if schema["type"] != "object" {
+	types, _ := schema["type"].([]any)
+	if schema["type"] != "object" && !slices.Contains(types, "object") {
 		return
 	}
 	if _, ok := schema["properties"]; !ok {

@@ -76,28 +76,76 @@ func LowercaseTypes(schema any) {
 	})
 }
 
-// NullableToJSONSchema rewrites the OpenAPI "nullable" keyword of a marshaled
-// genai.Schema in place as JSON Schema, which has no such keyword: the type,
-// enum and anyOf of a nullable schema also accept null. On the root it is only
-// removed, since tool arguments and structured output have to be an object.
+// nullRejectingKeywords can reject null whatever the type beside them allows.
+var nullRejectingKeywords = []string{
+	"$ref", "$dynamicRef", "allOf", "oneOf", "not", "if", "then", "else", "const",
+}
+
+// NullableToJSONSchema rewrites the OpenAPI "nullable" keyword of a
+// JSON-decoded schema in place as JSON Schema, which has no such keyword. As in
+// adk-python's lowercase_schema_types, the type and enum of a nullable schema
+// also accept null, and only keywords that would still reject it move into an
+// anyOf with a null branch, so that a $ref into properties, items or $defs
+// keeps resolving. Type names must be lowercase already. Where the root has to
+// be an object, the caller removes its nullable first.
 func NullableToJSONSchema(schema map[string]any) {
-	delete(schema, "nullable")
 	Walk(schema, func(node map[string]any) {
 		nullable, _ := node["nullable"].(bool)
 		delete(node, "nullable")
-		if !nullable {
-			return
-		}
-		if typ, ok := node["type"].(string); ok && typ != "null" {
-			node["type"] = []any{typ, "null"}
-		}
-		if enum, ok := node["enum"].([]any); ok {
-			node["enum"] = append(enum, nil)
-		}
-		if anyOf, ok := node["anyOf"].([]any); ok {
-			node["anyOf"] = append(anyOf, map[string]any{"type": "null"})
+		if nullable {
+			acceptNull(node)
 		}
 	})
+}
+
+func acceptNull(node map[string]any) {
+	_, typed := node["type"]
+	switch typ := node["type"].(type) {
+	case string:
+		if typ != "null" {
+			node["type"] = []any{typ, "null"}
+		}
+	case []any:
+		node["type"] = withValue(typ, "null")
+	}
+
+	enum, hasEnum := node["enum"].([]any)
+	if value, ok := node["const"]; ok && !hasEnum {
+		delete(node, "const")
+		enum, hasEnum = []any{value}, true
+	}
+	if hasEnum {
+		node["enum"] = withValue(enum, nil)
+	}
+
+	constraints := map[string]any{}
+	for _, key := range nullRejectingKeywords {
+		if value, ok := node[key]; ok {
+			constraints[key] = value
+			delete(node, key)
+		}
+	}
+	null := map[string]any{"type": "null"}
+	anyOf, hasAnyOf := node["anyOf"].([]any)
+	switch {
+	case len(constraints) > 0 || (hasAnyOf && typed):
+		if hasAnyOf {
+			constraints["anyOf"] = anyOf
+		}
+		node["anyOf"] = []any{constraints, null}
+	case hasAnyOf:
+		node["anyOf"] = append(slices.Clone(anyOf), null)
+	}
+}
+
+// withValue returns a copy of list that contains value, which is a string or
+// nil.
+func withValue(list []any, value any) []any {
+	list = slices.Clone(list)
+	if slices.Contains(list, value) {
+		return list
+	}
+	return append(list, value)
 }
 
 // GeminiToJSONSchema converts a Gemini Schema into a JSON Schema map.
