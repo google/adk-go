@@ -51,6 +51,8 @@ var (
 	executeSQLDescription string
 	//go:embed descriptions/execute_sql_write_mode.txt
 	executeSQLWriteModeDescription string
+	//go:embed descriptions/execute_sql_protected_write_mode.txt
+	executeSQLProtectedWriteModeDescription string
 )
 
 // New returns a toolset with the BigQuery metadata tools, list_dataset_ids,
@@ -88,8 +90,11 @@ func New(ctx context.Context, cfg Config) (tool.Toolset, error) {
 		kmsKeyName:       cfg.KMSKeyName,
 	}
 	sqlDescription := executeSQLDescription
-	if cfg.WriteMode == WriteModeAllowed {
+	switch cfg.WriteMode {
+	case WriteModeAllowed:
 		sqlDescription = executeSQLWriteModeDescription
+	case WriteModeProtected:
+		sqlDescription = executeSQLProtectedWriteModeDescription
 	}
 
 	var errs []error
@@ -136,6 +141,7 @@ type bigQuery struct {
 	labels           map[string]string
 	writeMode        WriteMode
 	kmsKeyName       string
+	sessions         sessionCache
 }
 
 func (b *bigQuery) project(id string) string { return orDefault(id, b.defaultProjectID) }
