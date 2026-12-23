@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -78,7 +80,29 @@ func LowercaseTypes(schema any) {
 
 // nullRejectingKeywords can reject null whatever the type beside them allows.
 var nullRejectingKeywords = []string{
-	"$ref", "$dynamicRef", "allOf", "oneOf", "not", "if", "then", "else", "const",
+	"$ref", "$dynamicRef", "allOf", "all_of", "oneOf", "one_of", "not", "if", "then", "else",
+}
+
+var anyOfKeywords = []string{"anyOf", "any_of"}
+
+// DropNullableRefSiblings removes the constraints beside the $ref of each
+// nullable schema in a JSON-decoded schema, in place. NullableToJSONSchema
+// moves such a $ref into an anyOf, and a structured output schema cannot have
+// a type or properties beside that.
+func DropNullableRefSiblings(schema map[string]any) {
+	Walk(schema, func(node map[string]any) {
+		_, isRef := node["$ref"]
+		if nullable, _ := node["nullable"].(bool); !nullable || !isRef {
+			return
+		}
+		for key := range node {
+			switch key {
+			case "$ref", "nullable", "title", "description", "$defs", "definitions":
+			default:
+				delete(node, key)
+			}
+		}
+	})
 }
 
 // NullableToJSONSchema rewrites the OpenAPI "nullable" keyword of a
@@ -110,32 +134,44 @@ func acceptNull(node map[string]any) {
 	}
 
 	enum, hasEnum := node["enum"].([]any)
-	if value, ok := node["const"]; ok && !hasEnum {
+	if value, ok := node["const"]; ok {
 		delete(node, "const")
-		enum, hasEnum = []any{value}, true
+		matches := !hasEnum || slices.ContainsFunc(enum, func(v any) bool { return reflect.DeepEqual(v, value) })
+		enum, hasEnum = nil, true
+		if matches {
+			enum = []any{value}
+		}
 	}
 	if hasEnum {
 		node["enum"] = withValue(enum, nil)
 	}
 
-	constraints := map[string]any{}
-	for _, key := range nullRejectingKeywords {
+	null := map[string]any{"type": "null"}
+	constraints := takeKeywords(node, nullRejectingKeywords)
+	anyOf := takeKeywords(node, anyOfKeywords)
+	if len(constraints) > 0 || (typed && len(anyOf) > 0) {
+		maps.Copy(constraints, anyOf)
+		node["anyOf"] = []any{constraints, null}
+		return
+	}
+	for key, value := range anyOf {
+		if branches, ok := value.([]any); ok {
+			value = append(slices.Clone(branches), null)
+		}
+		node[key] = value
+	}
+}
+
+// takeKeywords removes keys from node and returns those it had.
+func takeKeywords(node map[string]any, keys []string) map[string]any {
+	taken := map[string]any{}
+	for _, key := range keys {
 		if value, ok := node[key]; ok {
-			constraints[key] = value
+			taken[key] = value
 			delete(node, key)
 		}
 	}
-	null := map[string]any{"type": "null"}
-	anyOf, hasAnyOf := node["anyOf"].([]any)
-	switch {
-	case len(constraints) > 0 || (hasAnyOf && typed):
-		if hasAnyOf {
-			constraints["anyOf"] = anyOf
-		}
-		node["anyOf"] = []any{constraints, null}
-	case hasAnyOf:
-		node["anyOf"] = append(slices.Clone(anyOf), null)
-	}
+	return taken
 }
 
 // withValue returns a copy of list that contains value, which is a string or

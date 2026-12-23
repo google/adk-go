@@ -180,8 +180,20 @@ func TestNullableToJSONSchemaKeywords(t *testing.T) {
 		{
 			name:   "const beside enum",
 			schema: `{"const":"a","enum":["a","b"],"nullable":true}`,
-			want:   `{"enum":["a","b",null],"anyOf":[{"const":"a"},{"type":"null"}]}`,
+			want:   `{"enum":["a",null]}`,
 			valid:  `"a"`, invalid: `"b"`,
+		},
+		{
+			name:   "const missing from enum",
+			schema: `{"const":"a","enum":["b"],"nullable":true}`,
+			want:   `{"enum":[null]}`,
+			valid:  `null`, invalid: `"a"`,
+		},
+		{
+			name:   "object const beside enum",
+			schema: `{"const":{"k":[1]},"enum":["b",{"k":[1]}],"nullable":true}`,
+			want:   `{"enum":[{"k":[1]},null]}`,
+			valid:  `{"k":[1]}`, invalid: `"b"`,
 		},
 		{
 			name:   "anyOf",
@@ -264,6 +276,49 @@ func TestNullableToJSONSchemaKeywords(t *testing.T) {
 				t.Errorf("Validate(%s) succeeded, want an error", tc.invalid)
 			}
 		})
+	}
+}
+
+// Walk follows the snake_case spellings too, but a validator ignores them.
+func TestNullableToJSONSchemaSnakeCaseKeywords(t *testing.T) {
+	schema := decode[map[string]any](t, `{"properties":{
+		"all":   {"type":"string","all_of":[{"const":"a"}],"nullable":true},
+		"one":   {"one_of":[{"type":"string"}],"nullable":true},
+		"any":   {"any_of":[{"type":"string"}],"nullable":true},
+		"typed": {"type":"string","any_of":[{"const":"a"}],"nullable":true}
+	}}`)
+	want := decode[map[string]any](t, `{"properties":{
+		"all":   {"type":["string","null"],"anyOf":[{"all_of":[{"const":"a"}]},{"type":"null"}]},
+		"one":   {"anyOf":[{"one_of":[{"type":"string"}]},{"type":"null"}]},
+		"any":   {"any_of":[{"type":"string"},{"type":"null"}]},
+		"typed": {"type":["string","null"],"anyOf":[{"any_of":[{"const":"a"}]},{"type":"null"}]}
+	}}`)
+
+	schemautil.NullableToJSONSchema(schema)
+
+	if diff := cmp.Diff(want, schema); diff != "" {
+		t.Errorf("NullableToJSONSchema() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDropNullableRefSiblings(t *testing.T) {
+	schema := decode[map[string]any](t, `{"properties":{
+		"ref":      {"$ref":"#/$defs/X","type":"object","properties":{"a":{}},"title":"T","description":"d","$defs":{"Y":{}},"definitions":{"Z":{}},"nullable":true},
+		"required": {"$ref":"#/$defs/X","type":"object"},
+		"off":      {"$ref":"#/$defs/X","type":"object","nullable":false},
+		"no_ref":   {"type":"object","properties":{"a":{}},"nullable":true}
+	}}`)
+	want := decode[map[string]any](t, `{"properties":{
+		"ref":      {"$ref":"#/$defs/X","title":"T","description":"d","$defs":{"Y":{}},"definitions":{"Z":{}},"nullable":true},
+		"required": {"$ref":"#/$defs/X","type":"object"},
+		"off":      {"$ref":"#/$defs/X","type":"object","nullable":false},
+		"no_ref":   {"type":"object","properties":{"a":{}},"nullable":true}
+	}}`)
+
+	schemautil.DropNullableRefSiblings(schema)
+
+	if diff := cmp.Diff(want, schema); diff != "" {
+		t.Errorf("DropNullableRefSiblings() mismatch (-want +got):\n%s", diff)
 	}
 }
 

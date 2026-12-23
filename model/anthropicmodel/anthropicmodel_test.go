@@ -3876,6 +3876,66 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 			}`,
 		},
 		{
+			// Claude rejects anyOf beside type or properties.
+			name: "nullable_without_anyOf_beside_type",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"color": {"type": "string", "description": "d", "default": "red", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"fixed": {"type": "string", "const": "a", "enum": ["a", "b"], "nullable": true},
+						"owner": {"type": "object", "$ref": "#/$defs/Owner", "nullable": true},
+						"untyped": {"allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": false},
+						"place": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}]},
+						"address": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}], "nullable": true},
+						"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "nullable": true},
+						"city": {"$ref": "#/properties/address/properties/city"}
+					},
+					"$defs": {
+						"Color": {"type": "string"},
+						"Owner": {"type": "object", "properties": {"name": {"type": "string"}}},
+						"Tags": {"type": "array"}
+					}
+				}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"color": {"description": "d", "default": "red", "anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"fixed": {"type": ["string", "null"], "enum": ["a", null]},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"untyped": {"anyOf": [{"allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]},
+					"place": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}]},
+					"address": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}], "description": "{nullable: true}"},
+					"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "description": "{nullable: true}"},
+					"city": {"$ref": "#/properties/address/properties/city"}
+				},
+				"additionalProperties": false,
+				"$defs": {
+					"Color": {"type": "string"},
+					"Owner": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false},
+					"Tags": {"type": "array"}
+				}
+			}`,
+		},
+		{
+			name: "nullable_allOf_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true, "$defs": {"Color": {"type": "string"}}}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]}
+				},
+				"required": ["result"],
+				"additionalProperties": false,
+				"$defs": {"Color": {"type": "string"}}
+			}`,
+		},
+		{
 			name: "nullable_root_wrapped",
 			cfg: &genai.GenerateContentConfig{
 				ResponseSchema: &genai.Schema{

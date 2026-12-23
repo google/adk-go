@@ -909,3 +909,20 @@ func TestBuildParams_NullableSchemaOnTheWire(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildParams_NullableRootRefOnTheWire checks that a response schema whose
+// root is a $ref to a nullable definition is sent with an object root.
+func TestBuildParams_NullableRootRefOnTheWire(t *testing.T) {
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+		Config: &genai.GenerateContentConfig{ResponseJsonSchema: map[string]any{
+			"$ref":  "#/$defs/Root",
+			"$defs": map[string]any{"Root": map[string]any{"type": "object", "nullable": true}},
+		}},
+	}
+	format := requestWire(t, req)["response_format"].(map[string]any)["json_schema"].(map[string]any)
+	schema := format["schema"].(map[string]any)
+	if got := schema["type"]; got != "object" {
+		t.Errorf("root type = %v, want object", got)
+	}
+}

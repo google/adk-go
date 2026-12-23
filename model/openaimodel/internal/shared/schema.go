@@ -56,6 +56,30 @@ func ResponseFormatName(schema *genai.Schema) string {
 // keeping its numbers as written. Type names and "nullable" are rewritten as in
 // SchemaToMap, since a genai schema can be passed as a JSON schema too.
 func NormalizeSchema(schema any) (map[string]any, error) {
+	result, err := decodeSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	toJSONSchema(result)
+	return result, nil
+}
+
+// NormalizeResponseSchema is NormalizeSchema for a response schema, which
+// EnforceStrictOpenAISchema makes strict afterwards. It inlines a root $ref
+// while "nullable" is still there to remove from the root, and drops what
+// strict mode does not allow beside a nullable $ref.
+func NormalizeResponseSchema(schema any) (map[string]any, error) {
+	result, err := decodeSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	inlineDefsRef(result)
+	schemautil.DropNullableRefSiblings(result)
+	toJSONSchema(result)
+	return result, nil
+}
+
+func decodeSchema(schema any) (map[string]any, error) {
 	if schema == nil {
 		return nil, ErrEmptyJSONSchema
 	}
@@ -70,7 +94,6 @@ func NormalizeSchema(schema any) (map[string]any, error) {
 		return nil, fmt.Errorf("openai: unmarshal json schema: %w", err)
 	}
 	preserveSchemaNumbers(result)
-	toJSONSchema(result)
 	return result, nil
 }
 
@@ -118,33 +141,7 @@ func EnforceStrictOpenAISchema(val any) {
 		return
 	}
 
-	// Inline a $ref pointing into sibling $defs (for example recursive schemas
-	// whose root is {"$ref": "#/$defs/...", "$defs": {...}}), keeping root
-	// keys and stopping on cyclic or unresolvable references.
-	if defsMap, ok := schema["$defs"].(map[string]any); ok {
-		seen := map[string]bool{}
-		for {
-			refStr, ok := schema["$ref"].(string)
-			if !ok {
-				break
-			}
-			name, ok := strings.CutPrefix(refStr, "#/$defs/")
-			if !ok || seen[name] {
-				break
-			}
-			target, ok := defsMap[name].(map[string]any)
-			if !ok {
-				break
-			}
-			seen[name] = true
-			delete(schema, "$ref")
-			for k, v := range target {
-				if _, exists := schema[k]; !exists {
-					schema[k] = cloneSchemaValue(v)
-				}
-			}
-		}
-	}
+	inlineDefsRef(schema)
 
 	if _, hasRef := schema["$ref"]; hasRef {
 		for key := range schema {
@@ -197,6 +194,38 @@ func EnforceStrictOpenAISchema(val any) {
 	if itemsVal, ok := schema["items"]; ok {
 		if _, isMap := itemsVal.(map[string]any); isMap {
 			EnforceStrictOpenAISchema(itemsVal)
+		}
+	}
+}
+
+// inlineDefsRef inlines a $ref pointing into sibling $defs (for example
+// recursive schemas whose root is {"$ref": "#/$defs/...", "$defs": {...}}),
+// keeping root keys and stopping on cyclic or unresolvable references.
+func inlineDefsRef(schema map[string]any) {
+	defsMap, ok := schema["$defs"].(map[string]any)
+	if !ok {
+		return
+	}
+	seen := map[string]bool{}
+	for {
+		refStr, ok := schema["$ref"].(string)
+		if !ok {
+			return
+		}
+		name, ok := strings.CutPrefix(refStr, "#/$defs/")
+		if !ok || seen[name] {
+			return
+		}
+		target, ok := defsMap[name].(map[string]any)
+		if !ok {
+			return
+		}
+		seen[name] = true
+		delete(schema, "$ref")
+		for k, v := range target {
+			if _, exists := schema[k]; !exists {
+				schema[k] = cloneSchemaValue(v)
+			}
 		}
 	}
 }

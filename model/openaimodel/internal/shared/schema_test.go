@@ -16,6 +16,7 @@ package shared
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -165,6 +166,118 @@ func TestNormalizeSchemaNullable(t *testing.T) {
 				t.Errorf("NormalizeSchema() = %#v, want %#v", got, want)
 			}
 		})
+	}
+}
+
+// TestNormalizeResponseSchema checks nullable references as strict mode sends
+// them: a nullable $ref keeps accepting its object, and the root stays an
+// object when it is a $ref to a nullable definition.
+func TestNormalizeResponseSchema(t *testing.T) {
+	const strictItem = `{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}`
+	tests := []struct {
+		name   string
+		schema string
+		want   string
+	}{
+		{
+			name: "typed nullable ref",
+			schema: `{
+				"type": "object",
+				"properties": {
+					"item": {"type": "object", "$ref": "#/$defs/Item", "description": "d", "nullable": true},
+					"more": {"type": "object", "$ref": "#/$defs/Item", "properties": {"b": {"type": "string"}}, "nullable": true}
+				},
+				"$defs": {"Item": {"type": "object", "properties": {"a": {"type": "string"}}}}
+			}`,
+			want: `{
+				"type": "object",
+				"properties": {
+					"item": {"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}], "description": "d"},
+					"more": {"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]}
+				},
+				"required": ["item", "more"],
+				"additionalProperties": false,
+				"$defs": {"Item": ` + strictItem + `}
+			}`,
+		},
+		{
+			name: "root ref to a nullable definition",
+			schema: `{
+				"$ref": "#/$defs/Alias",
+				"$defs": {
+					"Alias": {"$ref": "#/$defs/Root", "nullable": true},
+					"Root": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Root"}}, "allOf": [{"$ref": "#/$defs/Item"}], "nullable": true},
+					"Item": {"type": "object", "properties": {"a": {"type": "string"}}}
+				}
+			}`,
+			want: `{
+				"type": "object",
+				"properties": {"next": {"$ref": "#/$defs/Root"}},
+				"required": ["next"],
+				"additionalProperties": false,
+				"allOf": [{"$ref": "#/$defs/Item"}],
+				"$defs": {
+					"Alias": {"anyOf": [{"$ref": "#/$defs/Root"}, {"type": "null"}]},
+					"Root": {
+						"type": ["object", "null"],
+						"properties": {"next": {"$ref": "#/$defs/Root"}},
+						"required": ["next"],
+						"additionalProperties": false,
+						"anyOf": [{"allOf": [{"$ref": "#/$defs/Item"}]}, {"type": "null"}]
+					},
+					"Item": ` + strictItem + `
+				}
+			}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			schema, err := NormalizeResponseSchema(json.RawMessage(tc.schema))
+			if err != nil {
+				t.Fatalf("NormalizeResponseSchema() error = %v", err)
+			}
+			EnforceStrictOpenAISchema(schema)
+			data, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			var got, want any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatalf("json.Unmarshal(want) error = %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("schema = %s, want %s", data, tc.want)
+			}
+		})
+	}
+
+	if _, err := NormalizeResponseSchema(nil); !errors.Is(err, ErrEmptyJSONSchema) {
+		t.Errorf("NormalizeResponseSchema(nil) error = %v, want ErrEmptyJSONSchema", err)
+	}
+}
+
+// A tool's parameters are not sent as strict, so they keep a root $ref and the
+// type beside a nullable one.
+func TestNormalizeSchemaKeepsToolRefs(t *testing.T) {
+	got, err := NormalizeSchema(map[string]any{
+		"$ref":  "#/$defs/Args",
+		"$defs": map[string]any{"Args": map[string]any{"type": "object", "$ref": "#/$defs/X", "nullable": true}},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeSchema() error = %v", err)
+	}
+	want := map[string]any{
+		"$ref": "#/$defs/Args",
+		"$defs": map[string]any{"Args": map[string]any{
+			"type":  []any{"object", "null"},
+			"anyOf": []any{map[string]any{"$ref": "#/$defs/X"}, map[string]any{"type": "null"}},
+		}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("NormalizeSchema() = %v, want %v", got, want)
 	}
 }
 
