@@ -224,7 +224,13 @@ func (s *databaseService) Create(ctx context.Context, req *session.CreateRequest
 			return fmt.Errorf("error creating session on database: %w", err)
 		}
 
-		val.state = mergeStates(stateNumbersAsFloat64(storageApp.State), stateNumbersAsFloat64(storageUser.State), sessionState)
+		// Stored numbers are returned as float64, as on reads, but the keys this
+		// request set keep the caller's own values, which may be json.Number.
+		appState := stateNumbersAsFloat64(storageApp.State)
+		maps.Copy(appState, appDelta)
+		userState := stateNumbersAsFloat64(storageUser.State)
+		maps.Copy(userState, userDelta)
+		val.state = mergeStates(appState, userState, sessionState)
 		val.updatedAt = createdSession.UpdateTime
 		return nil
 	})
@@ -704,8 +710,7 @@ func fetchExactStorageUserState(tx *gorm.DB, appName, userID string) (*storageUs
 
 // stateNumbersAsFloat64 returns a copy of m in which every json.Number, nested
 // ones included, is replaced by the float64 that json.Unmarshal would decode.
-// Other values, including numbers that came from a caller's delta, are kept as
-// they are.
+// Other values are kept as they are.
 func stateNumbersAsFloat64(m stateMap) stateMap {
 	out := make(stateMap, len(m))
 	for k, v := range m {
