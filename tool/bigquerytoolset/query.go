@@ -34,6 +34,17 @@ type executeSQLArgs struct {
 	DryRun    bool   `json:"dry_run,omitempty"`
 }
 
+// sqlCall is a query to run for the tool named tool.
+type sqlCall struct {
+	tool      string
+	projectID string
+	query     string
+	dryRun    bool
+	// subquery is a query the model wrote that query embeds. It has to be a
+	// SELECT on its own, so that it cannot close the expression it is in.
+	subquery string
+}
+
 // executeSQL runs a query, as adk-python's execute_sql does. With
 // WriteModeBlocked a dry run first finds the statement type, and anything but
 // a SELECT is refused. With WriteModeProtected the dry run and the query run
@@ -42,7 +53,12 @@ type executeSQLArgs struct {
 // that session. With WriteModeAllowed the query runs without a dry run, unless
 // a KMS key needs the statement type.
 func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, error) {
-	projectID := b.project(args.ProjectID)
+	return b.runSQL(ctx, sqlCall{tool: executeSQLName, projectID: args.ProjectID, query: args.Query, dryRun: args.DryRun})
+}
+
+// runSQL runs the query of any tool the way executeSQL describes.
+func (b *bigQuery) runSQL(ctx agent.Context, call sqlCall) (any, error) {
+	projectID := b.project(call.projectID)
 	project, err := pathSegment("project_id", projectID)
 	if err != nil {
 		return nil, err
@@ -50,20 +66,28 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 	if b.computeProjectID != "" && projectID != b.computeProjectID {
 		return errorDetails(fmt.Sprintf("Cannot execute query in the project %s, as the tool is restricted to execute queries only in the project %s.", projectID, b.computeProjectID)), nil
 	}
-	labels := b.jobLabels(executeSQLName)
 
 	var session *bqSession
 	if b.writeMode == WriteModeProtected {
-		session, err = b.session(ctx, project, projectID, labels)
+		session, err = b.session(ctx, call.tool, project, projectID)
 		if err != nil {
 			return nil, err
 		}
 		session.mu.Lock()
 		defer session.mu.Unlock()
 	}
+	if call.subquery != "" {
+		job, err := b.dryRun(ctx, call.tool, project, projectID, call.subquery, session.queryOptions())
+		if err != nil {
+			return nil, fmt.Errorf("invalid subquery: %w", err)
+		}
+		if statementType(job) != "SELECT" {
+			return errorDetails("Subquery must be a SELECT statement."), nil
+		}
+	}
 	var job map[string]any
-	if b.writeMode != WriteModeAllowed || args.DryRun || b.kmsKeyName != "" {
-		job, err = b.dryRun(ctx, project, projectID, args.Query, labels, session.queryOptions())
+	if b.writeMode != WriteModeAllowed || call.dryRun || b.kmsKeyName != "" {
+		job, err = b.dryRun(ctx, call.tool, project, projectID, call.query, session.queryOptions())
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +99,7 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 				return errorDetails("Read-only mode only supports SELECT statements."), nil
 			}
 		}
-		if args.DryRun {
+		if call.dryRun {
 			return map[string]any{"status": "SUCCESS", "dry_run_info": job}, nil
 		}
 	}
@@ -85,7 +109,7 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 	if statementType(job) == "SELECT" {
 		kmsKeyName = b.kmsKeyName
 	}
-	rows, truncated, err := b.query(ctx, project, args.Query, labels, kmsKeyName, session.queryOptions())
+	rows, truncated, err := b.query(ctx, call.tool, project, call.query, kmsKeyName, session.queryOptions())
 	if err != nil {
 		return nil, err
 	}
@@ -151,7 +175,7 @@ func labelValue(s string) string {
 
 // dryRun validates query without running it and returns the dry run job as
 // the REST API sent it. options are added to the job's query configuration.
-func (b *bigQuery) dryRun(ctx agent.Context, project, projectID, query string, labels map[string]string, options map[string]any) (map[string]any, error) {
+func (b *bigQuery) dryRun(ctx agent.Context, toolName, project, projectID, query string, options map[string]any) (map[string]any, error) {
 	type jobReference struct {
 		ProjectID string `json:"projectId"`
 		JobID     string `json:"jobId"`
@@ -165,12 +189,12 @@ func (b *bigQuery) dryRun(ctx agent.Context, project, projectID, query string, l
 		"jobReference": jobReference{ProjectID: projectID, JobID: "adk_" + rand.Text(), Location: b.location},
 		"configuration": map[string]any{
 			"dryRun": true,
-			"labels": labels,
+			"labels": b.jobLabels(toolName),
 			"query":  queryConfig,
 		},
 	}
 	var job map[string]any
-	if err := b.client.post(ctx, executeSQLName, "projects/"+project+"/jobs", body, &job); err != nil {
+	if err := b.client.post(ctx, toolName, "projects/"+project+"/jobs", body, &job); err != nil {
 		return nil, err
 	}
 	return job, nil
@@ -206,13 +230,13 @@ type queryResults struct {
 // asks for timestamps as integer microseconds, which keeps their precision.
 // A non-empty kmsKeyName encrypts the results with that key. options are
 // added to the request.
-func (b *bigQuery) query(ctx agent.Context, project, query string, labels map[string]string, kmsKeyName string, options map[string]any) ([]map[string]any, bool, error) {
+func (b *bigQuery) query(ctx agent.Context, toolName, project, query, kmsKeyName string, options map[string]any) ([]map[string]any, bool, error) {
 	body := map[string]any{
 		"query":         query,
 		"useLegacySql":  false,
 		"formatOptions": map[string]any{"useInt64Timestamp": true},
 		"maxResults":    b.maxRows,
-		"labels":        labels,
+		"labels":        b.jobLabels(toolName),
 	}
 	if b.maxBytesBilled != 0 {
 		body["maximumBytesBilled"] = strconv.FormatInt(b.maxBytesBilled, 10)
@@ -225,7 +249,7 @@ func (b *bigQuery) query(ctx agent.Context, project, query string, labels map[st
 	}
 	maps.Copy(body, options)
 	var res queryResults
-	if err := b.client.post(ctx, executeSQLName, "projects/"+project+"/queries", body, &res); err != nil {
+	if err := b.client.post(ctx, toolName, "projects/"+project+"/queries", body, &res); err != nil {
 		return nil, false, err
 	}
 
@@ -255,7 +279,7 @@ func (b *bigQuery) query(ctx agent.Context, project, query string, labels map[st
 			}
 			seen[res.PageToken] = true
 		}
-		next, err := b.queryResults(ctx, project, res, b.maxRows-len(rows))
+		next, err := b.queryResults(ctx, toolName, project, res, b.maxRows-len(rows))
 		if err != nil {
 			return nil, false, err
 		}
@@ -265,7 +289,7 @@ func (b *bigQuery) query(ctx agent.Context, project, query string, labels map[st
 
 // queryResults fetches the next page of results of the query prev belongs
 // to, or, while the query runs, waits for its first page.
-func (b *bigQuery) queryResults(ctx agent.Context, project string, prev queryResults, maxRows int) (queryResults, error) {
+func (b *bigQuery) queryResults(ctx agent.Context, toolName, project string, prev queryResults, maxRows int) (queryResults, error) {
 	job, err := pathSegment("job id", prev.JobReference.JobID)
 	if err != nil {
 		return queryResults{}, fmt.Errorf("BigQuery did not return the query's job: %w", err)
@@ -285,7 +309,7 @@ func (b *bigQuery) queryResults(ctx agent.Context, project string, prev queryRes
 		params.Set("pageToken", prev.PageToken)
 	}
 	var res queryResults
-	if err := b.client.get(ctx, executeSQLName, "projects/"+project+"/queries/"+job, params, &res); err != nil {
+	if err := b.client.get(ctx, toolName, "projects/"+project+"/queries/"+job, params, &res); err != nil {
 		return queryResults{}, err
 	}
 	// A page of a finished query need not repeat the job reference.

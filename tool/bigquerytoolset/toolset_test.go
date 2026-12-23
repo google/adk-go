@@ -251,7 +251,7 @@ func TestToolset_ToolNames(t *testing.T) {
 	for _, tl := range tools {
 		got = append(got, tl.Name())
 	}
-	want := []string{"execute_sql", "get_dataset_info", "get_job_info", "get_table_info", "list_dataset_ids", "list_table_ids"}
+	want := []string{"execute_sql", "forecast", "get_dataset_info", "get_job_info", "get_table_info", "list_dataset_ids", "list_table_ids"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("tool names mismatch (-want +got):\n%s", diff)
 	}
@@ -1207,6 +1207,7 @@ func TestTools_InvalidIDsAreRejected(t *testing.T) {
 		{tool: "get_job_info", args: map[string]any{"project_id": "p", "job_id": ".."}},
 		{tool: "execute_sql", args: map[string]any{"project_id": "..", "query": "SELECT 1"}},
 		{tool: "execute_sql", args: map[string]any{"project_id": "", "query": "SELECT 1"}},
+		{tool: "forecast", args: map[string]any{"project_id": "..", "history_data": "d.t", "timestamp_col": "ts", "data_col": "v"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.tool, func(t *testing.T) {

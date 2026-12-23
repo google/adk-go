@@ -14,13 +14,15 @@
 
 // Package bigquerytoolset provides a [tool.Toolset] whose tools let an agent
 // explore BigQuery: list the datasets in a project and the tables in a
-// dataset, read the metadata of a dataset, a table or a job, and run SQL
-// queries.
+// dataset, read the metadata of a dataset, a table or a job, run SQL queries,
+// and forecast time series.
 //
 // The tools have the same names, arguments and results as adk-python's
 // BigQueryToolset, so prompts and skills written for it work unchanged.
 // By default execute_sql runs only SELECT statements, like adk-python's with
-// its default WriteMode.BLOCKED; [Config.WriteMode] can allow writes. The
+// its default WriteMode.BLOCKED; [Config.WriteMode] can allow writes. forecast
+// runs a SELECT the same way, so what [Config] says about the queries and jobs
+// of execute_sql applies to it too. The
 // differences in results: get_job_info returns the
 // job's creationTime, startTime and endTime statistics as the strings the REST
 // API sends, where adk-python returns numbers; execute_sql returns some
