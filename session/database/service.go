@@ -466,6 +466,9 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	if event.ID == "" {
 		event.ID = platform.NewUUID(ctx)
 	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = platform.Now(ctx).UTC()
+	}
 
 	// Truncate timestamp to microsecond precision to match database precision and prevent rounding errors.
 	event.Timestamp = event.Timestamp.Truncate(time.Microsecond)

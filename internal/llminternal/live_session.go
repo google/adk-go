@@ -24,19 +24,11 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
-type activeTask struct {
-	callID string
-	cancel context.CancelFunc
-}
-
 type liveSessionImpl struct {
-	inputCh     chan agent.LiveRequest
-	outputCh    chan eventOrError
-	done        chan struct{}
-	closeOnce   sync.Once
-	audioMgr    *AudioCacheManager
-	mu          sync.Mutex
-	activeTools map[string][]activeTask
+	inputCh   chan agent.LiveRequest
+	outputCh  chan *session.Event
+	done      chan struct{}
+	closeOnce sync.Once
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -60,61 +52,11 @@ func (s *liveSessionImpl) takeFinalError() error {
 	return err
 }
 
-func (s *liveSessionImpl) RegisterStreamingTool(toolName, callID string, cancel context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.activeTools == nil {
-		s.activeTools = make(map[string][]activeTask)
-	}
-	s.activeTools[toolName] = append(s.activeTools[toolName], activeTask{
-		callID: callID,
-		cancel: cancel,
-	})
-}
-
-func (s *liveSessionImpl) UnregisterStreamingTool(toolName, callID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists {
-		return
-	}
-	for i, task := range tasks {
-		if task.callID == callID {
-			s.activeTools[toolName] = append(tasks[:i], tasks[i+1:]...)
-			break
-		}
-	}
-	if len(s.activeTools[toolName]) == 0 {
-		delete(s.activeTools, toolName)
-	}
-}
-
-func (s *liveSessionImpl) CancelAllStreamingTools(toolName string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tasks, exists := s.activeTools[toolName]
-	if !exists || len(tasks) == 0 {
-		return false
-	}
-	for _, task := range tasks {
-		task.cancel()
-	}
-	delete(s.activeTools, toolName)
-	return true
-}
-
-type eventOrError struct {
-	event *session.Event
-	err   error
-}
-
 func newLiveSessionImpl() *liveSessionImpl {
 	return &liveSessionImpl{
 		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
+		outputCh: make(chan *session.Event),
 		done:     make(chan struct{}),
-		audioMgr: NewAudioCacheManager(),
 	}
 }
 
@@ -130,20 +72,16 @@ func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
 func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		for {
-			if err := s.takeFinalError(); err != nil {
-				// Deliver the buffered terminal error; no more events follow.
-				_ = yield(nil, err)
-				return
-			}
 			select {
-			case res := <-s.outputCh:
-				if !yield(res.event, res.err) {
+			case ev := <-s.outputCh:
+				if !yield(ev, nil) {
 					return
 				}
 			case <-s.done:
-				// done closing and finalErr being set are not ordered with
-				// the iterator's first check, so drain the terminal error
-				// here too instead of dropping it.
+				// Terminal errors are buffered in finalErr before RunLive's
+				// deferred Close closes done, so draining here guarantees
+				// socket teardown and pump joins finish before the error is
+				// yielded.
 				if err := s.takeFinalError(); err != nil {
 					_ = yield(nil, err)
 				}
@@ -160,20 +98,14 @@ func (s *liveSessionImpl) Close() error {
 	return nil
 }
 
-func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
+func (s *liveSessionImpl) pushEvent(ctx context.Context, ev *session.Event) bool {
 	select {
-	case s.outputCh <- eventOrError{event: ev}:
+	case s.outputCh <- ev:
 		return true
 	case <-s.done:
 		return false
-	}
-}
-
-func (s *liveSessionImpl) pushError(err error) bool {
-	select {
-	case s.outputCh <- eventOrError{err: err}:
-		return true
-	case <-s.done:
+	case <-ctx.Done():
+		s.setFinalError(ctx.Err())
 		return false
 	}
 }

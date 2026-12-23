@@ -17,6 +17,7 @@ package agenttool_test
 import (
 	"iter"
 	"log"
+	"maps"
 	"strings"
 	"testing"
 
@@ -207,6 +208,38 @@ func TestAgentTool_Run_Successful(t *testing.T) {
 		t.Fatalf("Run() failed unexpectedly: %v", err)
 	}
 	want := map[string]any{"is_valid": true, "message": "success"}
+	if diff := cmp.Diff(want, result); diff != "" {
+		t.Errorf("Run() result diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestAgentTool_Run_OutputSchemaAnyOf(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type: "OBJECT",
+		Properties: map[string]*genai.Schema{
+			"id":   {AnyOf: []*genai.Schema{{Type: "STRING"}, {Type: "INTEGER"}}},
+			"note": {AnyOf: []*genai.Schema{{Type: "STRING"}, {Type: "NULL"}}},
+		},
+		Required: []string{"id", "note"},
+	}
+	testLLM := &testutil.MockModel{
+		Responses: []*genai.Content{
+			genai.NewContentFromText("{\"id\": 7, \"note\": null}", genai.RoleModel),
+		},
+	}
+	agent := createAgentWithModel(t, nil, outputSchema, testLLM)
+	agentTool := agenttool.New(agent, nil)
+	toolCtx := createToolContext(t, agent)
+	toolImpl, ok := agentTool.(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+
+	result, err := toolImpl.Run(toolCtx, map[string]any{"request": "test"})
+	if err != nil {
+		t.Fatalf("Run() failed unexpectedly: %v", err)
+	}
+	want := map[string]any{"id": 7.0, "note": nil}
 	if diff := cmp.Diff(want, result); diff != "" {
 		t.Errorf("Run() result diff (-want +got):\n%s", diff)
 	}
@@ -1115,5 +1148,55 @@ func TestAgentTool_Run_SkipSummarizationNotSetOnInvalidArgs(t *testing.T) {
 				t.Error("SkipSummarization = true after invalid arguments, want false so the parent model can retry")
 			}
 		})
+	}
+}
+
+func TestAgentTool_Run_ForwardsTempState(t *testing.T) {
+	var gotState map[string]any
+	child, err := agent.New(agent.Config{
+		Name: "state_reader",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				gotState = maps.Collect(ctx.Session().State().All())
+				event := session.NewEvent(ctx, ctx.InvocationID())
+				event.Author = "state_reader"
+				event.Content = genai.NewContentFromText("done", genai.RoleModel)
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+
+	toolCtx := createToolContext(t, child)
+	for k, v := range map[string]any{
+		"app:theme":     "dark",
+		"user:locale":   "en",
+		"topic":         "go",
+		"temp:scratch":  "secret",
+		"_adk_internal": "skip",
+	} {
+		if err := toolCtx.State().Set(k, v); err != nil {
+			t.Fatalf("State().Set(%q) error = %v", k, err)
+		}
+	}
+
+	toolImpl, ok := agenttool.New(child, nil).(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+	if _, err := toolImpl.Run(toolCtx, map[string]any{"request": "check state"}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+
+	wantState := map[string]any{
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+		"temp:scratch": "secret",
+	}
+	if diff := cmp.Diff(wantState, gotState); diff != "" {
+		t.Errorf("sub-agent state mismatch (-want +got):\n%s", diff)
 	}
 }

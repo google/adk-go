@@ -24,6 +24,8 @@ import (
 	"strings"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 // DefaultResponseFormatName is the structured-output format name both
@@ -152,7 +154,7 @@ func EnforceStrictOpenAISchema(val any) {
 	}
 
 	t, hasType := schema["type"]
-	isObj := hasType && t == "object"
+	isObj := hasType && isObjectType(t)
 	propsMap, _ := schema["properties"].(map[string]any)
 
 	if isObj {
@@ -197,6 +199,19 @@ func EnforceStrictOpenAISchema(val any) {
 	}
 }
 
+func isObjectType(t any) bool {
+	if s, ok := t.(string); ok {
+		return s == "object"
+	}
+	if arr, ok := t.([]any); ok {
+		return slices.Contains(arr, any("object"))
+	}
+	if arr, ok := t.([]string); ok {
+		return slices.Contains(arr, "object")
+	}
+	return false
+}
+
 func cloneSchemaValue(val any) any {
 	switch v := val.(type) {
 	case map[string]any:
@@ -236,33 +251,6 @@ func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if err := json.Unmarshal(bytes, &result); err != nil {
 		return nil, fmt.Errorf("openai: unmarshal schema: %w", err)
 	}
-	lowercaseSchemaTypes(result)
+	schemautil.LowercaseTypes(result)
 	return result, nil
-}
-
-// lowercaseSchemaTypes rewrites genai's upper-case type names, at every depth
-// of a decoded schema, to the lower case JSON Schema uses.
-func lowercaseSchemaTypes(val any) {
-	switch v := val.(type) {
-	case map[string]any:
-		if t, ok := v["type"]; ok {
-			switch tVal := t.(type) {
-			case string:
-				v["type"] = strings.ToLower(tVal)
-			case []any:
-				for i, item := range tVal {
-					if str, ok := item.(string); ok {
-						tVal[i] = strings.ToLower(str)
-					}
-				}
-			}
-		}
-		for _, child := range v {
-			lowercaseSchemaTypes(child)
-		}
-	case []any:
-		for _, child := range v {
-			lowercaseSchemaTypes(child)
-		}
-	}
 }
