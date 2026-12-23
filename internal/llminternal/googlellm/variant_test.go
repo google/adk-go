@@ -101,7 +101,7 @@ func TestGeminiVersionChecks(t *testing.T) {
 		model           string
 		gemini2Plus     bool // IsGemini2OrAbove
 		gemini25Lower   bool // IsGemini25OrLower
-		gemini3xLive    bool // IsGemini3xLive
+		gemini3PlusLive bool // IsGemini3OrNewerLive
 		liveTranslate   bool // isGeminiLiveTranslate
 		gemini4PlusLive bool // IsGemini4OrNewerLive
 	}{
@@ -161,8 +161,8 @@ func TestGeminiVersionChecks(t *testing.T) {
 		if got := IsGemini25OrLower(tc.model); got != tc.gemini25Lower {
 			t.Errorf("IsGemini25OrLower(%q) = %v, want %v", tc.model, got, tc.gemini25Lower)
 		}
-		if got := IsGemini3xLive(tc.model); got != tc.gemini3xLive {
-			t.Errorf("IsGemini3xLive(%q) = %v, want %v", tc.model, got, tc.gemini3xLive)
+		if got := IsGemini3OrNewerLive(tc.model); got != tc.gemini3PlusLive {
+			t.Errorf("IsGemini3OrNewerLive(%q) = %v, want %v", tc.model, got, tc.gemini3PlusLive)
 		}
 		if got := isGeminiLiveTranslate(tc.model); got != tc.liveTranslate {
 			t.Errorf("isGeminiLiveTranslate(%q) = %v, want %v", tc.model, got, tc.liveTranslate)
@@ -173,7 +173,7 @@ func TestGeminiVersionChecks(t *testing.T) {
 	}
 }
 
-func TestIsGemini3xLive(t *testing.T) {
+func TestIsGemini3OrNewerLive(t *testing.T) {
 	testCases := []struct {
 		model string
 		want  bool
@@ -190,9 +190,9 @@ func TestIsGemini3xLive(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		got := IsGemini3xLive(tc.model)
+		got := IsGemini3OrNewerLive(tc.model)
 		if got != tc.want {
-			t.Errorf("IsGemini3xLive(%q) = %v, want %v", tc.model, got, tc.want)
+			t.Errorf("IsGemini3OrNewerLive(%q) = %v, want %v", tc.model, got, tc.want)
 		}
 	}
 }

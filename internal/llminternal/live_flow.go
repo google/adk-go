@@ -559,15 +559,16 @@ func buildLiveConnectConfig(modelName string, reqConfig *genai.GenerateContentCo
 		SafetySettings:           reqConfig.SafetySettings,
 	}
 	// Leave affective dialog and proactivity unset for the models
-	// IsGemini3xLive matches. Affective dialog is not supported on them,
+	// IsGemini3OrNewerLive matches. Affective dialog is not supported on them,
 	// and proactive audio is either always on (Gemini 3.8 Live, where
 	// sending proactive_audio: false is an error) or not supported
 	// (Gemini 3.1 Flash Live). Live Translate is excluded by
-	// IsGemini3xLive and still gets both. The exception is Gemini 4 and
-	// later, which, as in adk-python's flows/llm_flows/basic.py, keeps the
-	// proactivity settings other than proactive audio.
+	// IsGemini3OrNewerLive and still gets both. The exception is Gemini 4 and
+	// later, including current Live models whose names have no version number,
+	// which, as in adk-python's flows/llm_flows/basic.py, keep the proactivity
+	// settings other than proactive audio.
 	switch {
-	case !googlellm.IsGemini3xLive(modelName):
+	case !googlellm.IsGemini3OrNewerLive(modelName):
 		cfg.EnableAffectiveDialog = liveRunConfig.EnableAffectiveDialog
 		cfg.Proactivity = liveRunConfig.Proactivity
 	case googlellm.IsGemini4OrNewerLive(modelName) && liveRunConfig.Proactivity != nil:

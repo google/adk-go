@@ -176,9 +176,10 @@ func collectLiveSetupFields(v any, out map[string]any) {
 
 // TestRunLiveSendsLiveRunConfigFields checks that RealtimeInputConfig,
 // EnableAffectiveDialog and Proactivity from LiveRunConfig reach the setup
-// message, and that the last two are left out for the models IsGemini3xLive
-// matches, except that a Live model whose name has no version number keeps the
-// proactivity settings other than proactive audio.
+// message, and that the last two are left out for the models
+// IsGemini3OrNewerLive matches, except that Gemini 4 and later Live models, and
+// those whose names have no version number, keep the proactivity settings other
+// than proactive audio.
 func TestRunLiveSendsLiveRunConfigFields(t *testing.T) {
 	live := func() *agent.LiveRunConfig {
 		return &agent.LiveRunConfig{

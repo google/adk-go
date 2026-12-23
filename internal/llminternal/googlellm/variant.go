@@ -107,21 +107,21 @@ func IsGeminiAPIVariant(llm model.LLM) bool {
 	return GetGoogleLLMVariant(llm) == genai.BackendGeminiAPI
 }
 
-// IsGemini3xLive returns true for Gemini 3 and later Live models, including
-// current Live models whose names have no version number, other than Live
-// Translate. Follows adk-python's _is_gemini_3_or_newer_live.
-func IsGemini3xLive(model string) bool {
+// IsGemini3OrNewerLive returns true for Gemini 3 and later Live models,
+// including current Live models whose names have no version number, other than
+// Live Translate. Follows adk-python's _is_gemini_3_or_newer_live.
+func IsGemini3OrNewerLive(model string) bool {
 	name := extractModelName(model)
 	version, _ := extractGeminiVersion(model)
 	return (version >= 3 || isCurrentUnnumberedGemini(name)) &&
 		strings.Contains(name, "-live") && !isGeminiLiveTranslate(model)
 }
 
-// IsGemini4OrNewerLive returns true for the models IsGemini3xLive matches that
-// are Gemini 4 or later, or whose names have no version number.
+// IsGemini4OrNewerLive returns true for the models IsGemini3OrNewerLive matches
+// that are Gemini 4 or later, or whose names have no version number.
 func IsGemini4OrNewerLive(model string) bool {
 	version, numbered := extractGeminiVersion(model)
-	return (!numbered || version >= 4) && IsGemini3xLive(model)
+	return (!numbered || version >= 4) && IsGemini3OrNewerLive(model)
 }
 
 // isGeminiLiveTranslate reports whether model is a Gemini Live Translate model
