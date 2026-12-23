@@ -38,9 +38,9 @@ type executeSQLArgs struct {
 // WriteModeBlocked a dry run first finds the statement type, and anything but
 // a SELECT is refused. With WriteModeProtected the dry run and the query run
 // in the BigQuery session of the call's ADK session, and a statement that is
-// not a SELECT is refused unless it writes to that session's dataset. With
-// WriteModeAllowed the query runs without a dry run, unless a KMS key needs
-// the statement type.
+// not a SELECT is refused unless it writes to a temporary table or model of
+// that session. With WriteModeAllowed the query runs without a dry run, unless
+// a KMS key needs the statement type.
 func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, error) {
 	projectID := b.project(args.ProjectID)
 	project, err := pathSegment("project_id", projectID)
@@ -58,6 +58,8 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 		if err != nil {
 			return nil, err
 		}
+		session.mu.Lock()
+		defer session.mu.Unlock()
 	}
 	var job map[string]any
 	if b.writeMode != WriteModeAllowed || args.DryRun || b.kmsKeyName != "" {
@@ -67,7 +69,7 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 		}
 		if statementType(job) != "SELECT" {
 			switch {
-			case session != nil && (destinationDataset(job) != session.dataset || refusedInSession[statementType(job)]):
+			case session != nil && (!allowedInSession[statementType(job)] || !session.owns(destinationTable(job))):
 				return errorDetails("Protected write mode only supports SELECT statements, or write operations in the anonymous dataset of a BigQuery session."), nil
 			case b.writeMode == "" || b.writeMode == WriteModeBlocked:
 				return errorDetails("Read-only mode only supports SELECT statements."), nil
@@ -97,15 +99,22 @@ func (b *bigQuery) executeSQL(ctx agent.Context, args executeSQLArgs) (any, erro
 	return result, nil
 }
 
-// refusedInSession are the statement types protected write mode refuses even
-// when the dry run puts their destination in the session's dataset, as they
-// can reach outside it.
-var refusedInSession = map[string]bool{
-	"CALL":         true,
-	"EXPORT_DATA":  true,
-	"EXPORT_MODEL": true,
-	"LOAD_DATA":    true,
-	"SCRIPT":       true,
+// allowedInSession are the statement types, besides SELECT, that protected
+// write mode runs on the session's temporary tables and models. Others, such
+// as scripts and exports, can reach outside the session.
+var allowedInSession = map[string]bool{
+	"ALTER_MODEL":            true,
+	"ALTER_TABLE":            true,
+	"CREATE_MODEL":           true,
+	"CREATE_TABLE":           true,
+	"CREATE_TABLE_AS_SELECT": true,
+	"DELETE":                 true,
+	"DROP_MODEL":             true,
+	"DROP_TABLE":             true,
+	"INSERT":                 true,
+	"MERGE":                  true,
+	"TRUNCATE_TABLE":         true,
+	"UPDATE":                 true,
 }
 
 // jobLabels returns Config.JobLabels with the labels adk-python adds to

@@ -17,6 +17,7 @@ package bigquerytoolset
 import (
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -35,15 +36,30 @@ const (
 	sessionAgeLimit  = 7*24*time.Hour - time.Hour
 )
 
-// bqSession is a BigQuery session and the anonymous dataset that holds its
-// temporary tables and models.
+// sessionTable is the temporary table whose dry run creates a session. The
+// dry run names the table without creating it.
+const sessionTable = "adk_session"
+
+// bqSession is a BigQuery session.
 type bqSession struct {
-	id      string
-	dataset datasetRef
+	id string
+	// tempTables is where the session's temporary tables and models live. The
+	// dataset is shared by every session of the same credentials, and only the
+	// prefix BigQuery puts on the table id, kept in TableID, is the session's.
+	tempTables tableRef
+	// mu is held while a statement runs, because BigQuery rejects concurrent
+	// queries in a session and the tool calls of a turn run concurrently.
+	mu sync.Mutex
 }
 
-type datasetRef struct {
-	ProjectID, DatasetID string
+type tableRef struct {
+	ProjectID, DatasetID, TableID string
+}
+
+// owns reports whether t is a temporary table or model of s.
+func (s *bqSession) owns(t tableRef) bool {
+	return t.ProjectID == s.tempTables.ProjectID && t.DatasetID == s.tempTables.DatasetID &&
+		strings.HasPrefix(t.TableID, s.tempTables.TableID)
 }
 
 // queryOptions returns the request fields that run a query in s, or none
@@ -69,7 +85,7 @@ func sessionKeyOf(ctx agent.Context, projectID string) sessionKey {
 // sessionCache remembers BigQuery sessions here rather than in session state,
 // as adk-python does, because the caller can write state: a session taken
 // from there could be one created for someone else, and would decide which
-// dataset writes are allowed to.
+// tables writes are allowed to.
 type sessionCache struct {
 	mu       sync.Mutex
 	sessions map[sessionKey]*cachedSession
@@ -136,7 +152,7 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 	c.order = append(c.order, k)
 	if len(c.order) > maxRememberedSessions {
 		delete(c.sessions, c.order[0])
-		c.order = c.order[1:]
+		c.order = slices.Delete(c.order, 0, 1)
 	}
 	return s
 }
@@ -148,27 +164,30 @@ func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels 
 	if bs := b.sessions.get(key); bs != nil {
 		return bs, nil
 	}
-	job, err := b.dryRun(ctx, project, projectID, "SELECT 1", labels, map[string]any{"createSession": true})
+	job, err := b.dryRun(ctx, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", labels, map[string]any{"createSession": true})
 	if err != nil {
 		return nil, err
 	}
 	stats, _ := job["statistics"].(map[string]any)
 	info, _ := stats["sessionInfo"].(map[string]any)
 	id, _ := info["sessionId"].(string)
-	bs := &bqSession{id: id, dataset: destinationDataset(job)}
-	if bs.id == "" || bs.dataset.DatasetID == "" {
-		return nil, errors.New("BigQuery did not return the session it was asked to create, or its dataset")
+	temp := destinationTable(job)
+	prefix, ok := strings.CutSuffix(temp.TableID, sessionTable)
+	if id == "" || temp.ProjectID == "" || temp.DatasetID == "" || !ok || prefix == "" {
+		return nil, errors.New("BigQuery did not return the session it was asked to create, or where its temporary tables are")
 	}
-	return b.sessions.add(key, bs), nil
+	temp.TableID = prefix
+	return b.sessions.add(key, &bqSession{id: id, tempTables: temp}), nil
 }
 
-// destinationDataset returns the dataset of
-// configuration.query.destinationTable of a job resource.
-func destinationDataset(job map[string]any) datasetRef {
+// destinationTable returns configuration.query.destinationTable of a job
+// resource.
+func destinationTable(job map[string]any) tableRef {
 	conf, _ := job["configuration"].(map[string]any)
 	query, _ := conf["query"].(map[string]any)
 	table, _ := query["destinationTable"].(map[string]any)
 	project, _ := table["projectId"].(string)
 	dataset, _ := table["datasetId"].(string)
-	return datasetRef{ProjectID: project, DatasetID: dataset}
+	id, _ := table["tableId"].(string)
+	return tableRef{ProjectID: project, DatasetID: dataset, TableID: id}
 }

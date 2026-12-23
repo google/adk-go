@@ -930,22 +930,27 @@ const (
 	testSessionDataset = "_anon"
 )
 
+// createdSession is the dry run that creates the BigQuery session id, whose
+// temporary tables have ids starting with "_" + id + "_".
+func createdSession(id string) string {
+	return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"` + testSessionDataset + `","tableId":"_` + id + `_` + sessionTable + `"}}},"statistics":{"query":{"statementType":"CREATE_TABLE"},"sessionInfo":{"sessionId":"` + id + `"}}}`
+}
+
 // sessionDryRuns answers the dry run that creates a BigQuery session with
-// testSessionID and testSessionDataset, and every other dry run with
-// queryDryRun.
+// testSessionID, and every other dry run with queryDryRun.
 func sessionDryRuns(queryDryRun string) fakeResponse {
 	return fakeResponse{bodyFor: func(body string) string {
 		if strings.Contains(body, `"createSession":true`) {
-			return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"` + testSessionDataset + `","tableId":"anon1"}}},"statistics":{"query":{"statementType":"SELECT"},"sessionInfo":{"sessionId":"` + testSessionID + `"}}}`
+			return createdSession(testSessionID)
 		}
 		return queryDryRun
 	}}
 }
 
-// writeDryRun is the dry run of an INSERT into a table in project p and
-// dataset dataset.
+// writeDryRun is the dry run of an INSERT into a table in project and dataset
+// whose id has the prefix of testSessionID's temporary tables.
 func writeDryRun(project, dataset string) string {
-	return `{"configuration":{"query":{"destinationTable":{"projectId":"` + project + `","datasetId":"` + dataset + `","tableId":"t"}}},"statistics":{"query":{"statementType":"INSERT"}}}`
+	return `{"configuration":{"query":{"destinationTable":{"projectId":"` + project + `","datasetId":"` + dataset + `","tableId":"_` + testSessionID + `_t"}}},"statistics":{"query":{"statementType":"INSERT"}}}`
 }
 
 // TestExecuteSQL_WriteModeProtectedSelect checks that a SELECT creates a
@@ -972,7 +977,7 @@ func TestExecuteSQL_WriteModeProtectedSelect(t *testing.T) {
 	wantBodies := []any{
 		decodeJSON(t, `{
 			"jobReference": {"projectId": "p"},
-			"configuration": {"dryRun": true, "labels": `+labels+`, "query": {"query": "SELECT 1", "useLegacySql": false, "createSession": true}}
+			"configuration": {"dryRun": true, "labels": `+labels+`, "query": {"query": "CREATE TEMP TABLE adk_session (x INT64)", "useLegacySql": false, "createSession": true}}
 		}`),
 		decodeJSON(t, `{
 			"jobReference": {"projectId": "p"},
@@ -989,27 +994,36 @@ func TestExecuteSQL_WriteModeProtectedSelect(t *testing.T) {
 }
 
 // TestExecuteSQL_WriteModeProtectedWrites checks that a statement other than
-// a SELECT runs only when it writes to the session's dataset.
+// a SELECT runs only when its type is allowed and it writes to a temporary
+// table of the session, and that a refused one is refused in a dry run too.
 func TestExecuteSQL_WriteModeProtectedWrites(t *testing.T) {
 	const refused = "Protected write mode only supports SELECT statements, or write operations in the anonymous dataset of a BigQuery session."
-	tests := []struct {
+	inSession := writeDryRun("p", testSessionDataset)
+	type testCase struct {
 		name    string
 		dryRun  string
 		wantRun bool
-	}{
-		{name: "session dataset", dryRun: writeDryRun("p", testSessionDataset), wantRun: true},
+	}
+	tests := []testCase{
 		{name: "other dataset", dryRun: writeDryRun("p", "d")},
 		{name: "session dataset id in another project", dryRun: writeDryRun("other", testSessionDataset)},
+		{name: "temp table of another session", dryRun: strings.Replace(inSession, "_sess1_t", "_sess2_t", 1)},
+		{name: "table that is not temporary in the session dataset", dryRun: strings.Replace(inSession, "_sess1_t", "t", 1)},
 		{name: "script without destination", dryRun: `{"statistics":{"query":{"statementType":"SCRIPT"}}}`},
-		{name: "missing statement type", dryRun: `{}`},
-		{name: "drop temp table", dryRun: strings.Replace(writeDryRun("p", testSessionDataset), "INSERT", "DROP_TABLE", 1), wantRun: true},
+		{name: "empty dry run", dryRun: `{}`},
+		{name: "missing statement type", dryRun: strings.Replace(inSession, `"statementType":"INSERT"`, "", 1)},
 	}
-	for _, typ := range []string{"CALL", "EXPORT_DATA", "EXPORT_MODEL", "LOAD_DATA", "SCRIPT"} {
-		tests = append(tests, struct {
-			name    string
-			dryRun  string
-			wantRun bool
-		}{name: typ + " in session dataset", dryRun: strings.Replace(writeDryRun("p", testSessionDataset), "INSERT", typ, 1)})
+	for _, typ := range []string{
+		"ALTER_MODEL", "ALTER_TABLE", "CREATE_MODEL", "CREATE_TABLE", "CREATE_TABLE_AS_SELECT", "DELETE",
+		"DROP_MODEL", "DROP_TABLE", "INSERT", "MERGE", "TRUNCATE_TABLE", "UPDATE",
+	} {
+		tests = append(tests, testCase{name: typ, dryRun: strings.Replace(inSession, "INSERT", typ, 1), wantRun: true})
+	}
+	for _, typ := range []string{
+		"CALL", "CREATE_EXTERNAL_TABLE", "CREATE_MATERIALIZED_VIEW", "CREATE_SNAPSHOT_TABLE", "EXPORT_DATA",
+		"EXPORT_METADATA", "EXPORT_MODEL", "LOAD_DATA", "SCRIPT",
+	} {
+		tests = append(tests, testCase{name: typ, dryRun: strings.Replace(inSession, "INSERT", typ, 1)})
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1029,6 +1043,15 @@ func TestExecuteSQL_WriteModeProtectedWrites(t *testing.T) {
 			}
 			if diff := cmp.Diff(wantRequests, requestKeys(f)); diff != "" {
 				t.Errorf("requests mismatch (-want +got):\n%s", diff)
+			}
+			if tc.wantRun {
+				return
+			}
+			_, got = runSQL(t, Config{WriteMode: WriteModeProtected}, map[string]fakeResponse{
+				dryRunPath: sessionDryRuns(tc.dryRun),
+			}, map[string]any{"project_id": "p", "query": "q", "dry_run": true})
+			if diff := cmp.Diff(want, roundTrip(t, got)); diff != "" {
+				t.Errorf("Run() with dry_run mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1053,13 +1076,13 @@ func TestExecuteSQL_WriteModeProtectedDryRun(t *testing.T) {
 
 // TestExecuteSQL_WriteModeProtectedReusesSession checks that the calls of
 // one ADK session in one project share a BigQuery session, and that another
-// ADK session or project gets its own.
+// ADK session, user, app or project gets its own.
 func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
 	created := 0
 	dryRuns := fakeResponse{bodyFor: func(body string) string {
 		if strings.Contains(body, `"createSession":true`) {
 			created++
-			return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"a"}}},"statistics":{"sessionInfo":{"sessionId":"sess` + strconv.Itoa(created) + `"}}}`
+			return createdSession("sess" + strconv.Itoa(created))
 		}
 		return selectDryRun
 	}}
@@ -1070,7 +1093,7 @@ func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
 		"POST /bigquery/v2/projects/q/queries": {body: ddlResult},
 	})
 	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
-	first := newToolContext(t, t.Context(), nil)
+	first := newSessionToolContext(t, "app", "user", "s1")
 	calls := []struct {
 		ctx       agent.Context
 		project   string
@@ -1078,8 +1101,10 @@ func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
 	}{
 		{ctx: first, project: "p", wantInSes: "sess1"},
 		{ctx: first, project: "p", wantInSes: "sess1"},
-		{ctx: newToolContext(t, t.Context(), nil), project: "p", wantInSes: "sess2"},
+		{ctx: newSessionToolContext(t, "app", "user", "s2"), project: "p", wantInSes: "sess2"},
 		{ctx: first, project: "q", wantInSes: "sess3"},
+		{ctx: newSessionToolContext(t, "app", "other", "s1"), project: "p", wantInSes: "sess4"},
+		{ctx: newSessionToolContext(t, "other", "user", "s1"), project: "p", wantInSes: "sess5"},
 		{ctx: first, project: "p", wantInSes: "sess1"},
 	}
 	for i, c := range calls {
@@ -1094,24 +1119,32 @@ func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
 			t.Errorf("call %d: query connectionProperties mismatch (-want +got):\n%s", i, diff)
 		}
 	}
-	if created != 3 {
-		t.Errorf("created %d BigQuery sessions, want 3", created)
+	if created != 5 {
+		t.Errorf("created %d BigQuery sessions, want 5", created)
 	}
 }
 
 // TestExecuteSQL_WriteModeProtectedConcurrentCalls checks that concurrent
-// first calls of one ADK session all run in the same BigQuery session.
+// first calls of one ADK session all run in the same BigQuery session, one at
+// a time, since BigQuery rejects concurrent queries in a session.
 func TestExecuteSQL_WriteModeProtectedConcurrentCalls(t *testing.T) {
-	var created atomic.Int32
+	var created, running atomic.Int32
 	f := newFakeBigQuery(t, map[string]fakeResponse{
 		dryRunPath: {bodyFor: func(body string) string {
 			if strings.Contains(body, `"createSession":true`) {
-				n := strconv.Itoa(int(created.Add(1)))
-				return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"a"}}},"statistics":{"sessionInfo":{"sessionId":"sess` + n + `"}}}`
+				return createdSession("sess" + strconv.Itoa(int(created.Add(1))))
 			}
 			return selectDryRun
 		}},
-		queryPath: {body: ddlResult},
+		queryPath: {bodyFor: func(string) string {
+			if n := running.Add(1); n != 1 {
+				t.Errorf("%d queries run in the session at once, want 1", n)
+			}
+			// Long enough for the other calls to overlap if nothing stops them.
+			time.Sleep(10 * time.Millisecond)
+			running.Add(-1)
+			return ddlResult
+		}},
 	})
 	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
 	ctx := newToolContext(t, t.Context(), nil)
@@ -1125,14 +1158,19 @@ func TestExecuteSQL_WriteModeProtectedConcurrentCalls(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	inSession := 0
 	sessions := map[any]bool{}
 	for _, b := range f.requestBodies() {
 		if props, ok := b.(map[string]any)["connectionProperties"]; ok {
+			inSession++
 			sessions[props.([]any)[0].(map[string]any)["value"]] = true
 		}
 	}
 	if len(sessions) != 1 {
 		t.Errorf("queries ran in BigQuery sessions %v, want one", sessions)
+	}
+	if inSession != calls {
+		t.Errorf("%d queries ran in a session, want %d", inSession, calls)
 	}
 }
 
@@ -1146,8 +1184,11 @@ func TestExecuteSQL_WriteModeProtectedSessionErrors(t *testing.T) {
 		wantErr string
 	}{
 		{name: "api error", resp: fakeResponse{status: http.StatusForbidden, body: `{"error":{"code":403,"message":"Access Denied"}}`}, wantErr: "Access Denied"},
-		{name: "no session id", resp: fakeResponse{body: `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon"}}}}`}, wantErr: "did not return the session"},
-		{name: "no dataset", resp: fakeResponse{body: `{"statistics":{"sessionInfo":{"sessionId":"sess1"}}}`}, wantErr: "did not return the session"},
+		{name: "no session id", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"sessionId":"sess1"`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no project", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"projectId":"p",`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no dataset", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"datasetId":"_anon",`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no table prefix", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), "_sess1_", "", 1)}, wantErr: "did not return the session"},
+		{name: "another table", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), sessionTable, "anon1", 1)}, wantErr: "did not return the session"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1347,7 +1388,7 @@ func TestExecuteSQL_WriteModeProtectedFailedQueryIdle(t *testing.T) {
 			dryRuns := fakeResponse{bodyFor: func(body string) string {
 				if strings.Contains(body, `"createSession":true`) {
 					created++
-					return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"_anon","tableId":"a"}}},"statistics":{"sessionInfo":{"sessionId":"sess` + strconv.Itoa(created) + `"}}}`
+					return createdSession("sess" + strconv.Itoa(created))
 				}
 				return selectDryRun
 			}}

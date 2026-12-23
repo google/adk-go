@@ -149,10 +149,19 @@ const (
 	// WriteModeProtected runs SELECT statements, and statements that write
 	// only to the temporary tables and models of a BigQuery session, such as
 	// CREATE TEMP TABLE. Each ADK session gets its own BigQuery session in
-	// each project, which the toolset remembers for the 1024 ADK sessions it
-	// served last, until BigQuery would end it for being idle or old. A dry
-	// run in the BigQuery session finds where a statement writes, and one that
-	// writes anywhere else, a script, a CALL, or an export or load is refused.
+	// each project. The toolset remembers the 1024 BigQuery sessions used
+	// last, until BigQuery would end them for being idle or old, and only in
+	// its own process: another replica starts a new BigQuery session, without
+	// the temporary tables. Calls in one BigQuery session run one at a time. A
+	// dry run in it finds where a statement writes, and one that writes
+	// anywhere else, or is of another kind, such as a script, a CALL, or an
+	// export or load, is refused.
+	//
+	// This is a guardrail in the client, not a substitute for least-privilege
+	// IAM: BigQuery keeps the temporary tables of all sessions with the same
+	// credentials in one hidden dataset, and a SELECT can read anything the
+	// credentials can.
+	//
 	// A BigQuery session reads data in one location only: Location, or
 	// BigQuery's default location when Location is unset, so set Location
 	// when the data is elsewhere.

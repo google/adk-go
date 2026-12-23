@@ -182,6 +182,18 @@ func newToolContext(t *testing.T, ctx context.Context, state map[string]any) age
 	return agent.NewToolContext(invCtx, "call-1", &session.EventActions{}, nil)
 }
 
+// newSessionToolContext returns a tool context in the ADK session sessionID of
+// app and user.
+func newSessionToolContext(t *testing.T, app, user, sessionID string) agent.Context {
+	t.Helper()
+	created, err := session.InMemoryService().Create(t.Context(), &session.CreateRequest{AppName: app, UserID: user, SessionID: sessionID})
+	if err != nil {
+		t.Fatalf("session Create() error = %v", err)
+	}
+	invCtx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Session: created.Session})
+	return agent.NewToolContext(invCtx, "call-1", &session.EventActions{}, nil)
+}
+
 func run(t *testing.T, tl runnable, args map[string]any) map[string]any {
 	t.Helper()
 	got, err := tl.Run(newToolContext(t, t.Context(), nil), args)
