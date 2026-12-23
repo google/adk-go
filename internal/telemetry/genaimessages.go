@@ -19,6 +19,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -269,8 +270,11 @@ func requestContent(req *model.LLMRequest) []contentAttr {
 
 // responseContent is the output of a call, which callers gate on content
 // capture. The legacy schema records the final response and skips partial
-// ones. Otherwise every response is one message, as adk-python and
-// opentelemetry-instrumentation-google-genai report a stream.
+// ones. Otherwise streamed chunks are aggregated into one assistant message
+// per candidate, joining adjacent text or reasoning parts and reporting one
+// finish reason for the call. This deliberately diverges from adk-python's
+// per-chunk output list so streamed turns conform to the OpenTelemetry GenAI
+// semantic conventions (see #2785).
 func responseContent(r generateContentResult) []contentAttr {
 	if useLegacySchema() {
 		if r.Response == nil || r.Response.Partial {
@@ -278,14 +282,92 @@ func responseContent(r generateContentResult) []contentAttr {
 		}
 		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(r.Response, schemaFinishReason(r.Response, r.finishErr()))}}}
 	}
-	var msgs messageList
-	for _, resp := range r.responses() {
-		msgs = append(msgs, outputMessage(resp, reportedFinishReason(resp, nil)))
-	}
-	if len(msgs) == 0 {
+	responses := r.responses()
+	if len(responses) == 0 {
 		return nil
 	}
-	return []contentAttr{{genAIOutputMessages, msgs}}
+	if len(responses) == 1 {
+		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(responses[0], reportedFinishReason(responses[0], r.finishErr()))}}}
+	}
+	if settled := settledStreamResponse(responses); settled != nil {
+		return []contentAttr{{genAIOutputMessages, messageList{outputMessage(settled, reportedFinishReason(settled, r.finishErr()))}}}
+	}
+	parts, hasToolCall := aggregateResponseParts(responses)
+	finishReason := streamFinishReason(responses, r.finishErr(), hasToolCall)
+	msg := chatMessage{Role: roleAssistant, Parts: parts, FinishReason: &finishReason}
+	return []contentAttr{{genAIOutputMessages, messageList{msg}}}
+}
+
+// aggregateResponseParts converts responses in order, coalescing adjacent text
+// or reasoning parts across streamed chunks.
+func aggregateResponseParts(responses []*model.LLMResponse) (partList, bool) {
+	parts := partList{}
+	hasToolCall := false
+	for _, resp := range responses {
+		if resp.Content == nil {
+			continue
+		}
+		for _, p := range semconvParts(resp.Content.Parts) {
+			if _, ok := p.(toolCallPart); ok {
+				hasToolCall = true
+			}
+			if tp, ok := p.(textPart); ok && len(parts) > 0 {
+				if prev, ok := parts[len(parts)-1].(textPart); ok && prev.Type == tp.Type {
+					prev.Content += tp.Content
+					parts[len(parts)-1] = prev
+					continue
+				}
+			}
+			parts = append(parts, p)
+		}
+	}
+	return parts, hasToolCall
+}
+
+// settledStreamResponse returns the final response when a provider (such as
+// openaimodel or anthropicmodel) streams partial deltas without a finish reason
+// and then yields one non-partial response that already contains the full turn.
+func settledStreamResponse(responses []*model.LLMResponse) *model.LLMResponse {
+	last := responses[len(responses)-1]
+	if last.Partial || last.Content == nil {
+		return nil
+	}
+	earlier := responses[:len(responses)-1]
+	hasEarlierPartial := false
+	for _, resp := range earlier {
+		if resp.Partial {
+			hasEarlierPartial = true
+			break
+		}
+	}
+	if !hasEarlierPartial {
+		return nil
+	}
+	partialParts, _ := aggregateResponseParts(earlier)
+	settledParts := semconvParts(last.Content.Parts)
+	if len(partialParts) == 0 || len(settledParts) < len(partialParts) ||
+		!slicesDeepEqual(settledParts[:len(partialParts)], partialParts, partEqual) {
+		return nil
+	}
+	return last
+}
+
+// streamFinishReason resolves one finish_reason across a streamed call's chunks.
+func streamFinishReason(responses []*model.LLMResponse, err error, hasToolCall bool) string {
+	if err != nil {
+		return finishError
+	}
+	var finishReason string
+	for _, resp := range slices.Backward(responses) {
+		if fr := reportedFinishReason(resp, nil); fr != "" {
+			finishReason = fr
+			break
+		}
+	}
+	if finishReason == finishStop && hasToolCall {
+		return finishToolCall
+	}
+	return finishReason
 }
 
 // outputMessage is resp as an output message. A candidate suppressed by a
