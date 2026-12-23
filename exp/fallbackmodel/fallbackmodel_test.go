@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -1116,4 +1117,157 @@ func TestConcurrentCalls(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// filteringLLM keeps only the run labels and HTTP headers it is told to keep,
+// as a connector that implements the run filters does.
+type filteringLLM struct {
+	*fakeLLM
+	keepLabel  string
+	keepHeader string
+}
+
+func (f *filteringLLM) RunLabels(labels map[string]string) map[string]string {
+	v, ok := labels[f.keepLabel]
+	if !ok {
+		return nil
+	}
+	return map[string]string{f.keepLabel: v}
+}
+
+func (f *filteringLLM) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	v := opts.Headers.Get(f.keepHeader)
+	if v == "" {
+		return nil
+	}
+	h := http.Header{}
+	h.Set(f.keepHeader, v)
+	return &genai.HTTPOptions{Headers: h}
+}
+
+func TestEachModelGetsItsOwnRunOptions(t *testing.T) {
+	allLabels := map[string]string{"a": "1", "b": "2", model.AgentNameLabel: "agent"}
+	allHeaders := http.Header{"X-A": {"1"}, "X-B": {"2"}}
+
+	keepA := func(f *fakeLLM) *filteringLLM {
+		return &filteringLLM{fakeLLM: f, keepLabel: "a", keepHeader: "X-A"}
+	}
+	keepNothing := func(f *fakeLLM) *filteringLLM {
+		return &filteringLLM{fakeLLM: f, keepLabel: "c", keepHeader: "X-C"}
+	}
+	type seen struct {
+		labels  map[string]string
+		headers http.Header
+	}
+	all := &seen{labels: allLabels, headers: allHeaders}
+
+	tests := []struct {
+		name        string
+		primary     model.LLM
+		backup      model.LLM
+		wantPrimary *seen
+		// wantBackup is nil when the backup is not called.
+		wantBackup *seen
+	}{
+		{
+			name:        "a healthy primary keeps everything a backup refuses",
+			primary:     healthy("primary"),
+			backup:      keepA(healthy("backup")),
+			wantPrimary: all,
+		},
+		{
+			name:        "a backup gets only what it keeps",
+			primary:     failing("primary", http.StatusServiceUnavailable),
+			backup:      keepA(healthy("backup")),
+			wantPrimary: all,
+			wantBackup: &seen{
+				labels:  map[string]string{"a": "1", model.AgentNameLabel: "agent"},
+				headers: http.Header{"X-A": {"1"}},
+			},
+		},
+		{
+			name:        "a primary that filters does not narrow the backup",
+			primary:     keepA(failing("primary", http.StatusServiceUnavailable)),
+			backup:      healthy("backup"),
+			wantPrimary: &seen{labels: map[string]string{"a": "1", model.AgentNameLabel: "agent"}, headers: http.Header{"X-A": {"1"}}},
+			wantBackup:  all,
+		},
+		{
+			name:        "a backup that keeps nothing still gets the agent name",
+			primary:     failing("primary", http.StatusServiceUnavailable),
+			backup:      keepNothing(healthy("backup")),
+			wantPrimary: all,
+			wantBackup:  &seen{labels: map[string]string{model.AgentNameLabel: "agent"}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := request()
+			req.Config.Labels = maps.Clone(allLabels)
+			req.Config.HTTPOptions = &genai.HTTPOptions{Headers: allHeaders.Clone()}
+			callerCfg := req.Config
+			m := newModel(t, Config{Models: []model.LLM{tt.primary, tt.backup}})
+
+			if _, err := collect(t, m, req, false); err != nil {
+				t.Fatalf("GenerateContent() error = %v", err)
+			}
+			if diff := cmp.Diff(allLabels, callerCfg.Labels); diff != "" {
+				t.Errorf("caller's labels changed (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(allHeaders, callerCfg.HTTPOptions.Headers); diff != "" {
+				t.Errorf("caller's headers changed (-want +got):\n%s", diff)
+			}
+
+			check := func(who string, llm model.LLM, want *seen) {
+				t.Helper()
+				f := fakeOf(llm)
+				if want == nil {
+					if n := f.callCount(); n != 0 {
+						t.Errorf("%s called %d times, want 0", who, n)
+					}
+					return
+				}
+				if n := f.callCount(); n != 1 {
+					t.Fatalf("%s called %d times, want 1", who, n)
+				}
+				cfg := f.calls[0].config
+				if diff := cmp.Diff(want.labels, cfg.Labels); diff != "" {
+					t.Errorf("%s labels mismatch (-want +got):\n%s", who, diff)
+				}
+				var got http.Header
+				if cfg.HTTPOptions != nil {
+					got = cfg.HTTPOptions.Headers
+				}
+				if diff := cmp.Diff(want.headers, got); diff != "" {
+					t.Errorf("%s headers mismatch (-want +got):\n%s", who, diff)
+				}
+			}
+			check("primary", tt.primary, tt.wantPrimary)
+			check("backup", tt.backup, tt.wantBackup)
+		})
+	}
+}
+
+func fakeOf(llm model.LLM) *fakeLLM {
+	if f, ok := llm.(*filteringLLM); ok {
+		return f.fakeLLM
+	}
+	return llm.(*fakeLLM)
+}
+
+func TestNilConfigReachesAFilteringModel(t *testing.T) {
+	backup := &filteringLLM{fakeLLM: healthy("backup"), keepLabel: "a", keepHeader: "X-A"}
+	m := newModel(t, Config{Models: []model.LLM{failing("primary", http.StatusServiceUnavailable), backup}})
+	req := request()
+	req.Config = nil
+
+	if _, err := collect(t, m, req, false); err != nil {
+		t.Fatalf("GenerateContent() error = %v", err)
+	}
+	if n := backup.callCount(); n != 1 {
+		t.Fatalf("backup called %d times, want 1", n)
+	}
+	if cfg := backup.calls[0].config; cfg != nil {
+		t.Errorf("backup config = %+v, want nil", cfg)
+	}
 }

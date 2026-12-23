@@ -354,6 +354,11 @@ type Config struct {
 	// set_model_response tool so the model can still invoke other tools
 	// (function tools, RAG, agent transfer, etc.) while producing structured
 	// output. See internal/llminternal/outputschema_processor.go for details.
+	//
+	// Live runs (RunLive) ignore OutputSchema: no response schema,
+	// set_model_response tool, or structured-output instruction is added to
+	// the live setup request. To capture structured data during a live
+	// session, give the agent an explicit tool.
 	OutputSchema *genai.Schema
 
 	// Callbacks are executed in the order they are provided.
@@ -449,10 +454,16 @@ type BeforeModelCallback func(ctx agent.Context, llmRequest *model.LLMRequest) (
 // AfterModelCallback that is called after receiving a response from the model.
 //
 // If it returns non-nil LLMResponse or error, the actual model response/error
-// is replaced with the returned response/error. A replacement keeps the
-// Partial, TurnComplete and UsageMetadata of the response it replaces unless
-// it sets them itself; since Partial and TurnComplete are bools, setting them
-// to false has no effect.
+// is replaced with the returned response/error. Of the model response's
+// fields, only CacheMetadata is carried over when the replacement leaves it
+// unset. Copy Partial, TurnComplete, and UsageMetadata from llmResponse unless
+// you mean to change them. In SSE mode, a replacement for a streamed chunk
+// that leaves Partial false becomes a complete event that the runner saves, and
+// any function call in it runs immediately. A tool response without an agent
+// transfer then ends the model call; otherwise later chunks can repeat the
+// call. Context caching needs UsageMetadata to create a cache. adk-python fills
+// these fields in when a replacement leaves them unset; Go cannot tell an unset
+// bool from false, so the callback sets them.
 type AfterModelCallback func(ctx agent.Context, llmResponse *model.LLMResponse, llmResponseError error) (*model.LLMResponse, error)
 
 // OnModelErrorCallback that is called when receiving an error response from the llm model.
@@ -594,7 +605,11 @@ func (a *llmAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter
 	wrappedIter := func(yield func(*session.Event, error) bool) {
 		for ev, err := range innerIter {
 			if err == nil {
-				a.maybeSaveOutputToState(ev)
+				// The Live API does not use OutputSchema. Keep ignoring empty
+				// final chunks for agents configured with a schema.
+				if text, ok := a.finalOutputText(ev); ok && (a.OutputSchema == nil || strings.TrimSpace(text) != "") {
+					a.setOutputKey(ev, text)
+				}
 			}
 			if !yield(ev, err) {
 				return
@@ -609,19 +624,43 @@ func (a *llmAgent) maybeSaveOutput(ctx agent.InvocationContext, event *session.E
 	if a.SavedOutputArtifact(event) {
 		return nil
 	}
-	a.maybeSaveOutputToState(event)
+	if err := a.maybeSaveOutputToState(event); err != nil {
+		return err
+	}
 	return a.maybeSaveOutputToArtifact(ctx, event)
 }
 
-// maybeSaveOutputToState saves the model output to state if needed. skip if the event
-// was authored by some other agent (e.g. current agent transferred to another agent)
-func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
-	if event == nil {
-		return
+// maybeSaveOutputToState saves the final reply from an ordinary Run.
+func (a *llmAgent) maybeSaveOutputToState(event *session.Event) error {
+	text, ok := a.finalOutputText(event)
+	if !ok {
+		return nil
 	}
-	if event.Author != a.Name() {
-		// TODO: log "Skipping output save for agent %s: event authored by %s"
-		return
+	var value any = text
+	if a.OutputSchema != nil {
+		// A long-running call or a tool response with SkipSummarization can
+		// be marked final, but its text is not the structured reply.
+		if len(utils.FunctionCalls(event.Content)) > 0 || len(utils.FunctionResponses(event.Content)) > 0 {
+			return nil
+		}
+		// A stream may end with a whitespace-only chunk.
+		if strings.TrimSpace(text) == "" {
+			return nil
+		}
+		parsed, err := utils.ValidateOutputValue(text, a.OutputSchema)
+		if err != nil {
+			return fmt.Errorf("LlmAgent %q output validation failed", a.Name())
+		}
+		value = parsed
+	}
+	a.setOutputKey(event, value)
+	return nil
+}
+
+// finalOutputText returns the agent's own final text eligible for OutputKey.
+func (a *llmAgent) finalOutputText(event *session.Event) (string, bool) {
+	if a.OutputKey == "" || event == nil || event.Author != a.Name() {
+		return "", false
 	}
 	// A task agent delivers its result through finish_task, which runTask writes
 	// to OutputKey. Its text turns (a clarification question, a greeting) are
@@ -630,39 +669,23 @@ func (a *llmAgent) maybeSaveOutputToState(event *session.Event) {
 	// When it is run through Run (as SequentialAgent, LoopAgent and
 	// ParallelAgent do) or RunLive, nothing writes the finish_task output, so
 	// OutputKey stays unset. Matches adk-python's __maybe_save_output_to_state.
-	if llminternal.Reveal(a).Mode == llminternal.ModeTask {
-		return
+	if llminternal.Reveal(a).Mode == llminternal.ModeTask || !event.IsFinalResponse() || event.Content == nil {
+		return "", false
 	}
-	if a.OutputKey != "" && event.IsFinalResponse() && event.Content != nil && len(event.Content.Parts) > 0 {
-		var sb strings.Builder
-		hasTextPart := false
-		for _, part := range event.Content.Parts {
-			if part != nil && part.Text != "" && !part.Thought {
-				hasTextPart = true
-				sb.WriteString(part.Text)
-			}
+	var sb strings.Builder
+	for _, part := range event.Content.Parts {
+		if part != nil && !part.Thought {
+			sb.WriteString(part.Text)
 		}
-		if !hasTextPart {
-			return
-		}
-		result := sb.String()
-
-		// TODO: add output schema validation and unmarshalling
-		if a.OutputSchema != nil {
-			// If the result from the final chunk is just whitespace or empty,
-			// it means this is an empty final chunk of a stream.
-			// Do not attempt to parse it as JSON.
-			if strings.TrimSpace(result) == "" {
-				return
-			}
-		}
-
-		if event.Actions.StateDelta == nil {
-			event.Actions.StateDelta = make(map[string]any)
-		}
-
-		event.Actions.StateDelta[a.OutputKey] = result
 	}
+	return sb.String(), sb.Len() != 0
+}
+
+func (a *llmAgent) setOutputKey(event *session.Event, value any) {
+	if event.Actions.StateDelta == nil {
+		event.Actions.StateDelta = make(map[string]any)
+	}
+	event.Actions.StateDelta[a.OutputKey] = value
 }
 
 func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event *session.Event) error {

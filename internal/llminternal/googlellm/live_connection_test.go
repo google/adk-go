@@ -101,6 +101,16 @@ func TestLiveConnectionRoutesInputByModel(t *testing.T) {
 		{"3.1 text", gemini, "gemini-3.1-flash-live-preview", text, `{"realtimeInput":{"text":"hi"}}`},
 		{"3.1 audio on Vertex AI", vertex, "gemini-3.1-flash-live-preview", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
 		{"3.1 text on Vertex AI", vertex, "gemini-3.1-flash-live-preview", text, `{"realtimeInput":{"text":"hi"}}`},
+		{"unnumbered audio", gemini, "gemini-flash-live-latest", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"unnumbered image", gemini, "gemini-flash-live-latest", image, `{"realtimeInput":{"video":{"data":"Ag==","mimeType":"image/jpeg"}}}`},
+		{"unnumbered text", gemini, "gemini-flash-live-latest", text, `{"realtimeInput":{"text":"hi"}}`},
+		{"unnumbered live translate audio", gemini, "gemini-live-translate-latest", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"unnumbered live translate text", gemini, "gemini-live-translate-latest", text, `{"clientContent":{"turns":[{"parts":[{"text":"hi"}],"role":"user"}],"turnComplete":true}}`},
+		{"4 audio", gemini, "gemini-4-live", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"4 image", gemini, "gemini-4-live", image, `{"realtimeInput":{"video":{"data":"Ag==","mimeType":"image/jpeg"}}}`},
+		{"4 text", gemini, "gemini-4-live", text, `{"realtimeInput":{"text":"hi"}}`},
+		{"4 live translate audio", gemini, "gemini-4-live-translate-preview", audio, `{"realtimeInput":{"audio":{"data":"AQ==","mimeType":"audio/pcm;rate=16000"}}}`},
+		{"4 live translate text", gemini, "gemini-4-live-translate-preview", text, `{"clientContent":{"turns":[{"parts":[{"text":"hi"}],"role":"user"}],"turnComplete":true}}`},
 	}
 
 	for _, tc := range testCases {
@@ -357,6 +367,10 @@ func TestLiveConnectionSendHistoryFiltersInternalParts(t *testing.T) {
 						{ThoughtSignature: []byte("sig-speech"), SpeechMetadata: &genai.SpeechMetadata{Speaker: "a"}},
 						{ThoughtSignature: []byte("sig-video"), VideoMetadata: &genai.VideoMetadata{FPS: new(1.0)}},
 						{ThoughtSignature: []byte("sig-media"), MediaResolution: &genai.PartMediaResolution{}, MediaProcessing: genai.MediaProcessingStatic},
+						{ThoughtSignature: []byte("sig-document"), DocumentMetadata: &genai.DocumentMetadata{StartPage: genai.Ptr[int32](1)}},
+						{ThoughtSignature: []byte("sig-spreadsheet"), SpreadsheetMetadata: &genai.SpreadsheetMetadata{VisibleCells: "A1:B2"}},
+						{ThoughtSignature: []byte("sig-audio"), AudioMetadata: &genai.AudioMetadata{EndOffset: time.Second}},
+						{ThoughtSignature: []byte("sig-image"), ImageMetadata: &genai.ImageMetadata{ReferenceType: genai.ImageReferenceTypeMask}},
 					},
 				},
 			},

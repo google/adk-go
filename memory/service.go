@@ -37,6 +37,27 @@ type Service interface {
 	// SearchMemory returns memory entries relevant to the given query.
 	// Empty slice is returned if there are no matches.
 	SearchMemory(ctx context.Context, req *SearchRequest) (*SearchResponse, error)
+	// AddEventsToMemory appends an incremental batch of events to the scope
+	// named by req, without re-ingesting a full session.
+	//
+	// req must not be nil. Events already stored for the scope are kept: the
+	// batch never replaces them. Implementations document how they treat
+	// events that repeat an ID already stored. A service that cannot add
+	// events returns [ErrAddEventsUnsupported].
+	AddEventsToMemory(ctx context.Context, req *AddEventsRequest) error
+	// AddMemory adds the entries of req.Memories to the scope of req.AppName
+	// and req.UserID as they are, without deriving them from events.
+	//
+	// req must not be nil. A service that cannot store entries directly
+	// returns [ErrAddMemoryUnsupported].
+	AddMemory(ctx context.Context, req *AddMemoryRequest) error
+	// DeleteMemory removes the entry req.MemoryID from the scope of
+	// req.AppName and req.UserID.
+	//
+	// req must not be nil. Deleting an ID that is not stored in the scope, or
+	// an empty ID, is not an error and changes nothing. A service that cannot
+	// delete entries returns [ErrDeleteUnsupported].
+	DeleteMemory(ctx context.Context, req *DeleteRequest) error
 }
 
 // SearchRequest represents a request for memory search.
@@ -66,14 +87,24 @@ type Entry struct {
 	CustomMetadata map[string]any
 }
 
-// ErrAddEventsUnsupported is returned by [AddEventsToMemory] when a [Service]
-// does not implement [EventAdder]. It wraps [errors.ErrUnsupported]. A caller
-// that receives it can ingest the full session with
+// ErrAddEventsUnsupported is returned by [Service.AddEventsToMemory] when the
+// service does not support adding events. It wraps [errors.ErrUnsupported]. A
+// caller that receives it can ingest the full session with
 // [Service.AddSessionToMemory] instead, as its message says.
-//
-// EXPERIMENTAL: ErrAddEventsUnsupported is experimental; its API and behavior may change or be removed in a later version.
 var ErrAddEventsUnsupported error = &unsupportedError{
 	msg: "memory: service does not support adding event deltas; call Service.AddSessionToMemory to ingest the full session",
+}
+
+// ErrAddMemoryUnsupported is returned by [Service.AddMemory] when the service
+// does not support adding entries directly. It wraps [errors.ErrUnsupported].
+var ErrAddMemoryUnsupported error = &unsupportedError{
+	msg: "memory: service does not support adding memories directly",
+}
+
+// ErrDeleteUnsupported is returned by [Service.DeleteMemory] when the service
+// does not support deleting entries. It wraps [errors.ErrUnsupported].
+var ErrDeleteUnsupported error = &unsupportedError{
+	msg: "memory: service does not support deleting memories",
 }
 
 // unsupportedError is an error that wraps [errors.ErrUnsupported] with a
@@ -86,33 +117,7 @@ func (e *unsupportedError) Error() string { return e.msg }
 
 func (e *unsupportedError) Unwrap() error { return errors.ErrUnsupported }
 
-// EventAdder is an optional interface implemented by a [Service] that can
-// ingest an incremental delta of events without re-ingesting a full session.
-//
-// The in-memory service returned by [InMemoryService] implements EventAdder.
-// Callers holding an arbitrary [Service] can either call the package-level
-// [AddEventsToMemory] helper or test for support with a type assertion.
-//
-// A type that wraps a Service by embedding the Service interface does not
-// implement EventAdder, even when the wrapped value does, because embedding
-// promotes only the methods of Service. Such a wrapper declares
-// AddEventsToMemory itself to forward the call.
-//
-// EXPERIMENTAL: EventAdder is experimental; its API and behavior may change or be removed in a later version.
-type EventAdder interface {
-	// AddEventsToMemory appends an incremental batch of events to the memory
-	// service for the scope named by req.
-	//
-	// req must not be nil. Events already stored for the scope are kept: the
-	// batch never replaces them. Implementations document how they treat
-	// events that repeat an ID already stored.
-	AddEventsToMemory(ctx context.Context, req *AddEventsRequest) error
-}
-
-// AddEventsRequest is the parameter for [EventAdder.AddEventsToMemory] and
-// [AddEventsToMemory].
-//
-// EXPERIMENTAL: AddEventsRequest is experimental; its API and behavior may change or be removed in a later version.
+// AddEventsRequest is the parameter for [Service.AddEventsToMemory].
 type AddEventsRequest struct {
 	// AppName is the application name for memory scope.
 	AppName string
@@ -132,24 +137,26 @@ type AddEventsRequest struct {
 	CustomMetadata map[string]any
 }
 
-// AddEventsToMemory adds req.Events to svc if svc implements [EventAdder], or
-// returns [ErrAddEventsUnsupported] if svc does not implement [EventAdder].
-//
-// svc and req must not be nil; AddEventsToMemory returns an error for either
-// without calling svc. Otherwise it returns the error of
-// [EventAdder.AddEventsToMemory].
-//
-// EXPERIMENTAL: AddEventsToMemory is experimental; its API and behavior may change or be removed in a later version.
-func AddEventsToMemory(ctx context.Context, svc Service, req *AddEventsRequest) error {
-	if svc == nil {
-		return errors.New("memory: service must not be nil")
-	}
-	if req == nil {
-		return errors.New("memory: AddEventsRequest must not be nil")
-	}
-	adder, ok := svc.(EventAdder)
-	if !ok {
-		return ErrAddEventsUnsupported
-	}
-	return adder.AddEventsToMemory(ctx, req)
+// AddMemoryRequest is the parameter for [Service.AddMemory].
+type AddMemoryRequest struct {
+	// AppName is the application name for memory scope.
+	AppName string
+	// UserID is the user ID for memory scope.
+	UserID string
+	// Memories holds the entries to add.
+	Memories []Entry
+	// CustomMetadata holds optional, implementation-defined metadata for the
+	// write.
+	CustomMetadata map[string]any
+}
+
+// DeleteRequest is the parameter for [Service.DeleteMemory].
+type DeleteRequest struct {
+	// AppName is the application name for memory scope.
+	AppName string
+	// UserID is the user ID for memory scope.
+	UserID string
+	// MemoryID is the [Entry.ID] of the memory to delete, as returned by
+	// [Service.SearchMemory].
+	MemoryID string
 }

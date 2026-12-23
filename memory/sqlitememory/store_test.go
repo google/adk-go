@@ -17,6 +17,7 @@ package sqlitememory
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -108,7 +109,7 @@ func TestMissingEventID(t *testing.T) {
 			}
 			ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return stamp })
 			for range 2 {
-				if err := memory.AddEventsToMemory(ctx, s, req); err != nil {
+				if err := s.AddEventsToMemory(ctx, req); err != nil {
 					t.Fatalf("AddEventsToMemory: %v", err)
 				}
 			}
@@ -262,7 +263,7 @@ func TestConcurrentUpsertAcrossInstances(t *testing.T) {
 							return
 						}
 					}
-					if err := memory.AddEventsToMemory(t.Context(), s, req); err != nil {
+					if err := s.AddEventsToMemory(t.Context(), req); err != nil {
 						t.Errorf("AddEventsToMemory: %v", err)
 					}
 				})
@@ -297,7 +298,7 @@ func TestWriteRollback(t *testing.T) {
 		FunctionCall: &genai.FunctionCall{Args: map[string]any{"unsupported": make(chan struct{})}},
 	})
 	req := &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "green tea"), invalid}}
-	if err := memory.AddEventsToMemory(t.Context(), s, req); err == nil || !strings.Contains(err.Error(), "encode event content") {
+	if err := s.AddEventsToMemory(t.Context(), req); err == nil || !strings.Contains(err.Error(), "encode event content") {
 		t.Fatal("AddEventsToMemory did not report an encoding error")
 	}
 	checkCount(t, db, 0, `SELECT count(*) FROM memory_events`)
@@ -322,7 +323,7 @@ func TestCommitBusyRollsBack(t *testing.T) {
 	}
 
 	req := &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "green tea")}}
-	if err := memory.AddEventsToMemory(ctx, s, req); err == nil || !strings.Contains(err.Error(), "commit transaction") {
+	if err := s.AddEventsToMemory(ctx, req); err == nil || !strings.Contains(err.Error(), "commit transaction") {
 		t.Fatal("write did not fail at COMMIT while the read lock was held")
 	}
 	checkCount(t, db, 0, `SELECT count(*) FROM memory_events`)
@@ -383,7 +384,7 @@ func newTestStore(t *testing.T, cfg Config) memory.Service {
 
 func addEvents(t *testing.T, s memory.Service, req *memory.AddEventsRequest) {
 	t.Helper()
-	if err := memory.AddEventsToMemory(t.Context(), s, req); err != nil {
+	if err := s.AddEventsToMemory(t.Context(), req); err != nil {
 		t.Fatalf("AddEventsToMemory: %v", err)
 	}
 }
@@ -419,4 +420,14 @@ func newSession(t *testing.T, events ...*session.Event) session.Session {
 		}
 	}
 	return resp.Session
+}
+
+func TestUnsupportedMethods(t *testing.T) {
+	svc := newTestStore(t, Config{DB: openDB(t, filepath.Join(t.TempDir(), "memory.db"))})
+	if err := svc.AddMemory(t.Context(), &memory.AddMemoryRequest{}); !errors.Is(err, memory.ErrAddMemoryUnsupported) {
+		t.Errorf("AddMemory() error = %v, want ErrAddMemoryUnsupported", err)
+	}
+	if err := svc.DeleteMemory(t.Context(), &memory.DeleteRequest{}); !errors.Is(err, memory.ErrDeleteUnsupported) {
+		t.Errorf("DeleteMemory() error = %v, want ErrDeleteUnsupported", err)
+	}
 }
