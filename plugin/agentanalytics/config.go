@@ -794,10 +794,23 @@ type Config struct {
 	//
 	// A custom ContentFormatter must keep the content keys that the views read
 	// ($.text_summary, $.response, $.tool, $.args, and $.result, as well as
-	// $.from_agent and $.to_agent of AGENT_TRANSFER rows and $.usage of
-	// LLM_RESPONSE rows). Setting ContentFormatter also stops AGENT_RESPONSE
-	// rows from writing content_parts, so the views then take the reply text
-	// from $.response alone.
+	// $.system_prompt of LLM_REQUEST rows, $.from_agent and $.to_agent of
+	// AGENT_TRANSFER rows, and $.usage of LLM_RESPONSE rows). Setting
+	// ContentFormatter also stops AGENT_RESPONSE rows from writing
+	// content_parts, so the views then take the reply text from $.response
+	// alone.
+	//
+	// Each agent's instruction in trace.agents is resolved in order: the latest
+	// AGENT_STARTING instruction in scope if non-empty, then the earliest
+	// non-blank LLM_REQUEST $.system_prompt in scope (the turn for v_eval_turn,
+	// or the session for v_eval_session), then the earliest non-blank
+	// LLM_REQUEST $.system_prompt logged for that agent anywhere in the same
+	// (app_name, user_id, session_id, agent) session, and finally "". The
+	// fallback value is the full assembled system prompt sent to the model
+	// rather than an InstructionProvider's raw return value. If a turn has no
+	// usable $.system_prompt (missing, blank, or offloaded to Cloud Storage),
+	// v_eval_turn may inherit one recorded on an earlier or later turn of the
+	// same session.
 	//
 	// A user message with a text part offloaded to Cloud Storage (see
 	// GCSBucketName and MaxInlineTextSize) has only a 200-rune preview of that
