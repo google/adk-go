@@ -15,6 +15,7 @@
 package database
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -202,4 +203,60 @@ func TestDatabaseService_Create_KeepsUntouchedSharedStateExact(t *testing.T) {
 			t.Errorf(`created session state[%q]["list"][0] = %v (%T), want float64`, prefix+"nested", list[0], list[0])
 		}
 	}
+}
+
+func TestDatabaseService_Create_ReturnsCallerJSONNumberUnchanged(t *testing.T) {
+	// Create returns the state it was given for the keys the request sets.
+	// A caller's json.Number must come back as the same json.Number, whether
+	// the key is app-, user- or session-scoped, while integers above 2^53
+	// already stored under other keys are still returned as float64.
+	ctx := t.Context()
+	s := emptyService(t)
+	if _, err := s.Create(ctx, &session.CreateRequest{
+		AppName: "app", UserID: "user",
+		State: map[string]any{"app:seed": 1, "user:seed": 1},
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	seedStoredState(t, s, "app_states", "app_name = ?", "app")
+	seedStoredState(t, s, "user_states", "app_name = ? AND user_id = ?", "app", "user")
+
+	const id = "9007199254740993"
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName: "app", UserID: "user",
+		State: map[string]any{
+			"app:id":  json.Number(id),
+			"user:id": json.Number(id),
+			"id":      json.Number(id),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	for _, key := range []string{"app:id", "user:id", "id"} {
+		v, err := created.Session.State().Get(key)
+		if err != nil {
+			t.Errorf("created session state[%q] error = %v", key, err)
+			continue
+		}
+		if v != any(json.Number(id)) {
+			t.Errorf("created session state[%q] = %#v (%T), want json.Number(%q)", key, v, v, id)
+		}
+	}
+	for _, key := range []string{"app:big", "user:big"} {
+		v, err := created.Session.State().Get(key)
+		if err != nil {
+			t.Errorf("created session state[%q] error = %v", key, err)
+			continue
+		}
+		if _, ok := v.(float64); !ok {
+			t.Errorf("created session state[%q] = %[2]v (%[2]T), want float64", key, v)
+		}
+	}
+
+	// The stored rows keep the exact stored integers and write the new ID exactly.
+	const want = `{"big":9007199254740993,"neg":-9007199254740993,"nested":{"n":1152921504606846977,"list":[9007199254740995,0.1]},"ratio":0.1,"id":9007199254740993}`
+	checkStoredState(t, "app state", readStoredState(t, s, "SELECT state FROM app_states WHERE app_name = ?", "app"), want)
+	checkStoredState(t, "user state", readStoredState(t, s, "SELECT state FROM user_states WHERE app_name = ? AND user_id = ?", "app", "user"), want)
+	checkStoredState(t, "session state", readStoredState(t, s, "SELECT state FROM sessions WHERE id = ?", created.Session.ID()), `{"id":9007199254740993}`)
 }
