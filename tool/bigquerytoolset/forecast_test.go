@@ -162,6 +162,14 @@ func TestForecast_Query(t *testing.T) {
 			},
 		},
 		{
+			name:    "select ending in a semicolon",
+			history: "SELECT ts, v FROM d.t ;\n",
+			want: []string{
+				"SELECT ts, v FROM d.t",
+				"SELECT * FROM AI.FORECAST((SELECT ts, v FROM d.t\n), " + tail + "horizon => 10, confidence_level => 0.95)",
+			},
+		},
+		{
 			name:    "with",
 			history: "WITH x AS (SELECT 1) SELECT * FROM x",
 			want: []string{
@@ -230,6 +238,8 @@ func TestForecast_InvalidSubquery(t *testing.T) {
 	}{
 		{name: "not a select", response: fakeResponse{body: insertDryRun}, want: "Subquery must be a SELECT statement."},
 		{name: "rejected", response: fakeResponse{status: 400, body: `{"error":{"code":400,"message":"Syntax error"}}`}, want: "invalid subquery: "},
+		{name: "table not found", response: fakeResponse{status: 404, body: `{"error":{"code":404,"message":"Not found"}}`}, want: "invalid subquery: "},
+		{name: "access denied", response: fakeResponse{status: 403, body: `{"error":{"code":403,"message":"Access Denied"}}`}, want: "googleapi: Error 403: Access Denied"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -243,6 +253,27 @@ func TestForecast_InvalidSubquery(t *testing.T) {
 				t.Errorf("requests mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestForecast_NonSelectIsRefused checks that the forecast itself is dry run
+// in read-only mode, even after its subquery passed.
+func TestForecast_NonSelectIsRefused(t *testing.T) {
+	f, got := runForecast(t, Config{}, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if strings.Contains(body, "AI.FORECAST") {
+				return insertDryRun
+			}
+			return selectDryRun
+		}},
+	}, map[string]any{"project_id": "p", "history_data": "SELECT 1", "timestamp_col": "ts", "data_col": "v"})
+
+	want := map[string]any{"status": "ERROR", "error_details": "Read-only mode only supports SELECT statements."}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{dryRunPath, dryRunPath}, requestKeys(f)); diff != "" {
+		t.Errorf("requests mismatch (-want +got):\n%s", diff)
 	}
 }
 
@@ -261,6 +292,13 @@ func TestForecast_ProtectedSession(t *testing.T) {
 	bodies := f.requestBodies()
 	if len(bodies) != 4 {
 		t.Fatalf("%d requests, want 4: create the session, dry run the subquery, dry run and run the forecast", len(bodies))
+	}
+	labels := bodies[0].(map[string]any)["configuration"].(map[string]any)["labels"]
+	if diff := cmp.Diff(map[string]any{"adk-bigquery-tool": "forecast"}, labels); diff != "" {
+		t.Errorf("labels of the session's dry run mismatch (-want +got):\n%s", diff)
+	}
+	if ua := f.requests[0].Header.Get("User-Agent"); !strings.HasSuffix(ua, " forecast") {
+		t.Errorf("User-Agent of the session's dry run = %q, want it to end with the tool name", ua)
 	}
 	for i, body := range bodies[1:] {
 		m := body.(map[string]any)
