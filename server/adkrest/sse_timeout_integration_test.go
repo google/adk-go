@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -107,6 +108,60 @@ func TestRunSSEWriteTimeout(t *testing.T) {
 				t.Errorf("write deadline = %v, want between %v and %v", d, lo, hi)
 			}
 		})
+	}
+}
+
+// TestRunOutlastsServerWriteTimeout checks that /run delivers its response when
+// the agent works for longer than the http.Server's WriteTimeout. That deadline
+// used to stay in force, so the run completed and the client saw EOF.
+func TestRunOutlastsServerWriteTimeout(t *testing.T) {
+	const writeTimeout = 50 * time.Millisecond
+	slow, err := agent.New(agent.Config{
+		Name: compactionApp,
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				time.Sleep(2 * writeTimeout)
+				ev := session.NewEvent(ic, ic.InvocationID())
+				ev.Content = genai.NewContentFromText("slow answer", genai.RoleModel)
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	svc := session.InMemoryService()
+	// Created through the service, so that no request but /run races the
+	// short WriteTimeout.
+	created, err := svc.Create(t.Context(), &session.CreateRequest{AppName: compactionApp, UserID: compactionUser})
+	if err != nil {
+		t.Fatalf("session Create() error = %v", err)
+	}
+	h, err := adkrest.NewServer(adkrest.ServerConfig{SessionService: svc, AgentLoader: agent.NewSingleLoader(slow)})
+	if err != nil {
+		t.Fatalf("adkrest.NewServer() error = %v", err)
+	}
+	rec := &deadlineRecorder{}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.ResponseWriter = w
+		h.ServeHTTP(rec, r)
+	}))
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	defer srv.Close()
+
+	var events []restEvent
+	postJSON(t, srv.URL+"/run", map[string]any{
+		"appName":    compactionApp,
+		"userId":     compactionUser,
+		"sessionId":  created.Session.ID(),
+		"newMessage": genai.NewContentFromText("hi", genai.RoleUser),
+	}, &events)
+	if len(events) != 1 {
+		t.Errorf("POST /run returned %d events, want 1", len(events))
+	}
+	if got := rec.recorded(); len(got) != 1 || !got[0].IsZero() {
+		t.Errorf("write deadlines = %v, want one zero time (no deadline)", got)
 	}
 }
 

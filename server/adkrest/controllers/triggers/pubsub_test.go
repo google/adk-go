@@ -409,6 +409,86 @@ func TestPubSubTriggerHandler_ZeroMaxConcurrentRunsIsUnlimited(t *testing.T) {
 	}
 }
 
+// deadlineRecorder sends the write deadlines a handler sets to deadlines and
+// passes them on to the underlying connection.
+type deadlineRecorder struct {
+	http.ResponseWriter
+	deadlines chan<- time.Time
+}
+
+func (r deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	r.deadlines <- t
+	return http.NewResponseController(r.ResponseWriter).SetWriteDeadline(t)
+}
+
+// TestTriggerHandlers_OutlastServerWriteTimeout checks that a delivery is
+// acknowledged when the agent works for longer than the http.Server's
+// WriteTimeout. That deadline used to stay in force, so the run completed, the
+// sender saw EOF instead of a 200, and a sender that retries ran it again.
+func TestTriggerHandlers_OutlastServerWriteTimeout(t *testing.T) {
+	const writeTimeout = 50 * time.Millisecond
+	slowAgent, err := agent.New(agent.Config{
+		Name: "test-agent",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				time.Sleep(2 * writeTimeout)
+				yield(&session.Event{ID: "success-event"}, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	loader := agent.NewSingleLoader(slowAgent)
+	newSessions := func() session.Service {
+		return &fakes.FakeSessionService{Sessions: make(map[fakes.SessionKey]fakes.TestSession)}
+	}
+
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		request *http.Request
+	}{
+		{
+			name:    "pubsub",
+			handler: triggers.NewPubSubController(newSessions(), loader, nil, nil, runner.PluginConfig{}, defaultTriggerConfig).PubSubTriggerHandler,
+			request: buildPubSubRequest(t, "hello"),
+		},
+		{
+			name:    "eventarc",
+			handler: triggers.NewEventarcController(newSessions(), loader, nil, nil, runner.PluginConfig{}, defaultTriggerConfig).EventarcTriggerHandler,
+			request: buildEventarcRequest(t, "hello"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			router := mux.NewRouter()
+			router.HandleFunc("/apps/{app_name}/triggers/{source}", tt.handler)
+			deadlines := make(chan time.Time, 10)
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				router.ServeHTTP(deadlineRecorder{w, deadlines}, r)
+			}))
+			srv.Config.WriteTimeout = writeTimeout
+			srv.Start()
+			defer srv.Close()
+
+			tt.request.URL.Scheme = "http"
+			tt.request.URL.Host = srv.Listener.Addr().String()
+			resp, err := http.DefaultClient.Do(tt.request)
+			if err != nil {
+				t.Fatalf("delivery was not answered: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if d := <-deadlines; !d.IsZero() {
+				t.Errorf("write deadline = %v, want zero (no deadline)", d)
+			}
+		})
+	}
+}
+
 func TestPubSubTriggerHandler_CancelDuringBackoff(t *testing.T) {
 	throttled := make(chan struct{}, 1)
 	runCount := 0
