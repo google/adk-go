@@ -15,9 +15,11 @@
 package model_test
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/llminternal/converters"
@@ -205,6 +207,98 @@ func TestCreateResponse(t *testing.T) {
 				FinishReason:     FinishReasonRecitation,
 			},
 		},
+		{
+			name: "CreateEmptyContentWithStopReason",
+			input: genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content:      &genai.Content{Parts: []*genai.Part{}},
+					FinishReason: FinishReasonStop,
+				}},
+			},
+			want: model.LLMResponse{
+				Content:      &genai.Content{Parts: []*genai.Part{}},
+				FinishReason: FinishReasonStop,
+			},
+		},
+		{
+			name: "CreateErrorCaseDropsGroundingMetadata",
+			input: genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{{
+					Content:           &genai.Content{Role: "model", Parts: []*genai.Part{}},
+					FinishReason:      FinishReasonSafety,
+					FinishMessage:     "Safety filter triggered",
+					GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q1"}},
+					LogprobsResult:    emptyLogprobs,
+				}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5, TotalTokenCount: 5},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+			want: model.LLMResponse{
+				ErrorCode:      string(FinishReasonSafety),
+				ErrorMessage:   "Safety filter triggered",
+				FinishReason:   FinishReasonSafety,
+				LogprobsResult: emptyLogprobs,
+				UsageMetadata:  &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5, TotalTokenCount: 5},
+				ModelVersion:   "gemini-2.5-flash",
+			},
+		},
+		{
+			name: "CreateSuccessWithGroundingAndSecondCandidateIgnored",
+			input: genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{
+					{
+						Content:           &genai.Content{Parts: []*genai.Part{{Text: "first"}}},
+						FinishReason:      FinishReasonStop,
+						GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q1"}},
+					},
+					{
+						Content:           &genai.Content{Parts: []*genai.Part{{Text: "second"}}},
+						FinishReason:      FinishReasonSafety,
+						GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q2"}},
+					},
+				},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 3, CandidatesTokenCount: 1, TotalTokenCount: 4},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+			want: model.LLMResponse{
+				Content:           &genai.Content{Parts: []*genai.Part{{Text: "first"}}},
+				FinishReason:      FinishReasonStop,
+				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"q1"}},
+				UsageMetadata:     &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 3, CandidatesTokenCount: 1, TotalTokenCount: 4},
+				ModelVersion:      "gemini-2.5-flash",
+			},
+		},
+		{
+			name: "CreateNoCandidatesWithUsageAndModelVersion",
+			input: genai.GenerateContentResponse{
+				Candidates: []*genai.Candidate{},
+				PromptFeedback: &genai.GenerateContentResponsePromptFeedback{
+					BlockReason:        BlockedReasonSafety,
+					BlockReasonMessage: "Prompt blocked",
+				},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 4, TotalTokenCount: 4},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+			want: model.LLMResponse{
+				ErrorCode:     string(BlockedReasonSafety),
+				ErrorMessage:  "Prompt blocked",
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 4, TotalTokenCount: 4},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+		},
+		{
+			name: "CreateEmptyCandidatesWithoutPromptFeedback",
+			input: genai.GenerateContentResponse{
+				Candidates:    []*genai.Candidate{},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, TotalTokenCount: 10},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+			want: model.LLMResponse{
+				Content:       &genai.Content{Role: "model", Parts: []*genai.Part{}},
+				UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 10, TotalTokenCount: 10},
+				ModelVersion:  "gemini-2.5-flash",
+			},
+		},
 	}
 
 	for _, tc := range testCases {
@@ -239,6 +333,58 @@ func TestCreateResponse(t *testing.T) {
 			if !reflect.DeepEqual(got.CitationMetadata, tc.want.CitationMetadata) {
 				t.Errorf("CitationMetadata mismatch: want %+v, got %+v", tc.want.CitationMetadata, got.CitationMetadata)
 			}
+
+			if !reflect.DeepEqual(got.GroundingMetadata, tc.want.GroundingMetadata) {
+				t.Errorf("GroundingMetadata mismatch: want %+v, got %+v", tc.want.GroundingMetadata, got.GroundingMetadata)
+			}
+
+			if !reflect.DeepEqual(got.UsageMetadata, tc.want.UsageMetadata) {
+				t.Errorf("UsageMetadata mismatch: want %+v, got %+v", tc.want.UsageMetadata, got.UsageMetadata)
+			}
+
+			if got.ModelVersion != tc.want.ModelVersion {
+				t.Errorf("ModelVersion mismatch: want %q, got %q", tc.want.ModelVersion, got.ModelVersion)
+			}
 		})
 	}
+}
+
+func TestLLMResponseLiveSessionIDJSONTag(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		in := model.LLMResponse{LiveSessionID: "live-sess-1"}
+		raw, err := json.Marshal(in)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("json.Unmarshal map failed: %v", err)
+		}
+		wantObj := map[string]any{"liveSessionId": "live-sess-1"}
+		if diff := cmp.Diff(wantObj, obj); diff != "" {
+			t.Errorf("JSON map mismatch (-want +got):\n%s", diff)
+		}
+
+		var roundTripped model.LLMResponse
+		if err := json.Unmarshal(raw, &roundTripped); err != nil {
+			t.Fatalf("json.Unmarshal LLMResponse failed: %v", err)
+		}
+		if diff := cmp.Diff(in, roundTripped); diff != "" {
+			t.Errorf("round-tripped LLMResponse mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("empty omitted", func(t *testing.T) {
+		raw, err := json.Marshal(model.LLMResponse{})
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			t.Fatalf("json.Unmarshal map failed: %v", err)
+		}
+		if got, ok := obj["liveSessionId"]; ok {
+			t.Errorf("obj[\"liveSessionId\"] = %v, want key omitted", got)
+		}
+	})
 }

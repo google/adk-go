@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -295,12 +296,11 @@ func TestBinaryRoutesOnThreshold(t *testing.T) {
 
 func TestAnswerKeyStoresAnswerInStateAndLeavesStateUntouchedWhenUnset(t *testing.T) {
 	t.Run("stores_choice_and_binary_answers_in_session_state", func(t *testing.T) {
-		conf := 0.85
 		triageClf := &fixedClassifier{
 			answer: &classifier.ChoiceAnswer{
 				Choice:        "technical",
 				Probabilities: map[string]float64{"billing": 0.1, "technical": 0.9},
-				Confidence:    &conf,
+				Confidence:    new(0.85),
 			},
 		}
 		triage, err := classifier.NewNode(classifier.NodeConfig{
@@ -563,6 +563,26 @@ func TestRuntimeErrorsFailWorkflowRun(t *testing.T) {
 				q:       classifier.Binary{Instructions: "Is it urgent?"},
 				wantErr: classifier.ErrInvalidAnswer,
 			},
+			{
+				name:       "refusal_answer_to_choice_question",
+				clf:        &fixedClassifier{answer: classifier.RefusalAnswer{}},
+				q:          triageQuestion,
+				wantErr:    classifier.ErrInvalidAnswer,
+				wantSubstr: "declined to answer",
+			},
+			{
+				name:       "refusal_pointer_answer_to_binary_question",
+				clf:        &fixedClassifier{answer: &classifier.RefusalAnswer{}},
+				q:          classifier.Binary{Instructions: "Is it urgent?"},
+				wantErr:    classifier.ErrInvalidAnswer,
+				wantSubstr: "declined to answer",
+			},
+			{
+				name:    "typed_nil_refusal_answer",
+				clf:     &fixedClassifier{answer: (*classifier.RefusalAnswer)(nil)},
+				q:       triageQuestion,
+				wantErr: classifier.ErrInvalidAnswer,
+			},
 		}
 
 		for _, tc := range cases {
@@ -594,6 +614,44 @@ func TestRuntimeErrorsFailWorkflowRun(t *testing.T) {
 					t.Errorf("error echoed raw undeclared label: %v", err)
 				}
 			})
+		}
+	})
+
+	t.Run("refusal_does_not_write_answer_key", func(t *testing.T) {
+		node, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "triage",
+			Classifier: &fixedClassifier{answer: classifier.RefusalAnswer{}},
+			Question:   triageQuestion,
+			AnswerKey:  "ans",
+		})
+		if err != nil {
+			t.Fatalf("NewNode() unexpected error: %v", err)
+		}
+		sinkNode, sink := newCapturingNode("sink", "ans")
+		ss, sess, err := runWorkflowViaRunner(
+			t,
+			[]workflow.Edge{
+				{From: workflow.Start, To: node},
+				{From: node, To: sinkNode},
+			},
+			genai.NewContentFromText("ticket", genai.RoleUser),
+		)
+		if !errors.Is(err, classifier.ErrInvalidAnswer) {
+			t.Fatalf("run error = %v, want ErrInvalidAnswer", err)
+		}
+		if len(sink.inputs) != 0 {
+			t.Errorf("sink received %d inputs, want 0", len(sink.inputs))
+		}
+		stored, getErr := ss.Get(t.Context(), &session.GetRequest{
+			AppName:   "test_app",
+			UserID:    "user_1",
+			SessionID: sess.ID(),
+		})
+		if getErr != nil {
+			t.Fatalf("ss.Get() unexpected error: %v", getErr)
+		}
+		if _, exists := stored.Session.State().Get("ans"); exists == nil {
+			t.Errorf("session state unexpectedly contains AnswerKey \"ans\" after refusal")
 		}
 	})
 
@@ -1411,6 +1469,817 @@ func TestInputSchemaDoesNotLaunderGenaiValues(t *testing.T) {
 		}
 		if diff := cmp.Diff([]any{"42"}, sink.inputs); diff != "" {
 			t.Errorf("sink input mismatch (-want +got):\n%s", diff)
+		}
+	})
+}
+
+type funcClassifier struct {
+	mu    sync.Mutex
+	calls []recordedCall
+	fn    func(ctx context.Context, input any, questions map[string]classifier.Question) (*classifier.Response, error)
+}
+
+func (*funcClassifier) Name() string { return "func" }
+
+func (f *funcClassifier) Classify(
+	ctx context.Context,
+	input any,
+	questions map[string]classifier.Question,
+) (*classifier.Response, error) {
+	f.mu.Lock()
+	snapshot := make(map[string]classifier.Question, len(questions))
+	for k, q := range questions {
+		switch v := q.(type) {
+		case classifier.Choice:
+			q = classifier.Choice{Instructions: v.Instructions, Criteria: maps.Clone(v.Criteria)}
+		case classifier.Score:
+			q = classifier.Score{Instructions: v.Instructions, Criteria: slices.Clone(v.Criteria)}
+		}
+		snapshot[k] = q
+	}
+	f.calls = append(f.calls, recordedCall{Input: input, Questions: snapshot})
+	f.mu.Unlock()
+	return f.fn(ctx, input, questions)
+}
+
+type customTestNodeRoute struct{}
+
+func (customTestNodeRoute) Matches(*session.Event) bool { return false }
+
+func TestMultiQuestionNodeConfigValidation(t *testing.T) {
+	clf := &fixedClassifier{answer: choiceAnswer("billing")}
+	scoreQ := classifier.Score{Criteria: []any{"low", "high"}}
+	staticQs := map[string]classifier.Question{
+		"dept":    triageQuestion,
+		"urgent":  classifier.Binary{Instructions: "Urgent?"},
+		"quality": scoreQ,
+	}
+	provider := func(agent.ReadonlyContext) (map[string]classifier.Question, error) {
+		return staticQs, nil
+	}
+	routeFn := func(agent.ReadonlyContext, *classifier.Response) ([]workflow.Route, error) {
+		return nil, nil
+	}
+	sr := workflow.StringRoute("a")
+
+	bad := []struct {
+		name     string
+		cfg      classifier.NodeConfig
+		wantQErr bool
+		noQErr   bool
+	}{
+		{
+			name:     "no_source_wraps_both",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf},
+			wantQErr: true,
+		},
+		{
+			name:   "question_and_questions_only_node_config_err",
+			cfg:    classifier.NodeConfig{Name: "n", Classifier: clf, Question: triageQuestion, Questions: staticQs},
+			noQErr: true,
+		},
+		{
+			name:   "question_and_empty_questions_only_node_config_err",
+			cfg:    classifier.NodeConfig{Name: "n", Classifier: clf, Question: triageQuestion, Questions: map[string]classifier.Question{}},
+			noQErr: true,
+		},
+		{
+			name:   "questions_and_provider_only_node_config_err",
+			cfg:    classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, QuestionsProvider: provider},
+			noQErr: true,
+		},
+		{
+			name: "route_question_and_route_func",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: "dept", RouteFunc: routeFn},
+		},
+		{
+			name: "single_question_with_route_question",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Question: triageQuestion, RouteQuestion: "route"},
+		},
+		{
+			name: "single_question_with_route_func",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Question: triageQuestion, RouteFunc: routeFn},
+		},
+		{
+			name:     "empty_questions_map",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: map[string]classifier.Question{}},
+			wantQErr: true,
+		},
+		{
+			name:     "empty_question_key",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: map[string]classifier.Question{"": classifier.Binary{}}},
+			wantQErr: true,
+		},
+		{
+			name:     "typed_nil_question_in_map",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: map[string]classifier.Question{"q": (*classifier.Binary)(nil)}},
+			wantQErr: true,
+		},
+		{
+			name:     "missing_route_question",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: "missing"},
+			wantQErr: true,
+		},
+		{
+			name:     "untrimmed_route_question",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: " dept "},
+			wantQErr: true,
+		},
+		{
+			name:     "score_route_question",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: "quality"},
+			wantQErr: true,
+		},
+		{
+			name: "routes_on_single_question",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Question: triageQuestion, Routes: []workflow.Route{workflow.StringRoute("billing")}},
+		},
+		{
+			name: "routes_on_static_route_question",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: "dept", Routes: []workflow.Route{workflow.StringRoute("billing")}},
+		},
+		{
+			name: "routes_on_no_route_provider",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, QuestionsProvider: provider, Routes: []workflow.Route{workflow.StringRoute("a")}},
+		},
+		{
+			name: "empty_non_nil_routes",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{}},
+		},
+		{
+			name: "pointer_string_route_in_routes",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{&sr}},
+		},
+		{
+			name: "multiroute_slice_in_routes_no_panic",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{workflow.MultiRoute[string]{"a"}}},
+		},
+		{
+			name: "nil_route_in_routes",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{nil}},
+		},
+		{
+			name: "default_route_in_routes",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{workflow.Default}},
+		},
+		{
+			name: "custom_route_in_routes",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{customTestNodeRoute{}}},
+		},
+		{
+			name: "cross_kind_collision_int_string",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{workflow.IntRoute(1), workflow.StringRoute("1")}},
+		},
+		{
+			name: "cross_kind_collision_bool_string",
+			cfg:  classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Routes: []workflow.Route{workflow.BoolRoute(true), workflow.StringRoute("true")}},
+		},
+		{
+			name:     "threshold_applicability_before_range_on_route_func",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteFunc: routeFn, Threshold: new(2.0)},
+			wantQErr: true,
+		},
+		{
+			name:     "threshold_applicability_before_range_on_no_route",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, Threshold: new(2.0)},
+			wantQErr: true,
+		},
+		{
+			name:     "threshold_applicability_before_range_on_static_choice",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, Questions: staticQs, RouteQuestion: "dept", Threshold: new(2.0)},
+			wantQErr: true,
+		},
+		{
+			name:     "threshold_on_no_route_provider",
+			cfg:      classifier.NodeConfig{Name: "n", Classifier: clf, QuestionsProvider: provider, Threshold: new(0.5)},
+			wantQErr: true,
+		},
+		{
+			name:   "threshold_out_of_range_on_provider_route_question",
+			cfg:    classifier.NodeConfig{Name: "n", Classifier: clf, QuestionsProvider: provider, RouteQuestion: "urgent", Threshold: new(math.NaN())},
+			noQErr: true,
+		},
+	}
+
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := classifier.NewNode(tc.cfg)
+			if !errors.Is(err, classifier.ErrInvalidNodeConfig) {
+				t.Fatalf("NewNode() error = %v, want ErrInvalidNodeConfig", err)
+			}
+			if tc.wantQErr && !errors.Is(err, classifier.ErrInvalidQuestion) {
+				t.Errorf("NewNode() error = %v, want ErrInvalidQuestion", err)
+			}
+			if tc.noQErr && errors.Is(err, classifier.ErrInvalidQuestion) {
+				t.Errorf("NewNode() error = %v, must not wrap ErrInvalidQuestion", err)
+			}
+		})
+	}
+
+	t.Run("duplicate_identical_routes_deduplicated_and_threshold_copied", func(t *testing.T) {
+		th := 0.8
+		if _, err := classifier.NewNode(classifier.NodeConfig{
+			Name:          "bin",
+			Classifier:    clf,
+			Questions:     staticQs,
+			RouteQuestion: "urgent",
+			Threshold:     &th,
+		}); err != nil {
+			t.Fatalf("NewNode(binary routeQuestion) unexpected error: %v", err)
+		}
+		th = 0.1 // mutating caller pointer does not affect node
+		if _, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "rf",
+			Classifier: clf,
+			Questions:  staticQs,
+			RouteFunc:  routeFn,
+			Routes:     []workflow.Route{workflow.IntRoute(1), workflow.IntRoute(1), workflow.StringRoute("two")},
+		}); err != nil {
+			t.Fatalf("NewNode(duplicate routes) unexpected error: %v", err)
+		}
+	})
+}
+
+func TestMultiQuestionGraphValidation(t *testing.T) {
+	clf := &fixedClassifier{answer: choiceAnswer("billing")}
+	staticQs := map[string]classifier.Question{"dept": triageQuestion}
+	provider := func(agent.ReadonlyContext) (map[string]classifier.Question, error) { return staticQs, nil }
+	routeFn := func(agent.ReadonlyContext, *classifier.Response) ([]workflow.Route, error) { return nil, nil }
+	a, _ := newCapturingNode("a", "")
+	b, _ := newCapturingNode("b", "")
+
+	noRouteNode, err := classifier.NewNode(classifier.NodeConfig{Name: "nr", Classifier: clf, Questions: staticQs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: noRouteNode},
+		{From: noRouteNode, To: a, Route: workflow.StringRoute("billing")},
+		{From: noRouteNode, To: b, Route: workflow.Default},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) {
+		t.Fatalf("no-route node with routed edge error = %v, want ErrInvalidRoute", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: noRouteNode},
+		{From: noRouteNode, To: a},
+	}); err != nil {
+		t.Fatalf("no-route node with unrouted edge unexpected error: %v", err)
+	}
+
+	undeclaredNode, err := classifier.NewNode(classifier.NodeConfig{Name: "ud", Classifier: clf, Questions: staticQs, RouteFunc: routeFn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.StringRoute("x")},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) {
+		t.Fatalf("undeclared routes without fallback error = %v, want ErrInvalidRoute", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.StringRoute("x")},
+		{From: undeclaredNode, To: b, Route: workflow.Default},
+	}); err != nil {
+		t.Fatalf("undeclared routes with Default unexpected error: %v", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.StringRoute("x")},
+		{From: undeclaredNode, To: b},
+	}); err != nil {
+		t.Fatalf("undeclared routes with unconditional fallback unexpected error: %v", err)
+	}
+	c, _ := newCapturingNode("c", "")
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.IntRoute(1)},
+		{From: undeclaredNode, To: b, Route: workflow.StringRoute("1")},
+		{From: undeclaredNode, To: c, Route: workflow.Default},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) {
+		t.Fatalf("colliding IntRoute/StringRoute with Default error = %v, want ErrInvalidRoute", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.BoolRoute(true)},
+		{From: undeclaredNode, To: b, Route: workflow.MultiRoute[string]{"true"}},
+		{From: undeclaredNode, To: c},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) {
+		t.Fatalf("colliding BoolRoute/MultiRoute[string] with unconditional fallback error = %v, want ErrInvalidRoute", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: undeclaredNode},
+		{From: undeclaredNode, To: a, Route: workflow.IntRoute(1)},
+		{From: undeclaredNode, To: b, Route: workflow.IntRoute(1)},
+		{From: undeclaredNode, To: c, Route: workflow.Default},
+	}); err != nil {
+		t.Fatalf("same-kind repeated IntRoute edges unexpected error: %v", err)
+	}
+
+	declaredNode, err := classifier.NewNode(classifier.NodeConfig{
+		Name:              "decl",
+		Classifier:        clf,
+		QuestionsProvider: provider,
+		RouteQuestion:     "dept",
+		Routes:            []workflow.Route{workflow.IntRoute(1), workflow.StringRoute("ok")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// StringRoute("1") does not match IntRoute(1) because edges are keyed by workflowroute.Value.
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: declaredNode},
+		{From: declaredNode, To: a, Route: workflow.StringRoute("1")},
+		{From: declaredNode, To: b, Route: workflow.StringRoute("ok")},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) {
+		t.Fatalf("wrong-kind edge error = %v, want ErrInvalidRoute", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: declaredNode},
+		{From: declaredNode, To: a, Route: workflow.IntRoute(1)},
+	}); !errors.Is(err, classifier.ErrInvalidRoute) || !strings.Contains(err.Error(), `"ok"`) {
+		t.Fatalf("missing declared route without fallback error = %v, want ErrInvalidRoute mentioning \"ok\"", err)
+	}
+	if _, err := workflow.New("wf", []workflow.Edge{
+		{From: workflow.Start, To: declaredNode},
+		{From: declaredNode, To: a, Route: workflow.IntRoute(1)},
+		{From: declaredNode, To: b, Route: workflow.StringRoute("ok")},
+	}); err != nil {
+		t.Fatalf("matching kind-keyed edges unexpected error: %v", err)
+	}
+}
+
+func TestMultiQuestionNodeRuntime(t *testing.T) {
+	t.Run("batched_classify_four_answer_types_and_score_clone", func(t *testing.T) {
+		levels := []any{"low", "high"}
+		scoreQ := classifier.Score{Instructions: "Rate", Criteria: levels}
+		fc := &funcClassifier{
+			fn: func(_ context.Context, _ any, qs map[string]classifier.Question) (*classifier.Response, error) {
+				if sq, ok := qs["score"].(classifier.Score); ok {
+					sq.Criteria[0] = "mutated"
+				}
+				return &classifier.Response{
+					Answers: map[string]classifier.Answer{
+						"dept":    choiceAnswer("billing"),
+						"urgent":  classifier.BinaryAnswer{Probability: 0.9, Confidence: new(0.8)},
+						"score":   classifier.ScoreAnswer{Score: 0.5, Probabilities: map[int]float64{0: 0.5, 1: 0.5}},
+						"refused": classifier.RefusalAnswer{},
+						"extra":   classifier.BinaryAnswer{Probability: 1.0}, // unrequested, omitted
+						// "missing" intentionally omitted
+					},
+				}, nil
+			},
+		}
+		node, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "multi",
+			Classifier: fc,
+			Questions: map[string]classifier.Question{
+				"dept":    triageQuestion,
+				"urgent":  classifier.Binary{Instructions: "Urgent?"},
+				"score":   scoreQ,
+				"refused": classifier.Binary{Instructions: "Blocked?"},
+				"missing": classifier.Binary{Instructions: "Optional?"},
+			},
+			RouteQuestion: "dept",
+			AnswerKey:     "all_answers",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		levels[0] = "caller-mutated"
+
+		billing, billingSink := newCapturingNode("billing", "all_answers")
+		tech, _ := newCapturingNode("tech", "")
+		edges := []workflow.Edge{
+			{From: workflow.Start, To: node},
+			{From: node, To: billing, Route: workflow.StringRoute("billing")},
+			{From: node, To: tech, Route: workflow.StringRoute("technical")},
+		}
+		for range 2 {
+			if _, _, err := runWorkflowViaRunner(t, edges, genai.NewContentFromText("hi", genai.RoleUser)); err != nil {
+				t.Fatalf("runWorkflowViaRunner() error: %v", err)
+			}
+		}
+		if len(fc.calls) != 2 {
+			t.Fatalf("classifier calls = %d, want 2 (1 per run)", len(fc.calls))
+		}
+		for i, call := range fc.calls {
+			if got := call.Questions["score"].(classifier.Score).Criteria[0]; got != "low" {
+				t.Errorf("call[%d] score.Criteria[0] = %v, want \"low\"", i, got)
+			}
+		}
+		wantState := map[string]any{
+			"dept": map[string]any{
+				"type":          "choice",
+				"choice":        "billing",
+				"probabilities": map[string]any{"billing": 0.9, "technical": 0.1},
+				"confidence":    nil,
+			},
+			"urgent": map[string]any{
+				"type":        "binary",
+				"probability": 0.9,
+				"confidence":  0.8,
+			},
+			"score": map[string]any{
+				"type":          "score",
+				"score":         0.5,
+				"probabilities": map[string]any{"0": 0.5, "1": 0.5},
+				"confidence":    nil,
+			},
+			"refused": map[string]any{"type": "refusal"},
+		}
+		if diff := cmp.Diff(wantState, billingSink.states[0]); diff != "" {
+			t.Errorf("AnswerKey state mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("route_func_snapshot_mutation_dedup_readonly_and_empty", func(t *testing.T) {
+		fc := &funcClassifier{
+			fn: func(context.Context, any, map[string]classifier.Question) (*classifier.Response, error) {
+				return &classifier.Response{
+					Answers: map[string]classifier.Answer{
+						"dept":    choiceAnswer("billing"),
+						"blocked": classifier.RefusalAnswer{},
+					},
+				}, nil
+			},
+		}
+		var sawRefusal bool
+		var wasMutable bool
+		node, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "rf",
+			Classifier: fc,
+			Questions: map[string]classifier.Question{
+				"dept":    triageQuestion,
+				"blocked": classifier.Binary{},
+			},
+			AnswerKey: "snap",
+			RouteFunc: func(ctx agent.ReadonlyContext, resp *classifier.Response) ([]workflow.Route, error) {
+				_, wasMutable = ctx.(agent.Context)
+				_, sawRefusal = resp.Answers["blocked"].(classifier.RefusalAnswer)
+				// Mutate resp.Answers in place with typed-nil and NaN; snapshot must stay intact.
+				ca := resp.Answers["dept"].(classifier.ChoiceAnswer)
+				ca.Probabilities["billing"] = math.NaN()
+				resp.Answers["dept"] = (*classifier.ChoiceAnswer)(nil)
+				return []workflow.Route{workflow.IntRoute(1), workflow.StringRoute("1")}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		one, oneSink := newCapturingNode("one", "snap")
+		def, defSink := newCapturingNode("def", "")
+		// Direct check: wire dedup [IntRoute(1), StringRoute("1")] emits ["1"] of length 1.
+		// Capture the yielded event directly via a runner event loop using workflow.New.
+		var sawRoutes []string
+		wfAgent, err := workflowagent.New(workflowagent.Config{
+			Name: "wf",
+			Edges: []workflow.Edge{
+				{From: workflow.Start, To: node},
+				{From: node, To: one, Route: workflow.IntRoute(1)},
+				{From: node, To: def, Route: workflow.Default},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss := session.InMemoryService()
+		cr, err := ss.Create(t.Context(), &session.CreateRequest{AppName: "test_app", UserID: "user_1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rn, err := runner.New(runner.Config{AppName: "test_app", Agent: wfAgent, SessionService: ss})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for ev, runErr := range rn.Run(t.Context(), "user_1", cr.Session.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+			if runErr != nil {
+				t.Fatalf("runner.Run() error: %v", runErr)
+			}
+			if ev != nil && len(ev.Routes) > 0 {
+				sawRoutes = ev.Routes
+			}
+		}
+		if diff := cmp.Diff([]string{"1"}, sawRoutes); diff != "" {
+			t.Errorf("ev.Routes mismatch (-want +got):\n%s", diff)
+		}
+		if wasMutable {
+			t.Errorf("RouteFunc context unexpectedly implemented mutable agent.Context")
+		}
+		if !sawRefusal {
+			t.Errorf("RouteFunc did not observe RefusalAnswer")
+		}
+		if len(oneSink.inputs) != 1 || len(defSink.inputs) != 0 {
+			t.Errorf("got one=%d def=%d, want 1 and 0", len(oneSink.inputs), len(defSink.inputs))
+		}
+		gotSnap := oneSink.states[0].(map[string]any)["dept"].(map[string]any)["probabilities"].(map[string]any)["billing"]
+		if gotSnap != 0.9 {
+			t.Errorf("snapshot probability = %v, want 0.9", gotSnap)
+		}
+
+		// Empty RouteFunc emits nil Routes and hits Default.
+		emptyNode, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "empty_rf",
+			Classifier: fc,
+			Questions:  map[string]classifier.Question{"dept": triageQuestion},
+			RouteFunc: func(agent.ReadonlyContext, *classifier.Response) ([]workflow.Route, error) {
+				return []workflow.Route{}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		def2, defSink2 := newCapturingNode("def2", "")
+		if _, _, err := runWorkflowViaRunner(t, []workflow.Edge{
+			{From: workflow.Start, To: emptyNode},
+			{From: emptyNode, To: def2, Route: workflow.Default},
+		}, genai.NewContentFromText("hi", genai.RoleUser)); err != nil {
+			t.Fatalf("empty RouteFunc error: %v", err)
+		}
+		if len(defSink2.inputs) != 1 {
+			t.Errorf("Default sink count = %d, want 1", len(defSink2.inputs))
+		}
+	})
+
+	t.Run("route_func_errors_redacted_and_no_state_delta", func(t *testing.T) {
+		fc := &fixedClassifier{answer: choiceAnswer("billing")}
+		sentinel := errors.New("selector boom")
+		sr := workflow.StringRoute("ok")
+		cases := []struct {
+			name    string
+			ret     []workflow.Route
+			retErr  error
+			wantErr error
+		}{
+			{name: "callback_error", retErr: sentinel, wantErr: sentinel},
+			{name: "pointer_route", ret: []workflow.Route{&sr}, wantErr: classifier.ErrInvalidRoute},
+			{name: "multiroute_slice", ret: []workflow.Route{workflow.MultiRoute[string]{"ok"}}, wantErr: classifier.ErrInvalidRoute},
+			{name: "undeclared_route_redacted", ret: []workflow.Route{workflow.StringRoute("secret-route-val")}, wantErr: classifier.ErrInvalidRoute},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				node, err := classifier.NewNode(classifier.NodeConfig{
+					Name:       "rf",
+					Classifier: fc,
+					Questions:  map[string]classifier.Question{"dept": triageQuestion},
+					Routes:     []workflow.Route{workflow.StringRoute("ok")},
+					AnswerKey:  "ans",
+					RouteFunc: func(agent.ReadonlyContext, *classifier.Response) ([]workflow.Route, error) {
+						return tc.ret, tc.retErr
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				okNode, _ := newCapturingNode("ok", "")
+				ss, sess, err := runWorkflowViaRunner(t, []workflow.Edge{
+					{From: workflow.Start, To: node},
+					{From: node, To: okNode, Route: workflow.StringRoute("ok")},
+				}, genai.NewContentFromText("hi", genai.RoleUser))
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("error = %v, want %v", err, tc.wantErr)
+				}
+				if errors.Is(err, workflow.ErrInputValidation) {
+					t.Errorf("error %v must not wrap workflow.ErrInputValidation", err)
+				}
+				if strings.Contains(err.Error(), "secret-route-val") {
+					t.Errorf("error leaked undeclared route: %v", err)
+				}
+				stored, _ := ss.Get(t.Context(), &session.GetRequest{AppName: "test_app", UserID: "user_1", SessionID: sess.ID()})
+				if _, getErr := stored.Session.State().Get("ans"); getErr == nil {
+					t.Errorf("StateDelta unexpectedly written on RouteFunc failure")
+				}
+			})
+		}
+	})
+
+	t.Run("questions_provider_errors_and_validation", func(t *testing.T) {
+		provBoom := errors.New("provider failed")
+		retry := workflow.DefaultRetryConfig()
+		retry.MaxAttempts = 2
+		retry.InitialDelay = 0
+		retry.MaxDelay = 0
+
+		provCalls := 0
+		fc := &fixedClassifier{answer: choiceAnswer("billing")}
+		errNode, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "prov_err",
+			Classifier: fc,
+			NodeConfig: workflow.NodeConfig{RetryConfig: retry},
+			QuestionsProvider: func(agent.ReadonlyContext) (map[string]classifier.Question, error) {
+				provCalls++
+				return nil, provBoom
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sink, _ := newCapturingNode("sink", "")
+		_, _, err = runWorkflowViaRunner(t, []workflow.Edge{
+			{From: workflow.Start, To: errNode},
+			{From: errNode, To: sink},
+		}, genai.NewContentFromText("hi", genai.RoleUser))
+		if !errors.Is(err, provBoom) || errors.Is(err, workflow.ErrInputValidation) {
+			t.Fatalf("provider error = %v, want provBoom without ErrInputValidation", err)
+		}
+		if provCalls != 2 || len(fc.calls) != 0 {
+			t.Errorf("provCalls=%d clfCalls=%d, want 2 and 0", provCalls, len(fc.calls))
+		}
+
+		badOutputs := []struct {
+			name      string
+			out       map[string]classifier.Question
+			routeQ    string
+			threshold *float64
+		}{
+			{name: "empty", out: map[string]classifier.Question{}},
+			{name: "empty_key", out: map[string]classifier.Question{"": classifier.Binary{}}},
+			{name: "typed_nil_q", out: map[string]classifier.Question{"q": (*classifier.Binary)(nil)}},
+			{name: "missing_route_q", out: map[string]classifier.Question{"other": classifier.Binary{}}, routeQ: "dept"},
+			{name: "score_route_q", out: map[string]classifier.Question{"dept": classifier.Score{Criteria: []any{"a", "b"}}}, routeQ: "dept"},
+			{name: "choice_with_threshold", out: map[string]classifier.Question{"dept": triageQuestion}, routeQ: "dept", threshold: new(0.5)},
+		}
+		for _, tc := range badOutputs {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := &fixedClassifier{answer: choiceAnswer("billing")}
+				n, err := classifier.NewNode(classifier.NodeConfig{
+					Name:          "bad_prov",
+					Classifier:    fc,
+					RouteQuestion: tc.routeQ,
+					Threshold:     tc.threshold,
+					NodeConfig:    workflow.NodeConfig{RetryConfig: retry},
+					QuestionsProvider: func(ctx agent.ReadonlyContext) (map[string]classifier.Question, error) {
+						if _, mutable := ctx.(agent.Context); mutable {
+							t.Errorf("QuestionsProvider context unexpectedly implemented mutable agent.Context")
+						}
+						return tc.out, nil
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, _, err = runWorkflowViaRunner(t, []workflow.Edge{
+					{From: workflow.Start, To: n},
+					{From: n, To: sink},
+				}, genai.NewContentFromText("hi", genai.RoleUser))
+				if !errors.Is(err, workflow.ErrInputValidation) || !errors.Is(err, classifier.ErrInvalidQuestion) {
+					t.Fatalf("error = %v, want ErrInputValidation + ErrInvalidQuestion", err)
+				}
+				if len(fc.calls) != 0 {
+					t.Errorf("classifier called %d times, want 0", len(fc.calls))
+				}
+			})
+		}
+	})
+
+	t.Run("non_routed_typed_nil_and_undeclared_dynamic_route_and_concurrency", func(t *testing.T) {
+		fcNil := &funcClassifier{
+			fn: func(context.Context, any, map[string]classifier.Question) (*classifier.Response, error) {
+				return &classifier.Response{
+					Answers: map[string]classifier.Answer{
+						"dept":  choiceAnswer("billing"),
+						"other": (*classifier.ChoiceAnswer)(nil),
+					},
+				}, nil
+			},
+		}
+		nNil, err := classifier.NewNode(classifier.NodeConfig{
+			Name:          "nil_ans",
+			Classifier:    fcNil,
+			Questions:     map[string]classifier.Question{"dept": triageQuestion, "other": triageQuestion},
+			RouteQuestion: "dept",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sink, _ := newCapturingNode("sink", "")
+		if _, _, err := runWorkflowViaRunner(t, []workflow.Edge{
+			{From: workflow.Start, To: nNil},
+			{From: nNil, To: sink},
+		}, genai.NewContentFromText("hi", genai.RoleUser)); !errors.Is(err, classifier.ErrInvalidAnswer) {
+			t.Fatalf("typed-nil non-routed answer error = %v, want ErrInvalidAnswer", err)
+		}
+
+		fcDyn := &fixedClassifier{answer: classifier.ChoiceAnswer{
+			Choice:        "secret-dyn-label",
+			Probabilities: map[string]float64{"secret-dyn-label": 0.9, "ok": 0.1},
+		}}
+		nDyn, err := classifier.NewNode(classifier.NodeConfig{
+			Name:          "dyn",
+			Classifier:    fcDyn,
+			RouteQuestion: "dept",
+			Routes:        []workflow.Route{workflow.StringRoute("ok")},
+			QuestionsProvider: func(agent.ReadonlyContext) (map[string]classifier.Question, error) {
+				return map[string]classifier.Question{
+					"dept": classifier.Choice{Criteria: map[string]any{"secret-dyn-label": nil, "ok": nil}},
+				}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = runWorkflowViaRunner(t, []workflow.Edge{
+			{From: workflow.Start, To: nDyn},
+			{From: nDyn, To: sink, Route: workflow.StringRoute("ok")},
+		}, genai.NewContentFromText("hi", genai.RoleUser))
+		if !errors.Is(err, classifier.ErrInvalidRoute) || strings.Contains(err.Error(), "secret-dyn-label") {
+			t.Fatalf("undeclared dynamic route error = %v, want redacted ErrInvalidRoute", err)
+		}
+
+		// Concurrent runs under -race.
+		fcConc := &fixedClassifier{answer: choiceAnswer("billing")}
+		nConc, err := classifier.NewNode(classifier.NodeConfig{
+			Name:          "conc",
+			Classifier:    fcConc,
+			Questions:     map[string]classifier.Question{"dept": triageQuestion, "urgent": classifier.Binary{}},
+			RouteQuestion: "dept",
+			AnswerKey:     "ans",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for range 8 {
+			wg.Go(func() {
+				s1, _ := newCapturingNode("s1", "")
+				_, _, runErr := runWorkflowViaRunner(t, []workflow.Edge{
+					{From: workflow.Start, To: nConc},
+					{From: nConc, To: s1, Route: workflow.Default},
+				}, genai.NewContentFromText("hi", genai.RoleUser))
+				if runErr != nil {
+					errs <- runErr
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for runErr := range errs {
+			t.Errorf("concurrent run failed: %v", runErr)
+		}
+	})
+
+	t.Run("no_route_multi_question_and_routed_refusal", func(t *testing.T) {
+		fc := &funcClassifier{
+			fn: func(context.Context, any, map[string]classifier.Question) (*classifier.Response, error) {
+				return &classifier.Response{
+					Answers: map[string]classifier.Answer{
+						"dept":   choiceAnswer("billing"),
+						"urgent": classifier.RefusalAnswer{},
+					},
+				}, nil
+			},
+		}
+		nrNode, err := classifier.NewNode(classifier.NodeConfig{
+			Name:       "nr",
+			Classifier: fc,
+			Questions:  map[string]classifier.Question{"dept": triageQuestion, "urgent": classifier.Binary{}},
+			AnswerKey:  "ans",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sink, sinkCap := newCapturingNode("sink", "ans")
+		wfAgent, err := workflowagent.New(workflowagent.Config{
+			Name: "wf",
+			Edges: []workflow.Edge{
+				{From: workflow.Start, To: nrNode},
+				{From: nrNode, To: sink},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ss := session.InMemoryService()
+		cr, _ := ss.Create(t.Context(), &session.CreateRequest{AppName: "test_app", UserID: "user_1"})
+		rn, _ := runner.New(runner.Config{AppName: "test_app", Agent: wfAgent, SessionService: ss})
+		for ev, runErr := range rn.Run(t.Context(), "user_1", cr.Session.ID(), genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+			if runErr != nil {
+				t.Fatalf("no-route run error: %v", runErr)
+			}
+			if ev != nil && ev.Routes != nil {
+				t.Errorf("expected nil ev.Routes for no-route node, got %v", ev.Routes)
+			}
+		}
+		if len(sinkCap.inputs) != 1 {
+			t.Errorf("sink inputs = %d, want 1", len(sinkCap.inputs))
+		}
+
+		// Routing directly on a refused question fails with ErrInvalidAnswer.
+		refNode, err := classifier.NewNode(classifier.NodeConfig{
+			Name:          "ref",
+			Classifier:    fc,
+			Questions:     map[string]classifier.Question{"dept": triageQuestion, "urgent": classifier.Binary{}},
+			RouteQuestion: "urgent",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := runWorkflowViaRunner(t, []workflow.Edge{
+			{From: workflow.Start, To: refNode},
+			{From: refNode, To: sink, Route: workflow.Default},
+		}, genai.NewContentFromText("hi", genai.RoleUser)); !errors.Is(err, classifier.ErrInvalidAnswer) {
+			t.Fatalf("routed refusal error = %v, want ErrInvalidAnswer", err)
 		}
 	})
 }

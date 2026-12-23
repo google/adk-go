@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 
@@ -96,9 +97,7 @@ func convertEventSpan(span services.DebugSpan) map[string]any {
 		"parent_span_id": span.ParentSpanID,
 		"logs":           logs,
 	}
-	for k, v := range span.Attributes {
-		flattened[string(k)] = v
-	}
+	maps.Copy(flattened, span.Attributes)
 	return flattened
 }
 
@@ -167,9 +166,10 @@ func (c *DebugAPIController) EventGraphHandler(rw http.ResponseWriter, req *http
 	fr := functionalResponses(event)
 
 	if len(fc) > 0 {
+		// A call goes from the agent to the tool; a response comes back.
 		for _, f := range fc {
 			if f.Name != "" {
-				highlightedPairs = append(highlightedPairs, []string{f.Name, event.Author})
+				highlightedPairs = append(highlightedPairs, []string{event.Author, f.Name})
 			}
 		}
 	} else if len(fr) > 0 {

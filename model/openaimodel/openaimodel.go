@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -68,9 +69,8 @@ type ClientConfig struct {
 // A turn left with nothing to read reports the same wording in ErrorCode and
 // ErrorMessage instead, which callers treat as a failed turn.
 //
-// It reaches in-process callers, session storage and A2A metadata, but not
-// REST: server/adkrest maps events field by field and omits CustomMetadata, so
-// an ADK Web consumer sees the FinishReason alone.
+// It reaches in-process callers, session storage, A2A metadata, and REST
+// event responses. REST filters internal custom metadata keys.
 const FinishMessageKey = "openai_finish_message"
 
 // NewModel constructs a model talking to the API named by cfg.
@@ -94,10 +94,20 @@ func NewModel(_ context.Context, modelName string, cfg *ClientConfig) (model.LLM
 	}
 	opts = append(opts, cfg.Options...)
 	client := openai.NewClient(opts...)
+	// openai-go applies OPENAI_BASE_URL whenever it is set, even to "", and an
+	// option may change the base URL without a way to inspect it.
+	_, envBaseURL := os.LookupEnv("OPENAI_BASE_URL")
+	openAIEndpoint := cfg.BaseURL == "" && !envBaseURL && len(cfg.Options) == 0
 	switch cfg.API {
 	case "", APIResponses:
+		if openAIEndpoint {
+			return responses.OpenAIModel{Model: responses.New(&client, modelName)}, nil
+		}
 		return responses.New(&client, modelName), nil
 	case APIChatCompletions:
+		if openAIEndpoint {
+			return completions.OpenAIModel{Model: completions.New(&client, modelName)}, nil
+		}
 		return completions.New(&client, modelName), nil
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedAPI, cfg.API)

@@ -29,6 +29,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/llminternal/converters"
+	"google.golang.org/adk/v2/internal/telemetry/genaiprovider"
 	"google.golang.org/adk/v2/model"
 
 	"google.golang.org/adk/v2/model/openaimodel/internal/shared"
@@ -45,6 +46,21 @@ type Model struct {
 // one itself.
 func (m *Model) Name() string { return m.name }
 
+func (m *Model) Capabilities() model.Capabilities {
+	return model.Capabilities{AcceptsOutputSchemaAndTools: true}
+}
+
+// RunHTTPOptions returns the fields of a run's HTTP options the Responses
+// endpoint accepts; see shared.RunHTTPOptions.
+func (m *Model) RunHTTPOptions(opts *genai.HTTPOptions) *genai.HTTPOptions {
+	return shared.RunHTTPOptions(opts)
+}
+
+// RunLabels returns no labels, because the Responses API has no request
+// labels. The agent flow therefore merges none of a run's labels into a
+// request (see agent.RunConfig.Labels).
+func (m *Model) RunLabels(map[string]string) map[string]string { return nil }
+
 // GenerateContent converts a generic LLMRequest into an OpenAI-specific request,
 // then calls the OpenAI API. It handles both streaming and non-streaming responses.
 func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
@@ -55,6 +71,7 @@ func (m *Model) GenerateContent(ctx context.Context, req *model.LLMRequest, stre
 	if err != nil {
 		return shared.SingleErrorSequence(err)
 	}
+	params.Input.OfInputItemList = appendContinuation(params.Input.OfInputItemList)
 	timeout := shared.RequestTimeout(req.Config)
 	if stream {
 		return m.generateStream(ctx, params, timeout)
@@ -85,6 +102,7 @@ func (m *Model) generate(ctx context.Context, params oairesponses.ResponseNewPar
 			yield(nil, err)
 			return
 		}
+		traceInvalidUsage(ctx, resp.Usage)
 		llmResp := converters.Genai2LLMResponse(genaiResp)
 		attachMetadata(llmResp, resp)
 		attachFinishSignal(llmResp, resp, false)
@@ -215,7 +233,7 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 			// No aggregated turn and nothing to rebuild one from.
 			return
 		}
-		if err := adoptTerminalCalls(final, term); err != nil {
+		if err := adoptTerminalCalls(final, term, translator.itemIDFallbacks); err != nil {
 			yield(nil, err)
 			return
 		}
@@ -239,7 +257,7 @@ func (m *Model) generateStream(ctx context.Context, params oairesponses.Response
 			trace.SpanFromContext(ctx).AddEvent("openai.terminal_response_conversion_failed",
 				trace.WithAttributes(attribute.String("error.type", errorType)))
 		}
-		finalizeStreamResponse(final, term)
+		finalizeStreamResponse(ctx, final, term)
 		yield(final, nil)
 	}
 }
@@ -287,7 +305,7 @@ func carriesResponse(resp *oairesponses.Response) bool {
 // there may omit "id" on the terminal item too, so merging dispatches one call
 // twice. Only the calls are the event's — they keep the position the turn's own
 // calls held, so streaming and blocking agree on the shape of one response.
-func adoptTerminalCalls(final *model.LLMResponse, term terminalEvent) error {
+func adoptTerminalCalls(final *model.LLMResponse, term terminalEvent, itemIDFallbacks map[*genai.FunctionCall]bool) error {
 	if !term.seen {
 		return nil
 	}
@@ -315,14 +333,31 @@ func adoptTerminalCalls(final *model.LLMResponse, term terminalEvent) error {
 	// Seeded with every ID the event states, so lending one cannot collide with
 	// an ID a later item claims for itself.
 	lent := make(map[string]bool, len(items))
+	terminalNameCounts := make(map[string]int, len(items))
 	for _, item := range items {
+		terminalNameCounts[item.Name]++
 		if item.CallID != "" {
 			lent[item.CallID] = true
 		}
 	}
+	// Reserve calls whose streamed ID came from item_id for the terminal item
+	// that identifies them, even if that item comes later in the output.
+	itemMatches := make(map[string]*genai.FunctionCall)
+	for _, call := range streamedCalls {
+		if !itemIDFallbacks[call] {
+			continue
+		}
+		for _, item := range items {
+			if item.ID == call.ID && namesAgree(item, call) {
+				itemMatches[call.ID] = call
+				break
+			}
+		}
+	}
 	restored := make(map[*genai.FunctionCall]bool, len(streamedCalls))
 	for nth, item := range items {
-		streamed := streamedCounterpart(item, nth, streamedCalls, paired)
+		uniqueTerminalName := terminalNameCounts[item.Name] == 1
+		streamed := streamedCounterpart(item, nth, streamedCalls, paired, uniqueTerminalName, itemMatches)
 		part, err := convertFunctionCall(item)
 		if err != nil {
 			if streamed == nil {
@@ -389,25 +424,28 @@ func adoptTerminalCalls(final *model.LLMResponse, term terminalEvent) error {
 // [restoreUnstated] fills arguments from whatever this returns and a wrong
 // pairing does so silently:
 //
-//  1. The call ID, the only identity both lists share, and the only pairing
-//     left once the counts differ.
-//  2. The tool's name, when exactly one streamed call bears it — the key for
-//     an item whose missing call ID leaves the first one unusable.
-//  3. Position, wrong on its own for an event listing the same calls in
+//  1. The call ID, which identifies the same call in both lists.
+//  2. The item ID, when the stream used it in place of a call ID.
+//  3. The tool's name, when exactly one call in each list bears it. A name
+//     shared by multiple terminal calls cannot identify which one streamed.
+//  4. Position, wrong on its own for an event listing the same calls in
 //     another order.
 //
 // [namesAgree] gates every tier, so arguments never cross from one tool to
 // another. Two calls to one tool, reordered and identified by neither, stay out
 // of reach: nothing tells them apart.
-func streamedCounterpart(item oairesponses.ResponseOutputItemUnion, nth int, streamed []*genai.FunctionCall, paired bool) *genai.FunctionCall {
+func streamedCounterpart(item oairesponses.ResponseOutputItemUnion, nth int, streamed []*genai.FunctionCall, paired, uniqueTerminalName bool, itemMatches map[string]*genai.FunctionCall) *genai.FunctionCall {
 	if item.CallID != "" {
 		for _, call := range streamed {
-			if call.ID == item.CallID && namesAgree(item, call) {
+			if call.ID == item.CallID && itemMatches[call.ID] != call && namesAgree(item, call) {
 				return call
 			}
 		}
 	}
-	if item.Name != "" {
+	if matched := itemMatches[item.ID]; matched != nil && namesAgree(item, matched) {
+		return matched
+	}
+	if uniqueTerminalName && item.Name != "" {
 		var named *genai.FunctionCall
 		for _, call := range streamed {
 			if call.Name != item.Name {
@@ -420,12 +458,15 @@ func streamedCounterpart(item oairesponses.ResponseOutputItemUnion, nth int, str
 			}
 			named = call
 		}
-		if named != nil {
+		if named != nil && itemMatches[named.ID] != named {
 			return named
 		}
 	}
-	if paired && nth < len(streamed) && namesAgree(item, streamed[nth]) {
-		return streamed[nth]
+	if paired && nth < len(streamed) {
+		call := streamed[nth]
+		if itemMatches[call.ID] != call && namesAgree(item, call) {
+			return call
+		}
 	}
 	return nil
 }
@@ -462,7 +503,7 @@ func eventLeadsWithCall(items []oairesponses.ResponseOutputItemUnion) bool {
 // takes none, and an empty string is the provider saying so poorly. streamed is
 // the call this item restates, as [streamedCounterpart] pairs them, and is nil
 // when the lists offer no way to say which that is: restoring from the wrong
-// one would report arguments the model passed to a different tool.
+// one would report arguments the model passed to a different call.
 //
 // argsUsable is false for an item that stated no arguments and for one whose
 // arguments no caller can read, which lose the same thing; idFree is false once
@@ -497,11 +538,11 @@ func restoreUnstated(part *genai.Part, streamed *genai.FunctionCall, argsUsable,
 // OpenAI response is in reach — hence the fields copied here, which are what
 // let a streamed turn report what the same turn reports unstreamed. An erroring
 // stream never arrives: the error ends the turn in place of TurnComplete.
-func finalizeStreamResponse(final *model.LLMResponse, term terminalEvent) {
+func finalizeStreamResponse(ctx context.Context, final *model.LLMResponse, term terminalEvent) {
 	final.TurnComplete = true
 	if term.resp != nil {
 		attachMetadata(final, term.resp)
-		final.ModelVersion = string(term.resp.Model)
+		final.ModelVersion = term.resp.Model
 	}
 	if !term.seen {
 		// The model never said why it stopped, and finishReason would read that
@@ -513,6 +554,7 @@ func finalizeStreamResponse(final *model.LLMResponse, term terminalEvent) {
 	}
 	// term.seen implies term.resp != nil.
 	final.UsageMetadata = convertUsage(term.resp.Usage)
+	traceInvalidUsage(ctx, term.resp.Usage)
 	final.FinishReason = finishReason(term.resp, term.incomplete)
 	final.LogprobsResult = logprobsFor(term.resp, shared.AnswerText(final.Content))
 	attachFinishSignal(final, term.resp, term.incomplete)
@@ -578,4 +620,16 @@ func attachMetadata(resp *model.LLMResponse, openaiResp *oairesponses.Response) 
 // New returns a Model talking to the Responses API as modelName.
 func New(client *openai.Client, modelName string) *Model {
 	return &Model{client: client, name: modelName}
+}
+
+// OpenAIModel is a [Model] served by OpenAI's own endpoint.
+type OpenAIModel struct {
+	*Model
+}
+
+var _ genaiprovider.Reporter = OpenAIModel{}
+
+// GenAIProvider returns openai.
+func (OpenAIModel) GenAIProvider() genaiprovider.Name {
+	return "openai"
 }

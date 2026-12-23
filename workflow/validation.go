@@ -135,8 +135,13 @@ func validateUniqueNames(edges []Edge) error {
 	return nil
 }
 
-// validateStartNodePresent checks that there is at least one edge starting from the start node.
+// validateStartNodePresent checks that there is at least one edge starting
+// from the start node. An empty edge set is valid: the workflow runs and
+// produces no output.
 func validateStartNodePresent(edges []Edge) error {
+	if len(edges) == 0 {
+		return nil
+	}
 	for _, edge := range edges {
 		if edge.From == Start {
 			return nil
@@ -570,9 +575,9 @@ func (r MultiRoute[T]) summarizeMultiRoute() []workflowroute.Value {
 		case BoolRoute:
 			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindBool, Label: strconv.FormatBool(bool(v))})
 		case int:
-			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(v)})
+			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(v)})
 		case IntRoute:
-			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(int(v))})
+			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(int(v))})
 		default:
 			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: fmt.Sprintf("%T", a)})
 		}
@@ -591,7 +596,7 @@ func summarizeOutgoingEdges(edges []Edge) workflowroute.OutgoingSummary {
 		case BoolRoute:
 			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindBool, Label: strconv.FormatBool(bool(r))})
 		case IntRoute:
-			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(int(r))})
+			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(int(r))})
 		case multiRouteSummarizer:
 			out.Routes = append(out.Routes, r.summarizeMultiRoute()...)
 		default:

@@ -14,13 +14,7 @@
 
 package googlellm
 
-import (
-	"testing"
-
-	"google.golang.org/genai"
-
-	"google.golang.org/adk/v2/model"
-)
+import "testing"
 
 func TestIsGemini25OrLower(t *testing.T) {
 	testCases := []struct {
@@ -99,6 +93,80 @@ func TestIsGeminiModel(t *testing.T) {
 	}
 }
 
+// TestGeminiVersionChecks checks that a Gemini name with no version number
+// counts as newer than every numbered version, except for the names that
+// predate Gemini 3.
+func TestGeminiVersionChecks(t *testing.T) {
+	testCases := []struct {
+		model          string
+		gemini2Plus    bool // IsGemini2OrAbove
+		gemini25Lower  bool // IsGemini25OrLower
+		gemini3xLive   bool // IsGemini3xLive
+		liveTranslate  bool // isGeminiLiveTranslate
+		unnumberedLive bool // IsUnnumberedGeminiLive
+	}{
+		// Numbered.
+		{"gemini-1.5-pro", false, true, false, false, false},
+		{"gemini-2.0-flash", true, true, false, false, false},
+		{"gemini-2.5-flash-native-audio-latest", true, true, false, false, false},
+		{"gemini-3-pro-preview", true, false, false, false, false},
+		{"gemini-3.1-flash-live-preview", true, false, true, false, false},
+		{"gemini-3.5-live-translate-preview", true, false, false, true, false},
+		// No version number.
+		{"gemini-flash-latest", true, false, false, false, false},
+		{"gemini-pro-latest", true, false, false, false, false},
+		{"gemini-flash-lite-latest", true, false, false, false, false},
+		{"gemini-early-exp", true, false, false, false, false},
+		{"gemini-flash-early-exp", true, false, false, false, false},
+		{"gemini-exp-latest", true, false, false, false, false},
+		{"gemini-flash-live-latest", true, false, true, false, true},
+		{"gemini-live-translate-latest", true, false, false, true, false},
+		{"gemini-flash-live-translate-latest", true, false, false, true, false},
+		// No version number, behind a path or provider prefix.
+		{"models/gemini-flash-latest", true, false, false, false, false},
+		{"projects/p/locations/global/publishers/google/models/gemini-pro-latest", true, false, false, false, false},
+		{"gemini/gemini-flash-latest", true, false, false, false, false},
+		{"models/gemini-flash-live-latest", true, false, true, false, true},
+		{"models/gemini-live-translate-latest", true, false, false, true, false},
+		// No version number, but older than Gemini 3.
+		{"gemini-pro", false, true, false, false, false},
+		{"gemini-pro-vision", false, true, false, false, false},
+		{"gemini-ultra", false, true, false, false, false},
+		{"gemini-ultra-vision", false, true, false, false, false},
+		{"gemini-exp-1206", false, true, false, false, false},
+		{"gemini-live-2.5-flash-native-audio", false, true, false, false, false},
+		{"gemini-robotics-er-1.5-preview", false, true, false, false, false},
+		{"models/gemini-pro", false, true, false, false, false},
+		{"projects/p/locations/us-central1/publishers/google/models/gemini-live-2.5-flash-native-audio", false, true, false, false, false},
+		// Not a Gemini name.
+		{"gemini-", false, false, false, false, false},
+		{"my-gemini-flash-latest", false, false, false, false, false},
+		{"my-gemini-pro", false, false, false, false, false},
+		{"my-gemini-live-translate-latest", false, false, false, false, false},
+		{"gemma-3-27b-it", false, false, false, false, false},
+		{"claude-sonnet-4-5", false, false, false, false, false},
+		{"", false, false, false, false, false},
+	}
+
+	for _, tc := range testCases {
+		if got := IsGemini2OrAbove(tc.model); got != tc.gemini2Plus {
+			t.Errorf("IsGemini2OrAbove(%q) = %v, want %v", tc.model, got, tc.gemini2Plus)
+		}
+		if got := IsGemini25OrLower(tc.model); got != tc.gemini25Lower {
+			t.Errorf("IsGemini25OrLower(%q) = %v, want %v", tc.model, got, tc.gemini25Lower)
+		}
+		if got := IsGemini3xLive(tc.model); got != tc.gemini3xLive {
+			t.Errorf("IsGemini3xLive(%q) = %v, want %v", tc.model, got, tc.gemini3xLive)
+		}
+		if got := isGeminiLiveTranslate(tc.model); got != tc.liveTranslate {
+			t.Errorf("isGeminiLiveTranslate(%q) = %v, want %v", tc.model, got, tc.liveTranslate)
+		}
+		if got := IsUnnumberedGeminiLive(tc.model); got != tc.unnumberedLive {
+			t.Errorf("IsUnnumberedGeminiLive(%q) = %v, want %v", tc.model, got, tc.unnumberedLive)
+		}
+	}
+}
+
 func TestIsGemini3xLive(t *testing.T) {
 	testCases := []struct {
 		model string
@@ -122,81 +190,3 @@ func TestIsGemini3xLive(t *testing.T) {
 		}
 	}
 }
-
-func TestNeedsOutputSchemaProcessor(t *testing.T) {
-	testCases := []struct {
-		name    string
-		model   string
-		variant genai.Backend
-		want    bool
-	}{
-		{"Gemini2.0_Vertex", "gemini-2.0-flash", genai.BackendVertexAI, false},
-		{"Gemini2.0_GeminiAPI", "gemini-2.0-flash", genai.BackendGeminiAPI, true},
-		{"NonGemini_Vertex", "not-a-gemini", genai.BackendVertexAI, false},
-		// Gemini API never supports output schema + tools natively, so the
-		// processor is required regardless of version.
-		{"Gemini3.0_GeminiAPI", "gemini-3.0", genai.BackendGeminiAPI, true},
-		{"Gemini3.0_Vertex", "gemini-3.0", genai.BackendVertexAI, false},
-		// Non-Vertex backends (incl. unspecified) need the processor too.
-		{"CustomGemini2", "gemini-2.0-hack", genai.BackendUnspecified, true},
-		{"CustomGemini3", "gemini-3.0-hack", genai.BackendUnspecified, true},
-		// Gemini 1.x on Vertex predates native combo support → processor.
-		{"Gemini1.5_Vertex", "gemini-1.5-pro", genai.BackendVertexAI, true},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := NeedsOutputSchemaProcessor(&mockGoogleLLM{
-				variant: tc.variant,
-				nameVal: tc.model,
-			})
-			if got != tc.want {
-				t.Errorf("NeedsOutputSchemaProcessor(%q) = %v, want %v", tc.model, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestCanUseOutputSchemaWithTools(t *testing.T) {
-	testCases := []struct {
-		name    string
-		model   string
-		variant genai.Backend
-		want    bool
-	}{
-		{"Gemini2.0_Vertex", "gemini-2.0-flash", genai.BackendVertexAI, true},
-		{"Gemini3.0_Vertex", "gemini-3.0", genai.BackendVertexAI, true},
-		{"Gemini1.5_Vertex", "gemini-1.5-pro", genai.BackendVertexAI, false},
-		{"Gemini3.0_GeminiAPI", "gemini-3.0", genai.BackendGeminiAPI, false},
-		{"Gemini2.0_GeminiAPI", "gemini-2.0-flash", genai.BackendGeminiAPI, false},
-		{"NonGemini_Vertex", "not-a-gemini", genai.BackendVertexAI, false},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := CanUseOutputSchemaWithTools(&mockGoogleLLM{
-				variant: tc.variant,
-				nameVal: tc.model,
-			})
-			if got != tc.want {
-				t.Errorf("CanUseOutputSchemaWithTools(%q) = %v, want %v", tc.model, got, tc.want)
-			}
-		})
-	}
-}
-
-type mockGoogleLLM struct {
-	model.LLM
-	variant genai.Backend
-	nameVal string
-}
-
-func (m *mockGoogleLLM) GetGoogleLLMVariant() genai.Backend {
-	return m.variant
-}
-
-func (m *mockGoogleLLM) Name() string {
-	return m.nameVal
-}
-
-var _ GoogleLLM = (*mockGoogleLLM)(nil)

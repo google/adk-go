@@ -15,7 +15,9 @@
 package adka2a
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/google/go-cmp/cmp"
@@ -23,10 +25,14 @@ import (
 )
 
 func TestPartsTwoWayConversion(t *testing.T) {
+	t.Setenv(allowAllEnv, "")
 	testCases := []struct {
-		name                   string
-		a2aPart                *a2a.Part
-		genaiPart              *genai.Part
+		name      string
+		a2aPart   *a2a.Part
+		genaiPart *genai.Part
+		// genaiFromA2A is what ToGenAIParts returns for a2aPart, when it
+		// differs from genaiPart.
+		genaiFromA2A           *genai.Part
 		longRunningFunctionIDs []string
 	}{
 		{
@@ -46,13 +52,16 @@ func TestPartsTwoWayConversion(t *testing.T) {
 		{
 			name: "file uri",
 			a2aPart: func() *a2a.Part {
-				p := a2a.NewFileURLPart("ftp://cat.com", "image/jpeg")
+				p := a2a.NewFileURLPart("https://cat.example.com/cat.jpeg", "image/jpeg")
 				p.Filename = "cat.jpeg"
 				return p
 			}(),
 			genaiPart: &genai.Part{
-				FileData: &genai.FileData{FileURI: "ftp://cat.com", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
+				FileData: &genai.FileData{FileURI: "https://cat.example.com/cat.jpeg", MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
 			},
+			// The default file URI policy denies the URI, which AllowAll
+			// would admit.
+			genaiFromA2A: genai.NewPartFromText(`[File reference not loaded: name="cat.jpeg", mime="image/jpeg"]`),
 		},
 		{
 			name: "file bytes",
@@ -64,6 +73,19 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			}(),
 			genaiPart: &genai.Part{
 				InlineData: &genai.Blob{Data: []byte{0xfF}, MIMEType: "image/jpeg", DisplayName: "cat.jpeg"},
+			},
+		},
+		{
+			name: "file bytes with video metadata",
+			a2aPart: func() *a2a.Part {
+				p := a2a.NewRawPart([]byte{0xfF})
+				p.MediaType = "video/mp4"
+				p.SetMeta("adk_video_metadata", map[string]any{"startOffset": "10s", "endOffset": "25s", "fps": 2.0})
+				return p
+			}(),
+			genaiPart: &genai.Part{
+				InlineData:    &genai.Blob{Data: []byte{0xfF}, MIMEType: "video/mp4"},
+				VideoMetadata: &genai.VideoMetadata{StartOffset: 10 * time.Second, EndOffset: 25 * time.Second, FPS: new(2.0)},
 			},
 		},
 		{
@@ -172,10 +194,85 @@ func TestPartsTwoWayConversion(t *testing.T) {
 			if err != nil {
 				t.Errorf("toGenAIParts() error = %v, want nil", err)
 			}
-			if diff := cmp.Diff([]*genai.Part{tc.genaiPart}, toGenAI); diff != "" {
+			wantGenAI := tc.genaiPart
+			if tc.genaiFromA2A != nil {
+				wantGenAI = tc.genaiFromA2A
+			}
+			if diff := cmp.Diff([]*genai.Part{wantGenAI}, toGenAI); diff != "" {
 				t.Errorf("toGenAIParts() wrong result (+got,-want)\ngot = %v\nwant = %v\ndiff = %s", toA2A, tc.a2aPart, diff)
 			}
 		})
+	}
+}
+
+func TestPartsFileURICarriesVideoMetadata(t *testing.T) {
+	// A video is usually sent by URI with an offset range selecting the clip
+	// the agent should look at, so losing the range on the way out hands the
+	// peer the whole video. genai documents the field for a part whose video
+	// is in either inline_data or file_data.
+	t.Setenv(allowAllEnv, "true")
+
+	genaiPart := &genai.Part{
+		FileData:      &genai.FileData{FileURI: "gs://bucket/lecture.mp4", MIMEType: "video/mp4"},
+		VideoMetadata: &genai.VideoMetadata{StartOffset: 60 * time.Second, EndOffset: 90 * time.Second},
+	}
+	a2aPart := func() *a2a.Part {
+		p := a2a.NewFileURLPart("gs://bucket/lecture.mp4", "video/mp4")
+		p.SetMeta("adk_video_metadata", map[string]any{"startOffset": "60s", "endOffset": "90s"})
+		return p
+	}()
+
+	t.Run("out", func(t *testing.T) {
+		got, err := ToA2AParts([]*genai.Part{genaiPart}, nil)
+		if err != nil {
+			t.Fatalf("ToA2AParts() error = %v", err)
+		}
+		if diff := cmp.Diff([]*a2a.Part{a2aPart}, got); diff != "" {
+			t.Errorf("ToA2AParts() wrong result (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("back", func(t *testing.T) {
+		got, err := ToGenAIParts([]*a2a.Part{a2aPart})
+		if err != nil {
+			t.Fatalf("ToGenAIParts() error = %v", err)
+		}
+		if diff := cmp.Diff([]*genai.Part{genaiPart}, got); diff != "" {
+			t.Errorf("ToGenAIParts() wrong result (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestPartsFileURIVideoMetadataFollowsTheURIPolicy(t *testing.T) {
+	// A denied URI becomes placeholder text, which carries no media, so the
+	// offsets must not survive it on their own.
+	t.Setenv(allowAllEnv, "")
+
+	p := a2a.NewFileURLPart("gs://bucket/lecture.mp4", "video/mp4")
+	p.SetMeta("adk_video_metadata", map[string]any{"startOffset": "60s", "endOffset": "90s"})
+
+	got, err := ToGenAIParts([]*a2a.Part{p})
+	if err != nil {
+		t.Fatalf("ToGenAIParts() error = %v", err)
+	}
+	want := []*genai.Part{{Text: `[File reference not loaded: name="", mime="video/mp4"]`}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ToGenAIParts() wrong result (-want +got):\n%s", diff)
+	}
+}
+
+func TestPartsFileURIRejectsMalformedVideoMetadata(t *testing.T) {
+	// The same rejection a raw part gets: an offset genai cannot read is
+	// reported rather than dropped, so a clip is never silently widened.
+	t.Setenv(allowAllEnv, "true")
+
+	p := a2a.NewFileURLPart("gs://bucket/lecture.mp4", "video/mp4")
+	p.SetMeta("adk_video_metadata", map[string]any{"startOffset": "a minute in"})
+
+	if _, err := ToGenAIParts([]*a2a.Part{p}); err == nil {
+		t.Fatal("ToGenAIParts() succeeded, want an error")
+	} else if !strings.Contains(err.Error(), "adk_video_metadata") {
+		t.Errorf("ToGenAIParts() error = %v, want it to name adk_video_metadata", err)
 	}
 }
 
@@ -197,6 +294,40 @@ func TestPartsDataPartConversionRoundTrip(t *testing.T) {
 	}
 	if diff := cmp.Diff([]*a2a.Part{a2aPart}, gotbackA2A); diff != "" {
 		t.Fatalf("toA2AParts() wrong result (+got,-want)\ngot = %v\nwant = %v\ndiff = %s", gotbackA2A, a2aPart, diff)
+	}
+}
+
+func TestPartsNonObjectDataPartRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		data any
+	}{
+		{name: "array", data: []any{"a", "b"}},
+		{name: "string", data: "hello"},
+		{name: "number", data: float64(42)},
+		{name: "boolean", data: true},
+		{name: "null", data: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a2aPart := a2a.NewDataPart(tc.data)
+
+			genaiParts, err := ToGenAIParts([]*a2a.Part{a2aPart})
+			if err != nil {
+				t.Fatalf("ToGenAIParts() error = %v, want nil", err)
+			}
+			if len(genaiParts) != 1 {
+				t.Fatalf("ToGenAIParts() returned %d parts, want 1", len(genaiParts))
+			}
+
+			got, err := ToA2AParts(genaiParts, nil)
+			if err != nil {
+				t.Fatalf("ToA2AParts() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff([]*a2a.Part{a2aPart}, got); diff != "" {
+				t.Fatalf("ToA2AParts() wrong result (+got,-want)\ndiff = %s", diff)
+			}
+		})
 	}
 }
 
@@ -234,6 +365,95 @@ func TestToGenAIPartsEmptyText(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("ToGenAIParts() wrong result (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestToGenAIPartsReadsVideoMetadata(t *testing.T) {
+	videoPart := func(meta any) *a2a.Part {
+		p := a2a.NewRawPart([]byte{0xfF})
+		p.MediaType = "video/mp4"
+		p.SetMeta("adk_video_metadata", meta)
+		return p
+	}
+
+	testCases := []struct {
+		name string
+		part *a2a.Part
+		want *genai.Part
+	}{
+		{
+			name: "fps only",
+			part: videoPart(map[string]any{"fps": 30.0}),
+			want: &genai.Part{
+				InlineData:    &genai.Blob{Data: []byte{0xfF}, MIMEType: "video/mp4"},
+				VideoMetadata: &genai.VideoMetadata{FPS: new(30.0)},
+			},
+		},
+		{
+			name: "fractional offsets",
+			part: videoPart(map[string]any{"startOffset": "1.5s", "endOffset": "3.25s"}),
+			want: &genai.Part{
+				InlineData:    &genai.Blob{Data: []byte{0xfF}, MIMEType: "video/mp4"},
+				VideoMetadata: &genai.VideoMetadata{StartOffset: 1500 * time.Millisecond, EndOffset: 3250 * time.Millisecond},
+			},
+		},
+		{
+			name: "null is absent",
+			part: videoPart(nil),
+			want: &genai.Part{InlineData: &genai.Blob{Data: []byte{0xfF}, MIMEType: "video/mp4"}},
+		},
+		{
+			name: "unprefixed key is ignored",
+			part: func() *a2a.Part {
+				p := a2a.NewRawPart([]byte{0xfF})
+				p.MediaType = "video/mp4"
+				p.SetMeta("video_metadata", map[string]any{"fps": 30.0})
+				return p
+			}(),
+			want: &genai.Part{InlineData: &genai.Blob{Data: []byte{0xfF}, MIMEType: "video/mp4"}},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ToGenAIPart(tc.part)
+			if err != nil {
+				t.Fatalf("ToGenAIPart() error = %v, want nil", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("ToGenAIPart() wrong result (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestToGenAIPartsRejectsMalformedVideoMetadata(t *testing.T) {
+	testCases := []struct {
+		name string
+		meta any
+	}{
+		{name: "not an object", meta: "peer-supplied-text"},
+		{name: "unparsable offset", meta: map[string]any{"startOffset": "peer-supplied-offset"}},
+		{name: "non-numeric fps", meta: map[string]any{"fps": "peer-supplied-fps"}},
+		{name: "not encodable", meta: make(chan int)},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := a2a.NewRawPart([]byte{0xfF})
+			p.MediaType = "video/mp4"
+			p.SetMeta("adk_video_metadata", tc.meta)
+
+			got, err := ToGenAIPart(p)
+			if err == nil {
+				t.Fatalf("ToGenAIPart() = %v, want error", got)
+			}
+			// The error goes back to the A2A client and into logs, so it must
+			// not quote what the peer sent.
+			if strings.Contains(err.Error(), "peer-supplied") {
+				t.Errorf("ToGenAIPart() error = %q, want no peer-supplied value in it", err)
 			}
 		})
 	}

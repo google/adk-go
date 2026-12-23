@@ -63,7 +63,7 @@ import (
 
 // resolveUploads calls resolveUploadsForBatch with canDefer enabled for unit
 // tests that exercise upload resolution directly.
-func (b *BatchProcessor) resolveUploads(ctx context.Context, pauseOnCallerDeadline bool, batch []map[string]any) {
+func (b *batchProcessor) resolveUploads(ctx context.Context, pauseOnCallerDeadline bool, batch []map[string]any) {
 	b.resolveUploadsForBatch(ctx, uploadResolveOptions{
 		pauseOnCallerDeadline: pauseOnCallerDeadline,
 		canDefer:              true,
@@ -335,6 +335,7 @@ func TestGCSOffloader_CanceledContext(t *testing.T) {
 }
 
 func TestIsPreconditionFailed(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name string
 		err  error
@@ -357,6 +358,7 @@ func TestIsPreconditionFailed(t *testing.T) {
 }
 
 func TestGCSObjectPath(t *testing.T) {
+	runInParallel(t)
 	ts := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
 	eastern := time.FixedZone("UTC-5", -5*60*60)
 	tests := []struct {
@@ -635,6 +637,7 @@ func (b *barrier) wait() error {
 }
 
 func TestResolveUploads_RewritesTheEntries(t *testing.T) {
+	runInParallel(t)
 	text := "SECRET-TEXT-MARKER" + strings.Repeat("-", 100)
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50},
 		&genai.Content{Role: "user", Parts: []*genai.Part{
@@ -642,7 +645,7 @@ func TestResolveUploads_RewritesTheEntries(t *testing.T) {
 			{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}}},
 		}})
 	off := &fakeOffloader{}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSPathPrefix: "logs", ConnectionID: "us.conn"}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, GCSPathPrefix: "logs", ConnectionID: "us.conn"}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -689,6 +692,7 @@ func TestResolveUploads_RewritesTheEntries(t *testing.T) {
 }
 
 func TestResolveUploads_Authorizer(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name         string
 		connectionID string
@@ -713,7 +717,7 @@ func TestResolveUploads_Authorizer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(7))
-			bp := &BatchProcessor{config: Config{GCSOffloader: &fakeOffloader{}, ConnectionID: tt.connectionID}}
+			bp := &batchProcessor{config: Config{GCSOffloader: &fakeOffloader{}, ConnectionID: tt.connectionID}}
 
 			bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -804,7 +808,7 @@ func TestResolveUploads_FailuresKeepTheInlineForm(t *testing.T) {
 			opts.offload = true
 			off := &fakeOffloader{hook: tt.hook, uri: tt.uri}
 			logger := &recordingLogger{}
-			bp := &BatchProcessor{config: Config{GCSOffloader: off, Logger: logger}, uploadTimeout: tt.timeout}
+			bp := &batchProcessor{config: Config{GCSOffloader: off, Logger: logger}, uploadTimeout: tt.timeout}
 			ctx := tt.ctx
 			if ctx == nil {
 				ctx = context.Background()
@@ -838,6 +842,7 @@ func TestResolveUploads_FailuresKeepTheInlineForm(t *testing.T) {
 }
 
 func TestResolveUploads_OneFailureDoesNotSpoilTheOthers(t *testing.T) {
+	runInParallel(t)
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1), imageContent(2), imageContent(3))
 	off := &fakeOffloader{hook: func(_ context.Context, req GCSUploadRequest) error {
 		if strings.Contains(req.Path, "_c1_") {
@@ -845,7 +850,7 @@ func TestResolveUploads_OneFailureDoesNotSpoilTheOthers(t *testing.T) {
 		}
 		return nil
 	}}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, Logger: &recordingLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, Logger: &recordingLogger{}}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -859,9 +864,10 @@ func TestResolveUploads_OneFailureDoesNotSpoilTheOthers(t *testing.T) {
 }
 
 func TestResolveUploads_UploadsHaveADeadline(t *testing.T) {
+	runInParallel(t)
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
 	off := &fakeOffloader{}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -878,6 +884,7 @@ func TestResolveUploads_UploadsHaveADeadline(t *testing.T) {
 }
 
 func TestResolveUploads_ConcurrencyIsBounded(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name  string
 		limit int
@@ -905,7 +912,7 @@ func TestResolveUploads_ConcurrencyIsBounded(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 				return nil
 			}}
-			bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSMaxConcurrentUploads: tt.limit, Logger: &recordingLogger{}}}
+			bp := &batchProcessor{config: Config{GCSOffloader: off, GCSMaxConcurrentUploads: tt.limit, Logger: &recordingLogger{}}}
 
 			bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -925,11 +932,12 @@ func TestResolveUploads_ConcurrencyIsBounded(t *testing.T) {
 }
 
 func TestResolveUploads_WithoutAnOffloaderThePartsStayInline(t *testing.T) {
+	runInParallel(t)
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
 	opts := partsOptions{maxLen: 1000}
 	want := queuedRow(opts, imageContent(1))[columnContentParts]
 	logger := &recordingLogger{}
-	bp := &BatchProcessor{config: Config{Logger: logger}}
+	bp := &batchProcessor{config: Config{Logger: logger}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -952,6 +960,7 @@ func TestResolveUploads_WithoutAnOffloaderThePartsStayInline(t *testing.T) {
 }
 
 func TestResolveUploads_RowsWithoutUploadsAreLeftAlone(t *testing.T) {
+	runInParallel(t)
 	plain := map[string]any{"event_type": "X", columnContentParts: []map[string]any{{"part_index": 0}}}
 	// Pending uploads that name an entry which is not there are skipped.
 	outOfRange := map[string]any{
@@ -960,7 +969,7 @@ func TestResolveUploads_RowsWithoutUploadsAreLeftAlone(t *testing.T) {
 	}
 	noParts := map[string]any{rawPartsKey: []pendingUpload{{slot: 0, mimeType: "image/png", data: []byte{1}}}}
 	off := &fakeOffloader{}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{plain, outOfRange, noParts})
 
@@ -978,7 +987,8 @@ func TestResolveUploads_RowsWithoutUploadsAreLeftAlone(t *testing.T) {
 }
 
 func TestBatchProcessor_ObjectPath(t *testing.T) {
-	bp := &BatchProcessor{config: Config{GCSPathPrefix: "p"}}
+	runInParallel(t)
+	bp := &batchProcessor{config: Config{GCSPathPrefix: "p"}}
 	u := pendingUpload{contentOrd: 2, partIdx: 3, mimeType: "image/jpeg"}
 
 	t.Run("from the row", func(t *testing.T) {
@@ -1061,6 +1071,7 @@ func inlineImagePart(index int64) map[string]any {
 var ignoreDeadlines = cmpopts.IgnoreFields(uploadAttempt{}, "HasDeadline", "Remaining")
 
 func TestGCSOffloading_HybridInlineAndGCSReference(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 		c.GCSPathPrefix = "logs/"
@@ -1139,6 +1150,7 @@ func TestGCSOffloading_HybridInlineAndGCSReference(t *testing.T) {
 }
 
 func TestGCSOffloading_WithoutAnOffloaderEverythingStaysInline(t *testing.T) {
+	runInParallel(t)
 	// A small MaxInlineTextSize alone does not turn offloading on.
 	p, requests, mCtx := setupTestPluginWithConfig(t, func(c *Config) { c.MaxInlineTextSize = 10 })
 	longText := strings.Repeat("x", 100)
@@ -1161,6 +1173,7 @@ func TestGCSOffloading_WithoutAnOffloaderEverythingStaysInline(t *testing.T) {
 }
 
 func TestGCSOffloading_ContentFormatterRunsBeforeTheUpload(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 		c.MaxInlineTextSize = 20
@@ -1198,6 +1211,7 @@ func TestGCSOffloading_ContentFormatterRunsBeforeTheUpload(t *testing.T) {
 }
 
 func TestGCSOffloading_UploadFailureKeepsThePartsInline(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error {
 		return errors.New("storage unavailable: SECRET-ERR-MARKER")
 	}}
@@ -1234,6 +1248,7 @@ func TestGCSOffloading_UploadFailureKeepsThePartsInline(t *testing.T) {
 }
 
 func TestGCSOffloading_FailedUploadOfCutTextKeepsTheCut(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error { return errors.New("storage unavailable") }}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 		c.MaxContentLen = 50
@@ -1253,6 +1268,7 @@ func TestGCSOffloading_FailedUploadOfCutTextKeepsTheCut(t *testing.T) {
 }
 
 func TestGCSOffloading_TextCutByMaxContentLenIsOffloadedInFull(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	// The text is within the inline limit, but a row cannot keep all of it
 	// inline: MaxContentLen would cut it.
@@ -1275,6 +1291,7 @@ func TestGCSOffloading_TextCutByMaxContentLenIsOffloadedInFull(t *testing.T) {
 }
 
 func TestGCSOffloading_RowsWithoutContentUploadNothing(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, nil)
 	// An LLM_ERROR row has no content, although the request holds an image.
@@ -1302,6 +1319,7 @@ func TestGCSOffloading_RowsWithoutContentUploadNothing(t *testing.T) {
 }
 
 func TestGCSOffloading_PanickingOffloaderLosesNoRows(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error { panic("PANIC-MARKER") }}
 	logger := &recordingLogger{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) { c.Logger = logger })
@@ -1322,6 +1340,7 @@ func TestGCSOffloading_PanickingOffloaderLosesNoRows(t *testing.T) {
 }
 
 func TestGCSOffloading_ObjectNamesTellTheMessagesApart(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, nil)
 	// Every message has its image at part index 0. A nil message keeps its
@@ -1354,6 +1373,7 @@ func TestGCSOffloading_ObjectNamesTellTheMessagesApart(t *testing.T) {
 // on another goroutine. Run with -race, the test fails if the row, or the
 // payload queued with it, still shares memory with the caller.
 func TestGCSOffloading_CallerChangesItsMessagesWhileRowsAreWritten(t *testing.T) {
+	runInParallel(t)
 	var passes atomic.Int64
 	off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error {
 		// Hold the upload until the caller has been at work on its messages
@@ -1433,6 +1453,7 @@ func TestGCSOffloading_CallerChangesItsMessagesWhileRowsAreWritten(t *testing.T)
 }
 
 func TestGCSOffloading_ManyCallersAndFlushes(t *testing.T) {
+	runInParallel(t)
 	const goroutines, perGoroutine = 6, 20
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
@@ -1631,6 +1652,7 @@ func TestGCSOffloading_OffloaderCreationFailureClosesTheWriteClient(t *testing.T
 }
 
 func TestExtensionForMIME(t *testing.T) {
+	runInParallel(t)
 	// What the MIME tables of the host say is up to the host, so these types
 	// are made up. One has an extension that is unsafe in an object name,
 	// which sorts first, and one that is safe; the other has only an unsafe
@@ -1687,6 +1709,7 @@ func TestExtensionForMIME(t *testing.T) {
 }
 
 func TestIsSafeExtension(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		ext  string
 		want bool
@@ -1730,6 +1753,7 @@ func TestIsSafeExtension(t *testing.T) {
 }
 
 func TestPathSegment(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name, id, want string
 	}{
@@ -1765,6 +1789,7 @@ func TestPathSegment(t *testing.T) {
 }
 
 func TestCleanGCSPrefix(t *testing.T) {
+	runInParallel(t)
 	// "aa" and 260 three-byte runes (782 bytes): the cut at 402 bytes falls
 	// inside the 134th rune and backs up to 401 bytes.
 	cjk := "aa" + strings.Repeat("日", 260)
@@ -1850,6 +1875,7 @@ func TestCleanGCSPrefix(t *testing.T) {
 }
 
 func TestTextPreview(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name, text, want string
 	}{
@@ -1880,6 +1906,7 @@ func TestTextPreview(t *testing.T) {
 }
 
 func TestObjectRef(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name       string
 		authorizer string
@@ -1906,6 +1933,7 @@ func TestObjectRef(t *testing.T) {
 }
 
 func TestGCSMetadataDetails(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		contentType string
 		size        int
@@ -1957,6 +1985,7 @@ func newAddContentPlugin(t *testing.T, mutate func(*Config)) *analyticsPlugin {
 // the property that the race test checks with one: once addContent has
 // returned, nothing in the row shares memory with the caller's message.
 func TestAddContent_QueuedPayloadsAreCopies(t *testing.T) {
+	runInParallel(t)
 	p := newAddContentPlugin(t, func(c *Config) {
 		c.GCSOffloader = &fakeOffloader{}
 		c.MaxInlineTextSize = 10
@@ -1988,6 +2017,7 @@ func TestAddContent_QueuedPayloadsAreCopies(t *testing.T) {
 }
 
 func TestAddContent_QueuesOnlyWhenOffloading(t *testing.T) {
+	runInParallel(t)
 	longText := strings.Repeat("x", 50)
 	long := &genai.Content{Role: "user", Parts: []*genai.Part{{Text: longText}, {InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1}}}}}
 	short := textContent("user", "short")
@@ -2055,6 +2085,7 @@ func TestAddContent_QueuesOnlyWhenOffloading(t *testing.T) {
 // TestLLMRequestContent_ContentOrdinals checks the numbers that tell apart the
 // objects of the messages of a request.
 func TestLLMRequestContent_ContentOrdinals(t *testing.T) {
+	runInParallel(t)
 	req := &model.LLMRequest{
 		Contents: []*genai.Content{imageContent(1), nil, imageContent(3)},
 		Config:   &genai.GenerateContentConfig{SystemInstruction: imageContent(4)},
@@ -2078,6 +2109,7 @@ func TestLLMRequestContent_ContentOrdinals(t *testing.T) {
 // TestLLMRequestContent_Redaction checks that the summaries are redacted
 // whenever the caller asks for it, with or without a parts collector.
 func TestLLMRequestContent_Redaction(t *testing.T) {
+	runInParallel(t)
 	req := &model.LLMRequest{
 		Contents: []*genai.Content{{Role: "user", Parts: []*genai.Part{{Text: "call it with api_key=SECRET123"}}}},
 		Config: &genai.GenerateContentConfig{
@@ -2114,27 +2146,48 @@ func TestLLMRequestContent_Redaction(t *testing.T) {
 }
 
 // TestGCSOffloading_CloseReportsTheCloseErrors checks that Close returns what
-// went wrong while it closed the clients of the plugin. Nothing fails the first
-// time; closing the plugin again finds its BigQuery write client closed, which
-// fails.
+// went wrong while it closed the clients of the plugin, and preserves that
+// close result on subsequent idempotent Close calls.
 func TestGCSOffloading_CloseReportsTheCloseErrors(t *testing.T) {
 	fs := newFakeStorage(t)
 	opts, _ := storageClientOptions(fs)
-	p, _, _ := setupTestPluginWithConfig(t, func(c *Config) {
-		c.GCSBucketName = "test-bucket"
-		c.ClientOptions = opts
-	})
+	ctx := context.Background()
+	conn, err := grpc.NewClient("passthrough:///unused", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient() error: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	writeClient, err := bqstorage.NewBigQueryWriteClient(ctx, option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatalf("NewBigQueryWriteClient() error: %v", err)
+	}
+	cfg := DefaultConfig()
+	cfg.ProjectID = "test-project"
+	cfg.DatasetID = "test_dataset"
+	cfg.TableName = "test_table"
+	cfg.DisableCreateViews = true
+	cfg.GCSBucketName = "test-bucket"
+	cfg.ClientOptions = opts
 
-	if err := p.Close(); err != nil {
-		t.Fatalf("Close() error: %v", err)
+	p, err := NewBigQueryAgentAnalyticsPluginWithClients(ctx, cfg, nil, writeClient)
+	if err != nil {
+		t.Fatalf("NewBigQueryAgentAnalyticsPluginWithClients() error: %v", err)
+	}
+	// Pre-closing writeClient causes p.Close() to encounter an error when
+	// closing the underlying BigQuery write client.
+	if err := writeClient.Close(); err != nil {
+		t.Fatalf("writeClient.Close() error: %v", err)
 	}
 
-	err := p.Close()
+	err = p.Close()
 	if err == nil {
-		t.Fatal("closing the plugin again succeeded, want the error of closing the write client again")
+		t.Fatal("p.Close() succeeded, want error from closing pre-closed write client")
 	}
 	if want := "failed to close BigQuery write client"; !strings.Contains(err.Error(), want) {
-		t.Errorf("closing the plugin again returned %q, want an error that contains %q", err, want)
+		t.Errorf("p.Close() returned %q, want an error that contains %q", err, want)
+	}
+	if secondErr := p.Close(); secondErr != err {
+		t.Errorf("second p.Close() returned %v, want cached first error %v", secondErr, err)
 	}
 }
 
@@ -2142,6 +2195,7 @@ func TestGCSOffloading_CloseReportsTheCloseErrors(t *testing.T) {
 // content_parts of a row are redacted exactly when the plugin is configured to
 // redact: the collector of the parts is given the setting of the plugin.
 func TestAddContent_PartAttributesFollowTheRedactionSetting(t *testing.T) {
+	runInParallel(t)
 	const secret = "sk-test-secret-value"
 	tests := []struct {
 		name       string
@@ -2186,6 +2240,7 @@ func TestAddContent_PartAttributesFollowTheRedactionSetting(t *testing.T) {
 // truncated when nothing but its content_parts lost content. The content
 // column of these messages is a short summary that is never cut.
 func TestAddContent_TruncatedPartsMarkTheRow(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name string
 		part *genai.Part
@@ -2229,6 +2284,7 @@ func TestAddContent_TruncatedPartsMarkTheRow(t *testing.T) {
 // expects for that case from the constant, so it cannot notice the constant
 // changing.
 func TestResolveUploads_DefaultConcurrencyIsEight(t *testing.T) {
+	runInParallel(t)
 	const want = 8
 	contents := make([]*genai.Content, 12)
 	for i := range contents {
@@ -2252,7 +2308,7 @@ func TestResolveUploads_DefaultConcurrencyIsEight(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 		return nil
 	}}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, Logger: &recordingLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, Logger: &recordingLogger{}}}
 
 	bp.resolveUploads(context.Background(), false, []map[string]any{row})
 
@@ -2268,6 +2324,7 @@ func TestResolveUploads_DefaultConcurrencyIsEight(t *testing.T) {
 // when MaxInlineTextSize is not set: text of 32 KiB stays in the row, and one
 // byte more is queued for upload.
 func TestAddContent_DefaultInlineLimitIs32KiB(t *testing.T) {
+	runInParallel(t)
 	tests := []struct {
 		name       string
 		size       int
@@ -2297,6 +2354,7 @@ func TestAddContent_DefaultInlineLimitIs32KiB(t *testing.T) {
 // of the offloading, and which values select them: any value that is not
 // positive does.
 func TestApplyDefaults_GCSLimits(t *testing.T) {
+	runInParallel(t)
 	const (
 		wantInline  = 32 * 1024
 		wantUploads = 8
@@ -2354,6 +2412,7 @@ func TestApplyDefaults_GCSLimits(t *testing.T) {
 }
 
 func TestGCSOffloading_RedactsSensitiveJSONBeforeUpload(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{}
 	p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 		c.MaxInlineTextSize = 20
@@ -2376,7 +2435,9 @@ func TestGCSOffloading_RedactsSensitiveJSONBeforeUpload(t *testing.T) {
 }
 
 func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
+	t.Parallel()
 	t.Run("successful upload omits offloaded text from USER_MESSAGE_RECEIVED and LLM_REQUEST summaries", func(t *testing.T) {
+		runInParallel(t)
 		off := &fakeOffloader{}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 			c.MaxInlineTextSize = 40
@@ -2423,6 +2484,7 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 	})
 
 	t.Run("successful upload omits offloaded text from LLM_RESPONSE while keeping non-text parts and usage", func(t *testing.T) {
+		runInParallel(t)
 		off := &fakeOffloader{}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 			c.MaxInlineTextSize = 40
@@ -2461,6 +2523,7 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 	})
 
 	t.Run("failed upload retains truncated inline text in summary and marks row truncated", func(t *testing.T) {
+		runInParallel(t)
 		off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error { return errors.New("boom") }}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 			c.MaxInlineTextSize = 40
@@ -2503,6 +2566,7 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 	})
 
 	t.Run("batch of large offloaded texts keeps AppendRows request small", func(t *testing.T) {
+		runInParallel(t)
 		off := &fakeOffloader{}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 			c.MaxInlineTextSize = 1024
@@ -2532,6 +2596,7 @@ func TestGCSOffloading_OmitsOffloadedTextFromContentSummary(t *testing.T) {
 	})
 
 	t.Run("batch of 100 LLM_RESPONSE rows with 300 KiB offloaded text stays well below 20 MB", func(t *testing.T) {
+		runInParallel(t)
 		off := &fakeOffloader{}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
 			c.BatchSize = 100
@@ -2622,43 +2687,59 @@ func TestGCSOffloading_GCSClientOptionsOverridesClientOptions(t *testing.T) {
 }
 
 func TestResolveUploads_BatchLevelUploadTimeout(t *testing.T) {
-	contents := make([]*genai.Content, 6)
-	for i := range contents {
-		contents[i] = imageContent(byte(i))
-	}
-	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, contents...)
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	bp := &BatchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 2,
-			GCSUploadTimeout:        60 * time.Millisecond,
-			Logger:                  &recordingLogger{},
-		},
-	}
-
-	start := time.Now()
-	bp.resolveUploads(context.Background(), false, []map[string]any{row})
-	elapsed := time.Since(start)
-
-	// With a per-batch timeout of 60ms across 6 uploads at concurrency 2,
-	// the entire batch finishes around 60ms rather than 3 * 60ms = 180ms.
-	if elapsed >= 150*time.Millisecond {
-		t.Errorf("resolveUploads took %v, want < 150ms (single batch-level timeout)", elapsed)
-	}
-	for i, part := range row[columnContentParts].([]map[string]any) {
-		if part["text"] != uploadFailedText {
-			t.Errorf("part %d text = %v, want %q", i, part["text"], uploadFailedText)
+	runInParallel(t)
+	synctest.Test(t, func(t *testing.T) {
+		const uploadTimeout = 60 * time.Millisecond
+		contents := make([]*genai.Content, 6)
+		for i := range contents {
+			contents[i] = imageContent(byte(i))
 		}
-	}
+		row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, contents...)
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 2,
+				GCSUploadTimeout:        uploadTimeout,
+				Logger:                  &recordingLogger{},
+			},
+		}
+
+		start := time.Now()
+		bp.resolveUploads(context.Background(), false, []map[string]any{row})
+		elapsed := time.Since(start)
+
+		// With a per-batch timeout of 60ms across 6 uploads at concurrency 2,
+		// the entire batch finishes at the single 60ms deadline rather than
+		// 3 * 60ms = 180ms, and the 4 uploads queued behind the first 2 never
+		// start once the batch context has expired.
+		if elapsed != uploadTimeout {
+			t.Errorf("resolveUploads took %v, want %v (single batch-level timeout)", elapsed, uploadTimeout)
+		}
+		uploads := off.uploads()
+		if len(uploads) != bp.config.GCSMaxConcurrentUploads {
+			t.Errorf("upload attempts = %d, want %d (single batch-level timeout)", len(uploads), bp.config.GCSMaxConcurrentUploads)
+		}
+		for i, u := range uploads {
+			if !u.HasDeadline || u.Remaining != uploadTimeout {
+				t.Errorf("upload %d deadline = (has=%v, remaining=%v), want (true, %v)", i, u.HasDeadline, u.Remaining, uploadTimeout)
+			}
+		}
+		for i, part := range row[columnContentParts].([]map[string]any) {
+			if part["text"] != uploadFailedText {
+				t.Errorf("part %d text = %v, want %q", i, part["text"], uploadFailedText)
+			}
+		}
+	})
 }
 
 func TestGCSOffloading_PendingUploadBytesCap(t *testing.T) {
+	runInParallel(t)
 	logger := &recordingLogger{}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config:                Config{GCSOffloader: &fakeOffloader{}, BatchSize: 100, Logger: logger},
 		queue:                 make(chan map[string]any, 2),
 		maxPendingUploadBytes: 100,
@@ -2828,6 +2909,7 @@ func TestGCSOffloading_RunEndsStopWaitingOnceStorageTimesOut(t *testing.T) {
 }
 
 func TestGCSOffloading_RunEndPausesStalledUploads(t *testing.T) {
+	runInParallel(t)
 	for _, tt := range []struct {
 		name           string
 		stalledBatch   int
@@ -2854,7 +2936,7 @@ func TestGCSOffloading_RunEndPausesStalledUploads(t *testing.T) {
 				cfg.BatchSize = 2
 				cfg.Logger = &recordingLogger{}
 				cfg.GCSOffloader = off
-				bp, err := NewBatchProcessor(context.Background(), nil, "test_stream", cfg)
+				bp, err := newBatchProcessor(context.Background(), nil, "test_stream", cfg)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2912,6 +2994,7 @@ func TestGCSOffloading_RunEndPausesStalledUploads(t *testing.T) {
 // an upload succeeded, so the uploads are not paused, and the next batch,
 // which a later run-end flush writes, uploads its part.
 func TestGCSOffloading_RunEndOwnDeadlineErrorBeforeTheDeadlineDoesNotPause(t *testing.T) {
+	runInParallel(t)
 	synctest.Test(t, func(t *testing.T) {
 		off := &fakeOffloader{hook: func(ctx context.Context, req GCSUploadRequest) error {
 			switch req.Data[0] {
@@ -2927,7 +3010,7 @@ func TestGCSOffloading_RunEndOwnDeadlineErrorBeforeTheDeadlineDoesNotPause(t *te
 		cfg.BatchSize = 2
 		cfg.Logger = &recordingLogger{}
 		cfg.GCSOffloader = off
-		bp, err := NewBatchProcessor(context.Background(), nil, "test_stream", cfg)
+		bp, err := newBatchProcessor(context.Background(), nil, "test_stream", cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3052,6 +3135,7 @@ func TestGCSOffloading_CloseDuringStorageStallKeepsRows(t *testing.T) {
 }
 
 func TestGCSOffloading_FailedUploadPreservesJSONPrefixInSummary(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(context.Context, GCSUploadRequest) error {
 		return errors.New("boom")
 	}}
@@ -3082,6 +3166,7 @@ func TestGCSOffloading_FailedUploadPreservesJSONPrefixInSummary(t *testing.T) {
 }
 
 func TestGCSOffloading_PreservesBracketLedProse(t *testing.T) {
+	runInParallel(t)
 	t.Run("non-sensitive bracket-led prose is offloaded intact", func(t *testing.T) {
 		off := &fakeOffloader{}
 		p, requests, mCtx := offloadingPlugin(t, off, func(c *Config) {
@@ -3167,60 +3252,63 @@ func TestGCSOffloading_BuiltInOffloaderErrorPreservesScrubbedDetail(t *testing.T
 }
 
 func TestResolveUploads_BatchTimeoutCooldown(t *testing.T) {
-	var shouldBlock atomic.Bool
-	shouldBlock.Store(true)
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		if shouldBlock.Load() {
-			<-ctx.Done()
-			return ctx.Err()
+	synctest.Test(t, func(t *testing.T) {
+		const uploadTimeout = 40 * time.Millisecond
+		var shouldBlock atomic.Bool
+		shouldBlock.Store(true)
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			if shouldBlock.Load() {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}}
+		logger := &recordingLogger{}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 2,
+				GCSUploadTimeout:        uploadTimeout,
+				Logger:                  logger,
+			},
 		}
-		return nil
-	}}
-	logger := &recordingLogger{}
-	bp := &BatchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 2,
-			GCSUploadTimeout:        40 * time.Millisecond,
-			Logger:                  logger,
-		},
-	}
 
-	// Batch 1 times out on GCSUploadTimeout and arms the cooldown.
-	row1 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
-	bp.resolveUploads(context.Background(), false, []map[string]any{row1})
-	if got := len(off.uploads()); got != 1 {
-		t.Fatalf("after batch 1 got %d upload attempts, want 1", got)
-	}
+		// Batch 1 times out on GCSUploadTimeout and arms the cooldown.
+		row1 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(1))
+		bp.resolveUploads(context.Background(), false, []map[string]any{row1})
+		if got := len(off.uploads()); got != 1 {
+			t.Fatalf("after batch 1 got %d upload attempts, want 1", got)
+		}
 
-	// Batch 2 runs during the active cooldown: skips calling UploadContent and returns immediately.
-	row2 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(2))
-	start := time.Now()
-	bp.resolveUploads(context.Background(), false, []map[string]any{row2})
-	if elapsed := time.Since(start); elapsed >= 20*time.Millisecond {
-		t.Errorf("cooldown batch took %v, want < 20ms without waiting on offloader", elapsed)
-	}
-	if got := len(off.uploads()); got != 1 {
-		t.Errorf("after cooldown batch got %d upload attempts, want 1 (upload skipped during cooldown)", got)
-	}
-	if got := row2[columnContentParts].([]map[string]any)[0]["text"]; got != uploadFailedText {
-		t.Errorf("cooldown batch part text = %v, want %q", got, uploadFailedText)
-	}
-	if !logger.contains("upload skipped during timeout cooldown") {
-		t.Errorf("expected cooldown log entry, got:\n%s", logger)
-	}
+		// Batch 2 runs during the active cooldown: skips calling UploadContent and returns immediately.
+		row2 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(2))
+		start := time.Now()
+		bp.resolveUploads(context.Background(), false, []map[string]any{row2})
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("cooldown batch took %v, want 0 without waiting on offloader", elapsed)
+		}
+		if got := len(off.uploads()); got != 1 {
+			t.Errorf("after cooldown batch got %d upload attempts, want 1 (upload skipped during cooldown)", got)
+		}
+		if got := row2[columnContentParts].([]map[string]any)[0]["text"]; got != uploadFailedText {
+			t.Errorf("cooldown batch part text = %v, want %q", got, uploadFailedText)
+		}
+		if !logger.contains("upload skipped during timeout cooldown") {
+			t.Errorf("expected cooldown log entry, got:\n%s", logger)
+		}
 
-	// Once cooldown expires and storage recovers, Batch 3 uploads normally.
-	time.Sleep(50 * time.Millisecond)
-	shouldBlock.Store(false)
-	row3 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(3))
-	bp.resolveUploads(context.Background(), false, []map[string]any{row3})
-	if got := len(off.uploads()); got != 2 {
-		t.Errorf("after cooldown expiry got %d upload attempts, want 2", got)
-	}
-	if got := row3[columnContentParts].([]map[string]any)[0]["storage_mode"]; got != "GCS_REFERENCE" {
-		t.Errorf("after cooldown expiry storage_mode = %v, want GCS_REFERENCE", got)
-	}
+		// Once cooldown expires and storage recovers, Batch 3 uploads normally.
+		time.Sleep(uploadTimeout)
+		shouldBlock.Store(false)
+		row3 := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}, imageContent(3))
+		bp.resolveUploads(context.Background(), false, []map[string]any{row3})
+		if got := len(off.uploads()); got != 2 {
+			t.Errorf("after cooldown expiry got %d upload attempts, want 2", got)
+		}
+		if got := row3[columnContentParts].([]map[string]any)[0]["storage_mode"]; got != "GCS_REFERENCE" {
+			t.Errorf("after cooldown expiry storage_mode = %v, want GCS_REFERENCE", got)
+		}
+	})
 }
 
 // TestResolveUploads_DeadlinesPauseTheUploads checks which ways of ending the
@@ -3602,8 +3690,7 @@ func TestResolveUploads_DeadlinesPauseTheUploads(t *testing.T) {
 					}
 					call := callCount.Add(1)
 					if call == 1 {
-						path := req.Path
-						firstCallPath.Store(&path)
+						firstCallPath.Store(&req.Path)
 					}
 					if tt.partialSuccess && call == 1 {
 						time.Sleep(tt.firstUploadTakes)
@@ -3642,7 +3729,7 @@ func TestResolveUploads_DeadlinesPauseTheUploads(t *testing.T) {
 				},
 			}
 			logger := &recordingLogger{}
-			bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: tt.uploadTimeout, GCSMaxConcurrentUploads: tt.maxConcurrent, Logger: logger}}
+			bp := &batchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: tt.uploadTimeout, GCSMaxConcurrentUploads: tt.maxConcurrent, Logger: logger}}
 			opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}
 
 			firstContents := []*genai.Content{imageContent(1)}
@@ -3715,7 +3802,8 @@ func TestResolveUploads_DeadlinesPauseTheUploads(t *testing.T) {
 }
 
 func TestGCSOffloading_ConfigurablePendingUploadBytesCap(t *testing.T) {
-	bp := &BatchProcessor{
+	runInParallel(t)
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             &fakeOffloader{},
 			GCSMaxPendingUploadBytes: 80,
@@ -3757,8 +3845,9 @@ func (l *panicOnBudgetLogger) Printf(format string, v ...any) {
 }
 
 func TestGCSOffloading_BuildRowPanicReleasesReservedBytes(t *testing.T) {
+	runInParallel(t)
 	logger := &panicOnBudgetLogger{}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             &fakeOffloader{},
 			GCSMaxPendingUploadBytes: 100,
@@ -3838,9 +3927,9 @@ func TestGCSOffloading_RunEndDeadlineDoesNotPauseHealthyStorage(t *testing.T) {
 	cfg.Logger = logger
 	cfg.GCSOffloader = off
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	bp.Start()
 
@@ -3938,9 +4027,9 @@ func TestGCSOffloading_RunEndContinuousArrivalsDoNotPauseHealthyStorage(t *testi
 	cfg.Logger = logger
 	cfg.GCSOffloader = off
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	bp.Start()
 
@@ -4019,9 +4108,9 @@ func TestGCSOffloading_FlushRunEndCapsSecondBatchUploadAtHalfRemainingBudget(t *
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(bp.Close)
 
@@ -4089,9 +4178,9 @@ func TestGCSOffloading_FlushRunEndPausesBatchStartingWithThirtyPercentBudget(t *
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(bp.Close)
 
@@ -4193,9 +4282,9 @@ func TestGCSOffloading_FlushRunEndBatchAfterEmptyBatchPausesStalledStorage(t *te
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	bp.Start()
 	defer bp.Close()
@@ -4253,6 +4342,7 @@ func probeRowWithOptions(t *testing.T, opts partsOptions, contents ...*genai.Con
 // deferred via requeueDeferredUploads, and then uploads successfully on retry,
 // the row's final is_truncated and content match a one-pass successful upload.
 func TestGCSOffloading_DeferredTextRetryTruncationFlag(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
 		if stalled.Load() {
@@ -4261,7 +4351,7 @@ func TestGCSOffloading_DeferredTextRetryTruncationFlag(t *testing.T) {
 		}
 		return nil
 	}}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: &recordingLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: &recordingLogger{}}}
 	long := strings.Repeat("x", 200)
 
 	control := probeRow(t, textContent("user", long))
@@ -4304,7 +4394,7 @@ func TestGCSOffloading_BinaryOnlyDeferralKeepsFailedTextSummary(t *testing.T) {
 		}
 		return nil
 	}}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: &recordingLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: &recordingLogger{}}}
 	long := strings.Repeat("y", 200)
 	mk := func() map[string]any {
 		return probeRow(t, &genai.Content{Role: "user", Parts: []*genai.Part{
@@ -4337,54 +4427,57 @@ func TestGCSOffloading_BinaryOnlyDeferralKeepsFailedTextSummary(t *testing.T) {
 }
 
 func TestResolveUploads_PartialOutageBrownoutPausesUploads(t *testing.T) {
-	var callNum atomic.Int32
-	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
-		// Every odd upload succeeds immediately; every even upload hangs until
-		// the batch's GCSUploadTimeout expires (partial Cloud Storage brownout).
-		if callNum.Add(1)%2 == 1 {
-			return nil
+	synctest.Test(t, func(t *testing.T) {
+		var callNum atomic.Int32
+		off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
+			// Every odd upload succeeds immediately; every even upload hangs until
+			// the batch's GCSUploadTimeout expires (partial Cloud Storage brownout).
+			if callNum.Add(1)%2 == 1 {
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		logger := &recordingLogger{}
+		bp := &batchProcessor{
+			config: Config{
+				GCSOffloader:            off,
+				GCSMaxConcurrentUploads: 4,
+				GCSUploadTimeout:        60 * time.Millisecond,
+				Logger:                  logger,
+			},
 		}
-		<-ctx.Done()
-		return ctx.Err()
-	}}
-	logger := &recordingLogger{}
-	bp := &BatchProcessor{
-		config: Config{
-			GCSOffloader:            off,
-			GCSMaxConcurrentUploads: 4,
-			GCSUploadTimeout:        60 * time.Millisecond,
-			Logger:                  logger,
-		},
-	}
-	opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}
+		opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 50}
 
-	// Batch 0 experiences a partial outage (upload 1 succeeds, upload 2 hangs
-	// until GCSUploadTimeout) and must arm the cooldown.
-	batch0 := []map[string]any{queuedRow(opts, imageContent(1), imageContent(2))}
-	bp.resolveUploads(context.Background(), false, batch0)
-	if bp.uploadCooldownUntil.Load() == 0 {
-		t.Fatalf("uploadCooldownUntil = 0 after partial-outage batch timeout, want cooldown armed")
-	}
-	if got := len(off.uploads()); got != 2 {
-		t.Fatalf("offloader calls after batch 0 = %d, want 2", got)
-	}
+		// Batch 0 experiences a partial outage (upload 1 succeeds, upload 2 hangs
+		// until GCSUploadTimeout) and must arm the cooldown.
+		batch0 := []map[string]any{queuedRow(opts, imageContent(1), imageContent(2))}
+		bp.resolveUploads(context.Background(), false, batch0)
+		if bp.uploadCooldownUntil.Load() == 0 {
+			t.Fatalf("uploadCooldownUntil = 0 after partial-outage batch timeout, want cooldown armed")
+		}
+		if got := len(off.uploads()); got != 2 {
+			t.Fatalf("offloader calls after batch 0 = %d, want 2", got)
+		}
 
-	// Batches 1..3 run while cooldown is active and must return immediately
-	// without waiting for GCSUploadTimeout on each batch.
-	start := time.Now()
-	for i := 1; i < 4; i++ {
-		batch := []map[string]any{queuedRow(opts, imageContent(byte(2*i+1)), imageContent(byte(2*i+2)))}
-		bp.resolveUploads(context.Background(), false, batch)
-	}
-	if elapsed := time.Since(start); elapsed >= 30*time.Millisecond {
-		t.Errorf("batches 1..3 during brownout cooldown took %v, want < 30ms", elapsed)
-	}
-	if got := len(off.uploads()); got != 2 {
-		t.Errorf("total offloader calls across 4 batches = %d, want 2 (batches 1..3 skipped during cooldown)", got)
-	}
+		// Batches 1..3 run while cooldown is active and must return immediately
+		// without waiting for GCSUploadTimeout on each batch.
+		start := time.Now()
+		for i := 1; i < 4; i++ {
+			batch := []map[string]any{queuedRow(opts, imageContent(byte(2*i+1)), imageContent(byte(2*i+2)))}
+			bp.resolveUploads(context.Background(), false, batch)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("batches 1..3 during brownout cooldown took %v, want 0", elapsed)
+		}
+		if got := len(off.uploads()); got != 2 {
+			t.Errorf("total offloader calls across 4 batches = %d, want 2 (batches 1..3 skipped during cooldown)", got)
+		}
+	})
 }
 
 func TestGCSOffloading_DeferredUploadsHoldPendingByteReservation(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
@@ -4395,7 +4488,7 @@ func TestGCSOffloading_DeferredUploadsHoldPendingByteReservation(t *testing.T) {
 		return nil
 	}}
 	logger := &recordingLogger{}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             off,
 			GCSUploadTimeout:         time.Minute,
@@ -4520,7 +4613,7 @@ func TestResolveUploads_ConcurrencyLimitedBrownoutPausesUploads(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: Config{
 			GCSOffloader:            off,
 			GCSMaxConcurrentUploads: 1,
@@ -4537,10 +4630,11 @@ func TestResolveUploads_ConcurrencyLimitedBrownoutPausesUploads(t *testing.T) {
 }
 
 func TestGCSOffloading_FailedMultiAttributeUploadTruncatedFlag(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
 		return errors.New("gcs failure")
 	}}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: Config{
 			GCSOffloader:     off,
 			GCSUploadTimeout: time.Minute,
@@ -4604,9 +4698,9 @@ func TestGCSOffloading_CloseLogsUploadFailuresUnderCallerDeadline(t *testing.T) 
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	bp.Start()
 
@@ -4647,6 +4741,7 @@ func TestGCSOffloading_CloseLogsUploadFailuresUnderCallerDeadline(t *testing.T) 
 // the rotation-cooldown early-drop branch, uses an always-panicking Logger,
 // calls Close, recovers the panic, and asserts that pendingUploadBytes is 0.
 func TestGCSOffloading_CloseEarlyDropLoggerPanicReleasesUploadBytes(t *testing.T) {
+	runInParallel(t)
 	ctx := context.Background()
 	off := &fakeOffloader{}
 	quietLogger := &recordingLogger{}
@@ -4661,9 +4756,9 @@ func TestGCSOffloading_CloseEarlyDropLoggerPanicReleasesUploadBytes(t *testing.T
 			return nil, status.Error(codes.OutOfRange, "offset beyond end")
 		},
 	}
-	bp, err := NewBatchProcessor(ctx, newScriptedWriteClient(t, srv), "", cfg)
+	bp, err := newBatchProcessor(ctx, newScriptedWriteClient(t, srv), "", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor() error = %v", err)
+		t.Fatalf("newBatchProcessor() error = %v", err)
 	}
 
 	// Establish rotation cooldown before Close so the 3 upload rows form
@@ -4702,6 +4797,7 @@ func TestGCSOffloading_CloseEarlyDropLoggerPanicReleasesUploadBytes(t *testing.T
 }
 
 func TestGCSOffloading_CloseLogsFinalFailureOfBackgroundFlushUploadItCancels(t *testing.T) {
+	runInParallel(t)
 	requests := make(chan *storagepb.AppendRowsRequest, 8)
 	wc := newScriptedWriteClient(t, &fakeBigQueryWriteServer{requests: requests})
 
@@ -4723,9 +4819,9 @@ func TestGCSOffloading_CloseLogsFinalFailureOfBackgroundFlushUploadItCancels(t *
 	cfg.GCSUploadTimeout = 5 * time.Second
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
-	bp, err := NewBatchProcessor(context.Background(), wc, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(context.Background(), wc, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	bp.Start()
 
@@ -4809,9 +4905,9 @@ func TestGCSOffloading_LaterRunEndBatchLogsUploadFailures(t *testing.T) {
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
 
-	bp, err := NewBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(ctx, writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(bp.Close)
 
@@ -4876,8 +4972,9 @@ func (reproPanicLogger) Printf(format string, _ ...any) {
 func (reproPanicLogger) Println(...any) {}
 
 func TestResolveUploads_PanickingLoggerReleasesDeferredReservation(t *testing.T) {
-	newProcessor := func(off GCSContentOffloader, capBytes int64) *BatchProcessor {
-		return &BatchProcessor{
+	runInParallel(t)
+	newProcessor := func(off GCSContentOffloader, capBytes int64) *batchProcessor {
+		return &batchProcessor{
 			config: applyDefaults(Config{
 				GCSOffloader:             off,
 				GCSUploadTimeout:         time.Minute,
@@ -4977,9 +5074,10 @@ func TestResolveUploads_PanickingLoggerReleasesDeferredReservation(t *testing.T)
 }
 
 func TestRequeueDeferredUploads_PanickingLoggerKeepsBatch(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             stallingOffloader(&stalled),
 			GCSUploadTimeout:         time.Minute,
@@ -5020,6 +5118,7 @@ func TestRequeueDeferredUploads_PanickingLoggerKeepsBatch(t *testing.T) {
 }
 
 func TestReleaseRowUploads_PanickingLoggerReleasesLaterRows(t *testing.T) {
+	runInParallel(t)
 	// resolveUploads consumed rawPartsKey (releasing the queued payload
 	// reservations) but the deferred upload (deferredUploadsKey) still holds
 	// its 64-byte reservation per row. releaseRowUploads drops a row via
@@ -5028,7 +5127,7 @@ func TestReleaseRowUploads_PanickingLoggerReleasesLaterRows(t *testing.T) {
 	// bytes when it is released separately.
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             stallingOffloader(&stalled),
 			GCSUploadTimeout:         time.Minute,
@@ -5076,12 +5175,13 @@ func (l *callbackRaceLogger) Printf(string, ...any) { l.n.Add(1) }
 func (l *callbackRaceLogger) Println(...any)        { l.n.Add(1) }
 
 func TestReleaseRowUploads_ConcurrentCallbackLogsDoNotRace(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}}
 	logger := &callbackRaceLogger{}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             off,
 			GCSUploadTimeout:         time.Minute,
@@ -5125,13 +5225,14 @@ func TestReleaseRowUploads_ConcurrentCallbackLogsDoNotRace(t *testing.T) {
 }
 
 func TestReleaseRowUploads_SharedLoggerKeepsDropLinesWithTheirProcessor(t *testing.T) {
+	runInParallel(t)
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}}
 	logger := &recordingLogger{}
-	newProcessor := func() *BatchProcessor {
-		return &BatchProcessor{
+	newProcessor := func() *batchProcessor {
+		return &batchProcessor{
 			config: applyDefaults(Config{
 				GCSOffloader:             off,
 				GCSUploadTimeout:         time.Minute,
@@ -5167,7 +5268,7 @@ func TestResolveUploads_CustomErrorUnderCallerDeadlineStaysDeferred(t *testing.T
 		<-ctx.Done()
 		return errors.New("custom offloader failure")
 	}}
-	bp := &BatchProcessor{
+	bp := &batchProcessor{
 		config: applyDefaults(Config{
 			GCSOffloader:             off,
 			GCSUploadTimeout:         time.Minute,
@@ -5216,7 +5317,7 @@ func stallingOffloader(stalled *atomic.Bool) *fakeOffloader {
 
 // uploadRows returns n rows, ev-0 to ev-<n-1>, that each queue a 16-byte
 // image for upload and reserve its bytes in bp.
-func uploadRows(bp *BatchProcessor, n int) []map[string]any {
+func uploadRows(bp *batchProcessor, n int) []map[string]any {
 	opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 10, reserveBytes: bp.tryReserveUploadBytes}
 	batch := make([]map[string]any, n)
 	for i := range batch {
@@ -5230,7 +5331,7 @@ func uploadRows(bp *BatchProcessor, n int) []map[string]any {
 // uploads stall, as a run-end flush with a depleted budget does, and checks
 // that every row has its upload deferred and that nothing about the deferred
 // uploads was logged.
-func deferUploads(t *testing.T, bp *BatchProcessor, batch []map[string]any) {
+func deferUploads(t *testing.T, bp *batchProcessor, batch []map[string]any) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
@@ -5263,20 +5364,21 @@ func uploadFailureLines(l *recordingLogger) []string {
 // retry if the upload is requeued for the next flush, and as final if it is
 // dropped.
 func TestResolveUploads_DeferredUploadLogsRetryOnlyWhenRequeued(t *testing.T) {
+	runInParallel(t)
 	const failure = "agentanalytics: GCS upload failed for event ev-deferred part 0 (3 bytes): context deadline exceeded; keeping the part inline"
 	tests := []struct {
 		name    string
-		settle  func(bp *BatchProcessor, batch []map[string]any)
+		settle  func(bp *batchProcessor, batch []map[string]any)
 		wantLog string
 	}{
 		{
 			name:    "the upload is requeued",
-			settle:  (*BatchProcessor).requeueDeferredUploads,
+			settle:  (*batchProcessor).requeueDeferredUploads,
 			wantLog: failure + " pending retry on next flush",
 		},
 		{
 			name:    "the upload is dropped",
-			settle:  (*BatchProcessor).clearDeferredUploads,
+			settle:  (*batchProcessor).clearDeferredUploads,
 			wantLog: failure,
 		},
 	}
@@ -5285,7 +5387,7 @@ func TestResolveUploads_DeferredUploadLogsRetryOnlyWhenRequeued(t *testing.T) {
 			var stalled atomic.Bool
 			stalled.Store(true)
 			logger := &recordingLogger{}
-			bp := &BatchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: logger}}
+			bp := &batchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: logger}}
 			row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 10}, imageContent(1, 2, 3))
 			row[eventIDField] = "ev-deferred"
 			batch := []map[string]any{row}
@@ -5317,7 +5419,7 @@ func TestResolveUploads_CustomOffloaderErrorAfterCallerDeadlineIsDeferred(t *tes
 		return nil
 	}}
 	logger := &recordingLogger{}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: logger}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: logger}}
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 10}, imageContent(1, 2, 3))
 	row[eventIDField] = "ev-custom"
 	batch := []map[string]any{row}
@@ -5353,9 +5455,10 @@ func TestResolveUploads_CustomOffloaderErrorAfterCallerDeadlineIsDeferred(t *tes
 // before any of their failures is logged, so that a Logger that panics on the
 // first of them leaks none.
 func TestClearDeferredUploads_PanickingLoggerReleasesEveryRow(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
 	batch := uploadRows(bp, 3)
 	deferUploads(t, bp, batch)
 	if got := bp.pendingUploadBytes.Load(); got != 48 {
@@ -5380,9 +5483,10 @@ func TestClearDeferredUploads_PanickingLoggerReleasesEveryRow(t *testing.T) {
 // the failures of the deferred uploads are logged, so that a Logger that
 // panics on the first of them leaves no row without its uploads.
 func TestRequeueDeferredUploads_PanickingLoggerRequeuesEveryRow(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
 	batch := uploadRows(bp, 3)
 	deferUploads(t, bp, batch)
 
@@ -5419,9 +5523,10 @@ func TestRequeueDeferredUploads_PanickingLoggerRequeuesEveryRow(t *testing.T) {
 // and of its deferred uploads, before the failures of the deferred uploads are
 // logged, so that a Logger that panics on the first of them leaks nothing.
 func TestReleaseBatchUploads_PanickingLoggerReleasesEveryRow(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
 	batch := uploadRows(bp, 3)
 	// The first two rows have deferred uploads; the last still has its
 	// payload queued.
@@ -5469,9 +5574,9 @@ func TestGCSOffloading_FlushRunEndKeepsDeferredBatchWhenLoggerPanics(t *testing.
 	cfg.RetryConfig.MaxRetries = 0
 	cfg.GCSOffloader = stallingOffloader(&stalled)
 	cfg.Logger = reproPanicLogger{}
-	bp, err := NewBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(func() {
 		stalled.Store(false)
@@ -5612,6 +5717,7 @@ func (s *scriptedWriteServer) AppendRows(stream storagepb.BigQueryWrite_AppendRo
 // flushes is deferred, as one that a depleted deadline cuts short is, so that
 // a requeued batch retries it.
 func TestResolveUploads_CanceledCallerContextDefersUploads(t *testing.T) {
+	runInParallel(t)
 	started := make(chan struct{})
 	var calls atomic.Int32
 	off := &fakeOffloader{hook: func(ctx context.Context, _ GCSUploadRequest) error {
@@ -5623,7 +5729,7 @@ func TestResolveUploads_CanceledCallerContextDefersUploads(t *testing.T) {
 		return nil
 	}}
 	logger := &recordingLogger{}
-	bp := &BatchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: logger}}
+	bp := &batchProcessor{config: Config{GCSOffloader: off, GCSUploadTimeout: time.Minute, Logger: logger}}
 	row := queuedRow(partsOptions{maxLen: 1000, offload: true, inlineLimit: 10}, imageContent(1, 2, 3))
 	row[eventIDField] = "ev-canceled"
 	batch := []map[string]any{row}
@@ -5695,9 +5801,9 @@ func TestGCSOffloading_CloseRetriesUploadThatItCancelsInRunEndFlush(t *testing.T
 	cfg.RetryConfig.MaxRetries = 0
 	cfg.GCSOffloader = off
 	cfg.Logger = logger
-	bp, err := NewBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(bp.Close)
 
@@ -5791,9 +5897,9 @@ func TestGCSOffloading_FlushRunEndDropPathReleasesAllUploadsWhenLoggerPanics(t *
 	cfg.RetryConfig.MaxRetries = 0
 	cfg.GCSOffloader = off
 	cfg.Logger = reproPanicLogger{}
-	bp, err := NewBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(func() {
 		closing.Store(true)
@@ -5828,7 +5934,7 @@ func TestGCSOffloading_FlushRunEndDropPathReleasesAllUploadsWhenLoggerPanics(t *
 	if got := len(bp.deferredBatch); got != 0 {
 		t.Errorf("deferredBatch length = %d, want 0: a rejected batch is dropped", got)
 	}
-	if got := bp.DropStats().AppendFailureDrops; got != 3 {
+	if got := bp.dropStats().AppendFailureDrops; got != 3 {
 		t.Errorf("AppendFailureDrops = %d, want 3, the rows of the rejected batch", got)
 	}
 }
@@ -5839,9 +5945,10 @@ func TestGCSOffloading_FlushRunEndDropPathReleasesAllUploadsWhenLoggerPanics(t *
 // the batch, so that a Logger that panics on their failures leaves every
 // reservation with a row that holds it.
 func TestResolveUploads_UnsettledDeferredUploadsLoseNoReservationWhenLoggerPanics(t *testing.T) {
+	runInParallel(t)
 	var stalled atomic.Bool
 	stalled.Store(true)
-	bp := &BatchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
+	bp := &batchProcessor{config: Config{GCSOffloader: stallingOffloader(&stalled), GCSUploadTimeout: time.Minute, Logger: reproPanicLogger{}}}
 	batch := uploadRows(bp, 2)
 	// The upload of the second row is deferred and left unsettled, while the
 	// first row still has its payload queued.
@@ -5920,9 +6027,9 @@ func TestGCSOffloading_FlushRunEndReleasesDeferredUploadsWhenAppendLogPanics(t *
 	cfg.RetryConfig.MaxRetries = 0
 	cfg.GCSOffloader = off
 	cfg.Logger = alwaysPanicLogger{}
-	bp, err := NewBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
+	bp, err := newBatchProcessor(context.Background(), writeClient, "projects/p/datasets/d/tables/t/_default", cfg)
 	if err != nil {
-		t.Fatalf("NewBatchProcessor: %v", err)
+		t.Fatalf("newBatchProcessor: %v", err)
 	}
 	t.Cleanup(func() {
 		closing.Store(true)
@@ -6015,7 +6122,7 @@ func TestGCSObjectPath_SanitizationAndBounds(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = offloader.Close() })
 
-			bp := &BatchProcessor{config: Config{GCSOffloader: offloader, GCSPathPrefix: "logs", ConnectionID: "us.conn"}}
+			bp := &batchProcessor{config: Config{GCSOffloader: offloader, GCSPathPrefix: "logs", ConnectionID: "us.conn"}}
 			opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 5}
 			row0 := queuedRow(opts, &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "payload-first-123456"}}})
 			row0[timestampField] = ts
@@ -6504,9 +6611,9 @@ func TestGCSObjectPath_SanitizationAndBounds(t *testing.T) {
 			bpCfg.GCSPathPrefix = p
 			bpCfg.ConnectionID = "us.conn"
 			bpCfg.Logger = &recordingLogger{}
-			bp, err := NewBatchProcessor(context.Background(), nil, "test_stream", bpCfg)
+			bp, err := newBatchProcessor(context.Background(), nil, "test_stream", bpCfg)
 			if err != nil {
-				t.Fatalf("NewBatchProcessor(prefix=%q) error: %v", p, err)
+				t.Fatalf("newBatchProcessor(prefix=%q) error: %v", p, err)
 			}
 			opts := partsOptions{maxLen: 1000, offload: true, inlineLimit: 5}
 			row := queuedRow(opts, &genai.Content{Role: "user", Parts: []*genai.Part{{Text: wantPayload}}})
@@ -6539,6 +6646,7 @@ func TestGCSObjectPath_SanitizationAndBounds(t *testing.T) {
 }
 
 func TestGCSPathPrefix_RewriteWarningAndDisjointNamespace(t *testing.T) {
+	runInParallel(t)
 	countWarnings := func(l *recordingLogger) int {
 		l.mu.Lock()
 		defer l.mu.Unlock()
@@ -6687,7 +6795,7 @@ func TestGCSPathPrefix_RewriteWarningAndDisjointNamespace(t *testing.T) {
 		}
 	})
 
-	t.Run("direct NewBatchProcessor warns once without leaking prefix and disabled plugin stays quiet", func(t *testing.T) {
+	t.Run("direct newBatchProcessor warns once without leaking prefix and disabled plugin stays quiet", func(t *testing.T) {
 		ctx := context.Background()
 		lis, err := net.Listen("tcp", "localhost:0")
 		if err != nil {
@@ -6718,35 +6826,35 @@ func TestGCSPathPrefix_RewriteWarningAndDisjointNamespace(t *testing.T) {
 		cfgWarn.TableName = "test-table"
 		cfgWarn.GCSPathPrefix = "/.well-known/acme-challenge/" + directSentinel + "/"
 		cfgWarn.Logger = warnLog
-		bpWarn, err := NewBatchProcessor(ctx, wc, "", cfgWarn)
+		bpWarn, err := newBatchProcessor(ctx, wc, "", cfgWarn)
 		if err != nil {
-			t.Fatalf("NewBatchProcessor(rewrite) error: %v", err)
+			t.Fatalf("newBatchProcessor(rewrite) error: %v", err)
 		}
 		bpWarn.Close()
 		wantWarnEffective := cleanGCSPrefix(cfgWarn.GCSPathPrefix)
 		wantDirectCounts := fmt.Sprintf("(%d raw bytes, %d trimmed bytes) was rewritten (%d effective bytes)",
 			len(cfgWarn.GCSPathPrefix), len(strings.Trim(cfgWarn.GCSPathPrefix, "/")), len(wantWarnEffective))
 		if got := countWarnings(warnLog); got != 1 {
-			t.Errorf("direct NewBatchProcessor(rewrite) warnings = %d (%s), want 1", got, warnLog.String())
+			t.Errorf("direct newBatchProcessor(rewrite) warnings = %d (%s), want 1", got, warnLog.String())
 		}
 		if warnLog.contains(directSentinel) || warnLog.contains(wantWarnEffective) {
-			t.Errorf("direct NewBatchProcessor(rewrite) warning %q leaked prefix text", warnLog.String())
+			t.Errorf("direct newBatchProcessor(rewrite) warning %q leaked prefix text", warnLog.String())
 		}
 		if !warnLog.contains(wantDirectCounts) || !warnLog.contains("starts with reserved .well-known/acme-challenge prefix") {
-			t.Errorf("direct NewBatchProcessor(rewrite) warning %q missing counts %q or reason", warnLog.String(), wantDirectCounts)
+			t.Errorf("direct newBatchProcessor(rewrite) warning %q missing counts %q or reason", warnLog.String(), wantDirectCounts)
 		}
 
 		okLog := &recordingLogger{}
 		cfgOK := cfgWarn
 		cfgOK.GCSPathPrefix = `team\logs`
 		cfgOK.Logger = okLog
-		bpOK, err := NewBatchProcessor(ctx, wc, "", cfgOK)
+		bpOK, err := newBatchProcessor(ctx, wc, "", cfgOK)
 		if err != nil {
-			t.Fatalf("NewBatchProcessor(valid) error: %v", err)
+			t.Fatalf("newBatchProcessor(valid) error: %v", err)
 		}
 		bpOK.Close()
 		if got := countWarnings(okLog); got != 0 {
-			t.Errorf("direct NewBatchProcessor(valid) warnings = %d (%s), want 0", got, okLog.String())
+			t.Errorf("direct newBatchProcessor(valid) warnings = %d (%s), want 0", got, okLog.String())
 		}
 
 		disabledLog := &recordingLogger{}
@@ -6789,9 +6897,9 @@ func TestBatchProcessor_ObjectPathCachesEffectivePrefix(t *testing.T) {
 			cfg.GCSPathPrefix = tc.prefix
 			cfg.Logger = log
 
-			bp, err := NewBatchProcessor(context.Background(), nil, "test_stream", cfg)
+			bp, err := newBatchProcessor(context.Background(), nil, "test_stream", cfg)
 			if err != nil {
-				t.Fatalf("NewBatchProcessor() error: %v", err)
+				t.Fatalf("newBatchProcessor() error: %v", err)
 			}
 			t.Cleanup(bp.Close)
 
@@ -6803,7 +6911,7 @@ func TestBatchProcessor_ObjectPathCachesEffectivePrefix(t *testing.T) {
 			wantPath := gcsObjectPath(tc.prefix, ts, "trace-1", "span-1", "event-1", 0, 0, ".txt")
 			doubleNormalizedPath := gcsObjectPath(wantClean, ts, "trace-1", "span-1", "event-1", 0, 0, ".txt")
 
-			// objectPath must keep using the prefix that NewBatchProcessor
+			// objectPath must keep using the prefix that newBatchProcessor
 			// resolved, even an empty one, instead of cleaning
 			// Config.GCSPathPrefix again. The path and allocation checks below
 			// cannot tell for the slash-only prefix: cleaning it again scans the
@@ -6854,6 +6962,7 @@ func TestBatchProcessor_ObjectPathCachesEffectivePrefix(t *testing.T) {
 }
 
 func TestGCSOffload_RewrittenPrefixFitsHierarchicalNamespaceFolderLimit(t *testing.T) {
+	runInParallel(t)
 	for _, n := range []int{402, 403, 467} {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			prefix := strings.Repeat("a", n-1) + "~"
@@ -6903,16 +7012,16 @@ func BenchmarkBatchProcessorObjectPath(b *testing.B) {
 			cfg := DefaultConfig()
 			cfg.GCSPathPrefix = tc.prefix
 			cfg.Logger = &recordingLogger{}
-			bp, err := NewBatchProcessor(context.Background(), nil, "test_stream", cfg)
+			bp, err := newBatchProcessor(context.Background(), nil, "test_stream", cfg)
 			if err != nil {
-				b.Fatalf("NewBatchProcessor() error: %v", err)
+				b.Fatalf("newBatchProcessor() error: %v", err)
 			}
 			b.Cleanup(bp.Close)
 
 			b.ReportAllocs()
 			b.ResetTimer()
 			var sink string
-			for i := 0; i < b.N; i++ {
+			for range b.N {
 				sink = bp.objectPath(row, upload)
 			}
 			_ = sink

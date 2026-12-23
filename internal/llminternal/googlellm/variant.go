@@ -24,7 +24,17 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
-var geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
+var (
+	geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
+
+	// unnumberedGeminiRegex matches a Gemini model name with a word rather than
+	// a version number after "gemini-", such as gemini-flash-latest.
+	unnumberedGeminiRegex = regexp.MustCompile(`^gemini-[a-z]`)
+
+	// preGemini3UnnumberedRegex matches the Gemini model names with no version
+	// number whose models predate Gemini 3.
+	preGemini3UnnumberedRegex = regexp.MustCompile(`^gemini-(?:(?:pro|ultra)(?:-vision)?|exp-\d+|live-2\.5-.+|robotics-er-1\.5-.+)$`)
+)
 
 // GetGoogleLLMVariant returns the Google LLM variant used (GeminiAPI or VertexAI).
 func GetGoogleLLMVariant(llm model.LLM) genai.Backend {
@@ -65,37 +75,31 @@ func extractGeminiVersion(model string) (float64, bool) {
 	return version, true
 }
 
-// IsGemini25OrLower returns true if the model is a Gemini 2.5 or less.
+// isCurrentUnnumberedGemini reports whether name, a model name as
+// extractModelName returns it, is a Gemini name with no version number, such
+// as gemini-flash-latest, that names a current model. Such a name counts as
+// newer than every numbered version, except for the names that predate
+// Gemini 3, such as gemini-pro. Follows adk-python's is_gemini_major_or_newer.
+func isCurrentUnnumberedGemini(name string) bool {
+	return unnumberedGeminiRegex.MatchString(name) && !preGemini3UnnumberedRegex.MatchString(name)
+}
+
+// IsGemini25OrLower returns true if the model is a Gemini 2.5 or less, which
+// includes the names with no version number that predate Gemini 3.
 func IsGemini25OrLower(model string) bool {
-	version, ok := extractGeminiVersion(model)
-	return ok && version <= 2.5
+	if version, ok := extractGeminiVersion(model); ok {
+		return version <= 2.5
+	}
+	return preGemini3UnnumberedRegex.MatchString(extractModelName(model))
 }
 
-// IsGemini2OrAbove returns true for Gemini 2.0+ models.
+// IsGemini2OrAbove returns true for Gemini 2.0+ models, which includes the
+// current models whose names have no version number.
 func IsGemini2OrAbove(model string) bool {
-	matches := geminiModelVersionRegex.FindStringSubmatch(extractModelName(model))
-	if len(matches) < 2 {
-		return false
+	if version, ok := extractGeminiVersion(model); ok {
+		return version >= 2.0
 	}
-	version, err := strconv.ParseFloat(matches[1], 64)
-	if err != nil {
-		return false
-	}
-	return version >= 2.0
-}
-
-// CanUseOutputSchemaWithTools returns true if the model supports an output
-// schema together with tools natively. Mirrors adk-python's
-// can_use_output_schema_with_tools: only Vertex AI for Gemini 2.0+. The
-// Gemini API does not support the combination, so callers must fall back
-// to the set_model_response tool workaround there.
-func CanUseOutputSchemaWithTools(llm model.LLM) bool {
-	if llm == nil {
-		return false
-	}
-	return IsGeminiModel(llm.Name()) &&
-		GetGoogleLLMVariant(llm) == genai.BackendVertexAI &&
-		IsGemini2OrAbove(llm.Name())
+	return isCurrentUnnumberedGemini(extractModelName(model))
 }
 
 // IsGeminiAPIVariant returns true if the model is a Gemini API model (not Vertex AI).
@@ -103,27 +107,30 @@ func IsGeminiAPIVariant(llm model.LLM) bool {
 	return GetGoogleLLMVariant(llm) == genai.BackendGeminiAPI
 }
 
-// NeedsOutputSchemaProcessor returns true if the Gemini model doesn't
-// support output schema with tools natively and requires the
-// set_model_response tool workaround. Native support is Vertex AI only
-// (Gemini 2.0+); the Gemini API never supports the combination, so every
-// Gemini-API model needs the processor.
-func NeedsOutputSchemaProcessor(llm model.LLM) bool {
-	if llm == nil {
-		return false
-	}
-	return IsGeminiModel(llm.Name()) && !CanUseOutputSchemaWithTools(llm)
-}
-
-// IsGemini3xLive returns true for Gemini 3.x Live models other than Live
-// Translate. Follows adk-python's _is_gemini_3_x_live.
+// IsGemini3xLive returns true for Gemini 3.x Live models, and for current Live
+// models whose names have no version number, other than Live Translate. For a
+// name with no version number it follows adk-python's
+// _is_gemini_3_or_newer_live; a numbered name has to start with "gemini-3.".
 func IsGemini3xLive(model string) bool {
 	name := extractModelName(model)
-	return strings.HasPrefix(name, "gemini-3.") && strings.Contains(name, "-live") && !isGemini35LiveTranslate(model)
+	return (strings.HasPrefix(name, "gemini-3.") || isCurrentUnnumberedGemini(name)) &&
+		strings.Contains(name, "-live") && !isGeminiLiveTranslate(model)
 }
 
-func isGemini35LiveTranslate(model string) bool {
-	return strings.HasPrefix(extractModelName(model), "gemini-3.5-live-translate")
+// IsUnnumberedGeminiLive returns true for the models IsGemini3xLive matches
+// whose names have no version number.
+func IsUnnumberedGeminiLive(model string) bool {
+	return isCurrentUnnumberedGemini(extractModelName(model)) && IsGemini3xLive(model)
+}
+
+// isGeminiLiveTranslate reports whether model is Gemini 3.5 Live Translate, or
+// a current Live Translate model whose name has no version number.
+func isGeminiLiveTranslate(model string) bool {
+	name := extractModelName(model)
+	if isCurrentUnnumberedGemini(name) {
+		return strings.Contains(name, "-live-translate")
+	}
+	return strings.HasPrefix(name, "gemini-3.5-live-translate")
 }
 
 func extractModelName(model string) string {

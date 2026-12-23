@@ -103,6 +103,10 @@ func TestStartNodePresent(t *testing.T) {
 			}(),
 			expectErrorMsg: "no start node found",
 		},
+		{
+			name:  "empty edges",
+			edges: []Edge{},
+		},
 	}
 
 	for _, tc := range tests {
@@ -114,6 +118,8 @@ func TestStartNodePresent(t *testing.T) {
 				} else if !strings.Contains(err.Error(), tc.expectErrorMsg) {
 					t.Errorf("expected error containing %q, got %v", tc.expectErrorMsg, err)
 				}
+			} else if err != nil {
+				t.Errorf("expected no error, got %v", err)
 			}
 		})
 	}
@@ -898,6 +904,46 @@ func TestStaticSchemaValidation(t *testing.T) {
 	}
 }
 
+func TestStaticSchemaValidation_LiteralArrayOrder(t *testing.T) {
+	for _, keyword := range []string{"enum", "const"} {
+		for _, name := range []string{"required", "type"} {
+			t.Run(keyword+"/"+name, func(t *testing.T) {
+				output := map[string]any{name: []string{"a", "b"}}
+				input := map[string]any{name: []string{"b", "a"}}
+				resolve := func(value any) *jsonschema.Resolved {
+					t.Helper()
+					schema := &jsonschema.Schema{Enum: []any{value}}
+					if keyword == "const" {
+						schema = &jsonschema.Schema{Const: &value}
+					}
+					resolved, err := schema.Resolve(nil)
+					if err != nil {
+						t.Fatalf("failed to resolve schema: %v", err)
+					}
+					return resolved
+				}
+				outputSchema := resolve(output)
+				inputSchema := resolve(input)
+				if err := outputSchema.Validate(output); err != nil {
+					t.Fatalf("output schema rejected its own literal: %v", err)
+				}
+				if err := inputSchema.Validate(output); err == nil {
+					t.Fatal("input schema accepted a literal with a different array order")
+				}
+				nodeA := &dummyNode{BaseNode: NewBaseNodeWithSchemas("A", "", NodeConfig{}, nil, outputSchema)}
+				nodeB := &dummyNode{BaseNode: NewBaseNodeWithSchemas("B", "", NodeConfig{}, inputSchema, nil)}
+				_, err := New("test_wf", []Edge{
+					{From: Start, To: nodeA},
+					{From: nodeA, To: nodeB},
+				})
+				if err == nil || !strings.Contains(err.Error(), "schema mismatch on edge A -> B") {
+					t.Fatalf("New() error = %v, want schema mismatch on edge A -> B", err)
+				}
+			})
+		}
+	}
+}
+
 type customTestRoute struct{}
 
 func (customTestRoute) Matches(*session.Event) bool { return false }
@@ -928,7 +974,10 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 		{From: from, To: targets[11], Route: MultiRoute[customBoolStringer]{true}},
 		{From: from, To: targets[12], Route: MultiRoute[string]{}},
 	}
-	edges = append(edges, Edge{From: from, To: newDummyNode("custom"), Route: customTestRoute{}})
+	edges = append(edges,
+		Edge{From: from, To: newDummyNode("custom"), Route: customTestRoute{}},
+		Edge{From: from, To: newDummyNode("multi-int-route"), Route: MultiRoute[IntRoute]{9}},
+	)
 
 	got := summarizeOutgoingEdges(edges)
 	want := workflowroute.OutgoingSummary{
@@ -937,11 +986,11 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 		Routes: []workflowroute.Value{
 			{Kind: workflowroute.KindString, Label: `"billing"`},
 			{Kind: workflowroute.KindBool, Label: "true"},
-			{Kind: workflowroute.KindOther, Label: "7"},
+			{Kind: workflowroute.KindInt, Label: "7"},
 			{Kind: workflowroute.KindString, Label: `"a"`},
 			{Kind: workflowroute.KindString, Label: `"b"`},
 			{Kind: workflowroute.KindBool, Label: "false"},
-			{Kind: workflowroute.KindOther, Label: "8"},
+			{Kind: workflowroute.KindInt, Label: "8"},
 			{Kind: workflowroute.KindString, Label: `"dyn"`},
 			{Kind: workflowroute.KindBool, Label: "true"},
 			{Kind: workflowroute.KindOther, Label: "<nil>"},
@@ -951,6 +1000,7 @@ func TestSummarizeOutgoingEdges(t *testing.T) {
 			{Kind: workflowroute.KindOther, Label: "workflow.customBoolStringer"},
 			{Kind: workflowroute.KindOther, Label: "[]"},
 			{Kind: workflowroute.KindOther, Label: "workflow.customTestRoute"},
+			{Kind: workflowroute.KindInt, Label: "9"},
 		},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {

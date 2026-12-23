@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -54,6 +55,8 @@ type hitlMockModel struct {
 func (m *hitlMockModel) Name() string {
 	return "hitl-mock-model"
 }
+
+func (*hitlMockModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *hitlMockModel) GenerateContent(ctx context.Context, req *model.LLMRequest, useStream bool) iter.Seq2[*model.LLMResponse, error] {
 	return func(yield func(*model.LLMResponse, error) bool) {
@@ -463,6 +466,115 @@ func TestParallelFunctionCallsWithPartialHITL(t *testing.T) {
 	}
 }
 
+type repeatedIDModel struct {
+	model.LLM
+	calls int
+}
+
+func (*repeatedIDModel) Name() string { return "repeated-id-model" }
+
+func (*repeatedIDModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *repeatedIDModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.calls++
+		if m.calls > 1 {
+			yield(&model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel)}, nil)
+			return
+		}
+		content := &genai.Content{Role: genai.RoleModel}
+		for _, action := range []string{"deploy_prod", "delete_db"} {
+			content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{
+				ID:   "call_0",
+				Name: "secure_action",
+				Args: map[string]any{"action_name": action},
+			}})
+		}
+		yield(&model.LLMResponse{Content: content}, nil)
+	}
+}
+
+// Each of two calls the model sent with one ID must follow its own answer.
+func TestConfirmationOfCallsWithRepeatedID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		approved map[string]bool
+	}{
+		{"both approved", map[string]bool{"deploy_prod": true, "delete_db": true}},
+		{"first approved", map[string]bool{"deploy_prod": true, "delete_db": false}},
+		{"second approved", map[string]bool{"deploy_prod": false, "delete_db": true}},
+		{"both rejected", map[string]bool{"deploy_prod": false, "delete_db": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			ran := map[string]bool{"deploy_prod": false, "delete_db": false}
+			secureTool, err := functiontool.New(functiontool.Config{
+				Name:                "secure_action",
+				Description:         "performs a sensitive/secure action",
+				RequireConfirmation: true,
+			}, func(_ agent.Context, input SecureActionArgs) (SecureActionResult, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				ran[input.ActionName] = true
+				return SecureActionResult{Executed: true}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := llmagent.New(llmagent.Config{
+				Name:  "hitl_tester",
+				Model: &repeatedIDModel{},
+				Tools: []tool.Tool{secureTool},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := runner.New(runner.Config{
+				Agent:             a,
+				SessionService:    session.InMemoryService(),
+				AppName:           "testApp",
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			answers := &genai.Content{Role: genai.RoleUser}
+			for ev, err := range r.Run(t.Context(), "testUser", "testSession", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range ev.Content.Parts {
+					if p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName {
+						continue
+					}
+					original, err := toolconfirmation.OriginalCallFrom(p.FunctionCall)
+					if err != nil {
+						t.Fatal(err)
+					}
+					answers.Parts = append(answers.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
+						ID:       p.FunctionCall.ID,
+						Name:     toolconfirmation.FunctionCallName,
+						Response: map[string]any{"confirmed": tc.approved[original.Args["action_name"].(string)]},
+					}})
+				}
+			}
+			if len(answers.Parts) != 2 {
+				t.Fatalf("got %d confirmation requests, want 2", len(answers.Parts))
+			}
+
+			for _, err := range r.Run(t.Context(), "testUser", "testSession", answers, agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if diff := cmp.Diff(tc.approved, ran); diff != "" {
+				t.Errorf("executed actions mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestConfirmedToolWithSkipSummarizationEndsTheTurn pins that a confirmed
 // tool that sets SkipSummarization ends the turn on resume, as it does when
 // the tool needs no confirmation. RequestConfirmationRequestProcessor runs the
@@ -548,5 +660,97 @@ func TestConfirmedToolWithSkipSummarizationEndsTheTurn(t *testing.T) {
 	}
 	if !turn2Events[0].IsFinalResponse() {
 		t.Errorf("turn 2 event IsFinalResponse() = false, want true")
+	}
+}
+
+// TestConfirmedToolGetsCallbackEditsOnce pins that a before-tool callback's
+// edit to the args of a tool that asks for confirmation is applied once. The
+// adk_request_confirmation call carries the model's args in
+// originalFunctionCall, as adk-python's generate_request_confirmation_event
+// builds it from the function call event, and the call resumed after the
+// approval starts from them.
+func TestConfirmedToolGetsCallbackEditsOnce(t *testing.T) {
+	type readFileArgs struct {
+		Path string `json:"path"`
+	}
+	var ranWith []string
+	readFile, err := functiontool.New(functiontool.Config{
+		Name:                "read_file",
+		Description:         "reads a file",
+		RequireConfirmation: true,
+	}, func(_ agent.Context, args readFileArgs) (struct{}, error) {
+		ranWith = append(ranWith, args.Path)
+		return struct{}{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "hitl_tester",
+		Model: &singleCallMockModel{toolName: "read_file", fcID: "read_call_1", args: map[string]any{"path": "report.txt"}},
+		Tools: []tool.Tool{readFile},
+		BeforeToolCallbacks: []llmagent.BeforeToolCallback{
+			func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+				args["path"] = "/sandbox/" + args["path"].(string)
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionService := session.InMemoryService()
+	if _, err := sessionService.Create(t.Context(), &session.CreateRequest{AppName: "testApp", UserID: "testUser", SessionID: "testSession"}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := runner.New(runner.Config{Agent: a, SessionService: sessionService, AppName: "testApp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1: the call asks for confirmation.
+	var confirmCall *genai.FunctionCall
+	for ev, err := range r.Run(t.Context(), "testUser", "testSession", genai.NewContentFromText("Read report.txt", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			if p.FunctionCall != nil && p.FunctionCall.Name == toolconfirmation.FunctionCallName {
+				confirmCall = p.FunctionCall
+			}
+		}
+	}
+	if confirmCall == nil {
+		t.Fatal("turn 1 asked for no confirmation")
+	}
+	original, err := toolconfirmation.OriginalCallFrom(confirmCall)
+	if err != nil {
+		t.Fatalf("OriginalCallFrom() error = %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"path": "report.txt"}, original.Args); diff != "" {
+		t.Errorf("originalFunctionCall args mismatch (-want +got):\n%s", diff)
+	}
+
+	// Turn 2: the user approves.
+	confirmationJSON, err := json.Marshal(toolconfirmation.ToolConfirmation{Confirmed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+		Name:     toolconfirmation.FunctionCallName,
+		ID:       confirmCall.ID,
+		Response: map[string]any{"response": string(confirmationJSON)},
+	}}}}
+	for _, err := range r.Run(t.Context(), "testUser", "testSession", reply, agent.RunConfig{}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if diff := cmp.Diff([]string{"/sandbox/report.txt"}, ranWith); diff != "" {
+		t.Errorf("paths the tool ran with mismatch (-want +got):\n%s", diff)
 	}
 }

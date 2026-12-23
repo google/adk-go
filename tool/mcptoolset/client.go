@@ -40,6 +40,10 @@ type MCPClient interface {
 	ListTools(context.Context) ([]*mcp.Tool, error)
 }
 
+// maxToolListPages bounds the tools/list pages read from one server, as
+// adk-python does.
+const maxToolListPages = 100
+
 // connectionRefresher wraps an MCP client/transport and handles automatic reconnection.
 // It implements MCPClient and transparently retries operations after reconnecting
 // when the underlying session fails.
@@ -50,9 +54,11 @@ type connectionRefresher struct {
 	// mu is a one-slot channel rather than a mutex: session initialization and
 	// refresh perform network I/O, and waiters must be able to leave when their
 	// own context ends without interrupting the owner. See lock.
-	mu      chan struct{}
-	session *mcp.ClientSession
-	closed  bool
+	mu              chan struct{}
+	session         *mcp.ClientSession
+	sessionLifetime context.Context
+	cancelSession   context.CancelFunc
+	closed          bool
 
 	// identityOnlyConnect connects sessions on identityOnlyContext(ctx)
 	// rather than ctx.
@@ -60,6 +66,7 @@ type connectionRefresher struct {
 
 	closeOnce sync.Once
 	closeErr  error
+	dropping  sync.WaitGroup // sessions closing after drop
 }
 
 // refreshableErrors is a list of errors that should trigger a connection refresh.
@@ -83,9 +90,65 @@ func newConnectionRefresher(client *mcp.Client, transport mcp.Transport) *connec
 // orDefaultClient returns client, or a default MCP client if it is nil.
 func orDefaultClient(client *mcp.Client) *mcp.Client {
 	if client == nil {
-		return mcp.NewClient(&mcp.Implementation{Name: "adk-mcp-client", Version: version.Version}, nil)
+		return newDefaultClient(nil)
 	}
 	return client
+}
+
+// newDefaultClient returns an MCP client that identifies itself as ADK and
+// uses options.
+func newDefaultClient(options *mcp.ClientOptions) *mcp.Client {
+	return mcp.NewClient(&mcp.Implementation{Name: "adk-mcp-client", Version: version.Version}, options)
+}
+
+// cancellableElicitationHandler preserves the SDK context's values and
+// cancellation while allowing the toolset to cancel callbacks before closing
+// sessions. Session.Close may otherwise wait indefinitely for an elicitation.
+func cancellableElicitationHandler(handler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)) (func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error), func()) {
+	var mu sync.Mutex
+	var handlers sync.WaitGroup
+	closed := false
+	active := make(map[context.Context]context.CancelFunc)
+	wrapped := func(ctx context.Context, request *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		// Legacy server-initiated requests inherit connection context values,
+		// but the SDK strips its cancellation. Restore the session lifetime
+		// so eviction and reconnection cancel callbacks too.
+		if lifetime, ok := ctx.Value(elicitationSessionKey{}).(context.Context); ok {
+			stop := context.AfterFunc(lifetime, cancel)
+			defer stop()
+			if lifetime.Err() != nil {
+				cancel()
+			}
+		}
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			cancel()
+			return nil, context.Canceled
+		}
+		active[ctx] = cancel
+		handlers.Add(1)
+		mu.Unlock()
+		defer func() {
+			cancel()
+			mu.Lock()
+			delete(active, ctx)
+			mu.Unlock()
+			handlers.Done()
+		}()
+		return handler(ctx, request)
+	}
+	stop := func() {
+		mu.Lock()
+		closed = true
+		for _, cancel := range active {
+			cancel()
+		}
+		mu.Unlock()
+		handlers.Wait()
+	}
+	return wrapped, stop
 }
 
 func (c *connectionRefresher) Close() error {
@@ -96,12 +159,16 @@ func (c *connectionRefresher) Close() error {
 		// Closing is final so failed in-flight calls cannot reconnect.
 		c.closed = true
 		session := c.session
+		if c.cancelSession != nil {
+			c.cancelSession()
+		}
 		c.session = nil
 		c.unlock()
 
 		if session != nil {
-			c.closeErr = session.Close()
+			c.closeErr = redactError(session.Close())
 		}
+		c.dropping.Wait()
 	})
 	return c.closeErr
 }
@@ -130,7 +197,16 @@ func (c *connectionRefresher) unlock() {
 // CallTool calls a tool on the MCP server, automatically reconnecting if needed.
 func (c *connectionRefresher) CallTool(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
 	result, _, err := withRetry(ctx, c, func(session *mcp.ClientSession) (*mcp.CallToolResult, error) {
-		return session.CallTool(ctx, params)
+		if err := c.lock(ctx); err != nil {
+			return nil, err
+		}
+		if c.closed || c.session != session {
+			c.unlock()
+			return nil, mcp.ErrConnectionClosed
+		}
+		callContext := context.WithValue(ctx, elicitationSessionKey{}, c.sessionLifetime)
+		c.unlock()
+		return session.CallTool(callContext, params)
 	})
 	return result, err
 }
@@ -138,9 +214,12 @@ func (c *connectionRefresher) CallTool(ctx context.Context, params *mcp.CallTool
 // ListTools lists all available tools from the MCP server, handling pagination
 // and automatically reconnecting if needed. Per MCP spec, cursors do not persist
 // across sessions, so pagination restarts from scratch after reconnection.
+// A server that repeats a cursor or never stops sending new ones would keep it
+// here forever, so it then stops with the tools read so far.
 func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	cursor := ""
+	seenCursors := make(map[string]bool)
 	hasReconnected := false
 
 	for {
@@ -157,16 +236,25 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 			// On reconnection, restart pagination from scratch per MCP spec.
 			hasReconnected = true
 			cursor = ""
+			clear(seenCursors)
 			tools = nil
 			continue
 		}
 
+		// The server did not advance, so this page repeats one already read.
+		if seenCursors[resp.NextCursor] {
+			break
+		}
 		tools = append(tools, resp.Tools...)
 
 		if resp.NextCursor == "" {
 			break
 		}
 		cursor = resp.NextCursor
+		seenCursors[cursor] = true
+		if len(seenCursors) == maxToolListPages {
+			break
+		}
 	}
 
 	return tools, nil
@@ -174,7 +262,10 @@ func (c *connectionRefresher) ListTools(ctx context.Context) ([]*mcp.Tool, error
 
 // withRetry executes fn with the current session, and if it fails, attempts to refresh
 // the connection and retry once. Returns the result, whether a reconnection occurred, and any error.
-func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (T, bool, error) {
+func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.ClientSession) (T, error)) (_ T, _ bool, err error) {
+	// Every error of a call leaves through here, so redactError runs once,
+	// whichever step failed.
+	defer func() { err = redactError(err) }()
 	var zero T
 
 	session, err := c.getSession(ctx)
@@ -184,14 +275,25 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 
 	result, err := fn(session)
 	if err != nil {
+		if _, ok := errors.AsType[*statusError](err); ok {
+			// The SDK keeps the session after a transport error. Drop it so
+			// the next call reconnects, as it would after an HTTP error status.
+			c.drop(ctx, session)
+			return zero, false, err
+		}
 		if !shouldRefreshConnection(err) {
 			return zero, false, err
 		}
-		session, refreshErr := c.refreshConnection(ctx)
+		fresh, refreshErr := c.refreshConnection(ctx, session)
 		if refreshErr != nil {
-			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, refreshErr)
+			// refreshErr is formatted, not wrapped, so the exit above cannot
+			// reach into it.
+			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, redactError(refreshErr))
 		}
-		result, err = fn(session)
+		result, err = fn(fresh)
+		if _, ok := errors.AsType[*statusError](err); ok {
+			c.drop(ctx, fresh)
+		}
 		return result, true, err
 	}
 	return result, false, err
@@ -230,7 +332,24 @@ func (c *connectionRefresher) getSession(ctx context.Context) (*mcp.ClientSessio
 	return c.session, nil
 }
 
-func (c *connectionRefresher) refreshConnection(ctx context.Context) (*mcp.ClientSession, error) {
+// drop forgets session if it is still the current one, and closes it in the
+// background: Close waits for other calls on the session and sends a request
+// to the server.
+func (c *connectionRefresher) drop(ctx context.Context, session *mcp.ClientSession) {
+	if c.lock(ctx) != nil {
+		return
+	}
+	defer c.unlock()
+	if c.session == session {
+		c.session = nil
+		c.dropping.Go(func() { _ = session.Close() })
+	}
+}
+
+// refreshConnection returns a session to use in place of failed, the session a
+// call just failed on: the one another call already replaced it with, failed
+// itself if a Ping shows it is still alive, or a new one.
+func (c *connectionRefresher) refreshConnection(ctx context.Context, failed *mcp.ClientSession) (*mcp.ClientSession, error) {
 	if err := c.lock(ctx); err != nil {
 		return nil, err
 	}
@@ -240,14 +359,25 @@ func (c *connectionRefresher) refreshConnection(ctx context.Context) (*mcp.Clien
 		return nil, mcp.ErrConnectionClosed
 	}
 
-	// Ping to verify the connection is actually dead before reconnecting.
-	// This handles the case where another goroutine already reconnected.
+	// Another call already replaced the failed session. This is decided by
+	// identity rather than by a Ping, because from protocol version
+	// 2026-07-28 on the SDK fails Ping without sending it, which would make
+	// the replacement look dead too.
+	if c.session != nil && c.session != failed {
+		return c.session, nil
+	}
+	// On earlier protocol versions a Ping can still show that the failed
+	// session is alive. On later ones it fails at once and the session is
+	// replaced, which is right for a session a call just failed on.
 	if c.session != nil {
 		if err := c.session.Ping(ctx, &mcp.PingParams{}); err == nil {
 			return c.session, nil
 		}
+		if c.cancelSession != nil {
+			c.cancelSession()
+		}
 		if err := c.session.Close(); err != nil {
-			log.Printf("failed to close MCP session: %v", err) //nolint:forbidigo // pre-slog call site
+			log.Printf("failed to close MCP session: %v", redactError(err)) //nolint:forbidigo // pre-slog call site
 		}
 		c.session = nil
 	}
@@ -263,13 +393,25 @@ func (c *connectionRefresher) refreshConnection(ctx context.Context) (*mcp.Clien
 
 // connect opens a new MCP session. The caller holds c.mu.
 func (c *connectionRefresher) connect(ctx context.Context) (*mcp.ClientSession, error) {
-	if !c.identityOnlyConnect {
-		return c.client.Connect(ctx, c.transport, nil)
+	if c.identityOnlyConnect {
+		connCtx, stop := identityOnlyContext(ctx)
+		defer stop()
+		ctx = connCtx
 	}
-	connCtx, stop := identityOnlyContext(ctx)
-	defer stop()
-	return c.client.Connect(connCtx, c.transport, nil)
+	// MCP sessions outlive the invocation that opens them. The lifetime is
+	// carried as a value because the SDK detaches connection cancellation.
+	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	session, err := c.client.Connect(context.WithValue(ctx, elicitationSessionKey{}, lifetime), c.transport, nil)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	c.cancelSession = cancel
+	c.sessionLifetime = lifetime
+	return session, nil
 }
+
+type elicitationSessionKey struct{}
 
 // disconnected reports whether c has no session and no connection attempt
 // in progress.

@@ -177,7 +177,7 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	}
 	covered := func(ev *session.Event) bool {
 		for _, rng := range rolled {
-			if inRange(ev, rng) && !excludes(rng, ev) {
+			if inRange(ev, rng) {
 				return true
 			}
 		}
@@ -257,8 +257,7 @@ func SanitizeSummary(ev *session.Event) bool {
 	kept := make([]*genai.Part, 0, len(c.Parts))
 	for _, p := range c.Parts {
 		if utils.IsProsePart(p) {
-			part := *p
-			kept = append(kept, &part)
+			kept = append(kept, new(*p))
 		}
 	}
 	if len(kept) == 0 {

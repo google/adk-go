@@ -26,11 +26,14 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/converters"
+	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/server/fileuri"
 )
 
 var (
 	a2aDataPartMetaTypeKey        = ToA2AMetaKey("type")
 	a2aDataPartMetaLongRunningKey = ToA2AMetaKey("is_long_running")
+	a2aPartMetaVideoMetadataKey   = ToA2AMetaKey("video_metadata")
 )
 
 const (
@@ -94,7 +97,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]*a2a.Part, 
 			}
 			result[i] = r
 		} else if jsonBytes, ok := validateDataPartJSON(part); ok {
-			var data map[string]any
+			var data any
 			if err := json.Unmarshal(jsonBytes, &data); err != nil {
 				return nil, err
 			}
@@ -133,22 +136,58 @@ func toA2AFilePart(v *genai.Part) (*a2a.Part, error) {
 	if v.FileData != nil {
 		r := a2a.NewFileURLPart(a2a.URL(v.FileData.FileURI), v.FileData.MIMEType)
 		r.Filename = v.FileData.DisplayName
+		if err := writeVideoMetadata(r, v); err != nil {
+			return nil, err
+		}
 		return r, nil
 	}
 
 	r := a2a.NewRawPart(v.InlineData.Data)
 	r.MediaType = v.InlineData.MIMEType
 	r.Filename = v.InlineData.DisplayName
-
-	if v.VideoMetadata != nil {
-		data, err := converters.ToMapStructure(v.VideoMetadata)
-		if err != nil {
-			return nil, err
-		}
-		r.SetMeta("video_metadata", data)
+	if err := writeVideoMetadata(r, v); err != nil {
+		return nil, err
 	}
 
 	return r, nil
+}
+
+// writeVideoMetadata carries src's video metadata on dst, the A2A part holding
+// src's media. genai documents the field for a part whose video is in either
+// inline_data or file_data, and adk-python writes it on both, one
+// _media_control_metadata call per branch (part_converter.py:429-439 and
+// :460-470, at adk-python main in December 2026), so a URI part carries it
+// too. The offsets reach the wire rounded to whole seconds, since that is how
+// genai marshals a VideoMetadata duration.
+func writeVideoMetadata(dst *a2a.Part, src *genai.Part) error {
+	if src.VideoMetadata == nil {
+		return nil
+	}
+	data, err := converters.ToMapStructure(src.VideoMetadata)
+	if err != nil {
+		return err
+	}
+	dst.SetMeta(a2aPartMetaVideoMetadataKey, data)
+	return nil
+}
+
+// readVideoMetadata reads back onto dst what writeVideoMetadata put on src.
+func readVideoMetadata(dst *genai.Part, src *a2a.Part) error {
+	vm, ok := src.Metadata[a2aPartMetaVideoMetadataKey]
+	if !ok {
+		return nil
+	}
+	vmJSON, err := json.Marshal(vm)
+	if err != nil {
+		return fmt.Errorf("encode %s part metadata: %w", a2aPartMetaVideoMetadataKey, err)
+	}
+	// genai's offsets are durations and its fps is a number, so a value
+	// that does not fit is rejected rather than dropped. The decode
+	// error can quote the peer's value, so it is not wrapped.
+	if err := json.Unmarshal(vmJSON, &dst.VideoMetadata); err != nil {
+		return fmt.Errorf("decode %s part metadata: want an object whose offsets are durations such as \"1.5s\" and whose fps is a number", a2aPartMetaVideoMetadataKey)
+	}
+	return nil
 }
 
 func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, error) {
@@ -200,30 +239,51 @@ func toA2ADataPart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, er
 	return a2a.NewDataPart(mapStruct), nil
 }
 
-func toGenAIContent(ctx context.Context, msg *a2a.Message, converter A2APartConverter) (*genai.Content, error) {
+// convertMessage converts a caller's message, with the converter if one is
+// set. File URIs are left as converted: the result must go through
+// checkContent before it reaches a model.
+func convertMessage(ctx context.Context, msg *a2a.Message, converter A2APartConverter) (*genai.Content, error) {
+	var parts []*genai.Part
 	if converter == nil {
-		parts, err := ToGenAIParts(msg.Parts)
-		if err != nil {
+		var err error
+		if parts, err = toGenAIPartsUnchecked(msg.Parts); err != nil {
 			return nil, err
 		}
-		return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
-	}
-
-	parts := make([]*genai.Part, 0, len(msg.Parts))
-	for _, part := range msg.Parts {
-		cp, err := converter(ctx, a2a.Event(msg), part)
-		if err != nil {
-			return nil, err
+	} else {
+		parts = make([]*genai.Part, 0, len(msg.Parts))
+		for _, part := range msg.Parts {
+			cp, err := converter(ctx, a2a.Event(msg), part)
+			if err != nil {
+				return nil, err
+			}
+			if cp != nil {
+				parts = append(parts, cp)
+			}
 		}
-		if cp == nil {
-			continue
-		}
-		parts = append(parts, cp)
 	}
 	return genai.NewContentFromParts(parts, toGenAIRole(msg.Role)), nil
 }
 
+// checkContent applies policy (nil for the default) to the parts of content,
+// which convertMessage returned, replacing them in place. With a converter,
+// only a policy set by the operator checks the converter's parts.
+func checkContent(ctx context.Context, content *genai.Content, converter A2APartConverter, policy *fileuri.Policy) {
+	if converter != nil && policy == nil {
+		return
+	}
+	for i, part := range content.Parts {
+		content.Parts[i] = policy.CheckPart(ctx, part)
+	}
+}
+
 // ToGenAIPart converts the provided A2A part to a genai equivalent.
+//
+// File URIs go through the default [google.golang.org/adk/v2/server/fileuri.Policy]: unless the
+// ADK_ALLOW_ALL_FILE_URIS environment variable allows them, a file part
+// with a URI becomes a placeholder text part. A denial is neither logged nor
+// recorded as a span event, because there is no context to do it in. Use
+// [ToGenAIPartWithPolicy] to convert under another policy, or to record
+// denials.
 func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	parts, err := ToGenAIParts([]*a2a.Part{part})
 	if err != nil {
@@ -232,8 +292,22 @@ func ToGenAIPart(part *a2a.Part) (*genai.Part, error) {
 	return parts[0], nil
 }
 
-// ToGenAIParts converts the provided A2A parts to genai equivalents.
+// ToGenAIParts converts the provided A2A parts to genai equivalents. File URIs
+// go through the default [google.golang.org/adk/v2/server/fileuri.Policy], as in [ToGenAIPart].
 func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
+	result, err := toGenAIPartsUnchecked(parts)
+	if err != nil {
+		return nil, err
+	}
+	for i, part := range result {
+		result[i] = fileuriinternal.Filter(part, fileuriinternal.AdmitDefault, nil)
+	}
+	return result, nil
+}
+
+// toGenAIPartsUnchecked converts parts with every file URI copied as is. Its
+// result must go through a fileuri.Policy before it reaches a model.
+func toGenAIPartsUnchecked(parts []*a2a.Part) ([]*genai.Part, error) {
 	result := make([]*genai.Part, len(parts))
 	for i, part := range parts {
 		// Match the content type, not non-empty text: an empty text part is
@@ -244,7 +318,8 @@ func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
 				r.Thought = thought
 			}
 			result[i] = r
-		} else if data := part.Data(); data != nil {
+		} else if _, ok := part.Content.(a2a.Data); ok {
+			// Match the content type: a data part may hold any JSON value, null included.
 			r, err := toGenAIDataPart(part)
 			if err != nil {
 				return nil, err
@@ -272,12 +347,20 @@ func ToGenAIParts(parts []*a2a.Part) ([]*genai.Part, error) {
 func toGenAIFilePart(part *a2a.Part) (*genai.Part, error) {
 	if raw := part.Raw(); raw != nil {
 		data := &genai.Blob{Data: raw, MIMEType: part.MediaType, DisplayName: part.Filename}
-		return &genai.Part{InlineData: data}, nil
+		r := &genai.Part{InlineData: data}
+		if err := readVideoMetadata(r, part); err != nil {
+			return nil, err
+		}
+		return r, nil
 	}
 
 	if url := part.URL(); url != "" {
 		data := &genai.FileData{FileURI: string(url), MIMEType: part.MediaType, DisplayName: part.Filename}
-		return &genai.Part{FileData: data}, nil
+		r := &genai.Part{FileData: data}
+		if err := readVideoMetadata(r, part); err != nil {
+			return nil, err
+		}
+		return r, nil
 	}
 
 	return nil, fmt.Errorf("no file content in part")

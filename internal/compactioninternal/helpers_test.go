@@ -100,7 +100,12 @@ func callAndResponseEvent(id, invocationID string, ts int, callID string) *sessi
 }
 
 func confirmationEvent(id, invocationID string, ts int, callID string) *session.Event {
-	ev := newEvent(id, invocationID, ts, "model")
+	return withConfirmationRequest(newEvent(id, invocationID, ts, "model"), callID)
+}
+
+// withConfirmationRequest attaches a confirmation request for callID to ev.
+// A tool puts the request on its own response for that call.
+func withConfirmationRequest(ev *session.Event, callID string) *session.Event {
 	ev.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
 		callID: {Hint: "approve?"},
 	}
@@ -169,6 +174,8 @@ type fakeModel struct {
 }
 
 func (m *fakeModel) Name() string { return "fake-model" }
+
+func (*fakeModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (m *fakeModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.requests = append(m.requests, req)

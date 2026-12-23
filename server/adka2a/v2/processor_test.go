@@ -15,6 +15,7 @@
 package adka2a
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -128,6 +129,7 @@ func TestEventProcessor_Process(t *testing.T) {
 				toTaskFailedUpdateEvent(
 					task, errorFromResponse(&model.LLMResponse{ErrorCode: "1", ErrorMessage: "failed"}),
 					map[string]any{ToA2AMetaKey("error_code"): "1"},
+					true,
 				),
 			},
 		},
@@ -141,6 +143,7 @@ func TestEventProcessor_Process(t *testing.T) {
 				toTaskFailedUpdateEvent(
 					task, errorFromResponse(&model.LLMResponse{ErrorCode: "1", ErrorMessage: "failed 1"}),
 					map[string]any{ToA2AMetaKey("error_code"): "1"},
+					true,
 				),
 			},
 		},
@@ -159,6 +162,7 @@ func TestEventProcessor_Process(t *testing.T) {
 				toTaskFailedUpdateEvent(
 					task, errorFromResponse(&model.LLMResponse{ErrorCode: "1", ErrorMessage: "failed"}),
 					map[string]any{ToA2AMetaKey("error_code"): "1"},
+					true,
 				),
 			},
 		},
@@ -177,6 +181,7 @@ func TestEventProcessor_Process(t *testing.T) {
 				toTaskFailedUpdateEvent(
 					task, errorFromResponse(&model.LLMResponse{ErrorCode: "1", ErrorMessage: "failed"}),
 					map[string]any{ToA2AMetaKey("error_code"): "1"},
+					true,
 				),
 			},
 		},
@@ -334,6 +339,7 @@ func TestEventProcessor_Process(t *testing.T) {
 				toTaskFailedUpdateEvent(
 					task, errorFromResponse(&model.LLMResponse{ErrorCode: "1", ErrorMessage: "failed"}),
 					map[string]any{ToA2AMetaKey("error_code"): "1", metadataEscalateKey: true, metadataTransferToAgentKey: "a-2"},
+					true,
 				),
 			},
 		},
@@ -408,7 +414,7 @@ func TestEventProcessor_Process(t *testing.T) {
 		}
 		t.Run(tc.name, func(t *testing.T) {
 			reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
-			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx))
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
 
 			var gotEvents []*a2a.TaskArtifactUpdateEvent
 			for _, event := range tc.events {
@@ -456,7 +462,7 @@ func TestEventProcessor_ArtifactUpdates(t *testing.T) {
 	}
 
 	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
-	processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx))
+	processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
 	got := make([]*a2a.TaskArtifactUpdateEvent, len(events))
 	for i, event := range events {
 		processed, err := processor.process(t.Context(), event)
@@ -499,7 +505,7 @@ func TestEventProcessor_PartialEventsAreDiscardedAsAnArtifact(t *testing.T) {
 	}
 
 	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
-	processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx))
+	processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
 	got := make([]*a2a.TaskArtifactUpdateEvent, len(events))
 	for i, event := range events {
 		processed, err := processor.process(t.Context(), event)
@@ -567,4 +573,103 @@ func makeTerminalEvents(processor *eventProcessor) []a2a.Event {
 	}
 	result = append(result, processor.makeFinalStatusUpdate())
 	return result
+}
+
+func TestEventProcessor_MakeTaskFailedEvent(t *testing.T) {
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
+	cause := errors.New("internal db connection refused")
+
+	t.Run("redacted by default", func(t *testing.T) {
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		if got := event.Status.Message.Parts[0].Text(); got != "agent run failed" {
+			t.Fatalf("task status message = %q, want %q", got, "agent run failed")
+		}
+	})
+
+	t.Run("exposed when configured", func(t *testing.T) {
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), true)
+		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		if got := event.Status.Message.Parts[0].Text(); got != cause.Error() {
+			t.Fatalf("task status message = %q, want %q", got, cause.Error())
+		}
+	})
+}
+
+// TestEventProcessor_PartialLongRunningCallsAreNotRequired covers a streamed
+// call whose preview carries an ID the complete event does not repeat, as
+// happens when Gemini streams function call arguments.
+func TestEventProcessor_PartialLongRunningCallsAreNotRequired(t *testing.T) {
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	call := func(id string) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "approve"}}
+	}
+	preview := &session.Event{
+		LLMResponse:        modelPartialResponseFromParts(genai.NewPartFromText("Asking."), call("preview")),
+		LongRunningToolIDs: []string{"preview"},
+	}
+	complete := &session.Event{
+		LLMResponse:        modelResponseFromParts(call("stored")),
+		LongRunningToolIDs: []string{"stored"},
+	}
+
+	tests := []struct {
+		name      string
+		events    []*session.Event
+		wantState a2a.TaskState
+		wantIDs   []string
+	}{
+		{
+			name:      "only the complete call is required",
+			events:    []*session.Event{preview, complete},
+			wantState: a2a.TaskStateInputRequired,
+			wantIDs:   []string{"stored"},
+		},
+		{
+			name:      "a preview alone requires no input",
+			events:    []*session.Event{preview},
+			wantState: a2a.TaskStateCompleted,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+			for i, event := range tc.events {
+				got, err := processor.process(t.Context(), event)
+				if err != nil {
+					t.Fatalf("processor.process() error for %d-th = %v", i, err)
+				}
+				// The preview keeps its text and loses its call, as the
+				// complete event loses the call the status carries.
+				if i == 0 {
+					if got == nil || len(got.Artifact.Parts) != 1 || got.Artifact.Parts[0].Text() != "Asking." {
+						t.Errorf("processor.process() preview = %+v, want the text part alone", got)
+					}
+				} else if got != nil {
+					t.Errorf("processor.process() complete = %+v, want nil", got)
+				}
+			}
+
+			status := processor.makeFinalStatusUpdate()
+			if status.Status.State != tc.wantState {
+				t.Errorf("final state = %v, want %v", status.Status.State, tc.wantState)
+			}
+			var ids []string
+			if status.Status.Message != nil {
+				for _, part := range status.Status.Message.Parts {
+					data, ok := part.Data().(map[string]any)
+					if !ok {
+						t.Fatalf("status part = %+v, want a data part", part)
+					}
+					id, _ := data["id"].(string)
+					ids = append(ids, id)
+				}
+			}
+			if diff := cmp.Diff(tc.wantIDs, ids); diff != "" {
+				t.Errorf("required call IDs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
 }

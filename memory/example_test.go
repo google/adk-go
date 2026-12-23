@@ -73,7 +73,7 @@ func searchIDs(ctx context.Context, svc memory.Service, query string) []string {
 
 // Add the events of one conversation turn to memory, without re-ingesting the
 // whole session, and find them with a search.
-func ExampleAddEventsToMemory() {
+func ExampleService_AddEventsToMemory() {
 	ctx := context.Background()
 	svc := memory.InMemoryService()
 
@@ -81,7 +81,7 @@ func ExampleAddEventsToMemory() {
 		textEvent("turn-2-user", "user", "My favorite project is Project Alpha."),
 		textEvent("turn-2-model", "assistant", "Noted: Project Alpha."),
 	}
-	err := memory.AddEventsToMemory(ctx, svc, &memory.AddEventsRequest{
+	err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
 		AppName:   "app",
 		UserID:    "user",
 		SessionID: "session-1",
@@ -109,21 +109,23 @@ func ExampleAddEventsToMemory() {
 	// turn-2-model (assistant): Noted: Project Alpha.
 }
 
-// loggingMemory wraps a memory service. Embedding the Service interface
-// promotes only the methods of Service, so loggingMemory does not implement
-// EventAdder, even though the service it wraps does.
-type loggingMemory struct {
+// sessionMemory is a memory service that only ingests whole sessions.
+type sessionMemory struct {
 	memory.Service
 }
 
-// A service that does not implement EventAdder makes AddEventsToMemory return
-// ErrAddEventsUnsupported, which also matches errors.ErrUnsupported. A caller
-// can then add the whole session with AddSessionToMemory instead.
-func ExampleAddEventsToMemory_unsupported() {
-	ctx := context.Background()
-	svc := loggingMemory{Service: memory.InMemoryService()}
+func (sessionMemory) AddEventsToMemory(context.Context, *memory.AddEventsRequest) error {
+	return memory.ErrAddEventsUnsupported
+}
 
-	err := memory.AddEventsToMemory(ctx, svc, &memory.AddEventsRequest{
+// A service that cannot add events returns ErrAddEventsUnsupported, which also
+// matches errors.ErrUnsupported. A caller can then add the whole session with
+// AddSessionToMemory instead.
+func ExampleService_AddEventsToMemory_unsupported() {
+	ctx := context.Background()
+	svc := sessionMemory{Service: memory.InMemoryService()}
+
+	err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
 		AppName: "app",
 		UserID:  "user",
 		Events:  []*session.Event{textEvent("e1", "user", "I live in Lisbon.")},
@@ -147,16 +149,12 @@ func ExampleAddEventsToMemory_unsupported() {
 // The in-memory service keeps the first stored copy of an event ID within a
 // session bucket: adding an event with that ID again does not change the
 // memory.
-func ExampleEventAdder() {
+func ExampleInMemoryService_repeatedEventID() {
 	ctx := context.Background()
 	svc := memory.InMemoryService()
 
-	adder, ok := svc.(memory.EventAdder)
-	if !ok {
-		log.Fatal("the service cannot add events")
-	}
 	add := func(events ...*session.Event) {
-		err := adder.AddEventsToMemory(ctx, &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: events})
+		err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: events})
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -220,7 +218,7 @@ func ExampleInMemoryService_sessionBuckets() {
 	ctx := context.Background()
 	svc := memory.InMemoryService()
 	addEvents := func(sessionID string, events ...*session.Event) {
-		err := memory.AddEventsToMemory(ctx, svc, &memory.AddEventsRequest{
+		err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
 			AppName: "app", UserID: "user", SessionID: sessionID, Events: events,
 		})
 		if err != nil {

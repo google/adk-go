@@ -25,6 +25,10 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -230,6 +234,121 @@ func TestNewModelWithoutProxyURL(t *testing.T) {
 	}
 }
 
+func TestNewModelBlankConfigTreatedAsUnset(t *testing.T) {
+	tests := []struct {
+		name    string
+		vertex  bool
+		env     map[string]string
+		opts    []Option
+		wantErr string
+	}{
+		{
+			name:    "blank proxy URL env",
+			env:     map[string]string{apigeeProxyURLEnvVar: "   "},
+			wantErr: apigeeProxyURLEnvVar,
+		},
+		{
+			name:    "blank proxy URL option and no env",
+			env:     map[string]string{apigeeProxyURLEnvVar: ""},
+			opts:    []Option{WithProxyURL("   ")},
+			wantErr: apigeeProxyURLEnvVar,
+		},
+		{
+			name:    "blank project",
+			vertex:  true,
+			env:     map[string]string{projectEnvVar: "  ", locationEnvVar: "us-central1"},
+			opts:    []Option{WithProxyURL(proxyURL)},
+			wantErr: projectEnvVar,
+		},
+		{
+			name:    "blank location",
+			vertex:  true,
+			env:     map[string]string{projectEnvVar: "p", locationEnvVar: "  "},
+			opts:    []Option{WithProxyURL(proxyURL)},
+			wantErr: locationEnvVar,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			if tt.vertex {
+				t.Setenv(googleGenaiUseVertexAIEnvVar, "true")
+			}
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			_, err := NewModel(t.Context(), "apigee/gemini-1.5-flash", tt.opts...)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("NewModel() error = %v, want error mentioning %s", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestNewModelBlankProxyURLOptionFallsBackToEnv(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	t.Setenv(googleGenaiUseVertexAIEnvVar, "")
+	t.Setenv(apigeeProxyURLEnvVar, "https://env.proxy.url")
+	if _, err := NewModel(t.Context(), "apigee/gemini-1.5-flash", WithProxyURL("   ")); err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	if got := resolveProxyURL("   "); got != "https://env.proxy.url" {
+		t.Errorf("resolveProxyURL(blank) = %q, want env value", got)
+	}
+}
+
+func TestGenerateContentProxyURLResolution(t *testing.T) {
+	const envURL = "https://env.apigee.net"
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantURL string
+	}{
+		{
+			name:    "blank option uses env URL",
+			opts:    []Option{WithProxyURL("   ")},
+			wantURL: envURL + "/v1/models/gemini-1.5-flash:generateContent",
+		},
+		{
+			name:    "padded option URL is trimmed",
+			opts:    []Option{WithProxyURL("  https://opt.apigee.net  ")},
+			wantURL: "https://opt.apigee.net/v1/models/gemini-1.5-flash:generateContent",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, "")
+			t.Setenv(apigeeProxyURLEnvVar, envURL)
+			var gotURLs []string
+			client := newTestClient(func(req *http.Request) (*http.Response, error) {
+				gotURLs = append(gotURLs, req.URL.String())
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"Paris"}]},"finishReason":"STOP"}]}`)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+				}, nil
+			})
+			m, err := NewModel(t.Context(), "apigee/gemini/v1/gemini-1.5-flash", append(tt.opts, WithHTTPClient(client))...)
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+			req := &model.LLMRequest{
+				Model:    m.Name(),
+				Contents: genai.Text("hi"),
+			}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff([]string{tt.wantURL}, gotURLs); diff != "" {
+				t.Errorf("request URLs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestNewModelVertexMissingProjectOrLocation(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("GOOGLE_API_KEY", "test-key")
@@ -376,5 +495,217 @@ func TestGenerateContentWithRequestModel(t *testing.T) {
 				t.Errorf("request URLs mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// A proxy outside googleapis.com is not a Google API endpoint, so requests to
+// it do not name the hosting runtime. adk-python's ApigeeLlm leaves the
+// runtime out for every proxy. Here a proxy at an https host under
+// googleapis.com would get it, because the base URL decides, as for Gemini.
+func TestGenerateContentSendsNoRuntimeSuffixToProxy(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	t.Setenv("K_SERVICE", "svc")
+	var got []string
+	client := newTestClient(func(req *http.Request) (*http.Response, error) {
+		got = append(got, req.Header.Get("User-Agent"), req.Header.Get("X-Goog-Api-Client"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"Paris"}]}}]}`)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	})
+	apigeeModel, err := NewModel(t.Context(), "apigee/gemini/v1/gemini-1.5-flash", WithProxyURL(proxyURL), WithHTTPClient(client))
+	if err != nil {
+		t.Fatalf("NewModel() returned an unexpected error: %v", err)
+	}
+	for _, err := range apigeeModel.GenerateContent(t.Context(), &model.LLMRequest{Contents: genai.Text("ping")}, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d header values, want those of one request", len(got))
+	}
+	for _, value := range got {
+		adk, _, _ := strings.Cut(value, " ")
+		if !strings.HasPrefix(adk, "google-adk/") || strings.Contains(adk, "+") {
+			t.Errorf("tracking header = %q, want it to start with a google-adk label without a suffix", value)
+		}
+	}
+}
+
+func TestApigeeModel_Capabilities(t *testing.T) {
+	tests := []struct {
+		modelName string
+		want      bool
+	}{
+		{modelName: "apigee/vertex_ai/gemini-2.5-flash", want: false},
+		{modelName: "apigee/gemini/gemini-2.5-flash", want: false},
+		{modelName: "apigee/vertex_ai/gemma-3-27b-it", want: true},
+		{modelName: "apigee/gemma-3-27b-it", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelName, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, "")
+			t.Setenv(projectEnvVar, "test-project")
+			t.Setenv(locationEnvVar, "test-location")
+			m, err := NewModel(t.Context(), tt.modelName, WithProxyURL(proxyURL), WithHTTPClient(&http.Client{}))
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+			if got := m.Capabilities().AcceptsOutputSchemaAndTools; got != tt.want {
+				t.Errorf("Capabilities().AcceptsOutputSchemaAndTools = %t, want %t", got, tt.want)
+			}
+		})
+	}
+	t.Run("nil_receiver", func(t *testing.T) {
+		var nilModel *apigeeModel
+		if got := nilModel.Capabilities(); got != (model.Capabilities{}) {
+			t.Errorf("(*apigeeModel)(nil).Capabilities() = %+v, want zero value", got)
+		}
+	})
+}
+
+func TestApigeeModel_GetGoogleLLMVariant(t *testing.T) {
+	tests := []struct {
+		modelName   string
+		useVertexAI string
+		want        genai.Backend
+	}{
+		{modelName: "apigee/gemini/gemini-2.5-flash", want: genai.BackendGeminiAPI},
+		{modelName: "apigee/vertex_ai/gemini-2.5-flash", want: genai.BackendVertexAI},
+		{modelName: "apigee/gemini-2.5-flash", want: genai.BackendGeminiAPI},
+		{modelName: "apigee/gemini-2.5-flash", useVertexAI: "true", want: genai.BackendVertexAI},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelName+"_"+tt.useVertexAI, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, tt.useVertexAI)
+			t.Setenv(projectEnvVar, "test-project")
+			t.Setenv(locationEnvVar, "test-location")
+			m, err := NewModel(t.Context(), tt.modelName, WithProxyURL(proxyURL), WithHTTPClient(&http.Client{}))
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+			if got := googlellm.GetGoogleLLMVariant(m); got != tt.want {
+				t.Errorf("GetGoogleLLMVariant() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	t.Run("nil_receiver", func(t *testing.T) {
+		var nilModel *apigeeModel
+		if got := googlellm.GetGoogleLLMVariant(nilModel); got != genai.BackendUnspecified {
+			t.Errorf("GetGoogleLLMVariant((*apigeeModel)(nil)) = %v, want %v", got, genai.BackendUnspecified)
+		}
+	})
+}
+
+// TestAgentRequestDisplayNames runs an agent whose user message carries an
+// image with a display name. The flow removes display names for a model on
+// the Gemini API, which refuses them, and keeps them for Vertex AI.
+func TestAgentRequestDisplayNames(t *testing.T) {
+	tests := []struct {
+		modelName string
+		want      bool
+	}{
+		{modelName: "apigee/gemini/gemini-2.5-flash", want: false},
+		{modelName: "apigee/vertex_ai/gemini-2.5-flash", want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.modelName, func(t *testing.T) {
+			t.Setenv("GOOGLE_API_KEY", "test-key")
+			t.Setenv(googleGenaiUseVertexAIEnvVar, "")
+			t.Setenv(projectEnvVar, "test-project")
+			t.Setenv(locationEnvVar, "test-location")
+			var bodies []string
+			client := newTestClient(func(req *http.Request) (*http.Response, error) {
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				bodies = append(bodies, string(body))
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"a cat"}]}}]}`)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+				}, nil
+			})
+			m, err := NewModel(t.Context(), tt.modelName, WithProxyURL(proxyURL), WithHTTPClient(client))
+			if err != nil {
+				t.Fatalf("NewModel(%q) error = %v", tt.modelName, err)
+			}
+			a, err := llmagent.New(llmagent.Config{Name: "image_agent", Model: m})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			r := testutil.NewTestAgentRunner(t, a)
+			msg := &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{
+				{Text: "What is in this image?"},
+				{InlineData: &genai.Blob{MIMEType: "image/png", Data: []byte{1, 2, 3}, DisplayName: "cat.png"}},
+			}}
+
+			if _, err := testutil.CollectEvents(r.RunContentWithConfig(t, "session", msg, agent.RunConfig{})); err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+
+			if len(bodies) != 1 {
+				t.Fatalf("got %d requests, want 1", len(bodies))
+			}
+			if got := strings.Contains(bodies[0], `"displayName":"cat.png"`); got != tt.want {
+				t.Errorf("request carries the display name = %t, want %t; body: %s", got, tt.want, bodies[0])
+			}
+		})
+	}
+}
+
+func TestGenerateContent_NilRequest(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	m, err := NewModel(t.Context(), "apigee/gemini-2.5-flash", WithProxyURL(proxyURL))
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	var gotErr error
+	for _, err := range m.GenerateContent(t.Context(), nil, false) {
+		gotErr = err
+	}
+	if gotErr == nil {
+		t.Fatal("GenerateContent(nil) error = nil, want non-nil")
+	}
+}
+
+func TestGenerateContent_DoesNotMutateRequestModel(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	var gotReqPath string
+	client := newTestClient(func(req *http.Request) (*http.Response, error) {
+		gotReqPath = req.URL.Path
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}`)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	})
+	m, err := NewModel(t.Context(), "apigee/gemini-2.5-flash", WithProxyURL(proxyURL), WithHTTPClient(client))
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	const origModel = "apigee/gemini-2.5-flash"
+	req := &model.LLMRequest{
+		Model: origModel,
+		Contents: []*genai.Content{
+			genai.NewContentFromText("hello", genai.RoleUser),
+		},
+	}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+	if req.Model != origModel {
+		t.Errorf("req.Model mutated to %q, want %q", req.Model, origModel)
+	}
+	if !strings.Contains(gotReqPath, "gemini-2.5-flash") || strings.Contains(gotReqPath, "apigee/") {
+		t.Errorf("delegate request path = %q, want stripped model ID without apigee/", gotReqPath)
 	}
 }

@@ -140,7 +140,25 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 	if part.FunctionCall == nil {
 		return
 	}
-	if part.FunctionCall.PartialArgs != nil || (part.FunctionCall.WillContinue != nil && *part.FunctionCall.WillContinue) {
+	fc := part.FunctionCall
+	// A chunk is part of a streamed call when it carries partial arguments or
+	// WillContinue set to true, or when a call is open and the chunk has no
+	// arguments of its own (nil or empty). The chunk closing a call sets
+	// WillContinue to false, or omits it, and must close the call right away:
+	// left open, the next streamed call would take it over. A complete call
+	// sent with WillContinue false and no call open is not streamed, so it
+	// keeps its Args.
+	streamOpen := s.currentFunctionName != ""
+	if fc.PartialArgs != nil || (fc.WillContinue != nil && *fc.WillContinue) || (streamOpen && len(fc.Args) == 0) {
+		// A new named call while another is open closes the open one first,
+		// whether it names another tool or the same tool with another ID. Only
+		// a named chunk starts a call, so a nameless chunk always continues the
+		// open call, whatever ID it carries.
+		if streamOpen && fc.Name != "" && (fc.Name != s.currentFunctionName ||
+			(fc.ID != "" && s.currentFunctionID != "" && fc.ID != s.currentFunctionID)) {
+			s.flushTextBufferToSequence()
+			s.flushFunctionCallToSequence()
+		}
 		if len(part.ThoughtSignature) > 0 && s.currentFunctionThoughtSignature == nil {
 			s.currentFunctionThoughtSignature = part.ThoughtSignature
 		}
@@ -148,11 +166,16 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 	} else {
 		if part.FunctionCall.Name != "" {
 			s.flushTextBufferToSequence()
+			s.flushFunctionCallToSequence()
 			if part.ThoughtSignature == nil && s.currentThoughtSignature != nil {
 				part.ThoughtSignature = s.currentThoughtSignature
 			}
 			s.currentThoughtSignature = nil
 			s.sequence = append(s.sequence, part)
+		} else if part.FunctionCall.ID == "" {
+			// A nameless chunk continues the call being streamed, for example by
+			// only setting WillContinue to false, so it carries that call's id.
+			part.FunctionCall.ID = s.currentFunctionID
 		}
 	}
 }
@@ -164,8 +187,14 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 	}
 	if part.FunctionCall.ID != "" {
 		s.currentFunctionID = part.FunctionCall.ID
+	} else {
+		part.FunctionCall.ID = s.currentFunctionID
 	}
 	for _, arg := range part.FunctionCall.PartialArgs {
+		if path, container := closedContainer(arg); container != nil {
+			s.setEmptyContainer(path, container)
+			continue
+		}
 		segments, ok := parseJSONPath(arg.JsonPath)
 		if !ok {
 			continue
@@ -181,6 +210,37 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 	}
 	s.flushTextBufferToSequence()
 	s.flushFunctionCallToSequence()
+}
+
+// closedContainer reports the path and empty value of the array or object that
+// arg closes. Gemini ends a container with a valueless argument whose path has
+// a "[]" or "{}" suffix. The container is nil for any other argument.
+func closedContainer(arg *genai.PartialArg) (path string, container any) {
+	if arg.StringValue != "" || arg.NumberValue != nil || arg.BoolValue != nil || arg.NULLValue != "" {
+		return "", nil
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "[]"); ok {
+		return path, []any{}
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "{}"); ok {
+		return path, map[string]any{}
+	}
+	return "", nil
+}
+
+// setEmptyContainer writes container at path unless the call already has a
+// value there, which means elements were streamed before the closing argument.
+func (s *streamingResponseAggregator) setEmptyContainer(path string, container any) {
+	segments, ok := parseJSONPath(path)
+	if !ok {
+		return
+	}
+	existing, found := valueByPath(s.currentFunctionArgs, segments)
+	// A nil array element is the gap setInto leaves before a later index.
+	isGap := existing == nil && segments[len(segments)-1].isIndex
+	if !found || isGap {
+		s.setValueByPath(segments, container)
+	}
 }
 
 func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.PartialArg, segments []pathSegment) (any, bool) {
@@ -201,7 +261,6 @@ func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.P
 		} else {
 			value = stringChunk
 		}
-
 	} else if partialArg.NumberValue != nil {
 		value = *partialArg.NumberValue
 		hasValue = true
@@ -446,12 +505,13 @@ func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 		}
 
 		s.sequence = append(s.sequence, fcPart)
-
-		s.currentFunctionName = ""
-		s.currentFunctionID = ""
-		s.currentFunctionThoughtSignature = nil
-		s.currentFunctionArgs = make(map[string]any)
 	}
+	// Reset the call state even when no call was open, so that an ID or
+	// signature set by a stray end chunk does not leak into the next call.
+	s.currentFunctionName = ""
+	s.currentFunctionID = ""
+	s.currentFunctionThoughtSignature = nil
+	s.currentFunctionArgs = make(map[string]any)
 }
 
 // Close generates an aggregated response at the end, if needed,

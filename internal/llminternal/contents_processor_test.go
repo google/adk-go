@@ -242,7 +242,7 @@ func TestContentsRequestProcessor_IncludeContents(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentsRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -291,7 +291,35 @@ func TestContentsRequestProcessor_IncludeContentsNone_IsolationScopePivot(t *tes
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("unscoped turn", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
+		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestContentsRequestProcessor_EndsOnModelTurn checks that contents ending on
+// a model turn are left as built: the continuation user turn is the Gemini
+// model's to append, as in adk-python, so plugins and other models do not see
+// it.
+func TestContentsRequestProcessor_EndsOnModelTurn(t *testing.T) {
+	t.Parallel()
+	events := []*session.Event{
+		{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("q1", "user")}},
+		{Author: "testAgent", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("a1", "model")}},
+	}
+	testAgent := utils.Must(llmagent.New(llmagent.Config{Name: "testAgent", Model: &testModel{}}))
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:   testAgent,
+		Session: &fakeSession{events: events},
+	})
+
+	req := &model.LLMRequest{}
+	for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+		if err != nil {
+			t.Fatalf("ContentsRequestProcessor failed: %v", err)
+		}
+	}
+	want := []*genai.Content{genai.NewContentFromText("q1", "user"), genai.NewContentFromText("a1", "model")}
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -338,6 +366,71 @@ func TestContentsRequestProcessor_IncludeContentsNone_IgnoresSiblingBranchPivot(
 	want := []*genai.Content{genai.NewContentFromText("good morning", genai.RoleUser)}
 	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// An event with nothing for the model to read, such as another agent's reply
+// that carried only grounding metadata or an error, cannot start the current
+// turn: the user input before it must stay in the request, and the turn still
+// starts at that input rather than at the first event of the session.
+func TestContentsRequestProcessor_IncludeContentsNone_SkipsEmptyPivot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		reply model.LLMResponse
+	}{
+		{
+			name:  "grounding-only reply",
+			reply: model.LLMResponse{GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"X"}}},
+		},
+		{
+			name:  "error reply",
+			reply: model.LLMResponse{ErrorCode: "UNAVAILABLE", ErrorMessage: "model unavailable"},
+		},
+		{
+			name:  "reply with no parts",
+			reply: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			events := []*session.Event{
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find W", genai.RoleUser)},
+				},
+				{
+					Author:      "summarizer",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("W is found.", genai.RoleModel)},
+				},
+				{
+					Author:      "user",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Find X", genai.RoleUser)},
+				},
+				{Author: "researcher", LLMResponse: tc.reply},
+			}
+			summarizer := utils.Must(llmagent.New(llmagent.Config{
+				Name:            "summarizer",
+				Model:           &testModel{},
+				IncludeContents: llmagent.IncludeContentsNone,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:   summarizer,
+				Session: &fakeSession{events: events},
+			})
+
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+
+			want := []*genai.Content{genai.NewContentFromText("Find X", genai.RoleUser)}
+			if diff := cmp.Diff(want, req.Contents); diff != "" {
+				t.Errorf("ContentsRequestProcessor() contents mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -468,7 +561,7 @@ func TestContentsRequestProcessor_IncludeContentsNone_SubmittedToolResult(t *tes
 					t.Fatalf("ContentsRequestProcessor() error = %v", err)
 				}
 			}
-			if diff := cmp.Diff(wantWithContinuation(tc.want), req.Contents); diff != "" {
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
 				t.Errorf("contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -738,7 +831,7 @@ func TestContentsRequestProcessor_StrictIsolationFilterExcludesForeignScope(t *t
 		}
 	}
 	want := []*genai.Content{genai.NewContentFromText("my task brief", "user")}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -796,7 +889,7 @@ func TestContentsRequestProcessor_TaskInputFromOriginatingFC(t *testing.T) {
 			{Role: genai.RoleUser, Parts: []*genai.Part{{Text: string(argsJSON)}}},
 			genai.NewContentFromText("working on it", "model"),
 		}
-		if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+		if diff := cmp.Diff(want, req.Contents); diff != "" {
 			t.Errorf("contents mismatch (-want +got):\n%s", diff)
 		}
 	})
@@ -873,7 +966,7 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 		{Role: genai.RoleUser, Parts: userInput.Parts},
 		genai.NewContentFromText("ack", "model"),
 	}
-	if diff := cmp.Diff(wantWithContinuation(want), req.Contents); diff != "" {
+	if diff := cmp.Diff(want, req.Contents); diff != "" {
 		t.Errorf("contents mismatch (-want +got):\n%s", diff)
 	}
 }
@@ -1289,6 +1382,41 @@ func TestContentsRequestProcessor(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "NilPartInUserEvent",
+			events: []*session.Event{
+				{
+					Author: "user",
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role:  "user",
+							Parts: []*genai.Part{nil, {Text: "Hello"}},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Hello", "user"),
+			},
+		},
+		{
+			name: "AuthEventAfterNilPart",
+			events: []*session.Event{
+				{
+					Author: agentName,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: "model",
+							Parts: []*genai.Part{
+								nil,
+								{FunctionCall: &genai.FunctionCall{Name: "adk_request_credential"}},
+							},
+						},
+					},
+				},
+			},
+			want: nil,
+		},
+		{
 			name: "TranscriptionAggregation",
 			events: []*session.Event{
 				{
@@ -1356,7 +1484,7 @@ func TestContentsRequestProcessor(t *testing.T) {
 				}
 			}
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest after contentRequestProcessor mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -1559,6 +1687,34 @@ func TestConvertForeignEvent(t *testing.T) {
 				Branch: "b",
 			},
 			want: nil,
+		},
+		{
+			name: "NilPartExcluded",
+			event: &session.Event{
+				Timestamp: now,
+				Author:    "foreign",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role:  "model",
+						Parts: []*genai.Part{nil, {Text: "the answer"}},
+					},
+				},
+				Branch: "b",
+			},
+			want: &session.Event{
+				Timestamp: now,
+				Author:    "user",
+				LLMResponse: model.LLMResponse{
+					Content: &genai.Content{
+						Role: "user",
+						Parts: []*genai.Part{
+							{Text: "For context:"},
+							{Text: "[foreign] said: the answer"},
+						},
+					},
+				},
+				Branch: "b",
+			},
 		},
 	}
 
@@ -1884,6 +2040,36 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
 				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
 				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Rearrangement with nil part in intermediate response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROInter}}}}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROFinal, "user")}},
+			},
+			want: []*genai.Content{
+				genai.NewContentFromText("Run long process", "user"),
+				NewContentFromFunctionCall(fcLRO, "model"),
+				NewContentFromFunctionResponse(frLROFinal, "user"),
+			},
+		},
+		{
+			name: "Rearrangement with nil part in final response",
+			events: []*session.Event{
+				{Author: "user", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Run long process", "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: NewContentFromFunctionCall(fcLRO, "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: NewContentFromFunctionResponse(frLROInter, "user")}},
+				{Author: agentName, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Still processing...", "model")}},
+				{Author: "user", LLMResponse: model.LLMResponse{Content: &genai.Content{Role: "user", Parts: []*genai.Part{nil, {FunctionResponse: frLROFinal}}}}},
 			},
 			want: []*genai.Content{
 				genai.NewContentFromText("Run long process", "user"),
@@ -2504,7 +2690,7 @@ func TestContentsRequestProcessor_Rearrange(t *testing.T) {
 			}
 
 			got := req.Contents
-			if diff := cmp.Diff(wantWithContinuation(tc.want), got); diff != "" {
+			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("LLMRequest.Contents mismatch (-want +got):\n%s", diff)
 			}
 		})
@@ -2581,15 +2767,3 @@ var (
 	_ session.Session = (*fakeSession)(nil)
 	_ session.Events  = (*fakeSession)(nil)
 )
-
-func wantWithContinuation(want []*genai.Content) []*genai.Content {
-	if len(want) > 0 {
-		if last := want[len(want)-1]; last != nil && last.Role != "user" {
-			res := make([]*genai.Content, len(want), len(want)+1)
-			copy(res, want)
-			res = append(res, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			return res
-		}
-	}
-	return want
-}

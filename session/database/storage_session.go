@@ -47,7 +47,10 @@ func (storageSession) TableName() string {
 
 // Helper to map from internal struct to GORM struct
 func createStorageSession(ctx context.Context, s *localSession) (*storageSession, error) {
-	now := platform.Now(ctx)
+	// Keep only microseconds. MySQL stores no more and by default rounds the
+	// rest, and rounding up would make the row newer than the session Create
+	// returns, so the first AppendEvent on that session would fail as stale.
+	now := platform.Now(ctx).Truncate(time.Microsecond)
 	return &storageSession{
 		UserID:     s.userID,
 		AppName:    s.appName,
@@ -71,10 +74,21 @@ func createSessionFromStorageSession(storage *storageSession) (*localSession, er
 
 // storageEvent corresponds to the 'events' table.
 type storageEvent struct {
-	ID        string `gorm:"primaryKey;"`
-	AppName   string `gorm:"primaryKey;"`
-	UserID    string `gorm:"primaryKey;"`
-	SessionID string `gorm:"primaryKey;"`
+	// On SQLite and PostgreSQL the primary key leads with id, so Get's
+	// per-session read cannot use it and scans the whole table. On MySQL,
+	// InnoDB already indexes (app_name, user_id, session_id) for the foreign
+	// key, so this index removes the filesort. idx_events_app_user_session_ts_id
+	// matches Get's filter and ORDER BY timestamp DESC, id DESC, and uses the
+	// same name and columns as adk-python. The priorities are explicit because
+	// GORM otherwise orders index columns by field position, which would put
+	// id first. On MySQL, InnoDB adopts this index for fk_sessions_events and
+	// drops its own FK index, so rolling back with DROP INDEX fails with
+	// Error 1553 unless another index on (app_name, user_id, session_id) is
+	// created first.
+	ID        string `gorm:"primaryKey;index:idx_events_app_user_session_ts_id,priority:5,sort:desc"`
+	AppName   string `gorm:"primaryKey;index:idx_events_app_user_session_ts_id,priority:1"`
+	UserID    string `gorm:"primaryKey;index:idx_events_app_user_session_ts_id,priority:2"`
+	SessionID string `gorm:"primaryKey;index:idx_events_app_user_session_ts_id,priority:3"`
 
 	InvocationID string
 	Author       string
@@ -88,7 +102,7 @@ type storageEvent struct {
 	RequestedInputJSON     dynamicJSON
 	Branch                 *string
 	IsolationScope         *string
-	Timestamp              time.Time `gorm:"precision:6"`
+	Timestamp              time.Time `gorm:"precision:6;index:idx_events_app_user_session_ts_id,priority:4,sort:desc"`
 
 	// Fields from llm_response
 	Content           dynamicJSON
@@ -100,11 +114,20 @@ type storageEvent struct {
 	InputTranscription  dynamicJSON
 	OutputTranscription dynamicJSON
 
+	// CacheMetadata carries a context cache from one invocation to the next.
+	// Without it every invocation creates a cache that the next cannot find.
+	CacheMetadata dynamicJSON
+
 	Partial      *bool
 	TurnComplete *bool
 	ErrorCode    *string
 	ErrorMessage *string
 	Interrupted  *bool
+
+	// LiveSessionID is the identifier of the live connection that produced
+	// the event. Rows written before the column existed hold NULL and read
+	// back with the field empty.
+	LiveSessionID *string
 
 	// Belongs-To relationship: An event belongs to a session.
 	Session storageSession `gorm:"foreignKey:AppName,UserID,SessionID;references:AppName,UserID,ID"`
@@ -192,6 +215,9 @@ func createStorageEvent(session session.Session, event *session.Event) (*storage
 	if event.ErrorMessage != "" {
 		storageEv.ErrorMessage = &event.ErrorMessage
 	}
+	if event.LiveSessionID != "" {
+		storageEv.LiveSessionID = &event.LiveSessionID
+	}
 
 	// For booleans, we can assign pointers directly.
 	storageEv.Partial = &event.Partial
@@ -239,6 +265,12 @@ func createStorageEvent(session session.Session, event *session.Event) (*storage
 		storageEv.OutputTranscription, err = json.Marshal(event.OutputTranscription)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal output transcription: %w", err)
+		}
+	}
+	if event.CacheMetadata != nil {
+		storageEv.CacheMetadata, err = json.Marshal(event.CacheMetadata)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal cache metadata: %w", err)
 		}
 	}
 
@@ -314,6 +346,13 @@ func createEventFromStorageEvent(se *storageEvent) (*session.Event, error) {
 		}
 	}
 
+	var cacheMetadata *model.CacheMetadata
+	if len(se.CacheMetadata) > 0 {
+		if err := json.Unmarshal(se.CacheMetadata, &cacheMetadata); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal cache metadata: %w", err)
+		}
+	}
+
 	// --- Handle JSON-encoded *string field ---
 	var toolIDs []string
 	if se.LongRunningToolIDsJSON != nil {
@@ -382,11 +421,13 @@ func createEventFromStorageEvent(se *storageEvent) (*session.Event, error) {
 			CitationMetadata:    citationMetadata,
 			InputTranscription:  inputTranscription,
 			OutputTranscription: outputTranscription,
+			CacheMetadata:       cacheMetadata,
 			ErrorCode:           errorCode,
 			ErrorMessage:        errorMessage,
 			Partial:             partial,
 			TurnComplete:        turnComplete,
 			Interrupted:         interrupted,
+			LiveSessionID:       derefOrZero(se.LiveSessionID),
 		},
 	}
 

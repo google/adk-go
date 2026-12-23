@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"google.golang.org/adk/v2/server/agentengine/controllers/method"
+	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
 	"google.golang.org/adk/v2/session"
 )
@@ -92,6 +94,10 @@ func (c *AgentEngineAPIController) Query(rw http.ResponseWriter, req *http.Reque
 	}
 
 	err = c.handleQuery(req.Context(), rw, payload, query.ClassMethod)
+	if errors.Is(err, helper.ErrInvalidRequest) {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err != nil {
 		log.Printf("handleQuery failed: %v", err) //nolint:forbidigo // pre-slog call site
 		http.Error(rw, err.Error(), http.StatusInternalServerError)
@@ -102,7 +108,7 @@ func (c *AgentEngineAPIController) Query(rw http.ResponseWriter, req *http.Reque
 func (c *AgentEngineAPIController) handleQuery(context context.Context, rw http.ResponseWriter, payload []byte, classMethod string) error {
 	handler, ok := c.handlers[classMethod]
 	if !ok {
-		return fmt.Errorf("unrecognized class method: %v", classMethod)
+		return fmt.Errorf("%w: unrecognized class method", helper.ErrInvalidRequest)
 	}
 	return handler.Handle(context, rw, payload)
 }

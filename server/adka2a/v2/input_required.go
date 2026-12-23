@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 )
 
 type inputRequiredProcessor struct {
@@ -62,6 +63,13 @@ func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Eve
 		}
 		if callID == "" {
 			remainingParts = append(remainingParts, part)
+			continue
+		}
+		// As in adk-python, only complete events are collected for the
+		// input-required status. A partial event is a preview whose call can
+		// carry an ID the session never stores, which no client could answer.
+		// The part still stays out of the partial output.
+		if event.Partial {
 			continue
 		}
 		added := slices.ContainsFunc(p.addedParts, func(p *genai.Part) bool {
@@ -180,6 +188,41 @@ func HandleInputRequired(reqCtx *a2asrv.ExecutorContext, content *genai.Content)
 	return nil, nil
 }
 
+// rejectUnauthenticatedToolConfirmations replaces each tool confirmation
+// answer in content with {"confirmed": false}, unless the A2A server
+// authenticated the caller on ctx. The answer keeps its ID, so the paused call
+// resolves as rejected; dropping it instead would leave the task waiting for
+// input.
+//
+// adk-python has no such option. The strict mode proposed for it in
+// google/adk-python#7134 also turns these answers into rejections, but keeps
+// the caller's hint and payload and warns when the mode is off. Here the hint
+// and payload are discarded, and the default logs nothing, so it behaves
+// exactly as before.
+func rejectUnauthenticatedToolConfirmations(ctx context.Context, content *genai.Content) {
+	if _, ok := authenticatedCaller(ctx); ok {
+		return
+	}
+	rejected := 0
+	for i, part := range content.Parts {
+		resp := part.FunctionResponse
+		if resp == nil || resp.Name != toolconfirmation.FunctionCallName {
+			continue
+		}
+		// Replaced rather than modified, since a custom A2APartConverter may
+		// return a part it still holds.
+		content.Parts[i] = &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			ID:       resp.ID,
+			Name:     resp.Name,
+			Response: map[string]any{"confirmed": false},
+		}}
+		rejected++
+	}
+	if rejected > 0 {
+		log.Warn(ctx, "rejected tool confirmations from an unauthenticated A2A caller", "count", rejected)
+	}
+}
+
 func getSubagentTasksToCancel(ctx context.Context, status a2a.TaskStatus, session session.Session) ([]subagentTask, error) {
 	pendingCallIDs, err := getPendingLongRunningCallIDs(status)
 	if err != nil {
@@ -204,7 +247,7 @@ func getSubagentTasksToCancel(ctx context.Context, status a2a.TaskStatus, sessio
 			}
 			foundCalls[call.ID] = true
 			if taskID, _ := GetA2ATaskInfo(event); taskID != "" {
-				tasksToCancel = append(tasksToCancel, subagentTask{agentName: event.Author, taskID: a2a.TaskID(taskID)})
+				tasksToCancel = append(tasksToCancel, subagentTask{agentName: event.Author, taskID: taskID})
 				foundTaskIDs++
 			}
 		}

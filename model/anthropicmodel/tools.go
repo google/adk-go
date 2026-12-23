@@ -22,7 +22,10 @@ import (
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 var validToolUseIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -286,7 +289,7 @@ func buildToolInputSchema(decl *genai.FunctionDeclaration) (anthropic.ToolInputS
 		return anthropic.ToolInputSchemaParam{}, fmt.Errorf("%w: tool schema for %q must be a JSON object", ErrInvalidConfig, decl.Name)
 	}
 
-	lowercaseSchemaTypes(schemaMap)
+	schemautil.LowercaseTypes(schemaMap)
 
 	var out anthropic.ToolInputSchemaParam
 	if props, ok := schemaMap["properties"]; ok && props != nil {
@@ -318,32 +321,24 @@ func buildToolInputSchema(decl *genai.FunctionDeclaration) (anthropic.ToolInputS
 		out.ExtraFields[k] = v
 	}
 
-	return out, nil
-}
-
-// lowercaseSchemaTypes recursively normalizes JSON schema "type" values to
-// lowercase (matching adk-python's lowercase_schema_types).
-func lowercaseSchemaTypes(node any) {
-	switch v := node.(type) {
-	case map[string]any:
-		if t, ok := v["type"]; ok {
-			switch tv := t.(type) {
-			case string:
-				v["type"] = strings.ToLower(tv)
-			case []any:
-				for i, elem := range tv {
-					if s, ok := elem.(string); ok {
-						tv[i] = strings.ToLower(s)
-					}
-				}
-			}
-		}
-		for _, child := range v {
-			lowercaseSchemaTypes(child)
-		}
-	case []any:
-		for _, elem := range v {
-			lowercaseSchemaTypes(elem)
-		}
+	// The SDK writes ExtraFields in map iteration order, so with two or more
+	// keys identical tools would serialize differently from call to call and
+	// miss the prompt cache. Write them after the SDK's own fields in sorted
+	// key order instead. An empty key stays with the SDK, which rejects it.
+	if _, emptyKey := out.ExtraFields[""]; len(out.ExtraFields) < 2 || emptyKey {
+		return out, nil
 	}
+	extras := out.ExtraFields
+	out.ExtraFields = nil
+	raw, err := out.MarshalJSON()
+	if err != nil {
+		return anthropic.ToolInputSchemaParam{}, fmt.Errorf("%w: failed to marshal tool schema for %q", ErrInvalidConfig, decl.Name)
+	}
+	extrasJSON, err := json.Marshal(extras) // encoding/json sorts map keys
+	if err != nil {
+		return anthropic.ToolInputSchemaParam{}, fmt.Errorf("%w: failed to marshal tool schema for %q", ErrInvalidConfig, decl.Name)
+	}
+	raw = append(raw[:len(raw)-1], ',')
+	raw = append(raw, extrasJSON[1:]...)
+	return param.Override[anthropic.ToolInputSchemaParam](json.RawMessage(raw)), nil
 }
