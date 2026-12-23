@@ -2489,3 +2489,60 @@ func TestTaskAgent_NullableResultClosesDelegation(t *testing.T) {
 		t.Errorf("task model called %d times, want 2: the null result should be rejected and retried", taskLLM.callIdx)
 	}
 }
+
+func TestLlmAgent_OutputArtifact_ArraySchema(t *testing.T) {
+	t.Parallel()
+
+	a, err := llmagent.New(llmagent.Config{
+		Name: "extract",
+		Model: &scriptedLLM{
+			turns: []*model.LLMResponse{
+				{Content: genai.NewContentFromText(`["a","b"]`, genai.RoleModel)},
+			},
+		},
+		OutputSchema: &genai.Schema{
+			Type:  genai.TypeArray,
+			Items: &genai.Schema{Type: genai.TypeString},
+		},
+		OutputArtifact: "items.json",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             a,
+		SessionService:    session.InMemoryService(),
+		ArtifactService:   artifact.InMemoryService(),
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("r.Run with array OutputSchema and OutputArtifact: %v", err)
+		}
+	}
+}
+
+func TestProcessLLMAgentOutput_NonObjectSchema(t *testing.T) {
+	t.Parallel()
+	schema := &genai.Schema{Type: genai.TypeArray, Items: &genai.Schema{Type: genai.TypeString}}
+	a := makeLLMAgent(t, "x", withOutputSchema(schema))
+	ev := &session.Event{
+		LLMResponse: model.LLMResponse{
+			Content: &genai.Content{Role: "model", Parts: []*genai.Part{{Text: `["a","b"]`}}},
+		},
+	}
+	if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+		t.Fatalf("err = %v, want nil", err)
+	}
+	got, ok := ev.Output.([]any)
+	if !ok || len(got) != 2 {
+		t.Fatalf("Output = %T %v, want 2-element []any", ev.Output, ev.Output)
+	}
+	if ev.NodeInfo != nil && ev.NodeInfo.MessageAsOutput {
+		t.Errorf("MessageAsOutput is set, want unset for a parsed value")
+	}
+}

@@ -719,7 +719,13 @@ func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event 
 		if strings.TrimSpace(result) == "" {
 			return nil
 		}
-		parsed, err := utils.ValidateOutputSchema(result, a.OutputSchema)
+		var parsed any
+		var err error
+		if strings.EqualFold(string(a.OutputSchema.Type), string(genai.TypeObject)) {
+			parsed, err = utils.ValidateOutputSchema(result, a.OutputSchema)
+		} else {
+			parsed, err = utils.ValidateOutputValue(result, a.OutputSchema)
+		}
 		if err != nil {
 			return fmt.Errorf("LlmAgent %q output validation failed", a.Name())
 		}

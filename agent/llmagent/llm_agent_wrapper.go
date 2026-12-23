@@ -292,17 +292,27 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 	artifactSaved := state.SavedOutputArtifact(ev)
 	// parsed stays nil for a reply of literal null, which validates as a nil
 	// map when the schema has no required fields.
-	var parsed map[string]any
+	var parsed any
 	if state.OutputSchema != nil && !artifactSaved {
 		if strings.TrimSpace(text) == "" {
 			output = nil
 		} else {
-			var err error
-			parsed, err = utils.ValidateOutputSchema(text, state.OutputSchema)
-			if err != nil {
-				return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
+			if strings.EqualFold(string(state.OutputSchema.Type), string(genai.TypeObject)) {
+				m, err := utils.ValidateOutputSchema(text, state.OutputSchema)
+				if err != nil {
+					return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
+				}
+				output = m
+				if m != nil {
+					parsed = m
+				}
+			} else {
+				v, err := utils.ValidateOutputValue(text, state.OutputSchema)
+				if err != nil {
+					return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
+				}
+				output, parsed = v, v
 			}
-			output = parsed
 		}
 	} else {
 		output = text
