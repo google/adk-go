@@ -98,7 +98,7 @@ func TestConvertToMapPreservingLargeIntegers_MapInput(t *testing.T) {
 		"n":      float64(-3),
 		"f":      float64(100),
 		"nested": map[string]any{"ts": json.Number("1766000000123456789")},
-		"list":   []any{json.Number("-4611686018427387905"), float64(math.MinInt64), 2.25},
+		"list":   []any{json.Number("-4611686018427387905"), json.Number("-9223372036854775808"), 2.25},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ConvertToMapPreservingLargeIntegers() =\n%#v\nwant\n%#v", got, want)
@@ -108,7 +108,7 @@ func TestConvertToMapPreservingLargeIntegers_MapInput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
-	if wantJSON := `{"f":100,"id":9007199254740993,"list":[-4611686018427387905,-9223372036854776000,2.25],"n":-3,"nested":{"ts":1766000000123456789},"u":18446744073709551614}`; string(b) != wantJSON {
+	if wantJSON := `{"f":100,"id":9007199254740993,"list":[-4611686018427387905,-9223372036854775808,2.25],"n":-3,"nested":{"ts":1766000000123456789},"u":18446744073709551614}`; string(b) != wantJSON {
 		t.Errorf("json.Marshal() = %s, want %s", b, wantJSON)
 	}
 }
@@ -153,5 +153,63 @@ func TestConvertToMapPreservingLargeIntegers_SchemaValidation(t *testing.T) {
 	}
 	if _, err := ConvertToMapPreservingLargeIntegers(map[string]any{"id": "x"}, resolved); err == nil {
 		t.Error("ConvertToMapPreservingLargeIntegers(string id) error = nil, want a validation error")
+	}
+}
+
+// TestConvertToMapPreservingLargeIntegers_ExactFloatWithDifferentDigits checks
+// integers that a float64 holds exactly but that encoding/json writes with
+// different digits, because it writes the shortest decimal that round-trips
+// to the same float64. They keep their original digits as a json.Number, and
+// integers that encoding/json writes back unchanged stay float64.
+func TestConvertToMapPreservingLargeIntegers_ExactFloatWithDifferentDigits(t *testing.T) {
+	in := map[string]any{
+		"p60":     int64(1 << 60),
+		"n60":     int64(-(1 << 60)),
+		"p55":     int64(1 << 55),
+		"p59":     int64(1 << 59),
+		"p62":     int64(1 << 62),
+		"min":     int64(math.MinInt64),
+		"p53":     int64(1 << 53),
+		"p54":     int64(1 << 54),
+		"e18":     int64(1e18),
+		"small":   int64(-42),
+		"nested":  map[string]any{"id": uint64(1) << 60},
+		"list":    []any{int64(1<<60 + 1), int64(1 << 60), int64(1 << 54)},
+		"maxint":  int64(math.MaxInt64),
+		"ratio":   0.1,
+		"wholefl": float64(1 << 60),
+	}
+	got, err := ConvertToMapPreservingLargeIntegers(in, nil)
+	if err != nil {
+		t.Fatalf("ConvertToMapPreservingLargeIntegers() error = %v", err)
+	}
+	want := map[string]any{
+		"p60":     json.Number("1152921504606846976"),
+		"n60":     json.Number("-1152921504606846976"),
+		"p55":     json.Number("36028797018963968"),
+		"p59":     json.Number("576460752303423488"),
+		"p62":     json.Number("4611686018427387904"),
+		"min":     json.Number("-9223372036854775808"),
+		"p53":     float64(1 << 53),
+		"p54":     float64(1 << 54),
+		"e18":     float64(1e18),
+		"small":   float64(-42),
+		"nested":  map[string]any{"id": json.Number("1152921504606846976")},
+		"list":    []any{json.Number("1152921504606846977"), json.Number("1152921504606846976"), float64(1 << 54)},
+		"maxint":  json.Number("9223372036854775807"),
+		"ratio":   0.1,
+		"wholefl": float64(1 << 60),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ConvertToMapPreservingLargeIntegers() =\n%#v\nwant\n%#v", got, want)
+	}
+	// Marshaling the result writes every integer with its original digits.
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	wantJSON := `{"e18":1000000000000000000,"list":[1152921504606846977,1152921504606846976,18014398509481984],"maxint":9223372036854775807,"min":-9223372036854775808,"n60":-1152921504606846976,"nested":{"id":1152921504606846976},"p53":9007199254740992,"p54":18014398509481984,"p55":36028797018963968,"p59":576460752303423488,"p60":1152921504606846976,"p62":4611686018427387904,"ratio":0.1,"small":-42,"wholefl":1152921504606847000}`
+	if string(b) != wantJSON {
+		t.Errorf("json.Marshal() = %s, want %s", b, wantJSON)
 	}
 }

@@ -60,10 +60,13 @@ func ConvertToWithJSONSchema[From, To any](v From, resolvedSchema *jsonschema.Re
 }
 
 // ConvertToMapPreservingLargeIntegers converts v to a map[string]any the way
-// ConvertToWithJSONSchema does, except that a number a float64 cannot hold
-// exactly, such as an integer beyond 2^53, is kept as a [json.Number] holding
-// its original digits instead of being rounded to the nearest float64. Every
-// other number is a float64, as it is after ConvertToWithJSONSchema.
+// ConvertToWithJSONSchema does, except that an integer that would not survive
+// being stored as a float64 and encoded to JSON again, such as an integer
+// beyond 2^53, is kept as a [json.Number] holding its original digits. That
+// includes an integer a float64 holds exactly but that encoding/json writes
+// with different digits, because it writes the shortest decimal that
+// round-trips to the same float64. Every other number is a float64, as it is
+// after ConvertToWithJSONSchema.
 //
 // A number outside the float64 range is still an error, as it is for
 // ConvertToWithJSONSchema.
@@ -121,9 +124,9 @@ func decodeUseNumber(data []byte) (any, error) {
 
 // restoreExactNumbers replaces each json.Number in v, a value decoded with
 // UseNumber, with the float64 json.Unmarshal produces, except an integer that
-// float64 cannot hold exactly, which stays a json.Number. It returns an
-// error for a number outside the float64 range, which json.Unmarshal into a
-// float64 also rejects.
+// json.Marshal of that float64 would not write back with the same digits,
+// which stays a json.Number. It returns an error for a number outside the
+// float64 range, which json.Unmarshal into a float64 also rejects.
 func restoreExactNumbers(v any) (any, error) {
 	switch x := v.(type) {
 	case json.Number:
@@ -135,10 +138,8 @@ func restoreExactNumbers(v any) (any, error) {
 		// matters: a float literal is rounded to the nearest float64 either
 		// way, and json.Unmarshal produces that same float64.
 		want, ok := new(big.Rat).SetString(x.String())
-		if ok && want.IsInt() {
-			if got := new(big.Rat).SetFloat64(f); got == nil || got.Cmp(want) != 0 {
-				return x, nil
-			}
+		if ok && want.IsInt() && !encodesAsSameInteger(f, x.String()) {
+			return x, nil
 		}
 		return f, nil
 	case map[string]any:
@@ -162,6 +163,16 @@ func restoreExactNumbers(v any) (any, error) {
 	default:
 		return v, nil
 	}
+}
+
+// encodesAsSameInteger reports whether encoding f with encoding/json writes
+// the integer text orig. encoding/json writes a float64 as the shortest
+// decimal that round-trips to it, so an integer that f holds exactly can
+// still be written with different digits, such as 1<<60 as
+// 1152921504606847000.
+func encodesAsSameInteger(f float64, orig string) bool {
+	b, err := json.Marshal(f)
+	return err == nil && string(b) == orig
 }
 
 // ValidateWithJSONSchema validates a Go value against a resolved schema by
