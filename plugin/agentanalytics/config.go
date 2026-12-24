@@ -807,8 +807,10 @@ type Config struct {
 	// LLM_REQUEST $.system_prompt logged for that agent anywhere in the same
 	// (app_name, user_id, session_id, agent) session, and finally "". The
 	// fallback value is the full assembled system prompt sent to the model
-	// rather than an InstructionProvider's raw return value. If a turn has no
-	// usable $.system_prompt (missing, blank, or offloaded to Cloud Storage),
+	// rather than an InstructionProvider's raw return value. A truncated
+	// (non-blank) $.system_prompt still qualifies for the fallback, unlike one
+	// fully offloaded to Cloud Storage, which leaves an empty "" summary. If a
+	// turn has no usable $.system_prompt (missing, blank, or fully offloaded),
 	// v_eval_turn may inherit one recorded on an earlier or later turn of the
 	// same session.
 	//
