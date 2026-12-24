@@ -358,9 +358,10 @@ func viewDefinitionsWithDenied(projectID, datasetID, tableName, viewPrefix strin
 	return defs, nil
 }
 
-// evalViewRequiredEvents lists the events required to build evaluation views.
-// Unlike adk-python's full mode, Go keeps TOOL_ERROR optional so existing
-// event filters still work. When present, named tool errors enter the trace.
+// evalViewRequiredEvents lists the 16 event types required to reconstruct
+// AgentData evaluation trajectories and turn completion/pause state in the
+// evaluation views, in sorted order matching _EVAL_VIEW_REQUIRED_EVENTS in
+// adk-python.
 var evalViewRequiredEvents = []string{
 	EventAgentResponse,
 	EventAgentStarting,
@@ -374,6 +375,7 @@ var evalViewRequiredEvents = []string{
 	EventInvocationCompleted,
 	EventLLMRequest,
 	EventToolCompleted,
+	EventToolError,
 	EventToolPaused,
 	EventToolStarting,
 	EventUserMessageReceived,

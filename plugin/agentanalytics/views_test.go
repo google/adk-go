@@ -4167,6 +4167,13 @@ func TestCreateEvalViews_ConfigValidation(t *testing.T) {
 			EventToolStarting,
 			EventUserMessageReceived,
 		}
+		// TOOL_ERROR is logged directly, so the legacy EVENT alias does not cover it.
+		cfg.EventAllowlist = umbrellaAllowlist
+		if _, err := validateConfig(cfg); err == nil || !strings.Contains(err.Error(), "missing: [TOOL_ERROR]") {
+			t.Errorf("umbrella EventAllowlist error = %v, want missing TOOL_ERROR", err)
+		}
+		umbrellaAllowlist = append(umbrellaAllowlist, EventToolError)
+
 		// Without FinalResponseToolNames, "EVENT" covers AGENT_RESPONSE (only emitted via logSessionEvent).
 		pUmbrella, umbrellaReqs, umbrellaCtx := setupTestPluginWithConfig(t, func(c *Config) {
 			c.DisableCreateViews = true
@@ -6729,57 +6736,75 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 				"timestamp": time.Unix(second, 0), "event_id": id, "event_type": kind, "content": content,
 			}
 		}
+		content := func(role, kind string, value any) any {
+			return map[string]any{"role": role, "parts": []any{map[string]any{kind: value}}}
+		}
 		for _, tc := range []struct {
 			name    string
 			message any
 			want    string
+			retry   bool
 		}{
-			{"retry", "timeout", "timeout"},
-			{"empty", "", "Tool execution failed"},
-			{"null", nil, "Tool execution failed"},
+			{"retry", "timeout", "timeout", true},
+			{"empty", "", "Tool execution failed", false},
+			{"null", nil, "Tool execution failed", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				failed := row(2, "z-error", EventToolError, `{"tool":"lookup","args":{"sku":1}}`)
+				// For ties the IDs sort in reverse, so only event_seq can order the call, error and reply.
+				first, reply := int64(2), int64(2)
+				if tc.retry {
+					first, reply = 1, 5
+				}
+				const args = `{"tool":"lookup","args":{"item":"book"}}`
+				failed := row(2, "z-error", EventToolError, args)
 				failed["error_message"] = tc.message
 				rows := []map[string]any{
 					row(0, "question", EventUserMessageReceived, `{"text_summary":"Price?"}`),
-					row(2, "zz-first", EventToolStarting, `{"tool":"lookup","args":{"sku":1}}`),
+					row(first, "zz-first", EventToolStarting, args),
 					failed,
-					// IDs sort in reverse to exercise call, error and reply order on a timestamp tie.
-					row(2, "a-retry", EventAgentResponse, `{"response":"Retrying."}`),
-					row(3, "second", EventToolStarting, `{"tool":"lookup","args":{"sku":1}}`),
-					row(4, "result", EventToolCompleted, `{"tool":"lookup","result":{"price":5}}`),
-					row(5, "answer", EventAgentResponse, `{"response":"Five."}`),
+					row(reply, "a-answer", EventAgentResponse, `{"response":"Done."}`),
 					row(6, "end", EventInvocationCompleted, `{}`),
 				}
-				// Unnamed and framework errors count, but never become function responses.
+				call := content("model", "function_call", map[string]any{
+					"name": "lookup", "args": map[string]any{"item": "book"},
+				})
+				want := []any{
+					content("user", "text", "Price?"), call,
+					content("user", "function_response", map[string]any{
+						"name": "lookup", "response": map[string]any{"error": tc.want},
+					}),
+				}
+				wantCalls := int64(1)
+				if tc.retry {
+					rows = append(rows,
+						row(3, "second", EventToolStarting, args),
+						row(4, "result", EventToolCompleted, `{"tool":"lookup","result":{"price":"$5"}}`),
+					)
+					want = append(want, call, content("user", "function_response", map[string]any{
+						"name": "lookup", "response": map[string]any{"price": "$5"},
+					}))
+					wantCalls++
+				}
+				want = append(want, content("model", "text", "Done."))
+
+				// Ignored errors still count, but their truncation must not disqualify the trace.
 				ignored := []string{
 					`{}`, `{"tool":""}`, `{"tool":"transfer_to_agent"}`, `{"tool":"adk_request_input"}`,
 					`{"tool":"adk_request_confirmation"}`, `{"tool":"adk_request_credential"}`,
 				}
-				for i, content := range ignored {
-					rows = append(rows, row(2, fmt.Sprintf("ignored-%d", i), EventToolError, content))
-				}
-				var want []any
-				if err := json.Unmarshal([]byte(fmt.Sprintf(`[
-					{"role":"user","parts":[{"text":"Price?"}]},
-					{"role":"model","parts":[{"function_call":{"name":"lookup","args":{"sku":1}}}]},
-					{"role":"user","parts":[{"function_response":{"name":"lookup","response":{"error":%q}}}]},
-					{"role":"model","parts":[{"text":"Retrying."}]},
-					{"role":"model","parts":[{"function_call":{"name":"lookup","args":{"sku":1}}}]},
-					{"role":"user","parts":[{"function_response":{"name":"lookup","response":{"price":5}}}]},
-					{"role":"model","parts":[{"text":"Five."}]}
-				]`, tc.want)), &want); err != nil {
-					t.Fatal(err)
+				for i, payload := range ignored {
+					r := row(2, fmt.Sprintf("ignored-%d", i), EventToolError, payload)
+					r["is_truncated"] = true
+					rows = append(rows, r)
 				}
 				for _, def := range defaultDefs {
 					got := executeEvalViewSQL(t, def.Query, rows)
 					if len(got) != 1 {
 						t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
 					}
-					if got[0].ToolCallCount != 2 || got[0].ToolErrorCount != int64(1+len(ignored)) {
-						t.Errorf("%s: got %d calls and %d errors, want 2 and %d",
-							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, 1+len(ignored))
+					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != int64(1+len(ignored)) {
+						t.Errorf("%s: got %d calls and %d errors, want %d and %d",
+							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, 1+len(ignored))
 					}
 					turns, _ := got[0].Trace["turns"].([]any)
 					if len(turns) != 1 {
@@ -6794,6 +6819,9 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 					}
 					if diff := cmp.Diff(want, contents); diff != "" {
 						t.Errorf("%s tool error trajectory mismatch (-want +got):\n%s", def.Name, diff)
+					}
+					if got[0].HasTruncatedContent || !got[0].EvalReady {
+						t.Errorf("%s: truncated helper error disqualified a complete trace", def.Name)
 					}
 				}
 			})
