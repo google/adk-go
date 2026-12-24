@@ -401,7 +401,7 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 			}
 		}
 
-		if err := toolPreprocess(ctx, req, f.Tools); err != nil {
+		if err := toolPreprocess(toolinternal.WithLastContent(ctx, req), req, f.Tools); err != nil {
 			yield(nil, err)
 			return
 		}
