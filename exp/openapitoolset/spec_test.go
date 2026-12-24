@@ -268,6 +268,47 @@ func TestParseSpecServers(t *testing.T) {
 	}
 }
 
+func TestParseSpecServerVariables(t *testing.T) {
+	tests := []struct {
+		name, server, want string
+	}{
+		{
+			name:   "host and path",
+			server: `{"url": "https://{region}.api.example.com/{basePath}", "variables": {"region": {"default": "us", "enum": ["us", "eu"]}, "basePath": {"default": "v2"}}}`,
+			want:   "https://us.api.example.com/v2",
+		},
+		{
+			name:   "repeated placeholder",
+			server: `{"url": "https://{v}.example.com/{v}", "variables": {"v": {"default": "x"}}}`,
+			want:   "https://x.example.com/x",
+		},
+		{
+			name:   "empty default",
+			server: `{"url": "https://api.example.com{basePath}", "variables": {"basePath": {"default": ""}}}`,
+			want:   "https://api.example.com",
+		},
+		{
+			name:   "placeholder without variable",
+			server: `{"url": "https://{region}.example.com", "variables": {"other": {"default": "x"}}}`,
+			want:   "https://{region}.example.com",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := `{
+  "openapi": "3.0.3",
+  "info": {"title": "API", "version": "1.0.0"},
+  "servers": [` + tc.server + `],
+  "paths": {"/test": {"get": {"operationId": "testGet", "responses": {"200": {"description": "ok"}}}}}
+}`
+			op := parse(t, spec)[0]
+			if op.endpoint.BaseURL != tc.want {
+				t.Errorf("baseURL = %q, want %q", op.endpoint.BaseURL, tc.want)
+			}
+		})
+	}
+}
+
 func TestParseSpecNoServers(t *testing.T) {
 	op := parse(t, minimalSpec)[0]
 	if op.endpoint.BaseURL != "" {
