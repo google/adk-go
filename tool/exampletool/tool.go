@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"google.golang.org/genai"
@@ -164,6 +166,70 @@ func functionResponseJSON(resp *genai.FunctionResponse) string {
 	return strings.TrimSuffix(buf.String(), "\n")
 }
 
+// pythonRepr writes v, an argument of an example function call, the way
+// Python's repr writes the same JSON value, as adk-python does. With %v a
+// string that holds a quote or a newline would run out of its quotes, and a
+// list or an object would come out in Go syntax.
+//
+// Unlike adk-python, it sorts the keys of an object, because map order would
+// make the instruction differ from one request to the next, and writes a whole
+// float64 without ".0", because Go decodes every JSON number to float64, 2 as
+// well as 2.0. Numbers are spelled as in JSON and escapes as in Go, which
+// Python reads as the same value: 0.00005 for 5e-05, \a for \x07.
+func pythonRepr(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return "None"
+	case bool:
+		if v {
+			return "True"
+		}
+		return "False"
+	case string:
+		quoted := strconv.Quote(v)
+		if strings.Contains(v, "'") && !strings.Contains(v, `"`) {
+			return quoted
+		}
+		inner := strings.ReplaceAll(quoted[1:len(quoted)-1], `\"`, `"`)
+		return "'" + strings.ReplaceAll(inner, "'", `\'`) + "'"
+	case json.Number:
+		return v.String()
+	case []any:
+		items := make([]string, len(v))
+		for i, item := range v {
+			items[i] = pythonRepr(item)
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	case map[string]any:
+		items := make([]string, 0, len(v))
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			items = append(items, pythonRepr(k)+": "+pythonRepr(v[k]))
+		}
+		return "{" + strings.Join(items, ", ") + "}"
+	}
+	// JSON writes a nil slice or map as null, but it stands for an empty one.
+	switch rv := reflect.ValueOf(v); {
+	case rv.Kind() == reflect.Slice && rv.IsNil():
+		return "[]"
+	case rv.Kind() == reflect.Map && rv.IsNil():
+		return "{}"
+	}
+	// Numbers, and the typed slices and structs Go code can put in Args, are
+	// written from their JSON, which holds only the types above. A value JSON
+	// cannot encode falls back to %v rather than failing the request.
+	var plain any
+	b, err := json.Marshal(v)
+	if err == nil {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.UseNumber()
+		err = dec.Decode(&plain)
+	}
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return pythonRepr(plain)
+}
+
 // Converts a list of examples to a string that can be used in a system instruction.
 func buildExamplesSystemInstruction(examples []*Example, model string) string {
 	var sb strings.Builder
@@ -202,12 +268,7 @@ func buildExamplesSystemInstruction(examples []*Example, model string) string {
 					// Sorted, because map order would make the instruction differ
 					// from one request to the next.
 					for _, k := range slices.Sorted(maps.Keys(part.FunctionCall.Args)) {
-						v := part.FunctionCall.Args[k]
-						if _, ok := v.(string); ok {
-							args = append(args, fmt.Sprintf("%s='%s'", k, v))
-						} else {
-							args = append(args, fmt.Sprintf("%s=%v", k, v))
-						}
+						args = append(args, k+"="+pythonRepr(part.FunctionCall.Args[k]))
 					}
 					prefix := functionCallPrefix
 					if isGemini {
