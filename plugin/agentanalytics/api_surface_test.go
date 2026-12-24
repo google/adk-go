@@ -26,6 +26,7 @@ import (
 	"go/token"
 	"go/types"
 	"iter"
+	"maps"
 	"net/http"
 	"os"
 	"path"
@@ -33,6 +34,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -374,9 +376,12 @@ func allExportedStructs() []exportedStructContract {
 	}
 }
 
+const localPkgPlaceholder = "<local>"
+
 type exportedStructAST struct {
 	name            string
 	targetName      string
+	targetTypeArgs  []string
 	isAnonAlias     bool
 	isGenericTarget bool
 	hasUnexported   bool
@@ -506,8 +511,205 @@ func formatASTExpr(expr ast.Expr) string {
 	return buf.String()
 }
 
-func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (targetName string, isAnonAlias, isGenericTarget bool) {
+type typeSpecInfo struct {
+	spec    *ast.TypeSpec
+	imports map[string]string
+}
+
+func fileImportMap(f *ast.File) map[string]string {
+	imports := make(map[string]string, len(f.Imports))
+	for _, imp := range f.Imports {
+		importPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		var localName string
+		if imp.Name != nil {
+			localName = imp.Name.Name
+		} else {
+			localName = defaultImportName(importPath)
+		}
+		if localName != "" && localName != "_" && localName != "." {
+			imports[localName] = importPath
+		}
+	}
+	return imports
+}
+
+func defaultImportName(importPath string) string {
+	base := path.Base(importPath)
+	if len(base) >= 2 && base[0] == 'v' {
+		allDigits := true
+		for i := 1; i < len(base); i++ {
+			if base[i] < '0' || base[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			parent := path.Base(path.Dir(importPath))
+			if parent != "." && parent != "/" {
+				return parent
+			}
+		}
+	}
+	return base
+}
+
+func typeParamNames(params *ast.FieldList) []string {
+	if params == nil {
+		return nil
+	}
+	var names []string
+	for _, f := range params.List {
+		for _, n := range f.Names {
+			names = append(names, n.Name)
+		}
+	}
+	return names
+}
+
+func formatReflectTypeArg(expr ast.Expr, typeSpecs map[string]typeSpecInfo, imports, paramSubst map[string]string, seen map[string]bool) (string, bool) {
+	for {
+		p, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = p.X
+	}
+	switch e := expr.(type) {
+	case *ast.Ident:
+		if sub, ok := paramSubst[e.Name]; ok {
+			return sub, true
+		}
+		switch e.Name {
+		case "byte":
+			return "uint8", true
+		case "rune":
+			return "int32", true
+		case "any":
+			return "interface {}", true
+		}
+		if predeclaredNonStructTypes[e.Name] {
+			return e.Name, true
+		}
+		info, exists := typeSpecs[e.Name]
+		if !exists {
+			return "", false
+		}
+		if info.spec.Assign.IsValid() {
+			if seen[e.Name] {
+				return "", false
+			}
+			nextSeen := maps.Clone(seen)
+			nextSeen[e.Name] = true
+			return formatReflectTypeArg(info.spec.Type, typeSpecs, info.imports, nil, nextSeen)
+		}
+		return localPkgPlaceholder + "." + e.Name, true
+	case *ast.SelectorExpr:
+		pkgIdent, ok := e.X.(*ast.Ident)
+		if !ok {
+			return "", false
+		}
+		importPath, ok := imports[pkgIdent.Name]
+		if !ok {
+			return "", false
+		}
+		return importPath + "." + e.Sel.Name, true
+	case *ast.StarExpr:
+		elem, ok := formatReflectTypeArg(e.X, typeSpecs, imports, paramSubst, seen)
+		if !ok {
+			return "", false
+		}
+		return "*" + elem, true
+	case *ast.ArrayType:
+		elem, ok := formatReflectTypeArg(e.Elt, typeSpecs, imports, paramSubst, seen)
+		if !ok {
+			return "", false
+		}
+		if e.Len == nil {
+			return "[]" + elem, true
+		}
+		if lit, ok := e.Len.(*ast.BasicLit); ok {
+			return "[" + lit.Value + "]" + elem, true
+		}
+		return "", false
+	case *ast.MapType:
+		k, ok := formatReflectTypeArg(e.Key, typeSpecs, imports, paramSubst, seen)
+		if !ok {
+			return "", false
+		}
+		v, ok := formatReflectTypeArg(e.Value, typeSpecs, imports, paramSubst, seen)
+		if !ok {
+			return "", false
+		}
+		return "map[" + k + "]" + v, true
+	case *ast.IndexExpr, *ast.IndexListExpr:
+		var targetExpr ast.Expr
+		var argExprs []ast.Expr
+		switch ix := e.(type) {
+		case *ast.IndexExpr:
+			targetExpr = ix.X
+			argExprs = []ast.Expr{ix.Index}
+		case *ast.IndexListExpr:
+			targetExpr = ix.X
+			argExprs = ix.Indices
+		}
+		formattedArgs := make([]string, len(argExprs))
+		for i, a := range argExprs {
+			fa, ok := formatReflectTypeArg(a, typeSpecs, imports, paramSubst, seen)
+			if !ok {
+				return "", false
+			}
+			formattedArgs[i] = fa
+		}
+		if id, ok := targetExpr.(*ast.Ident); ok {
+			info, exists := typeSpecs[id.Name]
+			if !exists {
+				return "", false
+			}
+			if info.spec.Assign.IsValid() {
+				if seen[id.Name] {
+					return "", false
+				}
+				params := typeParamNames(info.spec.TypeParams)
+				if len(params) != len(formattedArgs) {
+					return "", false
+				}
+				nextSubst := make(map[string]string, len(params))
+				for i, p := range params {
+					nextSubst[p] = formattedArgs[i]
+				}
+				nextSeen := maps.Clone(seen)
+				nextSeen[id.Name] = true
+				return formatReflectTypeArg(info.spec.Type, typeSpecs, info.imports, nextSubst, nextSeen)
+			}
+			return localPkgPlaceholder + "." + id.Name + "[" + strings.Join(formattedArgs, ",") + "]", true
+		}
+		if sel, ok := targetExpr.(*ast.SelectorExpr); ok {
+			base, ok := formatReflectTypeArg(sel, typeSpecs, imports, paramSubst, seen)
+			if !ok {
+				return "", false
+			}
+			return base + "[" + strings.Join(formattedArgs, ",") + "]", true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func resolveAliasTarget(ts *ast.TypeSpec, imports map[string]string, typeSpecs map[string]typeSpecInfo) (targetName string, targetTypeArgs []string, isAnonAlias, isGenericTarget bool) {
+	// Keep uninstantiated exported generic declarations (both defined structs
+	// and generic aliases) failing closed rather than accepting any single
+	// instantiation.
+	if ts.TypeParams != nil && ts.TypeParams.NumFields() > 0 {
+		return ts.Name.Name, nil, false, false
+	}
 	cur := ts
+	curImports := imports
+	var curSubst map[string]string
+	var curArgs []string
 	seen := map[string]bool{ts.Name.Name: true}
 	for cur.Assign.IsValid() {
 		expr := cur.Type
@@ -519,16 +721,19 @@ func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (t
 			expr = p.X
 		}
 		if _, ok := expr.(*ast.StructType); ok {
-			return "", true, false
+			return "", nil, true, false
 		}
 		var id *ast.Ident
+		var argExprs []ast.Expr
 		switch e := expr.(type) {
 		case *ast.Ident:
 			id = e
 		case *ast.IndexExpr:
 			id, _ = e.X.(*ast.Ident)
+			argExprs = []ast.Expr{e.Index}
 		case *ast.IndexListExpr:
 			id, _ = e.X.(*ast.Ident)
+			argExprs = e.Indices
 		}
 		if id == nil || seen[id.Name] {
 			break
@@ -537,10 +742,42 @@ func resolveAliasTarget(ts *ast.TypeSpec, typeSpecs map[string]*ast.TypeSpec) (t
 		if !exists {
 			break
 		}
+		var nextArgs []string
+		if len(argExprs) > 0 {
+			formatted := make([]string, len(argExprs))
+			allResolved := true
+			for i, a := range argExprs {
+				fa, ok := formatReflectTypeArg(a, typeSpecs, curImports, curSubst, map[string]bool{})
+				if !ok {
+					allResolved = false
+					break
+				}
+				formatted[i] = fa
+			}
+			if allResolved {
+				nextArgs = formatted
+			}
+		}
+		var nextSubst map[string]string
+		if next.spec.Assign.IsValid() && len(nextArgs) > 0 {
+			params := typeParamNames(next.spec.TypeParams)
+			if len(params) == len(nextArgs) {
+				nextSubst = make(map[string]string, len(params))
+				for i, p := range params {
+					nextSubst[p] = nextArgs[i]
+				}
+			}
+		}
 		seen[id.Name] = true
-		cur = next
+		cur = next.spec
+		curImports = next.imports
+		curSubst = nextSubst
+		curArgs = nextArgs
 	}
-	return cur.Name.Name, false, cur.TypeParams != nil && cur.TypeParams.NumFields() > 0
+	if cur.TypeParams != nil && cur.TypeParams.NumFields() > 0 {
+		return cur.Name.Name, curArgs, false, true
+	}
+	return cur.Name.Name, nil, false, false
 }
 
 func validateExportedStructEntry(c exportedStructContract, astInfo exportedStructAST) error {
@@ -558,27 +795,32 @@ func validateExportedStructEntryInPkg(c exportedStructContract, astInfo exported
 		}
 		return nil
 	}
+	wantName := astInfo.targetName
 	if astInfo.isGenericTarget {
-		if c.typ.PkgPath() != wantPkgPath ||
-			!strings.HasPrefix(c.typ.Name(), astInfo.targetName+"[") ||
-			!strings.HasSuffix(c.typ.Name(), "]") {
-			return fmt.Errorf("entry %q has reflect type %q.%q, want instantiated struct %q.%s[...]",
-				c.name, c.typ.PkgPath(), c.typ.Name(), wantPkgPath, astInfo.targetName)
+		if len(astInfo.targetTypeArgs) == 0 {
+			return fmt.Errorf("entry %q targets generic struct %q with unresolved type arguments",
+				c.name, astInfo.targetName)
 		}
-		return nil
+		resolvedArgs := make([]string, len(astInfo.targetTypeArgs))
+		for i, arg := range astInfo.targetTypeArgs {
+			resolvedArgs[i] = strings.ReplaceAll(arg, localPkgPlaceholder, wantPkgPath)
+		}
+		wantName = astInfo.targetName + "[" + strings.Join(resolvedArgs, ",") + "]"
 	}
-	if c.typ.PkgPath() != wantPkgPath || c.typ.Name() != astInfo.targetName {
+	if c.typ.PkgPath() != wantPkgPath || c.typ.Name() != wantName {
 		return fmt.Errorf("entry %q has reflect type %q.%q, want struct %q.%q",
-			c.name, c.typ.PkgPath(), c.typ.Name(), wantPkgPath, astInfo.targetName)
+			c.name, c.typ.PkgPath(), c.typ.Name(), wantPkgPath, wantName)
 	}
 	return nil
 }
 
 func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[string]string) ([]exportedStructAST, []error) {
 	typeSpecs := make(map[string]*ast.TypeSpec)
+	typeSpecInfos := make(map[string]typeSpecInfo)
 	var exportedNames []string
 	var errs []error
 	for _, f := range files {
+		imports := fileImportMap(f)
 		for _, decl := range f.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.TYPE {
@@ -597,6 +839,7 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 					continue
 				}
 				typeSpecs[ts.Name.Name] = ts
+				typeSpecInfos[ts.Name.Name] = typeSpecInfo{spec: ts, imports: imports}
 				if ast.IsExported(ts.Name.Name) {
 					exportedNames = append(exportedNames, ts.Name.Name)
 				}
@@ -608,14 +851,16 @@ func discoverExportedStructs(files []*ast.File, allowedExternalNonStructs map[st
 
 	var out []exportedStructAST
 	for _, name := range exportedNames {
-		ts := typeSpecs[name]
+		info := typeSpecInfos[name]
+		ts := info.spec
 		kind, st, detail := resolveExportedType(ts.Type, typeSpecs, map[string]bool{name: true})
 		switch kind {
 		case resolvedLocalStruct:
-			targetName, isAnonAlias, isGenericTarget := resolveAliasTarget(ts, typeSpecs)
+			targetName, targetTypeArgs, isAnonAlias, isGenericTarget := resolveAliasTarget(ts, info.imports, typeSpecInfos)
 			out = append(out, exportedStructAST{
 				name:            name,
 				targetName:      targetName,
+				targetTypeArgs:  targetTypeArgs,
 				isAnonAlias:     isAnonAlias,
 				isGenericTarget: isGenericTarget,
 				hasUnexported:   structHasUnexportedField(st),
@@ -1000,8 +1245,12 @@ type AnonAlias = struct {
 		}
 
 		// Instantiated generic struct aliases resolve through IndexExpr and
-		// IndexListExpr and pass reflection validation and literal probes.
+		// IndexListExpr with exact type-argument matching, while non-alias
+		// exported generic structs and uninstantiated generic aliases continue
+		// to fail closed.
 		const genericAliasSrc = `package agentanalytics
+
+import "time"
 
 type deliveryStats[T any] struct {
 	_     struct{} ` + "`json:\"-\"`" + `
@@ -1032,7 +1281,26 @@ type DropStats struct {
 
 type ignoredParam[T any] = DropStats
 
+type ExportedGenericStruct[T any] struct {
+	_ struct{} ` + "`json:\"-\"`" + `
+	V T
+}
+
+type ExportedGenericAlias[T any] = deliveryStats[T]
+
+type myInt = int64
+
 type DeliveryStats = deliveryStats[int64]
+
+type StringDeliveryStats = deliveryStats[string]
+
+type LocalArgDeliveryStats = deliveryStats[DropStats]
+
+type DurationDeliveryStats = deliveryStats[time.Duration]
+
+type CompoundArgDeliveryStats = pairStats[*DropStats, map[string][]byte]
+
+type AliasedArgDeliveryStats = pairStats[myInt, deliveryStats[rune]]
 
 type ChainedDeliveryStats = DeliveryStats
 
@@ -1057,18 +1325,30 @@ type UnguardedGenericAlias = unguardedGeneric[int64]
 			t.Fatalf("discoverExportedStructs(generic_alias_cases) returned unexpected errors: %v", genericErrs)
 		}
 		wantGeneric := []exportedStructAST{
+			{name: "AliasedArgDeliveryStats", targetName: "pairStats", targetTypeArgs: []string{"int64", localPkgPlaceholder + ".deliveryStats[int32]"}, isGenericTarget: true, hasUnexported: true},
 			{name: "AnonGenericAlias", targetName: "", isAnonAlias: true, hasUnexported: true},
-			{name: "ChainedDeliveryStats", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+			{name: "ChainedDeliveryStats", targetName: "deliveryStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
+			{name: "CompoundArgDeliveryStats", targetName: "pairStats", targetTypeArgs: []string{"*" + localPkgPlaceholder + ".DropStats", "map[string][]uint8"}, isGenericTarget: true, hasUnexported: true},
 			{name: "DefinedFromGeneric", targetName: "DefinedFromGeneric", hasUnexported: true},
-			{name: "DeliveryStats", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+			{name: "DeliveryStats", targetName: "deliveryStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 			{name: "DropStats", targetName: "DropStats", hasUnexported: true},
+			{name: "DurationDeliveryStats", targetName: "deliveryStats", targetTypeArgs: []string{"time.Duration"}, isGenericTarget: true, hasUnexported: true},
+			{name: "ExportedGenericAlias", targetName: "ExportedGenericAlias", hasUnexported: true},
+			{name: "ExportedGenericStruct", targetName: "ExportedGenericStruct", hasUnexported: true},
+			{name: "LocalArgDeliveryStats", targetName: "deliveryStats", targetTypeArgs: []string{localPkgPlaceholder + ".DropStats"}, isGenericTarget: true, hasUnexported: true},
 			{name: "NonGenericViaGenericAlias", targetName: "DropStats", hasUnexported: true},
-			{name: "PairStats", targetName: "pairStats", isGenericTarget: true, hasUnexported: true},
-			{name: "UnguardedGenericAlias", targetName: "unguardedGeneric", isGenericTarget: true, hasUnexported: false},
-			{name: "ViaGenericAlias", targetName: "deliveryStats", isGenericTarget: true, hasUnexported: true},
+			{name: "PairStats", targetName: "pairStats", targetTypeArgs: []string{"int64", "string"}, isGenericTarget: true, hasUnexported: true},
+			{name: "StringDeliveryStats", targetName: "deliveryStats", targetTypeArgs: []string{"string"}, isGenericTarget: true, hasUnexported: true},
+			{name: "UnguardedGenericAlias", targetName: "unguardedGeneric", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: false},
+			{name: "ViaGenericAlias", targetName: "deliveryStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 		}
 		if diff := cmp.Diff(wantGeneric, gotGeneric, cmp.AllowUnexported(exportedStructAST{})); diff != "" {
 			t.Fatalf("discoverExportedStructs(generic_alias_cases) mismatch (-want +got):\n%s", diff)
+		}
+
+		genericByName := make(map[string]exportedStructAST, len(gotGeneric))
+		for _, es := range gotGeneric {
+			genericByName[es.name] = es
 		}
 
 		testPkgPath := reflect.TypeFor[syntheticDeliveryStatsAlias]().PkgPath()
@@ -1082,33 +1362,67 @@ type UnguardedGenericAlias = unguardedGeneric[int64]
 			{
 				name:        "single-param generic alias accepted",
 				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
-				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 				wantPkgPath: testPkgPath,
 			},
 			{
 				name:        "multi-param generic alias accepted",
 				contract:    exportedStructContract{name: "PairStats", typ: reflect.TypeFor[syntheticPairStatsAlias](), comparable: true},
-				astInfo:     exportedStructAST{name: "PairStats", targetName: "syntheticPairStats", isGenericTarget: true, hasUnexported: true},
+				astInfo:     exportedStructAST{name: "PairStats", targetName: "syntheticPairStats", targetTypeArgs: []string{"int64", "string"}, isGenericTarget: true, hasUnexported: true},
 				wantPkgPath: testPkgPath,
+			},
+			{
+				name:        "local named type argument generic alias accepted",
+				contract:    exportedStructContract{name: "LocalArgStats", typ: reflect.TypeFor[syntheticLocalArgStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "LocalArgStats", targetName: "syntheticGenericStats", targetTypeArgs: []string{localPkgPlaceholder + ".syntheticUnexportedGuarded"}, isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+			},
+			{
+				name:        "cross-instantiation swap rejected",
+				contract:    exportedStructContract{name: "StringDeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "StringDeliveryStats", targetName: "syntheticGenericStats", targetTypeArgs: []string{"string"}, isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "non-alias exported generic struct fails closed",
+				contract:    exportedStructContract{name: "ExportedGenericStruct", typ: reflect.TypeFor[syntheticExportedGeneric[int64]](), comparable: true},
+				astInfo:     genericByName["ExportedGenericStruct"],
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "uninstantiated exported generic alias fails closed",
+				contract:    exportedStructContract{name: "ExportedGenericAlias", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     genericByName["ExportedGenericAlias"],
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
+			},
+			{
+				name:        "unresolved generic type arguments fail closed",
+				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				wantPkgPath: testPkgPath,
+				wantErr:     true,
 			},
 			{
 				name:        "wrong generic base name rejected",
 				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticPairStatsAlias](), comparable: true},
-				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 				wantPkgPath: testPkgPath,
 				wantErr:     true,
 			},
 			{
 				name:        "wrong package path rejected",
 				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias](), comparable: true},
-				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", isGenericTarget: true, hasUnexported: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "syntheticGenericStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 				wantPkgPath: agentAnalyticsPkgPath,
 				wantErr:     true,
 			},
 			{
 				name:        "non-generic struct rejected for generic target",
 				contract:    exportedStructContract{name: "DeliveryStats", typ: reflect.TypeFor[agentanalytics.DropStats](), comparable: true},
-				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "DropStats", isGenericTarget: true, hasUnexported: true},
+				astInfo:     exportedStructAST{name: "DeliveryStats", targetName: "DropStats", targetTypeArgs: []string{"int64"}, isGenericTarget: true, hasUnexported: true},
 				wantPkgPath: agentAnalyticsPkgPath,
 				wantErr:     true,
 			},
@@ -1129,12 +1443,13 @@ type UnguardedGenericAlias = unguardedGeneric[int64]
 
 		genericPrimary := guardedStruct{name: "DeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias]()}
 		genericChained := guardedStruct{name: "ChainedDeliveryStats", typ: reflect.TypeFor[syntheticDeliveryStatsAlias]()}
+		genericString := guardedStruct{name: "StringDeliveryStats", typ: reflect.TypeFor[syntheticStringStatsAlias]()}
 		genericPair := guardedStruct{name: "PairStats", typ: reflect.TypeFor[syntheticPairStatsAlias]()}
-		genericProbePkg, err := probePackage([]guardedStruct{genericPrimary, genericChained, genericPair})
+		genericProbePkg, err := probePackage([]guardedStruct{genericPrimary, genericChained, genericString, genericPair})
 		if err != nil {
 			t.Fatalf("probePackage(generic aliases) failed: %v", err)
 		}
-		for _, gs := range []guardedStruct{genericPrimary, genericChained, genericPair} {
+		for _, gs := range []guardedStruct{genericPrimary, genericChained, genericString, genericPair} {
 			if errs := typecheckLiteral(genericProbePkg, gs.name, nil); len(errs) != 0 {
 				t.Errorf("empty literal %s{} failed external type-check: %v", gs.name, errs)
 			}
@@ -1448,21 +1763,12 @@ type NoCgoOnlyUnguarded struct {
 				gotNames = append(gotNames, es.name)
 			}
 
-			raceActive := false
-			if info, ok := debug.ReadBuildInfo(); ok {
-				for _, s := range info.Settings {
-					if s.Key == "-race" && s.Value == "true" {
-						raceActive = true
-						break
-					}
-				}
-			}
 			wantNames := []string{"Base"}
-			if raceActive {
+			if raceDetectorEnabled {
 				wantNames = []string{"Base", "RaceOnly"}
 			}
 			if diff := cmp.Diff(wantNames, gotNames); diff != "" {
-				t.Fatalf("parsePackageNonTestFiles() with raceActive=%v mismatch (-want +got):\n%s", raceActive, diff)
+				t.Fatalf("parsePackageNonTestFiles() with raceDetectorEnabled=%v mismatch (-want +got):\n%s", raceDetectorEnabled, diff)
 			}
 		})
 	})
@@ -2086,6 +2392,11 @@ type syntheticGenericStats[T any] struct {
 	Total T
 }
 
+type syntheticExportedGeneric[T any] struct {
+	_ struct{} `json:"-"`
+	V T
+}
+
 type syntheticPairStats[A, B any] struct {
 	_     struct{} `json:"-"`
 	First A
@@ -2094,6 +2405,8 @@ type syntheticPairStats[A, B any] struct {
 
 type (
 	syntheticDeliveryStatsAlias = syntheticGenericStats[int64]
+	syntheticStringStatsAlias   = syntheticGenericStats[string]
+	syntheticLocalArgStatsAlias = syntheticGenericStats[syntheticUnexportedGuarded]
 	syntheticPairStatsAlias     = syntheticPairStats[int64, string]
 )
 
