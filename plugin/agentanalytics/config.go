@@ -792,6 +792,10 @@ type Config struct {
 	// EventAllowlist without explicit AGENT_RESPONSE when FinalResponseToolNames
 	// is non-empty, or "EVENT" in EventDenylist) is a configuration error.
 	//
+	// When logged, TOOL_ERROR events for named, non-framework tools appear as
+	// function responses with the stored error_message or "Tool execution failed"
+	// if the message is empty.
+	//
 	// A custom ContentFormatter must keep the content keys that the views read
 	// ($.text_summary, $.response, $.tool, $.args, and $.result, as well as
 	// $.from_agent and $.to_agent of AGENT_TRANSFER rows and $.usage of
