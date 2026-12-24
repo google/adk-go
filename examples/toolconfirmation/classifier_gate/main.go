@@ -245,10 +245,8 @@ func newToolGateCallback(clf classifier.Classifier, tools []tool.Tool) llmagent.
 			if err := ctx.RequestConfirmation(hint, nil); err != nil {
 				return nil, fmt.Errorf("request confirmation for %q: %w", t.Name(), err)
 			}
-			// Match tool.WithConfirmation by setting SkipSummarization and wrapping
-			// ErrConfirmationRequired (and ErrConfirmationRejected above) instead of
-			// returning a status map as in adk-python, so ADK pauses cleanly without
-			// retryandreflect retrying the call.
+			// Match tool.WithConfirmation so ADK pauses on the confirmation request
+			// without retryandreflect retrying the call.
 			ctx.Actions().SkipSummarization = true
 			return nil, fmt.Errorf("tool %q: %w", t.Name(), tool.ErrConfirmationRequired)
 		}

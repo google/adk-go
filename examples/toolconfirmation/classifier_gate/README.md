@@ -9,8 +9,6 @@ are guarded by a `BeforeToolCallback` that scores each call with
 - **Needs LLM?** Yes (`gemini-3.5-flash` and `gemini-decision-2` for `go run`;
   `main_test.go` runs offline with a scripted model and a local HTTP stub).
 
-Mirrors `adk-python`'s `contributing/samples/hitl/classifier_tool_gate` sample.
-
 ## Goal
 
 `functiontool.Config.RequireConfirmation` gates by tool name, and

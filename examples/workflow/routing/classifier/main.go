@@ -68,9 +68,6 @@ func main() {
 }
 
 func newTriageAgent(clf classifier.Classifier) (agent.Agent, error) {
-	// Evaluate department and urgency in one multi-question classifier.Node call
-	// rather than chaining single-question nodes as in adk-python's
-	// classifier_node sample.
 	triageNode, err := classifier.NewNode(classifier.NodeConfig{
 		Name:       "triage",
 		Classifier: clf,

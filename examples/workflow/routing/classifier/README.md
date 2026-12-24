@@ -11,10 +11,8 @@ five branches with zero generated output tokens.
 - **Needs LLM?** Yes (Gemini Decisions API for `go run`; `main_test.go` runs
   offline against a local HTTP stub).
 
-Adapts `adk-python`'s `contributing/samples/workflows/classifier_node`
-ticket-triage scenario into a single multi-question `classifier.Node` call on
-`geminidecisions`. Compare with [`../llm`](../llm), which pairs a generative
-`LlmAgent` with a separate Go routing node.
+Compare with [`../llm`](../llm), which pairs a generative `LlmAgent` with a
+separate Go routing node.
 
 ## Goal
 
