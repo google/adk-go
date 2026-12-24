@@ -6757,6 +6757,7 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 				}
 				const args = `{"tool":"lookup","args":{"item":"book"}}`
 				failed := row(2, "z-error", EventToolError, args)
+				failed["agent"] = "worker"
 				failed["error_message"] = tc.message
 				rows := []map[string]any{
 					row(0, "question", EventUserMessageReceived, `{"text_summary":"Price?"}`),
@@ -6812,13 +6813,19 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 					}
 					turn, _ := turns[0].(map[string]any)
 					events, _ := turn["events"].([]any)
-					var contents []any
-					for _, e := range events {
-						event, _ := e.(map[string]any)
-						contents = append(contents, event["content"])
+					if len(events) != len(want) {
+						t.Errorf("%s tool error trajectory mismatch: got %d events, want %d", def.Name, len(events), len(want))
+						continue
 					}
-					if diff := cmp.Diff(want, contents); diff != "" {
-						t.Errorf("%s tool error trajectory mismatch (-want +got):\n%s", def.Name, diff)
+					for i, e := range events {
+						event, _ := e.(map[string]any)
+						if !cmp.Equal(want[i], event["content"]) {
+							t.Errorf("%s tool error trajectory mismatch at event %d", def.Name, i)
+						}
+					}
+					failure, _ := events[2].(map[string]any)
+					if failure["author"] != failed["agent"] {
+						t.Errorf("%s: failed response lost its author", def.Name)
 					}
 					if got[0].HasTruncatedContent || !got[0].EvalReady {
 						t.Errorf("%s: truncated helper error disqualified a complete trace", def.Name)
