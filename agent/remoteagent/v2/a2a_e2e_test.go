@@ -1445,8 +1445,17 @@ func TestA2AMultiHopInputRequiredCancellation(t *testing.T) {
 		t.Fatalf("task1.Status.State = %q, want %q", task1.Status.State, a2a.TaskStateInputRequired)
 	}
 
-	// Cancel the task on Server A
+	// Cancel the task on Server A.
+	// Work around a2a-go v2.9.0 localManager.Cancel racing with an exiting
+	// INPUT_REQUIRED execution (https://github.com/a2aproject/a2a-go/pull/588):
+	// SendMessage returns once the status event is broadcast, before
+	// handleExecution unregisters the task. If CancelTask lands in that window,
+	// handleCancelWithConcurrentRun waits for handleExecution to unregister and
+	// then returns ErrTaskNotCancelable, so one retry takes the idle cancel path.
 	_, err := clientA.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task1.ID})
+	if errors.Is(err, a2a.ErrTaskNotCancelable) {
+		_, err = clientA.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task1.ID})
+	}
 	if err != nil {
 		t.Fatalf("client.CancelTask() error = %v", err)
 	}
