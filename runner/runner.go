@@ -510,7 +510,8 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 // invocation ID and timestamp, and its author when the replacement names none,
 // as adk-python's Runner._get_output_event does. adk-python keeps every other
 // field the replacement did not set too; a Go struct cannot tell an unset field
-// from a zero one, so here the replacement's other fields win as given.
+// from a zero one, so here the replacement's other fields win as given. Partial
+// is the exception: a replacement for a partial event is always partial.
 //
 // The replacement itself is not written to: the result is a copy, so a plugin
 // that returns one shared event for several originals leaves it as it built it.
@@ -539,6 +540,9 @@ func fromPlugin(original, modified *session.Event, record *session.EventCompacti
 	if out.Author == "" {
 		out.Author = original.Author
 	}
+	// The full reply follows a streamed chunk, so storing the chunk would
+	// repeat its text in the session.
+	out.Partial = original.Partial || modified.Partial
 	return &out
 }
 
