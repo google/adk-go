@@ -37,6 +37,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 )
@@ -49,8 +50,10 @@ type Config struct {
 	// NumInvocationsToKeep is the number of most recent invocations to keep.
 	// An invocation starts with one or more consecutive user contents that
 	// are not function responses, and runs until the next such start, so it
-	// can hold several model turns and tool calls. Zero or a negative value
-	// disables the truncation.
+	// can hold several model turns and tool calls. Contents that a tool adds
+	// to the request after its function response, such as a loaded artifact,
+	// belong to the invocation of the call. Zero or a negative value disables
+	// the truncation.
 	NumInvocationsToKeep int
 
 	// RemoveAmount is the number of invocations above NumInvocationsToKeep
@@ -91,8 +94,8 @@ func New(cfg Config) (*plugin.Plugin, error) {
 	}
 	return plugin.New(plugin.Config{
 		Name: name,
-		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			contents, err := filter(cfg, req.Contents)
+		BeforeModelCallback: func(ctx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+			contents, err := filter(ctx, cfg, req.Contents)
 			if err != nil {
 				return nil, fmt.Errorf("context filter plugin %q: custom filter: %w", name, err)
 			}
@@ -102,9 +105,12 @@ func New(cfg Config) (*plugin.Plugin, error) {
 	})
 }
 
-func filter(cfg Config, contents []*genai.Content) ([]*genai.Content, error) {
+func filter(ctx agent.Context, cfg Config, contents []*genai.Content) ([]*genai.Content, error) {
 	if keep := cfg.NumInvocationsToKeep; keep > 0 {
 		starts := invocationStartIndices(contents)
+		if last := len(starts) - 1; last >= 0 && addedByTool(ctx, contents, starts[last]) {
+			starts = starts[:last]
+		}
 		if len(starts) >= keep+cfg.RemoveAmount {
 			split := adjustSplitIndex(contents, starts[len(starts)-keep])
 			contents = contents[split:]
@@ -156,6 +162,33 @@ func invocationStartIndices(contents []*genai.Content) []int {
 		prevUser = user
 	}
 	return starts
+}
+
+// otherAgentHeader is the first text of a content in which ADK shows an agent
+// what another agent said or did.
+const otherAgentHeader = "For context:"
+
+// addedByTool reports whether tools added the contents from start on, which
+// they do after their function responses. Two other user contents can follow a
+// function response, and both start an invocation: the user's message, after an
+// invocation that ended with a tool call, and the reply of another agent.
+//
+// adk-python counts contents that tools add too, and so drops the user's
+// question when it keeps only the last invocation (context_filter_plugin.py,
+// _get_invocation_start_indices).
+func addedByTool(ctx agent.Context, contents []*genai.Content, start int) bool {
+	if start == 0 || len(utils.FunctionResponses(contents[start-1])) == 0 {
+		return false
+	}
+	message := ctx.UserContent()
+	return !slices.ContainsFunc(contents[start:], func(c *genai.Content) bool {
+		// Only the text is compared, because ADK can clear the display name
+		// of a file in the request.
+		text := utils.TextParts(c)
+		return !isUserInput(c) ||
+			isUserInput(message) && slices.Equal(text, utils.TextParts(message)) ||
+			len(text) > 0 && text[0] == otherAgentHeader
+	})
 }
 
 // isUserInput reports whether c is user input rather than tool output, which
