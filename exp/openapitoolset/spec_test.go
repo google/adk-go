@@ -292,6 +292,11 @@ func TestParseSpecServerVariables(t *testing.T) {
 			server: `{"url": "https://{region}.example.com", "variables": {"other": {"default": "x"}}}`,
 			want:   "https://{region}.example.com",
 		},
+		{
+			name:   "literal dollar in default",
+			server: `{"url": "https://example.com/{stage}", "variables": {"stage": {"default": "$1"}}}`,
+			want:   "https://example.com/$1",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
