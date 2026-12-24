@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/llminternal"
 	memoryinternal "google.golang.org/adk/v2/internal/memory"
 	"google.golang.org/adk/v2/internal/plugininternal"
@@ -309,6 +310,12 @@ func (t *agentTool) Run(toolCtx agent.Context, args any) (map[string]any, error)
 		if text != "" {
 			textParts = append(textParts, text)
 		}
+	}
+	// A remote agent can answer with structured data instead of text. Next to
+	// text, or in an update it sends while it works, data can be internal to
+	// that agent, so only the data of a final reply without text counts.
+	if len(textParts) == 0 && outputSchema == nil && !lastEvent.Partial {
+		return map[string]any{"result": converters.DataPartsText(lastContent.Parts)}, nil
 	}
 	// A reply without text is an empty result even when the agent has an
 	// output schema, because there is nothing to validate. adk-python

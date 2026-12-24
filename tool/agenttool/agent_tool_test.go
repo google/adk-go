@@ -15,17 +15,22 @@
 package agenttool_test
 
 import (
+	"context"
 	"iter"
 	"log"
 	"maps"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/remoteagent/v2"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/testutil"
@@ -33,6 +38,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/agenttool"
@@ -427,6 +433,85 @@ func TestAgentTool_Run_CodeParts(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An agent of another framework can answer with an A2A data part instead of
+// text.
+func TestAgentTool_Run_RemoteAgentData(t *testing.T) {
+	stock := a2a.NewDataPart(map[string]any{"available": 7})
+	for _, tc := range []struct {
+		name   string
+		remote a2asrv.AgentExecutor
+		want   string
+	}{
+		{name: "data", remote: remoteExecutor{answer: []*a2a.Part{stock}}, want: `{"available":7}`},
+		{name: "text next to data", remote: remoteExecutor{answer: []*a2a.Part{a2a.NewTextPart("In stock."), stock}}, want: "In stock."},
+		{name: "a text file", remote: remoteExecutor{answer: []*a2a.Part{{Content: a2a.Raw("blue mugs"), MediaType: "text/plain"}}}},
+		{name: "data sent while it works", remote: remoteExecutor{progress: stock}},
+		{name: "text of an ADK agent", remote: adkExecutor(t, &genai.Part{Text: "In stock."}, &genai.Part{ThoughtSignature: []byte("sig")}), want: "In stock."},
+		{name: "no text of an ADK agent", remote: adkExecutor(t, &genai.Part{ThoughtSignature: []byte("sig")})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(tc.remote)))
+			defer server.Close()
+			remote, err := remoteagent.NewA2A(remoteagent.A2AConfig{
+				Name: "warehouse",
+				AgentCard: &a2a.AgentCard{
+					SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(server.URL, a2a.TransportProtocolJSONRPC)},
+					Capabilities:        a2a.AgentCapabilities{Streaming: true},
+				},
+			})
+			if err != nil {
+				t.Fatalf("remoteagent.NewA2A() error = %v", err)
+			}
+			wrapped := agenttool.New(remote, nil).(toolinternal.FunctionTool)
+			got, err := wrapped.Run(createToolContext(t, remote), map[string]any{"request": "blue mugs"})
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if diff := cmp.Diff(map[string]any{"result": tc.want}, got); diff != "" {
+				t.Errorf("Run() result mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// remoteExecutor is a remote agent that reports progress and then completes its
+// task with answer.
+type remoteExecutor struct {
+	progress *a2a.Part
+	answer   []*a2a.Part
+}
+
+func (e remoteExecutor) Execute(_ context.Context, ec *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	events := []a2a.Event{a2a.NewSubmittedTask(ec, ec.Message)}
+	if e.progress != nil {
+		events = append(events, a2a.NewStatusUpdateEvent(ec, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, e.progress)))
+	}
+	if e.answer != nil {
+		events = append(events, a2a.NewArtifactEvent(ec, e.answer...))
+	}
+	events = append(events, a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCompleted, nil))
+	return func(yield func(a2a.Event, error) bool) {
+		for _, event := range events {
+			if !yield(event, nil) {
+				return
+			}
+		}
+	}
+}
+
+func (remoteExecutor) Cancel(context.Context, *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(func(a2a.Event, error) bool) {}
+}
+
+// adkExecutor serves an ADK agent whose model answers with parts.
+func adkExecutor(t *testing.T, parts ...*genai.Part) a2asrv.AgentExecutor {
+	t.Helper()
+	served := createAgentWithModel(t, nil, nil, &testutil.MockModel{Responses: []*genai.Content{{Role: genai.RoleModel, Parts: parts}}})
+	return adka2a.NewExecutor(adka2a.ExecutorConfig{RunnerConfig: runner.Config{
+		AppName: served.Name(), Agent: served, SessionService: session.InMemoryService(),
+	}})
 }
 
 func TestAgentTool_Run_StructuredOutputCodeParts(t *testing.T) {
