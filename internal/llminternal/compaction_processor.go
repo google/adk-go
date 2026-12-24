@@ -78,6 +78,7 @@ func CompactionRequestProcessor(ctx agent.InvocationContext, _ *model.LLMRequest
 		}
 		summary, finish, err := compactioninternal.TailRetention(ctx, rt.Config(), sess, compactioninternal.TurnScope{
 			InvocationID:   ctx.InvocationID(),
+			AgentName:      ctx.Agent().Name(),
 			Branch:         ctx.Branch(),
 			IsolationScope: ctx.IsolationScope(),
 		}, promptTokenEstimator(ctx), rt.GateFor(ctx.Agent().Name(), ctx.Branch(), ctx.IsolationScope()))
