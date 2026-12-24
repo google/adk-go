@@ -112,3 +112,18 @@ func TestSortSessionsByLastUpdate(t *testing.T) {
 		t.Errorf("sortSessionsByLastUpdate() = %v, want %v", got, want)
 	}
 }
+
+func TestLocalSessionStateSetOnNilMap(t *testing.T) {
+	s := &localSession{appName: "app", userID: "user", sessionID: "s1"}
+
+	if err := s.State().Set("k", "v"); err != nil {
+		t.Fatalf("State().Set() error = %v", err)
+	}
+	got, err := s.State().Get("k")
+	if err != nil {
+		t.Fatalf("State().Get() error = %v", err)
+	}
+	if got != "v" {
+		t.Errorf("State().Get(\"k\") = %v, want %q", got, "v")
+	}
+}
