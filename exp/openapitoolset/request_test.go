@@ -15,12 +15,19 @@
 package openapitoolset
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"maps"
+	"math"
+	"mime"
+	"mime/multipart"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/google/go-cmp/cmp"
 )
 
 // testTool builds a tool directly from parts, for request-building tests that
@@ -448,6 +455,206 @@ func TestPrepareRequestMultipart(t *testing.T) {
 	// bare media type, so net/http does not have to generate one.
 	if req.contentType == "multipart/form-data" || req.contentType == "" {
 		t.Errorf("content type = %q, want one carrying a boundary", req.contentType)
+	}
+}
+
+type multipartPart struct{ disposition, contentType, body string }
+
+// multipartParts returns the parts that a tool sends for a multipart/form-data
+// media type, given as JSON.
+func multipartParts(t *testing.T, media string, args map[string]any) ([]multipartPart, error) {
+	t.Helper()
+	ts, err := New(Config{HTTPClient: testClient, Spec: []byte(`{
+  "openapi": "3.1.0",
+  "info": {"title": "Pets", "version": "1"},
+  "servers": [{"url": "https://example.com"}],
+  "paths": {"/pets": {"post": {
+    "operationId": "addPet",
+    "requestBody": {"content": {"multipart/form-data": ` + media + `}},
+    "responses": {"200": {"description": "ok"}}
+  }}}
+}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, ok := ts.Tool("add_pet")
+	if !ok {
+		t.Fatal("tool add_pet not found")
+	}
+	req, err := tool.prepareRequest(args)
+	if err != nil {
+		return nil, err
+	}
+	_, params, err := mime.ParseMediaType(req.contentType)
+	if err != nil {
+		t.Fatalf("content type %q: %v", req.contentType, err)
+	}
+	var parts []multipartPart
+	r := multipart.NewReader(bytes.NewReader(req.body), params["boundary"])
+	for {
+		p, err := r.NextPart()
+		if err == io.EOF {
+			return parts, nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts = append(parts, multipartPart{p.Header.Get("Content-Disposition"), p.Header.Get("Content-Type"), string(body)})
+	}
+}
+
+func TestPrepareRequestMultipartParts(t *testing.T) {
+	const binary = `{"type": "string", "format": "binary"}`
+	const files = `{"type": "array", "items": ` + binary + `}`
+	field := func(body string) multipartPart {
+		return multipartPart{`form-data; name="p"`, "", body}
+	}
+	file := func(body string) multipartPart {
+		return multipartPart{`form-data; name="p"; filename="upload"`, "application/octet-stream", body}
+	}
+	object := func(body string) multipartPart {
+		return multipartPart{`form-data; name="p"`, "application/json", body}
+	}
+	tests := []struct {
+		name     string
+		schema   string // of the property p
+		encoding string // of the property p
+		value    any
+		want     []multipartPart
+	}{
+		{name: "string", schema: `{"type": "string"}`, value: "a", want: []multipartPart{field("a")}},
+		{name: "integer", schema: `{"type": "integer"}`, value: 3.0, want: []multipartPart{field("3")}},
+		{name: "any type", schema: `{}`, value: "a", want: []multipartPart{field("a")}},
+		{name: "text media type", schema: `{"type": "string", "contentMediaType": "application/json"}`, value: "[1]", want: []multipartPart{field("[1]")}},
+		{name: "text in allOf with a media type", schema: `{"allOf": [{"type": "string"}], "contentMediaType": "text/markdown"}`, value: "a", want: []multipartPart{field("a")}},
+		{name: "nullable text with a media type", schema: `{"anyOf": [{"type": ["null", "string"]}], "contentMediaType": "text/markdown"}`, value: "a", want: []multipartPart{field("a")}},
+		{name: "base64", schema: `{"contentMediaType": "image/png", "contentEncoding": "base64"}`, value: "QQ==", want: []multipartPart{field("QQ==")}},
+		{name: "base64 of pydantic", schema: `{"type": "string", "format": "base64", "contentMediaType": "application/octet-stream"}`, value: "QQ==", want: []multipartPart{field("QQ==")}},
+		{name: "file or its URL", schema: `{"anyOf": [` + binary + `, {"type": "string", "format": "uri"}]}`, value: "https://example.com/a", want: []multipartPart{field("https://example.com/a")}},
+		{name: "file or its ID", schema: `{"oneOf": [` + binary + `, {"type": "integer"}]}`, value: 7.0, want: []multipartPart{field("7")}},
+		{name: "file or number", schema: `{"oneOf": [` + binary + `, {"type": "number"}]}`, value: 1.5, want: []multipartPart{field("1.5")}},
+		{name: "file or boolean", schema: `{"oneOf": [` + binary + `, {"type": "boolean"}]}`, value: true, want: []multipartPart{field("true")}},
+		{name: "files or their URLs", schema: `{"type": "array", "items": {"anyOf": [` + binary + `, {"type": "string"}]}}`, value: []any{"https://example.com/a"}, want: []multipartPart{field("https://example.com/a")}},
+
+		{name: "file", schema: binary, value: "A", want: []multipartPart{file("A")}},
+		{name: "file as bytes", schema: binary, value: []byte("A\xff"), want: []multipartPart{file("A\xff")}},
+		{name: "file by media type", schema: `{"contentMediaType": "image/png"}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "file of FastAPI", schema: `{"type": "string", "contentMediaType": "application/octet-stream"}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "file in allOf", schema: `{"allOf": [` + binary + `], "description": "A photo."}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "file in oneOf", schema: `{"oneOf": [{"type": "null"}, ` + binary + `]}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "nullable file", schema: `{"anyOf": [` + binary + `, {"type": "null"}]}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "file or object", schema: `{"anyOf": [` + binary + `, {"type": "object"}]}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "null for a file", schema: `{"anyOf": [` + binary + `, {"type": "null"}]}`, value: nil, want: []multipartPart{field("")}},
+		{name: "files", schema: files, value: []any{"A", "B"}, want: []multipartPart{file("A"), file("B")}},
+		{name: "nullable files", schema: `{"anyOf": [` + files + `, {"type": "null"}]}`, value: []any{"A", "B"}, want: []multipartPart{file("A"), file("B")}},
+		{name: "list of nullable files", schema: `{"type": "array", "items": {"anyOf": [` + binary + `, {"type": "null"}]}}`, value: []any{"A", nil}, want: []multipartPart{file("A")}},
+		{name: "one file or several", schema: `{"anyOf": [` + binary + `, ` + files + `]}`, value: "A", want: []multipartPart{file("A")}},
+		{name: "files in one value", schema: files, encoding: `{"explode": false}`, value: []any{"A", "B"}, want: []multipartPart{file("A"), file("B")}},
+
+		{name: "array", schema: `{"type": "array"}`, value: []any{"a,b", nil, "c"}, want: []multipartPart{field("a,b"), field("c")}},
+		{name: "empty array", schema: `{"type": "array"}`, value: []any{}},
+		{name: "exploded array", schema: `{"type": "array"}`, encoding: `{"explode": true}`, value: []any{"a", "b"}, want: []multipartPart{field("a"), field("b")}},
+		{name: "null for an array in one value", schema: `{"type": ["array", "null"]}`, encoding: `{"explode": false}`, value: nil, want: []multipartPart{field("")}},
+		{name: "array in one value", schema: `{"type": "array"}`, encoding: `{"explode": false}`, value: []any{"a", "b"}, want: []multipartPart{field("a,b")}},
+		{name: "nested array", schema: `{"type": "array"}`, value: []any{[]any{1.0, 2.0}, []any{3.0}}, want: []multipartPart{object("[1,2]"), object("[3]")}},
+		{name: "objects", schema: `{"type": "array"}`, value: []any{map[string]any{"id": "x"}, map[string]any{"id": "y"}}, want: []multipartPart{object(`{"id":"x"}`), object(`{"id":"y"}`)}},
+		{name: "object", schema: `{"type": "object"}`, value: map[string]any{"name": "Ann", "city": "Pune, India"}, want: []multipartPart{object(`{"city":"Pune, India","name":"Ann"}`)}},
+		{name: "object in one value", schema: `{"type": "object"}`, encoding: `{"explode": false}`, value: map[string]any{"a": "b"}, want: []multipartPart{field("a,b")}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.encoding == "" {
+				tc.encoding = "{}"
+			}
+			media := `{"schema": {"type": "object", "properties": {"p": ` + tc.schema + `}}, "encoding": {"p": ` + tc.encoding + `}}`
+			got, err := multipartParts(t, media, map[string]any{"p": tc.value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(multipartPart{})); diff != "" {
+				t.Errorf("parts mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// The arguments have other names than the properties of the body.
+func TestPrepareRequestMultipartArgumentNames(t *testing.T) {
+	const media = `{
+  "schema": {"type": "object", "properties": {
+    "petName": {"type": "string"},
+    "profileImage": {"type": "string", "format": "binary"},
+    "tagIds": {"type": "array", "items": {"type": "string"}}
+  }},
+  "encoding": {"tagIds": {"explode": false}}
+}`
+	got, err := multipartParts(t, media, map[string]any{"pet_name": "Rex", "profile_image": "PNG", "tag_ids": []any{"a", "b"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []multipartPart{
+		{`form-data; name="petName"`, "", "Rex"},
+		{`form-data; name="profileImage"; filename="upload"`, "application/octet-stream", "PNG"},
+		{`form-data; name="tagIds"`, "", "a,b"},
+	}
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(multipartPart{})); diff != "" {
+		t.Errorf("parts mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// A body whose schema has no type is one argument that holds every property.
+func TestPrepareRequestMultipartUntypedBody(t *testing.T) {
+	const (
+		photo = `{"properties": {"photo": {"type": "string", "format": "binary"}}}`
+		file  = `form-data; name="photo"; filename="upload"`
+	)
+	for _, tc := range []struct {
+		name, media string
+		property    string
+		value       any
+		want        multipartPart
+	}{
+		{"file", `{"schema": ` + photo + `}`, "photo", "PNG", multipartPart{file, "application/octet-stream", "PNG"}},
+		{"file in allOf", `{"schema": {"allOf": [` + photo + `]}}`, "photo", "PNG", multipartPart{file, "application/octet-stream", "PNG"}},
+		{"file in oneOf in allOf", `{"schema": {"allOf": [{"oneOf": [` + photo + `]}]}}`, "photo", "PNG", multipartPart{file, "application/octet-stream", "PNG"}},
+		{"file described elsewhere", `{"schema": {"allOf": [` + photo + `, {"properties": {"photo": {"title": "Photo"}}}]}}`, "photo", "PNG", multipartPart{file, "application/octet-stream", "PNG"}},
+		{"file or text", `{"schema": {"oneOf": [` + photo + `, {"properties": {"photo": {"type": "string"}}}]}}`, "photo", "https://example.com/a", multipartPart{`form-data; name="photo"`, "", "https://example.com/a"}},
+		{"other property", `{"schema": ` + photo + `}`, "name", "Rex", multipartPart{`form-data; name="name"`, "", "Rex"}},
+		{"array in one value", `{"schema": ` + photo + `, "encoding": {"tags": {"explode": false}}}`, "tags", []any{"a", "b"}, multipartPart{`form-data; name="tags"`, "", "a,b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := multipartParts(t, tc.media, map[string]any{"body": map[string]any{tc.property: tc.value}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff([]multipartPart{tc.want}, got, cmp.AllowUnexported(multipartPart{})); diff != "" {
+				t.Errorf("parts mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// The name of an object's part is escaped as mime/multipart escapes the others.
+func TestPrepareRequestMultipartObjectName(t *testing.T) {
+	const schema = `{"properties": {"a\"b\\c\u00a0d": {"type": "object"}}}`
+	got, err := multipartParts(t, `{"schema": `+schema+`}`, map[string]any{"body": map[string]any{"a\"b\\c\u00a0d": map[string]any{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []multipartPart{{"form-data; name=\"a\\\"b\\\\c\u00a0d\"", "application/json", "{}"}}
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(multipartPart{})); diff != "" {
+		t.Errorf("parts mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestPrepareRequestMultipartUnencodable(t *testing.T) {
+	_, err := multipartParts(t, `{"schema": {"properties": {"p": {"type": "object"}}}}`, map[string]any{"body": map[string]any{"p": map[string]any{"n": math.NaN()}}})
+	if err == nil {
+		t.Error("prepareRequest succeeded with NaN in an object, want an error")
 	}
 }
 
