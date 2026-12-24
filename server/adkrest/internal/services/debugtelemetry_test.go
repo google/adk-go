@@ -392,6 +392,18 @@ func TestDebugTelemetryGetSpansByEventID(t *testing.T) {
 	}
 }
 
+func TestDebugTelemetrySkipsUnsampledSpanLogs(t *testing.T) {
+	t.Setenv("OTEL_TRACES_SAMPLER", "always_off")
+	debugTelemetry, tp, lp := setup(t)
+
+	emitSpanWithLog(t.Context(), "test", "session", "gen_ai.user.message",
+		attribute.StringValue("hello"), tp, lp)
+
+	if got := len(debugTelemetry.store.recordsBySpanID); got != 0 {
+		t.Errorf("len(recordsBySpanID) = %d, want 0 for an unsampled span", got)
+	}
+}
+
 func TestDebugTelemetryLRU(t *testing.T) {
 	ctx := t.Context()
 
