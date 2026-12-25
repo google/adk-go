@@ -16,9 +16,11 @@ package utils
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"google.golang.org/genai"
@@ -34,25 +36,79 @@ func isUnion(schema *genai.Schema) bool {
 // type, or json.Number). If integral is true, the value must also have no
 // fractional part. NaN and infinities are never integral.
 func isNumeric(value any, integral bool) bool {
-	isIntegral := func(f float64) bool {
-		return !integral || f == math.Trunc(f)
+	isFloat := func(f float64) bool {
+		if !integral {
+			return true
+		}
+		return !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f)
 	}
 	switch v := value.(type) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
 		return true
 	case float32:
-		return isIntegral(float64(v))
+		return isFloat(float64(v))
 	case float64:
-		return isIntegral(v)
+		return isFloat(v)
 	case json.Number:
 		if _, err := v.Int64(); err == nil {
 			return true
 		}
 		f, err := v.Float64()
-		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && isIntegral(f)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		if !integral {
+			return true
+		}
+		if ok, known := isIntegralDecimal(string(v)); known {
+			return ok
+		}
+		return isFloat(f)
 	default:
 		return false
 	}
+}
+
+// maxDecimalExp bounds the exponent so the digit arithmetic cannot overflow.
+const maxDecimalExp = 1 << 20
+
+// isIntegralDecimal reports whether s, a decimal number literal such as
+// "5.0", "-2e3" or "1.5E-2", has no fractional part. It works on the digits
+// and exponent directly, so values that would round to an integer as a
+// float64 are still rejected. known is false if s is not a plain decimal
+// literal.
+func isIntegralDecimal(s string) (ok, known bool) {
+	s = strings.TrimLeft(s, "+-")
+	mantissa, expStr := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mantissa, expStr = s[:i], s[i+1:]
+	}
+	intPart, fracPart, _ := strings.Cut(mantissa, ".")
+	digits := intPart + fracPart
+	if digits == "" || strings.Trim(digits, "0123456789") != "" {
+		return false, false
+	}
+	trimmed := strings.TrimRight(digits, "0")
+	if strings.TrimLeft(trimmed, "0") == "" {
+		return true, true // zero
+	}
+	exp := 0
+	if expStr != "" {
+		e, err := strconv.Atoi(expStr)
+		if errors.Is(err, strconv.ErrRange) || e > maxDecimalExp || e < -maxDecimalExp {
+			// A nonzero value scaled by a huge exponent: integral only
+			// if the exponent is positive.
+			return !strings.HasPrefix(expStr, "-"), true
+		}
+		if err != nil {
+			return false, false
+		}
+		exp = e
+	}
+	// Digits left after the decimal point once trailing zeros are dropped
+	// and the exponent is applied.
+	fracDigits := len(fracPart) - (len(digits) - len(trimmed)) - exp
+	return fracDigits <= 0, true
 }
 
 // matchType checks if the value matches the schema type.

@@ -16,6 +16,7 @@ package utils
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -182,6 +183,86 @@ func TestMatchType(t *testing.T) {
 			schema:    &genai.Schema{Type: genai.TypeInteger},
 			isInput:   true,
 			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer float32 +Inf",
+			value:     float32(math.Inf(1)),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer float32 -Inf",
+			value:     float32(math.Inf(-1)),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer float64 +Inf",
+			value:     math.Inf(1),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer float64 NaN",
+			value:     math.NaN(),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number exponent form",
+			value:     json.Number("2e3"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number negative exponent integral",
+			value:     json.Number("120e-1"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number rounds to integer",
+			value:     json.Number("1.0000000000000001"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number large fractional",
+			value:     json.Number("9007199254740992.5"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number underflows to zero",
+			value:     json.Number("1e-400"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "integer json.Number zero with exponent",
+			value:     json.Number("0.0e-400"),
+			schema:    &genai.Schema{Type: genai.TypeInteger},
+			isInput:   true,
+			wantMatch: true,
 			wantErr:   false,
 		},
 		{
