@@ -645,6 +645,9 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		}
 		if len(resumed) > 0 {
 			ns.ResumedInputs = resumed
+			if !reenter {
+				ns.answeredThisTurn = hasFirstTurnAnswer(resumed, scan.resolvedCount)
+			}
 		}
 	case scan.failed:
 		ns.Status = NodeFailed
@@ -671,14 +674,18 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		// A response seen for the first time this turn (count == 1)
 		// marks a genuine first resume; a duplicate turn replays an
 		// already-counted response (>= 2) and must stay a no-op.
-		for id := range resumed {
-			if scan.resolvedCount[id] == 1 {
-				ns.answeredThisTurn = true
-				break
-			}
-		}
+		ns.answeredThisTurn = hasFirstTurnAnswer(resumed, scan.resolvedCount)
 	}
 	return ns, nil
+}
+
+func hasFirstTurnAnswer(resumed map[string]any, resolvedCount map[string]int) bool {
+	for id := range resumed {
+		if resolvedCount[id] == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // predecessorInput returns the input and TriggeredBy for a node that
