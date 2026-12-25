@@ -29149,6 +29149,106 @@ func onlyAgentRow(t *testing.T, rows []map[string]any, eventType, agent string) 
 	return got[0]
 }
 
+// TestRunner_FirstLookalikeWorkerParentSpanID covers a second worker starting
+// while the first worker and its holder are suspended in yield.
+func TestRunner_FirstLookalikeWorkerParentSpanID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared bool
+		nested   bool
+		opaque   bool
+		want     string
+	}{
+		{name: "undeclared sibling", want: "root"},
+		{name: "declared sibling", declared: true, want: "root"},
+		{name: "nested worker", nested: true, want: "holder"},
+		{name: "unknown launcher", opaque: true, want: "holder"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, requests, _ := setupTestPlugin(t)
+			var holderCtx agent.InvocationContext
+			holder, err := agent.New(agent.Config{
+				Name: "holder",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					holderCtx = ctx
+					return func(yield func(*session.Event, error) bool) {
+						ev := session.NewEvent(ctx, ctx.InvocationID())
+						ev.Content = textContent("model", "holder answer")
+						yield(ev, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New(holder): %v", err)
+			}
+			first, err := agent.New(agent.Config{
+				Name:      "worker",
+				SubAgents: []agent.Agent{holder},
+				Run:       holder.Run,
+			})
+			if err != nil {
+				t.Fatalf("agent.New(worker): %v", err)
+			}
+			second := newOneEventAgent(t, "worker", nil)
+			rootConfig := agent.Config{
+				Name: "root",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						for ev, runErr := range first.Run(ctx) {
+							if !yield(ev, runErr) || runErr != nil {
+								return
+							}
+							from := ctx
+							if tc.nested {
+								from = holderCtx
+							}
+							var parent context.Context = from
+							if tc.opaque {
+								parent = context.WithoutCancel(parent)
+							}
+							childCtx, cancel := context.WithCancel(parent)
+							for ev, runErr := range second.Run(from.WithContext(childCtx)) {
+								if !yield(ev, runErr) || runErr != nil {
+									cancel()
+									return
+								}
+							}
+							cancel()
+						}
+					}
+				},
+			}
+			if tc.declared {
+				rootConfig.SubAgents = []agent.Agent{first}
+			}
+			root, err := agent.New(rootConfig)
+			if err != nil {
+				t.Fatalf("agent.New(root): %v", err)
+			}
+			for _, runErr := range newTestRunner(t, root, p).Run(t.Context(), "u1", "s1", textContent("user", "go"), agent.RunConfig{}) {
+				if runErr != nil {
+					t.Fatalf("runner.Run error: %v", runErr)
+				}
+			}
+
+			rows := collectRows(t, requests, untilInvocationEnd)
+			workerStarts := agentRowsOfType(rows, EventAgentStarting, "worker")
+			if len(workerStarts) != 2 {
+				t.Fatalf("worker AGENT_STARTING count = %d, want 2", len(workerStarts))
+			}
+			rootStart := onlyAgentRow(t, rows, EventAgentStarting, "root")
+			holderStart := onlyAgentRow(t, rows, EventAgentStarting, "holder")
+			if workerStarts[0]["parent_span_id"] != rootStart["span_id"] || holderStart["parent_span_id"] != workerStarts[0]["span_id"] {
+				t.Fatal("expected root to parent the first worker and the first worker to parent holder")
+			}
+			names := map[any]string{rootStart["span_id"]: "root", holderStart["span_id"]: "holder", workerStarts[0]["span_id"]: "first worker"}
+			if got := names[workerStarts[1]["parent_span_id"]]; got != tc.want {
+				t.Errorf("second worker parent = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestRunner_ConcurrentLookalike_ChildRunsUnderLaunchingActivation covers a
 // child agent that one activation of worker declares and runs with its own
 // context on a goroutine where another activation named worker is still open
@@ -32972,12 +33072,12 @@ func TestContextHasAfterAgentPlugin(t *testing.T) {
 		if !contextHasAfterAgentPlugin(shadowEmptyCtx, p) {
 			t.Fatal("unrelated empty fakePluginManager shadowed real PluginManager")
 		}
-		// Even under the real PluginManagerCtxKey, an unrelated value type must
+		// Even under the real PluginManager context key, an unrelated value type must
 		// not spoof a PluginManager (nil self returns false; non-nil self fails
 		// closed conservatively to true).
-		pmKey := discoverPluginManagerCtxKey(realCtx)
+		pmKey := pluginManagerCtxKeyForTest()
 		if pmKey == nil {
-			t.Fatal("discoverPluginManagerCtxKey() = nil")
+			t.Fatal("pluginManagerCtxKeyForTest() = nil")
 		}
 		keySpoofCtx := context.WithValue(context.Background(), pmKey, &fakePluginManager{
 			plugins: []*baseplugin.Plugin{p, tail},
@@ -33028,31 +33128,68 @@ func TestContextHasAfterAgentPlugin(t *testing.T) {
 		}
 	})
 
-	t.Run("nil or unreadable plugin element fails closed to conservative true", func(t *testing.T) {
+	t.Run("nil plugin element in slice fails closed to conservative true", func(t *testing.T) {
 		p := newNoopAnalyticsPluginForTest(t, pluginName)
-		ctx := captureRunnerCallbackContext(t, t.Context(), p)
-		pmKey := discoverPluginManagerCtxKey(ctx)
+		pmKey := pluginManagerCtxKeyForTest()
 		if pmKey == nil {
-			t.Fatal("discoverPluginManagerCtxKey() = nil")
+			t.Fatal("pluginManagerCtxKeyForTest() = nil")
 		}
-		rawPM := ctx.Value(pmKey)
-		if rawPM == nil {
-			t.Fatal("expected PluginManager on captured runner context")
+		for _, tc := range []struct {
+			name    string
+			plugins []*baseplugin.Plugin
+		}{
+			{name: "nil after self", plugins: []*baseplugin.Plugin{p, nil}},
+			{name: "nil before self", plugins: []*baseplugin.Plugin{nil, p}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				corruptCtx := context.WithValue(context.Background(), pmKey, testPluginLister{plugins: tc.plugins})
+				if !contextHasAfterAgentPlugin(corruptCtx, p) {
+					t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, p) = false, want conservative true")
+				}
+				if !contextHasAfterAgentPlugin(corruptCtx, nil) {
+					t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, nil) = false, want conservative true")
+				}
+			})
 		}
-		pmPtr := reflect.New(pluginManagerStructType)
-		pmPtr.Elem().Set(reflect.ValueOf(rawPM).Elem())
-		pf := pmPtr.Elem().Field(pluginManagerPluginsField)
-		corruptSlice := []*baseplugin.Plugin{p, nil}
-		reflect.NewAt(pf.Type(), pf.Addr().UnsafePointer()).Elem().Set(reflect.ValueOf(corruptSlice))
-
-		corruptCtx := context.WithValue(ctx, pmKey, pmPtr.Interface())
-		if !contextHasAfterAgentPlugin(corruptCtx, p) {
-			t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, p) = false, want conservative true")
+		emptyCtx := context.WithValue(context.Background(), pmKey, testPluginLister{})
+		if !contextHasAfterAgentPlugin(emptyCtx, p) {
+			t.Fatal("contextHasAfterAgentPlugin(empty plugin slice, p) = false, want conservative true")
 		}
-		if !contextHasAfterAgentPlugin(corruptCtx, nil) {
-			t.Fatal("contextHasAfterAgentPlugin(corrupt nil plugin, nil) = false, want conservative true")
+		if contextHasAfterAgentPlugin(emptyCtx, nil) {
+			t.Fatal("contextHasAfterAgentPlugin(empty plugin slice, nil) = true, want false")
 		}
 	})
+}
+
+type pluginManagerKeyCaptureContext struct {
+	context.Context
+	onKey func(any)
+}
+
+func (c pluginManagerKeyCaptureContext) Value(key any) any {
+	if c.onKey != nil {
+		c.onKey(key)
+	}
+	return nil
+}
+
+// pluginManagerCtxKeyForTest captures the context key that plugin.FromContext
+// queries without reflecting on internal/plugininternal.
+func pluginManagerCtxKeyForTest() any {
+	var key any
+	_ = baseplugin.FromContext(pluginManagerKeyCaptureContext{
+		Context: context.Background(),
+		onKey:   func(k any) { key = k },
+	})
+	return key
+}
+
+type testPluginLister struct {
+	plugins []*baseplugin.Plugin
+}
+
+func (l testPluginLister) Plugins() []*baseplugin.Plugin {
+	return l.plugins
 }
 
 var errPluginManagerProbe = errors.New("plugin manager key probe")
@@ -33069,24 +33206,11 @@ func (a *probeLiveAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSession
 	return nil, nil, errPluginManagerProbe
 }
 
-func TestDiscoverPluginManagerCtxKey(t *testing.T) {
+func TestContextHasAfterAgentPlugin_RunAndRunLive(t *testing.T) {
 	runInParallel(t)
 	p := newNoopAnalyticsPluginForTest(t, pluginName)
 	tail := newNoopAnalyticsPluginForTest(t, "tail_after_agent")
 	runCtx := captureRunnerCallbackContext(t, t.Context(), p, tail)
-	key, structType, pluginsField := probePluginManagerCtxKey(runCtx)
-	if key == nil || structType == nil || pluginsField < 0 {
-		t.Fatalf("probePluginManagerCtxKey() = (%v, %v, %d), want valid key, type, and field index", key, structType, pluginsField)
-	}
-	if !isPluginManagerType(structType) {
-		t.Fatalf("probePluginManagerCtxKey() structType = %v, want internal PluginManager", structType)
-	}
-	// Verify cache stability and equality with the uncached probe.
-	d1 := discoverPluginManagerCtxKey(runCtx)
-	d2 := discoverPluginManagerCtxKey(runCtx)
-	if d1 == nil || d1 != d2 || d1 != key {
-		t.Fatalf("discoverPluginManagerCtxKey() = (%v, %v), want %v", d1, d2, key)
-	}
 
 	noAfterTail, err := baseplugin.New(baseplugin.Config{
 		Name: "tail_before_only",
@@ -33098,34 +33222,26 @@ func TestDiscoverPluginManagerCtxKey(t *testing.T) {
 		t.Fatalf("baseplugin.New(tail_before_only): %v", err)
 	}
 
-	// Verify the discovered key resolves the exact PluginManager on both
-	// runner.Run and runner.RunLive contexts.
-	rawRunPM := runCtx.Value(key)
-	if rawRunPM == nil {
-		t.Fatal("runCtx.Value(discoveredKey) = nil, want *PluginManager")
-	}
-	if gotType := reflect.TypeOf(rawRunPM); gotType.Kind() != reflect.Pointer || gotType.Elem() != structType {
-		t.Fatalf("runCtx.Value(discoveredKey) type = %v, want *%v", gotType, structType)
-	}
 	if !contextHasAfterAgentPlugin(runCtx, p) {
 		t.Fatal("contextHasAfterAgentPlugin(runCtx, p) = false, want true")
 	}
+	if !contextHasAfterAgentPlugin(runCtx, tail) {
+		t.Fatal("contextHasAfterAgentPlugin(runCtx, tail) = false, want true (earlier p has AfterAgentCallback)")
+	}
 
-	// An application may store the same manager under another context key.
+	// An unrelated context key holding the manager value does not affect
+	// plugin.FromContext resolution.
 	type aliasKey struct{}
-	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		want any
-	}{
-		{"alias over real key", context.WithValue(runCtx, aliasKey{}, rawRunPM), key},
-		{"alias without real key", context.WithValue(t.Context(), aliasKey{}, rawRunPM), nil},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got, _, _ := probePluginManagerCtxKey(tc.ctx); got != tc.want {
-				t.Fatal("discovery accepted an unrelated context key")
-			}
-		})
+	pmKey := pluginManagerCtxKeyForTest()
+	rawRunPM := runCtx.Value(pmKey)
+	if rawRunPM == nil {
+		t.Fatal("runCtx.Value(pmKey) = nil, want runner plugin manager")
+	}
+	if !contextHasAfterAgentPlugin(context.WithValue(runCtx, aliasKey{}, rawRunPM), p) {
+		t.Fatal("contextHasAfterAgentPlugin(alias over real key, p) = false, want true")
+	}
+	if contextHasAfterAgentPlugin(context.WithValue(t.Context(), aliasKey{}, rawRunPM), nil) {
+		t.Fatal("contextHasAfterAgentPlugin(alias without real key, nil) = true, want false")
 	}
 
 	baseLive, err := agent.New(agent.Config{Name: "live-pm-probe"})
@@ -33155,13 +33271,6 @@ func TestDiscoverPluginManagerCtxKey(t *testing.T) {
 	}
 	if liveCtx == nil {
 		t.Fatal("RunLive did not invoke agent")
-	}
-	rawLivePM := liveCtx.Value(key)
-	if rawLivePM == nil {
-		t.Fatal("liveCtx.Value(discoveredKey) = nil, want *PluginManager")
-	}
-	if gotType := reflect.TypeOf(rawLivePM); gotType.Kind() != reflect.Pointer || gotType.Elem() != structType {
-		t.Fatalf("liveCtx.Value(discoveredKey) type = %v, want *%v", gotType, structType)
 	}
 	if !contextHasAfterAgentPlugin(liveCtx, p) {
 		t.Fatal("contextHasAfterAgentPlugin(liveCtx, p) = false, want true")
@@ -33235,21 +33344,13 @@ func installTestTracerProvider(t *testing.T, tp *sdktrace.TracerProvider) {
 	})
 }
 
-func resetPluginManagerKeyCache() {
-	pluginManagerKeyMu.Lock()
-	defer pluginManagerKeyMu.Unlock()
-	pluginManagerCtxKey = nil
-	pluginManagerStructType = nil
-	pluginManagerPluginsField = -1
-}
-
-func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
+func TestContextHasAfterAgentPlugin_ZeroSideEffects(t *testing.T) {
 	spanExp := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExp))
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+		sdktrace.WithSyncer(spanExp),
+	)
 	installTestTracerProvider(t, tp)
-
-	resetPluginManagerKeyCache()
-	t.Cleanup(resetPluginManagerKeyCache)
 
 	realPlugin, tm, requestsChan, _ := newTestPluginWithConfigAndTraces(t, func(cfg *Config) {
 		cfg.DisableCreateViews = true
@@ -33282,10 +33383,6 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 		}
 	}
 
-	// Constructing BigQueryAgentAnalyticsPlugin must NOT eagerly trigger discovery.
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v right after plugin construction, want nil (lazy)", pluginManagerCtxKey)
-	}
 	assertZeroSideEffects("after plugin construction")
 
 	noopSelf := newNoopAnalyticsPluginForTest(t, pluginName)
@@ -33296,20 +33393,24 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 	}
 	spanExp.Reset()
 
-	// Direct uncached probe must not emit OTel spans, BQ rows, traceManager invocations, or drops.
-	key, structType, pluginsField := probePluginManagerCtxKey(cbCtx)
-	if key == nil || structType == nil || pluginsField < 0 {
-		t.Fatalf("probePluginManagerCtxKey() = (%v, %v, %d), want valid result", key, structType, pluginsField)
+	// Direct plugin.FromContext-based checks must emit zero OTel spans, BQ rows,
+	// traceManager invocations, or drops.
+	if !slices.Contains(baseplugin.FromContext(cbCtx), noopSelf) {
+		t.Fatal("plugin.FromContext(cbCtx) did not contain noopSelf")
 	}
-	assertZeroSideEffects("after probePluginManagerCtxKey")
-
-	// A context without a manager must not prevent discovery on a later callback.
-	if got := discoverPluginManagerCtxKey(context.Background()); got != nil {
-		t.Fatal("discovered a plugin manager on an empty context")
+	if !contextHasAfterAgentPlugin(cbCtx, noopSelf) {
+		t.Fatal("contextHasAfterAgentPlugin(cbCtx, noopSelf) = false, want true")
 	}
-	assertZeroSideEffects("after empty context discovery")
+	assertZeroSideEffects("after contextHasAfterAgentPlugin")
 
-	// Agent-level AfterAgentCallbacks short-circuits hasAfterAgentCallbacks without triggering discovery.
+	if !contextHasAfterAgentPlugin(context.Background(), noopSelf) {
+		t.Fatal("contextHasAfterAgentPlugin(Background, noopSelf) = false, want conservative true")
+	}
+	if contextHasAfterAgentPlugin(context.Background(), nil) {
+		t.Fatal("contextHasAfterAgentPlugin(Background, nil) = true, want false")
+	}
+	assertZeroSideEffects("after empty context check")
+
 	agentWithOwnCB, err := agent.New(agent.Config{
 		Name: "own-cb-agent",
 		AfterAgentCallbacks: []agent.AfterAgentCallback{
@@ -33322,54 +33423,32 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 	if ch := runningAgentChildren(contextRunning(agentWithOwnCB), "own-cb-agent", realPlugin); !ch.hasAfterAgentCallbacks {
 		t.Fatal("runningAgentChildren(agentWithOwnCB).hasAfterAgentCallbacks = false, want true")
 	}
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v after agentWithOwnCB short-circuit, want nil", pluginManagerCtxKey)
-	}
 	assertZeroSideEffects("after agentWithOwnCB check")
 
-	// Concurrent first callbacks discover the same key without starting a runner.
+	// Concurrent checks through plugin.FromContext must stay race-free with zero side effects.
 	var wg sync.WaitGroup
 	for range 16 {
 		wg.Go(func() {
-			if got := discoverPluginManagerCtxKey(cbCtx); got != key {
-				t.Error("concurrent discovery returned a different plugin manager key")
+			if !slices.Contains(baseplugin.FromContext(cbCtx), noopSelf) {
+				t.Error("concurrent plugin.FromContext(cbCtx) did not contain noopSelf")
+			}
+			if !contextHasAfterAgentPlugin(cbCtx, noopSelf) {
+				t.Error("concurrent contextHasAfterAgentPlugin returned false, want true")
 			}
 		})
 	}
 	wg.Wait()
-	assertZeroSideEffects("after concurrent discovery")
-	resetPluginManagerKeyCache()
+	assertZeroSideEffects("after concurrent contextHasAfterAgentPlugin")
 
-	// First hasAfterAgentCallbacks check that inspects plugins triggers lazy discovery with zero side effects.
 	ch := runningAgentChildren(cbCtx, "capture", noopSelf)
 	if !ch.hasAfterAgentCallbacks {
-		t.Fatal("first plugin-inspecting runningAgentChildren.hasAfterAgentCallbacks = false, want true")
+		t.Fatal("plugin-inspecting runningAgentChildren.hasAfterAgentCallbacks = false, want true")
 	}
-	if pluginManagerCtxKey == nil || pluginManagerStructType == nil || pluginManagerPluginsField < 0 {
-		t.Fatal("first plugin-inspecting hasAfterAgentCallbacks did not lazily populate pluginManagerCtxKey")
-	}
-	assertZeroSideEffects("after first plugin-inspecting hasAfterAgentCallbacks check")
+	assertZeroSideEffects("after plugin-inspecting runningAgentChildren check")
 
-	// Also verify the cached discoverPluginManagerCtxKey + fresh realPlugin's first BeforeAgentCallback:
-	// reset probe state so BeforeAgentCallback runs lazy discovery, and confirm zero OTel spans from the probe
-	// and zero probe rows/drops.
-	resetPluginManagerKeyCache()
+	// Control check: drive realPlugin through a real runner.Run invocation and
+	// verify OTel spans, completed trace state, and zero drops.
 	spanExp.Reset()
-	if gotKey := discoverPluginManagerCtxKey(cbCtx); gotKey != key {
-		t.Fatalf("discoverPluginManagerCtxKey() = %v, want %v", gotKey, key)
-	}
-	assertZeroSideEffects("after discoverPluginManagerCtxKey")
-
-	// Control check: drive realPlugin through a real runner.Run invocation after
-	// resetting probe state so BeforeAgentCallback -> pushAgentSpan ->
-	// runningAgentChildren -> contextHasAfterAgentPlugin actually triggers lazy
-	// discovery, and verify zero probe OTel spans, zero leaked spans, and zero
-	// probe rows/drops.
-	resetPluginManagerKeyCache()
-	spanExp.Reset()
-	if pluginManagerCtxKey != nil {
-		t.Fatalf("pluginManagerCtxKey = %v after resetPluginManagerKeyCache, want nil", pluginManagerCtxKey)
-	}
 	var realInvID string
 	leaf, err := agent.New(agent.Config{
 		Name: "leaf",
@@ -33390,9 +33469,6 @@ func TestDiscoverPluginManagerCtxKey_LazyAndZeroSideEffects(t *testing.T) {
 		if runErr != nil {
 			t.Fatalf("runner.Run error: %v", runErr)
 		}
-	}
-	if pluginManagerCtxKey == nil || discoverPluginManagerCtxKey(cbCtx) != key {
-		t.Fatalf("live runner.Run did not populate pluginManagerCtxKey: got %v, want %v", pluginManagerCtxKey, key)
 	}
 	spans := spanExp.GetSpans()
 	if len(spans) == 0 {
@@ -34494,9 +34570,6 @@ func TestContextLookups_WrapperIsolationAndSafety(t *testing.T) {
 			t.Fatal("cbCtx = nil")
 		}
 
-		resetPluginManagerKeyCache()
-		t.Cleanup(resetPluginManagerKeyCache)
-
 		swappable := &mutexSwappableContext{parent: outerUUIDCtx}
 		embedded := &lockedEmbeddedContext{Context: cbCtx}
 		type testKey struct{}
@@ -34538,9 +34611,12 @@ func TestContextLookups_WrapperIsolationAndSafety(t *testing.T) {
 			_ = contextHasAfterAgentPlugin(swappable, p)
 			_ = contextHasAfterAgentPlugin(embedded, p)
 			_ = contextHasAfterAgentPlugin(wrappedEmbedded, p)
-			// Discovery must not dereference application-owned context values.
-			if key, _, _ := probePluginManagerCtxKey(wrappedValue); key == nil {
-				t.Fatal("probePluginManagerCtxKey(wrappedValue) = nil, want PluginManager key")
+			// Plugin lookup must not dereference application-owned context values.
+			if !slices.Contains(baseplugin.FromContext(wrappedValue), p) {
+				t.Fatal("plugin.FromContext(wrappedValue) did not contain p")
+			}
+			if !contextHasAfterAgentPlugin(wrappedValue, p) {
+				t.Fatal("contextHasAfterAgentPlugin(wrappedValue, p) = false, want true")
 			}
 			if am, keep := callbackAfterAgentActions(swappable); am != (actionMaps{}) || keep != nil {
 				t.Fatalf("callbackAfterAgentActions(swappable) = (%+v, %v), want zero", am, keep)
@@ -38643,7 +38719,7 @@ func (c noValueContext) Deadline() (time.Time, bool) { return c.parent.Deadline(
 func (c noValueContext) Done() <-chan struct{}       { return c.parent.Done() }
 func (c noValueContext) Err() error                  { return c.parent.Err() }
 func (c noValueContext) Value(key any) any {
-	if pmKey := discoverPluginManagerCtxKey(c.parent); pmKey != nil && key == pmKey {
+	if pmKey := pluginManagerCtxKeyForTest(); pmKey != nil && key == pmKey {
 		return c.parent.Value(key)
 	}
 	return nil

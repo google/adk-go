@@ -88,6 +88,78 @@
 // [Config.MaxContentLen] to Cloud Storage at batch flush time and records
 // BigQuery ObjectRef entries in content_parts.
 //
+// # Compatibility and Data Contract
+//
+// From v1.0.0, this module follows semantic versioning both for its Go API and
+// for the data that it writes to BigQuery (before v1.0.0, a minor release may
+// change either). Within major version 1, every release preserves compatibility
+// (patch releases carry bug and vulnerability fixes only; minor releases may
+// also make the additive changes noted below):
+//
+//   - Keeps the Go API source-compatible. A minor release may add types,
+//     functions, methods, constants, and fields of exported structs (including
+//     [Config]), but no v1 release removes or renames an exported identifier,
+//     changes a signature, makes a comparable exported struct type
+//     non-comparable, or adds a method to an exported interface that callers
+//     implement. Every exported struct type allows empty composite literals and
+//     rejects positional unkeyed composite literals from other packages, so a
+//     new field does not break callers' composite literals.
+//     [BigQueryAgentAnalyticsPlugin] also has the methods of the
+//     google.golang.org/adk/v2 plugin.Plugin that it embeds, which follow that
+//     module.
+//   - Keeps every column of [EventsSchema] and every existing field of its
+//     RECORD columns with its name, type, and mode; a minor release may add
+//     columns, or fields of RECORD columns, as NULLABLE or REPEATED (never
+//     REQUIRED). [SchemaVersion] follows adk-python's table schema version (so
+//     a minor release that adds columns or nested RECORD fields can raise it)
+//     and is written to the adk_schema_version table label when the plugin
+//     creates a table or applies an additive schema upgrade (an existing table
+//     keeps its prior value under [Config.DisableSchemaUpgrade], with a nil
+//     BigQuery client in [NewBigQueryAgentAnalyticsPluginWithClients], or when
+//     its columns and nested fields already match). With
+//     [Config.DisableSchemaUpgrade] or a nil BigQuery client (see
+//     [Config.DisableSchemaUpgrade] for table-upgrade behavior), add any new
+//     columns and nested RECORD fields that the plugin writes (outside
+//     [Config.PayloadColumnDenylist]) before deploying a release that adds
+//     them.
+//   - Keeps the event_type value of each exported Event constant (such as
+//     [EventLLMRequest]) and what a row of that type records; a bug fix may
+//     still change rows that did not record what the documentation specifies
+//     (noted in release notes). A minor release may add event types and add
+//     keys to the JSON payloads (content, attributes, latency_ms,
+//     content_parts.part_attributes, and content_parts.object_ref.details), so
+//     queries should ignore event types and keys that they do not recognize.
+//   - Keeps the names of the views that [Config.ViewDefinitions] and
+//     [Config.EvalViewDefinitions] return, and their output columns; minor
+//     releases may add views or output columns. A fix to a view's SQL can
+//     change the values that its existing columns return (see
+//     [Config.DisableCreateViews] and [Config.CreateEvalViews] for view
+//     creation and replacement behavior).
+//
+// Some columns record what ADK Go reports to the plugin, so upgrading
+// google.golang.org/adk/v2 can change them without a release of this module:
+// trace_id, and the parent_span_id of invocation-span rows, follow the
+// OpenTelemetry spans that the ADK Go runner opens (see the invocation
+// parent_span_id difference below). This module requires
+// google.golang.org/adk/v2 v2.9.0+ (google/adk-go#1898), where an
+// OpenTelemetry-configured runner opens a span before plugin callbacks in both
+// Runner.Run and Runner.RunLive: invoke_workflow <root-agent-name> on top-level
+// runs in the default schema, and invocation on every run in the legacy
+// telemetry schema. With tracing configured (including when upgrading from
+// pre-v2.9.0 ADK Go), SQL queries that filter on parent_span_id IS NULL must
+// account for those runner-opened spans (and any enclosing caller span).
+//
+// One exception to the event bullet above: [EventAgentError] and
+// [EventInvocationError] rows are inferred until this plugin uses plugin-level
+// agent and run error callbacks, so a release that adopts them can change when
+// those rows are written, what they record, and which runs or failing agent
+// activations receive [EventInvocationCompleted] or [EventAgentCompleted]
+// instead. Release notes describe such changes.
+//
+// A minor release may raise the minimum Go version or dependency versions
+// (including google.golang.org/adk/v2) that this module requires; a patch
+// release raises them only when a bug or vulnerability fix requires it.
+//
 // # Behavioral Differences from adk-python
 //
 // Rows written by this package share the same table schema ([SchemaVersion] "2")
@@ -107,12 +179,16 @@
 //     bigquery_agent_analytics_plugin_test.go and
 //     TestTraceManager_StreamingTTFTAndSingleMarshaledLatency in
 //     trace_manager_test.go).
-//   - Inferred [EventAgentError] and [EventInvocationError] rows: Because ADK
-//     Go does not yet expose plugin-level agent or run error callbacks, the
-//     plugin infers AGENT_ERROR and INVOCATION_ERROR from open agent spans and
-//     unrecovered callback or context errors. End-of-run AGENT_ERROR rows carry
-//     the run-end timestamp rather than the instant of failure (activations
-//     purged mid-run carry their last callback timestamp), content.error_traceback
+//   - Inferred [EventAgentError] and [EventInvocationError] rows: adk-python
+//     writes these rows from its on_agent_error_callback and
+//     on_run_error_callback plugin hooks. ADK Go v2.8.0 added
+//     plugin.Config.OnAgentErrorCallback but has no plugin-level run error
+//     callback yet, and this plugin does not register OnAgentErrorCallback, so
+//     until both are integrated it infers AGENT_ERROR and INVOCATION_ERROR
+//     alike, on every ADK Go version, from open agent spans and unrecovered
+//     callback or context errors. End-of-run AGENT_ERROR rows carry the
+//     run-end timestamp rather than the instant of failure (activations purged
+//     mid-run carry their last callback timestamp), content.error_traceback
 //     holds the error's Error() text rather than a generated stack traceback,
 //     and an unclosed agent span with no recorded error records a synthetic
 //     `agent "<name>" execution failed before completion` message. (Pinned by
@@ -195,21 +271,39 @@
 //     gcs_offloader_test.go and
 //     TestDocParity_OffloadedSingleTextLLMResponseWritesEmptyResponseString in
 //     doc_test.go).
-//   - Invocation parent_span_id under an ambient OpenTelemetry span: When a run
-//     starts inside an active OpenTelemetry span, Go adopts that trace_id and
-//     makes the invocation span a child of the caller's span (setting
-//     parent_span_id on invocation-span rows to the caller's span ID) so
-//     multiple invocations sharing a server or request span remain separate span
-//     trees. Because the caller's span has no row in the BigQuery table, root-row
-//     queries in Go cannot rely solely on parent_span_id IS NULL when ambient
-//     tracing is active. When no ambient span is active at run start, rows
-//     written before ADK opens its first agent span ([EventUserMessageReceived]
-//     and [EventInvocationStarting]) keep the plugin's initial trace_id while
-//     subsequent rows adopt ADK's trace_id. (Pinned by
-//     TestTraceManager_AmbientOTelTraceIDInherited and
+//   - Invocation parent_span_id under an enclosing OpenTelemetry span: When a
+//     run's callbacks start inside an active OpenTelemetry span, Go adopts that
+//     span's trace_id and makes the invocation span a child of it (setting
+//     parent_span_id on invocation-span rows to that span's ID) so multiple
+//     invocations sharing a server or request span remain separate span trees,
+//     whereas adk-python reuses the ambient span's ID as the invocation span
+//     ID. When an OpenTelemetry TracerProvider is configured, ADK Go's runner
+//     (v2.9.0+, required by this module; see #1898) opens such a span itself
+//     before any plugin callback in both Runner.Run and Runner.RunLive:
+//     invoke_workflow on top-level runs in the default schema, and invocation
+//     on every run in the legacy telemetry schema. (Earlier module releases
+//     built against ADK Go v2.8.0 opened it only in a top-level Runner.Run
+//     under the default schema with a root agent not created by
+//     workflowagent.New.) Every row of such a run shares the runner span's
+//     trace_id (unless a callback's context carries a different valid ambient
+//     OpenTelemetry trace_id, which overrides trace_id for that row), and
+//     invocation-span rows name the runner span, not the caller's span (its
+//     parent), as parent_span_id; without a runner span (for example, a run
+//     started inside an enclosing invoke_workflow span under the default
+//     schema), they name the caller's span. Because neither span has a row in
+//     the BigQuery table, root-row queries in Go cannot rely solely on
+//     parent_span_id IS NULL when tracing is active. When an invocation starts
+//     with no active span in its callback context (for example, when callbacks
+//     are driven outside ADK's runner or when the runner uses a no-op
+//     TracerProvider and a later callback runs in a span), rows written before
+//     a callback runs in an OpenTelemetry span keep the plugin's initial
+//     trace_id while subsequent spanless rows adopt the trace_id of the first
+//     spanned callback.
+//     (Pinned by TestTraceManager_AmbientOTelTraceIDInherited and
 //     TestTraceManager_AdoptFirstAgentOTelSpanWhenCallerHasNoSpan in
-//     trace_manager_test.go, and TestAttributes_OptionalSections in
-//     bigquery_agent_analytics_plugin_test.go).
+//     trace_manager_test.go, TestAttributes_OptionalSections in
+//     bigquery_agent_analytics_plugin_test.go, and
+//     TestDocParity_RunnerOTelInvocationSpanLinkage in doc_test.go).
 //   - Invocation-scoped "temp:" keys in [EventStateDelta]: Go strips keys with
 //     the "temp:" scratch prefix (after trimming leading whitespace) from
 //     state_delta and emits no STATE_DELTA row when a delta contains only

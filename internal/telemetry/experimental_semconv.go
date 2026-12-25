@@ -24,6 +24,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -168,11 +169,9 @@ func (d *operationDetails) emit(ctx context.Context, params GenerateContentParam
 		semconv.GenAIRequestModel(params.ModelName),
 		gcpVertexAgentInvocationID.String(params.InvocationID),
 	}
-	if provider, ok := providerName(params.ModelName, params.Backend); ok {
-		attrs = append(attrs, provider)
-	}
+	attrs = append(attrs, genAIProviderName.String(params.Provider))
 	if result.Error != nil {
-		attrs = append(attrs, errorType(result.Error))
+		attrs = append(attrs, errortype.Attribute(result.Error))
 	}
 	attrs = append(attrs, generateContentResultAttributes(result)...)
 	if getGenAICaptureMessageContent() {

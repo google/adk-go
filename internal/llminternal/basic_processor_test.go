@@ -15,16 +15,20 @@
 package llminternal
 
 import (
+	"iter"
 	"net/http"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/gorilla/websocket"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
 )
 
@@ -583,4 +587,226 @@ func TestBasicProcessor_RunConfigLabels_NotWritten(t *testing.T) {
 	if diff := cmp.Diff(map[string]string{"env": "prod"}, agentLabels); diff != "" {
 		t.Errorf("agent labels changed (-want +got):\n%s", diff)
 	}
+}
+
+// TestBasicRequestProcessor_OutputSchemaLiveAndNonLive pins that live
+// preprocessing leaves ResponseSchema and ResponseMIMEType unset only for the
+// marked Flow, while non-live runs (including StreamingModeSSE and direct
+// non-live runs that inherit a live runconfig) keep populating them.
+func TestBasicRequestProcessor_OutputSchemaLiveAndNonLive(t *testing.T) {
+	t.Parallel()
+
+	schema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+		Required:   []string{"city"},
+	}
+
+	tests := []struct {
+		name              string
+		markLiveFlow      bool
+		markDifferentFlow bool
+		runCfg            *runconfig.RunConfig
+		agentRunCfg       *agent.RunConfig
+		model             model.LLM
+		tools             []tool.Tool
+		wantSchema        *genai.Schema
+		wantMIMEType      string
+	}{
+		{
+			name:         "live_output_schema_alone",
+			markLiveFlow: true,
+			model:        &mockLLM{name: "gemini-2.5-flash"},
+		},
+		{
+			name:         "live_output_schema_with_native_tools",
+			markLiveFlow: true,
+			model:        &mockLLM{name: "custom", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true}},
+			tools:        []tool.Tool{&mockTool{name: "get_weather"}},
+		},
+		{
+			name:              "other_flow_on_live_ctx_applies_output_schema",
+			markDifferentFlow: true,
+			model:             &mockLLM{name: "gemini-2.5-flash"},
+			wantSchema:        schema,
+			wantMIMEType:      "application/json",
+		},
+		{
+			name: "live_runconfig_without_live_preprocess_applies_output_schema",
+			runCfg: &runconfig.RunConfig{
+				StreamingMode: runconfig.StreamingModeBidi,
+				Live:          &agent.LiveRunConfig{},
+			},
+			model:        &mockLLM{name: "gemini-2.5-flash"},
+			wantSchema:   schema,
+			wantMIMEType: "application/json",
+		},
+		{
+			name:         "non_live_sse_output_schema_alone",
+			runCfg:       &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeSSE},
+			agentRunCfg:  &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			model:        &mockLLM{name: "gemini-2.5-flash"},
+			wantSchema:   schema,
+			wantMIMEType: "application/json",
+		},
+		{
+			name:         "non_live_sse_output_schema_with_native_tools",
+			runCfg:       &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeSSE},
+			agentRunCfg:  &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			model:        &mockLLM{name: "custom", caps: model.Capabilities{AcceptsOutputSchemaAndTools: true}},
+			tools:        []tool.Tool{&mockTool{name: "get_weather"}},
+			wantSchema:   schema,
+			wantMIMEType: "application/json",
+		},
+		{
+			name:         "non_live_none_output_schema_alone",
+			runCfg:       &runconfig.RunConfig{StreamingMode: runconfig.StreamingModeNone},
+			agentRunCfg:  &agent.RunConfig{StreamingMode: agent.StreamingModeNone},
+			model:        &mockLLM{name: "gemini-2.5-flash"},
+			wantSchema:   schema,
+			wantMIMEType: "application/json",
+		},
+		{
+			name:         "non_live_no_runconfig_output_schema_alone",
+			model:        &mockLLM{name: "gemini-2.5-flash"},
+			wantSchema:   schema,
+			wantMIMEType: "application/json",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a, err := agent.New(agent.Config{Name: "schema_agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			baseCtx := t.Context()
+			if tc.runCfg != nil {
+				baseCtx = runconfig.ToContext(baseCtx, tc.runCfg)
+			}
+			ctx := icontext.NewInvocationContext(baseCtx, icontext.InvocationContextParams{
+				Agent: &mockLLMAgent{
+					Agent: a,
+					s: &State{
+						Mode:         ModeChat,
+						Model:        tc.model,
+						Tools:        tc.tools,
+						OutputSchema: schema,
+					},
+				},
+				RunConfig: tc.agentRunCfg,
+			})
+			f := &Flow{}
+			if tc.markLiveFlow {
+				ctx = withLivePreprocess(ctx, f)
+			} else if tc.markDifferentFlow {
+				ctx = withLivePreprocess(ctx, &Flow{})
+			}
+			req := &model.LLMRequest{}
+			for ev, err := range basicRequestProcessor(ctx, req, f) {
+				if ev != nil || err != nil {
+					t.Fatalf("basicRequestProcessor yielded (%v, %v)", ev, err)
+				}
+			}
+			if req.Config == nil {
+				t.Fatal("req.Config is nil; want non-nil")
+			}
+			if diff := cmp.Diff(tc.wantSchema, req.Config.ResponseSchema); diff != "" {
+				t.Errorf("ResponseSchema mismatch (-want +got):\n%s", diff)
+			}
+			if got := req.Config.ResponseMIMEType; got != tc.wantMIMEType {
+				t.Errorf("ResponseMIMEType = %q, want %q", got, tc.wantMIMEType)
+			}
+		})
+	}
+}
+
+// TestFlowRunLive_SkipsOutputSchemaInPreprocess verifies end-to-end that
+// Flow.RunLive marks its preprocess call so basicRequestProcessor leaves
+// ResponseSchema and ResponseMIMEType unset on the assembled live request.
+func TestFlowRunLive_SkipsOutputSchemaInPreprocess(t *testing.T) {
+	baseline, _ := runLiveStacks()
+
+	schema := &genai.Schema{
+		Type:       genai.TypeObject,
+		Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+		Required:   []string{"city"},
+	}
+
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		blockUntilClientCloses(conn)
+	})
+	llm := &fakeLiveModel{client: client}
+
+	baseAgent, err := agent.New(agent.Config{Name: "live_schema_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := icontext.NewInvocationContext(
+		runconfig.ToContext(t.Context(), &runconfig.RunConfig{
+			StreamingMode: runconfig.StreamingModeBidi,
+			Live:          &agent.LiveRunConfig{},
+		}),
+		icontext.InvocationContextParams{
+			Agent: &mockLLMAgent{
+				Agent: baseAgent,
+				s: &State{
+					Mode:         ModeChat,
+					Model:        llm,
+					OutputSchema: schema,
+				},
+			},
+		},
+	)
+
+	capturedCh := make(chan *genai.GenerateContentConfig, 1)
+	captureProcessor := func(_ agent.InvocationContext, req *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			capturedCh <- clone(req.Config)
+		}
+	}
+
+	f := &Flow{
+		Model: llm,
+		RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+			basicRequestProcessor,
+			captureProcessor,
+		},
+	}
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("Flow.RunLive: %v", err)
+	}
+
+	var cfg *genai.GenerateContentConfig
+	select {
+	case cfg = <-capturedCh:
+	case <-time.After(10 * time.Second):
+		_ = sess.Close()
+		t.Fatal("preprocess did not run within 10s")
+	}
+
+	if err := sess.Close(); err != nil {
+		t.Errorf("sess.Close: %v", err)
+	}
+	for _, iterErr := range seq {
+		if iterErr != nil {
+			t.Errorf("RunLive iterator error after Close: %v", iterErr)
+		}
+	}
+
+	if cfg == nil {
+		t.Fatal("captured req.Config is nil; want non-nil")
+	}
+	if cfg.ResponseSchema != nil {
+		t.Errorf("live req.Config.ResponseSchema = %+v, want nil", cfg.ResponseSchema)
+	}
+	if cfg.ResponseMIMEType != "" {
+		t.Errorf("live req.Config.ResponseMIMEType = %q, want empty", cfg.ResponseMIMEType)
+	}
+
+	assertNoRunLiveLeak(t, baseline)
 }

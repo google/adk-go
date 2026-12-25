@@ -17,6 +17,7 @@ package session_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/platform"
@@ -861,9 +863,11 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 	}{
 		{name: "after only", want: []string{"e40", "e30", "e50", "e60", "e70"}},
 		{name: "with num recent events", numRecentEvents: 6, want: []string{"e40", "e30", "e50", "e60", "e70"}},
-		// The trim runs before the filter, in append order, so e40 falls out of
-		// a five-event window even though it is at or after After.
-		{name: "num recent events trims first", numRecentEvents: 5, want: []string{"e30", "e50", "e60", "e70"}},
+		// The filter runs before the trim, so e40 is kept even though the last
+		// five appended events do not include it.
+		{name: "num recent events applies after the filter", numRecentEvents: 5, want: []string{"e40", "e30", "e50", "e60", "e70"}},
+		// The trim keeps the last N matching events in append order.
+		{name: "num recent events keeps the last matching events", numRecentEvents: 4, want: []string{"e30", "e50", "e60", "e70"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -885,5 +889,158 @@ func TestInMemoryService_Get_AfterWithOutOfOrderTimestamps(t *testing.T) {
 				t.Errorf("Get() event IDs = %v, want %v", ids, tt.want)
 			}
 		})
+	}
+}
+
+func TestInMemoryService_Create_StripsTempAndScopedState(t *testing.T) {
+	ctx := t.Context()
+	s := session.InMemoryService()
+
+	inputState := map[string]any{
+		"temp:scratch": "secret",
+		"app:theme":    "dark",
+		"user:locale":  "en",
+		"topic":        "go",
+	}
+
+	created, err := s.Create(ctx, &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+		State:     inputState,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	// Mutating the caller's map after Create must not affect stored state.
+	inputState["topic"] = "mutated"
+	inputState["injected"] = "bad"
+
+	wantState := map[string]any{
+		"app:theme":   "dark",
+		"user:locale": "en",
+		"topic":       "go",
+	}
+	checkState := func(t *testing.T, label string, st session.ReadonlyState) {
+		t.Helper()
+		gotState := maps.Collect(st.All())
+		if diff := cmp.Diff(wantState, gotState); diff != "" {
+			t.Errorf("%s: State() mismatch (-want +got):\n%s", label, diff)
+		}
+	}
+
+	checkState(t, "Create", created.Session.State())
+
+	got, err := s.Get(ctx, &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	checkState(t, "Get", got.Session.State())
+
+	listed, err := s.List(ctx, &session.ListRequest{
+		AppName: "app",
+		UserID:  "user",
+	})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	if len(listed.Sessions) != 1 {
+		t.Fatalf("List() returned %d sessions, want 1", len(listed.Sessions))
+	}
+	checkState(t, "List", listed.Sessions[0].State())
+}
+
+func Test_inMemoryService_AppendEventZeroTimestamp(t *testing.T) {
+	t0 := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	s := session.InMemoryService()
+
+	if _, err := s.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t0 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	}); err != nil {
+		t.Fatalf("Create(s1) error = %v", err)
+	}
+	c2, err := s.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t1 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+	})
+	if err != nil {
+		t.Fatalf("Create(s2) error = %v", err)
+	}
+
+	ev := &session.Event{
+		ID:           "e1",
+		Author:       "user",
+		InvocationID: "inv1",
+	}
+	appendCtx := platform.WithTimeProvider(t.Context(), func() time.Time { return t2 })
+	if err := s.AppendEvent(appendCtx, c2.Session, ev); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	if got := c2.Session.LastUpdateTime(); !got.Equal(t2) {
+		t.Errorf("LastUpdateTime() = %v, want %v", got, t2)
+	}
+
+	listed, err := s.List(t.Context(), &session.ListRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	var gotIDs []string
+	for _, sess := range listed.Sessions {
+		gotIDs = append(gotIDs, sess.ID())
+	}
+	if want := []string{"s1", "s2"}; !slices.Equal(gotIDs, want) {
+		t.Errorf("List() order = %v, want %v", gotIDs, want)
+	}
+
+	got, err := s.Get(t.Context(), &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+		After:     t1.Add(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Session.Events().Len() != 1 {
+		t.Errorf("Get(After) returned %d events, want 1", got.Session.Events().Len())
+	}
+}
+
+// TestInMemoryService_AppendEvent_KeepsLiveSessionID checks that the
+// in-memory service keeps an event's live session id. It fails if
+// AppendEvent copies the response field by field and leaves LiveSessionID
+// out.
+func TestInMemoryService_AppendEvent_KeepsLiveSessionID(t *testing.T) {
+	ctx := t.Context()
+	service := session.InMemoryService()
+	createResp, err := service.Create(ctx, &session.CreateRequest{AppName: "app-live", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	event := &session.Event{ID: "e1", InvocationID: "inv1", Author: "model"}
+	event.LiveSessionID = "live-mem-1"
+
+	if err := service.AppendEvent(ctx, createResp.Session, event); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	got, err := service.Get(ctx, &session.GetRequest{AppName: "app-live", UserID: "user", SessionID: createResp.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got := got.Session.Events().At(0).LiveSessionID; got != "live-mem-1" {
+		t.Errorf("stored LiveSessionID = %q, want \"live-mem-1\"", got)
 	}
 }

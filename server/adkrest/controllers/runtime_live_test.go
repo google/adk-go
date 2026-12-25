@@ -15,8 +15,11 @@
 package controllers
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"log"
@@ -27,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -38,6 +42,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/server/adkrest/internal/fakes"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
+	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -120,6 +125,7 @@ func startRunLiveServer(
 	t *testing.T,
 	cfg RuntimeAPIControllerConfig,
 	runLiveFn func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error),
+	wrap ...func(http.ResponseWriter) http.ResponseWriter,
 ) (wsURL string, exits <-chan struct{}) {
 	t.Helper()
 
@@ -147,6 +153,9 @@ func startRunLiveServer(
 	handler := NewErrorHandler(controller.RunLiveHandler)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		defer func() { handlerExits <- struct{}{} }()
+		for _, f := range wrap {
+			rw = f(rw)
+		}
 		handler(rw, req)
 	}))
 	t.Cleanup(server.Close)
@@ -288,6 +297,163 @@ func TestRunLiveHandler_ForwardsTextMessages(t *testing.T) {
 	}
 
 	closeLiveClient(t, conn, liveSession)
+}
+
+func TestRunLiveHandler_FileURIPolicy(t *testing.T) {
+	admitting, err := fileuri.AllowPrefixes("gs://shared-bucket/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		policy *fileuri.Policy
+		admit  bool
+	}{
+		{"default denies", nil, false},
+		{"configured prefix admits", admitting, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ADK_ALLOW_ALL_FILE_URIS", "")
+			liveSession := newRecordingLiveSession()
+			wsURL, _ := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: tc.policy},
+				func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+					return liveSession, func(yield func(*session.Event, error) bool) {
+						<-liveSession.closed
+					}, nil
+				})
+			conn := dialLive(t, wsURL)
+
+			if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+				Role:  genai.RoleUser,
+				Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://shared-bucket/a.pdf", MIMEType: "application/pdf"}}},
+			}}); err != nil {
+				t.Fatalf("WriteJSON(file message) failed: %v", err)
+			}
+
+			got := waitForLiveRequest(t, liveSession)
+			if got.Content == nil || len(got.Content.Parts) != 1 {
+				t.Fatalf("Content = %#v, want one part", got.Content)
+			}
+			if admitted := got.Content.Parts[0].FileData != nil; admitted != tc.admit {
+				t.Errorf("forwarded part = %#v, want file data admitted %v", got.Content.Parts[0], tc.admit)
+			}
+			closeLiveClient(t, conn, liveSession)
+		})
+	}
+}
+
+// TestRunLiveHandler_FileURIPredicatePanics checks that a panicking policy
+// predicate ends only its own live connection. The check runs on the reader
+// goroutine, which net/http does not recover, so without the handler's own
+// recover the panic would end the test binary.
+func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		panic("predicate bug")
+	})
+	sessions := make(chan *recordingLiveSession, 2)
+	wsURL, exits := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: policy, MaxLiveSessions: 1},
+		func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			liveSession := newRecordingLiveSession()
+			sessions <- liveSession
+			return liveSession, func(yield func(*session.Event, error) bool) {
+				<-liveSession.closed
+			}, nil
+		})
+	conn := dialLive(t, wsURL)
+
+	if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+		Role:  genai.RoleUser,
+		Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://bucket/a.pdf", MIMEType: "application/pdf"}}},
+	}}); err != nil {
+		t.Fatalf("WriteJSON(file message) failed: %v", err)
+	}
+	// Audio still streaming in behind the message, which the server drains
+	// after its close frame.
+	for range 64 {
+		if err := conn.WriteMessage(websocket.BinaryMessage, make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+
+	liveSession := <-sessions
+	select {
+	case <-liveSession.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the live session was not closed after the predicate panicked")
+	}
+	// The fixed reason, never the panic value, which may hold the URI.
+	// Reading it also sends the close reply that ends the server's drain.
+	if got := readCloseError(t, conn); got.Code != websocket.CloseInternalServerErr || got.Text != "internal error" {
+		t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
+	}
+	waitForHandlerExit(t, exits)
+	select {
+	case req := <-liveSession.requests:
+		t.Errorf("a message reached the live session after the predicate panicked: %#v", req)
+	default:
+	}
+	// MaxLiveSessions is 1, so this dial succeeds only if the slot was released.
+	dialLive(t, wsURL)
+}
+
+// TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent sends the panicking
+// message more than a keepalive after the agent's last event, when the write
+// deadline the event loop set has passed. The close frame must still go out.
+func TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent(t *testing.T) {
+	const keepalive = 200 * time.Millisecond
+	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
+		panic("predicate bug")
+	})
+	wsURL, exits := startRunLiveServer(t, RuntimeAPIControllerConfig{FileURIPolicy: policy, LiveKeepaliveTimeout: keepalive},
+		func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			liveSession := newRecordingLiveSession()
+			return liveSession, func(yield func(*session.Event, error) bool) {
+				if !yield(session.NewEvent(t.Context(), "inv"), nil) {
+					return
+				}
+				<-liveSession.closed
+			}, nil
+		})
+	conn := dialLive(t, wsURL)
+
+	// Read on a goroutine for the whole test, so the client answers the
+	// server's pings while it waits and the keepalive does not drop it.
+	frames := make(chan error, 8)
+	go func() {
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				frames <- err
+				return
+			}
+			frames <- nil
+		}
+	}()
+	select {
+	case err := <-frames:
+		if err != nil {
+			t.Fatalf("reading the agent's event: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the agent's event did not arrive")
+	}
+	time.Sleep(3 * keepalive)
+
+	if err := conn.WriteJSON(models.LiveRequest{Content: &genai.Content{
+		Role:  genai.RoleUser,
+		Parts: []*genai.Part{{FileData: &genai.FileData{FileURI: "gs://bucket/a.pdf", MIMEType: "application/pdf"}}},
+	}}); err != nil {
+		t.Fatalf("WriteJSON(file message) failed: %v", err)
+	}
+	select {
+	case err := <-frames:
+		var closeErr *websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseInternalServerErr {
+			t.Errorf("read after the panic = %v, want close %d", err, websocket.CloseInternalServerErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no close after the predicate panicked")
+	}
+	waitForHandlerExit(t, exits)
 }
 
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {
@@ -714,6 +880,51 @@ func TestTruncateCloseReason(t *testing.T) {
 	}
 }
 
+func TestTruncateCloseReasonReplacesInvalidUTF8(t *testing.T) {
+	tests := []struct {
+		name   string
+		reason string
+		want   string
+	}{
+		{name: "short reason", reason: "agent \xff not found", want: "agent \uFFFD not found"},
+		{
+			name:   "long reason with an early invalid byte",
+			reason: "agent \xff not found: " + strings.Repeat("a", maxCloseReason),
+			want:   ("agent \uFFFD not found: " + strings.Repeat("a", maxCloseReason))[:maxCloseReason],
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := truncateCloseReason(tc.reason)
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateCloseReason(%q) = %q, not valid UTF-8, which a close reason must be", tc.reason, got)
+			}
+			if got != tc.want {
+				t.Errorf("truncateCloseReason(%q) = %q, want %q", tc.reason, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunLiveHandler_UnknownAppWithInvalidUTF8NameSendsCloseFrame(t *testing.T) {
+	wsURL, _ := startRunLiveServer(t, RuntimeAPIControllerConfig{}, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+		t.Error("RunLive was called for an unknown app")
+		return nil, nil, errors.New("unexpected RunLive call")
+	})
+	// %FF decodes to a byte that is not valid UTF-8, and the close reason
+	// quotes the app name.
+	wsURL = strings.Replace(wsURL, "appName="+testLiveAppName, "appName=%FF", 1)
+	conn := dialLive(t, wsURL)
+
+	closeErr := readCloseError(t, conn)
+	if closeErr.Code != websocket.CloseInternalServerErr {
+		t.Errorf("close code = %d, want %d", closeErr.Code, websocket.CloseInternalServerErr)
+	}
+	if !strings.HasPrefix(closeErr.Text, "agent \uFFFD not found") {
+		t.Errorf("close reason = %q, want it to start with %q", closeErr.Text, "agent \uFFFD not found")
+	}
+}
+
 func TestRunLiveHandlerEnforcesMessageSizeLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -1110,8 +1321,15 @@ func TestRunLiveHandler_DropsPeerThatStopsReading(t *testing.T) {
 	}
 	// With a cap of one, this handshake succeeds only if the stalled peer's
 	// slot was released.
-	dialLive(t, wsURL)
-	if elapsed := time.Since(start); elapsed >= maxExit {
+	secondConn := dialLive(t, wsURL)
+	elapsed := time.Since(start)
+
+	// Close the second client connection and wait for
+	// its server-side handler to finish before asserting or exiting.
+	_ = secondConn.Close()
+	waitForHandlerExit(t, exits)
+
+	if elapsed >= maxExit {
 		t.Fatalf("second session admitted after %v, want before %v", elapsed, maxExit)
 	}
 }
@@ -1879,5 +2097,97 @@ func TestAcquireLiveSlot_UncappedAlwaysGrants(t *testing.T) {
 		if _, ok := c.acquireLiveSlot(); !ok {
 			t.Fatalf("acquireLiveSlot() #%d refused with the cap disabled", i+1)
 		}
+	}
+}
+
+// liveWriteErrorResponseWriter injects a transport write error after the real
+// WebSocket upgrade. It leaves the handshake and reader on the real socket.
+type liveWriteErrorResponseWriter struct {
+	http.ResponseWriter
+	err    error
+	writes chan<- struct{}
+}
+
+func (w liveWriteErrorResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &liveWriteErrorConn{Conn: conn, err: w.err, writes: w.writes}, rw, nil
+}
+
+type liveWriteErrorConn struct {
+	net.Conn
+	err    error
+	writes chan<- struct{}
+}
+
+func (c *liveWriteErrorConn) Write(p []byte) (int, error) {
+	// This small event fits in a single final text frame. HTTP handshake
+	// bytes and WebSocket control frames continue to the real connection.
+	if len(p) > 0 && p[0] == 0x80|websocket.TextMessage {
+		select {
+		case c.writes <- struct{}{}:
+		default:
+		}
+		_ = c.Conn.Close()
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
+}
+
+func TestRunLiveHandler_ClassifiesTransportWriteErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog bool
+	}{
+		{name: "closed socket", err: net.ErrClosed},
+		{name: "wrapped closed socket", err: &net.OpError{Op: "write", Net: "tcp", Err: fmt.Errorf("transport: %w", net.ErrClosed)}},
+		{name: "close already sent", err: websocket.ErrCloseSent},
+		{name: "other transport failure", err: errors.New("test transport failure"), wantLog: true},
+		{name: "write timeout", err: &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, wantLog: true},
+		{name: "connection reset", err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}, wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs synchronizedBuffer
+			originalOutput := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(originalOutput) })
+			liveSession := newRecordingLiveSession()
+			injected := make(chan struct{}, 1)
+			event := makeEvent("invocation-1", testLiveAppName, "tick")
+			continued := make(chan struct{}, 1)
+			wsURL, handlerDone := startRunLiveServer(t, RuntimeAPIControllerConfig{}, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return liveSession, func(yield func(*session.Event, error) bool) {
+					if yield(event, nil) {
+						continued <- struct{}{}
+					}
+				}, nil
+			}, func(w http.ResponseWriter) http.ResponseWriter {
+				return liveWriteErrorResponseWriter{ResponseWriter: w, err: tc.err, writes: injected}
+			})
+			_ = dialLive(t, wsURL)
+			waitForHandlerExit(t, handlerDone)
+			select {
+			case <-injected:
+			default:
+				t.Fatal("transport write was not exercised")
+			}
+			select {
+			case <-continued:
+				t.Fatal("handler continued consuming after transport failure")
+			default:
+			}
+			select {
+			case <-liveSession.closed:
+			default:
+				t.Fatal("live session was not closed")
+			}
+			gotLog := strings.Contains(logs.String(), "WebSocket write error for app "+testLiveAppName)
+			if gotLog != tc.wantLog {
+				t.Errorf("write-error log present = %t, want %t", gotLog, tc.wantLog)
+			}
+		})
 	}
 }

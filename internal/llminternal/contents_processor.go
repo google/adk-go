@@ -100,15 +100,12 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			return
 		}
 		req.Contents = append(req.Contents, contents...)
-		// If the conversation history concludes on a model turn, inject a synthetic user
-		// continuation turn so the model keeps producing output rather than returning an
-		// empty response. (Mirrors maybeAppendUserContent in model/gemini and
-		// adk-python's _maybe_append_user_content.)
-		if len(req.Contents) > 0 {
-			if last := req.Contents[len(req.Contents)-1]; last != nil && last.Role != "user" {
-				req.Contents = append(req.Contents, genai.NewContentFromText("Continue processing previous requests as instructed. Exit or provide a summary if no more outputs are needed.", "user"))
-			}
-		}
+		// A request that ends on a model turn is sent as built. The Gemini
+		// model (and Apigee, which delegates to it) appends a user
+		// continuation turn itself (model/gemini, maybeAppendUserContent), as
+		// adk-python does only inside its own model classes
+		// (models/base_llm.py _maybe_append_user_content), so plugins and other
+		// models see the contents ADK built.
 	}
 }
 
@@ -600,6 +597,23 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		}
 	}
 
+	// One response event can answer calls from several model turns, for example
+	// a client posting the results of two long running tools in one message.
+	// Each call event then takes only its own responses. Parts that answer no
+	// call go with the last call event that still uses that response event as
+	// its final answer, so they are not dropped when a later event supersedes
+	// another call's result.
+	allCallIDs := make(map[string]bool)
+	responseToLastCallEventIndex := make(map[int]int)
+	for i, event := range events {
+		for _, call := range utils.FunctionCalls(event.Content) {
+			allCallIDs[call.ID] = true
+			if index, found := callIDToResponseEventIndex[call.ID]; found {
+				responseToLastCallEventIndex[index] = i
+			}
+		}
+	}
+
 	// Index of the last event when it is a function response, otherwise -1.
 	// Only a response event's index can appear in callIDToResponseEventIndex,
 	// so leaving this at -1 makes the relocation below a no-op for every
@@ -613,7 +627,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	// answered by the last event; it is appended after everything else.
 	var resultEvents, tailEvents []*session.Event
 
-	for _, event := range events {
+	for i, event := range events {
 		// If the event contains responses, skip it. It will be handled
 		// when we process its corresponding call event.
 		if len(utils.FunctionResponses(event.Content)) > 0 {
@@ -650,7 +664,7 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 		case 1:
 			// A single unique response event, so use it directly.
 			for index := range responseEventIndicesSet { // A trick to get the single key
-				pair = append(pair, events[index])
+				pair = append(pair, filterResponseEventForCalls(events[index], calls, allCallIDs, responseToLastCallEventIndex[index] == i))
 			}
 		default:
 			// Multiple response events exist for that function call so we merge them.
@@ -669,8 +683,8 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 
 			// Collect the actual event objects to be merged.
 			eventsToMerge := make([]*session.Event, len(sortedIndices))
-			for i, index := range sortedIndices {
-				eventsToMerge[i] = events[index]
+			for j, index := range sortedIndices {
+				eventsToMerge[j] = filterResponseEventForCalls(events[index], calls, allCallIDs, responseToLastCallEventIndex[index] == i)
 			}
 
 			// Merge the events into a single response.
@@ -689,6 +703,38 @@ func rearrangeEventsForFunctionResponsesInHistory(events []*session.Event) ([]*s
 	}
 
 	return append(resultEvents, tailEvents...), nil
+}
+
+// filterResponseEventForCalls splits a response event shared by several model
+// turns, returning only the parts that belong to the turn with turnCalls.
+// Responses to another turn's calls are left out, and parts that answer no
+// call in allCallIDs are kept only if keepNonCallParts is set. An event that
+// needs no change is returned as is.
+func filterResponseEventForCalls(responseEvent *session.Event, turnCalls []*genai.FunctionCall, allCallIDs map[string]bool, keepNonCallParts bool) *session.Event {
+	keep := func(part *genai.Part) bool {
+		switch {
+		case part == nil || part.FunctionResponse == nil:
+			return keepNonCallParts
+		case !allCallIDs[part.FunctionResponse.ID]:
+			return keepNonCallParts
+		default:
+			return slices.ContainsFunc(turnCalls, func(call *genai.FunctionCall) bool {
+				return call.ID == part.FunctionResponse.ID
+			})
+		}
+	}
+	parts := make([]*genai.Part, 0, len(responseEvent.Content.Parts))
+	for _, part := range responseEvent.Content.Parts {
+		if keep(part) {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == len(responseEvent.Content.Parts) {
+		return responseEvent
+	}
+	filtered := cloneEvent(responseEvent)
+	filtered.Content.Parts = parts
+	return filtered
 }
 
 // mergeFunctionResponseEvents merges a list of function response events into one.
@@ -1205,6 +1251,10 @@ func copyPart(p *genai.Part) *genai.Part {
 	out.CodeExecutionResult = clone(p.CodeExecutionResult)
 	out.ExecutableCode = clone(p.ExecutableCode)
 	out.VideoMetadata = clone(p.VideoMetadata)
+	out.DocumentMetadata = clone(p.DocumentMetadata)
+	out.SpreadsheetMetadata = clone(p.SpreadsheetMetadata)
+	out.AudioMetadata = clone(p.AudioMetadata)
+	out.ImageMetadata = clone(p.ImageMetadata)
 	out.ToolCall = clone(p.ToolCall)
 	out.ToolResponse = clone(p.ToolResponse)
 	out.PartMetadata = maps.Clone(p.PartMetadata)
@@ -1240,6 +1290,10 @@ func isZeroPart(p *genai.Part) bool {
 		p.ExecutableCode == nil &&
 		p.CodeExecutionResult == nil &&
 		p.VideoMetadata == nil &&
+		p.DocumentMetadata == nil &&
+		p.SpreadsheetMetadata == nil &&
+		p.AudioMetadata == nil &&
+		p.ImageMetadata == nil &&
 		p.MediaResolution == nil &&
 		p.AudioTranscription == nil &&
 		p.SpeechMetadata == nil &&

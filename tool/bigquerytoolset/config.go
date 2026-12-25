@@ -17,6 +17,7 @@ package bigquerytoolset
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -69,7 +70,9 @@ type Config struct {
 	// Location is the BigQuery location, such as "US" or "europe-west4", that
 	// execute_sql runs queries in and get_job_info looks jobs up in. Unset,
 	// BigQuery picks the location of a query from the tables it reads, and
-	// jobs outside the US and EU multi-regions are not found.
+	// jobs outside the US and EU multi-regions are not found. With
+	// WriteModeProtected, unset means BigQuery's default location instead
+	// (see WriteModeProtected).
 	Location string
 
 	// ComputeProjectID, when set, is the only project execute_sql runs
@@ -103,6 +106,23 @@ type Config struct {
 	// cut to 63 characters: "MyAgent/1.0" becomes "myagent_1_0".
 	JobLabels map[string]string
 
+	// WriteMode is which statements execute_sql runs. Unset, it runs only
+	// SELECT statements, as with WriteModeBlocked.
+	WriteMode WriteMode
+
+	// KMSKeyName, when set, is the Cloud KMS key execute_sql encrypts query
+	// results with, for an organization policy such as
+	// constraints/gcp.restrictNonCmekServices that requires customer-managed
+	// keys. It has the form
+	// projects/{project}/locations/{location}/keyRings/{key_ring}/cryptoKeys/{key},
+	// the key must be in the location of the queried data, and the BigQuery
+	// service agent of the project running the query needs the Cloud KMS
+	// CryptoKey Encrypter/Decrypter role on it. The key applies only to
+	// SELECT statements, because BigQuery rejects a job-level key for DDL,
+	// DML and scripts. With WriteModeAllowed, setting it adds a dry run
+	// before each query to find the statement type.
+	KMSKeyName string
+
 	// DefaultProjectID is the project the tools use when the model does not
 	// name one. Setting it makes the project_id argument optional, so the
 	// model no longer has to ask the user for a project. The model can still
@@ -114,6 +134,42 @@ type Config struct {
 	// argument optional. The model can still name another dataset.
 	DefaultDatasetID string
 }
+
+// WriteMode is which statements execute_sql runs, as adk-python's WriteMode.
+type WriteMode string
+
+const (
+	// WriteModeBlocked runs only SELECT statements: a dry run finds the
+	// statement type first, and anything else is refused. It is what an
+	// unset WriteMode does.
+	WriteModeBlocked WriteMode = "blocked"
+	// WriteModeAllowed runs any statement, including DDL, DML and scripts
+	// that create, change or delete tables and models.
+	WriteModeAllowed WriteMode = "allowed"
+	// WriteModeProtected runs SELECT statements, and statements that write
+	// only to the temporary tables and models of a BigQuery session, such as
+	// CREATE TEMP TABLE. Each ADK session gets its own BigQuery session in
+	// each project. The toolset remembers the 1024 BigQuery sessions used
+	// last, until BigQuery would end them for being idle or old, and only in
+	// its own process: another replica starts a new BigQuery session, without
+	// the temporary tables. Calls in one BigQuery session run one at a time. A
+	// dry run in it finds where a statement writes, and one that writes
+	// anywhere else, or is of another kind, such as a script, a CALL, or an
+	// export or load, is refused.
+	//
+	// This is a guardrail in the client, not a substitute for least-privilege
+	// IAM: BigQuery keeps the temporary tables of all sessions with the same
+	// credentials in one hidden dataset, and a SELECT can read anything the
+	// credentials can.
+	//
+	// A BigQuery session reads data in one location only: Location, or
+	// BigQuery's default location when Location is unset, so set Location
+	// when the data is elsewhere.
+	WriteModeProtected WriteMode = "protected"
+)
+
+// kmsKeyNamePattern is the form of a Cloud KMS key resource name.
+var kmsKeyNamePattern = regexp.MustCompile(`^projects/[^/]+/locations/[^/]+/keyRings/[^/]+/cryptoKeys/[^/]+$`)
 
 const (
 	defaultMaxQueryResultRows = 50
@@ -140,6 +196,14 @@ func (c Config) validate() error {
 	}
 	if c.MaximumBytesBilled != 0 && c.MaximumBytesBilled < minMaximumBytesBilled {
 		return fmt.Errorf("bigquerytoolset: Config.MaximumBytesBilled must be at least %d, the least BigQuery bills for a query", minMaximumBytesBilled)
+	}
+	switch c.WriteMode {
+	case "", WriteModeBlocked, WriteModeAllowed, WriteModeProtected:
+	default:
+		return fmt.Errorf("bigquerytoolset: Config.WriteMode %q is not %q, %q or %q", c.WriteMode, WriteModeBlocked, WriteModeAllowed, WriteModeProtected)
+	}
+	if c.KMSKeyName != "" && !kmsKeyNamePattern.MatchString(c.KMSKeyName) {
+		return fmt.Errorf("bigquerytoolset: Config.KMSKeyName %q is not a Cloud KMS key resource name of the form projects/{project}/locations/{location}/keyRings/{key_ring}/cryptoKeys/{key}", c.KMSKeyName)
 	}
 	if len(c.JobLabels) > maxJobLabels {
 		return fmt.Errorf("bigquerytoolset: Config.JobLabels has %d labels, more than the %d allowed", len(c.JobLabels), maxJobLabels)

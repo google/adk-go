@@ -15,6 +15,8 @@
 package utils_test
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -65,6 +67,32 @@ func TestPopulateClientFunctionCallIDUsesProvider(t *testing.T) {
 	}
 	if got := content.Parts[1].FunctionCall.ID; got != "keep" {
 		t.Errorf("preset function call ID = %q, want it left untouched (%q)", got, "keep")
+	}
+}
+
+func TestPopulateClientFunctionCallIDReplacesRepeatedIDs(t *testing.T) {
+	n := 0
+	ctx := platform.WithUUIDProvider(t.Context(), func() string {
+		n++
+		return strconv.Itoa(n)
+	})
+	content := &genai.Content{}
+	for _, id := range []string{"a", "a", "b", "", "a"} {
+		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{ID: id}})
+	}
+
+	// The flow populates the same content twice, so a second pass must not
+	// change the IDs the first one settled on.
+	for range 2 {
+		utils.PopulateClientFunctionCallID(ctx, content)
+
+		var got []string
+		for _, call := range utils.FunctionCalls(content) {
+			got = append(got, call.ID)
+		}
+		if want := []string{"a", "adk-1", "b", "adk-2", "adk-3"}; !slices.Equal(got, want) {
+			t.Errorf("function call IDs = %q, want %q", got, want)
+		}
 	}
 }
 

@@ -24,11 +24,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
 )
@@ -36,6 +38,86 @@ import (
 // =============================================================================
 // Tests
 // =============================================================================
+
+func TestWorkflowAgent_Resume_JoinAfterParallelHandoffs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		batched bool
+	}{
+		{name: "batched", batched: true},
+		{name: "separate turns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var publishes, audits atomic.Int32
+			svc := session.InMemoryService()
+			ask := func(name string) workflow.Node {
+				return newHitlNode(name, func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+					yield(workflow.NewRequestInputEvent(ctx, session.RequestInput{InterruptID: name}), nil)
+				})
+			}
+			run := func(content *genai.Content) int {
+				t.Helper()
+				left, right := ask("left"), ask("right")
+				join := workflow.NewJoinNode("join")
+				audit := newCountingHandlerNode("audit", &audits)
+				publish := workflow.NewFunctionNode("publish", func(_ agent.Context, answers map[string]any) (any, error) {
+					publishes.Add(1)
+					if !maps.Equal(answers, map[string]any{"left": "yes", "right": "no"}) {
+						t.Errorf("publish input = %v, want both review answers", answers)
+					}
+					return nil, nil
+				}, workflow.NodeConfig{})
+				a := makeAgent(t, []workflow.Edge{
+					{From: workflow.Start, To: left},
+					{From: workflow.Start, To: right},
+					{From: left, To: join},
+					{From: right, To: join},
+					{From: left, To: audit, Route: workflow.Default},
+					{From: right, To: audit, Route: workflow.Default},
+					{From: join, To: publish},
+				})
+				r, err := runner.New(runner.Config{AppName: "test", Agent: a, SessionService: svc, AutoCreateSession: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pauses := 0
+				for ev, err := range r.Run(t.Context(), "user", "session", content, agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ev.RequestedInput != nil {
+						pauses++
+					}
+				}
+				return pauses
+			}
+			pauses := run(genai.NewContentFromText("draft", genai.RoleUser))
+			if pauses != 2 {
+				t.Fatalf("review requests = %d, want 2", pauses)
+			}
+			left, right := resumeMessage("left", "yes"), resumeMessage("right", "no")
+			if tc.batched {
+				left.Parts = append(left.Parts, right.Parts...)
+				run(left)
+			} else {
+				run(left)
+				if got := publishes.Load(); got != 0 {
+					t.Errorf("publish calls after one reply = %d, want 0", got)
+				}
+				run(right)
+			}
+			t.Logf("pauses=%d publish_calls=%d audit_calls=%d", pauses, publishes.Load(), audits.Load())
+			if got := publishes.Load(); got != 1 {
+				t.Errorf("publish calls = %d, want 1", got)
+			}
+			if tc.batched {
+				if got := audits.Load(); got != 2 {
+					t.Errorf("audit calls = %d, want 2", got)
+				}
+			}
+		})
+	}
+}
 
 // TestWorkflowAgent_RunThenResume_Handoff exercises the canonical
 // round-trip: a fresh Run pauses on a node that requested input,
@@ -172,6 +254,124 @@ func TestWorkflowAgent_Resume_SchemaValidation_Pass(t *testing.T) {
 	got, ok := handlerInput.Load().(map[string]any)
 	if !ok || got["approved"] != true {
 		t.Errorf("handler input = %v, want map with approved=true", handlerInput.Load())
+	}
+}
+
+func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
+	type decision struct {
+		Result string `json:"result"`
+	}
+	nullable, err := jsonschema.For[*decision](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resultSchema := func(field *jsonschema.Schema) *jsonschema.Schema {
+		return &jsonschema.Schema{
+			Type:       "object",
+			Properties: map[string]*jsonschema.Schema{"result": field},
+			Required:   []string{"result"},
+		}
+	}
+	text := resultSchema(&jsonschema.Schema{Type: "string"})
+	optionalText := &jsonschema.Schema{Type: "object", Properties: text.Properties}
+	objectField := resultSchema(&jsonschema.Schema{Type: "object"})
+	approved := map[string]any{"result": "approved"}
+	object := map[string]any{"approved": true}
+	objectReply := map[string]any{"result": object}
+	nested := map[string]any{"result": objectReply}
+	for _, tc := range []struct {
+		name    string
+		schema  *jsonschema.Schema
+		reply   map[string]any
+		want    any
+		wantErr error
+	}{
+		{name: "string field", schema: text, reply: approved, want: approved},
+		{name: "nullable object", schema: nullable, reply: approved, want: approved},
+		{name: "object field", schema: objectField, reply: objectReply, want: objectReply},
+		{name: "both objects valid", schema: objectField, reply: nested, want: nested},
+		{
+			name:   "optional object field",
+			schema: &jsonschema.Schema{Type: "object", Properties: objectField.Properties},
+			reply:  objectReply,
+			want:   objectReply,
+		},
+		{
+			name:   "optional string field with literal empty object",
+			schema: optionalText,
+			reply:  map[string]any{"result": "{}"},
+			want:   map[string]any{"result": "{}"},
+		},
+		{
+			name: "root ref declares result",
+			schema: &jsonschema.Schema{
+				Ref:  "#/$defs/Decision",
+				Defs: map[string]*jsonschema.Schema{"Decision": text},
+			},
+			reply: approved,
+			want:  approved,
+		},
+		{
+			name: "root ref to an optional result field",
+			schema: &jsonschema.Schema{
+				Ref:         "#/definitions/Decision",
+				Definitions: map[string]*jsonschema.Schema{"Decision": optionalText},
+			},
+			reply: map[string]any{"result": "{}"},
+			want:  map[string]any{"result": "{}"},
+		},
+		{name: "literal empty object", schema: text, reply: map[string]any{"result": "{}"}, want: map[string]any{"result": "{}"}},
+		{name: "literal JSON null", schema: text, reply: map[string]any{"result": "null"}, want: map[string]any{"result": "null"}},
+		{
+			name:   "literal JSON object",
+			schema: text,
+			reply:  map[string]any{"result": `{"result":true}`},
+			want:   map[string]any{"result": `{"result":true}`},
+		},
+		{name: "wrapped object", schema: text, reply: map[string]any{"result": approved}, want: approved},
+		{name: "wrapper without a result field", schema: approvalSchema(), reply: map[string]any{"result": object}, want: object},
+		{name: "encoded object", schema: text, reply: map[string]any{"result": `{"result":"approved"}`}, want: approved},
+		{
+			name:   "JSON text with an undeclared field stays literal",
+			schema: text,
+			reply:  map[string]any{"result": `{"result":"approved","extra":true}`},
+			want:   map[string]any{"result": `{"result":"approved","extra":true}`},
+		},
+		{
+			name:    "neither the field nor the wrapped value is valid",
+			schema:  text,
+			reply:   map[string]any{"result": true},
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+		{
+			name:    "undeclared result is a wrapper",
+			schema:  &jsonschema.Schema{Type: "object"},
+			reply:   approved,
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+		{
+			name:    "payload is a wrapper even with a result field",
+			schema:  optionalText,
+			reply:   map[string]any{"payload": "approved"},
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handlerInput atomic.Value
+			asker := newAskerNode("approval", "decide", tc.schema)
+			handler := newMapHandlerNode("handler", &handlerInput)
+			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+			sess := newFakeSession()
+
+			runFreshTurn(t, sess, a, "start")
+			reply := resumeMessage("approval", nil)
+			reply.Parts[0].FunctionResponse.Response = tc.reply
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), tc.wantErr)
+
+			if got := handlerInput.Load(); !cmp.Equal(got, tc.want) {
+				t.Errorf("handler input (%T) does not match the expected reply object", got)
+			}
+		})
 	}
 }
 
