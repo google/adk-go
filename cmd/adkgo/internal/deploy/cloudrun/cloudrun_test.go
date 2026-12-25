@@ -916,7 +916,7 @@ func TestComputeFlags_RejectsTriggerOIDCValueStartingWithADash(t *testing.T) {
 }
 
 // gcloudDeployArgs omits --service-account unless one was asked for, so gcloud
-// keeps its own behaviour: a new service runs as the project's default compute
+// keeps its own behavior: a new service runs as the project's default compute
 // service account, and an existing service keeps the account it already has.
 func TestGcloudDeployArgs_OmitsServiceAccountByDefault(t *testing.T) {
 	resetFlags(t, "main.go", "http://127.0.0.1:8081")
