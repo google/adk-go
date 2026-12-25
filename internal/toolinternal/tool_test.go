@@ -155,6 +155,14 @@ func TestPanicErrorRedacted(t *testing.T) {
 			err:  toolinternal.NewCallbackPanicError("BeforeTool", "testTool", "secret-user-data-123", []byte("goroutine 28 [running]:\n")),
 			want: `panic in BeforeTool callback of tool "testTool"`,
 		},
+		{
+			// A plugin callback panic is redacted on the way out of the plugin
+			// manager, so an empty redacted message here would blank the error
+			// Runner.Run yields rather than leak anything.
+			name: "plugin panic",
+			err:  toolinternal.NewPluginPanicError("panicker", "BeforeRunCallback", "secret-user-data-123", []byte("goroutine 28 [running]:\n")),
+			want: `plugin "panicker" panicked in BeforeRunCallback`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

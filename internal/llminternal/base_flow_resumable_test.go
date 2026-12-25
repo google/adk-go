@@ -199,7 +199,7 @@ func TestIsResumable(t *testing.T) {
 	}
 }
 
-// The reader and the sender both report into the same errChan and RunLive acts
+// The reader and the sender both report into the same errCh and RunLive acts
 // on whichever lands first, so a single dropped connection must get the same
 // verdict whichever goroutine saw it. Before the *net.OpError check, the two
 // disagreed on Windows: the reader's close text matched "EOF" and resumed,

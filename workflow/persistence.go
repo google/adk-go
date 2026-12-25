@@ -183,8 +183,8 @@ type nodeScanState struct {
 	// (insertion-ordered for stable reconstruction).
 	interrupts []string
 	seen       map[string]struct{}
-	// resolved maps an interrupt ID to the (last) user response.
-	resolved map[string]any
+	// Keep the last raw reply for each interrupt until schema validation.
+	resolved map[string]map[string]any
 	// resolvedCount maps an interrupt ID to how many user
 	// FunctionResponse events in history resolved it. 1 means the
 	// response arrived this turn for the first time; >1 means a
@@ -328,7 +328,11 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 	scanFor := func(name string) *nodeScanState {
 		s := scans[name]
 		if s == nil {
-			s = &nodeScanState{resolved: map[string]any{}, resolvedCount: map[string]int{}, schemas: map[string]*jsonschema.Schema{}}
+			s = &nodeScanState{
+				resolved:      map[string]map[string]any{},
+				resolvedCount: map[string]int{},
+				schemas:       map[string]*jsonschema.Schema{},
+			}
 			scans[name] = s
 		}
 		return s
@@ -368,7 +372,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
 					sf.finished = false
 				}
-				sf.resolved[fr.ID] = unwrapResponse(fr.Response)
+				sf.resolved[fr.ID] = fr.Response
 				sf.resolvedCount[fr.ID]++
 			}
 			continue
@@ -586,16 +590,13 @@ func rerunsOnResume(node Node) bool {
 // consumed.
 func validateResolved(scan *nodeScanState) (map[string]any, error) {
 	resumed := map[string]any{}
-	for id, resp := range scan.resolved {
+	for id, data := range scan.resolved {
 		if _, done := scan.consumed[id]; done {
 			continue
 		}
-		if sc := scan.schemas[id]; sc != nil {
-			validated, err := validateResumeResponse(resp, sc)
-			if err != nil {
-				return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
-			}
-			resp = validated
+		resp, err := validateStoredResponse(data, scan.schemas[id])
+		if err != nil {
+			return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
 		}
 		resumed[id] = resp
 	}
@@ -637,6 +638,11 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		// Still waiting for the remaining interrupts.
 		ns.Status = NodeWaiting
 		ns.Interrupts = unresolved
+		// A direct caller can pass the reply to Resume without ever
+		// reconstructing the state again with the reply in history.
+		if reenter {
+			ns.Input, ns.TriggeredBy = w.predecessorInput(node, scan.trigger, nodeOutputs, workflowInput)
+		}
 		if len(resumed) > 0 {
 			ns.ResumedInputs = resumed
 		}
@@ -869,6 +875,56 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 		}
 	}
 	return nil
+}
+
+// validateStoredResponse distinguishes a result field from a FunctionResponse wrapper.
+func validateStoredResponse(data map[string]any, schema *jsonschema.Schema) (any, error) {
+	unwrapped := unwrapResponse(data)
+	result, ok := data["result"]
+	if schema == nil || len(data) != 1 || !ok || !declaresResponseField(schema, "result") {
+		return validateResumeResponse(unwrapped, schema)
+	}
+
+	// Validating the unwrapped object first can silently drop an optional result.
+	// Prefer a complete answer entered as JSON text as in adk-python, but
+	// keep the literal string if the decoded object fails validation.
+	first, fallback := any(data), unwrapped
+	if _, text := result.(string); text && isObjectAnswer(unwrapped, schema) {
+		first, fallback = unwrapped, data
+	}
+	if valid, err := validateResumeResponse(first, schema); err == nil {
+		return valid, nil
+	}
+	// Go clients can also wrap an entire object with its own result field.
+	return validateResumeResponse(fallback, schema)
+}
+
+func isObjectAnswer(value any, schema *jsonschema.Schema) bool {
+	object, _ := value.(map[string]any)
+	if len(object) == 0 {
+		return false
+	}
+	for key := range object {
+		if !declaresResponseField(schema, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolved.Schema keeps the original root, so check direct references to
+// local definitions when looking up the fields of an answer.
+func declaresResponseField(schema *jsonschema.Schema, key string) bool {
+	if schema.Properties[key] != nil {
+		return true
+	}
+	var def *jsonschema.Schema
+	if name, ok := strings.CutPrefix(schema.Ref, "#/$defs/"); ok {
+		def = schema.Defs[name]
+	} else if name, ok := strings.CutPrefix(schema.Ref, "#/definitions/"); ok {
+		def = schema.Definitions[name]
+	}
+	return def != nil && def.Properties[key] != nil
 }
 
 // unwrapResponse extracts the original value from a FunctionResponse

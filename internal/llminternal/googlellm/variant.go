@@ -24,7 +24,17 @@ import (
 	"google.golang.org/adk/v2/model"
 )
 
-var geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
+var (
+	geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
+
+	// unnumberedGeminiRegex matches a Gemini model name with a word rather than
+	// a version number after "gemini-", such as gemini-flash-latest.
+	unnumberedGeminiRegex = regexp.MustCompile(`^gemini-[a-z]`)
+
+	// preGemini3UnnumberedRegex matches the Gemini model names with no version
+	// number whose models predate Gemini 3.
+	preGemini3UnnumberedRegex = regexp.MustCompile(`^gemini-(?:(?:pro|ultra)(?:-vision)?|exp-\d+|live-2\.5-.+|robotics-er-1\.5-.+)$`)
+)
 
 // GetGoogleLLMVariant returns the Google LLM variant used (GeminiAPI or VertexAI).
 func GetGoogleLLMVariant(llm model.LLM) genai.Backend {
@@ -65,23 +75,31 @@ func extractGeminiVersion(model string) (float64, bool) {
 	return version, true
 }
 
-// IsGemini25OrLower returns true if the model is a Gemini 2.5 or less.
-func IsGemini25OrLower(model string) bool {
-	version, ok := extractGeminiVersion(model)
-	return ok && version <= 2.5
+// isCurrentUnnumberedGemini reports whether name, a model name as
+// extractModelName returns it, is a Gemini name with no version number, such
+// as gemini-flash-latest, that names a current model. Such a name counts as
+// newer than every numbered version, except for the names that predate
+// Gemini 3, such as gemini-pro. Follows adk-python's is_gemini_major_or_newer.
+func isCurrentUnnumberedGemini(name string) bool {
+	return unnumberedGeminiRegex.MatchString(name) && !preGemini3UnnumberedRegex.MatchString(name)
 }
 
-// IsGemini2OrAbove returns true for Gemini 2.0+ models.
+// IsGemini25OrLower returns true if the model is a Gemini 2.5 or less, which
+// includes the names with no version number that predate Gemini 3.
+func IsGemini25OrLower(model string) bool {
+	if version, ok := extractGeminiVersion(model); ok {
+		return version <= 2.5
+	}
+	return preGemini3UnnumberedRegex.MatchString(extractModelName(model))
+}
+
+// IsGemini2OrAbove returns true for Gemini 2.0+ models, which includes the
+// current models whose names have no version number.
 func IsGemini2OrAbove(model string) bool {
-	matches := geminiModelVersionRegex.FindStringSubmatch(extractModelName(model))
-	if len(matches) < 2 {
-		return false
+	if version, ok := extractGeminiVersion(model); ok {
+		return version >= 2.0
 	}
-	version, err := strconv.ParseFloat(matches[1], 64)
-	if err != nil {
-		return false
-	}
-	return version >= 2.0
+	return isCurrentUnnumberedGemini(extractModelName(model))
 }
 
 // IsGeminiAPIVariant returns true if the model is a Gemini API model (not Vertex AI).
@@ -89,15 +107,27 @@ func IsGeminiAPIVariant(llm model.LLM) bool {
 	return GetGoogleLLMVariant(llm) == genai.BackendGeminiAPI
 }
 
-// IsGemini3xLive returns true for Gemini 3.x Live models other than Live
-// Translate. Follows adk-python's _is_gemini_3_x_live.
-func IsGemini3xLive(model string) bool {
+// IsGemini3OrNewerLive returns true for Gemini 3 and later Live models,
+// including current Live models whose names have no version number, other than
+// Live Translate. Follows adk-python's _is_gemini_3_or_newer_live.
+func IsGemini3OrNewerLive(model string) bool {
 	name := extractModelName(model)
-	return strings.HasPrefix(name, "gemini-3.") && strings.Contains(name, "-live") && !isGemini35LiveTranslate(model)
+	version, _ := extractGeminiVersion(model)
+	return (version >= 3 || isCurrentUnnumberedGemini(name)) &&
+		strings.Contains(name, "-live") && !isGeminiLiveTranslate(model)
 }
 
-func isGemini35LiveTranslate(model string) bool {
-	return strings.HasPrefix(extractModelName(model), "gemini-3.5-live-translate")
+// IsGemini4OrNewerLive returns true for the models IsGemini3OrNewerLive matches
+// that are Gemini 4 or later, or whose names have no version number.
+func IsGemini4OrNewerLive(model string) bool {
+	version, numbered := extractGeminiVersion(model)
+	return (!numbered || version >= 4) && IsGemini3OrNewerLive(model)
+}
+
+// isGeminiLiveTranslate reports whether model is a Gemini Live Translate model
+// of any version.
+func isGeminiLiveTranslate(model string) bool {
+	return IsGeminiModel(model) && strings.Contains(extractModelName(model), "-live-translate")
 }
 
 func extractModelName(model string) string {
