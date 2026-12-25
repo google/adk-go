@@ -1037,6 +1037,7 @@ func createGroundingMetadata(metadata *aiplatformpb.GroundingMetadata) *genai.Gr
 						newSnippet := &genai.GroundingChunkMapsPlaceAnswerSourcesReviewSnippet{
 							Review:        snippet.ReviewId,
 							GoogleMapsURI: snippet.GoogleMapsUri,
+							Title:         snippet.Title,
 						}
 						newMaps.PlaceAnswerSources.ReviewSnippets = append(newMaps.PlaceAnswerSources.ReviewSnippets, newSnippet)
 					}
