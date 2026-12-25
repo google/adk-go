@@ -119,6 +119,56 @@ func TestWorkflowAgent_Resume_JoinAfterParallelHandoffs(t *testing.T) {
 	}
 }
 
+func TestWorkflowAgent_Resume_ReentryAfterHandoff(t *testing.T) {
+	svc := session.InMemoryService()
+	var calls, approvals atomic.Int32
+	run := func(content *genai.Content) string {
+		t.Helper()
+		// Recreate the graph and runner each turn so only session history survives.
+		choose := newAskerNode("destination", "Where to ship?", nil)
+		confirm := workflow.NewEmittingFunctionNode("confirm", func(ctx agent.Context, input any, emit func(*session.Event) error) (any, error) {
+			calls.Add(1)
+			if input != "Paris" {
+				t.Error("confirm lost the destination from the handoff")
+			}
+			reply, err := workflow.ResumeOrRequestInput(ctx, emit, session.RequestInput{InterruptID: "approval"})
+			if err != nil {
+				return nil, err
+			}
+			if reply != "yes" {
+				t.Error("confirm did not receive the approval")
+			}
+			approvals.Add(1)
+			return input, nil
+		}, workflow.NodeConfig{RerunOnResume: new(true)})
+		a := makeAgent(t, workflow.Chain(workflow.Start, choose, confirm))
+		r, err := runner.New(runner.Config{AppName: "test", Agent: a, SessionService: svc, AutoCreateSession: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var request string
+		for ev, err := range r.Run(t.Context(), "user", "session", content, agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ev.RequestedInput != nil {
+				request = ev.RequestedInput.InterruptID
+			}
+		}
+		return request
+	}
+
+	if run(genai.NewContentFromText("ship", genai.RoleUser)) != "destination" {
+		t.Fatal("expected a destination request")
+	}
+	if run(resumeMessage("destination", "Paris")) != "approval" {
+		t.Fatal("expected an approval request")
+	}
+	if run(resumeMessage("approval", "yes")) != "" || calls.Load() != 2 || approvals.Load() != 1 {
+		t.Fatal("expected confirm to pause once and then finish once")
+	}
+}
+
 // TestWorkflowAgent_RunThenResume_Handoff exercises the canonical
 // round-trip: a fresh Run pauses on a node that requested input,
 // and a follow-up Resume turn delivers the response which flows
