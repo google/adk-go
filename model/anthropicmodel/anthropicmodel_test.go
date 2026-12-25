@@ -4494,6 +4494,202 @@ func TestFunctionResponseIsErrorContent(t *testing.T) {
 	}
 }
 
+func TestFunctionResponseContentSiblingFields(t *testing.T) {
+	cases := []struct {
+		name       string
+		response   map[string]any
+		wantError  bool
+		wantObject bool
+		wantText   string
+	}{
+		{
+			name:     "bare_string_content",
+			response: map[string]any{"content": "hello"},
+			wantText: "hello",
+		},
+		{
+			name: "string_content_with_skill_metadata",
+			response: map[string]any{
+				"skill_name": "docs",
+				"path":       "references/guide.md",
+				"content":    "# Guide\nBody",
+			},
+			wantObject: true,
+		},
+		{
+			name: "string_content_with_extra_fields",
+			response: map[string]any{
+				"content":   "file body",
+				"path":      "/tmp/a.txt",
+				"truncated": true,
+			},
+			wantObject: true,
+		},
+		{
+			name:       "string_content_with_isError",
+			response:   map[string]any{"content": "failed", "isError": true},
+			wantError:  true,
+			wantObject: true,
+		},
+		{
+			name: "bare_array_content",
+			response: map[string]any{
+				"content": []any{
+					map[string]any{"type": "text", "text": "line 1"},
+					map[string]any{"type": "text", "text": "line 2"},
+				},
+			},
+			wantText: "line 1\nline 2",
+		},
+		{
+			name: "array_content_with_bool_isError",
+			response: map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": "disk full"}},
+				"isError": true,
+			},
+			wantError: true,
+			wantText:  "disk full",
+		},
+		{
+			name: "array_content_with_bool_is_error_false",
+			response: map[string]any{
+				"content":  []any{map[string]any{"type": "text", "text": "ok"}},
+				"is_error": false,
+			},
+			wantText: "ok",
+		},
+		{
+			name: "array_content_with_pagination",
+			response: map[string]any{
+				"content":         []any{map[string]any{"id": "a"}, map[string]any{"id": "b"}},
+				"total":           float64(10),
+				"next_page_token": "p2",
+			},
+			wantObject: true,
+		},
+		{
+			name: "array_content_with_structuredContent",
+			response: map[string]any{
+				"content":           []any{map[string]any{"type": "text", "text": "72F"}},
+				"structuredContent": map[string]any{"temp_f": float64(72)},
+			},
+			wantObject: true,
+		},
+		{
+			name: "array_content_with_non_bool_isError",
+			response: map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": "ok"}},
+				"isError": "false",
+			},
+			wantObject: true,
+		},
+		{
+			name: "array_content_with_both_error_flags",
+			response: map[string]any{
+				"content":  []any{map[string]any{"type": "text", "text": "ok"}},
+				"isError":  true,
+				"is_error": false,
+			},
+			wantError:  true,
+			wantObject: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				body    map[string]any
+				readErr error
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				data, err := io.ReadAll(r.Body)
+				if err != nil {
+					readErr = fmt.Errorf("read request body: %w", err)
+				} else if err := json.Unmarshal(data, &body); err != nil {
+					readErr = fmt.Errorf("unmarshal request body: %w", err)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_sib","type":"message","role":"assistant","model":"claude-sonnet-4-5-20250929","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":10,"output_tokens":1}}`)
+			}))
+			defer srv.Close()
+
+			m, err := anthropicmodel.NewModel(t.Context(), "claude-sonnet-4-5-20250929", anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+
+			req := &model.LLMRequest{Contents: []*genai.Content{
+				genai.NewContentFromText("load?", genai.RoleUser),
+				{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "toolu_1", Name: "load_data"}}}},
+				{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "toolu_1", Name: "load_data", Response: tc.response}}}},
+			}}
+			for _, err := range m.GenerateContent(t.Context(), req, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+			if readErr != nil {
+				t.Fatalf("capture request: %v", readErr)
+			}
+
+			msgs, ok := body["messages"].([]any)
+			if !ok || len(msgs) != 3 {
+				t.Fatalf("messages = %#v, want slice of len 3", body["messages"])
+			}
+			lastMsg, ok := msgs[2].(map[string]any)
+			if !ok {
+				t.Fatalf("messages[2] has type %T, want map[string]any", msgs[2])
+			}
+			blocks, ok := lastMsg["content"].([]any)
+			if !ok || len(blocks) != 1 {
+				t.Fatalf("tool_result blocks = %#v, want slice of len 1", lastMsg["content"])
+			}
+			block, ok := blocks[0].(map[string]any)
+			if !ok {
+				t.Fatalf("blocks[0] has type %T, want map[string]any", blocks[0])
+			}
+			if got := block["type"]; got != "tool_result" {
+				t.Fatalf("block.type = %v, want tool_result", got)
+			}
+			if got := block["tool_use_id"]; got != "toolu_1" {
+				t.Fatalf("block.tool_use_id = %v, want toolu_1", got)
+			}
+			if got := block["is_error"]; got != tc.wantError {
+				t.Errorf("is_error = %v, want %v", got, tc.wantError)
+			}
+			content, ok := block["content"].([]any)
+			if !ok || len(content) != 1 {
+				t.Fatalf("block.content = %#v, want slice of len 1", block["content"])
+			}
+			firstBlock, ok := content[0].(map[string]any)
+			if !ok {
+				t.Fatalf("content[0] has type %T, want map[string]any", content[0])
+			}
+			gotText, ok := firstBlock["text"].(string)
+			if !ok {
+				t.Fatalf("content[0].text has type %T, want string", firstBlock["text"])
+			}
+
+			if tc.wantObject {
+				var gotMap map[string]any
+				if err := json.Unmarshal([]byte(gotText), &gotMap); err != nil {
+					t.Fatalf("tool_result text is not valid JSON (%v): %q", err, gotText)
+				}
+				if diff := cmp.Diff(tc.response, gotMap); diff != "" {
+					t.Errorf("decoded tool_result JSON mismatch (-want +got):\n%s", diff)
+				}
+				return
+			}
+			if gotText != tc.wantText {
+				t.Errorf("tool_result text = %q, want %q", gotText, tc.wantText)
+			}
+		})
+	}
+}
+
 func TestThinkingAndEffortOmitSamplingParamsAndDefaultMaxTokens(t *testing.T) {
 	var lastBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

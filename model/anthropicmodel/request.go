@@ -540,6 +540,12 @@ func isErrorResponse(resp map[string]any) bool {
 	return false
 }
 
+// serializeFunctionResponseData converts a tool response map into text for a
+// tool_result block.
+//
+// Unlike adk-python, only unwrap content when doing so preserves the other
+// tool data. For example, load_skill_resource returns the skill name and path
+// alongside the file text.
 func serializeFunctionResponseData(respData map[string]any) string {
 	if len(respData) == 0 {
 		return ""
@@ -547,7 +553,7 @@ func serializeFunctionResponseData(respData map[string]any) string {
 	if rawContent, ok := respData["content"]; ok && rawContent != nil {
 		switch v := rawContent.(type) {
 		case []any:
-			if len(v) > 0 {
+			if len(v) > 0 && hasOnlyContentAndOptionalErrorFlag(respData) {
 				items := make([]string, 0, len(v))
 				for _, item := range v {
 					if itemMap, ok := item.(map[string]any); ok {
@@ -563,7 +569,7 @@ func serializeFunctionResponseData(respData map[string]any) string {
 				return strings.Join(items, "\n")
 			}
 		case string:
-			if v != "" {
+			if len(respData) == 1 && v != "" {
 				return v
 			}
 		}
@@ -579,6 +585,24 @@ func serializeFunctionResponseData(respData map[string]any) string {
 		return string(encoded)
 	}
 	return ""
+}
+
+// hasOnlyContentAndOptionalErrorFlag reports whether respData carries only
+// "content" and at most one boolean "isError" or "is_error" flag.
+func hasOnlyContentAndOptionalErrorFlag(respData map[string]any) bool {
+	if len(respData) == 1 {
+		return true
+	}
+	if len(respData) != 2 {
+		return false
+	}
+	for _, key := range []string{"isError", "is_error"} {
+		if val, ok := respData[key]; ok {
+			_, isBool := val.(bool)
+			return isBool
+		}
+	}
+	return false
 }
 
 func formatArbitraryValue(val any) string {
