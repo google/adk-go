@@ -15,9 +15,16 @@
 package agentengine
 
 import (
+	"archive/tar"
+	"compress/gzip"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -526,5 +533,62 @@ func TestCreateRequest_SecretEnv(t *testing.T) {
 	got := req.ReasoningEngine.Spec.DeploymentSpec.SecretEnv
 	if len(got) != 1 || got[0].Name != "API_KEY" || got[0].SecretRef.Secret != "my-secret" || got[0].SecretRef.Version != "latest" {
 		t.Errorf("SecretEnv = %v, want API_KEY=my-secret:latest", got)
+	}
+}
+
+// GNU tar reads "host:file" after -f as a remote archive, which a path starting
+// with a Windows drive letter looks like.
+func TestCreateArchive_ColonInArchivePath(t *testing.T) {
+	root, buildDir := t.TempDir(), t.TempDir()
+	t.Chdir(root)
+
+	// A Windows temporary path already has a colon; elsewhere make one.
+	outDir := t.TempDir()
+	if runtime.GOOS != "windows" {
+		outDir = "c:out"
+	}
+	for _, dir := range []string{outDir, "src"} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, file := range []string{filepath.Join("src", "main.go"), filepath.Join(buildDir, "Dockerfile")} {
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f := &deployAgentEngineFlags{}
+	f.source.sourceDir = "src" // relative, as --source_dir may be
+	f.build.tempDir = buildDir
+	f.build.archivePath = filepath.Join(outDir, "archive.tgz")
+	if err := f.createArchive(); err != nil {
+		t.Fatalf("createArchive() = %v", err)
+	}
+
+	file, err := os.Open(f.build.archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for tr := tar.NewReader(gz); ; {
+		header, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, path.Clean(header.Name))
+	}
+	for _, want := range []string{"main.go", "Dockerfile"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("archive contains %q, want %q in it", names, want)
+		}
 	}
 }
