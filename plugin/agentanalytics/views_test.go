@@ -3601,6 +3601,7 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		"total_latency_ms",
 		"eval_ready",
 		"trace",
+		"app_name",
 	}
 	wantTurnColumns := []string{
 		"session_id",
@@ -3625,6 +3626,7 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		"turn_latency_ms",
 		"eval_ready",
 		"trace",
+		"app_name",
 	}
 
 	defs, err := (Config{ProjectID: "p", DatasetID: "d", TableName: "t"}).EvalViewDefinitions()
@@ -3703,8 +3705,8 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		}
 	}
 
-	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 24999, "e75af1626734609190c428939b46aa09bb03e3d5d051fd2e414f3e69a5f64666")
-	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23563, "edf8354f834e7d773ec1e870facfb8796f01952355edce712499bff51fee576e")
+	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25025, "2b4c9b80162e74de18a0ea484bd281233cab2962f5ae4184aff834489453f001")
+	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23589, "9dcc8f5b9dafbd070424e33bb89680397d7859f4d4cdf57576871e7dac729e80")
 
 	if !strings.Contains(sessionDef.Query, "session_rollup AS (") {
 		t.Error("v_eval_session missing session_rollup CTE")
@@ -3838,43 +3840,43 @@ func TestEvalViewDefinitions_PayloadColumnDenylistProjection(t *testing.T) {
 	}{
 		{
 			name:              "default",
-			wantSessionLen:    24999,
-			wantSessionSHA256: "e75af1626734609190c428939b46aa09bb03e3d5d051fd2e414f3e69a5f64666",
-			wantTurnLen:       23563,
-			wantTurnSHA256:    "edf8354f834e7d773ec1e870facfb8796f01952355edce712499bff51fee576e",
+			wantSessionLen:    25025,
+			wantSessionSHA256: "2b4c9b80162e74de18a0ea484bd281233cab2962f5ae4184aff834489453f001",
+			wantTurnLen:       23589,
+			wantTurnSHA256:    "9dcc8f5b9dafbd070424e33bb89680397d7859f4d4cdf57576871e7dac729e80",
 		},
 		{
 			name:              "deny content_parts",
 			denylist:          []string{columnContentParts},
-			wantSessionLen:    25112,
-			wantSessionSHA256: "6627a7c86b15918208e5a816039773dfe5d5c863c4cb06479eb482914f585c07",
-			wantTurnLen:       23676,
-			wantTurnSHA256:    "becf79155965de5f6eb5d77cb581522f607b8a4014bc41ecbd63d09537c11eef",
+			wantSessionLen:    25138,
+			wantSessionSHA256: "3372a982f7c757c5206db18d270fc4b7b7ecdcd3a32a9e2318ee453a146014b1",
+			wantTurnLen:       23702,
+			wantTurnSHA256:    "38b116842cb3a46d27ab9a5f75646cee82a54b64afa50b481ee778c38ec7791e",
 		},
 		{
 			name:              "deny attributes",
 			denylist:          []string{columnAttributes},
-			wantSessionLen:    25021,
-			wantSessionSHA256: "1fbe7038423268370b69f4e4ec2c0a7df5eb0a48ddf741e9062a4cbf87b1f92e",
-			wantTurnLen:       23585,
-			wantTurnSHA256:    "c3a2ebdd135e19af08b768878b871ac63484b42f982c29517da6c5d7a65f7bbe",
+			wantSessionLen:    25047,
+			wantSessionSHA256: "48fbc883ed1176f180e31995c97cda9f482bffeb6c32d336f6552898856a5c0c",
+			wantTurnLen:       23611,
+			wantTurnSHA256:    "70c8bfaa543d5901b29e15cc698c606efe788356b7c3a41bb68a756d81133bbe",
 		},
 		{
 			name:              "deny latency_ms",
 			denylist:          []string{columnLatencyMS},
-			wantSessionLen:    25021,
-			wantSessionSHA256: "1538327b57e94bf280986d5ef0741fc5352bd8f3bfe3ede1d733306394132d6b",
-			wantTurnLen:       23585,
-			wantTurnSHA256:    "c83cb8950c4d720dc9eee50899be5907087ffe31985ef425ca7a2f7661bf13d1",
+			wantSessionLen:    25047,
+			wantSessionSHA256: "c2c721e318a7ce2f19856ef2539ecab5724713f0271c110e4657982ba9a01f96",
+			wantTurnLen:       23611,
+			wantTurnSHA256:    "1a02d23ead4c9169edae1e2c627f292717d505f877f4dda4a2cf52d5068e5ce8",
 		},
 		{
 			name:              "deny all three with custom ViewPrefix",
 			viewPrefix:        "custom_p",
 			denylist:          []string{columnContentParts, columnAttributes, columnLatencyMS},
-			wantSessionLen:    25163,
-			wantSessionSHA256: "32dcab60beb524a9259409d6857f85d5f379abef3910e83f9ffcf2b906bc5668",
-			wantTurnLen:       23727,
-			wantTurnSHA256:    "3ddf61b1086a7499270240b8f36257c515aeafce39e6e8db9e91fad969a02c23",
+			wantSessionLen:    25189,
+			wantSessionSHA256: "2d6f8c6cb882c8c3bc672b9c4c2bd3ed64d673e38304b2b3d080eab6729eb2d7",
+			wantTurnLen:       23753,
+			wantTurnSHA256:    "89969812ac41e20faef437599175573204278ab81e592eae0a271e1cc8139f97",
 		},
 	}
 
@@ -3958,19 +3960,19 @@ func TestViewAndEvalViewDefinitions_TableNameUnicodeAndControlChars(t *testing.T
 			name:              "ASCII space",
 			tableName:         "table 01",
 			wantEvalSHA:       true,
-			wantSessionLen:    25006,
-			wantSessionSHA256: "721761717f7a80093108a8d6e3494fca2d18660a5b6c4d29e7daa90f272ca75b",
-			wantTurnLen:       23570,
-			wantTurnSHA256:    "f6728d9f848f79e0c80f9e34a9045d31cce02c53cbfb21943dede316d196efda",
+			wantSessionLen:    25032,
+			wantSessionSHA256: "feb529703d09c2b6ad2a60e518b2cf24ada7e68684cfc8998529d7313ba72084",
+			wantTurnLen:       23596,
+			wantTurnSHA256:    "fa6191681ee0bce83f1a0edb02ad2b017c9890c7d5504ee9809b3456a47c07a1",
 		},
 		{
 			name:              "Unicode Zs NO-BREAK SPACE",
 			tableName:         "table\u00a001",
 			wantEvalSHA:       true,
-			wantSessionLen:    25007,
-			wantSessionSHA256: "41dc08897662777e49dd836818c6636d92bf536248f7e6ceb03f8a0022a53835",
-			wantTurnLen:       23571,
-			wantTurnSHA256:    "496339a353a88934bb62edd5bccc37285debe6332693f50954e3e184b1c3b2b1",
+			wantSessionLen:    25033,
+			wantSessionSHA256: "bfc3cc5755ca48d8f72e39642ddefafb63d12ec9d31d557b15753be9ebf1d5a1",
+			wantTurnLen:       23597,
+			wantTurnSHA256:    "286f2295947267d9f7de908b7924214c9d659870e76c53c2930db1aa9a678cd2",
 		},
 		{
 			name:      "Unicode Zs EM SPACE",
@@ -6065,6 +6067,7 @@ type evalViewExecResultRow struct {
 	TurnLatencyMS                    int64          `json:"turn_latency_ms"`
 	EvalReady                        bool           `json:"eval_ready"`
 	Trace                            map[string]any `json:"trace"`
+	AppName                          *string        `json:"app_name"`
 }
 
 func serializeArrowDecodedRowsForSQLite(rows []map[string]any) []map[string]any {
@@ -6287,6 +6290,117 @@ func extractModelResponseTextsFromTrace(t *testing.T, trace map[string]any) []st
 		}
 	}
 	return texts
+}
+
+func TestEvalViews_AppName(t *testing.T) {
+	runInParallel(t)
+
+	const (
+		alphaAttrs   = `{"adk":{"app_name":"alpha"}}`
+		betaAttrs    = `{"adk":{"app_name":"beta"}}`
+		missingAttrs = `{"adk":{}}`
+		emptyAttrs   = `{"adk":{"app_name":""}}`
+	)
+	type event struct {
+		attributes string
+		invocation string
+		text       string
+	}
+	tests := []struct {
+		name           string
+		events         []event
+		denyAttributes bool
+		wantByApp      map[string][]string
+	}{
+		{
+			name: "ambiguous legacy row stays NULL",
+			events: []event{
+				{attributes: alphaAttrs, invocation: "inv-1", text: "alpha reply"},
+				{attributes: betaAttrs, invocation: "inv-1", text: "beta reply"},
+				{attributes: missingAttrs, invocation: "inv-1", text: "legacy reply"},
+			},
+			wantByApp: map[string][]string{
+				"alpha":  {"alpha reply"},
+				"beta":   {"beta reply"},
+				"<NULL>": {"legacy reply"},
+			},
+		},
+		{
+			name: "legacy row inherits the only app in its invocation",
+			events: []event{
+				{attributes: alphaAttrs, invocation: "inv-1", text: "alpha reply"},
+				{attributes: emptyAttrs, invocation: "inv-1", text: "legacy reply"},
+			},
+			wantByApp: map[string][]string{"alpha": {"alpha reply", "legacy reply"}},
+		},
+		{
+			name: "invocation with no app stays NULL even when the session has an app",
+			events: []event{
+				{attributes: alphaAttrs, invocation: "inv-1", text: "alpha reply"},
+				{attributes: missingAttrs, invocation: "inv-2", text: "legacy invocation reply"},
+			},
+			wantByApp: map[string][]string{
+				"alpha":  {"alpha reply"},
+				"<NULL>": {"legacy invocation reply"},
+			},
+		},
+		{
+			name: "denied attributes hide the app and leave fallback scoping unchanged",
+			events: []event{
+				{attributes: alphaAttrs, invocation: "inv-1", text: "alpha reply"},
+				{attributes: betaAttrs, invocation: "inv-1", text: "beta reply"},
+			},
+			denyAttributes: true,
+			wantByApp:      map[string][]string{"<NULL>": {"alpha reply", "beta reply"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ProjectID: "p", DatasetID: "d", TableName: "t"}
+			if tc.denyAttributes {
+				cfg.PayloadColumnDenylist = []string{columnAttributes}
+			}
+			defs, err := cfg.EvalViewDefinitions()
+			if err != nil {
+				t.Fatalf("EvalViewDefinitions() error = %v", err)
+			}
+
+			var rows []map[string]any
+			for i, ev := range tc.events {
+				rows = append(rows, map[string]any{
+					"timestamp":     fmt.Sprintf("2026-09-01T00:00:%02d.000000Z", i),
+					"event_id":      fmt.Sprintf("ev-%d", i),
+					"event_type":    EventAgentResponse,
+					"agent":         "agent",
+					"session_id":    "shared-session",
+					"user_id":       "shared-user",
+					"invocation_id": ev.invocation,
+					"content":       fmt.Sprintf(`{"response":%q}`, ev.text),
+					"attributes":    ev.attributes,
+				})
+			}
+
+			for _, def := range defs {
+				t.Run(def.Name, func(t *testing.T) {
+					got := make(map[string][]string)
+					for _, row := range executeEvalViewSQL(t, def.Query, rows) {
+						app := "<NULL>"
+						if row.AppName != nil {
+							app = *row.AppName
+						}
+						if _, exists := got[app]; exists {
+							t.Fatalf("duplicate row for app_name %q", app)
+						}
+						got[app] = extractModelResponseTextsFromTrace(t, row.Trace)
+					}
+					if diff := cmp.Diff(tc.wantByApp, got); diff != "" {
+						t.Errorf("app_name and associated response texts mismatch (-want +got):\n%s", diff)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestEvalViews_SemanticExecution(t *testing.T) {
