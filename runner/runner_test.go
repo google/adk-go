@@ -28,7 +28,9 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/agent/parentmap"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -40,6 +42,20 @@ func TestRunner_findAgentToRun(t *testing.T) {
 	appName, userID, sessionID := "test", "userID", "sessionID"
 
 	agentTree := agentTree(t)
+	taskTree := taskTree(t)
+
+	says := func(author, scope string) *session.Event {
+		return &session.Event{Author: author, IsolationScope: scope, LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("hi", genai.RoleModel)}}
+	}
+	calls := func(author, scope, id string) *session.Event {
+		return &session.Event{Author: author, IsolationScope: scope, LLMResponse: model.LLMResponse{Content: &genai.Content{
+			Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "fn_name", ID: id}}},
+		}}}
+	}
+	text := genai.NewContentFromText("hi", genai.RoleUser)
+	answer := func(id string) *genai.Content {
+		return &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "fn_name", ID: id}}}}
+	}
 
 	tests := []struct {
 		name        string
@@ -106,12 +122,119 @@ func TestRunner_findAgentToRun(t *testing.T) {
 			rootAgent: agentTree.root,
 			wantAgent: agentTree.noTransferAgent,
 		},
+		{
+			name:        "text after another agent asked something, next to a task agent",
+			session:     createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{says("peer", "")}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			name:        "answer to a call, next to a task agent",
+			session:     createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{calls("peer", "", "fn_id")}),
+			userMessage: answer("fn_id"),
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			name: "answer to a call of a task agent",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "task_id"), calls("peer_task", "task_id", "fn_id"),
+			}),
+			userMessage: answer("fn_id"),
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			name: "answer to a call of a nested task agent",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "task_id"), calls("peer_task", "task_id", "nested_id"), calls("nested_task", "nested_id", "fn_id"),
+			}),
+			userMessage: answer("fn_id"),
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			// Its parent would start over from the first agent.
+			name:        "answer to a call of a task agent in a sequential agent",
+			session:     createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{calls("step_task", "", "fn_id")}),
+			userMessage: answer("fn_id"),
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.stepTask,
+		},
+		{
+			// The call that started the agent has returned already.
+			name: "answer to a call of a single_turn agent",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "single_id"), calls("peer_single", "", "fn_id"),
+			}),
+			userMessage: answer("fn_id"),
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peerSingle,
+		},
+		{
+			name: "text after a task agent asked something",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "task_id"), says("peer_task", "task_id"),
+			}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			name: "text after a nested task agent asked something",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "task_id"), calls("peer_task", "task_id", "nested_id"), says("nested_task", "nested_id"),
+			}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			// The next message goes to the task that is still open.
+			name: "text after an agent spoke over the question of a task agent",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("root", "", "task_id"), says("root_task", "task_id"), says("peer", ""),
+			}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.root,
+		},
+		{
+			name: "live session after an agent spoke over the question of a task agent",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("root", "", "task_id"), says("root_task", "task_id"), says("peer", ""),
+			}),
+			rootAgent: taskTree.root,
+			wantAgent: taskTree.peer,
+		},
+		{
+			name: "text after a task agent stopped halfway",
+			session: createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{
+				calls("peer", "", "task_id"), says("peer_task", ""),
+			}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
+		{
+			name:        "text after a single_turn agent",
+			session:     createSession(t, t.Context(), appName, userID, sessionID, []*session.Event{says("peer_single", "")}),
+			userMessage: text,
+			rootAgent:   taskTree.root,
+			wantAgent:   taskTree.peer,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			parents, err := parentmap.New(tt.rootAgent)
+			if err != nil {
+				t.Fatal(err)
+			}
 			r := &Runner{
 				rootAgent: tt.rootAgent,
+				parents:   parents,
 			}
 			gotAgent, err := r.findAgentToRun(tt.session, tt.userMessage)
 			if (err != nil) != tt.wantErr {
@@ -789,6 +912,30 @@ func agentTree(t *testing.T) agentTreeStruct {
 
 type agentTreeStruct struct {
 	root, noTransferAgent, allowsTransferAgent agent.Agent
+}
+
+// taskTree returns a tree in which both the root and the agent "peer" below it
+// have a task sub-agent. The one of "peer" has a task sub-agent itself. The root
+// also has a sequential agent with a task agent as its step.
+func taskTree(t *testing.T) taskTreeStruct {
+	t.Helper()
+
+	newAgent := func(name string, mode llmagent.Mode, subAgents ...agent.Agent) agent.Agent {
+		return must(llmagent.New(llmagent.Config{Name: name, Mode: mode, SubAgents: subAgents}))
+	}
+	nestedTask := newAgent("nested_task", llmagent.ModeTask)
+	peerTask := newAgent("peer_task", llmagent.ModeTask, nestedTask)
+	peerSingle := newAgent("peer_single", llmagent.ModeSingleTurn)
+	peer := newAgent("peer", llmagent.ModeChat, peerTask, peerSingle)
+	stepTask := newAgent("step_task", llmagent.ModeTask)
+	pipeline := must(sequentialagent.New(sequentialagent.Config{AgentConfig: agent.Config{Name: "pipeline", SubAgents: []agent.Agent{stepTask}}}))
+	root := newAgent("root", llmagent.ModeChat, newAgent("root_task", llmagent.ModeTask), peer, pipeline)
+
+	return taskTreeStruct{root: root, peer: peer, peerSingle: peerSingle, stepTask: stepTask}
+}
+
+type taskTreeStruct struct {
+	root, peer, peerSingle, stepTask agent.Agent
 }
 
 func must[T agent.Agent](a T, err error) T {

@@ -736,32 +736,10 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 			// iterator really is clean for a re-range.
 			rootCtx := llminternal.WithBoundMode(ctx, r.rootAgent.Name(), llmInternalState, rootMode)
 
-			hasTaskSubAgent := func() bool {
-				for _, subAgent := range r.rootAgent.SubAgents() {
-					if !isLlmAgent(subAgent) {
-						continue
-					}
-					llmInternalSubAgent := llminternal.Reveal(subAgent.(llminternal.Agent))
-					if llmInternalSubAgent.Mode == llminternal.ModeTask {
-						return true
-					}
-				}
-				return false
-			}
-
-			var agentToRun agent.Agent
-
-			// when the chat coordinator has task-mode sub-agents,
-			// the wrapper handles delegation via ctx.run_node. Don't let
-			// the legacy sub-agent picker bypass the coordinator on resume.
-			if hasTaskSubAgent() {
-				agentToRun = r.rootAgent
-			} else {
-				agentToRun, err = r.findAgentToRun(storedSession, msg)
-				if err != nil {
-					yield(nil, err)
-					return
-				}
+			agentToRun, err := r.findAgentToRun(storedSession, msg)
+			if err != nil {
+				yield(nil, err)
+				return
 			}
 
 			r.runNode(rootCtx, storedSession, agentToRun, msg, cfg, options, yield)
@@ -1448,17 +1426,33 @@ func findActiveTaskIsolationScope(sess session.Session) string {
 }
 
 // findAgentToRun returns the agent that should handle the next request based on
-// session history.
+// session history. An agent inside a task delegation is replaced by the agent
+// that delegated the task, which resumes it.
 func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (agent.Agent, error) {
 	if event := utils.FunctionCallEvent(session.Events(), msg); event != nil {
 		subAgent := r.rootAgent.FindAgent(event.Author)
 		if subAgent != nil {
-			return subAgent, nil
+			// A single_turn agent answers itself: the tool call that started it
+			// has returned already, so its parent has nothing to resume.
+			return r.delegatorOf(subAgent, llminternal.ModeTask), nil
 		}
 		log.Printf("Function call from an unknown agent: %s, event id: %s", event.Author, event.ID) //nolint:forbidigo // pre-slog call site
 	}
 
 	events := session.Events()
+
+	// While a task waits for the user, no other agent sees the message (see
+	// appendMessageToSession), even if one has spoken since. The scope of a
+	// delegated task is the ID of the call that started it. Live messages have
+	// no scope, and msg is nil then.
+	if msg != nil {
+		if event := findEventByFunctionCallID(session, findActiveTaskIsolationScope(session)); event != nil {
+			if subAgent := r.rootAgent.FindAgent(event.Author); subAgent != nil {
+				return r.delegatorOf(subAgent, llminternal.ModeTask), nil
+			}
+		}
+	}
+
 	for i := events.Len() - 1; i >= 0; i-- {
 		event := events.At(i)
 
@@ -1474,12 +1468,27 @@ func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (ag
 		}
 
 		if r.isTransferableAcrossAgentTree(subAgent) {
-			return subAgent, nil
+			return r.delegatorOf(subAgent, llminternal.ModeTask, llminternal.ModeSingleTurn), nil
 		}
 	}
 
 	// Falls back to root agent if no suitable agents are found in the session.
 	return r.rootAgent, nil
+}
+
+// delegatorOf returns the parent of the outermost agent with one of the modes
+// among a and its ancestors, or a itself when there is none. Only an LLM agent
+// delegates: a sequential agent, for example, would start over.
+func (r *Runner) delegatorOf(a agent.Agent, modes ...llminternal.Mode) agent.Agent {
+	delegator := a
+	for cur := a; cur != nil; {
+		parent := r.parents[cur.Name()]
+		if llmAgent, ok := cur.(llminternal.Agent); ok && isLlmAgent(parent) && slices.Contains(modes, llminternal.Reveal(llmAgent).Mode) {
+			delegator = parent
+		}
+		cur = parent
+	}
+	return delegator
 }
 
 // isInGraphWorkflow reports whether a or one of its ancestors is a graph

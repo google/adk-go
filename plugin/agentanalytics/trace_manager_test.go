@@ -7114,66 +7114,53 @@ func TestRunner_ResumedTaskThenTransferBack_ClosesEverySpan(t *testing.T) {
 		return a
 	}
 
+	// newDelegator returns a chat agent whose task agent asks the user, and
+	// which transfers to the agent back when the task has finished.
+	newDelegator := func(name, back string) (agent.Agent, []*scriptedLLM) {
+		taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
+		task := newAgent(llmagent.Config{
+			Name: name + "_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
+		})
+		chatModel := &scriptedLLM{responses: []*model.LLMResponse{
+			call(name+"_task", map[string]any{"request": "pick a color"}),
+			call("transfer_to_agent", map[string]any{"agent_name": back}),
+		}}
+		chat := newAgent(llmagent.Config{Name: name, Description: "delegates", SubAgents: []agent.Agent{task}, Model: chatModel})
+		return chat, []*scriptedLLM{taskModel, chatModel}
+	}
+	// newParent returns a chat agent with two delegators, first and second. Both
+	// tasks wait for the user after turn 1. The reply resumes the later one. When
+	// second has transferred back, the parent transfers to first, so the task of
+	// first resumes below a parent that is still running.
+	newParent := func(name string) (agent.Agent, []*scriptedLLM) {
+		first, firstModels := newDelegator("first", name)
+		second, secondModels := newDelegator("second", name)
+		parentModel := &scriptedLLM{responses: []*model.LLMResponse{
+			call("transfer_to_agent", map[string]any{"agent_name": "first"}),
+			call("transfer_to_agent", map[string]any{"agent_name": "second"}), text("waiting for the user"),
+			call("transfer_to_agent", map[string]any{"agent_name": "first"}), text("all done"),
+		}}
+		parent := newAgent(llmagent.Config{
+			Name: name, Description: "transfers", SubAgents: []agent.Agent{first, second}, Model: parentModel,
+		})
+		return parent, slices.Concat(firstModels, secondModels, []*scriptedLLM{parentModel})
+	}
+
 	for _, tc := range []struct {
 		name      string
 		setupRoot func() (agent.Agent, []*scriptedLLM)
 	}{
 		{
-			name: "direct parent",
-			setupRoot: func() (agent.Agent, []*scriptedLLM) {
-				taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
-				helperTask := newAgent(llmagent.Config{
-					Name: "helper_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
-				})
-				helperModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("helper_task", map[string]any{"request": "pick a color"}),
-					call("transfer_to_agent", map[string]any{"agent_name": "coord"}),
-				}}
-				helper := newAgent(llmagent.Config{
-					Name: "helper", Description: "delegates", SubAgents: []agent.Agent{helperTask}, Model: helperModel,
-				})
-				// Having a task child makes the runner restart at coord on turn 2.
-				coordTask := newAgent(llmagent.Config{Name: "coord_task", Description: "unused", Mode: llmagent.ModeTask, Model: &scriptedLLM{}})
-				coordModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("waiting for the user"),
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("all done"),
-				}}
-				coord := newAgent(llmagent.Config{
-					Name: "coord", SubAgents: []agent.Agent{coordTask, helper}, Model: coordModel,
-				})
-				return coord, []*scriptedLLM{taskModel, helperModel, coordModel}
-			},
+			name:      "direct parent",
+			setupRoot: func() (agent.Agent, []*scriptedLLM) { return newParent("coord") },
 		},
 		{
 			name: "intermediate chat agent",
 			setupRoot: func() (agent.Agent, []*scriptedLLM) {
-				taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
-				helperTask := newAgent(llmagent.Config{
-					Name: "helper_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
-				})
-				helperModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("helper_task", map[string]any{"request": "pick a color"}),
-					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
-				}}
-				helper := newAgent(llmagent.Config{
-					Name: "helper", Description: "delegates", SubAgents: []agent.Agent{helperTask}, Model: helperModel,
-				})
-				midModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("mid waiting"),
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("mid done"),
-				}}
-				mid := newAgent(llmagent.Config{
-					Name: "mid", Description: "intermediate", SubAgents: []agent.Agent{helper}, Model: midModel,
-				})
-				coordTask := newAgent(llmagent.Config{Name: "coord_task", Description: "unused", Mode: llmagent.ModeTask, Model: &scriptedLLM{}})
-				coordModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
-					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
-				}}
-				coord := newAgent(llmagent.Config{
-					Name: "coord", SubAgents: []agent.Agent{coordTask, mid}, Model: coordModel,
-				})
-				return coord, []*scriptedLLM{taskModel, helperModel, midModel, coordModel}
+				mid, models := newParent("mid")
+				coordModel := &scriptedLLM{responses: []*model.LLMResponse{call("transfer_to_agent", map[string]any{"agent_name": "mid"})}}
+				coord := newAgent(llmagent.Config{Name: "coord", SubAgents: []agent.Agent{mid}, Model: coordModel})
+				return coord, append(models, coordModel)
 			},
 		},
 	} {
