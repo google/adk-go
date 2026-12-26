@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -84,7 +85,7 @@ func TestHandleFunctionCalls_Streaming(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(3) // We expect 3 chunks
 
-		streams := newToolStreams(func(req agent.LiveRequest) error {
+		streams := newToolStreams(func(_ context.Context, req agent.LiveRequest) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if req.Content != nil && len(req.Content.Parts) > 0 {
@@ -255,9 +256,18 @@ func TestHandleFunctionCalls_CustomStreamingToolPanic(t *testing.T) {
 	})
 
 	t.Run("live", func(t *testing.T) {
-		streams := newToolStreams(nil)
+		sent := make(chan agent.LiveRequest, 1)
+		streams := newToolStreams(func(_ context.Context, req agent.LiveRequest) error { sent <- req; return nil })
 		if _, err := (&Flow{}).handleLiveFunctionCalls(newInvCtx(t), toolsDict, resp, streams); err != nil {
 			t.Fatal(err)
+		}
+		select {
+		case req := <-sent:
+			if req.Content.Parts[0].FunctionResponse.Response["error"] != "Invoking `custom_stream()` failed with an internal error." {
+				t.Fatal("expected a sanitized internal error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing live tool error")
 		}
 		// Wait for the goroutine that runs the tool to finish. An unrecovered
 		// panic in it ends the test process.
@@ -364,32 +374,28 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		DelayMS int `json:"delay_ms"`
 	}
 
-	var cancelCount int
-	var cancelMu sync.Mutex
-	var started, exited sync.WaitGroup
-	started.Add(2)
-	exited.Add(2)
-
+	started := make(chan struct{}, 2)
+	stopped := make(chan struct{}, 2)
 	handler := func(ctx agent.Context, args Args) iter.Seq2[string, error] {
 		return func(yield func(string, error) bool) {
-			started.Done()
-			defer exited.Done()
+			started <- struct{}{}
+			defer func() { stopped <- struct{}{} }()
 			for i := 0; ; i++ {
 				time.Sleep(time.Millisecond)
-				select {
-				case <-ctx.Done():
-					cancelMu.Lock()
-					cancelCount++
-					cancelMu.Unlock()
-					return
-				default:
-				}
-				if !yield(fmt.Sprintf("number %d", i), nil) {
-					cancelMu.Lock()
-					cancelCount++
-					cancelMu.Unlock()
+				if ctx.Err() != nil || !yield(fmt.Sprintf("number %d", i), nil) {
 					return
 				}
+			}
+		}
+	}
+
+	waitForBoth := func(signal <-chan struct{}, state string) {
+		t.Helper()
+		for range 2 {
+			select {
+			case <-signal:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("timed out waiting for both streams to %s", state)
 			}
 		}
 	}
@@ -447,7 +453,9 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 	if got := trackedStreamCountFor(streams, "count_forever"); got != 2 {
 		t.Fatalf("expected 2 tracked streams, found: %d", got)
 	}
-	started.Wait()
+
+	// A stop before handler entry can legitimately prevent it from starting.
+	waitForBoth(started, "start")
 
 	respStop := &model.LLMResponse{
 		Content: &genai.Content{
@@ -481,14 +489,7 @@ func TestHandleFunctionCalls_LiveControlPlane(t *testing.T) {
 		t.Errorf("unexpected stop status: %s", status)
 	}
 
-	exited.Wait()
-
-	cancelMu.Lock()
-	gotCancels := cancelCount
-	cancelMu.Unlock()
-	if gotCancels != 2 {
-		t.Errorf("expected exactly 2 goroutines to be canceled, got: %d", gotCancels)
-	}
+	waitForBoth(stopped, "stop")
 
 	if got := trackedStreamCount(streams); got != 0 {
 		t.Errorf("expected registry to be empty after cancellation, got: %d", got)
@@ -562,7 +563,7 @@ func (argEditingStreamTool) RunStream(_ agent.Context, args any) iter.Seq2[strin
 // event.
 func TestHandleFunctionCalls_LiveStreamingToolArgEditsDoNotReachTheCallEvent(t *testing.T) {
 	sent := make(chan struct{}, 1)
-	streams := newToolStreams(func(agent.LiveRequest) error {
+	streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 		sent <- struct{}{}
 		return nil
 	})
@@ -604,7 +605,7 @@ func TestHandleFunctionCalls_LiveStreamingToolGetsItsOwnArgs(t *testing.T) {
 
 	t.Run("a before-tool callback that keeps args", func(t *testing.T) {
 		sent := make(chan struct{}, 1)
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sent <- struct{}{}
 			return nil
 		})
@@ -908,7 +909,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 	t.Run("live mode: before-tool callback keeps the stream from starting", func(t *testing.T) {
 		streamTool, rec := newStreamTool(t, nil)
 		var sends atomic.Int64
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sends.Add(1)
 			return nil
 		})
@@ -935,7 +936,7 @@ func TestHandleFunctionCalls_StreamingToolCallbacks(t *testing.T) {
 		streamTool, _ := newStreamTool(t, nil)
 		var sent sync.WaitGroup
 		sent.Add(1)
-		streams := newToolStreams(func(agent.LiveRequest) error {
+		streams := newToolStreams(func(context.Context, agent.LiveRequest) error {
 			sent.Done()
 			return nil
 		})

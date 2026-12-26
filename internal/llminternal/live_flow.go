@@ -158,10 +158,14 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 		r := &liveRun{
 			flow:       f,
 			sess:       sess,
-			streams:    newToolStreams(sess.Send),
+			streams:    newToolStreams(sess.send),
 			audioCache: audioCache,
 		}
-		r.run(ctx, client, liveRunConfig)
+		r.streams.done = sess.done
+		// Streams survive dispatch and reconnects, but end with the live run.
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		r.run(ctx.WithContext(runCtx), client, liveRunConfig)
 	}()
 
 	return sess, sess.recvIter(), nil
@@ -294,6 +298,7 @@ func (r *liveRun) handleModelEvent(ctx agent.InvocationContext, ev *session.Even
 	if len(fnCalls) == 0 {
 		return nil, false, nil
 	}
+	r.streams.beginBatch()
 	respEv, err := r.flow.handleLiveFunctionCalls(ctx, r.tools, &callResp, r.streams)
 	if err != nil {
 		return nil, true, err
@@ -301,16 +306,25 @@ func (r *liveRun) handleModelEvent(ctx agent.InvocationContext, ev *session.Even
 	if respEv == nil {
 		return nil, false, nil
 	}
+	// OnEvent callbacks may mutate the published response while the sender
+	// is still encoding it.
+	response := respEv.LLMResponse
+	response.Content = copyContent(response.Content)
+	for fr := range response.FunctionResponses() {
+		if fr.Response != nil {
+			fr.Response = cloneArgs(fr.Response)
+		}
+	}
 	if !r.sess.pushEvent(ctx, respEv) {
 		return nil, true, nil
 	}
-	for fr := range respEv.LLMResponse.FunctionResponses() {
+	for fr := range response.FunctionResponses() {
 		if fr.Name == "task_completed" {
 			time.Sleep(100 * time.Millisecond)
 			return nil, true, nil
 		}
 	}
-	return respEv.LLMResponse.Content, false, nil
+	return response.Content, false, nil
 }
 
 // liveConnResult summarizes how a single live WebSocket connection ended.
@@ -335,6 +349,8 @@ type liveConnLoop struct {
 	liveSessionID string
 	eventsCh      chan *session.Event
 	errCh         chan liveConnError
+	responses     chan *genai.Content
+	written       chan struct{}
 	// latestHandle is written only by receiveFromServer and read in
 	// dialAndServe's defer after wg.Wait() joins receiveFromServer.
 	latestHandle string
@@ -342,22 +358,22 @@ type liveConnLoop struct {
 
 func (r *liveRun) newConnLoop() *liveConnLoop {
 	return &liveConnLoop{
-		run:      r,
-		eventsCh: make(chan *session.Event),
-		// Producers must guard sends with connCtx: once a reconnect (or any
-		// teardown) abandons these unbuffered channels, dialAndServe's deferred
-		// cancelConn is what unblocks them (issue #1152).
-		errCh: make(chan liveConnError),
+		run:       r,
+		eventsCh:  make(chan *session.Event),
+		responses: make(chan *genai.Content),
+		written:   make(chan struct{}),
+		// Each pump reports at most once. Preserve a disconnect received
+		// while the event loop is blocked in a tool or callback.
+		errCh: make(chan liveConnError, 2),
 	}
 }
 
 // dialAndServe establishes one live WebSocket connection and runs its
 // server-receive/server-send pumps and event loop until teardown or error.
-// Opening and deferring close/join in the same function guarantees every
-// post-connect exit path releases the socket (which genai dials with a
-// context-less dialer) and joins both pumps before returning, so an old
-// sendToServer pump can never outlive the connection or compete with a
-// reconnected one on sess.inputCh.
+// Teardown closes the socket and joins the receiver. Before reconnecting,
+// it also waits for the sender so two connections cannot compete for
+// sess.inputCh. Terminal cancellation can return while the sender is still
+// inside a custom marshaler.
 func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.Client, connectCfg *genai.LiveConnectConfig, history []*genai.Content) (res liveConnResult) {
 	// TODO(kdroste): refactor underlying context
 	connCtx, cancelConn := context.WithCancel(ctx)
@@ -378,12 +394,28 @@ func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.C
 	c.conn = googlellm.NewLiveConnection(rawConn, c.run.flow.Model.Name())
 
 	var wg sync.WaitGroup
-	defer func() {
+	var senderDone chan struct{}
+	closeConn := sync.OnceFunc(func() {
 		cancelConn()
 		// Close explicitly: genai dials the live socket with a context-less
 		// websocket.DefaultDialer.Dial, so only Close releases it.
 		_ = c.conn.Close()
+	})
+	defer func() {
+		closeConn()
 		wg.Wait()
+		// A user marshaler can block independently of socket closure. Join
+		// the writer before reconnecting, but let terminal cancellation win.
+		if senderDone != nil {
+			select {
+			case <-senderDone:
+			case <-ctx.Done():
+				c.run.sess.setFinalError(ctx.Err())
+				res = liveConnResult{}
+			case <-c.run.sess.done:
+				res = liveConnResult{}
+			}
+		}
 		res.resumptionHandle = c.latestHandle
 	}()
 
@@ -396,29 +428,27 @@ func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.C
 	}
 
 	wg.Go(func() { c.receiveFromServer(ctx, connCtx) })
-	wg.Go(func() { c.sendToServer(ctx, connCtx) })
+	senderDone = make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		c.sendToServer(ctx, connCtx)
+	}()
 
-	// pendingSend holds a function response awaiting delivery to the model,
-	// queued on sess.inputCh so sendToServer is the connection's only writer;
-	// a direct write from this loop races it and panics (#1819). It lives on
-	// this connection, so a response pending when the socket drops is
-	// discarded with the socket (tracked on #1819).
+	// Only sendToServer writes the socket. Hold the next batch until it
+	// acknowledges the write, not just the handoff to the sender.
+	eventCase := c.eventsCh
+	var responseCase chan *genai.Content
 	var pendingSend *genai.Content
 	var deliveredContent bool
-
-	for {
-		// Arm the inputCh send only while a response is pending, and hold
-		// further events until it is delivered, so a second tool response
-		// cannot overwrite the first (nil channel cases never fire in select).
-		eventCase := c.eventsCh
-		var inputCase chan agent.LiveRequest
-		var inputReq agent.LiveRequest
-		if pendingSend != nil {
-			inputCase = c.run.sess.inputCh
-			inputReq = agent.LiveRequest{Content: pendingSend}
-			eventCase = nil
+	var ce liveConnError
+	for ce.err == nil {
+		// A write on a half-closed socket can succeed. Give an already
+		// reported disconnect priority over dispatch and acknowledgment.
+		select {
+		case ce = <-c.errCh:
+			continue
+		default:
 		}
-
 		select {
 		case ev := <-eventCase:
 			// Check before handleModelEvent: downstream OnEvent plugins may
@@ -434,29 +464,23 @@ func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.C
 			if stop {
 				return liveConnResult{}
 			}
-			pendingSend = toolResp
-		case inputCase <- inputReq:
-			pendingSend = nil
-		case ce := <-c.errCh:
-			if isResumable(ce.err) {
-				log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
-				// Score the connection's life from where the error was
-				// produced, not from here: this loop also runs tools and
-				// blocks on the caller, and crediting that time as uptime
-				// would let a flapping backend pass as healthy.
-				return liveConnResult{
-					resumableErr:     ce.err,
-					uptime:           ce.at.Sub(connectedAt),
-					deliveredContent: deliveredContent,
-				}
+			if toolResp != nil {
+				pendingSend = toolResp
+				responseCase = c.responses
+				eventCase = nil
 			}
-			// Buffer the terminal error before deferred socket teardown so a
-			// caller parked in Send never deadlocks waiting on outputCh, and a
-			// peer reacting to TCP close cannot race sess.Close() ahead of it.
-			// RunLive's deferred Close closes sess.done after teardown finishes,
-			// unblocking Send and delivering finalErr via recvIter.
-			c.run.sess.setFinalError(ce.err)
-			return liveConnResult{}
+		case responseCase <- pendingSend:
+			responseCase = nil
+		case <-c.written:
+			select {
+			case ce = <-c.errCh:
+				continue
+			default:
+			}
+			close(c.run.streams.pending)
+			eventCase = c.eventsCh
+			pendingSend = nil
+		case ce = <-c.errCh:
 		case <-c.run.sess.done:
 			return liveConnResult{}
 		case <-ctx.Done():
@@ -464,6 +488,39 @@ func (c *liveConnLoop) dialAndServe(ctx agent.InvocationContext, client *genai.C
 			return liveConnResult{}
 		}
 	}
+	if isResumable(ce.err) {
+		if pendingSend != nil {
+			// A dropped response is not replayed (#1819). Retire the old
+			// writer before a stream can send anything on the next connection.
+			closeConn()
+			select {
+			case <-senderDone:
+				close(c.run.streams.pending)
+			case <-ctx.Done():
+				c.run.sess.setFinalError(ctx.Err())
+				return liveConnResult{}
+			case <-c.run.sess.done:
+				return liveConnResult{}
+			}
+		}
+		log.Printf("Connection error, attempting to resume: %v\n", ce.err) //nolint:forbidigo // pre-slog call site
+		// Score the connection's life from where the error was
+		// produced, not from here: this loop also runs tools and
+		// blocks on the caller, and crediting that time as uptime
+		// would let a flapping backend pass as healthy.
+		return liveConnResult{
+			resumableErr:     ce.err,
+			uptime:           ce.at.Sub(connectedAt),
+			deliveredContent: deliveredContent,
+		}
+	}
+	// pushError would park here until the consumer pulls from
+	// outputCh, but the consumer may already be blocked in Send,
+	// which only Close can release. Buffer the terminal error so
+	// the iterator can deliver it; RunLive's deferred Close ends
+	// waits in Send and recvIter when this goroutine returns.
+	c.run.sess.setFinalError(ce.err)
+	return liveConnResult{}
 }
 
 func (c *liveConnLoop) receiveFromServer(ctx agent.InvocationContext, connCtx context.Context) {
@@ -502,6 +559,16 @@ func (c *liveConnLoop) sendToServer(ctx agent.InvocationContext, connCtx context
 		select {
 		case <-connCtx.Done():
 			return
+		case content := <-c.responses:
+			if err := c.conn.SendContent(connCtx, content); err != nil {
+				c.reportErr(connCtx, err)
+				return
+			}
+			select {
+			case c.written <- struct{}{}:
+			case <-connCtx.Done():
+				return
+			}
 		case req := <-c.run.sess.inputCh:
 			if connCtx.Err() != nil {
 				return

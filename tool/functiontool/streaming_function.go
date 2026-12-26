@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/typeutil"
 	"google.golang.org/adk/v2/model"
@@ -154,20 +155,27 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 			}
 		}()
 
+		failBeforeHandler := func(err error) {
+			yield("", &toolerror.BeforeHandler{ToolName: f.Name(), CallID: ctx.FunctionCallID(), Err: err})
+		}
 		m, ok := args.(map[string]any)
 		if !ok {
-			yield("", fmt.Errorf("unexpected args type, got: %T", args))
+			failBeforeHandler(fmt.Errorf("unexpected args type, got: %T", args))
 			return
 		}
-		input, err := typeutil.ConvertToWithJSONSchema[map[string]any, TArgs](m, f.inputSchema)
+		input, validationFailed, err := typeutil.ConvertWithValidationResult[map[string]any, TArgs](m, f.inputSchema)
 		if err != nil {
-			yield("", err)
+			if validationFailed {
+				failBeforeHandler(err)
+			} else {
+				yield("", unmarkPreflight(err))
+			}
 			return
 		}
 
 		if confirmation := ctx.ToolConfirmation(); confirmation != nil {
 			if !confirmation.Confirmed {
-				yield("", fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected))
+				failBeforeHandler(fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRejected))
 				return
 			}
 		} else {
@@ -182,19 +190,35 @@ func (f *streamingFunctionTool[TArgs]) RunStream(ctx agent.Context, args any) it
 					fmt.Sprintf("Please approve or reject the tool call %s() by responding with a FunctionResponse with an expected ToolConfirmation payload.",
 						f.Name()), nil)
 				if err != nil {
-					yield("", err)
+					failBeforeHandler(err)
 					return
 				}
 				ctx.Actions().SkipSummarization = true
-				yield("", fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired))
+				failBeforeHandler(fmt.Errorf("error tool %q %w", f.Name(), tool.ErrConfirmationRequired))
 				return
 			}
 		}
 
 		for res, err := range f.handler(ctx, input) {
-			if !yield(res, err) {
+			if !yield(res, unmarkPreflight(err)) {
 				return
 			}
 		}
 	}
 }
+
+// A decoder or handler can return a captured preflight error. Hide only
+// that marker from the live classifier, keeping ordinary errors intact.
+func unmarkPreflight(err error) error {
+	if _, marked := err.(*toolerror.BeforeHandler); marked {
+		return &handlerError{err: err}
+	}
+	return err
+}
+
+// handlerError keeps application errors from handlers and JSON conversions opaque
+// to the live model while preserving their text and cause for direct callers.
+type handlerError struct{ err error }
+
+func (e *handlerError) Error() string { return e.err.Error() }
+func (e *handlerError) Unwrap() error { return e.err }

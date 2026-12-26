@@ -27,40 +27,49 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/internal/toolinternal"
 )
 
 type toolStream struct {
+	wireID   string
 	toolName string
 	cancel   context.CancelFunc
+	pending  <-chan struct{}
 }
 
 // toolStreams tracks and runs active streaming tool invocations for a live run.
 type toolStreams struct {
-	sendFn  func(agent.LiveRequest) error
+	sendFn func(context.Context, agent.LiveRequest) error
+	done   <-chan struct{}
+	// The live loop sets pending before dispatch. Each registration captures
+	// its own batch so delayed workers cannot wait on the next batch.
+	pending chan struct{}
 	mu      sync.Mutex
 	streams map[*toolStream]struct{}
 }
 
-func newToolStreams(send func(agent.LiveRequest) error) *toolStreams {
+func newToolStreams(send func(context.Context, agent.LiveRequest) error) *toolStreams {
 	return &toolStreams{sendFn: send}
 }
 
 // start registers streamTool and launches its background stream goroutine.
 // Registration completes synchronously before start returns so an immediate
 // cancelAllFor call finds the stream even before its goroutine is scheduled.
-func (ts *toolStreams) start(toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
-	cancelCtx, cancel := toolCtx.WithAgentCancel()
+func (ts *toolStreams) start(invocation agent.InvocationContext, wireID string, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
+	// The dispatch task may end while its stream is still running.
+	cancelCtx, cancel := context.WithCancel(invocation)
 	cancelToolCtx := &cancelledToolContext{
 		Context:   toolCtx,
 		cancelCtx: cancelCtx,
 	}
 	stream := ts.register(streamTool.Name(), cancel)
+	stream.wireID = wireID
 	go ts.run(stream, cancelToolCtx, streamTool, args)
 }
 
 func (ts *toolStreams) register(toolName string, cancel context.CancelFunc) *toolStream {
-	stream := &toolStream{toolName: toolName, cancel: cancel}
+	stream := &toolStream{toolName: toolName, cancel: cancel, pending: ts.pending}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	if ts.streams == nil {
@@ -103,9 +112,37 @@ func (ts *toolStreams) cancelAllFor(toolName string) bool {
 	return true
 }
 
+func (ts *toolStreams) beginBatch() chan struct{} {
+	ts.pending = make(chan struct{})
+	return ts.pending
+}
+
+func (ts *toolStreams) waitPendingSent(ctx context.Context, pending <-chan struct{}) bool {
+	if pending != nil {
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			return false
+		case <-ts.done:
+			return false
+		}
+	}
+	// A stop or close may have arrived before the worker was scheduled.
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ts.done:
+		return false
+	default:
+		return true
+	}
+}
+
 func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool toolinternal.StreamingFunctionTool, args map[string]any) {
 	defer ts.finish(stream)
-	if toolCtx.Err() != nil {
+	// A stream may hold a lock across yield that a sibling needs to finish
+	// the batch. Wait before entering the iterator.
+	if !ts.waitPendingSent(toolCtx, stream.pending) {
 		return
 	}
 	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
@@ -115,7 +152,17 @@ func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool
 		default:
 		}
 		if err != nil {
-			fmt.Printf("Error in streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
+			if ts.sendFn != nil {
+				errorContent := &genai.Content{
+					Role: "user",
+					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{
+						ID: stream.wireID, Name: streamTool.Name(),
+						Response: map[string]any{"error": streamingToolErrorMessage(streamTool.Name(), toolCtx.FunctionCallID(), err)},
+					}}},
+				}
+				// A failed send means the session is already closing.
+				_ = ts.sendFn(toolCtx, agent.LiveRequest{Content: errorContent})
+			}
 			return
 		}
 		if ts.sendFn == nil {
@@ -129,11 +176,25 @@ func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool
 				},
 			},
 		}
-		if err := ts.sendFn(agent.LiveRequest{Content: updatedContent}); err != nil {
+		if err := ts.sendFn(toolCtx, agent.LiveRequest{Content: updatedContent}); err != nil {
 			fmt.Printf("Failed to send content from streaming tool %s: %v\n", streamTool.Name(), err) //nolint:forbidigo // pre-slog call site
 			return
 		}
 	}
+}
+
+// streamingToolErrorMessage preserves schema validation and confirmation
+// messages; other live failures use the same generic response as adk-python.
+// Unlike Python, Go does not log raw failures because tools may return private data.
+func streamingToolErrorMessage(toolName, callID string, err error) string {
+	if before, ok := err.(*toolerror.BeforeHandler); ok && before.ToolName == toolName && before.CallID == callID {
+		return before.Error()
+	}
+	return streamingToolInternalError(toolName)
+}
+
+func streamingToolInternalError(toolName string) string {
+	return fmt.Sprintf("Invoking `%s()` failed with an internal error.", toolName)
 }
 
 // collectStream runs streamTool synchronously for a non-live turn, aggregating
@@ -203,6 +264,11 @@ func (c *cancelledToolContext) Value(key any) any {
 	if c == nil || c.cancelCtx == nil {
 		return nil
 	}
+	if c.Context != nil {
+		if v := context.WithoutCancel(c.Context).Value(key); v != nil {
+			return v
+		}
+	}
 	return c.cancelCtx.Value(key)
 }
 
@@ -210,3 +276,14 @@ func (c *cancelledToolContext) Value(key any) any {
 // would also drop the import, breaking the build for an unrelated reason. This
 // fails on the type.
 var _ adkcontext.Source = (*cancelledToolContext)(nil)
+
+// Child contexts follow the stream lifetime rather than the dispatch task.
+func (c *cancelledToolContext) WithAgentCancel() (agent.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(c)
+	return &cancelledToolContext{Context: c.Context, cancelCtx: ctx}, cancel
+}
+
+func (c *cancelledToolContext) WithAgentTimeout(timeout time.Duration) (agent.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(c, timeout)
+	return &cancelledToolContext{Context: c.Context, cancelCtx: ctx}, cancel
+}
