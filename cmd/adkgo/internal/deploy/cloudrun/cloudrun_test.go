@@ -49,6 +49,7 @@ func resetFlags(t *testing.T, entryPointPath, a2aAgentCardURL string) {
 		}
 		f.Changed = false
 	}
+	cloudrunCmd.PersistentFlags().Lookup("service_account").Changed = false
 	flags.source.entryPointPath = entryPointPath
 	flags.build.tempDir = t.TempDir()
 	flags.cloudRun.a2aAgentCardURL = a2aAgentCardURL
@@ -236,6 +237,12 @@ func TestComputeFlags_RejectionLeavesNoTempDir(t *testing.T) {
 		"oidc value that is a flag": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
 			setValidTriggerOIDCPairs(f)
 			f.cloudRun.pubsubTrigger.oidcAudience = "--eventarc_oidc_audience"
+		}},
+		"service account that is a flag": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
+			f.gcloud.serviceAccount = "--region"
+		}},
+		"service account passed empty": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
+			f.gcloud.serviceAccountPassed = true
 		}},
 		"oidc flag passed empty": {"main.go", "http://127.0.0.1:8081", func(f *deployCloudRunFlags) {
 			f.cloudRun.eventarc = true
@@ -905,5 +912,98 @@ func TestComputeFlags_RejectsTriggerOIDCValueStartingWithADash(t *testing.T) {
 				t.Errorf("computeFlags() = %v, want an error containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// gcloudDeployArgs omits --service-account unless one was asked for, so gcloud
+// keeps its own behavior: a new service runs as the project's default compute
+// service account, and an existing service keeps the account it already has.
+func TestGcloudDeployArgs_OmitsServiceAccountByDefault(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.cloudRun.serviceName = "my-agent"
+	flags.gcloud.region = "us-central1"
+	flags.gcloud.projectName = "my-project"
+
+	want := []string{
+		"run", "deploy", "my-agent",
+		"--source", ".",
+		"--set-secrets=GOOGLE_API_KEY=GOOGLE_API_KEY:latest",
+		"--region", "us-central1",
+		"--project", "my-project",
+		"--ingress", "all",
+		"--no-allow-unauthenticated",
+	}
+	if got := flags.gcloudDeployArgs(); !slices.Equal(got, want) {
+		t.Errorf("gcloudDeployArgs() = %q, want %q", got, want)
+	}
+}
+
+// The account is one --service-account=<email> argument, so gcloud cannot read
+// the value as a separate flag.
+func TestGcloudDeployArgs_PassesServiceAccountAsOneArgument(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.cloudRun.serviceName = "my-agent"
+	flags.gcloud.serviceAccount = " runner@my-project.iam.gserviceaccount.com "
+
+	var got []string
+	for _, arg := range flags.gcloudDeployArgs() {
+		if strings.HasPrefix(arg, "--service-account") {
+			got = append(got, arg)
+		}
+	}
+	want := []string{"--service-account=runner@my-project.iam.gserviceaccount.com"}
+	if !slices.Equal(got, want) {
+		t.Errorf("service account arguments = %q, want %q", got, want)
+	}
+}
+
+func TestComputeFlags_RejectsServiceAccountTakenFromTheNextFlag(t *testing.T) {
+	for _, account := range []string{"--region", "-p", " --project=evil"} {
+		resetFlags(t, "main.go", "http://127.0.0.1:8081")
+		flags.gcloud.serviceAccount = account
+		if err := flags.computeFlags(); err == nil {
+			t.Errorf("computeFlags() with serviceAccount %q = nil, want an error", account)
+		}
+	}
+}
+
+func TestComputeFlags_AcceptsServiceAccount(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	flags.gcloud.serviceAccount = "runner@my-project.iam.gserviceaccount.com"
+	if err := flags.computeFlags(); err != nil {
+		t.Errorf("computeFlags() with a service account = %v, want nil", err)
+	}
+}
+
+func TestCloudRunCommandBindsServiceAccountFlag(t *testing.T) {
+	resetFlags(t, "main.go", "http://127.0.0.1:8081")
+	if err := cloudrunCmd.ParseFlags([]string{"--service_account=runner@my-project.iam.gserviceaccount.com"}); err != nil {
+		t.Fatalf("ParseFlags() = %v", err)
+	}
+	if got, want := flags.gcloud.serviceAccount, "runner@my-project.iam.gserviceaccount.com"; got != want {
+		t.Errorf("serviceAccount = %q, want %q", got, want)
+	}
+	cloudrunCmd.PersistentFlags().Lookup("service_account").Changed = false
+}
+
+// A --service_account passed empty or blank, such as "$RUNTIME_SA" with the
+// variable unset, fails before deploying instead of using the default identity.
+func TestComputeFlags_RejectsEmptyServiceAccount(t *testing.T) {
+	for _, args := range [][]string{
+		{"--service_account="},
+		{"--service_account", ""},
+		{"--service_account", "   "},
+	} {
+		resetFlags(t, "main.go", "http://127.0.0.1:8081")
+		if err := cloudrunCmd.ParseFlags(args); err != nil {
+			t.Fatalf("ParseFlags(%q) = %v", args, err)
+		}
+		if err := cloudrunCmd.PreRunE(cloudrunCmd, nil); err != nil {
+			t.Fatalf("PreRunE() = %v", err)
+		}
+		err := flags.computeFlags()
+		if err == nil || !strings.Contains(err.Error(), "--service_account is empty") {
+			t.Errorf("computeFlags() after %q = %v, want the empty --service_account error", args, err)
+		}
 	}
 }
