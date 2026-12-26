@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -74,6 +76,112 @@ func LowercaseTypes(schema any) {
 			node["type"] = names
 		}
 	})
+}
+
+// nullRejectingKeywords can reject null whatever the type beside them allows.
+var nullRejectingKeywords = []string{
+	"$ref", "$dynamicRef", "allOf", "all_of", "oneOf", "one_of", "not", "if", "then", "else",
+}
+
+var anyOfKeywords = []string{"anyOf", "any_of"}
+
+// DropNullableRefSiblings removes the constraints beside the $ref of each
+// nullable schema in a JSON-decoded schema, in place. NullableToJSONSchema
+// moves such a $ref into an anyOf, and a structured output schema cannot have
+// a type or properties beside that.
+func DropNullableRefSiblings(schema map[string]any) {
+	Walk(schema, func(node map[string]any) {
+		_, isRef := node["$ref"]
+		if nullable, _ := node["nullable"].(bool); !nullable || !isRef {
+			return
+		}
+		for key := range node {
+			switch key {
+			case "$ref", "nullable", "title", "description", "$defs", "definitions":
+			default:
+				delete(node, key)
+			}
+		}
+	})
+}
+
+// NullableToJSONSchema rewrites the OpenAPI "nullable" keyword of a
+// JSON-decoded schema in place as JSON Schema, which has no such keyword. As in
+// adk-python's lowercase_schema_types, the type and enum of a nullable schema
+// also accept null, and only keywords that would still reject it move into an
+// anyOf with a null branch, so that a $ref into properties, items or $defs
+// keeps resolving. Type names must be lowercase already. Where the root has to
+// be an object, the caller removes its nullable first.
+func NullableToJSONSchema(schema map[string]any) {
+	Walk(schema, func(node map[string]any) {
+		nullable, _ := node["nullable"].(bool)
+		delete(node, "nullable")
+		if nullable {
+			acceptNull(node)
+		}
+	})
+}
+
+func acceptNull(node map[string]any) {
+	_, typed := node["type"]
+	switch typ := node["type"].(type) {
+	case string:
+		if typ != "null" {
+			node["type"] = []any{typ, "null"}
+		}
+	case []any:
+		node["type"] = withValue(typ, "null")
+	}
+
+	enum, hasEnum := node["enum"].([]any)
+	if value, ok := node["const"]; ok {
+		delete(node, "const")
+		matches := !hasEnum || slices.ContainsFunc(enum, func(v any) bool { return reflect.DeepEqual(v, value) })
+		enum, hasEnum = nil, true
+		if matches {
+			enum = []any{value}
+		}
+	}
+	if hasEnum {
+		node["enum"] = withValue(enum, nil)
+	}
+
+	null := map[string]any{"type": "null"}
+	constraints := takeKeywords(node, nullRejectingKeywords)
+	anyOf := takeKeywords(node, anyOfKeywords)
+	if len(constraints) > 0 || (typed && len(anyOf) > 0) {
+		maps.Copy(constraints, anyOf)
+		node["anyOf"] = []any{constraints, null}
+		return
+	}
+	for key, value := range anyOf {
+		if branches, ok := value.([]any); ok {
+			value = append(slices.Clone(branches), null)
+		}
+		node[key] = value
+	}
+}
+
+// takeKeywords removes keys from node and returns those it had.
+func takeKeywords(node map[string]any, keys []string) map[string]any {
+	taken := map[string]any{}
+	for _, key := range keys {
+		if value, ok := node[key]; ok {
+			taken[key] = value
+			delete(node, key)
+		}
+	}
+	return taken
+}
+
+// withValue returns a copy of list that contains value, which is a string or
+// nil.
+func withValue(list []any, value any) []any {
+	list = slices.Clone(list)
+	if slices.Contains(list, value) {
+		return list
+	}
+	return append(list, value)
 }
 
 // GeminiToJSONSchema converts a Gemini Schema into a JSON Schema map.
