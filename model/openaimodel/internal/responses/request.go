@@ -592,7 +592,7 @@ func newJSONSchemaFormat(cfg *genai.GenerateContentConfig) (*oairesponses.Respon
 	)
 	switch {
 	case cfg.ResponseJsonSchema != nil:
-		schema, err = shared.NormalizeSchema(cfg.ResponseJsonSchema)
+		schema, err = shared.NormalizeResponseSchema(cfg.ResponseJsonSchema)
 	case cfg.ResponseSchema != nil:
 		schema, err = shared.SchemaToMap(cfg.ResponseSchema)
 	default:

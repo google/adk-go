@@ -290,6 +290,9 @@ func buildToolInputSchema(decl *genai.FunctionDeclaration) (anthropic.ToolInputS
 	}
 
 	schemautil.LowercaseTypes(schemaMap)
+	// Tool arguments are always an object.
+	delete(schemaMap, "nullable")
+	schemautil.NullableToJSONSchema(schemaMap)
 
 	var out anthropic.ToolInputSchemaParam
 	if props, ok := schemaMap["properties"]; ok && props != nil {
