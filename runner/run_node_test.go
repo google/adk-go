@@ -1096,6 +1096,136 @@ func TestRunner_PluginSharedReplacementIsNotModified(t *testing.T) {
 	}
 }
 
+// TestRunner_PluginReplacementKeepsPartial checks that a replacement for a
+// streamed chunk stays partial, so it is not stored next to the full reply.
+func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
+	reply := func(text string, partial bool) *session.Event {
+		return &session.Event{
+			Author:      "custom",
+			LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(text, genai.RoleModel), Partial: partial},
+		}
+	}
+	root, err := agent.New(agent.Config{
+		Name: "custom",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, ev := range []*session.Event{reply("my ", true), reply("secret", true), reply("my secret", false)} {
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	sequential, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{root}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New() error = %v", err)
+	}
+	llmRoot, err := llmagent.New(llmagent.Config{
+		Name: "llm_root",
+		Model: &scriptedModel{responses: []*genai.Content{{
+			Role: genai.RoleModel,
+			Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+				ID: "transfer-1", Name: "transfer_to_agent", Args: map[string]any{"agent_name": "custom"},
+			}}},
+		}}},
+		SubAgents: []agent.Agent{root},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+
+	type chunk struct {
+		Text    string
+		Partial bool
+	}
+	tests := []struct {
+		name string
+		root agent.Agent
+		// replacementPartial is what the plugin sets on every replacement.
+		replacementPartial bool
+		wantStreamed       []chunk
+		wantStored         []chunk
+	}{
+		{
+			name:         "sequential agent root",
+			root:         sequential,
+			wantStreamed: []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:   []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:         "llm agent root",
+			root:         llmRoot,
+			wantStreamed: []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", false}},
+			wantStored:   []chunk{{"MY SECRET", false}},
+		},
+		{
+			name:               "plugin marks the full reply partial",
+			root:               sequential,
+			replacementPartial: true,
+			wantStreamed:       []chunk{{"MY ", true}, {"SECRET", true}, {"MY SECRET", true}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			svc := session.InMemoryService()
+			newNodeTestSession(t, ctx, svc)
+			p, err := plugin.New(plugin.Config{
+				Name: "upper",
+				OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+					if ev.Author != "custom" {
+						return nil, nil
+					}
+					return reply(strings.ToUpper(ev.Content.Parts[0].Text), tt.replacementPartial), nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:        nodeTestApp,
+				Agent:          tt.root,
+				SessionService: svc,
+				PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{p}},
+			})
+			if err != nil {
+				t.Fatalf("runner.New() error = %v", err)
+			}
+
+			var streamed, stored []chunk
+			for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, userText("go"), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				if ev.Author == "custom" {
+					streamed = append(streamed, chunk{ev.Content.Parts[0].Text, ev.Partial})
+				}
+			}
+			got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			for ev := range got.Session.Events().All() {
+				if ev.Author == "custom" {
+					stored = append(stored, chunk{ev.Content.Parts[0].Text, ev.Partial})
+				}
+			}
+			if !slices.Equal(tt.wantStreamed, streamed) {
+				t.Errorf("streamed = %v, want %v", streamed, tt.wantStreamed)
+			}
+			if !slices.Equal(tt.wantStored, stored) {
+				t.Errorf("stored = %v, want %v", stored, tt.wantStored)
+			}
+		})
+	}
+}
+
 // TestRunner_StampsBeforeRunReplacement checks that a BeforeRun reply that an
 // OnEvent plugin replaces with a struct literal is stored with a timestamp, and
 // that a replacement with an ID, invocation ID and timestamp of its own and no

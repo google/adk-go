@@ -271,6 +271,7 @@ type OnAgentErrorCallback func(ctx agent.Context, a agent.Agent, err error)
 // OnEventCallback is invoked for each event, and may return a replacement event.
 // The replacement is what the caller receives and, for non-partial events, what
 // the session stores.
+// A replacement for a partial event is partial too, whatever it sets.
 type OnEventCallback func(agent.InvocationContext, *session.Event) (*session.Event, error)
 
 // pluginLister decouples package plugin from internal/plugininternal to avoid
