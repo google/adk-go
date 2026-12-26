@@ -16,11 +16,14 @@ package shared
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
 
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/internal/schemautil"
 )
 
 func TestSchemaToMap(t *testing.T) {
@@ -53,6 +56,17 @@ func TestSchemaToMap(t *testing.T) {
 				"properties": map[string]any{"type": map[string]any{"type": "string"}},
 				"default":    map[string]any{"type": "HTTP"},
 				"example":    map[string]any{"type": "HTTPS"},
+			},
+		},
+		{
+			name: "nullable property",
+			schema: &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"note": {Type: genai.TypeString, Nullable: new(true)}},
+			},
+			want: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"note": map[string]any{"type": []any{"string", "null"}}},
 			},
 		},
 		{
@@ -116,6 +130,154 @@ func TestNormalizeSchema(t *testing.T) {
 				t.Fatalf("NormalizeSchema() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestNormalizeSchemaNullable covers the nullable schemas ADK itself passes as
+// JSON schemas: functioncallmodifier's come from GeminiToJSONSchema, and
+// set_model_response's is a genai.Schema. The root's nullable is dropped.
+func TestNormalizeSchemaNullable(t *testing.T) {
+	schema := &genai.Schema{
+		Type:     genai.TypeObject,
+		Nullable: new(true),
+		Properties: map[string]*genai.Schema{
+			"note":  {Type: genai.TypeString, Nullable: new(true)},
+			"empty": {Type: genai.TypeNULL, Nullable: new(true)},
+		},
+	}
+	jsonSchema, err := schemautil.GeminiToJSONSchema(schema)
+	if err != nil {
+		t.Fatalf("GeminiToJSONSchema() error = %v", err)
+	}
+	want := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"note":  map[string]any{"type": []any{"string", "null"}},
+			"empty": map[string]any{"type": "null"},
+		},
+	}
+	for name, input := range map[string]any{"json schema": jsonSchema, "genai schema": schema} {
+		t.Run(name, func(t *testing.T) {
+			got, err := NormalizeSchema(input)
+			if err != nil {
+				t.Fatalf("NormalizeSchema() error = %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("NormalizeSchema() = %#v, want %#v", got, want)
+			}
+		})
+	}
+}
+
+// TestNormalizeResponseSchema checks nullable references as strict mode sends
+// them: a nullable $ref keeps accepting its object, and the root stays an
+// object when it is a $ref to a nullable definition.
+func TestNormalizeResponseSchema(t *testing.T) {
+	const strictItem = `{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}`
+	tests := []struct {
+		name   string
+		schema string
+		want   string
+	}{
+		{
+			name: "typed nullable ref",
+			schema: `{
+				"type": "object",
+				"properties": {
+					"item": {"type": "object", "$ref": "#/$defs/Item", "description": "d", "nullable": true},
+					"more": {"type": "object", "$ref": "#/$defs/Item", "properties": {"b": {"type": "string"}}, "nullable": true}
+				},
+				"$defs": {"Item": {"type": "object", "properties": {"a": {"type": "string"}}}}
+			}`,
+			want: `{
+				"type": "object",
+				"properties": {
+					"item": {"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}], "description": "d"},
+					"more": {"anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}]}
+				},
+				"required": ["item", "more"],
+				"additionalProperties": false,
+				"$defs": {"Item": ` + strictItem + `}
+			}`,
+		},
+		{
+			name: "root ref to a nullable definition",
+			schema: `{
+				"$ref": "#/$defs/Alias",
+				"$defs": {
+					"Alias": {"$ref": "#/$defs/Root", "nullable": true},
+					"Root": {"type": "object", "properties": {"next": {"$ref": "#/$defs/Root"}}, "allOf": [{"$ref": "#/$defs/Item"}], "nullable": true},
+					"Item": {"type": "object", "properties": {"a": {"type": "string"}}}
+				}
+			}`,
+			want: `{
+				"type": "object",
+				"properties": {"next": {"$ref": "#/$defs/Root"}},
+				"required": ["next"],
+				"additionalProperties": false,
+				"allOf": [{"$ref": "#/$defs/Item"}],
+				"$defs": {
+					"Alias": {"anyOf": [{"$ref": "#/$defs/Root"}, {"type": "null"}]},
+					"Root": {
+						"type": ["object", "null"],
+						"properties": {"next": {"$ref": "#/$defs/Root"}},
+						"required": ["next"],
+						"additionalProperties": false,
+						"anyOf": [{"allOf": [{"$ref": "#/$defs/Item"}]}, {"type": "null"}]
+					},
+					"Item": ` + strictItem + `
+				}
+			}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			schema, err := NormalizeResponseSchema(json.RawMessage(tc.schema))
+			if err != nil {
+				t.Fatalf("NormalizeResponseSchema() error = %v", err)
+			}
+			EnforceStrictOpenAISchema(schema)
+			data, err := json.Marshal(schema)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			var got, want any
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatalf("json.Unmarshal(want) error = %v", err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("schema = %s, want %s", data, tc.want)
+			}
+		})
+	}
+
+	if _, err := NormalizeResponseSchema(nil); !errors.Is(err, ErrEmptyJSONSchema) {
+		t.Errorf("NormalizeResponseSchema(nil) error = %v, want ErrEmptyJSONSchema", err)
+	}
+}
+
+// A tool's parameters are not sent as strict, so they keep a root $ref and the
+// type beside a nullable one.
+func TestNormalizeSchemaKeepsToolRefs(t *testing.T) {
+	got, err := NormalizeSchema(map[string]any{
+		"$ref":  "#/$defs/Args",
+		"$defs": map[string]any{"Args": map[string]any{"type": "object", "$ref": "#/$defs/X", "nullable": true}},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeSchema() error = %v", err)
+	}
+	want := map[string]any{
+		"$ref": "#/$defs/Args",
+		"$defs": map[string]any{"Args": map[string]any{
+			"type":  []any{"object", "null"},
+			"anyOf": []any{map[string]any{"$ref": "#/$defs/X"}, map[string]any{"type": "null"}},
+		}},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("NormalizeSchema() = %v, want %v", got, want)
 	}
 }
 

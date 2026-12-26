@@ -523,7 +523,7 @@ func newResponseFormat(cfg *genai.GenerateContentConfig) (*openai.ChatCompletion
 		err    error
 	)
 	if cfg.ResponseJsonSchema != nil {
-		schema, err = shared.NormalizeSchema(cfg.ResponseJsonSchema)
+		schema, err = shared.NormalizeResponseSchema(cfg.ResponseJsonSchema)
 	} else {
 		schema, err = shared.SchemaToMap(cfg.ResponseSchema)
 	}
