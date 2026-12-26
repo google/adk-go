@@ -284,8 +284,14 @@ func isResourceExhausted(err error) bool {
 }
 
 func calculateBackoff(attempt int, base, maxDelay time.Duration) time.Duration {
-	backoff := float64(base) * math.Pow(2, float64(attempt))
-	delay := min(time.Duration(backoff), maxDelay)
+	if base <= 0 || maxDelay <= 0 {
+		return 0
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	backoff := min(float64(base)*math.Pow(2, float64(attempt)), float64(maxDelay))
+	delay := time.Duration(backoff)
 	jitter := time.Duration(rand.Float64() * float64(delay) * 0.5)
 	return delay + jitter
 }

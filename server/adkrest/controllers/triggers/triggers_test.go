@@ -180,3 +180,72 @@ func eventIDs(events []*session.Event) []string {
 	}
 	return ids
 }
+
+func TestCalculateBackoff(t *testing.T) {
+	tests := []struct {
+		name     string
+		attempt  int
+		base     time.Duration
+		maxDelay time.Duration
+		wantMin  time.Duration
+		wantMax  time.Duration
+	}{
+		{
+			name:     "negative base returns 0",
+			attempt:  2,
+			base:     -time.Second,
+			maxDelay: 30 * time.Second,
+			wantMin:  0,
+			wantMax:  0,
+		},
+		{
+			name:     "negative maxDelay returns 0",
+			attempt:  2,
+			base:     time.Second,
+			maxDelay: -time.Second,
+			wantMin:  0,
+			wantMax:  0,
+		},
+		{
+			name:     "negative attempt treated as 0",
+			attempt:  -1,
+			base:     time.Second,
+			maxDelay: 30 * time.Second,
+			wantMin:  time.Second,
+			wantMax:  1500 * time.Millisecond,
+		},
+		{
+			name:     "attempt 0",
+			attempt:  0,
+			base:     time.Second,
+			maxDelay: 30 * time.Second,
+			wantMin:  time.Second,
+			wantMax:  1500 * time.Millisecond,
+		},
+		{
+			name:     "large attempt clamps to maxDelay without int64 overflow",
+			attempt:  34,
+			base:     time.Second,
+			maxDelay: 30 * time.Second,
+			wantMin:  30 * time.Second,
+			wantMax:  45 * time.Second,
+		},
+		{
+			name:     "huge attempt clamps to maxDelay without Inf",
+			attempt:  2000,
+			base:     time.Second,
+			maxDelay: 30 * time.Second,
+			wantMin:  30 * time.Second,
+			wantMax:  45 * time.Second,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := calculateBackoff(tc.attempt, tc.base, tc.maxDelay)
+			if got < tc.wantMin || got > tc.wantMax {
+				t.Errorf("calculateBackoff(%d, %v, %v) = %v, want in [%v, %v]", tc.attempt, tc.base, tc.maxDelay, got, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
