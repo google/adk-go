@@ -89,7 +89,8 @@ func rankBM25(query string, docs [][]string) []scoredDoc {
 // applies a light plural stemmer so "books" and "book" collide. A run of
 // capitals ending before a lowercase letter splits before its last capital
 // ("getHTTPStatus" -> "get", "http", "status"), while a standalone acronym
-// stays one token.
+// stays one token and a plural acronym keeps its trailing "s"
+// ("listAPIs" -> "list", "api" after stemming).
 func tokenize(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -107,7 +108,14 @@ func tokenize(s string) []string {
 			if i > 0 {
 				prev = runes[i-1]
 			}
-			acronymBoundary := unicode.IsUpper(prev) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			// A plural acronym ("listAPIs", "listURLs") must not split
+		// before its last capital: the trailing lowercase "s" is the
+		// plural marker, so it stays with the acronym and the stemmer
+		// collapses it ("apis" -> "api"). A lowercase letter after
+		// the "s" means the "s" starts the next word instead.
+		pluralS := i+1 < len(runes) && runes[i+1] == 's' &&
+			(i+2 >= len(runes) || !unicode.IsLower(runes[i+2]))
+		acronymBoundary := unicode.IsUpper(prev) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) && !pluralS
 			if unicode.IsUpper(r) && (unicode.IsLower(prev) || acronymBoundary) {
 				flush() // camelCase or acronym boundary
 			}

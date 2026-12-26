@@ -74,6 +74,12 @@ func TestTokenize_SplitsSnakeAndCamelCase(t *testing.T) {
 		"get_http_status": {"get", "http", "status"},
 		// A standalone acronym stays one token.
 		"HTTP": {"http"},
+		// A plural acronym keeps its trailing "s" with the acronym so
+		// the stemmer collapses it, instead of splitting before the
+		// last capital ("listAPIs" must still match a query for "api").
+		"listAPIs":        {"list", "api"},
+		"listURLs":        {"list", "url"},
+		"listAPIsAndURLs": {"list", "api", "and", "url"},
 	} {
 		if got := tokenize(in); !slices.Equal(got, want) {
 			t.Errorf("tokenize(%q) = %v, want %v", in, got, want)
