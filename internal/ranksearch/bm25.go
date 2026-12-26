@@ -86,7 +86,10 @@ func rankBM25(query string, docs [][]string) []scoredDoc {
 
 // tokenize lowercases s, splits on non-alphanumeric boundaries and camelCase
 // humps (so "list_books" and "getBook" both split into their words), and
-// applies a light plural stemmer so "books" and "book" collide.
+// applies a light plural stemmer so "books" and "book" collide. A run of
+// capitals ending before a lowercase letter splits before its last capital
+// ("getHTTPStatus" -> "get", "http", "status"), while a standalone acronym
+// stays one token.
 func tokenize(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -96,18 +99,22 @@ func tokenize(s string) []string {
 			cur.Reset()
 		}
 	}
-	var prev rune
-	for _, r := range s {
+	runes := []rune(s)
+	for i, r := range runes {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if unicode.IsUpper(r) && unicode.IsLower(prev) {
-				flush() // camelCase boundary
+			var prev rune
+			if i > 0 {
+				prev = runes[i-1]
+			}
+			acronymBoundary := unicode.IsUpper(prev) && i+1 < len(runes) && unicode.IsLower(runes[i+1])
+			if unicode.IsUpper(r) && (unicode.IsLower(prev) || acronymBoundary) {
+				flush() // camelCase or acronym boundary
 			}
 			cur.WriteRune(r)
 		default:
 			flush()
 		}
-		prev = r
 	}
 	flush()
 	return tokens
