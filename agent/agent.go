@@ -33,6 +33,20 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+func init() {
+	agentinternal.StateOf = func(a any) *agentinternal.State {
+		ag, ok := a.(Agent)
+		if !ok {
+			return nil
+		}
+		base := ag.internal()
+		if base == nil {
+			return nil
+		}
+		return &base.State
+	}
+}
+
 // Agent is the base interface which all agents must implement.
 //
 // Agents are created with ADK constructors to ensure correct

@@ -303,10 +303,11 @@ func (w *Workflow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 		if ac, ok := ctx.(agent.Context); ok && ac.Path() != "" {
 			wfPath = ac.Path() + "/" + w.Name() + "@1"
 		}
-		var ancestors []string
-		if ac, ok := ctx.(agent.Context); ok {
-			ancestors = ac.OutputForAncestors()
-		}
+		// Do not inherit an enclosing node's OutputForAncestors: a workflow
+		// invoked directly via Run inside a node body is not a WithUseAsOutput
+		// delegate of that node. A workflow behind an AgentNode receives its
+		// own ancestor paths via withOwnerOutputFor in RunNode.
+		ancestors := []string{}
 		runID := "1"
 		var subScheduler agent.DynamicSubScheduler
 		delta := &agent.CommonContextDelta{
@@ -318,6 +319,18 @@ func (w *Workflow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 		c = agent.PromoteWithDelta(ctx, delta)
 	} else {
 		c = agent.Promote(ctx)
+		if !w.isRootWrapper && (c.Path() != "" || len(c.OutputForAncestors()) > 0 || c.SubScheduler() != nil) {
+			emptyPath := ""
+			runID := "1"
+			ancestors := []string{}
+			var subScheduler agent.DynamicSubScheduler
+			c = c.WithDelta(&agent.CommonContextDelta{
+				Path:               &emptyPath,
+				RunID:              &runID,
+				OutputForAncestors: &ancestors,
+				SubScheduler:       &subScheduler,
+			})
+		}
 	}
 	return w.RunNode(c, userInput(c))
 }
@@ -326,6 +339,7 @@ func (w *Workflow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, er
 // This is used by WorkflowNode to run nested workflows.
 func (w *Workflow) RunNode(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
+		ctx := withOwnerOutputFor(ctx)
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
 		defer s.cleanup()

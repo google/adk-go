@@ -27,6 +27,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	internalcontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -829,5 +830,135 @@ func TestAgentNode_AutomaticOutputExtraction(t *testing.T) {
 
 	if got, want := finalOutput, "This is the output text."; got != want {
 		t.Errorf("expected automatically extracted output %q, got %q", want, got)
+	}
+}
+
+type foreignSessionIC struct {
+	agent.InvocationContext
+	customSess session.Session
+}
+
+func (f *foreignSessionIC) Session() session.Session { return f.customSess }
+
+func TestWithOwnerOutputFor_PreservesOutOfModuleICDecorator(t *testing.T) {
+	t.Parallel()
+
+	myAgent, err := agent.New(agent.Config{Name: "wrapped"})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	node, err := NewAgentNode(myAgent, defaultNodeConfig)
+	if err != nil {
+		t.Fatalf("NewAgentNode: %v", err)
+	}
+
+	baseSess := &mockSession{id: "base-session"}
+	customSess := &mockSession{id: "custom-session"}
+	baseIC := internalcontext.NewInvocationContext(t.Context(), internalcontext.InvocationContextParams{
+		Agent:        myAgent,
+		Session:      baseSess,
+		InvocationID: "inv-decorator",
+	})
+
+	withOwner := withAgentNodeOwner(agent.Promote(baseIC), node, []string{"top@1/dispatch@1/wrapped@1"})
+	// Wrap in an out-of-module InvocationContext decorator that overrides
+	// Session without overriding WithICDelta. A non-zero InvocationContextDelta
+	// would drop the decorator via its promoted WithICDelta.
+	dec := &foreignSessionIC{InvocationContext: withOwner, customSess: customSess}
+
+	got := withOwnerOutputFor(agent.Promote(dec))
+	if got.Session() != customSess {
+		gotID := "<nil>"
+		if got.Session() != nil {
+			gotID = got.Session().ID()
+		}
+		t.Errorf("got.Session() = %q, want %q (out-of-module InvocationContext decorator was dropped)", gotID, customSess.ID())
+	}
+	if diff := cmp.Diff([]string{"top@1/dispatch@1/wrapped@1"}, got.OutputForAncestors()); diff != "" {
+		t.Errorf("OutputForAncestors mismatch (-want +got):\n%s", diff)
+	}
+	if owner, _ := got.Value(agentNodeOwnerKey{}).(*agentNodeOwner); owner != nil {
+		t.Errorf("agentNodeOwnerKey not cleared: got %+v, want nil", owner)
+	}
+}
+
+type nonComparableAgentWrapper struct {
+	agent.Agent
+	tags []string
+}
+
+func TestSameAgent(t *testing.T) {
+	t.Parallel()
+
+	a1, err := agent.New(agent.Config{Name: "dup"})
+	if err != nil {
+		t.Fatalf("agent.New(a1): %v", err)
+	}
+	a2, err := agent.New(agent.Config{Name: "dup"})
+	if err != nil {
+		t.Fatalf("agent.New(a2): %v", err)
+	}
+	wrapped := nonComparableAgentWrapper{Agent: a1, tags: []string{"w"}}
+
+	tests := []struct {
+		name string
+		a, b agent.Agent
+		want bool
+	}{
+		{name: "both_nil", a: nil, b: nil, want: false},
+		{name: "left_nil", a: nil, b: a1, want: false},
+		{name: "right_nil", a: a1, b: nil, want: false},
+		{name: "same_agent", a: a1, b: a1, want: true},
+		{name: "distinct_same_name", a: a1, b: a2, want: false},
+		{name: "non_comparable_wrapper_matches_inner", a: wrapped, b: a1, want: true},
+		{name: "non_comparable_wrapper_rejects_other", a: wrapped, b: a2, want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := sameAgent(tc.a, tc.b); got != tc.want {
+				t.Errorf("sameAgent() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOwnerMarker_ClearsOnMismatchAndNonTerminalNode(t *testing.T) {
+	t.Parallel()
+
+	outer, err := agent.New(agent.Config{Name: "outer"})
+	if err != nil {
+		t.Fatalf("agent.New(outer): %v", err)
+	}
+	other, err := agent.New(agent.Config{Name: "other"})
+	if err != nil {
+		t.Fatalf("agent.New(other): %v", err)
+	}
+	outerNode, err := NewAgentNode(outer, defaultNodeConfig)
+	if err != nil {
+		t.Fatalf("NewAgentNode(outer): %v", err)
+	}
+
+	baseIC := internalcontext.NewInvocationContext(t.Context(), internalcontext.InvocationContextParams{
+		Agent:        other,
+		Session:      &mockSession{id: "s"},
+		InvocationID: "inv-clear",
+	})
+	withOwner := withAgentNodeOwner(agent.Promote(baseIC), outerNode, []string{"top@1/dispatch@1/outer@1"})
+
+	// Non-matching workflow must clear the marker without adding OutputForAncestors.
+	cleared := withOwnerOutputFor(withOwner)
+	if len(cleared.OutputForAncestors()) != 0 {
+		t.Errorf("mismatched withOwnerOutputFor added ancestors %v, want empty", cleared.OutputForAncestors())
+	}
+	if owner, _ := cleared.Value(agentNodeOwnerKey{}).(*agentNodeOwner); owner != nil {
+		t.Errorf("mismatched withOwnerOutputFor kept owner marker %+v, want nil", owner)
+	}
+
+	// Non-terminal node (empty outputFor) must also clear any stale marker.
+	nonTerminal := withAgentNodeOwner(withOwner, outerNode, nil)
+	if owner, _ := nonTerminal.Value(agentNodeOwnerKey{}).(*agentNodeOwner); owner != nil {
+		t.Errorf("non-terminal withAgentNodeOwner kept owner marker %+v, want nil", owner)
 	}
 }

@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"slices"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	agentinternal "google.golang.org/adk/v2/internal/agent"
 	internalcontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/session"
@@ -310,6 +312,99 @@ func childEventOutput(event *session.Event) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+// outputCountsFor reports whether event's output counts for the RunNode child
+// at path. An event with no OutputFor has not been attributed by a workflow
+// scheduler yet: for an AgentNode it counts only when authored by the wrapped
+// agent itself, and for other node kinds it counts for the emitter. Otherwise
+// the scheduler that ran the emitter already recorded whose output it is, and
+// it counts only if OutputFor names path. A workflow behind an AgentNode child
+// adds path to its terminal outputs on Workflow.Run, Workflow.RunNode, and
+// Workflow.Resume (see withOwnerOutputFor). Output from anything beneath the
+// child, including a same-named workflow, never names path.
+func outputCountsFor(child Node, event *session.Event, path string) bool {
+	if event.NodeInfo == nil || len(event.NodeInfo.OutputFor) == 0 {
+		if an, ok := child.(*AgentNode); ok && an.agent != nil {
+			return isOwnAgentEvent(event, an.agent.Name())
+		}
+		return true
+	}
+	return slices.Contains(event.NodeInfo.OutputFor, path)
+}
+
+// agentNodeOwnerKey keys the value a scheduler leaves for the agent an
+// AgentNode wraps: the paths that agent's own output counts for.
+type agentNodeOwnerKey struct{}
+
+type agentNodeOwner struct {
+	agent     agent.Agent
+	outputFor []string
+}
+
+// withAgentNodeOwner returns ctx carrying outputFor for the agent n wraps when
+// n is an AgentNode with paths to carry, and clears any stale outer owner
+// marker otherwise so a non-terminal or non-AgentNode child cannot inherit one.
+func withAgentNodeOwner(ctx agent.Context, n Node, outputFor []string) agent.Context {
+	an, ok := n.(*AgentNode)
+	if !ok || an.agent == nil || len(outputFor) == 0 {
+		if owner, _ := ctx.Value(agentNodeOwnerKey{}).(*agentNodeOwner); owner != nil {
+			cleared := context.WithValue(ctx, agentNodeOwnerKey{}, (*agentNodeOwner)(nil))
+			if next := ctx.WithAgentContext(cleared); next != nil {
+				return next
+			}
+		}
+		return ctx
+	}
+	if next := ctx.WithAgentContext(context.WithValue(ctx, agentNodeOwnerKey{}, &agentNodeOwner{
+		agent:     an.agent,
+		outputFor: outputFor,
+	})); next != nil {
+		return next
+	}
+	return ctx
+}
+
+// withOwnerOutputFor consumes the paths a scheduler left for ctx's agent (if
+// any) and appends them to ctx's OutputForAncestors so the workflow's terminal
+// output counts for them.
+//
+// Unlike adk-python (where DynamicNodeScheduler drives transfer hops and
+// returns the transfer target's output), adk-go runs transfers inline and
+// matches static workflow edges by attributing output only when ctx.Agent() is
+// the wrapped AgentNode's own agent; composite sub-agents and transfer targets
+// do not take the marker. Any non-nil owner marker is always cleared via
+// WithAgentContext before applying an OutputForAncestors-only delta, so stale
+// markers cannot leak deeper and out-of-module InvocationContext decorators
+// are preserved.
+func withOwnerOutputFor(ctx agent.Context) agent.Context {
+	owner, _ := ctx.Value(agentNodeOwnerKey{}).(*agentNodeOwner)
+	if owner == nil {
+		return ctx
+	}
+	cleared := context.WithValue(ctx, agentNodeOwnerKey{}, (*agentNodeOwner)(nil))
+	if next := ctx.WithAgentContext(cleared); next != nil {
+		ctx = next
+	}
+	if !sameAgent(ctx.Agent(), owner.agent) {
+		return ctx
+	}
+	ancestors := append(slices.Clone(ctx.OutputForAncestors()), owner.outputFor...)
+	return ctx.WithDelta(&agent.CommonContextDelta{
+		OutputForAncestors: &ancestors,
+	})
+}
+
+// sameAgent reports whether a and b refer to the same underlying agent. Using
+// internal state handles structs that embed agent.Agent (whose promoted Run
+// rebinds ctx.Agent() to the inner agent, and which may carry non-comparable
+// fields) while keeping distinct same-named agents separate.
+func sameAgent(a, b agent.Agent) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa := agentinternal.StateOf(a)
+	return sa != nil && sa == agentinternal.StateOf(b)
 }
 
 func nodeInputToContent(input any) (*genai.Content, error) {

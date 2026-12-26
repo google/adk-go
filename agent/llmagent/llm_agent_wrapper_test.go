@@ -2489,3 +2489,298 @@ func TestTaskAgent_NullableResultClosesDelegation(t *testing.T) {
 		t.Errorf("task model called %d times, want 2: the null result should be rejected and retried", taskLLM.callIdx)
 	}
 }
+
+func finishTaskSuccessFRContent(id string) *genai.Content {
+	return &genai.Content{
+		Role: genai.RoleUser,
+		Parts: []*genai.Part{{
+			FunctionResponse: &genai.FunctionResponse{
+				ID:       id,
+				Name:     workflowinternal.FinishTaskToolName,
+				Response: map[string]any{"result": workflowinternal.FinishTaskSuccessResult},
+			},
+		}},
+	}
+}
+
+func runTaskNodeEvents(t *testing.T, a agent.Agent, invID string) []*session.Event {
+	t.Helper()
+	svc := session.InMemoryService()
+	resp, err := svc.Create(t.Context(), &session.CreateRequest{AppName: "app", UserID: "u"})
+	if err != nil {
+		t.Fatalf("session.Create: %v", err)
+	}
+	ic := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:        a,
+		Session:      resp.Session,
+		UserContent:  genai.NewContentFromText("go", genai.RoleUser),
+		InvocationID: invID,
+	})
+	var events []*session.Event
+	for ev, err := range llmagent.RunLLMAgentAsNode(a, agent.NewContext(ic), "go") {
+		if err != nil {
+			t.Fatalf("RunLLMAgentAsNode: %v", err)
+		}
+		events = append(events, ev)
+	}
+	return events
+}
+
+func TestRunTask_IgnoresAnotherAgentsFinishTask(t *testing.T) {
+	t.Parallel()
+
+	t.Run("transferred_agent_events", func(t *testing.T) {
+		t.Parallel()
+
+		inner, err := agent.New(agent.Config{
+			Name: "inner",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					fcEv := session.NewEvent(ctx, ctx.InvocationID())
+					fcEv.Author = "inner"
+					fcEv.LLMResponse = model.LLMResponse{
+						Content: fcContent("ft-inner", workflowinternal.FinishTaskToolName, map[string]any{"result": "from inner"}),
+					}
+					if !yield(fcEv, nil) {
+						return
+					}
+					frEv := session.NewEvent(ctx, ctx.InvocationID())
+					frEv.Author = "inner"
+					frEv.LLMResponse = model.LLMResponse{
+						Content: finishTaskSuccessFRContent("ft-inner"),
+					}
+					if !yield(frEv, nil) {
+						return
+					}
+					finalEv := session.NewEvent(ctx, ctx.InvocationID())
+					finalEv.Author = "inner"
+					finalEv.LLMResponse = model.LLMResponse{
+						Content: genai.NewContentFromText("inner done", genai.RoleModel),
+					}
+					yield(finalEv, nil)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(inner): %v", err)
+		}
+
+		outerLLM := &scriptedLLM{turns: []*model.LLMResponse{
+			{Content: fcContent("tr-1", "transfer_to_agent", map[string]any{"agent_name": "inner"})},
+		}}
+		outer := makeLLMAgent(t, "outer",
+			withMode(llmagent.ModeTask),
+			withOutputKey("task_out"),
+			func(c *llmagent.Config) {
+				c.Model = outerLLM
+				c.SubAgents = []agent.Agent{inner}
+			},
+		)
+
+		sawInnerDone := false
+		for _, ev := range runTaskNodeEvents(t, outer, "inv-ignore-foreign-ft") {
+			if ev != nil && ev.Output != nil {
+				t.Fatalf("outer task completed with output %v from event authored by %q; only its own finish_task may complete it", ev.Output, ev.Author)
+			}
+			if ev != nil && ev.Actions.StateDelta != nil {
+				if v, ok := ev.Actions.StateDelta["task_out"]; ok {
+					t.Fatalf("outer OutputKey written with %v on event authored by %q", v, ev.Author)
+				}
+			}
+			if ev != nil && ev.Author == "inner" && ev.Content != nil {
+				for _, p := range ev.Content.Parts {
+					if p != nil && p.Text == "inner done" {
+						sawInnerDone = true
+					}
+				}
+			}
+		}
+		if !sawInnerDone {
+			t.Error("inner agent's trailing final event was not yielded; outer runTask stopped early")
+		}
+	})
+
+	t.Run("real_nested_task_in_sequential_runs_trailing_child", func(t *testing.T) {
+		t.Parallel()
+
+		innerLLM := &scriptedLLM{turns: []*model.LLMResponse{
+			{Content: fcContent("ft-inner", workflowinternal.FinishTaskToolName, map[string]any{"result": "from inner"})},
+			{Content: genai.NewContentFromText("inner reply", genai.RoleModel)},
+		}}
+		innerTask := makeLLMAgent(t, "inner_task",
+			withMode(llmagent.ModeTask),
+			func(c *llmagent.Config) { c.Model = innerLLM },
+		)
+		trailingRan := false
+		trailing, err := agent.New(agent.Config{
+			Name: "trailing",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					trailingRan = true
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "trailing"
+					ev.LLMResponse = model.LLMResponse{
+						Content: genai.NewContentFromText("after inner", genai.RoleModel),
+					}
+					yield(ev, nil)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(trailing): %v", err)
+		}
+		seq, err := sequentialagent.New(sequentialagent.Config{
+			AgentConfig: agent.Config{
+				Name:      "seq",
+				SubAgents: []agent.Agent{innerTask, trailing},
+			},
+		})
+		if err != nil {
+			t.Fatalf("sequentialagent.New: %v", err)
+		}
+
+		outerLLM := &scriptedLLM{turns: []*model.LLMResponse{
+			{Content: fcContent("tr-1", "transfer_to_agent", map[string]any{"agent_name": "seq"})},
+		}}
+		outer := makeLLMAgent(t, "outer",
+			withMode(llmagent.ModeTask),
+			withOutputKey("task_out"),
+			func(c *llmagent.Config) {
+				c.Model = outerLLM
+				c.SubAgents = []agent.Agent{seq}
+			},
+		)
+
+		for _, ev := range runTaskNodeEvents(t, outer, "inv-seq-nested-task") {
+			if ev != nil && ev.Output != nil {
+				t.Fatalf("outer task completed with output %v from event authored by %q", ev.Output, ev.Author)
+			}
+			if ev != nil && ev.Actions.StateDelta != nil {
+				if v, ok := ev.Actions.StateDelta["task_out"]; ok {
+					t.Fatalf("outer OutputKey written with %v on event authored by %q", v, ev.Author)
+				}
+			}
+		}
+		if !trailingRan {
+			t.Error("trailing SequentialAgent child did not run; outer runTask cut off the transfer target early")
+		}
+	})
+}
+
+func TestRunTask_TransferTargetCannotCompleteARejectedFinishTask(t *testing.T) {
+	t.Parallel()
+
+	inner, err := agent.New(agent.Config{
+		Name: "inner",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				// Emit only a finish_task success response (non-final), so the
+				// outer model gets another turn after the transfer.
+				frEv := session.NewEvent(ctx, ctx.InvocationID())
+				frEv.Author = "inner"
+				frEv.LLMResponse = model.LLMResponse{
+					Content: finishTaskSuccessFRContent("ft-inner"),
+				}
+				yield(frEv, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New(inner): %v", err)
+	}
+
+	outerLLM := &scriptedLLM{turns: []*model.LLMResponse{
+		// 1. Rejected finish_task: FinishTaskTool returns an error map, leaving pendingFCArgs set.
+		{Content: fcContent("ft-bad", workflowinternal.FinishTaskToolName, map[string]any{"wrong_field": "oops"})},
+		// 2. Transfer to inner, which emits a foreign finish_task success FR.
+		{Content: fcContent("tr-1", "transfer_to_agent", map[string]any{"agent_name": "inner"})},
+		// 3. Outer finishes with valid arguments.
+		{Content: fcContent("ft-good", workflowinternal.FinishTaskToolName, map[string]any{"answer": "42"})},
+	}}
+	outer := makeLLMAgent(t, "outer",
+		withMode(llmagent.ModeTask),
+		withOutputKey("task_out"),
+		func(c *llmagent.Config) {
+			c.Model = outerLLM
+			c.SubAgents = []agent.Agent{inner}
+			c.OutputSchema = &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"answer": {Type: genai.TypeString},
+				},
+				Required: []string{"answer"},
+			}
+		},
+	)
+
+	type completion struct {
+		author string
+		output any
+	}
+	var got []completion
+	for _, ev := range runTaskNodeEvents(t, outer, "inv-rejected-then-transfer") {
+		if ev != nil && ev.Output != nil {
+			got = append(got, completion{author: ev.Author, output: ev.Output})
+		}
+	}
+
+	want := []completion{{author: "outer", output: map[string]any{"answer": "42"}}}
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(completion{})); diff != "" {
+		t.Errorf("task completions mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestRunTask_ForeignFinishTaskCallCannotCompleteViaAfterAgentCallback(t *testing.T) {
+	t.Parallel()
+
+	inner, err := agent.New(agent.Config{
+		Name: "inner",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				fcEv := session.NewEvent(ctx, ctx.InvocationID())
+				fcEv.Author = "inner"
+				fcEv.LLMResponse = model.LLMResponse{
+					Content: fcContent("ft-inner", workflowinternal.FinishTaskToolName, map[string]any{"result": "from inner"}),
+				}
+				if !yield(fcEv, nil) {
+					return
+				}
+				finalEv := session.NewEvent(ctx, ctx.InvocationID())
+				finalEv.Author = "inner"
+				finalEv.LLMResponse = model.LLMResponse{
+					Content: genai.NewContentFromText("inner done", genai.RoleModel),
+				}
+				yield(finalEv, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New(inner): %v", err)
+	}
+
+	outerLLM := &scriptedLLM{turns: []*model.LLMResponse{
+		{Content: fcContent("tr-1", "transfer_to_agent", map[string]any{"agent_name": "inner"})},
+	}}
+	outer := makeLLMAgent(t, "outer",
+		withMode(llmagent.ModeTask),
+		withOutputKey("task_out"),
+		func(c *llmagent.Config) {
+			c.Model = outerLLM
+			c.SubAgents = []agent.Agent{inner}
+			// An AfterAgentCallback returns content yielded with Author == "outer".
+			// Without the call-side author guard, inner's forwarded finish_task FC
+			// args would be promoted by this outer-authored success response.
+			c.AfterAgentCallbacks = []agent.AfterAgentCallback{
+				func(agent.Context) (*genai.Content, error) {
+					return finishTaskSuccessFRContent("ft-inner"), nil
+				},
+			}
+		},
+	)
+
+	for _, ev := range runTaskNodeEvents(t, outer, "inv-foreign-fc-after-callback") {
+		if ev != nil && ev.Output != nil {
+			t.Fatalf("outer task completed with output %v from foreign finish_task call; call-side author check failed", ev.Output)
+		}
+	}
+}

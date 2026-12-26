@@ -100,6 +100,13 @@ func (w *Workflow) Resume(
 			return
 		}
 
+		if !w.isRootWrapper && len(ctx.OutputForAncestors()) > 0 {
+			ancestors := []string{}
+			ctx = ctx.WithDelta(&agent.CommonContextDelta{
+				OutputForAncestors: &ancestors,
+			})
+		}
+		ctx := withOwnerOutputFor(ctx)
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)
 		s.workflowName = w.name
 		s.state = state
