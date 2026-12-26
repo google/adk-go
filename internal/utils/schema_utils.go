@@ -160,22 +160,46 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 	}
 
 	// JSON null unmarshals into a nil map without error. Decide its
-	// acceptance by the schema's nullability, not by its required keys.
+	// acceptance by the schema's nullability, not by its required keys:
+	// matchType accepts only an explicitly nullable schema or a null type.
+	// As a fallback, preserve the object-path behavior upstream tests pin:
+	// when Nullable is unset and an empty object satisfies the schema, a
+	// null reply is accepted as no output. An explicitly non-nullable
+	// schema never takes the fallback.
 	if outputMap == nil {
 		ok, err := matchType(nil, schema, false)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("output type mismatch: expected schema type %s, got %T", schema.Type, nil)
+		if ok {
+			return nil, nil
 		}
-		return nil, nil
+		if schema.Nullable == nil {
+			if err := ValidateMapOnSchema(map[string]any{}, schema, false); err == nil {
+				return nil, nil
+			}
+		}
+		return nil, fmt.Errorf("output type mismatch: expected schema type %s, got %T", schema.Type, nil)
 	}
 
 	if err := ValidateMapOnSchema(outputMap, schema, false); err != nil { // isInput = false
 		return nil, err
 	}
 	return outputMap, nil
+}
+
+// ValidateOutput parses an agent's output JSON and validates it against its
+// output schema, whatever type the schema declares. Object schemas, including
+// those that set Properties but no Type, go through ValidateOutputSchema, so a
+// null reply they accept is returned as a nil map.
+func ValidateOutput(output string, schema *genai.Schema) (any, error) {
+	switch genai.Type(strings.ToUpper(string(schema.Type))) {
+	case "", genai.TypeUnspecified, genai.TypeObject:
+		if !isUnion(schema) || len(schema.Properties) > 0 {
+			return ValidateOutputSchema(output, schema)
+		}
+	}
+	return ValidateOutputValue(output, schema)
 }
 
 // ValidateOutputValue parses an output JSON value and validates its shape

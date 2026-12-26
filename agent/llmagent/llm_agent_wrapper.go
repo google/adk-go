@@ -290,19 +290,20 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 
 	var output any
 	artifactSaved := state.SavedOutputArtifact(ev)
-	// parsed stays nil for an empty reply or a reply of literal null; the
-	// runner keeps the reply text as the node output in both cases.
-	var parsed map[string]any
+	// parsed stays false for an empty reply or a reply of literal null;
+	// neither has a value to hand on, so the runner keeps the reply text
+	// as the node output in both cases.
+	var parsed bool
 	if state.OutputSchema != nil && !artifactSaved {
-		if trimmed := strings.TrimSpace(text); trimmed == "" || trimmed == "null" {
+		if strings.TrimSpace(text) == "" {
 			output = nil
 		} else {
 			var err error
-			parsed, err = utils.ValidateOutputSchema(text, state.OutputSchema)
+			output, err = utils.ValidateOutput(text, state.OutputSchema)
 			if err != nil {
 				return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
 			}
-			output = parsed
+			parsed = strings.TrimSpace(text) != "null"
 		}
 	} else {
 		output = text
@@ -319,11 +320,11 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 
 	// The runner drops Output from events flagged MessageAsOutput, which
 	// would discard a non-null parsed value, so that case skips the flag. For a
-	// null reply Output holds a nil map. The database and Vertex AI session
+	// null reply Output holds nil or a nil map. The database and Vertex AI session
 	// services write it as JSON null and read back no output, so the flag
 	// keeps the reply text as the node output once the event is stored. The
 	// in-memory service keeps the nil map as it is.
-	if parsed != nil {
+	if parsed {
 		return nil
 	}
 	if ev.NodeInfo == nil {
