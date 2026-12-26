@@ -257,6 +257,85 @@ func TestWorkflowAgent_Resume_SchemaValidation_Pass(t *testing.T) {
 	}
 }
 
+func TestWorkflowAgent_Resume_StringAnswer(t *testing.T) {
+	text := &jsonschema.Schema{Type: "string"}
+	nullable, err := jsonschema.For[*string](nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	null := &jsonschema.Schema{Type: "null"}
+	number := &jsonschema.Schema{Type: "integer"}
+	for _, tc := range []struct {
+		name   string
+		schema *jsonschema.Schema
+		reply  map[string]any
+		want   any
+	}{
+		{name: "digits", schema: text, reply: map[string]any{"result": "94103"}, want: "94103"},
+		{name: "boolean word", schema: text, reply: map[string]any{"result": "true"}, want: "true"},
+		{name: "null word", schema: text, reply: map[string]any{"result": "null"}, want: "null"},
+		{name: "JSON object", schema: text, reply: map[string]any{"result": `{"a":1}`}, want: `{"a":1}`},
+		{name: "quoted text", schema: text, reply: map[string]any{"result": `"abc"`}, want: `"abc"`},
+		{name: "plain text", schema: text, reply: map[string]any{"result": "abc"}, want: "abc"},
+		{name: "response wrapper", schema: text, reply: map[string]any{"response": "94103"}, want: "94103"},
+		{name: "payload wrapper", schema: text, reply: map[string]any{"payload": "94103"}, want: "94103"},
+		{name: "nullable string", schema: nullable, reply: map[string]any{"result": "null"}, want: "null"},
+		{
+			name:   "anyOf string or null",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{text, null}},
+			reply:  map[string]any{"result": "94103"},
+			want:   "94103",
+		},
+		{
+			name:   "oneOf string or null",
+			schema: &jsonschema.Schema{OneOf: []*jsonschema.Schema{text, null}},
+			reply:  map[string]any{"result": "94103"},
+			want:   "94103",
+		},
+		{
+			name:   "anyOf string or integer is decoded",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{text, number}},
+			reply:  map[string]any{"result": "94103"},
+			want:   float64(94103),
+		},
+		{
+			name:   "string or integer type is decoded",
+			schema: &jsonschema.Schema{Types: []string{"string", "integer"}},
+			reply:  map[string]any{"result": "94103"},
+			want:   float64(94103),
+		},
+		{
+			name:   "anyOf option without a type is decoded",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{text, {Minimum: new(1.0)}}},
+			reply:  map[string]any{"result": "94103"},
+			want:   float64(94103),
+		},
+		{name: "integer is decoded", schema: number, reply: map[string]any{"result": "94103"}, want: float64(94103)},
+		{name: "no schema is decoded", reply: map[string]any{"result": "94103"}, want: float64(94103)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got any
+			asker := newAskerNode("zip", "ZIP code?", tc.schema)
+			handler := workflow.NewFunctionNode("handler",
+				func(_ agent.Context, input any) (any, error) {
+					got = input
+					return nil, nil
+				}, workflow.NodeConfig{})
+			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+			sess := newFakeSession()
+
+			runFreshTurn(t, sess, a, "start")
+			reply := resumeMessage("zip", nil)
+			reply.Parts[0].FunctionResponse.Response = tc.reply
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+
+			if !cmp.Equal(got, tc.want) {
+				t.Errorf("handler input = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestWorkflowAgent_Resume_ResultField(t *testing.T) {
 	type decision struct {
 		Result string `json:"result"`
