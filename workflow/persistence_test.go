@@ -303,6 +303,12 @@ func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
 		ev.Content.Parts[0].FunctionResponse.ID = id
 		return ev
 	}
+	nullReply := answered("choice")
+	nullReply.Content.Parts[0].FunctionResponse.Response["response"] = nil
+	quantity := raised("b", "quantity")
+	quantity.RequestedInput = &session.RequestInput{InterruptID: "quantity", ResponseSchema: &jsonschema.Schema{Type: "integer"}}
+	corrected := answered("quantity")
+	corrected.Content.Parts[0].FunctionResponse.Response["response"] = 2
 	// recorded adds the scheduler's trigger record for workflow "wf".
 	recorded := func(ev *session.Event, from string) *session.Event {
 		if ev.CustomMetadata == nil {
@@ -349,6 +355,45 @@ func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
 			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
 			wantTrigger: "b",
 			wantInput:   "B",
+		},
+		{
+			// b handed off a reply without emitting an output. Its later
+			// visit must not change what ask received at the pause.
+			name:        "handoff_before_record",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "choice"), answered("choice")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), finished("b", "later")},
+			wantStatus:  NodeWaiting,
+			wantTrigger: "b",
+			wantInput:   "approved",
+		},
+		{
+			// A null reply is still an input when retrying a failed successor.
+			name:        "null_handoff_before_failure",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "choice"), nullReply},
+			pause:       []*session.Event{recorded(failed("ask"), "b")},
+			wantStatus:  NodeFailed,
+			wantTrigger: "b",
+		},
+		{
+			// A later correction makes the final history valid, but cannot
+			// supply an input that was invalid at the trigger.
+			name:        "invalid_at_trigger",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), quantity, answered("quantity")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), corrected, answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// An answered interrupt does not imply a handoff when another
+			// interrupt is still open. Keep the missing-output fallback.
+			name:        "incomplete_handoff",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "first"), raised("b", "second"), answered("first")},
+			wantTrigger: "a",
+			wantInput:   "A",
 		},
 		{
 			name:        "waiting_before_direct_resume",
