@@ -21,8 +21,17 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/runner"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/loadartifactstool"
 	"google.golang.org/adk/v2/tool/skilltoolset"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
 )
@@ -121,5 +130,90 @@ func TestTools(t *testing.T) {
 	want := []string{"list_skills", "load_skill", "load_skill_resource"}
 	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
 		t.Errorf("Tools result mismatch (-want +got):\n%s", diff)
+	}
+}
+
+type artifactsToolset struct{}
+
+func (artifactsToolset) Name() string { return "artifacts" }
+
+func (artifactsToolset) Tools(agent.ReadonlyContext) ([]tool.Tool, error) {
+	return []tool.Tool{loadartifactstool.New()}, nil
+}
+
+// Both tools append the file they load to the request, so the one that runs
+// second has to find its call before the content that the first one appended.
+func TestLoadSkillResourceTogetherWithLoadArtifacts(t *testing.T) {
+	const skillImage, artifactImage = "\x89PNG\r\n\x1a\nskill", "\x89PNG\r\n\x1a\nartifact"
+	source, err := skill.NewInMemorySource(skill.InMemorySkill{
+		Frontmatter: &skill.Frontmatter{Name: "brand", Description: "Brand assets."},
+		Resources:   map[string][]byte{"assets/logo.png": []byte(skillImage)},
+	})
+	if err != nil {
+		t.Fatalf("NewInMemorySource failed: %v", err)
+	}
+	skills, err := skilltoolset.New(t.Context(), skilltoolset.Config{Source: source})
+	if err != nil {
+		t.Fatalf("skilltoolset.New failed: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		toolsets []tool.Toolset
+	}{
+		{name: "load_skill_resource first", toolsets: []tool.Toolset{skills, artifactsToolset{}}},
+		{name: "load_artifacts first", toolsets: []tool.Toolset{artifactsToolset{}, skills}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := &testutil.MockModel{Responses: []*genai.Content{
+				genai.NewContentFromParts([]*genai.Part{
+					genai.NewPartFromFunctionCall("load_skill_resource", map[string]any{"skill_name": "brand", "resource_path": "assets/logo.png"}),
+					genai.NewPartFromFunctionCall("load_artifacts", map[string]any{"artifact_names": []any{"photo.png"}}),
+				}, genai.RoleModel),
+				genai.NewContentFromText("Two images.", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{Name: "designer", Model: llm, Toolsets: tc.toolsets})
+			if err != nil {
+				t.Fatalf("llmagent.New failed: %v", err)
+			}
+			artifacts := artifact.InMemoryService()
+			if _, err := artifacts.Save(t.Context(), &artifact.SaveRequest{
+				AppName: "app", UserID: "user", SessionID: "session", FileName: "photo.png",
+				Part: genai.NewPartFromBytes([]byte(artifactImage), "image/png"),
+			}); err != nil {
+				t.Fatalf("Save failed: %v", err)
+			}
+			r, err := runner.New(runner.Config{
+				AppName:           "app",
+				Agent:             a,
+				SessionService:    session.InMemoryService(),
+				ArtifactService:   artifacts,
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New failed: %v", err)
+			}
+			for _, err := range r.Run(t.Context(), "user", "session", genai.NewContentFromText("Compare them.", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatalf("Run failed: %v", err)
+				}
+			}
+
+			if len(llm.Requests) != 2 {
+				t.Fatalf("model got %d requests, want 2", len(llm.Requests))
+			}
+			var got []string
+			for _, c := range llm.Requests[1].Contents {
+				for _, p := range c.Parts {
+					if p.InlineData != nil {
+						got = append(got, string(p.InlineData.Data))
+					}
+				}
+			}
+			if diff := cmp.Diff([]string{artifactImage, skillImage}, got, cmpopts.SortSlices(strings.Compare)); diff != "" {
+				t.Errorf("files in the second request mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

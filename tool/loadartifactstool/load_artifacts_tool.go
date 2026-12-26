@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
+	"google.golang.org/adk/v2/internal/toolinternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
@@ -271,12 +272,7 @@ func appendInitialInstructions(req *model.LLMRequest, artifactNames []string) er
 }
 
 func (t *artifactsTool) processLoadArtifactsFunctionCall(ctx agent.Context, req *model.LLMRequest, availableNames []string) error {
-	if len(req.Contents) == 0 {
-		return nil
-	}
-	responses := slices.DeleteFunc(utils.FunctionResponses(req.Contents[len(req.Contents)-1]), func(response *genai.FunctionResponse) bool {
-		return response.Name != t.Name()
-	})
+	responses := toolinternal.FunctionResponses(ctx, req, t.Name())
 	// Like Python, keep other calls' results when a parallel response is
 	// malformed or names an unavailable artifact. Preserve Go's single-call errors.
 	parallel := len(responses) > 1

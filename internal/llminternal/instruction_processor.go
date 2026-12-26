@@ -228,10 +228,10 @@ func artifactText(name string, part *genai.Part) string {
 		return part.Text
 	}
 	mimeType := normalizeMIMEType(part.InlineData.MIMEType)
-	if isGeminiInlineMIMEType(mimeType) {
+	if utils.IsGeminiInlineMIMEType(mimeType) {
 		return part.Text
 	}
-	if isTextLikeMIMEType(mimeType) || hasTextFileExtension(name) {
+	if utils.IsTextLikeMIMEType(mimeType) || hasTextFileExtension(name) {
 		return strings.ToValidUTF8(string(part.InlineData.Data), "\uFFFD")
 	}
 	return part.Text
@@ -242,32 +242,6 @@ func artifactText(name string, part *genai.Part) string {
 func normalizeMIMEType(mimeType string) string {
 	mediaType, _, _ := strings.Cut(mimeType, ";")
 	return strings.ToLower(strings.TrimSpace(mediaType))
-}
-
-// isGeminiInlineMIMEType reports whether Gemini accepts the normalized MIME
-// type as inline data, as adk-python's _is_inline_mime_type_supported does.
-func isGeminiInlineMIMEType(mimeType string) bool {
-	switch mimeType {
-	case "image/svg", "image/svg+xml", "image/xml":
-		return false
-	case "application/pdf":
-		return true
-	}
-	return strings.HasPrefix(mimeType, "image/") || strings.HasPrefix(mimeType, "audio/") || strings.HasPrefix(mimeType, "video/")
-}
-
-// isTextLikeMIMEType reports whether the normalized MIME type is one
-// adk-python decodes as text.
-func isTextLikeMIMEType(mimeType string) bool {
-	if strings.HasPrefix(mimeType, "text/") {
-		return true
-	}
-	switch mimeType {
-	case "application/csv", "application/json", "application/svg+xml", "application/xml",
-		"image/svg", "image/svg+xml", "image/xml":
-		return true
-	}
-	return false
 }
 
 func hasTextFileExtension(name string) bool {
