@@ -163,6 +163,156 @@ func TestOAuthFlowsUnmarshalRejects(t *testing.T) {
 	}
 }
 
+// Any string is accepted as tokenUrl, the empty one included.
+func TestOAuthFlowsUnmarshalAcceptsAnEmptyTokenURL(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want toolauth.OAuthFlows
+	}{
+		{
+			name: "authorization code",
+			data: `{"authorizationCode":{"authorizationUrl":"https://example.com/authorize","tokenUrl":"","scopes":{}}}`,
+			want: toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{AuthorizationURL: "https://example.com/authorize"}},
+		},
+		{
+			name: "password",
+			data: `{"password":{"tokenUrl":"","scopes":{}}}`,
+			want: toolauth.OAuthFlows{Password: &toolauth.OAuthFlow{}},
+		},
+		{
+			name: "client credentials",
+			data: `{"clientCredentials":{"tokenUrl":"","scopes":{}}}`,
+			want: toolauth.OAuthFlows{ClientCredentials: &toolauth.OAuthFlow{}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var got toolauth.OAuthFlows
+			if err := json.Unmarshal([]byte(tc.data), &got); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got, cmpopts.EquateEmpty()); diff != "" {
+				t.Errorf("json.Unmarshal() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// A null tokenUrl is rejected as a missing one is.
+func TestOAuthFlowsUnmarshalRejectsANullTokenURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		data    string
+		wantErr string
+	}{
+		{
+			name:    "authorization code",
+			data:    `{"authorizationCode":{"authorizationUrl":"https://example.com/authorize","tokenUrl":null,"scopes":{}}}`,
+			wantErr: "authorizationCode flow needs tokenUrl",
+		},
+		{name: "password", data: `{"password":{"tokenUrl":null,"scopes":{}}}`, wantErr: "password flow needs tokenUrl"},
+		{name: "client credentials", data: `{"clientCredentials":{"tokenUrl":null,"scopes":{}}}`, wantErr: "clientCredentials flow needs tokenUrl"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var flows toolauth.OAuthFlows
+			err := json.Unmarshal([]byte(tc.data), &flows)
+			if err == nil {
+				t.Fatal("json.Unmarshal() succeeded, want an error")
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("json.Unmarshal() error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// tokenUrl "" is written for the flows that require it, so what Marshal
+// writes, Unmarshal reads back.
+func TestOAuthFlowsMarshalWritesAnEmptyTokenURL(t *testing.T) {
+	tests := []struct {
+		name  string
+		flows toolauth.OAuthFlows
+		want  string
+	}{
+		{
+			name:  "authorization code",
+			flows: toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{AuthorizationURL: "https://example.com/authorize"}},
+			want:  `{"authorizationCode":{"scopes":{},"authorizationUrl":"https://example.com/authorize","tokenUrl":""}}`,
+		},
+		{
+			name:  "password",
+			flows: toolauth.OAuthFlows{Password: &toolauth.OAuthFlow{}},
+			want:  `{"password":{"scopes":{},"tokenUrl":""}}`,
+		},
+		{
+			name:  "client credentials",
+			flows: toolauth.OAuthFlows{ClientCredentials: &toolauth.OAuthFlow{}},
+			want:  `{"clientCredentials":{"scopes":{},"tokenUrl":""}}`,
+		},
+		{
+			// The implicit flow has no token URL.
+			name:  "implicit",
+			flows: toolauth.OAuthFlows{Implicit: &toolauth.OAuthFlow{AuthorizationURL: "https://example.com/authorize"}},
+			want:  `{"implicit":{"scopes":{},"authorizationUrl":"https://example.com/authorize"}}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := json.Marshal(tc.flows)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			if diff := cmp.Diff(decodeJSON(t, []byte(tc.want)), decodeJSON(t, got)); diff != "" {
+				t.Errorf("json.Marshal() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("extra keys follow tokenUrl and do not duplicate it", func(t *testing.T) {
+		flows := toolauth.OAuthFlows{
+			ClientCredentials: &toolauth.OAuthFlow{
+				Extra: map[string]any{"x-vendor": "v", "tokenUrl": "shadow"},
+			},
+		}
+		got, err := json.Marshal(flows)
+		if err != nil {
+			t.Fatalf("json.Marshal() error = %v", err)
+		}
+		const want = `{"clientCredentials":{"scopes":{},"tokenUrl":"","x-vendor":"v"}}`
+		if string(got) != want {
+			t.Errorf("json.Marshal() = %s, want %s", got, want)
+		}
+	})
+}
+
+func TestConfigKeyOfAnEmptyTokenURLDigestsTheEmptyMember(t *testing.T) {
+	config := toolauth.Config{
+		AuthScheme: toolauth.Scheme{
+			Type: toolauth.SchemeTypeOAuth2,
+			Flows: &toolauth.OAuthFlows{AuthorizationCode: &toolauth.OAuthFlow{
+				AuthorizationURL: "https://example.com/oauth2/authorize",
+				Scopes:           map[string]string{"read": "Read access", "write": "Write access"},
+			}},
+		},
+		RawAuthCredential: &toolauth.Credential{
+			AuthType: toolauth.CredentialTypeOAuth2,
+			OAuth2:   &toolauth.OAuth2Auth{ClientID: "mock_client_id", ClientSecret: "mock_client_secret"},
+		},
+	}
+	got, err := config.Key()
+	if err != nil {
+		t.Fatalf("Key() error = %v", err)
+	}
+	// The key of the same config whose scheme JSON holds tokenUrl "", as ADK
+	// clients in other languages derive it.
+	const want = "adk_oauth2_8e630a373ddbd3ce_oauth2_ca7393c05868b945"
+	if got != want {
+		t.Errorf("Key() = %q, want %q", got, want)
+	}
+}
+
 func TestOAuthFlowsGrantType(t *testing.T) {
 	tests := []struct {
 		name  string

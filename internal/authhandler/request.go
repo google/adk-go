@@ -15,10 +15,33 @@
 package authhandler
 
 import (
+	"errors"
 	"fmt"
 
+	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
 )
+
+// RecordAuthRequest builds the client credential request for cfg and records it
+// under functionCallID on actions. It returns an error when functionCallID is
+// empty, actions is nil, or GenerateAuthRequest fails.
+func RecordAuthRequest(functionCallID string, actions *session.EventActions, cfg *toolauth.Config) error {
+	if functionCallID == "" {
+		return errors.New("authhandler: RequestCredential needs the context of a tool call")
+	}
+	if actions == nil {
+		return errors.New("authhandler: RequestCredential needs event actions")
+	}
+	req, err := GenerateAuthRequest(cfg)
+	if err != nil {
+		return err
+	}
+	if actions.RequestedAuthConfigs == nil {
+		actions.RequestedAuthConfigs = map[string]toolauth.Config{}
+	}
+	actions.RequestedAuthConfigs[functionCallID] = *req
+	return nil
+}
 
 // GenerateAuthRequest returns the config ADK sends to the client in an
 // adk_request_credential call: with an authorization URI for OAuth2 and OpenID

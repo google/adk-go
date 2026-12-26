@@ -125,13 +125,14 @@ func (e *eventarcLauncher) SetupSubrouters(router *mux.Router, config *launcher.
 	}
 
 	controller, err := triggers.NewEventarcControllerWithConfig(triggers.ControllerConfig{
-		SessionService:  config.SessionService,
-		AgentLoader:     config.AgentLoader,
-		MemoryService:   config.MemoryService,
-		ArtifactService: config.ArtifactService,
-		PluginConfig:    config.PluginConfig,
-		TriggerConfig:   triggerConfig,
-		Compaction:      config.Compaction,
+		SessionService:    config.SessionService,
+		AgentLoader:       config.AgentLoader,
+		MemoryService:     config.MemoryService,
+		ArtifactService:   config.ArtifactService,
+		CredentialService: config.CredentialService,
+		PluginConfig:      config.PluginConfig,
+		TriggerConfig:     triggerConfig,
+		Compaction:        config.Compaction,
 	})
 	if err != nil {
 		return err

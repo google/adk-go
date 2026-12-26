@@ -43,6 +43,13 @@ type ctxKey int
 // both limits above are pinned by tests in package agent.
 const IdentityKey ctxKey = 0
 
+// StateKey is the context value key under which the context that
+// agent.LoadCredential and agent.SaveCredential pass to a credential service
+// holds the calling tool's or callback's session.State, so the service finds
+// that state also through a context it derives from the one it got, such as
+// one with a deadline.
+const StateKey ctxKey = 1
+
 // Recovered returns what read produced, and whether it returned at all.
 //
 // It exists for the ADK Value implementations, which read the invocation

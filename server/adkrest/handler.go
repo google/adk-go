@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/compactionvalidate"
 	"google.golang.org/adk/v2/internal/originguard"
 	"google.golang.org/adk/v2/memory"
@@ -106,15 +107,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	subrouters := []routers.Router{
 		routers.NewSessionsAPIRouter(sessionsController),
 		routers.NewRuntimeAPIRouter(controllers.NewRuntimeAPIControllerWithConfig(controllers.RuntimeAPIControllerConfig{
-			SessionService:  cfg.SessionService,
-			MemoryService:   cfg.MemoryService,
-			AgentLoader:     cfg.AgentLoader,
-			ArtifactService: cfg.ArtifactService,
-			SSETimeout:      cfg.SSEWriteTimeout,
-			PluginConfig:    cfg.PluginConfig,
-			Compaction:      cfg.Compaction,
-			Authorizer:      authorizer,
-			FileURIPolicy:   cfg.FileURIPolicy,
+			SessionService:    cfg.SessionService,
+			MemoryService:     cfg.MemoryService,
+			AgentLoader:       cfg.AgentLoader,
+			ArtifactService:   cfg.ArtifactService,
+			CredentialService: cfg.CredentialService,
+			SSETimeout:        cfg.SSEWriteTimeout,
+			PluginConfig:      cfg.PluginConfig,
+			Compaction:        cfg.Compaction,
+			Authorizer:        authorizer,
+			FileURIPolicy:     cfg.FileURIPolicy,
 			// The middleware below already refuses a disallowed Origin, but the
 			// upgrader would then apply gorilla's default check on top and
 			// refuse an origin we just allowed. Giving it ours settles both
@@ -168,6 +170,10 @@ type ServerConfig struct {
 	MemoryService   memory.Service
 	AgentLoader     agent.Loader
 	ArtifactService artifact.Service
+	// CredentialService stores the credentials of the runners the server
+	// builds, one per request, so a user's sign-in outlives the request that
+	// carried it. Nil means the runners have none (see [runner.Config]).
+	CredentialService credentialservice.Service
 	// SSEWriteTimeout is the write deadline for a /run_sse response, measured
 	// from when the request arrives. Zero means 120 seconds. Negative means
 	// no deadline, which also clears the http.Server's WriteTimeout.

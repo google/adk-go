@@ -23,6 +23,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/authn"
@@ -77,13 +78,19 @@ type SubLauncher interface {
 
 // Config contains parameters for web & console execution: sessions, artifacts, agents etc
 type Config struct {
-	SessionService   session.Service
-	ArtifactService  artifact.Service
-	MemoryService    memory.Service
-	AgentLoader      agent.Loader
-	A2AOptions       []a2asrv.RequestHandlerOption
-	PluginConfig     runner.PluginConfig
-	TelemetryOptions []telemetry.Option
+	SessionService  session.Service
+	ArtifactService artifact.Service
+	MemoryService   memory.Service
+	// CredentialService stores the credentials of the runners the launcher
+	// builds (see [runner.Config]). When it is nil, the web launcher uses one
+	// [credentialservice.InMemoryService] for the process and the console
+	// launcher one for its run, so a user's sign-in outlives the message that
+	// carried it until the process exits.
+	CredentialService credentialservice.Service
+	AgentLoader       agent.Loader
+	A2AOptions        []a2asrv.RequestHandlerOption
+	PluginConfig      runner.PluginConfig
+	TelemetryOptions  []telemetry.Option
 
 	// Authenticator, when non-nil, authenticates inbound requests to every restapi
 	// endpoint except the public ones (like /health and /version): a request

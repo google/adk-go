@@ -16,6 +16,7 @@ package authhandler
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -78,12 +79,12 @@ func TestAuthCode(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := authCode(&tt.o)
+			got, err := AuthCode(&tt.o)
 			if err != nil {
-				t.Fatalf("authCode() error = %v", err)
+				t.Fatalf("AuthCode() error = %v", err)
 			}
 			if got != tt.want {
-				t.Errorf("authCode() = %q, want %q", got, tt.want)
+				t.Errorf("AuthCode() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -118,9 +119,9 @@ func TestAuthCodeRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := authCode(&tt.o)
+			_, err := AuthCode(&tt.o)
 			if err == nil {
-				t.Fatalf("authCode() error = nil, want an error")
+				t.Fatalf("AuthCode() error = nil, want an error")
 			}
 			for _, secret := range []string{"9-zzz", "Xy7", "Q2w"} {
 				if strings.Contains(err.Error(), secret) {
@@ -250,12 +251,12 @@ func TestTokenConfig(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tokenConfig(&tt.scheme, &tt.o)
+			got, err := TokenConfig(&tt.scheme, &tt.o)
 			if err != nil {
-				t.Fatalf("tokenConfig() error = %v", err)
+				t.Fatalf("TokenConfig() error = %v", err)
 			}
 			if diff := cmp.Diff(tt.want, got, cmpopts.IgnoreUnexported(oauth2.Config{})); diff != "" {
-				t.Errorf("tokenConfig() mismatch (-want +got):\n%s", diff)
+				t.Errorf("TokenConfig() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -310,8 +311,8 @@ func TestTokenConfigRejects(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := tokenConfig(&tt.scheme, &tt.o); err == nil {
-				t.Errorf("tokenConfig() error = nil, want an error")
+			if _, err := TokenConfig(&tt.scheme, &tt.o); err == nil {
+				t.Errorf("TokenConfig() error = nil, want an error")
 			}
 		})
 	}
@@ -565,8 +566,76 @@ func TestExchangeCodeBoundsTheTokenRequest(t *testing.T) {
 		t.Fatalf("exchangeCode() error = %v", err)
 	}
 	after := time.Now()
-	if !rec.ok || rec.deadline.Before(before.Add(tokenRequestTimeout)) || rec.deadline.After(after.Add(tokenRequestTimeout)) {
+	if !rec.ok || rec.deadline.Before(before.Add(TokenRequestTimeout)) || rec.deadline.After(after.Add(TokenRequestTimeout)) {
 		t.Errorf("token request deadline = %v (set = %t), want between %v and %v",
-			rec.deadline, rec.ok, before.Add(tokenRequestTimeout), after.Add(tokenRequestTimeout))
+			rec.deadline, rec.ok, before.Add(TokenRequestTimeout), after.Add(TokenRequestTimeout))
+	}
+}
+
+func TestWithTokensExpiresInClamping(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	base := &toolauth.Credential{
+		AuthType: toolauth.CredentialTypeOAuth2,
+		OAuth2:   &toolauth.OAuth2Auth{ClientID: "cid"},
+	}
+	tests := []struct {
+		name          string
+		tok           *oauth2.Token
+		wantExpiresIn int64
+		wantExpiresAt int64
+	}{
+		{
+			name:          "ExpiresIn exceeding MaxInt32 is clamped",
+			tok:           &oauth2.Token{AccessToken: "at", ExpiresIn: 9_999_999_999},
+			wantExpiresIn: 2147483647,
+			wantExpiresAt: 1_800_000_000 + 2147483647,
+		},
+		{
+			name:          "negative ExpiresIn counts as no expiry",
+			tok:           &oauth2.Token{AccessToken: "at", ExpiresIn: -60},
+			wantExpiresIn: 0,
+			wantExpiresAt: 0,
+		},
+		{
+			name:          "extra float64 NaN counts as no expiry",
+			tok:           (&oauth2.Token{AccessToken: "at"}).WithExtra(map[string]any{"expires_in": math.NaN()}),
+			wantExpiresIn: 0,
+			wantExpiresAt: 0,
+		},
+		{
+			name:          "extra float64 +Inf counts as no expiry",
+			tok:           (&oauth2.Token{AccessToken: "at"}).WithExtra(map[string]any{"expires_in": math.Inf(1)}),
+			wantExpiresIn: 0,
+			wantExpiresAt: 0,
+		},
+		{
+			name:          "extra float64 -Inf counts as no expiry",
+			tok:           (&oauth2.Token{AccessToken: "at"}).WithExtra(map[string]any{"expires_in": math.Inf(-1)}),
+			wantExpiresIn: 0,
+			wantExpiresAt: 0,
+		},
+		{
+			name:          "extra float64 >= 2^63 is clamped to MaxInt32",
+			tok:           (&oauth2.Token{AccessToken: "at"}).WithExtra(map[string]any{"expires_in": float64(1e30)}),
+			wantExpiresIn: 2147483647,
+			wantExpiresAt: 1_800_000_000 + 2147483647,
+		},
+		{
+			name:          "extra negative float64 counts as no expiry",
+			tok:           (&oauth2.Token{AccessToken: "at"}).WithExtra(map[string]any{"expires_in": float64(-10)}),
+			wantExpiresIn: 0,
+			wantExpiresAt: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := WithTokens(base, tt.tok, now)
+			if got.OAuth2.ExpiresIn != tt.wantExpiresIn {
+				t.Errorf("ExpiresIn = %d, want %d", got.OAuth2.ExpiresIn, tt.wantExpiresIn)
+			}
+			if got.OAuth2.ExpiresAt != tt.wantExpiresAt {
+				t.Errorf("ExpiresAt = %d, want %d", got.OAuth2.ExpiresAt, tt.wantExpiresAt)
+			}
+		})
 	}
 }

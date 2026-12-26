@@ -184,13 +184,27 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 	}
 	// Scope live preprocessing to this Flow's preprocess call so nested
 	// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
-	// their OutputSchema handling.
-	for ev, err := range r.flow.preprocess(withLivePreprocess(ctx, r.flow), req) {
+	// their OutputSchema handling. The scoped context is a copy, so a request
+	// processor that ends the invocation ends preprocessCtx, not ctx.
+	preprocessCtx := withLivePreprocess(ctx, r.flow)
+	for ev, err := range r.flow.preprocess(preprocessCtx, req) {
 		if err != nil {
 			r.sess.setFinalError(err)
 			return
 		}
 		if ev != nil && !r.sess.pushEvent(ctx, ev) {
+			return
+		}
+	}
+	if preprocessCtx.Ended() {
+		return
+	}
+	if delta := r.flow.takeToolsetAuthStateDelta(); len(delta) > 0 {
+		ev := session.NewEvent(ctx, ctx.InvocationID())
+		ev.Author = ctx.Agent().Name()
+		ev.Branch = ctx.Branch()
+		ev.Actions.StateDelta = delta
+		if !r.sess.pushEvent(ev) {
 			return
 		}
 	}

@@ -19,6 +19,7 @@ import (
 	"iter"
 	"maps"
 	"slices"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -46,46 +47,73 @@ func authPreprocessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flo
 				events = append(events, ev)
 			}
 		}
+		agentName := ctx.Agent().Name()
 		answers := credentialAnswers(events)
 		if len(answers) == 0 {
 			return
 		}
-		agentName := ctx.Agent().Name()
 		requests, err := issuedCredentialRequests(events, agentName, answers)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		dropResumedRequests(events, agentName, requests)
-		// Like adk-python, the answer goes into the session's state directly
-		// rather than through an event, so it is never persisted or streamed.
+		// Store the answer in session state directly rather than through an
+		// event so it is never persisted or streamed.
 		authorized, err := storeCredentialAnswers(ctx.Session().State(), requests, answers)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		calls := callsToRerun(events, agentName, toolCallsToResume(events, agentName, requests, authorized))
-		if len(calls) == 0 {
+		resume := toolCallsToResume(events, agentName, requests, authorized)
+		callIdx, parts := partsToRerun(events, agentName, resume)
+		if len(parts) == 0 {
+			return
+		}
+		if err := f.listToolsForRerun(ctx); err != nil {
+			yield(nil, err)
 			return
 		}
 		tools := make(map[string]tool.Tool, len(f.Tools))
 		for _, t := range f.Tools {
 			tools[t.Name()] = t
 		}
-		parts := make([]*genai.Part, len(calls))
-		for i, call := range calls {
-			parts[i] = &genai.Part{FunctionCall: call}
+		// A resumed call whose toolset has no credential gets the tool-not-found
+		// response from handleFunctionCalls, while the other calls run. When a
+		// toolset's credential failed to resolve, the step stops before any
+		// call runs instead.
+		if f.toolsetAuth != nil && f.toolsetAuth.err != nil {
+			if err := f.toolsetAuth.missingRerunToolError(parts, tools); err != nil {
+				yield(nil, err)
+				return
+			}
 		}
+		callContent := &genai.Content{Parts: parts, Role: genai.RoleModel}
 		ev, err := f.handleFunctionCalls(ctx, tools, &model.LLMResponse{
-			Content: &genai.Content{Parts: parts, Role: genai.RoleModel},
-		}, nil)
+			Content: callContent,
+		}, priorToolConfirmations(events, callIdx, agentName, parts))
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		if ev != nil {
-			// A tool that runs again can ask for another credential.
-			yieldWithAuthRequest(ctx, ev, yield)
+			callEvent := &session.Event{LLMResponse: model.LLMResponse{Content: callContent}}
+			toolConfirmationEvent := generateRequestConfirmationEvent(ctx, callEvent, ev)
+			if !yield(ev, nil) {
+				return
+			}
+			// A tool that runs again can ask for another credential or for user
+			// confirmation. Its response comes first, so a client that stops at
+			// the request still keeps the response and the state the tool wrote,
+			// such as a credential it was just given.
+			if !yieldAuthRequest(ctx, ev, yield) {
+				return
+			}
+			if toolConfirmationEvent != nil {
+				if !yield(toolConfirmationEvent, nil) {
+					return
+				}
+			}
 		}
 	}
 }
@@ -181,21 +209,24 @@ func storeCredentialAnswers(state session.State, requests map[string]*toolauth.T
 }
 
 // toolCallsToResume returns the IDs of the tool calls to run again: the ones
-// the answered requests name, and the ones that asked for a credential the
-// answers provided in the same tool response as a named call, since only the
-// first call per credential key was named.
+// the answered requests name (excluding toolset credential requests, whose IDs
+// start with toolsetAuthIDPrefix and correspond to no tool call), and the ones
+// that asked for a credential the answers provided in the same tool response
+// as a named call, since only the first call per credential key was named.
 //
-// Only agentName's tool responses count, and a call is resumed only while its
-// latest response still asks for a credential: a call that never asked, or ran
-// to an answer after it asked, has nothing to resume. adk-python resumes every
-// call that shared an answered key in such a response, so a call that already
-// finished runs again and repeats its side effects. The REST server accepts a
-// new session's events from the client, tool calls in this agent's name
-// included, but neither adk_request_credential calls nor the credential
-// requests a tool records.
+// A call is resumed only while its latest record still asks: this agent's
+// latest response for it lists a credential request, or, with no such response
+// stored after it, this agent's pausing request names it. A call that never
+// asked, or ran to an answer after it asked, has nothing to resume. The REST
+// server accepts a new session's events from the client, tool calls in this
+// agent's name included, but neither adk_request_credential calls nor the
+// credential requests a tool records.
 func toolCallsToResume(events []*session.Event, agentName string, requests map[string]*toolauth.ToolArguments, authorized map[string]bool) map[string]bool {
 	named := map[string]bool{}
 	for _, req := range requests {
+		if strings.HasPrefix(req.FunctionCallID, toolsetAuthIDPrefix) {
+			continue
+		}
 		named[req.FunctionCallID] = true
 	}
 	resume := maps.Clone(named)
@@ -203,6 +234,11 @@ func toolCallsToResume(events []*session.Event, agentName string, requests map[s
 	for _, ev := range events {
 		if ev.Author != agentName {
 			continue
+		}
+		for _, call := range utils.FunctionCalls(ev.Content) {
+			if req, ok := requests[call.ID]; ok && slices.Contains(ev.LongRunningToolIDs, call.ID) {
+				asking[req.FunctionCallID] = true
+			}
 		}
 		pending := ev.Actions.RequestedAuthConfigs
 		for _, resp := range utils.FunctionResponses(ev.Content) {
@@ -213,7 +249,7 @@ func toolCallsToResume(events []*session.Event, agentName string, requests map[s
 			continue
 		}
 		for id, cfg := range pending {
-			if authorized[cfg.CredentialKey] {
+			if !strings.HasPrefix(id, toolsetAuthIDPrefix) && authorized[cfg.CredentialKey] {
 				resume[id] = true
 			}
 		}
@@ -222,19 +258,32 @@ func toolCallsToResume(events []*session.Event, agentName string, requests map[s
 	return resume
 }
 
-// callsToRerun returns the calls in resume from the latest event with any of
-// them, when agentName made that event.
-func callsToRerun(events []*session.Event, agentName string, resume map[string]bool) []*genai.FunctionCall {
+// partsToRerun returns the event index and function-call parts in resume from
+// the latest event with any of them, when agentName made that event. Keeping
+// the original part preserves any ThoughtSignature on it when a resumed call
+// raises a confirmation request.
+func partsToRerun(events []*session.Event, agentName string, resume map[string]bool) (int, []*genai.Part) {
 	// The last event is the user's answer.
-	for _, ev := range slices.Backward(events[:len(events)-1]) {
-		calls := utils.FunctionCalls(ev.Content)
-		if !slices.ContainsFunc(calls, func(c *genai.FunctionCall) bool { return resume[c.ID] }) {
+	for i := len(events) - 2; i >= 0; i-- {
+		ev := events[i]
+		if ev.Content == nil {
+			continue
+		}
+		if !slices.ContainsFunc(ev.Content.Parts, func(p *genai.Part) bool {
+			return p != nil && p.FunctionCall != nil && resume[p.FunctionCall.ID]
+		}) {
 			continue
 		}
 		if ev.Author != agentName {
 			continue
 		}
-		return slices.DeleteFunc(calls, func(c *genai.FunctionCall) bool { return !resume[c.ID] })
+		var out []*genai.Part
+		for _, p := range ev.Content.Parts {
+			if p != nil && p.FunctionCall != nil && resume[p.FunctionCall.ID] {
+				out = append(out, p)
+			}
+		}
+		return i, out
 	}
-	return nil
+	return -1, nil
 }
