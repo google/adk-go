@@ -57,6 +57,7 @@ func Test_inMemoryService(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true, // InMemory supports custom IDs
 		ChecksRequestedAuthConfigs:    true,
+		SupportsGetUserState:          true,
 	}
 	sessiontestsuite.RunServiceTests(t, opts, func(t *testing.T) session.Service {
 		return session.InMemoryService()
