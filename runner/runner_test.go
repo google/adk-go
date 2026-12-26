@@ -36,6 +36,74 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+type sessionWithNilEvent struct{ session.Session }
+
+func (s sessionWithNilEvent) Events() session.Events {
+	return eventsWithNil{Events: s.Session.Events()}
+}
+
+type eventsWithNil struct{ session.Events }
+
+func (e eventsWithNil) Len() int { return e.Events.Len() + 1 }
+
+func (e eventsWithNil) At(i int) *session.Event {
+	if i == e.Events.Len() {
+		return nil
+	}
+	return e.Events.At(i)
+}
+
+func TestFindAgentToRun_TransferableDelegator(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name            string
+		mode            llmagent.Mode
+		parentDisallows bool
+		want            string
+	}{
+		{name: "single turn", mode: llmagent.ModeSingleTurn, want: "peer"},
+		{name: "task live", mode: llmagent.ModeTask, want: "peer"},
+		{name: "parent disallows transfer", mode: llmagent.ModeSingleTurn, parentDisallows: true, want: "root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := must(llmagent.New(llmagent.Config{Name: "child", Mode: tc.mode, DisallowTransferToParent: true}))
+			peer := must(llmagent.New(llmagent.Config{Name: "peer", DisallowTransferToParent: tc.parentDisallows, SubAgents: []agent.Agent{child}}))
+			root := must(llmagent.New(llmagent.Config{Name: "root", SubAgents: []agent.Agent{peer}}))
+			parents, err := parentmap.New(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &Runner{rootAgent: root, parents: parents}
+			sess := createSession(t, t.Context(), "app", "user", "session", []*session.Event{{Author: "child"}})
+			got, err := r.findAgentToRun(sess, nil)
+			if err != nil || got.Name() != tc.want {
+				t.Errorf("got agent %v, error %v, want %s", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestFindAgentToRun_SkipsNilEvents(t *testing.T) {
+	t.Parallel()
+	root := must(llmagent.New(llmagent.Config{Name: "root"}))
+	parents, err := parentmap.New(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Runner{rootAgent: root, parents: parents}
+	sess := sessionWithNilEvent{createSession(t, t.Context(), "app", "user", "session", []*session.Event{{Author: "root"}})}
+	messages := []*genai.Content{
+		genai.NewContentFromText("hello", genai.RoleUser),
+		genai.NewContentFromParts([]*genai.Part{{FunctionResponse: &genai.FunctionResponse{Name: "tool", ID: "missing"}}}, genai.RoleUser),
+	}
+	for _, message := range messages {
+		got, err := r.findAgentToRun(sess, message)
+		if err != nil || got != root {
+			t.Errorf("got agent %v, error %v, want root", got, err)
+		}
+	}
+}
+
 func TestRunner_findAgentToRun(t *testing.T) {
 	t.Parallel()
 

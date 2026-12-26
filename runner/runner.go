@@ -1456,7 +1456,7 @@ func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (ag
 	for i := events.Len() - 1; i >= 0; i-- {
 		event := events.At(i)
 
-		if event.Author == "user" {
+		if event == nil || event.Author == "user" {
 			continue
 		}
 
@@ -1467,8 +1467,9 @@ func (r *Runner) findAgentToRun(session session.Session, msg *genai.Content) (ag
 			continue
 		}
 
-		if r.isTransferableAcrossAgentTree(subAgent) {
-			return r.delegatorOf(subAgent, llminternal.ModeTask, llminternal.ModeSingleTurn), nil
+		candidate := r.delegatorOf(subAgent, llminternal.ModeTask, llminternal.ModeSingleTurn)
+		if r.isTransferableAcrossAgentTree(candidate) {
+			return candidate, nil
 		}
 	}
 

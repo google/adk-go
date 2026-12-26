@@ -44,6 +44,9 @@ func FunctionCallEvent(events session.Events, msg *genai.Content) *session.Event
 func findCallEvent(events session.Events, callID string) *session.Event {
 	for i := events.Len() - 1; i >= 0; i-- {
 		event := events.At(i)
+		if event == nil {
+			continue
+		}
 		for _, part := range FunctionCalls(event.Content) {
 			if part.ID == callID {
 				return event
