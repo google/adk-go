@@ -15,7 +15,6 @@
 package adka2a
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -63,18 +62,6 @@ func IsPartialFlagSet(meta map[string]any) bool {
 	return isSet
 }
 
-func validateDataPartJSON(d *genai.Part) ([]byte, bool) {
-	if d.InlineData == nil || d.InlineData.MIMEType != "text/plain" {
-		return nil, false
-	}
-	if noPrefix, ok := bytes.CutPrefix(d.InlineData.Data, []byte("<a2a_datapart_json>")); ok {
-		if result, ok := bytes.CutSuffix(noPrefix, []byte("</a2a_datapart_json>")); ok {
-			return result, true
-		}
-	}
-	return nil, false
-}
-
 // ToA2APart converts the provided genai part to A2A equivalent. Long running tool IDs are used for attaching metadata to
 // the relevant data parts.
 func ToA2APart(part *genai.Part, longRunningToolIDs []string) (*a2a.Part, error) {
@@ -96,7 +83,7 @@ func ToA2AParts(parts []*genai.Part, longRunningToolIDs []string) ([]*a2a.Part, 
 				r.SetMeta(ToA2AMetaKey("thought"), true)
 			}
 			result[i] = r
-		} else if jsonBytes, ok := validateDataPartJSON(part); ok {
+		} else if jsonBytes, ok := converters.DataPartJSON(part.InlineData); ok {
 			var data any
 			if err := json.Unmarshal(jsonBytes, &data); err != nil {
 				return nil, err
@@ -404,13 +391,6 @@ func toGenAIDataPart(part *a2a.Part) (*genai.Part, error) {
 		return &genai.Part{FunctionResponse: &val}, nil
 
 	default:
-		var jsonData []byte
-		prefix, suffix := []byte("<a2a_datapart_json>"), []byte("</a2a_datapart_json>")
-		jsonData = make([]byte, 0, len(prefix)+len(bytes)+len(suffix))
-		jsonData = append(jsonData, prefix...)
-		jsonData = append(jsonData, bytes...)
-		jsonData = append(jsonData, suffix...)
-
-		return &genai.Part{InlineData: &genai.Blob{Data: jsonData, MIMEType: "text/plain"}}, nil
+		return &genai.Part{InlineData: converters.DataPartBlob(bytes)}, nil
 	}
 }
