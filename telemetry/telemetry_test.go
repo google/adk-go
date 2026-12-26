@@ -1102,6 +1102,39 @@ func TestResolveResourceProject(t *testing.T) {
 	}
 }
 
+// Callers build their resource with the semconv version they import, which is
+// rarely the one the OTel SDK uses.
+func TestResolveResourceWithAnotherSchemaURL(t *testing.T) {
+	const olderSchemaURL = "https://opentelemetry.io/schemas/1.26.0"
+	if resource.Default().SchemaURL() == olderSchemaURL {
+		t.Fatalf("the default resource has schema URL %s too, so nothing conflicts", olderSchemaURL)
+	}
+	cfg, err := configFromOpts(WithResource(resource.NewWithAttributes(olderSchemaURL,
+		semconv.ServiceName("custom-service"),
+		semconv.DeploymentEnvironmentName("staging"),
+	)))
+	if err != nil {
+		t.Fatalf("configFromOpts() unexpected error: %v", err)
+	}
+	r, err := resolveResource(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("resolveResource() unexpected error: %v", err)
+	}
+	for key, want := range map[attribute.Key]string{
+		semconv.ServiceNameKey:               "custom-service",
+		semconv.DeploymentEnvironmentNameKey: "staging",
+		// From the default resource.
+		semconv.TelemetrySDKNameKey: "opentelemetry",
+	} {
+		if got, _ := r.Set().Value(key); got.AsString() != want {
+			t.Errorf("%s = %q, want %q", key, got.AsString(), want)
+		}
+	}
+	if got := r.SchemaURL(); got != "" {
+		t.Errorf("schema URL = %q, want none, as the attributes follow two schemas", got)
+	}
+}
+
 func TestResolveResourceProjectID(t *testing.T) {
 	const projectIDKey = attribute.Key("gcp.project_id")
 	// resource.Default() reads OTEL_RESOURCE_ATTRIBUTES once per process, so
