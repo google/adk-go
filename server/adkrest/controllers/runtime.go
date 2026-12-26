@@ -262,7 +262,16 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 // The request's stateDelta is recorded on the turn's user event. It may not
 // change "app:" or "user:" state, which other sessions read: such a key is
 // refused with 400 unless its value is the one a read of the session returns.
+//
+// The response has no write deadline, whatever the http.Server's WriteTimeout.
+// A middleware that wraps the ResponseWriter must implement Unwrap for this to
+// take effect.
 func (c *RuntimeAPIController) RunHandler(rw http.ResponseWriter, req *http.Request) error {
+	// The server's WriteTimeout counts the agent's run too, and once it passes
+	// the finished response is dropped. The error is ignored because a writer
+	// that does not support deadlines can still carry the response.
+	_ = http.NewResponseController(rw).SetWriteDeadline(time.Time{})
+
 	runAgentRequest, err := decodeRequestBody(req)
 	if err != nil {
 		return err
