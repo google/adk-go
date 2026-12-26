@@ -16,6 +16,7 @@ package workflowagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"maps"
@@ -400,6 +401,87 @@ func TestWorkflowAgent_Resume_SchemaValidation_Fail(t *testing.T) {
 	drainAgent(t, sess, a.Run(newMockCtx(sess, a, resumeMessage("approval", map[string]any{"approved": true}))), nil)
 	if handlerRuns.Load() != 1 {
 		t.Errorf("handler runs after retry = %d, want 1", handlerRuns.Load())
+	}
+}
+
+func TestWorkflowAgent_Resume_SchemaDefaults(t *testing.T) {
+	schema := &jsonschema.Schema{
+		Type: "object",
+		Properties: map[string]*jsonschema.Schema{
+			"approved": {Type: "boolean"},
+			"limit":    {Type: "integer", Default: json.RawMessage("10")},
+			"note":     {Type: "string"},
+			"address": {
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"country": {Type: "string", Default: json.RawMessage(`"US"`)}, "city": {Type: "string"}},
+				Required:   []string{"city"},
+			},
+		},
+		Required: []string{"approved"},
+	}
+	requiredDefault := &jsonschema.Schema{
+		Type:       "object",
+		Properties: map[string]*jsonschema.Schema{"limit": {Type: "integer", Default: json.RawMessage("10")}},
+		Required:   []string{"limit"},
+	}
+	nullable := &jsonschema.Schema{Types: []string{"null", "object"}, Properties: schema.Properties}
+	for _, tc := range []struct {
+		name    string
+		schema  *jsonschema.Schema
+		reply   map[string]any
+		want    any
+		wantErr error
+	}{
+		{
+			name:   "missing field gets its default",
+			schema: schema,
+			reply:  map[string]any{"approved": true},
+			want:   map[string]any{"approved": true, "limit": float64(10)},
+		},
+		{
+			name:   "answered field is kept",
+			schema: schema,
+			reply:  map[string]any{"approved": true, "limit": 0},
+			want:   map[string]any{"approved": true, "limit": float64(0)},
+		},
+		{
+			name:   "nullable object",
+			schema: nullable,
+			reply:  map[string]any{"approved": true},
+			want:   map[string]any{"approved": true, "limit": float64(10)},
+		},
+		{
+			name:    "missing required field is still rejected",
+			schema:  requiredDefault,
+			reply:   map[string]any{"other": true},
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+		{
+			name: "malformed default",
+			schema: &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"limit": {Default: json.RawMessage("{")}},
+			},
+			reply:   map[string]any{"approved": true},
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handlerInput atomic.Value
+			asker := newAskerNode("approval", "decide", tc.schema)
+			handler := newMapHandlerNode("handler", &handlerInput)
+			a := makeAgent(t, workflow.Chain(workflow.Start, asker, handler))
+			sess := newFakeSession()
+
+			runFreshTurn(t, sess, a, "start")
+			reply := resumeMessage("approval", nil)
+			reply.Parts[0].FunctionResponse.Response = tc.reply
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), tc.wantErr)
+
+			if got := handlerInput.Load(); !cmp.Equal(got, tc.want) {
+				t.Errorf("handler input = %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -15,10 +15,12 @@
 package workflow
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -54,7 +56,8 @@ var ErrNothingToResume = errors.New("workflow: no waiting node matched the suppl
 //  1. Validates the payload against the interrupt's declared
 //     response schema, if it declared one. A mismatch surfaces as
 //     ErrInvalidResumeResponse via the iterator and leaves the node
-//     in NodeWaiting with its interrupt still recorded.
+//     in NodeWaiting with its interrupt still recorded. Optional
+//     top-level fields the payload leaves out get their schema default.
 //
 //  2. Records the response and re-activates the node. What that means
 //     depends on how the node asked:
@@ -293,7 +296,8 @@ func resumeOutput(matched map[string]any) any {
 
 // validateResumeResponse coerces resp into the type described by
 // schema, returning the validated value or an error. When schema
-// is nil, resp passes through unchanged.
+// is nil, resp passes through unchanged. An optional field missing from
+// an object answer gets the default its schema declares, as in adk-python.
 //
 // The schema is resolved on each call rather than cached: persisted
 // RunState round-trips schemas through JSON, which does not
@@ -306,5 +310,33 @@ func validateResumeResponse(resp any, schema *jsonschema.Schema) (any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve schema: %w", err)
 	}
-	return typeutil.ConvertToWithJSONSchema[any, any](resp, resolved)
+	valid, err := typeutil.ConvertToWithJSONSchema[any, any](resp, resolved)
+	if err != nil {
+		return nil, err
+	}
+	if answer, ok := valid.(map[string]any); ok {
+		if err := fillDefaults(answer, schema); err != nil {
+			return nil, err
+		}
+	}
+	return valid, nil
+}
+
+// fillDefaults only looks at top-level fields. Resolved.ApplyDefaults would
+// also create omitted nested objects, even without their required fields.
+func fillDefaults(answer map[string]any, schema *jsonschema.Schema) error {
+	for name, field := range schema.Properties {
+		if field.Default == nil || slices.Contains(schema.Required, name) {
+			continue
+		}
+		if _, answered := answer[name]; answered {
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(field.Default, &value); err != nil {
+			return fmt.Errorf("default of field %q: %w", name, err)
+		}
+		answer[name] = value
+	}
+	return nil
 }
