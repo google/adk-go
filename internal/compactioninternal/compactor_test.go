@@ -551,3 +551,76 @@ func TestSnapshotCarriesAttachmentPayloads(t *testing.T) {
 		t.Errorf("snapshot dropped attachment content (-want +got):\n%s", diff)
 	}
 }
+
+// subAgentTurn is one turn in which the root calls a single_turn sub-agent,
+// whose reply sits on its own branch between the call and the response.
+func subAgentTurn(rootTokens, subAgentTokens int32) []*session.Event {
+	reply := withUsage(modelTextEvent("sub", "inv1", 3, "notes"), subAgentTokens)
+	reply.Branch = "reviewer@c1"
+	return []*session.Event{
+		textEvent("q", "inv1", 1, "q"),
+		withUsage(callEvent("call", "inv1", 2, "c1"), rootTokens),
+		reply,
+		responseEvent("resp", "inv1", 4, "c1"),
+		modelTextEvent("a", "inv1", 5, "a"),
+	}
+}
+
+func TestSlidingWindowSkipsToolSubBranchEvents(t *testing.T) {
+	t.Parallel()
+
+	summarizer := &fakeSummarizer{summary: "s"}
+	cfg := &compaction.Config{CompactionInterval: 1, Summarizer: summarizer}
+	summary, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: subAgentTurn(0, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary == nil {
+		t.Fatal("SlidingWindow() stored nothing, want a summary of the turn")
+	}
+	rng := summary.Actions.Compaction
+	if !rng.StartTimestamp.Equal(at(1)) || !rng.EndTimestamp.Equal(at(5)) {
+		t.Errorf("range = %v to %v, want the whole turn", rng.StartTimestamp, rng.EndTimestamp)
+	}
+	// The sub-agent's reply was not summarized, so the record must not claim it.
+	if diff := cmp.Diff([]session.EventRef{excl("inv1", 3)}, rng.ExcludedEvents); diff != "" {
+		t.Errorf("ExcludedEvents mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestTailRetentionReadsTheAgentsOwnTokenCount(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                       string
+		rootTokens, subAgentTokens int32
+		scope                      TurnScope
+		want                       bool
+	}{
+		{name: "root over the threshold", rootTokens: 5000, subAgentTokens: 10, want: true},
+		{name: "only the sub-agent over the threshold", rootTokens: 10, subAgentTokens: 5000, want: false},
+		{
+			name: "an agent running on the sub-branch", rootTokens: 10, subAgentTokens: 5000,
+			scope: TurnScope{Branch: "reviewer@c1", AgentName: "inner"}, want: true,
+		},
+		{
+			name: "events the agent published on its own sub-branch", rootTokens: 10, subAgentTokens: 5000,
+			scope: TurnScope{AgentName: "reviewer"}, want: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &compaction.Config{TokenThreshold: 1000, EventRetentionSize: 1, Summarizer: &fakeSummarizer{summary: "s"}}
+			sess := &staticSession{events: subAgentTurn(tt.rootTokens, tt.subAgentTokens)}
+			summary, err := tailRetentionStored(t.Context(), cfg, sess, tt.scope, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := summary != nil; got != tt.want {
+				t.Errorf("compacted = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}

@@ -20,6 +20,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
@@ -51,8 +52,8 @@ func TestIsToolSubBranchEvent(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			ev := subBranchEvent("x", tc.eventBranch, nil)
-			if got := isToolSubBranchEvent(tc.agentBranch, ev, tc.agentName, ids); got != tc.want {
-				t.Errorf("isToolSubBranchEvent(%q, branch %q, %q) = %v, want %v",
+			if got := utils.IsToolSubBranchEvent(tc.agentBranch, ev, tc.agentName, ids); got != tc.want {
+				t.Errorf("IsToolSubBranchEvent(%q, branch %q, %q) = %v, want %v",
 					tc.agentBranch, tc.eventBranch, tc.agentName, got, tc.want)
 			}
 		})
