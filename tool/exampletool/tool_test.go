@@ -17,6 +17,7 @@ package exampletool
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -673,7 +674,7 @@ func TestExampleTool_ProcessRequestStableArgumentOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	const wantCall = "book_flight(cabin='economy', date='2026-11-01', destination='JFK', origin='SFO', passengers=2, refundable=true)"
+	const wantCall = "book_flight(cabin='economy', date='2026-11-01', destination='JFK', origin='SFO', passengers=2, refundable=True)"
 	// Repeated so that a map order that happens to come out sorted once
 	// cannot pass the test.
 	for range 20 {
@@ -688,6 +689,62 @@ func TestExampleTool_ProcessRequestStableArgumentOrder(t *testing.T) {
 		if got := req.Config.SystemInstruction.Parts[0].Text; !strings.Contains(got, wantCall) {
 			t.Fatalf("system instruction does not contain %q:\n%s", wantCall, got)
 		}
+	}
+}
+
+// TestExampleTool_ProcessRequestCallArguments checks that the arguments of an
+// example function call are written as adk-python writes them, with repr. Each
+// want but the last is what Python prints for the same JSON value, where a nil
+// slice or map stands for an empty one.
+func TestExampleTool_ProcessRequestCallArguments(t *testing.T) {
+	tests := []struct {
+		name string
+		arg  any
+		want string
+	}{
+		{"string", "open", `call(arg='open')`},
+		{"string with an apostrophe", "it's", `call(arg="it's")`},
+		{"string with both quotes", `it's "here"`, `call(arg='it\'s "here"')`},
+		{"string with a newline and a backslash", "a\nC:\\tmp", `call(arg='a\nC:\\tmp')`},
+		{"non-ASCII string", "Kraków", `call(arg='Kraków')`},
+		{"list", []any{"ann@example.com", 2.5}, `call(arg=['ann@example.com', 2.5])`},
+		{"typed list", []string{"a", "b"}, `call(arg=['a', 'b'])`},
+		{"nil list", []any(nil), `call(arg=[])`},
+		{"nil typed list", []string(nil), `call(arg=[])`},
+		{
+			"object",
+			map[string]any{"status": "open", "limit": 2.0, "city": "Pune", "page": 1.0, "sort": "name"},
+			`call(arg={'city': 'Pune', 'limit': 2, 'page': 1, 'sort': 'name', 'status': 'open'})`,
+		},
+		{"object key with an apostrophe", map[string]any{"it's": 1}, `call(arg={"it's": 1})`},
+		{"nil typed object", map[string]string(nil), `call(arg={})`},
+		{"booleans and null", []any{true, false, nil}, `call(arg=[True, False, None])`},
+		{"large number", 12345678.0, `call(arg=12345678)`},
+		{"integer a float64 cannot hold", int64(9007199254740993), `call(arg=9007199254740993)`},
+		{"value JSON cannot encode", math.Inf(1), `call(arg=+Inf)`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			et, err := New(ExampleToolConfig{Examples: []*Example{{
+				Input:  genai.NewContentFromText("query", "user"),
+				Output: []*genai.Content{genai.NewContentFromFunctionCall("call", map[string]any{"arg": tc.arg}, "model")},
+			}}})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			req := &model.LLMRequest{Model: "gemini-2.5-flash"}
+			ctx := &mockToolContext{
+				Context:     t.Context(),
+				userContent: genai.NewContentFromText("query", "user"),
+			}
+			if err := et.ProcessRequest(ctx, req); err != nil {
+				t.Fatalf("ProcessRequest() error = %v", err)
+			}
+			_, rest, _ := strings.Cut(req.Config.SystemInstruction.Parts[0].Text, "[model]\n```\n")
+			if got, _, _ := strings.Cut(rest, "\n```\n"); got != tc.want {
+				t.Errorf("example call = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
