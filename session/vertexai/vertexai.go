@@ -23,6 +23,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/api/option"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -154,6 +155,13 @@ func (s *vertexAiService) AppendEvent(ctx context.Context, sess session.Session,
 	}
 	if sessInt.ID() == "" {
 		return fmt.Errorf("session_id is required, got session_id: %q", sessInt.ID())
+	}
+	// Stamp a missing Timestamp the way the in-memory, database, and
+	// firestore services do (#3037); a zero time would otherwise be sent
+	// to Vertex AI as Unix -62135596800 and rewind the local session's
+	// LastUpdateTime to year 1.
+	if event.Timestamp.IsZero() {
+		event.Timestamp = platform.Now(ctx).UTC()
 	}
 	// temp: keys are scoped to the current invocation and must not reach storage.
 	// The local session below still receives the untrimmed event, which is what
