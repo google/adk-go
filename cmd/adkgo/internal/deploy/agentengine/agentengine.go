@@ -364,18 +364,19 @@ CMD ["/app/` + f.build.execFile + `", "web", "-host", "0.0.0.0", "-port", "` + s
 func (f *deployAgentEngineFlags) createArchive() error {
 	return util.LogStartStop("Creating source archive",
 		func(p util.Printer) error {
-			workspaceRoot := f.source.sourceDir
-			if workspaceRoot == "" {
-				var err error
-				workspaceRoot, err = os.Getwd()
-				if err != nil {
-					return fmt.Errorf("cannot get current working directory: %w", err)
-				}
+			// Absolute, because tar runs in the directory of the archive. An empty
+			// source_dir resolves to the current working directory.
+			workspaceRoot, err := filepath.Abs(f.source.sourceDir)
+			if err != nil {
+				return fmt.Errorf("cannot resolve source directory: %w", err)
 			}
 			p("Creating:", f.build.archivePath)
-			cmd := exec.Command("tar", "-czf", f.build.archivePath,
+			// GNU tar reads "host:file" after -f as a remote archive, and a Windows
+			// drive letter looks like a host, so pass only the file name.
+			cmd := exec.Command("tar", "-czf", filepath.Base(f.build.archivePath),
 				"-C", workspaceRoot, "--exclude=.git", "--exclude=adkgo", ".",
 				"-C", f.build.tempDir, "Dockerfile")
+			cmd.Dir = filepath.Dir(f.build.archivePath)
 			return util.LogCommand(cmd, p)
 		})
 }
