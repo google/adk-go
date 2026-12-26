@@ -47,7 +47,7 @@ const (
 // close paths and they fail at different points in the run, so each needs its
 // own case:
 //
-//   - setup, the sendClose in runLive that reports what RunLive returned
+//   - setup, the sendClose in RunLiveHandler that reports what RunLive returned
 //     before any event streamed;
 //   - the streaming loop, which writes its own close frame for an error the
 //     event iterator yielded partway through.
