@@ -360,8 +360,7 @@ func openDB(t *testing.T, path string) *sql.DB {
 
 func openDBWithBusyTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 	t.Helper()
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", timeout.Milliseconds())}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := sql.Open("sqlite", sqliteFileURI(path, timeout))
 	if err != nil {
 		t.Fatalf("open SQLite: %v", err)
 	}
@@ -371,6 +370,38 @@ func openDBWithBusyTimeout(t *testing.T, path string, timeout time.Duration) *sq
 		}
 	})
 	return db
+}
+
+// sqliteFileURI returns a SQLite file: URI for the absolute path, with the
+// busy timeout set. A Windows path such as C:/dir/x.db has no leading slash,
+// and without one the URI is file://C:/dir/x.db, where SQLite reads "C:" as
+// the authority and cannot open the file, which the driver reports as
+// "out of memory (1)". SQLite expects file:///C:/dir/x.db.
+func sqliteFileURI(path string, timeout time.Duration) string {
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	uri := url.URL{Scheme: "file", Path: p, RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", timeout.Milliseconds())}
+	return uri.String()
+}
+
+// TestSQLiteFileURI pins the URI the test helpers open, so a Windows path keeps
+// its empty authority on Linux CI too, and "#" and "%" in a file name stay
+// escaped rather than starting a fragment or an escape.
+func TestSQLiteFileURI(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"unix", "/tmp/dir/memory#%.db", "file:///tmp/dir/memory%23%25.db?_pragma=busy_timeout(0)"},
+		{"windows drive", "C:/Users/me/memory#%.db", "file:///C:/Users/me/memory%23%25.db?_pragma=busy_timeout(0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqliteFileURI(tc.path, 0); got != tc.want {
+				t.Errorf("sqliteFileURI(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
 }
 
 func newTestStore(t *testing.T, cfg Config) memory.Service {
