@@ -661,6 +661,9 @@ func TestToolNode_PanicTextStaysOutOfRunError(t *testing.T) {
 				active.End()
 
 				checkRedactedPanicError(t, gotErr, node.tool.Name())
+				if !errors.Is(gotErr, tool.ErrPanicked) {
+					t.Error("errors.Is(run error, tool.ErrPanicked) = false for a recovered tool panic")
+				}
 				if gotErr.Error() != tc.wantErr {
 					t.Errorf("run error = %q, want %q", gotErr.Error(), tc.wantErr)
 				}
