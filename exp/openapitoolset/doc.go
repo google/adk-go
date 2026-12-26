@@ -83,6 +83,11 @@
 //   - A cookie parameter whose value has a '"', ';', '\', control or
 //     non-ASCII character is an error the model sees, where adk-python sends
 //     it raw and a ';' adds a cookie.
+//   - In a multipart/form-data body, a file is sent as one, an object as JSON,
+//     an array as one part per item, and anything else as a plain field. An
+//     encoding with explode set to false joins an object or array with commas,
+//     but not a list of files. adk-python sends every property as a file, and
+//     fails on one that is not a string.
 //   - A 2xx response body larger than 10 MiB is not read; the model gets an
 //     error instead. adk-python reads the whole body.
 //   - A JSON number in a 2xx response that a float64 cannot hold without
