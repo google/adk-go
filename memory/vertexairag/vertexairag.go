@@ -235,6 +235,21 @@ func marshalTranscriptEvent(ev transcriptEvent) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
+// AddEventsToMemory implements [memory.Service]. It is not supported.
+func (s *service) AddEventsToMemory(context.Context, *memory.AddEventsRequest) error {
+	return memory.ErrAddEventsUnsupported
+}
+
+// AddMemory implements [memory.Service]. It is not supported.
+func (s *service) AddMemory(context.Context, *memory.AddMemoryRequest) error {
+	return memory.ErrAddMemoryUnsupported
+}
+
+// DeleteMemory implements [memory.Service]. It is not supported.
+func (s *service) DeleteMemory(context.Context, *memory.DeleteRequest) error {
+	return memory.ErrDeleteUnsupported
+}
+
 // SearchMemory implements [memory.Service].
 func (s *service) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*memory.SearchResponse, error) {
 	if req == nil {

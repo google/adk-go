@@ -22,6 +22,10 @@ import (
 // CalculateDelay calculates the delay before the next retry attempt.
 // failedAttempts is the number of times the node has already failed.
 func CalculateDelay(cfg *RetryConfig, failedAttempts int) time.Duration {
+	return calculateDelay(cfg, failedAttempts, rand.Float64)
+}
+
+func calculateDelay(cfg *RetryConfig, failedAttempts int, draw func() float64) time.Duration {
 	if cfg == nil || failedAttempts <= 0 {
 		return 0
 	}
@@ -38,12 +42,12 @@ func CalculateDelay(cfg *RetryConfig, failedAttempts int) time.Duration {
 	}
 
 	maxDelay := float64(cfg.MaxDelay)
-	if maxDelay > 0 && delay > maxDelay {
-		delay = maxDelay
-	}
-
 	if cfg.Jitter > 0 {
-		randVal := rand.Float64()
+		if maxDelay > 0 {
+			// Leave room for positive jitter so retries don't cluster at MaxDelay.
+			delay = min(delay, maxDelay/(1+cfg.Jitter))
+		}
+		randVal := draw()
 		randomOffset := (randVal*2.0 - 1.0) * cfg.Jitter * delay
 		delay += randomOffset
 		if delay < 0 {
@@ -51,6 +55,9 @@ func CalculateDelay(cfg *RetryConfig, failedAttempts int) time.Duration {
 		}
 	}
 
+	if maxDelay > 0 && delay > maxDelay {
+		return cfg.MaxDelay
+	}
 	return time.Duration(delay)
 }
 

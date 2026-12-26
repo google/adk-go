@@ -52,7 +52,8 @@ type LiveRunConfig struct {
 	// EnableAffectiveDialog enables emotion detection and affective response
 	// adaptation on models that support it. Nil leaves the option unset in the
 	// live setup request; set to new(true) or new(false) to send an explicit
-	// value. Ignored (left unset) for Gemini 3.x Live models other than Live
+	// value. Ignored (left unset) for Gemini 3 and later Live models, including
+	// current Live models whose names have no version number, other than Live
 	// Translate.
 	EnableAffectiveDialog *bool
 
