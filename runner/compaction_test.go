@@ -21,6 +21,7 @@ import (
 	"iter"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"google.golang.org/adk/v2/internal/compactioninternal"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -1459,14 +1461,16 @@ type toolLoopModel struct {
 	calls  int
 	rounds int
 	tokens int32
+	last   []*genai.Content
 }
 
 func (m *toolLoopModel) Name() string { return "tool-loop" }
 
 func (*toolLoopModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
-func (m *toolLoopModel) GenerateContent(_ context.Context, _ *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+func (m *toolLoopModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	m.mu.Lock()
+	m.last = req.Contents
 	m.calls++
 	n := m.calls
 	m.mu.Unlock()
@@ -1483,6 +1487,57 @@ func (m *toolLoopModel) GenerateContent(_ context.Context, _ *model.LLMRequest, 
 			return
 		}
 		yield(&model.LLMResponse{Content: genai.NewContentFromText("done", "model"), UsageMetadata: usage}, nil)
+	}
+}
+
+func TestTailRetentionKeepsCurrentTurn(t *testing.T) {
+	t.Parallel()
+
+	ping, err := functiontool.New(functiontool.Config{Name: "ping", Description: "returns pong"},
+		func(_ agent.Context, _ struct{}) (string, error) { return "pong", nil })
+	if err != nil {
+		t.Fatalf("functiontool.New() error = %v", err)
+	}
+	m := &toolLoopModel{rounds: 2, tokens: 5000}
+	root, err := llmagent.New(llmagent.Config{
+		Name: "assistant", Model: m, Tools: []tool.Tool{ping}, IncludeContents: llmagent.IncludeContentsNone,
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New() error = %v", err)
+	}
+	summarizer := &recordingSummarizer{summary: "FIRST-PAIR"}
+	r, err := New(Config{
+		AppName: "compaction_app", Agent: root, SessionService: session.InMemoryService(), AutoCreateSession: true,
+		Compaction: &compaction.Config{TokenThreshold: 1000, EventRetentionSize: 2, Summarizer: summarizer},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	// Give the two exchanges distinct timestamps even on coarse clocks.
+	var tick atomic.Int64
+	ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return time.Unix(tick.Add(1), 0) })
+	drain(t, r.Run(ctx, "u", "s", genai.NewContentFromText("live question", genai.RoleUser), agent.RunConfig{}))
+	if got := summarizer.calls(); got != 1 {
+		t.Fatalf("summarizer ran %d times, want 1", got)
+	}
+	last := m.last
+	text := promptText(last)
+	if strings.Count(text, "live question") != 1 || strings.Count(text, "FIRST-PAIR") != 1 {
+		t.Error("want the live question and first exchange summary once each")
+	}
+	var calls, responses []string
+	for _, content := range last {
+		for _, part := range content.Parts {
+			if call := part.FunctionCall; call != nil {
+				calls = append(calls, call.ID)
+			}
+			if resp := part.FunctionResponse; resp != nil {
+				responses = append(responses, resp.ID)
+			}
+		}
+	}
+	if len(calls) != 1 || calls[0] != "c2" || len(responses) != 1 || responses[0] != "c2" {
+		t.Errorf("want only the second exchange, got %d calls and %d responses", len(calls), len(responses))
 	}
 }
 

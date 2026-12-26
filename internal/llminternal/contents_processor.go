@@ -846,9 +846,15 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 	// Here a result counts only once it passes the branch and isolation-scope
 	// checks below, and call IDs come from every event.
 	unanswered := make(map[string]struct{})
-	// The latest hand-over skipped as a turn start below, if any.
-	handover := -1
+	// The latest hand-over is the fallback if no earlier turn start exists.
+	turnStart := -1
 	for i, event := range slices.Backward(events) {
+		// Unlike adk-python's _get_current_turn_contents, account for Go's
+		// mid-turn tail retention. Its summary is stored as a user event
+		// after the live question and tool results it deliberately kept.
+		if event.Author == "user" && event.Actions.Compaction != nil {
+			continue
+		}
 		for _, call := range utils.FunctionCalls(utils.Content(event)) {
 			delete(unanswered, call.ID)
 		}
@@ -904,19 +910,21 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		// starting the turn and slicing that request out. As in adk-python's
 		// _is_direct_transfer.
 		if isDirectTransfer(event) {
-			if handover < 0 {
-				handover = i
+			if turnStart < 0 {
+				turnStart = i
 			}
 			continue
 		}
-		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[i:], events, isSingleTurn, userContent)
+		turnStart = i
+		break
 	}
 	// With no earlier turn start, the turn starts at the latest hand-over, the
 	// event it started at before hand-overs were skipped. Falling back to the
 	// whole session instead would show the agent its own earlier turns.
 	// adk-python returns [] here.
-	if handover >= 0 {
-		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, events[handover:], events, isSingleTurn, userContent)
+	if turnStart >= 0 {
+		turn := compactioninternal.CurrentTurn(events, turnStart)
+		return buildContentsDefaultWithCallSource(agentName, branch, isolationScope, turn, events, isSingleTurn, userContent)
 	}
 	// NOTE: in Python, it returns [] if there is no event authored by a user or another agent,
 	// but that may be a bug.

@@ -46,6 +46,27 @@ func Apply(events []*session.Event) []*session.Event {
 	return recoverCompactedFunctionCalls(substituteSummaries(events), events)
 }
 
+// CurrentTurn selects the suffix at start, omitting user-authored summaries
+// that include earlier turns. A mixed summary cannot be split back into turns, so
+// keep the current turn's raw events instead. The session stays unchanged.
+func CurrentTurn(events []*session.Event, start int) []*session.Event {
+	turn := events[start:]
+	if !slices.ContainsFunc(turn, hasCompaction) {
+		return turn
+	}
+	return slices.DeleteFunc(slices.Clone(turn), func(ev *session.Event) bool {
+		if !hasCompaction(ev) || ev.Author != "user" {
+			return false
+		}
+		for _, earlier := range events[:start] {
+			if !hasCompaction(earlier) && inRange(earlier, ev.Actions.Compaction) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // hasCompaction reports whether ev declares a compaction at all, usable or not.
 // Apply keys off this rather than [HasUsableSummary] so that a malformed
 // compaction is still stripped from the prompt instead of leaking through as a
