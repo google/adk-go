@@ -32,6 +32,14 @@ func NewAppsAPIController(agentLoader agent.Loader) *AppsAPIController {
 
 // ListAppsHandler handles listing all loaded agents.
 func (c *AppsAPIController) ListAppsHandler(rw http.ResponseWriter, req *http.Request) {
+	if c.agentLoader == nil {
+		http.Error(rw, "no agent loader configured", http.StatusServiceUnavailable)
+		return
+	}
 	apps := c.agentLoader.ListAgents()
+	// A nil slice encodes to JSON null rather than [].
+	if apps == nil {
+		apps = []string{}
+	}
 	EncodeJSONResponse(apps, http.StatusOK, rw)
 }
