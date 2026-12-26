@@ -39,6 +39,7 @@ import (
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
+	adktelemetry "google.golang.org/adk/v2/telemetry"
 )
 
 // consoleConfig contains command-line params for console launcher
@@ -72,17 +73,25 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
 
-	telemetry, err := telemetry.InitAndSetGlobalOtelProviders(ctx, config, l.config.otelToCloud)
+	var telemetryService *adktelemetry.Providers
+	defer func() {
+		if err := config.PluginConfig.Close(context.WithoutCancel(ctx)); err != nil {
+			log.Printf("plugin shutdown failed: %v", err)
+		}
+		if telemetryService != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), l.config.shutdownTimeout)
+			defer cancel()
+			if err := telemetryService.Shutdown(shutdownCtx); err != nil {
+				log.Printf("telemetry shutdown failed: %v", err)
+			}
+		}
+	}()
+
+	ts, err := telemetry.InitAndSetGlobalOtelProviders(ctx, config, l.config.otelToCloud)
 	if err != nil {
 		return fmt.Errorf("telemetry initialization failed: %v", err)
 	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), l.config.shutdownTimeout)
-		defer cancel()
-		if err := telemetry.Shutdown(shutdownCtx); err != nil {
-			log.Printf("telemetry shutdown failed: %v", err)
-		}
-	}()
+	telemetryService = ts
 
 	// userID and appName are not important at this moment, we can just use any
 	userID, appName := "console_user", "console_app"

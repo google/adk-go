@@ -107,8 +107,24 @@ type Config struct {
 // PluginConfig configures the plugins a [Runner] applies and how long it waits
 // for them to close.
 type PluginConfig struct {
-	Plugins      []*plugin.Plugin
+	Plugins []*plugin.Plugin
+	// CloseTimeout bounds each plugin's Close call during [PluginConfig.Close].
+	// Non-positive values default to 30s, which accommodates plugins with default
+	// multi-step shutdown drains such as agentanalytics; increase it if a
+	// plugin is configured with a longer shutdown timeout.
 	CloseTimeout time.Duration
+}
+
+// Close closes every unique, non-nil plugin in Plugins sequentially, waiting up
+// to CloseTimeout (or 30s when CloseTimeout is non-positive) per plugin while
+// respecting ctx. If closing a plugin fails or times out, remaining plugins
+// still run and all errors are joined with [errors.Join].
+//
+// Closing lives on PluginConfig rather than Runner (unlike adk-python's
+// Runner.close) because ADK Go servers construct per-request Runner instances
+// that share a single PluginConfig.
+func (c PluginConfig) Close(ctx context.Context) error {
+	return plugininternal.ClosePlugins(ctx, c.Plugins, c.CloseTimeout)
 }
 
 // RunOption customizes a single run invocation.

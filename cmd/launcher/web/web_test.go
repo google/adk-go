@@ -27,6 +27,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -41,6 +42,8 @@ import (
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/memory"
+	"google.golang.org/adk/v2/plugin"
+	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/telemetry"
@@ -1193,4 +1196,246 @@ func TestRunInstallsTelemetryHTTPMiddleware(t *testing.T) {
 	if got := transport.metricExports.Load(); got != 1 {
 		t.Errorf("metric exports upon response completion = %d, want 1", got)
 	}
+}
+
+type blockingRouteSublauncher struct {
+	telemetryFailSublauncher
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingRouteSublauncher) Keyword() string { return "blocking" }
+
+func (s *blockingRouteSublauncher) SetupSubrouters(r *mux.Router, _ *launcher.Config) error {
+	r.HandleFunc("/block", func(w http.ResponseWriter, _ *http.Request) {
+		close(s.entered)
+		<-s.release
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return nil
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("listener Close() failed: %v", err)
+	}
+	return port
+}
+
+func TestRunClosesPluginsOnShutdown(t *testing.T) {
+	t.Run("closes plugins after in-flight HTTP request finishes", func(t *testing.T) {
+		port := freeTCPPort(t)
+		sub := &blockingRouteSublauncher{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		l := NewLauncher(sub).(*webLauncher)
+		if _, err := l.Parse([]string{"--port", fmt.Sprint(port), "blocking"}); err != nil {
+			t.Fatalf("Parse() failed: %v", err)
+		}
+
+		var mu sync.Mutex
+		var closeOrder []string
+		var pluginClosed atomic.Bool
+		p1, err := plugin.New(plugin.Config{
+			Name: "p1",
+			CloseFunc: func() error {
+				pluginClosed.Store(true)
+				mu.Lock()
+				closeOrder = append(closeOrder, "p1")
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(p1) failed: %v", err)
+		}
+		p2, err := plugin.New(plugin.Config{
+			Name: "p2",
+			CloseFunc: func() error {
+				mu.Lock()
+				closeOrder = append(closeOrder, "p2")
+				mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(p2) failed: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		runErrCh := make(chan error, 1)
+		go func() {
+			runErrCh <- l.Run(ctx, &launcher.Config{
+				PluginConfig: runner.PluginConfig{Plugins: []*plugin.Plugin{p1, p2}},
+			})
+		}()
+
+		client := &http.Client{Timeout: 2 * time.Second}
+		defer client.CloseIdleConnections()
+
+		reqDone := make(chan error, 1)
+		url := fmt.Sprintf("http://127.0.0.1:%d/block", port)
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				resp, err := client.Get(url)
+				if err == nil {
+					_ = resp.Body.Close()
+					reqDone <- nil
+					return
+				}
+				if time.Now().After(deadline) {
+					reqDone <- err
+					return
+				}
+			}
+		}()
+
+		select {
+		case <-sub.entered:
+		case err := <-runErrCh:
+			t.Fatalf("Run() exited prematurely before request arrived: %v", err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for HTTP handler to enter")
+		}
+
+		cancel()
+
+		if pluginClosed.Load() {
+			t.Fatal("plugin closed while HTTP request was still in flight")
+		}
+
+		close(sub.release)
+
+		if err := <-reqDone; err != nil {
+			t.Fatalf("blocking HTTP request failed: %v", err)
+		}
+		if err := <-runErrCh; err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if !pluginClosed.Load() {
+			t.Fatal("plugin CloseFunc was not called on web launcher shutdown")
+		}
+		mu.Lock()
+		gotOrder := slices.Clone(closeOrder)
+		mu.Unlock()
+		if want := []string{"p1", "p2"}; !slices.Equal(gotOrder, want) {
+			t.Errorf("close order = %v, want %v", gotOrder, want)
+		}
+	})
+
+	t.Run("logs plugin close error and still closes remaining plugins", func(t *testing.T) {
+		var buf bytes.Buffer
+		orig := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(orig) })
+
+		port := freeTCPPort(t)
+		l := NewLauncher(telemetryFailSublauncher{}).(*webLauncher)
+		if _, err := l.Parse([]string{"--port", fmt.Sprint(port), "repro"}); err != nil {
+			t.Fatalf("Parse() failed: %v", err)
+		}
+
+		var secondClosed atomic.Bool
+		p1, err := plugin.New(plugin.Config{
+			Name:      "failing",
+			CloseFunc: func() error { return fmt.Errorf("simulated plugin close failure") },
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(failing) failed: %v", err)
+		}
+		p2, err := plugin.New(plugin.Config{
+			Name: "second",
+			CloseFunc: func() error {
+				secondClosed.Store(true)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(second) failed: %v", err)
+		}
+
+		bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
+		config := &launcher.Config{
+			TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
+			PluginConfig:     runner.PluginConfig{Plugins: []*plugin.Plugin{p1, p2}},
+		}
+		if err := l.Run(t.Context(), config); err == nil {
+			t.Fatal("Run() succeeded, want telemetry init failure")
+		}
+
+		if !secondClosed.Load() {
+			t.Error("second plugin was not closed after first plugin failed")
+		}
+		if got := buf.String(); !strings.Contains(got, "plugin shutdown failed:") || !strings.Contains(got, "simulated plugin close failure") {
+			t.Errorf("expected plugin shutdown failure log, got %q", got)
+		}
+	})
+
+	t.Run("honors PluginConfig.CloseTimeout on hanging plugin", func(t *testing.T) {
+		var buf bytes.Buffer
+		orig := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(orig) })
+
+		port := freeTCPPort(t)
+		l := NewLauncher(telemetryFailSublauncher{}).(*webLauncher)
+		if _, err := l.Parse([]string{"--port", fmt.Sprint(port), "repro"}); err != nil {
+			t.Fatalf("Parse() failed: %v", err)
+		}
+
+		unblock := make(chan struct{})
+		defer close(unblock)
+		var secondClosed atomic.Bool
+		p1, err := plugin.New(plugin.Config{
+			Name: "hanging",
+			CloseFunc: func() error {
+				<-unblock
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(hanging) failed: %v", err)
+		}
+		p2, err := plugin.New(plugin.Config{
+			Name: "after-hang",
+			CloseFunc: func() error {
+				secondClosed.Store(true)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("plugin.New(after-hang) failed: %v", err)
+		}
+
+		bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
+		config := &launcher.Config{
+			TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
+			PluginConfig: runner.PluginConfig{
+				Plugins:      []*plugin.Plugin{p1, p2},
+				CloseTimeout: 30 * time.Millisecond,
+			},
+		}
+
+		start := time.Now()
+		_ = l.Run(t.Context(), config)
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Errorf("Run() took %v despite 30ms CloseTimeout", elapsed)
+		}
+		if !secondClosed.Load() {
+			t.Error("second plugin was not closed after first plugin timed out")
+		}
+		if got := buf.String(); !strings.Contains(got, "plugin shutdown failed:") {
+			t.Errorf("expected plugin shutdown timeout log, got %q", got)
+		}
+	})
 }
