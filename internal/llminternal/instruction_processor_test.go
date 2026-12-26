@@ -17,11 +17,15 @@ package llminternal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"iter"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"google.golang.org/genai"
 
@@ -587,4 +591,471 @@ func TestProcessStateVariable_SystemicErrorPropagates(t *testing.T) {
 			t.Fatalf("expected systemic error to propagate even for optional key, got: %v", err)
 		}
 	})
+}
+
+type staticStateMap map[string]any
+
+func (s staticStateMap) Get(key string) (any, error) {
+	v, ok := s[key]
+	if !ok {
+		return nil, session.ErrStateKeyNotExist
+	}
+	return v, nil
+}
+
+func (s staticStateMap) All() iter.Seq2[string, any] {
+	return func(yield func(string, any) bool) {
+		for k, v := range s {
+			if !yield(k, v) {
+				return
+			}
+		}
+	}
+}
+
+type staticTemplateSource struct {
+	state     session.ReadonlyState
+	artifacts agent.Artifacts
+}
+
+func (s staticTemplateSource) ReadonlyState() session.ReadonlyState { return s.state }
+func (s staticTemplateSource) Artifacts() agent.Artifacts           { return s.artifacts }
+
+type customStringerString string
+
+func (s customStringerString) String() string { return "custom:" + string(s) }
+
+type customStringerInt int
+
+func (n customStringerInt) String() string { return fmt.Sprintf("num#%d", int(n)) }
+
+// refInjectState is the pre-optimization regex reference implementation used as
+// an independent differential oracle.
+var refPlaceholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
+
+const refLiteralPlaceholderPrefixes = `$\`
+
+func refIsIDStart(r rune) bool {
+	if r == '\u309b' || r == '\u309c' {
+		return false
+	}
+	return unicode.In(r, unicode.L, unicode.Nl, unicode.Other_ID_Start) &&
+		!unicode.Is(unicode.Pattern_Syntax, r)
+}
+
+func refIsIDContinue(r rune) bool {
+	return refIsIDStart(r) ||
+		unicode.In(r, unicode.Mn, unicode.Mc, unicode.Nd, unicode.Pc, unicode.Other_ID_Continue)
+}
+
+func refIsIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if r != '_' && !refIsIDStart(r) {
+				return false
+			}
+		} else if !refIsIDContinue(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func refIsValidStateName(varName string) bool {
+	parts := strings.Split(varName, ":")
+	if len(parts) == 1 {
+		return refIsIdentifier(varName)
+	}
+	if len(parts) == 2 {
+		prefix := parts[0] + ":"
+		if slices.Contains([]string{appPrefix, userPrefix, tempPrefix}, prefix) {
+			return refIsIdentifier(parts[1])
+		}
+	}
+	return false
+}
+
+func refInjectState(ctx context.Context, src templateSource, template string) (string, error) {
+	var result strings.Builder
+	lastIndex := 0
+	for _, matchIndexes := range refPlaceholderRegex.FindAllStringIndex(template, -1) {
+		startIndex, endIndex := matchIndexes[0], matchIndexes[1]
+		if startIndex > 0 && strings.IndexByte(refLiteralPlaceholderPrefixes, template[startIndex-1]) >= 0 {
+			continue
+		}
+		result.WriteString(template[lastIndex:startIndex])
+		matchStr := template[startIndex:endIndex]
+		varName := strings.TrimSpace(strings.Trim(matchStr, "{}"))
+		optional := false
+		if strings.HasSuffix(varName, "?") {
+			optional = true
+			varName = strings.TrimSuffix(varName, "?")
+		}
+		if after, ok := strings.CutPrefix(varName, "artifact."); ok {
+			artifacts := src.Artifacts()
+			if artifacts == nil {
+				return "", fmt.Errorf("artifact service is not initialized")
+			}
+			resp, err := artifacts.Load(ctx, after)
+			if err != nil {
+				if optional && errors.Is(err, fs.ErrNotExist) {
+					lastIndex = endIndex
+					continue
+				}
+				return "", fmt.Errorf("failed to load artifact %s: %w", after, err)
+			}
+			result.WriteString(artifactText(after, resp.Part))
+			lastIndex = endIndex
+			continue
+		}
+		if !refIsValidStateName(varName) {
+			result.WriteString(matchStr)
+			lastIndex = endIndex
+			continue
+		}
+		state := src.ReadonlyState()
+		if state == nil {
+			return "", fmt.Errorf("session state is not available")
+		}
+		value, err := state.Get(varName)
+		if err != nil {
+			if optional && errors.Is(err, session.ErrStateKeyNotExist) {
+				lastIndex = endIndex
+				continue
+			}
+			return "", err
+		}
+		if value != nil {
+			fmt.Fprintf(&result, "%v", value)
+		}
+		lastIndex = endIndex
+	}
+	result.WriteString(template[lastIndex:])
+	return result.String(), nil
+}
+
+func TestInjectSessionState_DifferentialParity(t *testing.T) {
+	t.Parallel()
+
+	src := staticTemplateSource{
+		state: staticStateMap{
+			"a":            "A",
+			"aa":           "AA",
+			"user_name":    "Alice",
+			"app:org":      "Acme",
+			"user:tier":    "pro",
+			"temp:step":    "2",
+			"empty":        "",
+			"self":         "{self}",
+			"count":        42,
+			"flag":         true,
+			"nil_val":      nil,
+			"custom_s":     customStringerString("hi"),
+			"custom_i":     customStringerInt(7),
+			"café":         "coffee",
+			"app:café":     "shop",
+			"user:a\u0301": "accent",
+			"ชื่อ":         "Somchai",
+			"_1":           "u1",
+		},
+	}
+
+	templates := []string{
+		"",
+		"plain instruction without any braces",
+		"{",
+		"}",
+		"{{",
+		"}}",
+		"{}",
+		"{{{}}}",
+		"}{",
+		"}}{",
+		"{a",
+		"a}",
+		"{a{a}",
+		"{{a{a}}",
+		"{a{{a}}b}",
+		"{{a}tail}",
+		"{a}}",
+		"{{{a}}}",
+		"{{ user_name }}",
+		"{  }",
+		"{empty}",
+		"{empty} tail",
+		"head {empty} tail",
+		"{empty}{a}",
+		"{self}",
+		"prefix {self} suffix",
+		"prefix {self} {a}",
+		"${a}",
+		"${{a}}",
+		`\{{a}}`,
+		`\{a}`,
+		`\\{a}`,
+		`$${a}`,
+		"${x{a}",
+		`\$ {a}`,
+		"${a}{aa}",
+		"{a}${aa}",
+		`x\{a}y{aa}`,
+		`{"key": "value", "nested": {"arr": [1, 2]}, "tmpl": "{user_name}"}`,
+		"func f() { return {count} }",
+		"{:a} {app:} {app:a:b} {user:a:b} {temp:a:b} {other:a} {app:1a}",
+		"{app:org} {user:tier} {temp:step} {count} {flag} {nil_val}",
+		"{custom_s} {custom_i}",
+		"{café} {app:café} {user:a\u0301} {ชื่อ} {_1} {1a}",
+		"{\xff} {a\xffb} {\xffa} pre\xff{a}post\xfe",
+		"{a\u2e2f} {a\u309b} {a\u309c} {\u093eb}",
+		"{missing?}",
+		"{missing?}{a}",
+		"{bad-name} {missing}",
+		"{missing}",
+	}
+
+	for i, tmpl := range templates {
+		got, gotErr := injectState(t.Context(), src, tmpl)
+		want, wantErr := refInjectState(t.Context(), src, tmpl)
+		if (gotErr != nil) != (wantErr != nil) {
+			t.Fatalf("case %d: error mismatch: gotErr=%v, wantErr=%v", i, gotErr, wantErr)
+		}
+		if gotErr == nil && got != want {
+			t.Fatalf("case %d: output mismatch (len got=%d, want=%d)", i, len(got), len(want))
+		}
+	}
+
+	// Exhaustively compare all strings of length 0..5 over a brace/escape/colon alphabet.
+	const alphabet = "{}$\\a:"
+	var buf [5]byte
+	var walk func(pos, targetLen int)
+	walk = func(pos, targetLen int) {
+		if pos == targetLen {
+			tmpl := string(buf[:targetLen])
+			got, gotErr := injectState(t.Context(), src, tmpl)
+			want, wantErr := refInjectState(t.Context(), src, tmpl)
+			if (gotErr != nil) != (wantErr != nil) {
+				t.Fatalf("exhaustive len=%d: error mismatch: gotErr=%v, wantErr=%v", targetLen, gotErr, wantErr)
+			}
+			if gotErr == nil && got != want {
+				t.Fatalf("exhaustive len=%d: output mismatch (len got=%d, want=%d)", targetLen, len(got), len(want))
+			}
+			return
+		}
+		for i := range len(alphabet) {
+			buf[pos] = alphabet[i]
+			walk(pos+1, targetLen)
+		}
+	}
+	for n := range 6 {
+		walk(0, n)
+	}
+
+	// Nil ReadonlyState returns an error matching the reference oracle.
+	nilSrc := staticTemplateSource{state: nil}
+	if _, err := injectState(t.Context(), nilSrc, "{user_name}"); err == nil {
+		t.Fatal("expected error when state is nil")
+	}
+	if got, err := injectState(t.Context(), nilSrc, "plain text"); err != nil || got != "plain text" {
+		t.Fatalf("injectState(nilSrc, plain) = (len=%d, %v), want (len=%d, nil)", len(got), err, len("plain text"))
+	}
+}
+
+func TestIsIdentifier_ASCIIAndUnicodeParity(t *testing.T) {
+	t.Parallel()
+
+	// Every single byte 0..255 as sole byte, second byte after ASCII, and second byte after non-ASCII.
+	for b := range 256 {
+		ch := string([]byte{byte(b)})
+		for _, s := range []string{ch, "a" + ch, "α" + ch, ch + "a"} {
+			if got, want := isIdentifier(s), refIsIdentifier(s); got != want {
+				t.Fatalf("isIdentifier mismatch for byte 0x%02x (len=%d): got=%v, want=%v", b, len(s), got, want)
+			}
+		}
+	}
+	// Non-ASCII boundary and category probes.
+	probes := []rune{
+		0x0080, 0x00B7, 0x00C0, 0x0300, 0x037A, 0x0660, 0x093E, 0x0E01,
+		0x203F, 0x2118, 0x216B, 0x2E2F, 0x309B, 0x309C, 0x4E00, 0xFFFD, 0x1F600,
+	}
+	for _, r := range probes {
+		rs := string(r)
+		for _, s := range []string{rs, "a" + rs, rs + "1", rs + "_"} {
+			if got, want := isIdentifier(s), refIsIdentifier(s); got != want {
+				t.Fatalf("isIdentifier mismatch for rune U+%04X: got=%v, want=%v", r, got, want)
+			}
+		}
+	}
+}
+
+var benchInjectSink string
+
+func TestInjectSessionState_NoChangeZeroAllocs(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+		State:     map[string]any{"user_name": "Alice"},
+	})
+	if err != nil {
+		t.Fatalf("Create() failed: %v", err)
+	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Session: createResp.Session,
+	})
+
+	cases := []struct {
+		name     string
+		template string
+	}{
+		{
+			name:     "plain prompt without braces",
+			template: strings.Repeat("You are a helpful assistant answering questions concisely. ", 70),
+		},
+		{
+			name: "prompt with json and literal placeholders",
+			template: strings.Repeat(
+				`Return JSON like {"status": "ok", "items": [{"id": 1}]} and keep ${env_var}, \{escaped}, {invalid-key}, {bad:prefix}, {app:a:b}. `,
+				20,
+			),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(50, func() {
+				out, err := InjectSessionState(ctx, tc.template)
+				if err != nil {
+					t.Fatalf("InjectSessionState() failed: %v", err)
+				}
+				benchInjectSink = out
+			})
+			if allocs != 0 {
+				t.Errorf("InjectSessionState() allocs/op = %.1f, want 0", allocs)
+			}
+		})
+	}
+}
+
+func TestInjectSessionState_SubstitutionsBoundedAllocs(t *testing.T) {
+	sessionService := session.InMemoryService()
+	createResp, err := sessionService.Create(t.Context(), &session.CreateRequest{
+		AppName:   "testApp",
+		UserID:    "testUser",
+		SessionID: "testSession",
+		State: map[string]any{
+			"user_name": "Alice",
+			"app:org":   "Acme",
+			"user:tier": "enterprise",
+			"temp:step": "triage",
+			"role":      "support",
+			"region":    "us-central1",
+			"plan":      "annual",
+			"locale":    "en-US",
+			"mode":      "strict",
+			"team":      "core",
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create() failed: %v", err)
+	}
+	if err := createResp.Session.State().Set("temp:step", "triage"); err != nil {
+		t.Fatalf("State().Set() failed: %v", err)
+	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Session: createResp.Session,
+	})
+
+	tmpl := strings.Repeat("Follow the operational handbook carefully. ", 40) +
+		"User={user_name} Org={app:org} Tier={user:tier} Step={temp:step} " +
+		"Role={role} Region={region} Plan={plan} Locale={locale} Mode={mode} Team={team} Opt={missing?}"
+
+	allocs := testing.AllocsPerRun(50, func() {
+		out, err := InjectSessionState(ctx, tmpl)
+		if err != nil {
+			t.Fatalf("InjectSessionState() failed: %v", err)
+		}
+		benchInjectSink = out
+	})
+	if allocs > 4 {
+		t.Errorf("InjectSessionState() allocs/op = %.1f, want <= 4", allocs)
+	}
+}
+
+func BenchmarkInjectSessionState(b *testing.B) {
+	sessionService := session.InMemoryService()
+	state := map[string]any{
+		"user_name": "Alice",
+		"app:org":   "Acme",
+		"user:tier": "enterprise",
+		"temp:step": "triage",
+		"role":      "support",
+		"region":    "us-central1",
+		"plan":      "annual",
+		"locale":    "en-US",
+		"mode":      "strict",
+		"team":      "core",
+		"count":     42,
+		"ชื่อ":      "Somchai",
+		"user:नाम":  "Asha",
+	}
+	createResp, err := sessionService.Create(b.Context(), &session.CreateRequest{
+		AppName:   "benchApp",
+		UserID:    "benchUser",
+		SessionID: "benchSession",
+		State:     state,
+	})
+	if err != nil {
+		b.Fatalf("Create() failed: %v", err)
+	}
+	if err := createResp.Session.State().Set("temp:step", "triage"); err != nil {
+		b.Fatalf("State().Set() failed: %v", err)
+	}
+	ctx := icontext.NewInvocationContext(b.Context(), icontext.InvocationContextParams{
+		Session: createResp.Session,
+	})
+
+	plain4KB := strings.Repeat("You are a helpful assistant answering questions concisely. ", 70)
+	json4KB := strings.Repeat(
+		`Return JSON like {"status": "ok", "items": [{"id": 1}]} and keep ${env_var}, \{escaped}, {invalid-key}, {bad:prefix}. `,
+		34,
+	)
+	placeholders10 := strings.Repeat("Follow the operational handbook carefully. ", 45) +
+		"User={user_name} Org={app:org} Tier={user:tier} Step={temp:step} " +
+		"Role={role} Region={region} Plan={plan} Locale={locale} Mode={mode} Team={team}"
+	var sb50 strings.Builder
+	for range 5 {
+		sb50.WriteString(`Return JSON {"ok": true} for `)
+		sb50.WriteString("User={user_name} Org={app:org} Tier={user:tier} Step={temp:step} Role={role} Region={region} Plan={plan} Locale={locale} Mode={mode} Count={count} ")
+		sb50.WriteString(strings.Repeat("Context sentence for instructions. ", 35))
+	}
+	placeholders50 := sb50.String()
+	unicodeTmpl := strings.Repeat("Greeting for {ชื่อ} and {user:नाम} with {user_name}. ", 20)
+
+	cases := []struct {
+		name     string
+		template string
+	}{
+		{name: "no_placeholders_4KB", template: plain4KB},
+		{name: "json_and_literals_4KB", template: json4KB},
+		{name: "state_placeholders_10", template: placeholders10},
+		{name: "state_placeholders_50_8KB", template: placeholders50},
+		{name: "unicode_identifiers", template: unicodeTmpl},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				out, err := InjectSessionState(ctx, tc.template)
+				if err != nil {
+					b.Fatalf("InjectSessionState() failed: %v", err)
+				}
+				benchInjectSink = out
+			}
+		})
+	}
 }
