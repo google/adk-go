@@ -1158,6 +1158,9 @@ func TestExecuteSQL_WriteModeProtectedConcurrentCalls(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	if got := created.Load(); got != 1 {
+		t.Errorf("created %d BigQuery sessions, want 1", got)
+	}
 	inSession := 0
 	sessions := map[any]bool{}
 	for _, b := range f.requestBodies() {
@@ -1424,5 +1427,58 @@ func TestExecuteSQL_WriteModeProtectedFailedQueryIdle(t *testing.T) {
 				t.Errorf("created %d BigQuery sessions, want %d", created, tc.wantCreated)
 			}
 		})
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedConcurrentFirstCallsCreateOneSession checks
+// that concurrent first execute_sql calls of one ADK session create one
+// BigQuery session. The first create-session dry run waits for the second
+// caller to reach the server before returning.
+func TestExecuteSQL_WriteModeProtectedConcurrentFirstCallsCreateOneSession(t *testing.T) {
+	var mu sync.Mutex
+	created := 0
+	both, release := make(chan struct{}), make(chan struct{})
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if !strings.Contains(body, `"createSession":true`) {
+				return selectDryRun
+			}
+			mu.Lock()
+			created++
+			n := created
+			mu.Unlock()
+			if n == 1 {
+				select {
+				case <-both:
+				case <-time.After(200 * time.Millisecond):
+				}
+				close(release)
+			} else {
+				close(both)
+				<-release
+			}
+			return createdSession("sess" + strconv.Itoa(n))
+		}},
+		queryPath: {body: ddlResult},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+	ctx := newToolContext(t, t.Context(), nil)
+	const calls = 2
+	results := make([]map[string]any, calls)
+	errs := make([]error, calls)
+	var wg sync.WaitGroup
+	for i := range calls {
+		wg.Go(func() {
+			results[i], errs[i] = tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		})
+	}
+	wg.Wait()
+	for i := range calls {
+		if errs[i] != nil || results[i]["status"] != "SUCCESS" {
+			t.Errorf("call %d: Run() = %v, %v, want SUCCESS", i, results[i], errs[i])
+		}
+	}
+	if created != 1 {
+		t.Errorf("created %d BigQuery sessions for one ADK session, want 1", created)
 	}
 }

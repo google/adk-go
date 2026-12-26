@@ -21,6 +21,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"google.golang.org/adk/v2/agent"
 )
 
@@ -78,6 +80,10 @@ type sessionKey struct {
 	app, user, session, project string
 }
 
+func (k sessionKey) String() string {
+	return k.app + "\x00" + k.user + "\x00" + k.session + "\x00" + k.project
+}
+
 func sessionKeyOf(ctx agent.Context, projectID string) sessionKey {
 	return sessionKey{app: ctx.AppName(), user: ctx.UserID(), session: ctx.SessionID(), project: projectID}
 }
@@ -91,6 +97,9 @@ type sessionCache struct {
 	sessions map[sessionKey]*cachedSession
 	// order holds the keys least recently used first, for eviction.
 	order []sessionKey
+	// creates deduplicates concurrent first calls of one ADK session, so
+	// they share one BigQuery session instead of each creating one.
+	creates singleflight.Group
 	// now is time.Now, or a fake clock in tests.
 	now func() time.Time
 }
@@ -158,12 +167,39 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 }
 
 // session returns the BigQuery session of the call's ADK session in project
-// projectID, creating it with a dry run on first use.
+// projectID, creating it with a dry run on first use. Concurrent first calls
+// of the same ADK session wait for the one creation in flight, so they share
+// one BigQuery session instead of creating one per caller.
 func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
 	key := sessionKeyOf(ctx, projectID)
 	if bs := b.sessions.get(key); bs != nil {
 		return bs, nil
 	}
+	ch := b.sessions.creates.DoChan(key.String(), func() (any, error) {
+		// Another caller may have finished creating and caching the session
+		// between the get above and this callback starting.
+		if bs := b.sessions.get(key); bs != nil {
+			return bs, nil
+		}
+		s, err := b.createSession(ctx, project, projectID, labels)
+		if err != nil {
+			return nil, err
+		}
+		return b.sessions.add(key, s), nil
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*bqSession), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// createSession creates a BigQuery session with a dry run.
+func (b *bigQuery) createSession(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
 	job, err := b.dryRun(ctx, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", labels, map[string]any{"createSession": true})
 	if err != nil {
 		return nil, err
@@ -177,7 +213,7 @@ func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels 
 		return nil, errors.New("BigQuery did not return the session it was asked to create, or where its temporary tables are")
 	}
 	temp.TableID = prefix
-	return b.sessions.add(key, &bqSession{id: id, tempTables: temp}), nil
+	return &bqSession{id: id, tempTables: temp}, nil
 }
 
 // destinationTable returns configuration.query.destinationTable of a job
