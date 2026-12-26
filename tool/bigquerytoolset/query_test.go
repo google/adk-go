@@ -15,7 +15,9 @@
 package bigquerytoolset
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"slices"
@@ -27,8 +29,11 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/api/option"
 
 	"google.golang.org/adk/v2/agent"
+	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/session"
 )
 
 const (
@@ -1430,55 +1435,268 @@ func TestExecuteSQL_WriteModeProtectedFailedQueryIdle(t *testing.T) {
 	}
 }
 
+// doneSignalContext closes waiting the first time Done is called. The cache
+// checks ctx.Done only after joining a creation, so a test that waits on
+// waiting knows the caller has joined.
+type doneSignalContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func newDoneSignalContext(parent context.Context) *doneSignalContext {
+	return &doneSignalContext{Context: parent, waiting: make(chan struct{})}
+}
+
+func (c *doneSignalContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 // TestExecuteSQL_WriteModeProtectedConcurrentFirstCallsCreateOneSession checks
 // that concurrent first execute_sql calls of one ADK session create one
 // BigQuery session. The first create-session dry run waits for the second
-// caller to reach the server before returning.
+// caller to join before returning.
 func TestExecuteSQL_WriteModeProtectedConcurrentFirstCallsCreateOneSession(t *testing.T) {
-	var mu sync.Mutex
-	created := 0
-	both, release := make(chan struct{}), make(chan struct{})
+	var created atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
 	f := newFakeBigQuery(t, map[string]fakeResponse{
 		dryRunPath: {bodyFor: func(body string) string {
 			if !strings.Contains(body, `"createSession":true`) {
 				return selectDryRun
 			}
-			mu.Lock()
-			created++
-			n := created
-			mu.Unlock()
+			n := created.Add(1)
 			if n == 1 {
-				select {
-				case <-both:
-				case <-time.After(200 * time.Millisecond):
-				}
-				close(release)
-			} else {
-				close(both)
+				close(started)
 				<-release
 			}
-			return createdSession("sess" + strconv.Itoa(n))
+			return createdSession("sess" + strconv.Itoa(int(n)))
 		}},
 		queryPath: {body: ddlResult},
 	})
 	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
-	ctx := newToolContext(t, t.Context(), nil)
-	const calls = 2
-	results := make([]map[string]any, calls)
-	errs := make([]error, calls)
-	var wg sync.WaitGroup
-	for i := range calls {
-		wg.Go(func() {
-			results[i], errs[i] = tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		})
-	}
-	wg.Wait()
-	for i := range calls {
-		if errs[i] != nil || results[i]["status"] != "SUCCESS" {
-			t.Errorf("call %d: Run() = %v, %v, want SUCCESS", i, results[i], errs[i])
+
+	// The first caller starts the creation; the second joins its cr.
+	waiting := newDoneSignalContext(t.Context())
+	first, second := sameSessionContexts(t, t.Context(), waiting)
+	firstDone := make(chan struct {
+		got map[string]any
+		err error
+	}, 1)
+	go func() {
+		got, err := tl.Run(first, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		firstDone <- struct {
+			got map[string]any
+			err error
+		}{got, err}
+	}()
+	<-started
+	secondDone := make(chan struct {
+		got map[string]any
+		err error
+	}, 1)
+	go func() {
+		got, err := tl.Run(second, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		secondDone <- struct {
+			got map[string]any
+			err error
+		}{got, err}
+	}()
+	<-waiting.waiting
+	close(release)
+	for _, done := range []chan struct {
+		got map[string]any
+		err error
+	}{firstDone, secondDone} {
+		got := <-done
+		if got.err != nil || got.got["status"] != "SUCCESS" {
+			t.Errorf("Run() = %v, %v, want SUCCESS", got.got, got.err)
 		}
 	}
-	if created != 1 {
-		t.Errorf("created %d BigQuery sessions for one ADK session, want 1", created)
+	if got := created.Load(); got != 1 {
+		t.Errorf("created %d BigQuery sessions for one ADK session, want 1", got)
+	}
+}
+
+// newToolContextInSession returns a tool context in sess with caller context
+// ctx.
+func newToolContextInSession(t *testing.T, ctx context.Context, sess session.Session) agent.Context {
+	t.Helper()
+	invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{Session: sess})
+	return agent.NewToolContext(invCtx, "call-2", &session.EventActions{}, nil)
+}
+
+// sameSessionContexts returns two tool contexts in one new ADK session, one
+// with context base and one with context other.
+func sameSessionContexts(t *testing.T, base, other context.Context) (agent.Context, agent.Context) {
+	t.Helper()
+	created, err := session.InMemoryService().Create(base, &session.CreateRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("session Create() error = %v", err)
+	}
+	return newToolContextInSession(t, base, created.Session), newToolContextInSession(t, other, created.Session)
+}
+
+// TestExecuteSQL_WriteModeProtectedCanceledLeaderDoesNotFailWaiters checks
+// that a live concurrent first caller still gets a session when the caller
+// that started the creation is canceled.
+func TestExecuteSQL_WriteModeProtectedCanceledLeaderDoesNotFailWaiters(t *testing.T) {
+	var created atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if !strings.Contains(body, `"createSession":true`) {
+				return selectDryRun
+			}
+			n := created.Add(1)
+			if n == 1 {
+				close(entered)
+				<-release
+			}
+			return createdSession("sess" + strconv.Itoa(int(n)))
+		}},
+		queryPath: {body: ddlResult},
+	})
+	t.Cleanup(func() { close(release) })
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	waiting := newDoneSignalContext(t.Context())
+	leader, waiter := sameSessionContexts(t, leaderCtx, waiting)
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := tl.Run(leader, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		leaderErr <- err
+	}()
+	<-entered
+
+	type runResult struct {
+		got map[string]any
+		err error
+	}
+	waiterDone := make(chan runResult, 1)
+	go func() {
+		got, err := tl.Run(waiter, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		waiterDone <- runResult{got, err}
+	}()
+	<-waiting.waiting
+	cancelLeader()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader Run() error = %v, want context.Canceled", err)
+	}
+	got := <-waiterDone
+	if got.err != nil || got.got["status"] != "SUCCESS" {
+		t.Fatalf("waiter Run() = %v, %v, want SUCCESS", got.got, got.err)
+	}
+	if n := created.Load(); n != 2 {
+		t.Errorf("created %d BigQuery sessions, want 2 (the canceled create and the retry)", n)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedCanceledWaiterReturnsPromptly checks that a
+// waiter whose own context ends returns at once while the leader's creation
+// carries on.
+func TestExecuteSQL_WriteModeProtectedCanceledWaiterReturnsPromptly(t *testing.T) {
+	var created atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if !strings.Contains(body, `"createSession":true`) {
+				return selectDryRun
+			}
+			if created.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return createdSession("sess1")
+		}},
+		queryPath: {body: ddlResult},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
+	waiting := newDoneSignalContext(waiterCtx)
+	leader, waiter := sameSessionContexts(t, t.Context(), waiting)
+	type runResult struct {
+		got map[string]any
+		err error
+	}
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseGate)
+
+	leaderDone := make(chan runResult, 1)
+	go func() {
+		got, err := tl.Run(leader, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		leaderDone <- runResult{got, err}
+	}()
+	<-entered
+
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := tl.Run(waiter, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		waiterErr <- err
+	}()
+	<-waiting.waiting
+	cancelWaiter()
+	select {
+	case err := <-waiterErr:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter Run() error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		releaseGate()
+		t.Fatal("waiter did not return after its context was canceled")
+	}
+
+	releaseGate()
+	got := <-leaderDone
+	if got.err != nil || got.got["status"] != "SUCCESS" {
+		t.Fatalf("leader Run() = %v, %v, want SUCCESS", got.got, got.err)
+	}
+}
+
+// panicOnceCreateTransport panics on the first request it sees, standing in
+// for a caller-supplied transport that panics during session creation.
+type panicOnceCreateTransport struct {
+	calls atomic.Int32
+	base  http.RoundTripper
+}
+
+func (t *panicOnceCreateTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.calls.Add(1) == 1 {
+		panic("transport panic during createSession")
+	}
+	return t.base.RoundTrip(req)
+}
+
+// TestExecuteSQL_WriteModeProtectedPanicDuringCreationRecovered checks that a
+// panic while creating a session is recovered by the tool call and does not
+// stop the next call from creating a session.
+func TestExecuteSQL_WriteModeProtectedPanicDuringCreationRecovered(t *testing.T) {
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: sessionDryRuns(selectDryRun),
+		queryPath:  {body: ddlResult},
+	})
+	transport := &panicOnceCreateTransport{base: http.DefaultTransport}
+	ts := newTestToolset(t, Config{
+		ClientOptions: []option.ClientOption{
+			option.WithEndpoint(f.server.URL + "/bigquery/v2/"),
+			option.WithoutAuthentication(),
+			option.WithHTTPClient(&http.Client{Transport: transport}),
+		},
+		WriteMode: WriteModeProtected,
+	})
+	tl := toolByName(t, ts, "execute_sql")
+	ctx := newToolContext(t, t.Context(), nil)
+
+	_, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
+	if err == nil || !strings.Contains(err.Error(), "transport panic during createSession") {
+		t.Fatalf("Run() error = %v, want the recovered transport panic", err)
+	}
+	got, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
+	if err != nil || got["status"] != "SUCCESS" {
+		t.Fatalf("Run() after panic = %v, %v, want SUCCESS", got, err)
 	}
 }
