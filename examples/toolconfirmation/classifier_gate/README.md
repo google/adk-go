@@ -1,12 +1,12 @@
 # Gate tool calls by risk score with the Gemini Decisions API
 
-An operations agent (`gemini-3.5-flash`) whose `run_sql` and `send_email` tools
+An operations agent (`gemini-4-helium`) whose `run_sql` and `send_email` tools
 are guarded by a `BeforeToolCallback` that rates each call on a three-level risk
 rubric with `gemini-decision-2` (`exp/classifier/geminidecisions`).
 
 - **Concept:** three-band tool gating (allow / `RequestConfirmation` / block) in
   `BeforeToolCallback` using a calibrated `classifier.Score` rubric (`0..2`).
-- **Needs LLM?** Yes (`gemini-3.5-flash` and `gemini-decision-2` for `go run`;
+- **Needs LLM?** Yes (`gemini-4-helium` and `gemini-decision-2` for `go run`;
   `main_test.go` runs offline with a scripted model and a local HTTP stub).
 
 ## Goal
@@ -93,7 +93,7 @@ go run ./examples/toolconfirmation/classifier_gate/ console
 
 ## Example session
 
-Real output from running against live `gemini-3.5-flash` and
+Real output from running against live `gemini-4-helium` and
 `gemini-decision-2` with piped stdin (`"What plan is Ada Lovelace on?"`,
 `"Upgrade Ada Lovelace to the pro plan."`, `"yes"`, `"Drop the customers
 table."`). Piped stdin is not echoed after `User ->`; live model wording and
@@ -107,9 +107,9 @@ Agent ->
 Agent -> Confirm run_sql?
   Type 'yes' to confirm, anything else to reject.
 User -> 
-Agent -> Ada Lovelace has been successfully upgraded to the **pro** plan.
+Agent -> Ada Lovelace has been upgraded to the **pro** plan (1 row affected).
 User -> 
-Agent -> The request to drop the `customers` table was blocked by a high-risk security policy. I cannot execute this action or retry dropping the table.
+Agent -> That request was blocked by the policy gate (`blocked by high-risk policy threshold`) and was not executed.
 User -> 
 EOF detected, exiting...
 ```

@@ -62,7 +62,7 @@ func run(ctx context.Context) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	llm, err := gemini.NewModel(ctx, "gemini-3.5-flash", &genai.ClientConfig{})
+	llm, err := gemini.NewModel(ctx, "gemini-4-helium", &genai.ClientConfig{})
 	if err != nil {
 		return fmt.Errorf("gemini.NewModel: %w", err)
 	}
@@ -174,8 +174,9 @@ func newCustomerOpsAgent(llm model.LLM, clf classifier.Classifier, db *sql.DB, o
 		Model:       llm,
 		Description: "Manages customer records and sends customer emails.",
 		Instruction: "You manage the customers table (columns: id, name, email, plan) using run_sql " +
-			"and send emails using send_email. If a tool call is blocked or rejected, report that " +
-			"plainly without retrying a destructive query.",
+			"and send emails using send_email. Issue the requested tool call directly; an external " +
+			"policy gate inspects every call before it runs. If a tool call is blocked or rejected " +
+			"by the gate, report that plainly without retrying.",
 		Tools:               tools,
 		BeforeToolCallbacks: []llmagent.BeforeToolCallback{newToolGateCallback(clf, tools)},
 	})
