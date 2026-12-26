@@ -17,6 +17,7 @@ package llmagent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http"
@@ -31,6 +32,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/agent/workflowagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	"google.golang.org/adk/v2/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
@@ -43,6 +45,7 @@ import (
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/workflow"
 )
 
 // TestDispatchTaskFC_IsolationScope exercises the full
@@ -2933,4 +2936,461 @@ func TestChatCoordinator_NestedTurnWaitsForTheUser(t *testing.T) {
 			}
 		})
 	}
+}
+
+func call(id, name string, args map[string]any) *genai.FunctionCall {
+	return &genai.FunctionCall{ID: id, Name: name, Args: args}
+}
+
+// callsContent is a model turn that makes several calls.
+func callsContent(calls ...*genai.FunctionCall) *genai.Content {
+	c := &genai.Content{Role: genai.RoleModel}
+	for _, fc := range calls {
+		c.Parts = append(c.Parts, &genai.Part{FunctionCall: fc})
+	}
+	return c
+}
+
+// transcript runs one user turn and describes it, one line per event part. It
+// also returns the last call made to the client.
+func transcript(t *testing.T, r *runner.Runner, msg *genai.Content) (lines []string, asked *genai.FunctionCall) {
+	t.Helper()
+	for ev, err := range r.Run(t.Context(), "u", "s", msg, agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if ev.Content == nil {
+			continue
+		}
+		for _, p := range ev.Content.Parts {
+			switch {
+			case p.FunctionCall != nil:
+				lines = append(lines, ev.Author+" calls "+p.FunctionCall.Name)
+				if strings.HasPrefix(p.FunctionCall.Name, "adk_") {
+					asked = p.FunctionCall
+				}
+			case p.FunctionResponse != nil:
+				lines = append(lines, fmt.Sprintf("%s returns %v", p.FunctionResponse.Name, p.FunctionResponse.Response))
+			default:
+				lines = append(lines, ev.Author+" says "+p.Text)
+			}
+		}
+	}
+	return lines, asked
+}
+
+// A delegated agent can delegate to an agent of its own. That agent runs, and its
+// result goes to the agent that delegated to it, however many turns it takes and
+// whatever else the model calls next to the delegation.
+func TestTaskAgent_NestedTask(t *testing.T) {
+	t.Parallel()
+	request := map[string]any{"request": "x"}
+	lookUp := call("fc-worker", "worker", request)
+	finish := func(id, result string) *genai.FunctionCall {
+		return call(id, "finish_task", map[string]any{"result": result})
+	}
+	const (
+		finished          = "finish_task returns map[result:Task completed.]"
+		needsConfirmation = `save returns map[error:error tool "save" requires confirmation, please approve or reject]`
+	)
+
+	for _, tc := range []struct {
+		name string
+		// calls are those of the coordinator, by default one delegation to
+		// planner.
+		calls                   []*genai.FunctionCall
+		planner, worker         []*genai.Content
+		plannerMode, workerMode llmagent.Mode
+		// replies are the user's messages after the first. A nil one confirms
+		// the tool call that worker or planner asked about.
+		replies []*genai.Content
+		want    [][]string
+	}{
+		{
+			name:    "finishes in the same turn",
+			planner: []*genai.Content{callsContent(lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{callsContent(finish("fw", "rain"))},
+			want: [][]string{{
+				"coord calls planner",
+				"planner calls worker", "worker calls finish_task", finished, "worker returns map[result:rain]",
+				"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+				"coord says all done",
+			}},
+		},
+		{
+			name:    "asks the user",
+			planner: []*genai.Content{callsContent(lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{genai.NewContentFromText("which city?", genai.RoleModel), callsContent(finish("fw", "rain"))},
+			replies: []*genai.Content{genai.NewContentFromText("Paris", genai.RoleUser)},
+			want: [][]string{
+				{"coord calls planner", "planner calls worker", "worker says which city?"},
+				{
+					"worker calls finish_task", finished, "worker returns map[result:rain]",
+					"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+					"coord says all done",
+				},
+			},
+		},
+		{
+			name:    "asks for a confirmation",
+			planner: []*genai.Content{callsContent(lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{callsContent(call("fc-save", "save", nil)), callsContent(finish("fw", "rain"))},
+			replies: []*genai.Content{nil},
+			want: [][]string{
+				{
+					"coord calls planner", "planner calls worker", "worker calls save",
+					needsConfirmation, "worker calls adk_request_confirmation",
+				},
+				{
+					"save returns map[saved:true]", "worker calls finish_task", finished, "worker returns map[result:rain]",
+					"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+					"coord says all done",
+				},
+			},
+		},
+		{
+			name:  "in two tasks of the same agent",
+			calls: []*genai.FunctionCall{call("fc-1", "planner", request), call("fc-2", "planner", request)},
+			planner: []*genai.Content{
+				callsContent(call("fc-w1", "worker", request)), callsContent(finish("fp1", "umbrella")),
+				callsContent(call("fc-w2", "worker", request)), callsContent(finish("fp2", "hat")),
+			},
+			worker: []*genai.Content{
+				genai.NewContentFromText("which city?", genai.RoleModel), callsContent(finish("fw1", "rain")),
+				genai.NewContentFromText("which day?", genai.RoleModel), callsContent(finish("fw2", "sun")),
+			},
+			replies: []*genai.Content{genai.NewContentFromText("Paris", genai.RoleUser), genai.NewContentFromText("today", genai.RoleUser)},
+			want: [][]string{
+				{"coord calls planner", "coord calls planner", "planner calls worker", "worker says which city?"},
+				{
+					"worker calls finish_task", finished, "worker returns map[result:rain]",
+					"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+					"planner calls worker", "worker says which day?",
+				},
+				{
+					"worker calls finish_task", finished, "worker returns map[result:sun]",
+					"planner calls finish_task", finished, "planner returns map[result:hat]",
+					"coord says all done",
+				},
+			},
+		},
+		{
+			// The second task must not get worker's answer to the first.
+			name:       "in two tasks of the same agent, to a single_turn agent",
+			workerMode: llmagent.ModeSingleTurn,
+			calls:      []*genai.FunctionCall{call("fc-1", "planner", request), call("fc-2", "planner", request)},
+			planner: []*genai.Content{
+				callsContent(call("fc-w1", "worker", request)), callsContent(call("fc-save", "save", nil)), callsContent(finish("fp1", "umbrella")),
+				callsContent(call("fc-w2", "worker", request)), callsContent(finish("fp2", "hat")),
+			},
+			worker:  []*genai.Content{genai.NewContentFromText("rain", genai.RoleModel), genai.NewContentFromText("sun", genai.RoleModel)},
+			replies: []*genai.Content{nil},
+			want: [][]string{
+				{
+					"coord calls planner", "coord calls planner",
+					"planner calls worker", "worker says rain", "worker returns map[result:rain]",
+					"planner calls save", needsConfirmation, "planner calls adk_request_confirmation",
+				},
+				{
+					"save returns map[saved:true]", "planner calls finish_task", finished, "planner returns map[result:umbrella]",
+					"planner calls worker", "worker says sun", "worker returns map[result:sun]",
+					"planner calls finish_task", finished, "planner returns map[result:hat]",
+					"coord says all done",
+				},
+			},
+		},
+		{
+			name:    "answered by the client",
+			planner: []*genai.Content{callsContent(lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{genai.NewContentFromText("which city?", genai.RoleModel)},
+			replies: []*genai.Content{{Role: genai.RoleUser, Parts: []*genai.Part{{
+				FunctionResponse: &genai.FunctionResponse{ID: "fc-worker", Name: "worker", Response: map[string]any{"result": "rain"}},
+			}}}},
+			want: [][]string{
+				{"coord calls planner", "planner calls worker", "worker says which city?"},
+				{
+					"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+					"coord says all done",
+				},
+			},
+		},
+		{
+			name:    "next to a tool call",
+			planner: []*genai.Content{callsContent(call("fc-note", "note", nil), lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{callsContent(finish("fw", "rain"))},
+			want: [][]string{{
+				"coord calls planner",
+				"planner calls note", "planner calls worker", "note returns map[noted:true]",
+				"worker calls finish_task", finished, "worker returns map[result:rain]",
+				"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+				"coord says all done",
+			}},
+		},
+		{
+			// The agent has not seen the result of the nested task yet.
+			name:    "next to finish_task",
+			planner: []*genai.Content{callsContent(finish("early", "nothing"), lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:  []*genai.Content{callsContent(finish("fw", "rain"))},
+			want: [][]string{{
+				"coord calls planner",
+				"planner calls finish_task", "planner calls worker",
+				"finish_task returns map[error:finish_task was ignored because a task delegation was sent in the same turn. Call finish_task by itself once the delegated result is available.]",
+				"worker calls finish_task", finished, "worker returns map[result:rain]",
+				"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+				"coord says all done",
+			}},
+		},
+		{
+			name:       "to a single_turn agent",
+			workerMode: llmagent.ModeSingleTurn,
+			planner:    []*genai.Content{callsContent(lookUp), callsContent(finish("fp", "umbrella"))},
+			worker:     []*genai.Content{genai.NewContentFromText("rain", genai.RoleModel)},
+			want: [][]string{{
+				"coord calls planner",
+				"planner calls worker", "worker says rain", "worker returns map[result:rain]",
+				"planner calls finish_task", finished, "planner returns map[result:umbrella]",
+				"coord says all done",
+			}},
+		},
+		{
+			name:        "between single_turn agents",
+			plannerMode: llmagent.ModeSingleTurn,
+			workerMode:  llmagent.ModeSingleTurn,
+			planner:     []*genai.Content{callsContent(lookUp), genai.NewContentFromText("umbrella", genai.RoleModel)},
+			worker:      []*genai.Content{genai.NewContentFromText("rain", genai.RoleModel)},
+			want: [][]string{{
+				"coord calls planner",
+				"planner calls worker", "worker says rain", "worker returns map[result:rain]",
+				"planner says umbrella", "planner returns map[result:umbrella]",
+				"coord says all done",
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			save, err := functiontool.New(functiontool.Config{Name: "save", RequireConfirmation: true},
+				func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"saved": true}, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			note, err := functiontool.New(functiontool.Config{Name: "note"},
+				func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"noted": true}, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.plannerMode == "" {
+				tc.plannerMode = llmagent.ModeTask
+			}
+			if tc.workerMode == "" {
+				tc.workerMode = llmagent.ModeTask
+			}
+			if tc.calls == nil {
+				tc.calls = []*genai.FunctionCall{call("fc-planner", "planner", request)}
+			}
+			// MockModel fails when it is called more often than it has responses.
+			worker := makeLLMAgent(t, "worker", withMode(tc.workerMode), func(c *llmagent.Config) {
+				c.Model, c.Tools = &testutil.MockModel{Responses: tc.worker}, []tool.Tool{save}
+			})
+			planner := makeLLMAgent(t, "planner", withMode(tc.plannerMode), func(c *llmagent.Config) {
+				c.Model, c.Tools, c.SubAgents = &testutil.MockModel{Responses: tc.planner}, []tool.Tool{note, save}, []agent.Agent{worker}
+			})
+			coord := makeLLMAgent(t, "coord", func(c *llmagent.Config) {
+				c.Model = &testutil.MockModel{Responses: []*genai.Content{callsContent(tc.calls...), genai.NewContentFromText("all done", genai.RoleModel)}}
+				c.SubAgents = []agent.Agent{planner}
+			})
+			r := newTestRunner(t, coord)
+
+			lines, asked := transcript(t, r, genai.NewContentFromText("go", genai.RoleUser))
+			got := [][]string{lines}
+			for _, msg := range tc.replies {
+				if msg == nil {
+					if asked == nil {
+						t.Fatalf("no confirmation was asked for in %q", got)
+					}
+					msg = genai.NewContentFromFunctionResponse(asked.Name, map[string]any{"confirmed": true}, genai.RoleUser)
+					msg.Parts[0].FunctionResponse.ID = asked.ID
+				}
+				lines, asked = transcript(t, r, msg)
+				got = append(got, lines)
+			}
+
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("transcript mismatch, by user turn (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// A node that runs a task agent with RunNode learns that a nested task waits
+// for the user, and gets the output once the task is done.
+func TestTaskAgent_NestedTaskPausesTheCaller(t *testing.T) {
+	t.Parallel()
+	save, err := functiontool.New(functiontool.Config{Name: "save", RequireConfirmation: true},
+		func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"saved": true}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := makeLLMAgent(t, "worker", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.Tools = []tool.Tool{save}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			callsContent(call("fc-save", "save", nil)),
+			callsContent(call("fw", "finish_task", map[string]any{"result": "rain"})),
+		}}
+	})
+	planner := makeLLMAgent(t, "planner", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.SubAgents = []agent.Agent{worker}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			callsContent(call("fc-worker", "worker", map[string]any{"request": "x"})),
+			callsContent(call("fp", "finish_task", map[string]any{"result": "umbrella"})),
+		}}
+	})
+	plannerNode, err := workflow.NewAgentNode(planner, workflow.NodeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outputs []any
+	var errs []error
+	caller := workflow.NewDynamicNode("caller", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		out, err := workflow.RunNode[any](ctx, plannerNode, "go",
+			workflow.WithRunID("r1"), workflow.WithIsolationScopeFromNodePath(), workflow.WithRaiseOnWait())
+		outputs, errs = append(outputs, out), append(errs, err)
+		return "", err
+	}, workflow.NodeConfig{})
+	wf, err := workflowagent.New(workflowagent.Config{Name: "wf", SubAgents: []agent.Agent{planner}, Edges: workflow.Chain(workflow.Start, caller)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRunner(t, wf)
+
+	_, asked := transcript(t, r, genai.NewContentFromText("go", genai.RoleUser))
+	if len(errs) != 1 || !errors.Is(errs[0], workflow.ErrNodeInterrupted) || errors.Is(errs[0], workflow.ErrNodeFailed) {
+		t.Fatalf("RunNode() errors = %v, want one ErrNodeInterrupted that is no ErrNodeFailed", errs)
+	}
+	if asked == nil {
+		t.Fatal("no confirmation was asked for")
+	}
+	msg := genai.NewContentFromFunctionResponse(asked.Name, map[string]any{"confirmed": true}, genai.RoleUser)
+	msg.Parts[0].FunctionResponse.ID = asked.ID
+	transcript(t, r, msg)
+
+	want := []any{nil, map[string]any{"result": "umbrella"}}
+	if diff := cmp.Diff(want, outputs); diff != "" || errs[len(errs)-1] != nil {
+		t.Errorf("RunNode() errors = %v, outputs mismatch (-want +got):\n%s", errs, diff)
+	}
+}
+
+func TestTaskAgent_NestedTextQuestionPausesTheCaller(t *testing.T) {
+	t.Parallel()
+	worker := makeLLMAgent(t, "worker", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			genai.NewContentFromText("which city?", genai.RoleModel),
+			callsContent(call("fw", "finish_task", map[string]any{"result": "rain"})),
+		}}
+	})
+	planner := makeLLMAgent(t, "planner", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.SubAgents = []agent.Agent{worker}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			callsContent(call("fc-worker", "worker", map[string]any{"request": "x"})),
+			callsContent(call("fp", "finish_task", map[string]any{"result": "umbrella"})),
+		}}
+	})
+	plannerNode, err := workflow.NewAgentNode(planner, workflow.NodeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var outputs []any
+	var errs []error
+	caller := workflow.NewDynamicNode("caller", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		out, err := workflow.RunNode[any](ctx, plannerNode, "go",
+			workflow.WithRunID("r1"), workflow.WithIsolationScopeFromNodePath(), workflow.WithRaiseOnWait())
+		outputs, errs = append(outputs, out), append(errs, err)
+		return "", err
+	}, workflow.NodeConfig{})
+	predecessorRuns := 0
+	predecessor := workflow.NewDynamicNode("predecessor", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		predecessorRuns++
+		return "start", nil
+	}, workflow.NodeConfig{})
+	successorRuns := 0
+	successor := workflow.NewDynamicNode("successor", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		successorRuns++
+		return "done", nil
+	}, workflow.NodeConfig{})
+	wf, err := workflowagent.New(workflowagent.Config{Name: "wf", SubAgents: []agent.Agent{planner}, Edges: workflow.Chain(workflow.Start, predecessor, caller, successor)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestRunner(t, wf)
+
+	transcript(t, r, genai.NewContentFromText("go", genai.RoleUser))
+	if len(errs) != 1 || !errors.Is(errs[0], workflow.ErrNodeWaitingForOutput) || errors.Is(errs[0], workflow.ErrNodeFailed) {
+		t.Fatalf("RunNode() errors = %v, want one ErrNodeWaitingForOutput that is no ErrNodeFailed", errs)
+	}
+	if successorRuns != 0 {
+		t.Fatalf("successor ran %d times while task awaited input", successorRuns)
+	}
+	transcript(t, r, genai.NewContentFromText("Paris", genai.RoleUser))
+	if predecessorRuns != 1 {
+		t.Errorf("predecessor ran %d times, want once across pause and resumption", predecessorRuns)
+	}
+	if successorRuns != 1 {
+		t.Errorf("successor ran %d times after resumption, want 1", successorRuns)
+	}
+
+	want := []any{nil, map[string]any{"result": "umbrella"}}
+	if diff := cmp.Diff(want, outputs); diff != "" || errs[len(errs)-1] != nil {
+		t.Errorf("RunNode() errors = %v, outputs mismatch (-want +got):\n%s", errs, diff)
+	}
+}
+
+// The same task agent can be live more than once. Each instance resumes only the
+// nested tasks it delegated itself.
+func TestTaskAgent_LeavesNestedTasksOfOtherInstances(t *testing.T) {
+	t.Parallel()
+	request := map[string]any{"request": "x"}
+	worker := makeLLMAgent(t, "worker", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			genai.NewContentFromText("which city?", genai.RoleModel),
+			genai.NewContentFromText("which day?", genai.RoleModel),
+		}}
+	})
+	planner := makeLLMAgent(t, "planner", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.SubAgents = []agent.Agent{worker}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			callsContent(call("fc-1", "worker", request)),
+			callsContent(call("fc-2", "worker", request)),
+		}}
+	})
+	plannerNode, err := workflow.NewAgentNode(planner, workflow.NodeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caller := workflow.NewDynamicNode("caller", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+		for _, id := range []string{"r1", "r2"} {
+			if _, err := workflow.RunNode[any](ctx, plannerNode, "go", workflow.WithRunID(id), workflow.WithIsolationScopeFromNodePath()); !errors.Is(err, workflow.ErrNodeWaitingForOutput) {
+				return "", fmt.Errorf("RunNode: got %v, want ErrNodeWaitingForOutput", err)
+			}
+		}
+		return "", nil
+	}, workflow.NodeConfig{})
+	wf, err := workflowagent.New(workflowagent.Config{Name: "wf", SubAgents: []agent.Agent{planner}, Edges: workflow.Chain(workflow.Start, caller)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, _ := transcript(t, newTestRunner(t, wf), genai.NewContentFromText("go", genai.RoleUser))
+
+	want := []string{"planner calls worker", "worker says which city?", "planner calls worker", "worker says which day?"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("transcript mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func newTestRunner(t *testing.T, root agent.Agent) *runner.Runner {
+	t.Helper()
+	r, err := runner.New(runner.Config{Agent: root, SessionService: session.InMemoryService(), AppName: "app", AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
 }

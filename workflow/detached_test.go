@@ -116,6 +116,80 @@ func TestDetachedDynamicNode_FailureSurfaces(t *testing.T) {
 	})
 }
 
+// delegatingAgent is an agent that runs nodes itself, as LLM agents do.
+type delegatingAgent struct {
+	agent.Agent
+	run func(agent.Context) error
+}
+
+func (a delegatingAgent) RunNode(ctx agent.Context, _ any) iter.Seq2[*session.Event, error] {
+	return func(yield func(*session.Event, error) bool) {
+		if err := a.run(ctx); err != nil {
+			yield(nil, err)
+		}
+	}
+}
+
+// A child that an agent leaves running ends like one of a dynamic node.
+func TestDetachedAgentNode(t *testing.T) {
+	boom := errors.New("detached boom")
+	for _, tc := range []struct {
+		name string
+		// agentErr is what the agent returns while the child is running.
+		agentErr, wantChild, wantWorkflow error
+	}{
+		{name: "agent succeeds", wantChild: boom, wantWorkflow: boom},
+		{name: "agent pauses", agentErr: ErrNodeInterrupted, wantChild: boom, wantWorkflow: boom},
+		{name: "agent fails", agentErr: errors.New("agent failed"), wantChild: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				result := make(chan error, 1)
+				child := newCustomNode("child", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+					select {
+					case <-ctx.Done():
+						yield(nil, ctx.Err())
+					case <-time.After(time.Second):
+						yield(nil, boom)
+					}
+				})
+				base, err := agent.New(agent.Config{Name: "delegator"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				node, err := NewAgentNode(delegatingAgent{Agent: base, run: func(ctx agent.Context) error {
+					go func() {
+						_, err := RunNode[any](ctx, child, nil)
+						result <- err
+					}()
+					synctest.Wait() // the child is running
+					return tc.agentErr
+				}}, NodeConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				// The parent handles the agent's own error.
+				parent := NewDynamicNode("parent", func(ctx agent.Context, _ any, _ func(*session.Event) error) (string, error) {
+					_, err := RunNode[any](ctx, node, nil)
+					if !errors.Is(err, tc.agentErr) {
+						t.Errorf("RunNode() error = %v, want %v", err, tc.agentErr)
+					}
+					return "parent done", nil
+				}, NodeConfig{})
+
+				_, err = runDetached(t, parent)
+
+				if !errors.Is(err, tc.wantWorkflow) {
+					t.Errorf("workflow error = %v, want %v", err, tc.wantWorkflow)
+				}
+				if err := <-result; !errors.Is(err, tc.wantChild) {
+					t.Errorf("child error = %v, want %v", err, tc.wantChild)
+				}
+			})
+		})
+	}
+}
+
 func TestDetachedDynamicNode_InterruptSurfaces(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		child, started := delayedNode("interrupting_child", 50*time.Millisecond, func(ctx agent.Context) *session.Event {
