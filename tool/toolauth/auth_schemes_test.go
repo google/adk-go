@@ -418,3 +418,10 @@ func TestSchemeRejectsSchemeWithNothingToInferTypeFrom(t *testing.T) {
 		}
 	}
 }
+
+func TestOAuthFlowsGrantType_NilReceiver(t *testing.T) {
+	var flows *toolauth.OAuthFlows
+	if got := flows.GrantType(); got != "" {
+		t.Errorf("((*OAuthFlows)(nil)).GrantType() = %q, want empty", got)
+	}
+}
