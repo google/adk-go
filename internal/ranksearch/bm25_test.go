@@ -67,6 +67,13 @@ func TestTokenize_SplitsSnakeAndCamelCase(t *testing.T) {
 	for in, want := range map[string][]string{
 		"list_books": {"list", "book"},
 		"getBook":    {"get", "book"},
+		// An acronym hump splits before its last capital when a lowercase
+		// follows, so every spelling of the name yields the same words.
+		"getHTTPStatus":   {"get", "http", "status"},
+		"getHttpStatus":   {"get", "http", "status"},
+		"get_http_status": {"get", "http", "status"},
+		// A standalone acronym stays one token.
+		"HTTP": {"http"},
 	} {
 		if got := tokenize(in); !slices.Equal(got, want) {
 			t.Errorf("tokenize(%q) = %v, want %v", in, got, want)
