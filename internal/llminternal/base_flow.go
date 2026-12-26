@@ -955,10 +955,16 @@ func (f *Flow) executeFunctionCall(
 	}
 
 	if result == nil {
-		if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
-			return nil
-		}
-		if curTool != nil && curTool.IsLongRunning() {
+		d, ok := curTool.(toolinternal.ResponseDeferrer)
+		if (ok && d.DefersResponse()) || (curTool != nil && curTool.IsLongRunning()) {
+			// The response comes later, from outside this call. The span ends
+			// now, so it records which call it was without one.
+			content := genai.NewContentFromFunctionResponse(fnCall.Name, nil, genai.RoleUser)
+			content.Parts[0].FunctionResponse.ID = fnCall.ID
+			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+				Description:   curTool.Description(),
+				ResponseEvent: &session.Event{LLMResponse: model.LLMResponse{Content: content}},
+			})
 			return nil
 		}
 		result = map[string]any{"result": nil}
