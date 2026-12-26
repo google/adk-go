@@ -159,12 +159,12 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 
 // session returns the BigQuery session of the call's ADK session in project
 // projectID, creating it with a dry run on first use.
-func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
+func (b *bigQuery) session(ctx agent.Context, toolName, project, projectID string) (*bqSession, error) {
 	key := sessionKeyOf(ctx, projectID)
 	if bs := b.sessions.get(key); bs != nil {
 		return bs, nil
 	}
-	job, err := b.dryRun(ctx, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", labels, map[string]any{"createSession": true})
+	job, err := b.dryRun(ctx, toolName, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", map[string]any{"createSession": true})
 	if err != nil {
 		return nil, err
 	}
