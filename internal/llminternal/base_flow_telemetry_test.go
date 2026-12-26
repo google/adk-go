@@ -22,6 +22,7 @@ import (
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -87,7 +88,7 @@ var (
 )
 
 func TestGenerateContentTracing(t *testing.T) {
-	setupTestTracer(t)
+	traceCtx, finishedSpans := setupTestTracer(t)
 
 	modelMock := &mockModelForTest{
 		name: "test-model",
@@ -104,7 +105,7 @@ func TestGenerateContentTracing(t *testing.T) {
 					return
 				}
 				// Verify span NOT ended.
-				gotSpans := testExporter.GetSpans()
+				gotSpans := finishedSpans()
 				if len(gotSpans) != 0 {
 					t.Errorf("expected 0 spans after a chunk with no finish reason, got %d", len(gotSpans))
 				}
@@ -120,7 +121,7 @@ func TestGenerateContentTracing(t *testing.T) {
 					return
 				}
 				// Verify span ENDED.
-				gotSpans = testExporter.GetSpans()
+				gotSpans = finishedSpans()
 				if len(gotSpans) != 1 {
 					t.Errorf("expected 1 span after final response, got %d", len(gotSpans))
 				}
@@ -136,7 +137,7 @@ func TestGenerateContentTracing(t *testing.T) {
 					return
 				}
 				// Verify there is no new span.
-				gotSpans = testExporter.GetSpans()
+				gotSpans = finishedSpans()
 				if len(gotSpans) != 1 {
 					t.Errorf("expected 1 span after final response, got %d", len(gotSpans))
 				}
@@ -144,7 +145,7 @@ func TestGenerateContentTracing(t *testing.T) {
 		},
 	}
 
-	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	ctx := icontext.NewInvocationContext(traceCtx, icontext.InvocationContextParams{})
 
 	for _, err := range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
 		if err != nil {
@@ -153,7 +154,7 @@ func TestGenerateContentTracing(t *testing.T) {
 	}
 
 	// Verify that there is only single span.
-	gotSpans := testExporter.GetSpans()
+	gotSpans := finishedSpans()
 	if len(gotSpans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(gotSpans))
 	}
@@ -181,7 +182,7 @@ func TestGenerateContentTracing(t *testing.T) {
 }
 
 func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
-	setupTestTracer(t)
+	traceCtx, finishedSpans := setupTestTracer(t)
 
 	modelMock := &mockModelForTest{
 		name: "test-model",
@@ -198,7 +199,7 @@ func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
 					return
 				}
 				// Verify span NOT ended.
-				gotSpans := testExporter.GetSpans()
+				gotSpans := finishedSpans()
 				if len(gotSpans) != 0 {
 					t.Errorf("expected 0 spans after partial response, got %d", len(gotSpans))
 				}
@@ -210,7 +211,7 @@ func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
 		},
 	}
 
-	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	ctx := icontext.NewInvocationContext(traceCtx, icontext.InvocationContextParams{})
 
 	for _, err := range generateContent(ctx, modelMock, &model.LLMRequest{}, true) {
 		if err != nil {
@@ -219,7 +220,7 @@ func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
 	}
 
 	// Verify that there is only single span.
-	gotSpans := testExporter.GetSpans()
+	gotSpans := finishedSpans()
 	if len(gotSpans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(gotSpans))
 	}
@@ -244,7 +245,7 @@ func TestGenerateContentTracingNoFinalResponse(t *testing.T) {
 }
 
 func TestGenerateContentTracingError(t *testing.T) {
-	setupTestTracer(t)
+	traceCtx, finishedSpans := setupTestTracer(t)
 
 	modelMock := &mockModelForTest{
 		name: "test-model",
@@ -265,7 +266,7 @@ func TestGenerateContentTracingError(t *testing.T) {
 				yield(nil, errors.New("test error"))
 
 				// Verify span ended.
-				gotSpans := testExporter.GetSpans()
+				gotSpans := finishedSpans()
 				if len(gotSpans) != 1 {
 					t.Errorf("expected 1 span after error, got %d", len(gotSpans))
 				}
@@ -273,13 +274,13 @@ func TestGenerateContentTracingError(t *testing.T) {
 		},
 	}
 
-	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
+	ctx := icontext.NewInvocationContext(traceCtx, icontext.InvocationContextParams{})
 
 	for range generateContent(ctx, modelMock, &model.LLMRequest{}, true) { //nolint:errcheck // the model yields an error by design; the span above records it
 	}
 
 	// Verify that there is only single span.
-	gotSpans := testExporter.GetSpans()
+	gotSpans := finishedSpans()
 	if len(gotSpans) != 1 {
 		t.Fatalf("expected 1 span, got %d", len(gotSpans))
 	}
@@ -298,7 +299,10 @@ func TestGenerateContentTracingError(t *testing.T) {
 	}
 }
 
-func setupTestTracer(t *testing.T) {
+// setupTestTracer returns a context in a new trace and a function listing the
+// finished spans of that trace. A tool started by a live test can outlive the
+// test and end its span in the shared exporter later.
+func setupTestTracer(t *testing.T) (context.Context, func() tracetest.SpanStubs) {
 	t.Helper()
 	initTracer.Do(func() {
 		// internal/telemetry initializes the global tracer provider once at startup.
@@ -314,6 +318,14 @@ func setupTestTracer(t *testing.T) {
 	t.Cleanup(func() {
 		testExporter.Reset()
 	})
+
+	ctx, root := otel.Tracer("test").Start(t.Context(), "test")
+	t.Cleanup(func() { root.End() })
+	return ctx, func() tracetest.SpanStubs {
+		return slices.DeleteFunc(testExporter.GetSpans(), func(s tracetest.SpanStub) bool {
+			return s.SpanContext.TraceID() != root.SpanContext().TraceID()
+		})
+	}
 }
 
 type inMemoryLogExporter struct {
