@@ -59,6 +59,17 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 			if event.Author != "user" {
 				continue
 			}
+			// A user event with no parts answers nothing. A run with a state
+			// delta and no message records the delta on one
+			// (runner.WithStateDelta), as do a REST run with only a state
+			// delta, a session state update and a compaction summary. Look
+			// past it, as credentialAnswers does for events without content.
+			// adk-python stops at such an event
+			// (_RequestConfirmationLlmRequestProcessor), which leaves a
+			// confirmation answered before it unused.
+			if event.Content == nil || len(event.Content.Parts) == 0 {
+				continue
+			}
 			responses := utils.FunctionResponses(event.Content)
 			if len(responses) == 0 {
 				return
