@@ -69,7 +69,7 @@ go run ./examples/workflow/routing/classifier/ console
 To use Vertex AI instead:
 
 ```bash
-unset GOOGLE_API_KEY GEMINI_API_KEY
+unset GOOGLE_API_KEY GEMINI_API_KEY GOOGLE_GENAI_USE_ENTERPRISE
 gcloud auth application-default login
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT=my-project
@@ -112,10 +112,12 @@ score (`1.91 >= 1.50`) diverts it to `handle_escalation`. Run
 
 ## Notes
 
-- **An API key in the environment overrides `GOOGLE_GENAI_USE_VERTEXAI`.** When
-  `Config.VertexAI` is `nil`, `geminidecisions` checks `GOOGLE_API_KEY` and
-  `GEMINI_API_KEY` first. Unset both key variables when running against Vertex
-  AI, or set `VertexAI: new(true)` in `geminidecisions.Config`.
+- **An API key or `GOOGLE_GENAI_USE_ENTERPRISE` overrides `GOOGLE_GENAI_USE_VERTEXAI`.**
+  When `Config.VertexAI` is `nil`, `geminidecisions` checks `GOOGLE_API_KEY` and
+  `GEMINI_API_KEY` first, and stops falling back to `GOOGLE_GENAI_USE_VERTEXAI`
+  whenever `GOOGLE_GENAI_USE_ENTERPRISE` is set (even to `false`). Unset all
+  three as shown above when using `GOOGLE_GENAI_USE_VERTEXAI=true`, or set
+  `VertexAI: new(true)` in `geminidecisions.Config`.
 - **`GOOGLE_CLOUD_LOCATION` does not move `geminidecisions`.** Vertex AI
   defaults to `geminidecisions.DefaultVertexLocation` (`"global"`). Set
   `Config.Location` explicitly (for example `"us"` or `"eu"`) when you need a

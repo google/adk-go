@@ -23,7 +23,7 @@ export GOOGLE_API_KEY=...
 For `routing/classifier` and `dynamic/use_as_output`, you can use Vertex AI Application Default Credentials instead.
 
 ```bash
-unset GOOGLE_API_KEY GEMINI_API_KEY
+unset GOOGLE_API_KEY GEMINI_API_KEY GOOGLE_GENAI_USE_ENTERPRISE
 gcloud auth application-default login
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT=your-project
