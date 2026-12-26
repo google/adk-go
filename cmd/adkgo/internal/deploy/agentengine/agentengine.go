@@ -373,9 +373,16 @@ func (f *deployAgentEngineFlags) createArchive() error {
 				}
 			}
 			p("Creating:", f.build.archivePath)
-			cmd := exec.Command("tar", "-czf", f.build.archivePath,
+			workspaceRoot, err := filepath.Abs(workspaceRoot)
+			if err != nil {
+				return fmt.Errorf("cannot resolve source directory: %w", err)
+			}
+			// GNU tar reads "C:\..." as host:file, so run tar in the archive's
+			// directory and pass only the file name.
+			cmd := exec.Command("tar", "-czf", filepath.Base(f.build.archivePath),
 				"-C", workspaceRoot, "--exclude=.git", "--exclude=adkgo", ".",
 				"-C", f.build.tempDir, "Dockerfile")
+			cmd.Dir = filepath.Dir(f.build.archivePath)
 			return util.LogCommand(cmd, p)
 		})
 }

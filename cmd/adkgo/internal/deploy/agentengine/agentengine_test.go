@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -526,5 +527,46 @@ func TestCreateRequest_SecretEnv(t *testing.T) {
 	got := req.ReasoningEngine.Spec.DeploymentSpec.SecretEnv
 	if len(got) != 1 || got[0].Name != "API_KEY" || got[0].SecretRef.Secret != "my-secret" || got[0].SecretRef.Version != "latest" {
 		t.Errorf("SecretEnv = %v, want API_KEY=my-secret:latest", got)
+	}
+}
+
+// TestCreateArchive_ArchiveArgumentHasNoDriveLetter guards against GNU tar
+// reading an absolute -f path such as C:\tmp\archive.tgz as host:file on
+// Windows. A fake tar on PATH rejects an absolute -f argument the way GNU tar
+// rejects a drive-letter one, so createArchive must pass a path relative to the
+// working directory it gives tar.
+func TestCreateArchive_ArchiveArgumentHasNoDriveLetter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as a fake tar")
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -czf) f="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$f" in
+  /*|*:*) echo "tar: Cannot connect to $f: resolve failed" >&2; exit 128 ;;
+esac
+: > "$f"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tar"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tempDir := t.TempDir()
+	f := &deployAgentEngineFlags{}
+	f.source.sourceDir = t.TempDir()
+	f.build.tempDir = tempDir
+	f.build.archivePath = tempDir + "/archive.tgz"
+
+	if err := f.createArchive(); err != nil {
+		t.Fatalf("createArchive() = %v, want no error when tar rejects an absolute -f path", err)
+	}
+	if _, err := os.Stat(f.build.archivePath); err != nil {
+		t.Errorf("archive not written: %v", err)
 	}
 }
