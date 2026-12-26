@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -579,7 +580,9 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 	served := genaiprovider.Innermost(m)
 	backend := googlellm.GetGoogleLLMVariant(served)
 	params := telemetry.GenerateContentParams{
-		ModelName:    m.Name(),
+		// A before-model callback or a request processor may have picked another
+		// model for this call.
+		ModelName:    cmp.Or(req.Model, m.Name()),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
 		Backend:      backend,
