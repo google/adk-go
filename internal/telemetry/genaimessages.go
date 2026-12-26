@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/model"
 )
 
@@ -35,6 +36,7 @@ var (
 	genAIInputMessages      = attribute.Key("gen_ai.input.messages")
 	genAIOutputMessages     = attribute.Key("gen_ai.output.messages")
 	genAISystemInstructions = attribute.Key("gen_ai.system_instructions")
+	genAIToolDefinitions    = attribute.Key("gen_ai.tool.definitions")
 )
 
 // Part type discriminators and roles defined by the message JSON schemas.
@@ -205,6 +207,41 @@ func (p toolResponsePart) value() attribute.Value {
 	return attribute.MapValue(kvs...)
 }
 
+type toolDefinitionList []toolDefinition
+
+func (l toolDefinitionList) value() attribute.Value {
+	values := make([]attribute.Value, len(l))
+	for i, d := range l {
+		values[i] = d.value()
+	}
+	return attribute.SliceValue(values...)
+}
+
+// toolDefinition is one entry of gen_ai.tool.definitions. Function
+// declarations carry Type (from tooltype.Resolve, defaulting to "function"),
+// Name, optional Description, and optional Parameters (omitted when content
+// capture is off). Provider-side built-in tools carry Type and Name only.
+type toolDefinition struct {
+	Type        string  `json:"type"`
+	Name        string  `json:"name"`
+	Description string  `json:"description,omitempty"`
+	Parameters  rawJSON `json:"parameters,omitempty"`
+}
+
+func (d toolDefinition) value() attribute.Value {
+	kvs := []attribute.KeyValue{
+		str("type", d.Type),
+		str("name", d.Name),
+	}
+	if d.Description != "" {
+		kvs = append(kvs, str("description", d.Description))
+	}
+	if len(d.Parameters) > 0 {
+		kvs = append(kvs, attribute.KeyValue{Key: "parameters", Value: d.Parameters.value()})
+	}
+	return attribute.MapValue(kvs...)
+}
+
 // str replaces invalid UTF-8 as encoding/json does, since OTLP exporters reject it.
 func str(k, v string) attribute.KeyValue {
 	if !utf8.ValidString(v) {
@@ -265,6 +302,115 @@ func requestContent(req *model.LLMRequest) []contentAttr {
 		content = append(content, contentAttr{genAIInputMessages, messageList(msgs)})
 	}
 	return content
+}
+
+// requestToolDefinitions converts the tools on req.Config.Tools into
+// gen_ai.tool.definitions entries. Function declarations resolve their type
+// through req.Tools via [tooltype.Resolve] (defaulting to "function" when
+// unknown) and include parameter schemas only when includeParameters is true.
+// Provider-side built-in tools on genai.Tool are recorded with their snake_case
+// wire names matching adk-python's _tool_to_tool_definition.
+func requestToolDefinitions(req *model.LLMRequest, includeParameters bool) toolDefinitionList {
+	if req == nil || req.Config == nil || len(req.Config.Tools) == 0 {
+		return nil
+	}
+	var defs toolDefinitionList
+	for _, t := range req.Config.Tools {
+		if t == nil {
+			continue
+		}
+		for _, fd := range t.FunctionDeclarations {
+			if fd == nil {
+				continue
+			}
+			typ := tooltype.Function
+			if req.Tools != nil {
+				if resolved := tooltype.Resolve(req.Tools[fd.Name]); resolved != "" {
+					typ = resolved
+				}
+			}
+			var params rawJSON
+			if includeParameters {
+				params = toolParameters(fd)
+			}
+			defs = append(defs, toolDefinition{
+				Type:        string(typ),
+				Name:        fd.Name,
+				Description: fd.Description,
+				Parameters:  params,
+			})
+		}
+		defs = appendBuiltInToolDefinitions(defs, t)
+	}
+	if len(defs) == 0 {
+		return nil
+	}
+	return defs
+}
+
+func appendBuiltInToolDefinitions(defs toolDefinitionList, t *genai.Tool) toolDefinitionList {
+	add := func(name string) {
+		defs = append(defs, toolDefinition{Type: name, Name: name})
+	}
+	if t.Retrieval != nil {
+		add("retrieval")
+	}
+	if t.ComputerUse != nil {
+		add("computer_use")
+	}
+	if t.FileSearch != nil {
+		add("file_search")
+	}
+	if t.GoogleSearch != nil {
+		add("google_search")
+	}
+	if t.GoogleMaps != nil {
+		add("google_maps")
+	}
+	if t.CodeExecution != nil {
+		add("code_execution")
+	}
+	if t.EnterpriseWebSearch != nil {
+		add("enterprise_web_search")
+	}
+	if t.GoogleSearchRetrieval != nil {
+		add("google_search_retrieval")
+	}
+	if t.ParallelAISearch != nil {
+		add("parallel_ai_search")
+	}
+	if t.URLContext != nil {
+		add("url_context")
+	}
+	if len(t.MCPServers) > 0 {
+		add("mcp_servers")
+	}
+	if t.ExaAISearch != nil {
+		add("exa_ai_search")
+	}
+	return defs
+}
+
+// toolParameters encodes fd's parameter schema, preferring Parameters over
+// ParametersJsonSchema to match adk-python's `fd.parameters or fd.parameters_json_schema`.
+func toolParameters(fd *genai.FunctionDeclaration) rawJSON {
+	var src any
+	switch {
+	case fd.Parameters != nil:
+		src = fd.Parameters
+	case fd.ParametersJsonSchema != nil:
+		src = fd.ParametersJsonSchema
+	default:
+		return nil
+	}
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return rawJSON(unserializablePlaceholder)
+	}
+	if bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	return raw
 }
 
 // responseContent is the output of a call, which callers gate on content
