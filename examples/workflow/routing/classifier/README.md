@@ -87,26 +87,27 @@ go run ./examples/workflow/routing/classifier/ console
 
 ## Example session
 
-Console output captured by `TestConsoleSessionTranscript` in `main_test.go`,
-which pipes these three tickets (`"I was charged twice on my March invoice."`,
-`"CSV export fails in Safari."`, and `"Production checkout API has returned 503
-for 20 minutes!"`) into the `console` launcher against a local `/v1beta/decisions`
-stub. Piped stdin is not echoed after `User ->`; live `gemini-decision-2`
-urgency scores will vary slightly.
+Real output from running against live `gemini-decision-2` with piped stdin
+(`"I was charged twice on my March invoice."`, `"CSV export fails in Safari."`,
+`"Can you add dark mode to the mobile app?"`, and `"Production checkout API has
+returned 503 for 20 minutes!"`). Piped stdin is not echoed after `User ->`; live
+urgency scores may vary slightly across model versions.
 
 ```text
 User -> 
-Agent -> [billing | dept=billing urgency=0.84] I was charged twice on my March invoice.
+Agent -> [billing | dept=billing urgency=0.96] I was charged twice on my March invoice.
 User -> 
-Agent -> [technical | dept=technical urgency=1.05] CSV export fails in Safari.
+Agent -> [technical | dept=technical urgency=0.94] CSV export fails in Safari.
 User -> 
-Agent -> [escalate | dept=technical urgency=1.91] Production checkout API has returned 503 for 20 minutes!
+Agent -> [general | dept=general urgency=0.08] Can you add dark mode to the mobile app?
+User -> 
+Agent -> [escalate | dept=technical urgency=1.96] Production checkout API has returned 503 for 20 minutes!
 User -> 
 EOF detected, exiting...
 ```
 
-The third ticket's department is `technical`, like the second, but its urgency
-score (`1.91 >= 1.50`) diverts it to `handle_escalation`. Run
+The fourth ticket's department is `technical`, like the second, but its urgency
+score (`1.96 >= 1.50`) diverts it to `handle_escalation`. Run
 `go test ./examples/workflow/routing/classifier` to exercise all five routes
 (including HTTP 400 and `prompt_feedback` refusals) offline.
 
