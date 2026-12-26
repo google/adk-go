@@ -101,6 +101,12 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 
 	resp := event.LLMResponse
 	if resp.ErrorCode != "" || resp.ErrorMessage != "" {
+		remoteFailure := isRemoteAgentFailure(event)
+		if remoteFailure && !p.exposeErrorDetails {
+			// Guard even subsequent failure events in the same invocation so a second
+			// non-ADK peer failure cannot leak raw error text in an artifact update.
+			parts = stripRedactedErrorPart(parts, resp.ErrorMessage)
+		}
 		// TODO(yarolegovich): consider merging responses if multiple errors can be produced during an invocation
 		if p.failedEvent == nil {
 			// terminal event might add additional keys to its metadata when it's dispatched and these changes should
@@ -108,10 +114,21 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 			terminalEventMeta := maps.Clone(eventMeta)
 			err := errorFromResponse(&resp)
 			p.failedCause = err
-			// Matches adk-python (from_adk_event.py:127-132), which still relays
-			// model error responses (event.error_message) to the peer while redacting
-			// uncaught runner exceptions.
-			p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
+			if remoteFailure {
+				// Diverges from adk-python (from_adk_event.py:127-132) for relayed remote
+				// A2A peer failures: events.go maps TaskStateFailed messages into
+				// event.ErrorMessage, which must be redacted by default to avoid leaking
+				// downstream peer internals across trust domains.
+				if !p.exposeErrorDetails {
+					log.Warn(ctx, "agent run failed", "error", err)
+				}
+				p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, p.exposeErrorDetails)
+			} else {
+				// Matches adk-python (from_adk_event.py:127-132), which still relays
+				// model error responses (event.error_message) to the peer while redacting
+				// uncaught runner exceptions.
+				p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
+			}
 			p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
 		}
 	}
@@ -212,4 +229,34 @@ func errorFromResponse(resp *model.LLMResponse) error {
 		return fmt.Errorf("llm error response: %q", resp.ErrorMessage)
 	}
 	return fmt.Errorf("llm error response (code %s): %q", resp.ErrorCode, resp.ErrorMessage)
+}
+
+// isRemoteAgentFailure reports whether event originated from a remote A2A peer
+// rather than a local model backend. Remote A2A converters record task, context,
+// or response metadata under the a2a: prefix.
+func isRemoteAgentFailure(event *session.Event) bool {
+	if event == nil || event.CustomMetadata == nil {
+		return false
+	}
+	for _, key := range []string{customMetaTaskIDKey, customMetaContextIDKey, customMetaResponseKey} {
+		if _, ok := event.CustomMetadata[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// stripRedactedErrorPart drops a text part matching errMsg when redacting a
+// non-ADK remote peer's failed status message, which convertStatusMessage keeps
+// in event.Content because the peer did not mark it with adk_is_error_message.
+func stripRedactedErrorPart(parts []*a2a.Part, errMsg string) []*a2a.Part {
+	if errMsg == "" || len(parts) == 0 {
+		return parts
+	}
+	for i, part := range parts {
+		if part != nil && part.Text() == errMsg {
+			return append(parts[:i:i], parts[i+1:]...)
+		}
+	}
+	return parts
 }
