@@ -559,3 +559,39 @@ func TestValidateOutput(t *testing.T) {
 		})
 	}
 }
+
+// TestObjectNullAcceptance checks that JSON null acceptance for an object
+// schema depends on the schema's nullability, not on its required keys, and
+// that ValidateOutputSchema agrees with ValidateOutputValue.
+func TestObjectNullAcceptance(t *testing.T) {
+	for _, nullable := range []bool{false, true} {
+		for _, required := range [][]string{nil, {"name"}} {
+			schema := &genai.Schema{
+				Type:       genai.TypeObject,
+				Nullable:   &nullable,
+				Properties: map[string]*genai.Schema{"name": {Type: genai.TypeString}},
+				Required:   required,
+			}
+			tests := []struct {
+				doc     string
+				wantErr bool
+			}{
+				// JSON null is decided by Nullable alone.
+				{doc: "null", wantErr: !nullable},
+				// A real object is decided by the required keys.
+				{doc: "{}", wantErr: required != nil},
+				{doc: `{"name":"abc"}`, wantErr: false},
+			}
+			for _, tt := range tests {
+				_, schemaErr := ValidateOutputSchema(tt.doc, schema)
+				if (schemaErr != nil) != tt.wantErr {
+					t.Errorf("nullable=%v required=%v doc=%s: ValidateOutputSchema err = %v, wantErr %v", nullable, required, tt.doc, schemaErr, tt.wantErr)
+				}
+				_, valueErr := ValidateOutputValue(tt.doc, schema)
+				if (schemaErr == nil) != (valueErr == nil) {
+					t.Errorf("nullable=%v required=%v doc=%s: acceptance disagrees, ValidateOutputSchema err = %v, ValidateOutputValue err = %v", nullable, required, tt.doc, schemaErr, valueErr)
+				}
+			}
+		}
+	}
+}

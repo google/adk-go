@@ -290,8 +290,9 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 
 	var output any
 	artifactSaved := state.SavedOutputArtifact(ev)
-	// parsed stays false for a reply of literal null, which has no value to
-	// hand on.
+	// parsed stays false for an empty reply or a reply of literal null;
+	// neither has a value to hand on, so the runner keeps the reply text
+	// as the node output in both cases.
 	var parsed bool
 	if state.OutputSchema != nil && !artifactSaved {
 		if strings.TrimSpace(text) == "" {
