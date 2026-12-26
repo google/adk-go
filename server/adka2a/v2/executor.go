@@ -358,7 +358,7 @@ func (e *Executor) Cleanup(ctx context.Context, execCtx *a2asrv.ExecutorContext,
 
 	// If task was in input-required and got successfully canceled - run the cleanup logic
 	if execCtx.StoredTask != nil && execCtx.StoredTask.Status.State == a2a.TaskStateInputRequired {
-		if task, ok := result.(*a2a.Task); ok && task.Status.State == a2a.TaskStateCanceled && execCtx.Message == nil {
+		if task, ok := result.(*a2a.Task); ok && task != nil && task.Status.State == a2a.TaskStateCanceled && execCtx.Message == nil {
 			if err := e.cancelChildInputRequiredTasks(ctx, execCtx, execCtx.StoredTask.Status, cfg, remoteSubagents); err != nil {
 				log.Warn(ctx, "failed to cancel subagent tasks waiting for input", "cause", err)
 			}
