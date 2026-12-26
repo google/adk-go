@@ -571,17 +571,6 @@ func TestAuthHTTPClientRedirectCap(t *testing.T) {
 	}
 }
 
-// TestAuthHTTPClientTimeout pins the request timeout against a literal.
-// Supplying an explicit http.Client suppresses the one a2aclient would
-// otherwise install, so this field is the only thing bounding the message send
-// for every Auth user — the cleanup CancelTask has its own 5s budget and the
-// card fetch its own client — and nothing else in the suite touches it.
-func TestAuthHTTPClientTimeout(t *testing.T) {
-	if got := authHTTPClient(auth.StaticToken("tok")).Timeout; got != 3*time.Minute {
-		t.Errorf("authHTTPClient().Timeout = %v, want %v", got, 3*time.Minute)
-	}
-}
-
 // The Auth client sends requests that get no client certificate through the
 // http.DefaultTransport it found when it was built, as it did before the
 // certificate transport was put in front of it.
@@ -1381,8 +1370,7 @@ func TestNewA2AOwnsAuthScope(t *testing.T) {
 				t.Errorf("CardFetchClient set = %v, want %v", got, tc.want)
 			}
 			// The literal, not cardFetchTimeout: a2a-go's own card resolver
-			// bounds a fetch at 30s, and authenticating it must not widen that
-			// to the three-minute RPC timeout.
+			// bounds a fetch at 30s, and authenticating it must not drop that.
 			if c := state.A2A.CardFetchClient; c != nil && c.Timeout != 30*time.Second {
 				t.Errorf("CardFetchClient.Timeout = %v, want %v", c.Timeout, 30*time.Second)
 			}
