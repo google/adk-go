@@ -53,8 +53,33 @@ func ResponseFormatName(schema *genai.Schema) string {
 }
 
 // NormalizeSchema round-trips a JSON schema of any Go shape into a map,
-// keeping its numbers as written.
+// keeping its numbers as written. Type names and "nullable" are rewritten as in
+// SchemaToMap, since a genai schema can be passed as a JSON schema too.
 func NormalizeSchema(schema any) (map[string]any, error) {
+	result, err := decodeSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	toJSONSchema(result)
+	return result, nil
+}
+
+// NormalizeResponseSchema is NormalizeSchema for a response schema, which
+// EnforceStrictOpenAISchema makes strict afterwards. It inlines a root $ref
+// while "nullable" is still there to remove from the root, and drops what
+// strict mode does not allow beside a nullable $ref.
+func NormalizeResponseSchema(schema any) (map[string]any, error) {
+	result, err := decodeSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	inlineDefsRef(result)
+	schemautil.DropNullableRefSiblings(result)
+	toJSONSchema(result)
+	return result, nil
+}
+
+func decodeSchema(schema any) (map[string]any, error) {
 	if schema == nil {
 		return nil, ErrEmptyJSONSchema
 	}
@@ -116,33 +141,7 @@ func EnforceStrictOpenAISchema(val any) {
 		return
 	}
 
-	// Inline a $ref pointing into sibling $defs (for example recursive schemas
-	// whose root is {"$ref": "#/$defs/...", "$defs": {...}}), keeping root
-	// keys and stopping on cyclic or unresolvable references.
-	if defsMap, ok := schema["$defs"].(map[string]any); ok {
-		seen := map[string]bool{}
-		for {
-			refStr, ok := schema["$ref"].(string)
-			if !ok {
-				break
-			}
-			name, ok := strings.CutPrefix(refStr, "#/$defs/")
-			if !ok || seen[name] {
-				break
-			}
-			target, ok := defsMap[name].(map[string]any)
-			if !ok {
-				break
-			}
-			seen[name] = true
-			delete(schema, "$ref")
-			for k, v := range target {
-				if _, exists := schema[k]; !exists {
-					schema[k] = cloneSchemaValue(v)
-				}
-			}
-		}
-	}
+	inlineDefsRef(schema)
 
 	if _, hasRef := schema["$ref"]; hasRef {
 		for key := range schema {
@@ -199,6 +198,38 @@ func EnforceStrictOpenAISchema(val any) {
 	}
 }
 
+// inlineDefsRef inlines a $ref pointing into sibling $defs (for example
+// recursive schemas whose root is {"$ref": "#/$defs/...", "$defs": {...}}),
+// keeping root keys and stopping on cyclic or unresolvable references.
+func inlineDefsRef(schema map[string]any) {
+	defsMap, ok := schema["$defs"].(map[string]any)
+	if !ok {
+		return
+	}
+	seen := map[string]bool{}
+	for {
+		refStr, ok := schema["$ref"].(string)
+		if !ok {
+			return
+		}
+		name, ok := strings.CutPrefix(refStr, "#/$defs/")
+		if !ok || seen[name] {
+			return
+		}
+		target, ok := defsMap[name].(map[string]any)
+		if !ok {
+			return
+		}
+		seen[name] = true
+		delete(schema, "$ref")
+		for k, v := range target {
+			if _, exists := schema[k]; !exists {
+				schema[k] = cloneSchemaValue(v)
+			}
+		}
+	}
+}
+
 func isObjectType(t any) bool {
 	if s, ok := t.(string); ok {
 		return s == "object"
@@ -238,7 +269,7 @@ func cloneSchemaValue(val any) any {
 }
 
 // SchemaToMap converts a genai schema to the JSON-schema map both APIs take,
-// with its type names lowercased.
+// with its type names lowercased and "nullable" written as a null type.
 func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if schema == nil {
 		return nil, nil
@@ -251,6 +282,14 @@ func SchemaToMap(schema *genai.Schema) (map[string]any, error) {
 	if err := json.Unmarshal(bytes, &result); err != nil {
 		return nil, fmt.Errorf("openai: unmarshal schema: %w", err)
 	}
-	schemautil.LowercaseTypes(result)
+	toJSONSchema(result)
 	return result, nil
+}
+
+// toJSONSchema rewrites genai's type names and "nullable" in place. The root's
+// "nullable" is only removed, since OpenAI takes no root other than an object.
+func toJSONSchema(schema map[string]any) {
+	schemautil.LowercaseTypes(schema)
+	delete(schema, "nullable")
+	schemautil.NullableToJSONSchema(schema)
 }
