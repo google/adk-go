@@ -358,7 +358,7 @@ func viewDefinitionsWithDenied(projectID, datasetID, tableName, viewPrefix strin
 	return defs, nil
 }
 
-// evalViewRequiredEvents lists the 15 event types required to reconstruct
+// evalViewRequiredEvents lists the 16 event types required to reconstruct
 // AgentData evaluation trajectories and turn completion/pause state in the
 // evaluation views, in sorted order matching _EVAL_VIEW_REQUIRED_EVENTS in
 // adk-python.
@@ -375,6 +375,7 @@ var evalViewRequiredEvents = []string{
 	EventInvocationCompleted,
 	EventLLMRequest,
 	EventToolCompleted,
+	EventToolError,
 	EventToolPaused,
 	EventToolStarting,
 	EventUserMessageReceived,
@@ -830,6 +831,7 @@ const evalViewCTEsTemplate = `WITH
         WHEN
           event_type IN (
             'TOOL_COMPLETED',
+            'TOOL_ERROR',
             'HITL_CREDENTIAL_REQUEST_COMPLETED',
             'HITL_CONFIRMATION_REQUEST_COMPLETED',
             'HITL_INPUT_REQUEST_COMPLETED'
@@ -895,7 +897,10 @@ const evalViewCTEsTemplate = `WITH
           )
         WHEN
           (
-            event_type = 'TOOL_COMPLETED'
+            (
+              event_type = 'TOOL_COMPLETED'
+              OR (event_type = 'TOOL_ERROR' AND NULLIF(tool_name, '') IS NOT NULL)
+            )
             AND COALESCE(tool_name, '') NOT IN (
               'transfer_to_agent',
               'adk_request_credential',
@@ -914,11 +919,14 @@ const evalViewCTEsTemplate = `WITH
               JSON_OBJECT(
                 'function_response', JSON_OBJECT(
                   'name', COALESCE(tool_name, ''),
-                  'response', IF(
-                    JSON_TYPE(JSON_QUERY(content, '$.result')) = 'object',
-                    JSON_QUERY(content, '$.result'),
-                    JSON_OBJECT('result', JSON_QUERY(content, '$.result'))
-                  )
+                  'response', CASE
+                    WHEN event_type = 'TOOL_ERROR' THEN JSON_OBJECT(
+                      'error', COALESCE(NULLIF(error_message, ''), 'Tool execution failed')
+                    )
+                    WHEN JSON_TYPE(JSON_QUERY(content, '$.result')) = 'object'
+                      THEN JSON_QUERY(content, '$.result')
+                    ELSE JSON_OBJECT('result', JSON_QUERY(content, '$.result'))
+                  END
                 )
               )
             )

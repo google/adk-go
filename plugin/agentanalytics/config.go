@@ -782,7 +782,7 @@ type Config struct {
 	// Both views reconstruct Vertex AI GenAI Evaluation AgentData trajectories
 	// (trace) and per-turn / per-session guardrail metrics from the content
 	// column and require USER_MESSAGE_RECEIVED, AGENT_STARTING, LLM_REQUEST,
-	// TOOL_STARTING, TOOL_COMPLETED, TOOL_PAUSED, AGENT_TRANSFER,
+	// TOOL_STARTING, TOOL_COMPLETED, TOOL_ERROR, TOOL_PAUSED, AGENT_TRANSFER,
 	// HITL_CREDENTIAL_REQUEST, HITL_CONFIRMATION_REQUEST, HITL_INPUT_REQUEST,
 	// HITL_CREDENTIAL_REQUEST_COMPLETED, HITL_CONFIRMATION_REQUEST_COMPLETED,
 	// HITL_INPUT_REQUEST_COMPLETED, AGENT_RESPONSE, and INVOCATION_COMPLETED
@@ -791,6 +791,11 @@ type Config struct {
 	// any active emitter of these required events (including "EVENT" in
 	// EventAllowlist without explicit AGENT_RESPONSE when FinalResponseToolNames
 	// is non-empty, or "EVENT" in EventDenylist) is a configuration error.
+	//
+	// A non-empty EventAllowlist must include TOOL_ERROR explicitly, even
+	// when it includes "EVENT". Named, non-framework tool errors appear as
+	// function responses with the stored error_message or "Tool execution failed"
+	// if the message is empty.
 	//
 	// A custom ContentFormatter must keep the content keys that the views read
 	// ($.text_summary, $.response, $.tool, $.args, and $.result, as well as
