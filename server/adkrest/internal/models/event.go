@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"google.golang.org/genai"
@@ -50,6 +51,9 @@ type Event struct {
 	LongRunningToolIDs  []string                                    `json:"longRunningToolIds,omitempty"`
 	Content             *genai.Content                              `json:"content"`
 	GroundingMetadata   *genai.GroundingMetadata                    `json:"groundingMetadata"`
+	CitationMetadata    *genai.CitationMetadata                     `json:"citationMetadata,omitempty"`
+	CacheMetadata       *model.CacheMetadata                        `json:"cacheMetadata,omitempty"`
+	CustomMetadata      map[string]any                              `json:"customMetadata,omitempty"`
 	UsageMetadata       *genai.GenerateContentResponseUsageMetadata `json:"usageMetadata"`
 	TurnComplete        bool                                        `json:"turnComplete,omitempty"`
 	Interrupted         bool                                        `json:"interrupted,omitempty"`
@@ -178,6 +182,9 @@ func FromSessionEvent(event session.Event) Event {
 		AvgLogprobs:         event.LLMResponse.AvgLogprobs,
 		Content:             event.LLMResponse.Content,
 		GroundingMetadata:   event.LLMResponse.GroundingMetadata,
+		CitationMetadata:    event.LLMResponse.CitationMetadata,
+		CacheMetadata:       event.LLMResponse.CacheMetadata,
+		CustomMetadata:      publicCustomMetadata(event.LLMResponse.CustomMetadata),
 		UsageMetadata:       event.LLMResponse.UsageMetadata,
 		TurnComplete:        event.LLMResponse.TurnComplete,
 		Interrupted:         event.LLMResponse.Interrupted,
@@ -199,6 +206,20 @@ func FromSessionEvent(event session.Event) Event {
 			Compaction:                 event.Actions.Compaction,
 		},
 	}
+}
+
+func publicCustomMetadata(metadata map[string]any) map[string]any {
+	var result map[string]any
+	for key, value := range metadata {
+		if strings.HasPrefix(key, "__adk_internal_") {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]any, len(metadata))
+		}
+		result[key] = value
+	}
+	return result
 }
 
 func (e Event) MarshalJSON() ([]byte, error) {

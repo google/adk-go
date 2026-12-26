@@ -15,6 +15,7 @@
 package llminternal
 
 import (
+	"context"
 	"io"
 	"iter"
 	"sync"
@@ -25,7 +26,7 @@ import (
 
 type liveSessionImpl struct {
 	inputCh   chan agent.LiveRequest
-	outputCh  chan eventOrError
+	outputCh  chan *session.Event
 	done      chan struct{}
 	closeOnce sync.Once
 	// finalErr buffers one terminal error for recvIter to deliver after
@@ -51,15 +52,10 @@ func (s *liveSessionImpl) takeFinalError() error {
 	return err
 }
 
-type eventOrError struct {
-	event *session.Event
-	err   error
-}
-
 func newLiveSessionImpl() *liveSessionImpl {
 	return &liveSessionImpl{
 		inputCh:  make(chan agent.LiveRequest),
-		outputCh: make(chan eventOrError),
+		outputCh: make(chan *session.Event),
 		done:     make(chan struct{}),
 	}
 }
@@ -76,20 +72,16 @@ func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
 func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		for {
-			if err := s.takeFinalError(); err != nil {
-				// Deliver the buffered terminal error; no more events follow.
-				_ = yield(nil, err)
-				return
-			}
 			select {
-			case res := <-s.outputCh:
-				if !yield(res.event, res.err) {
+			case ev := <-s.outputCh:
+				if !yield(ev, nil) {
 					return
 				}
 			case <-s.done:
-				// done closing and finalErr being set are not ordered with
-				// the iterator's first check, so drain the terminal error
-				// here too instead of dropping it.
+				// Terminal errors are buffered in finalErr before RunLive's
+				// deferred Close closes done, so draining here guarantees
+				// socket teardown and pump joins finish before the error is
+				// yielded.
 				if err := s.takeFinalError(); err != nil {
 					_ = yield(nil, err)
 				}
@@ -106,20 +98,14 @@ func (s *liveSessionImpl) Close() error {
 	return nil
 }
 
-func (s *liveSessionImpl) pushEvent(ev *session.Event) bool {
+func (s *liveSessionImpl) pushEvent(ctx context.Context, ev *session.Event) bool {
 	select {
-	case s.outputCh <- eventOrError{event: ev}:
+	case s.outputCh <- ev:
 		return true
 	case <-s.done:
 		return false
-	}
-}
-
-func (s *liveSessionImpl) pushError(err error) bool {
-	select {
-	case s.outputCh <- eventOrError{err: err}:
-		return true
-	case <-s.done:
+	case <-ctx.Done():
+		s.setFinalError(ctx.Err())
 		return false
 	}
 }

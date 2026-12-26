@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -277,8 +278,13 @@ func TestRunLiveResumedConnectionDoesNotReplayHistory(t *testing.T) {
 	t.Parallel()
 	const handle = "handle-1"
 	firstConnFrame := make(chan string, 1)
+	resumedConnSetup := make(chan []byte, 1)
 	resumedConnFrames := make(chan []string, 1)
-	client, connCount := startFakeLiveServer(t, func(connNum int, conn *websocket.Conn) {
+	client, connCount, _ := startLiveServerWithSetup(t, func(connNum int, frame []byte) {
+		if connNum == 2 {
+			resumedConnSetup <- frame
+		}
+	}, func(connNum int, conn *websocket.Conn) {
 		switch connNum {
 		case 1:
 			_, frame, err := conn.ReadMessage()
@@ -349,8 +355,129 @@ func TestRunLiveResumedConnectionDoesNotReplayHistory(t *testing.T) {
 		t.Errorf("caller got an error after a resumed drop: %v", err)
 	}
 
-	if got := ctx.(*icontext.InvocationContext).LiveSessionResumptionHandle(); got != handle {
-		t.Errorf("resumption handle = %q, want %q", got, handle)
+	select {
+	case setupFrame := <-resumedConnSetup:
+		if got := decodeSetupResumptionHandle(t, setupFrame); got != handle {
+			t.Errorf("resumed connection setup handle = %q, want %q", got, handle)
+		}
+	case <-time.After(drainTimeout):
+		t.Fatal("the second connection never sent a setup frame")
+	}
+	if got := connCount.Load(); got != 2 {
+		t.Errorf("dialled %d times, want 2", got)
+	}
+}
+
+type wrappedInvocationContext struct {
+	agent.InvocationContext
+}
+
+func (w *wrappedInvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
+	return &wrappedInvocationContext{InvocationContext: w.InvocationContext.WithContext(ctx)}
+}
+
+func decodeSetupResumptionHandle(t *testing.T, setupFrame []byte) string {
+	t.Helper()
+	var msg struct {
+		Setup struct {
+			SessionResumption struct {
+				Handle string `json:"handle"`
+			} `json:"sessionResumption"`
+		} `json:"setup"`
+	}
+	if err := json.Unmarshal(setupFrame, &msg); err != nil {
+		t.Fatalf("decoding setup frame %q: %v", setupFrame, err)
+	}
+	return msg.Setup.SessionResumption.Handle
+}
+
+func TestRunLiveResumptionWorksWithCustomInvocationContext(t *testing.T) {
+	t.Parallel()
+	const handle = "custom-ctx-handle"
+	resumedConnSetup := make(chan []byte, 1)
+	client, connCount, _ := startLiveServerWithSetup(t, func(connNum int, frame []byte) {
+		if connNum == 2 {
+			resumedConnSetup <- frame
+		}
+	}, func(connNum int, conn *websocket.Conn) {
+		switch connNum {
+		case 1:
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"sessionResumptionUpdate":{"newHandle":"`+handle+`","resumable":true}}`))
+		case 2:
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+			blockUntilClientCloses(conn)
+		}
+	})
+
+	f := newReconnectFlow(client, testLiveReconnectPolicy(4, 20))
+	baseCtx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	ctx := &wrappedInvocationContext{InvocationContext: baseCtx}
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	done := startDrainClosingOnContent(sess, seq)
+
+	select {
+	case setupFrame := <-resumedConnSetup:
+		if got := decodeSetupResumptionHandle(t, setupFrame); got != handle {
+			t.Errorf("resumed connection setup handle = %q, want %q", got, handle)
+		}
+	case <-time.After(drainTimeout):
+		t.Fatal("the second connection never sent a setup frame")
+	}
+	if _, err := awaitDrain(t, done); err != nil {
+		t.Errorf("caller got an error after resumed drop: %v", err)
+	}
+	if got := connCount.Load(); got != 2 {
+		t.Errorf("dialled %d times, want 2", got)
+	}
+}
+
+func TestRunLiveResumptionUpdateConcurrentWithAudioFlush(t *testing.T) {
+	t.Parallel()
+	const finalHandle = "rotated-handle-10"
+	resumedConnSetup := make(chan []byte, 1)
+	client, connCount, _ := startLiveServerWithSetup(t, func(connNum int, frame []byte) {
+		if connNum == 2 {
+			resumedConnSetup <- frame
+		}
+	}, func(connNum int, conn *websocket.Conn) {
+		switch connNum {
+		case 1:
+			for i := 1; i <= 10; i++ {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm","data":"AQID"}}],"role":"model"},"turnComplete":true}}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(fmt.Sprintf(`{"sessionResumptionUpdate":{"newHandle":"rotated-handle-%d","resumable":true}}`, i)))
+			}
+		case 2:
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+			blockUntilClientCloses(conn)
+		}
+	})
+
+	f := newReconnectFlow(client, testLiveReconnectPolicy(4, 20))
+	ctx, cancel := newLiveBlobInvocationContext(t, true, &scriptedAudioArtifacts{}, "")
+	defer cancel()
+
+	sess, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	done := startDrain(seq)
+
+	select {
+	case setupFrame := <-resumedConnSetup:
+		if got := decodeSetupResumptionHandle(t, setupFrame); got != finalHandle {
+			t.Errorf("resumed connection setup handle = %q, want %q", got, finalHandle)
+		}
+	case <-time.After(drainTimeout):
+		t.Fatal("the second connection never sent a setup frame")
+	}
+	_ = sess.Close()
+	if _, err := awaitDrain(t, done); err != nil {
+		t.Errorf("caller got an error: %v", err)
 	}
 	if got := connCount.Load(); got != 2 {
 		t.Errorf("dialled %d times, want 2", got)
