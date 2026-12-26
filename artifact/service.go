@@ -71,10 +71,8 @@ type SaveRequest struct {
 	// Below are optional fields.
 
 	// CustomMetadata contains caller-defined metadata persisted with the artifact.
-	// String values are preserved by every backend; non-string values depend on
-	// the backend (JSON-backed services preserve native JSON types on disk and
-	// decode JSON numbers as float64 in Go, while other backends such as the
-	// in-memory and Cloud Storage services convert values to strings).
+	// Service implementations must convert each value to its string representation
+	// when saving it and return the value as a string.
 	CustomMetadata map[string]any
 
 	// Deprecated: Save ignores Version. Every Save creates a new version and
@@ -309,12 +307,8 @@ type ArtifactVersion struct {
 	// is not necessarily a download endpoint or an authenticated HTTP URL.
 	CanonicalURI string
 
-	// CustomMetadata holds caller-defined metadata saved with the version.
-	// Implementations must return a non-nil map (empty when none was saved).
-	// Value types depend on the backend: JSON-backed services preserve native
-	// JSON types on disk and decode JSON numbers as float64 in Go, while other
-	// backends such as the in-memory and Cloud Storage services convert values
-	// to strings.
+	// Implementations must return a non-nil map containing only string values.
+	// It is empty when no custom metadata was saved.
 	CustomMetadata map[string]any
 
 	// CreateTime is when this artifact version was created.

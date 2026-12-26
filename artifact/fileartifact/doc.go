@@ -60,9 +60,11 @@
 // Abandoned staging directories from crashed saves are swept during Delete once
 // they are older than 24 hours.
 //
-// CustomMetadata must be JSON-serializable; it preserves native JSON types on
-// disk and decodes JSON numbers as float64 when read back in Go (standard
-// encoding/json behavior). Load returns [ErrCorruptArtifact] when a stored
+// CustomMetadata values are converted to strings with fmt.Sprint when saving
+// (keys and stringified values must be valid UTF-8), matching
+// [artifact.Service], and GetArtifactVersion stringifies native JSON values
+// written by adk-python without float64 truncation. Load returns
+// [ErrCorruptArtifact] when a stored
 // version has no recorded MIME type and its payload bytes are not valid UTF-8.
 // GetArtifactVersion reports "text/plain" for intact text artifacts, leaves
 // MimeType empty when metadata.json is corrupt, and falls back CreateTime to
@@ -78,8 +80,9 @@
 //
 // Compatible on disk with adk-python's FileArtifactService (v2.7.0+ and
 // v1.39.1+) via sequential handoff (stop one ADK before starting the other on
-// the same RootDir). When handing off from adk-python, note that Go does not
-// filter empty application/octet-stream rewind tombstones as absent, lists
-// user-scoped artifacts saved with session_id=None under a "user:" prefix, and
-// adk-python v1.39.1 does not read DisplayName.
+// the same RootDir). When handing off between ADKs, note that ADK Go writes
+// stringified CustomMetadata values (matching gcsartifact and
+// [artifact.Service]), does not filter empty application/octet-stream rewind
+// tombstones as absent, lists user-scoped artifacts saved with session_id=None
+// under a "user:" prefix, and adk-python v1.39.1 does not read DisplayName.
 package fileartifact

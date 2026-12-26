@@ -147,9 +147,13 @@ func (s *service) GetArtifactVersion(ctx context.Context, req *artifact.GetArtif
 	if err != nil {
 		return nil, err
 	}
-	custom := info.CustomMetadata
-	if custom == nil {
-		custom = map[string]any{}
+	// Convert every value to its string representation so metadata written by
+	// adk-python with native JSON types still satisfies artifact.Service's
+	// string-valued CustomMetadata contract (using json.Number from the store
+	// so integers above 2^53 keep exact digits).
+	custom := make(map[string]any, len(info.CustomMetadata))
+	for k, v := range info.CustomMetadata {
+		custom[k] = fmt.Sprint(v)
 	}
 	result := &artifact.ArtifactVersion{
 		Version:        info.Version,
@@ -264,19 +268,18 @@ func prepareSave(ctx context.Context, req *artifact.SaveRequest) ([]byte, store.
 		data = []byte(req.Part.Text)
 	}
 	if len(req.CustomMetadata) > 0 {
-		// TODO(foxfrikses): Switch to encoding/json/v2.Marshal once go.mod moves
-		// to Go 1.27 so invalid UTF-8 inside CustomMetadata strings and
-		// TextMarshalers is rejected instead of replaced with U+FFFD by
-		// encoding/json v1.
-		customMetadata, err := json.Marshal(req.CustomMetadata)
-		if err != nil {
-			return nil, store.Metadata{}, invalid("CustomMetadata must be JSON-serializable")
+		stringified := make(map[string]string, len(req.CustomMetadata))
+		for k, v := range req.CustomMetadata {
+			s := fmt.Sprint(v)
+			// encoding/json replaces invalid UTF-8 with U+FFFD instead of failing.
+			if !utf8.ValidString(k) || !utf8.ValidString(s) {
+				return nil, store.Metadata{}, invalid("CustomMetadata keys and values must be valid UTF-8")
+			}
+			stringified[k] = s
 		}
-		// Reject raw invalid UTF-8 from json.RawMessage or custom json.Marshaler
-		// here (before store.Store.Save) so all CustomMetadata validation fails
-		// uniformly even when ctx is already canceled.
-		if !utf8.Valid(customMetadata) {
-			return nil, store.Metadata{}, invalid("CustomMetadata must be valid UTF-8 JSON")
+		customMetadata, err := json.Marshal(stringified)
+		if err != nil {
+			return nil, store.Metadata{}, fmt.Errorf("encode custom metadata: %w", err)
 		}
 		metadata.CustomMetadata = json.RawMessage(customMetadata)
 	}

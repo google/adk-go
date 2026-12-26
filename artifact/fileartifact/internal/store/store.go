@@ -229,8 +229,8 @@ type Metadata struct {
 }
 
 // StoredVersion carries the on-disk details read for GetArtifactVersion.
-// CustomMetadata is decoded with encoding/json, so JSON numbers decode as
-// float64.
+// CustomMetadata is decoded with [json.Decoder.UseNumber], so JSON numbers
+// decode as [json.Number] without float64 precision loss.
 type StoredVersion struct {
 	Version         int64
 	CanonicalURI    string
@@ -496,8 +496,12 @@ func readMetadata(dir *os.Root) (metadata Metadata, custom map[string]any, corru
 	if !utf8.Valid(data) || len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(data, &metadata) != nil {
 		return Metadata{}, nil, true, nil
 	}
-	if len(metadata.CustomMetadata) > 0 && json.Unmarshal(metadata.CustomMetadata, &custom) != nil {
-		return Metadata{}, nil, true, nil
+	if len(metadata.CustomMetadata) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(metadata.CustomMetadata))
+		dec.UseNumber()
+		if dec.Decode(&custom) != nil {
+			return Metadata{}, nil, true, nil
+		}
 	}
 	// FileName, Version, and CanonicalURI are write-only in ADK Go; zero them so
 	// callers cannot accidentally trust values read from metadata.json.

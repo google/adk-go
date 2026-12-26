@@ -50,7 +50,7 @@ const (
 func TestServiceContract(t *testing.T) {
 	tests.TestArtifactService(t, "File", func(t *testing.T) (artifact.Service, error) {
 		return fileartifact.New(fileartifact.Config{RootDir: t.TempDir()})
-	}, tests.WithNativeJSONMetadata())
+	})
 }
 
 func newService(t *testing.T, root string) artifact.Service {
@@ -224,7 +224,7 @@ func TestSaveLayout(t *testing.T) {
 			must(t, json.Unmarshal(encoded, &got), "parsing metadata.json")
 			tc.wantMeta["version"] = 1.0
 			tc.wantMeta["canonicalUri"] = fileURI(filepath.Join(versionDir, tc.wantPayload))
-			tc.wantMeta["customMetadata"] = map[string]any{"count": 7.0}
+			tc.wantMeta["customMetadata"] = map[string]any{"count": "7"}
 			// Seconds as a float, kept to the microsecond.
 			tc.wantMeta["createTime"] = 1767323045.123456
 			if !cmp.Equal(tc.wantMeta, got) {
@@ -366,15 +366,15 @@ func TestGetArtifactVersion(t *testing.T) {
 		t.Errorf("CreateTime = %v, want %v", got.CreateTime, want)
 	}
 	want := map[string]any{
-		"count":  7.0,
-		"ok":     true,
+		"count":  "7",
+		"ok":     "true",
 		"label":  "x",
-		"none":   nil,
-		"tags":   []any{"a", 1.0},
-		"nested": map[string]any{"k": "v"},
+		"none":   "<nil>",
+		"tags":   "[a 1]",
+		"nested": "map[k:v]",
 	}
 	if !cmp.Equal(want, got.CustomMetadata) {
-		t.Errorf("CustomMetadata keys %v do not preserve native JSON values", differingKeys(want, got.CustomMetadata))
+		t.Errorf("CustomMetadata keys %v do not match stringified values", differingKeys(want, got.CustomMetadata))
 	}
 
 	// The URI names the payload file.
@@ -745,18 +745,11 @@ func TestInvalidSaveRequests(t *testing.T) {
 		{"display name is not UTF-8", func(req *artifact.SaveRequest) {
 			req.Part = &genai.Part{InlineData: &genai.Blob{Data: []byte("x"), MIMEType: "image/png", DisplayName: secret + "\xff"}}
 		}},
-		{"custom metadata channel is not JSON", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{secret: make(chan int)} }},
-		{"custom metadata cycle is not JSON", func(req *artifact.SaveRequest) {
-			cycle := map[string]any{}
-			cycle[secret] = cycle
-			req.CustomMetadata = cycle
+		{"custom metadata key is not UTF-8", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{secret + "\xff": "ok"} }},
+		{"custom metadata value is not UTF-8", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{"k": secret + "\xff"} }},
+		{"custom metadata Stringer value is not UTF-8", func(req *artifact.SaveRequest) {
+			req.CustomMetadata = map[string]any{"k": badStringer(secret + "\xff")}
 		}},
-		{"custom metadata NaN is not JSON", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{secret: math.NaN()} }},
-		{"custom metadata Inf is not JSON", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{secret: math.Inf(1)} }},
-		{"custom metadata raw JSON is not UTF-8", func(req *artifact.SaveRequest) {
-			req.CustomMetadata = map[string]any{secret: json.RawMessage(`"` + secret + "\xff\"")}
-		}},
-		{"custom metadata json.Marshaler is not UTF-8", func(req *artifact.SaveRequest) { req.CustomMetadata = map[string]any{secret: badJSONMarshaler{}} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := newRoot(t)
@@ -767,8 +760,8 @@ func TestInvalidSaveRequests(t *testing.T) {
 			versionsDir := filepath.Join(sessionDir(root), "file", "versions")
 			must(t, os.MkdirAll(versionsDir, 0o700), "MkdirAll(versionsDir)")
 			// Use an already-canceled context with a clock that fails the test
-			// to prove all request validation (including raw non-UTF-8
-			// CustomMetadata) runs before calling platform.Now or store.Save.
+			// to prove all request validation runs before calling platform.Now
+			// or store.Save.
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			ctx = platform.WithTimeProvider(ctx, func() time.Time {
@@ -791,19 +784,20 @@ func TestInvalidSaveRequests(t *testing.T) {
 	}
 }
 
-type badJSONMarshaler struct{}
+type badStringer string
 
-func (badJSONMarshaler) MarshalJSON() ([]byte, error) { return []byte("\"\xff\""), nil }
+func (b badStringer) String() string { return string(b) }
 
-func TestCustomMetadataJSONValues(t *testing.T) {
+func TestCustomMetadataValues(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		meta map[string]any
 		want map[string]any
 	}{
 		{"empty non-nil map", map[string]any{}, map[string]any{}},
-		{"json.RawMessage valid", map[string]any{"k": json.RawMessage(`{"a":1}`)}, map[string]any{"k": map[string]any{"a": 1.0}}},
-		{"plain []byte base64", map[string]any{"k": []byte{0xff, 0xfe}}, map[string]any{"k": "//4="}},
+		{"large int64", map[string]any{"big": int64(9007199254740993)}, map[string]any{"big": "9007199254740993"}},
+		{"floats match fmt.Sprint", map[string]any{"m": float64(1e6), "ts": float64(1.7e9), "sm": float64(1e-5)}, map[string]any{"m": "1e+06", "ts": "1.7e+09", "sm": "1e-05"}},
+		{"non-JSON Go values", map[string]any{"nan": math.NaN(), "inf": math.Inf(1), "bytes": []byte{0xff, 0xfe}, "struct": struct{ A int }{A: 1}}, map[string]any{"nan": "NaN", "inf": "+Inf", "bytes": "[255 254]", "struct": "{1}"}},
 		{"legitimate U+FFFD", map[string]any{"k": "\ufffd"}, map[string]any{"k": "\ufffd"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -820,7 +814,7 @@ func TestCustomMetadataJSONValues(t *testing.T) {
 			}
 		})
 	}
-	t.Run("large int64 preserved in metadata.json and decoded as float64", func(t *testing.T) {
+	t.Run("large int64 stored as string in metadata.json", func(t *testing.T) {
 		root := newRoot(t)
 		service := newService(t, root)
 		req := saveRequest("file", genai.NewPartFromText("x"))
@@ -829,14 +823,8 @@ func TestCustomMetadataJSONValues(t *testing.T) {
 		must(t, err, "Save()")
 		raw, err := os.ReadFile(filepath.Join(sessionDir(root), "file", "versions", "0", "metadata.json"))
 		must(t, err, "ReadFile(metadata.json)")
-		if !strings.Contains(string(raw), "9007199254740993") {
-			t.Errorf("metadata.json lost int64 precision")
-		}
-		resp, err := service.GetArtifactVersion(t.Context(), versionRequest("file"))
-		must(t, err, "GetArtifactVersion()")
-		got, ok := resp.ArtifactVersion.CustomMetadata["big"].(float64)
-		if !ok || got != float64(int64(9007199254740993)) {
-			t.Errorf("GetArtifactVersion() CustomMetadata[big] type = %T (matches expected float64: %v), want float64", resp.ArtifactVersion.CustomMetadata["big"], got == float64(int64(9007199254740993)))
+		if !strings.Contains(string(raw), `"big":"9007199254740993"`) {
+			t.Errorf("metadata.json did not persist stringified int64")
 		}
 	})
 }
@@ -1194,7 +1182,7 @@ func TestMetadataWithoutCreateTime(t *testing.T) {
 			if got.MimeType != "image/png" {
 				t.Errorf("MimeType = %q, want image/png", got.MimeType)
 			}
-			wantMeta := map[string]any{"count": 7.0, "ok": true}
+			wantMeta := map[string]any{"count": "7", "ok": "true"}
 			if !cmp.Equal(wantMeta, got.CustomMetadata) {
 				t.Errorf("CustomMetadata mismatch on keys %v", differingKeys(wantMeta, got.CustomMetadata))
 			}
@@ -1282,9 +1270,9 @@ func TestReadsPythonDirectory(t *testing.T) {
 		writeFile(t, filepath.Join(dir, payload), []byte(data))
 		writeFile(t, filepath.Join(dir, "metadata.json"), []byte(metadata))
 	}
-	// A text artifact has no mimeType, and custom metadata keeps JSON types.
+	// A text artifact has no mimeType, and Python writes native JSON custom metadata.
 	write(filepath.Join(sessionDir(root), "docs", "notes.txt", "versions", "0"), "notes.txt", "from python",
-		`{"version":0,"canonicalUri":"file:///elsewhere/notes.txt","customMetadata":{"count":7,"ok":true,"tags":["a","b"],"label":"x","quoted":"\"q\"","none":null},"createTime":1767323045.1234567,"fileName":"docs/notes.txt"}`)
+		`{"version":0,"canonicalUri":"file:///elsewhere/notes.txt","customMetadata":{"count":7,"big":9007199254740993,"ok":true,"tags":["a","b"],"label":"x","quoted":"\"q\"","none":null,"nested":{"big":9007199254740993}},"createTime":1767323045.1234567,"fileName":"docs/notes.txt"}`)
 	// Saved with session_id=None, so the name on record has no "user:".
 	write(filepath.Join(userDir(root), "avatar.png", "versions", "3"), "avatar.png", "\xff\xd8",
 		`{"version":3,"canonicalUri":"file:///elsewhere/avatar.png","customMetadata":{},"createTime":100,"mimeType":"image/png","fileName":"avatar.png","displayName":"Me"}`)
@@ -1345,10 +1333,19 @@ func TestReadsPythonDirectory(t *testing.T) {
 	resp, err := service.GetArtifactVersion(t.Context(), versionRequest("docs/notes.txt"))
 	must(t, err, "GetArtifactVersion()")
 	got := resp.ArtifactVersion
-	// Native JSON types are preserved directly.
-	wantMetadata := map[string]any{"count": 7.0, "ok": true, "tags": []any{"a", "b"}, "label": "x", "quoted": `"q"`, "none": nil}
+	// Native JSON values written by adk-python are converted to strings without float64 precision loss.
+	wantMetadata := map[string]any{
+		"count":  "7",
+		"big":    "9007199254740993",
+		"ok":     "true",
+		"tags":   "[a b]",
+		"label":  "x",
+		"quoted": `"q"`,
+		"none":   "<nil>",
+		"nested": "map[big:9007199254740993]",
+	}
 	if !cmp.Equal(wantMetadata, got.CustomMetadata) {
-		t.Errorf("CustomMetadata keys %v do not preserve native JSON values", differingKeys(wantMetadata, got.CustomMetadata))
+		t.Errorf("CustomMetadata keys %v do not match stringified values", differingKeys(wantMetadata, got.CustomMetadata))
 	}
 	if want := time.Date(2026, time.January, 2, 3, 4, 5, 123457000, time.UTC); !got.CreateTime.Equal(want) {
 		t.Errorf("CreateTime = %v, want %v", got.CreateTime, want)
