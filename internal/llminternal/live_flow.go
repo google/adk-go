@@ -21,14 +21,17 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -148,7 +151,20 @@ func (f *Flow) RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq
 	sess := newLiveSessionImpl()
 
 	go func() {
+		// A panic that reaches this goroutine would end the process, so the
+		// live run ends with an error instead. The panic value can carry
+		// anything the agent held, and the run error can reach REST clients:
+		// the error is a generic one, and the value and the stack go to
+		// telemetry.RecordPanic, which records them on the span only when
+		// content capture allows it. The record and the error both come
+		// before Close: once done is closed, recvIter takes the final error
+		// and returns, and the caller can then end the span.
 		defer func() {
+			if r := recover(); r != nil {
+				name := agentName(ctx)
+				telemetry.RecordPanic(trace.SpanFromContext(ctx), fmt.Errorf("agent %q panicked: %v\nstack: %s", name, r, debug.Stack()))
+				sess.setFinalError(fmt.Errorf("agent %q panicked", name))
+			}
 			_ = sess.Close()
 		}()
 		var audioCache *AudioCacheManager

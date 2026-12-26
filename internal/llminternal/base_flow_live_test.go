@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"math"
@@ -36,6 +37,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/websocket"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -43,6 +46,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -2629,6 +2633,154 @@ func TestRunLiveRecvErrorWaitsForTeardown(t *testing.T) {
 		}
 		assertNoRunLiveLeak(t, baseline)
 	})
+}
+
+// TestRunLivePanicDetailOnSpanOnly checks that a panic before the model is
+// dialed ends the live run with an error that does not carry the panic value,
+// which reaches a span only when content capture on spans is enabled.
+func TestRunLivePanicDetailOnSpanOnly(t *testing.T) {
+	const secret, stackMarker = "secret-user-data-123", "\nstack: goroutine "
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{
+		{capture: "", wantDetail: false},
+		{capture: "SPAN_ONLY", wantDetail: true},
+	} {
+		t.Run(fmt.Sprintf("capture=%q", tc.capture), func(t *testing.T) {
+			// Registered before Setenv so, with last-in-first-out cleanups, the
+			// environment is restored before the capture mode is re-read.
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+			exp := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+
+			f := &Flow{
+				Model: &fakeLiveModel{},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+					func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+						panic(secret)
+					},
+				},
+			}
+			ctx, cancel := newLiveInvocationContext(t)
+			defer cancel()
+			spanCtx, span := telemetry.StartTrace(ctx, "live run")
+
+			_, seq, err := f.RunLive(ctx.WithContext(spanCtx))
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			_, err = drainLive(t, seq)
+			span.End()
+			if want := `agent "test-live-agent" panicked`; err == nil || err.Error() != want {
+				t.Errorf("RunLive yielded error %.300v, want %q", err, want)
+			}
+
+			var valueOn, stackOn []string
+			for _, s := range exp.GetSpans() {
+				if strings.Contains(s.Status.Description, secret) || strings.Contains(s.Status.Description, stackMarker) {
+					t.Errorf("span %q status description = %.200q, want it without the panic detail", s.Name, s.Status.Description)
+				}
+				for _, ev := range s.Events {
+					for _, a := range ev.Attributes {
+						if strings.Contains(a.Value.Emit(), secret) {
+							valueOn = append(valueOn, s.Name+": "+ev.Name)
+							if want := `agent "test-live-agent" panicked: ` + secret; !strings.HasPrefix(a.Value.Emit(), want) {
+								t.Errorf("%s %s = %.100q, want it to start with %q", s.Name, a.Key, a.Value.Emit(), want)
+							}
+						}
+						if strings.Contains(a.Value.Emit(), stackMarker) {
+							stackOn = append(stackOn, s.Name+": "+ev.Name)
+						}
+					}
+				}
+			}
+			var want []string
+			if tc.wantDetail {
+				want = []string{"live run: exception"}
+			}
+			if !slices.Equal(valueOn, want) || !slices.Equal(stackOn, want) {
+				t.Errorf("panic value on %q, stack on %q, want both on %q", valueOn, stackOn, want)
+			}
+		})
+	}
+}
+
+type panickingLongRunningTool struct{ mockFunctionTool }
+
+func (*panickingLongRunningTool) IsLongRunning() bool { panic("boom") }
+
+// TestRunLivePanicMidSessionClosesConnection checks that a panic while the
+// session is serving a tool call ends the live run with an error, and leaves
+// neither the connection to the model nor a RunLive goroutine behind.
+func TestRunLivePanicMidSessionClosesConnection(t *testing.T) {
+	baseline, _ := runLiveStacks()
+
+	const toolCall = `{"toolCall":{"functionCalls":[{"id":"t1","name":"long_job","args":{}}]}}`
+	connClosed := make(chan struct{})
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		defer close(connClosed)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+			t.Errorf("writing toolCall failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		Tools:             []tool.Tool{&panickingLongRunningTool{mockFunctionTool{name: "long_job"}}},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	_, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	_, err = drainLive(t, seq)
+	if want := `agent "test-live-agent" panicked`; err == nil || err.Error() != want {
+		t.Errorf("RunLive yielded error %.300v, want %q", err, want)
+	}
+	select {
+	case <-connClosed:
+	case <-time.After(10 * time.Second):
+		t.Error("the connection to the model was not closed")
+	}
+	assertNoRunLiveLeak(t, baseline)
+}
+
+// TestRunLiveTaskCompletedYieldsNoError checks that a live run ended by a
+// task_completed call yields no error. SequentialAgent goes on to its next
+// sub-agent only then.
+func TestRunLiveTaskCompletedYieldsNoError(t *testing.T) {
+	const toolCall = `{"toolCall":{"functionCalls":[{"id":"t1","name":"task_completed","args":{}}]}}`
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+			t.Errorf("writing toolCall failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		Tools:             []tool.Tool{okTool("task_completed")},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	_, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	if _, err := drainLive(t, seq); err != nil {
+		t.Errorf("RunLive yielded error %v, want none", err)
+	}
 }
 
 func TestLiveConnLoopSendToServerSkipsCacheWhenCanceled(t *testing.T) {
