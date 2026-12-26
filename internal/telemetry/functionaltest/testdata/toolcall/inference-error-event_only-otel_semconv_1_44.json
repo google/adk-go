@@ -31,6 +31,13 @@
               "gen_ai.request.model": "mock",
               "gen_ai.response.finish_reasons": [
                 "error"
+              ],
+              "gen_ai.tool.definitions": [
+                {
+                  "description": "A sample tool.",
+                  "name": "some_tool",
+                  "type": "function"
+                }
               ]
             },
             "status": "ERROR",
@@ -63,6 +70,25 @@
                     {
                       "content": "you are helpful\n\nYou are an agent. Your internal name is \"some_root_agent\". The description about you is \"A sample root agent.\".",
                       "type": "text"
+                    }
+                  ],
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "A sample tool.",
+                      "name": "some_tool",
+                      "parameters": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "arg1": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "arg1"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "function"
                     }
                   ]
                 }

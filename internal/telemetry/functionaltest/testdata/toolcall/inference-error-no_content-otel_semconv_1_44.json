@@ -31,6 +31,13 @@
               "gen_ai.request.model": "mock",
               "gen_ai.response.finish_reasons": [
                 "error"
+              ],
+              "gen_ai.tool.definitions": [
+                {
+                  "description": "A sample tool.",
+                  "name": "some_tool",
+                  "type": "function"
+                }
               ]
             },
             "status": "ERROR",
@@ -47,6 +54,13 @@
                   "gen_ai.request.model": "mock",
                   "gen_ai.response.finish_reasons": [
                     "error"
+                  ],
+                  "gen_ai.tool.definitions": [
+                    {
+                      "description": "A sample tool.",
+                      "name": "some_tool",
+                      "type": "function"
+                    }
                   ]
                 }
               }

@@ -71,7 +71,17 @@ func (p *enabledRecorder) ForceFlush(context.Context) error { return nil }
 func driveTelemetry(t *testing.T, m countingMarshaler) {
 	payload := map[string]any{"v": m}
 	call := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "f", Args: payload}}}}
-	req := &model.LLMRequest{Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call}}
+	req := &model.LLMRequest{
+		Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser), call},
+		Config: &genai.GenerateContentConfig{
+			Tools: []*genai.Tool{{
+				FunctionDeclarations: []*genai.FunctionDeclaration{{
+					Name:                 "f",
+					ParametersJsonSchema: payload,
+				}},
+			}},
+		},
+	}
 	resp := &model.LLMResponse{Content: call, FinishReason: genai.FinishReasonStop}
 	params := GenerateContentParams{ModelName: "m", Request: req}
 	gen := func(context.Context) iter.Seq2[*model.LLMResponse, error] {
@@ -218,6 +228,13 @@ func TestContentAttrsEqual(t *testing.T) {
 		{"tool response name differs", parts(toolResponsePart{Name: "f"}), parts(toolResponsePart{Name: "g"}), false},
 		{"tool response differs", parts(toolResponsePart{Response: rawJSON(`1`)}), parts(toolResponsePart{Response: rawJSON(`2`)}), false},
 		{"tool response nil and empty", parts(toolResponsePart{}), parts(toolResponsePart{Response: rawJSON{}}), false},
+		{"tool definitions equal", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Description: "d", Parameters: rawJSON(`{}`)}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Description: "d", Parameters: rawJSON(`{}`)}}}}, true},
+		{"tool definitions type differs", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f"}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "datastore", Name: "f"}}}}, false},
+		{"tool definitions name differs", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f"}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "g"}}}}, false},
+		{"tool definitions description differs", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Description: "a"}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Description: "b"}}}}, false},
+		{"tool definitions parameters differ", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Parameters: rawJSON(`{"a":1}`)}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Parameters: rawJSON(`{"a":2}`)}}}}, false},
+		{"tool definitions parameters nil and empty", []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f"}}}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{{Type: "function", Name: "f", Parameters: rawJSON{}}}}}, false},
+		{"tool definitions nil and empty list", []contentAttr{{genAIToolDefinitions, toolDefinitionList(nil)}}, []contentAttr{{genAIToolDefinitions, toolDefinitionList{}}}, false},
 		{"other type equal", parts(&textPart{"t", "c"}), parts(&textPart{"t", "c"}), true},
 		{"other type differs", parts(&textPart{"t", "c"}), parts(&textPart{"t", "d"}), false},
 	} {
