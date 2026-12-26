@@ -458,6 +458,13 @@ func validateEvalViewConfig(c Config, deniedColumns map[string]struct{}, fromIni
 	return nil
 }
 
+// evalViewCTEsTemplate defines the shared BigQuery CTE chain for
+// v_eval_session and v_eval_turn. Deliberately differs from adk-python's
+// eval_view_ctes_v1.sql by scoping session_agent_prompts on
+// (session_id, user_id, app_name, agent_id) and joining with IS NOT
+// DISTINCT FROM instead of two-column (session_id, agent_id) with
+// USING (...) so that shared tables isolate system prompt fallbacks across
+// users, applications, and NULL-scoped rows.
 const evalViewCTEsTemplate = `WITH
   raw_events AS (
     SELECT
@@ -1082,6 +1089,7 @@ const evalViewCTEsTemplate = `WITH
       invocation_id,
       agent AS agent_id,
       timestamp,
+      event_id,
       IF(
         event_type = 'AGENT_STARTING',
         COALESCE(
@@ -1114,7 +1122,14 @@ const evalViewCTEsTemplate = `WITH
         AND JSON_TYPE(JSON_QUERY(attributes, '$.tools')) = 'array',
         JSON_QUERY(attributes, '$.tools'),
         NULL
-      ) AS tool_declarations
+      ) AS tool_declarations,
+      IF(
+        event_type = 'LLM_REQUEST'
+        AND JSON_TYPE(JSON_QUERY(content, '$.system_prompt')) = 'string'
+        AND TRIM(JSON_VALUE(content, '$.system_prompt')) != '',
+        JSON_VALUE(content, '$.system_prompt'),
+        NULL
+      ) AS system_prompt
     FROM
       deduped_events
     WHERE
@@ -1125,17 +1140,22 @@ const evalViewCTEsTemplate = `WITH
       {scope_columns},
       agent_id,
       ARRAY_AGG(
-        instruction IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        instruction IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS instruction,
       ARRAY_AGG(
-        description IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        description IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS description,
       ARRAY_AGG(
-        sub_agents IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        sub_agents IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS sub_agents,
       ARRAY_AGG(
-        tool_declarations IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
-      )[SAFE_OFFSET(0)] AS tool_declarations
+        tool_declarations IGNORE NULLS
+        ORDER BY timestamp DESC, event_id DESC
+        LIMIT 1
+      )[SAFE_OFFSET(0)] AS tool_declarations,
+      ARRAY_AGG(
+        system_prompt IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1
+      )[SAFE_OFFSET(0)] AS scoped_system_prompt
     FROM
       agent_rows
     GROUP BY
@@ -1173,13 +1193,38 @@ const evalViewCTEsTemplate = `WITH
       {scope_columns},
       agent_id
   ),
+  session_agent_prompts AS (
+    SELECT
+      session_id,
+      user_id,
+      app_name,
+      agent_id,
+      ARRAY_AGG(
+        system_prompt ORDER BY timestamp, event_id LIMIT 1
+      )[SAFE_OFFSET(0)] AS logged_system_prompt
+    FROM
+      agent_rows
+    WHERE
+      system_prompt IS NOT NULL
+    GROUP BY
+      session_id,
+      user_id,
+      app_name,
+      agent_id
+  ),
   agent_configs AS (
     SELECT
       {qualified_scope_columns},
       l.agent_id,
       JSON_OBJECT(
         'agent_id', l.agent_id,
-        'instruction', COALESCE(l.instruction, ''),
+        'instruction',
+        COALESCE(
+          NULLIF(l.instruction, ''),
+          l.scoped_system_prompt,
+          p.logged_system_prompt,
+          ''
+        ),
         'description', COALESCE(l.description, ''),
         'sub_agents', COALESCE(l.sub_agents, JSON_ARRAY()),
         'tools', IF(
@@ -1194,6 +1239,12 @@ const evalViewCTEsTemplate = `WITH
       ) AS agent_config
     FROM
       agent_latest AS l
+    LEFT JOIN
+      session_agent_prompts AS p
+      ON l.session_id = p.session_id
+      AND l.user_id IS NOT DISTINCT FROM p.user_id
+      AND l.app_name IS NOT DISTINCT FROM p.app_name
+      AND l.agent_id = p.agent_id
     LEFT JOIN
       agent_tool_declarations AS d
       ON {agent_configs_join_condition}
