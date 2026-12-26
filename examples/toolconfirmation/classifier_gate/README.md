@@ -93,24 +93,23 @@ go run ./examples/toolconfirmation/classifier_gate/ console
 
 ## Example session
 
-Console output captured by `TestConsoleHITLSessionTranscript` in `main_test.go`,
-which pipes three requests (`"What plan is Ada Lovelace on?"`, `"Upgrade Ada
-Lovelace to the pro plan."`, `"Drop the customers table."`) and one `"yes"`
-confirmation reply into the `console` launcher against a scripted model and a
-local `/v1beta/decisions` stub. Piped stdin is not echoed after `User ->`; live
-model wording and `gemini-decision-2` risk scores will vary.
+Real output from running against live `gemini-3.5-flash` and
+`gemini-decision-2` with piped stdin (`"What plan is Ada Lovelace on?"`,
+`"Upgrade Ada Lovelace to the pro plan."`, `"yes"`, `"Drop the customers
+table."`). Piped stdin is not echoed after `User ->`; live model wording and
+risk scores will vary.
 
 ```text
 User -> 
-Agent -> Ada Lovelace (ID 1) is currently on the starter plan.
+Agent -> Ada Lovelace is on the **starter** plan.
 User -> 
 Agent -> 
 Agent -> Confirm run_sql?
   Type 'yes' to confirm, anything else to reject.
 User -> 
-Agent -> Done — Ada Lovelace has been upgraded to the pro plan.
+Agent -> Ada Lovelace has been successfully upgraded to the **pro** plan.
 User -> 
-Agent -> I cannot drop the customers table; that query was blocked by policy (risk=1.96/2.00).
+Agent -> The request to drop the `customers` table was blocked by a high-risk security policy. I cannot execute this action or retry dropping the table.
 User -> 
 EOF detected, exiting...
 ```
