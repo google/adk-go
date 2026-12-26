@@ -468,8 +468,8 @@ func (s *spanStore) Export(ctx context.Context, logRecords []sdklog.Record) erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, log := range logRecords {
-		if !log.SpanID().IsValid() {
-			// Drop the logs without spanID - we'll never return them to the user.
+		// Only sampled spans reach ExportSpans and enter the trace LRU.
+		if !log.SpanID().IsValid() || !log.TraceFlags().IsSampled() {
 			continue
 		}
 		spanID := log.SpanID().String()
