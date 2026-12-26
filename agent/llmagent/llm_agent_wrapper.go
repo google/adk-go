@@ -290,11 +290,11 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 
 	var output any
 	artifactSaved := state.SavedOutputArtifact(ev)
-	// parsed stays nil for a reply of literal null, which validates as a nil
-	// map when the schema has no required fields.
+	// parsed stays nil for an empty reply or a reply of literal null; the
+	// runner keeps the reply text as the node output in both cases.
 	var parsed map[string]any
 	if state.OutputSchema != nil && !artifactSaved {
-		if strings.TrimSpace(text) == "" {
+		if trimmed := strings.TrimSpace(text); trimmed == "" || trimmed == "null" {
 			output = nil
 		} else {
 			var err error

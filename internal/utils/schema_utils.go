@@ -159,6 +159,19 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 		return nil, fmt.Errorf("failed to parse output JSON: %w", err)
 	}
 
+	// JSON null unmarshals into a nil map without error. Decide its
+	// acceptance by the schema's nullability, not by its required keys.
+	if outputMap == nil {
+		ok, err := matchType(nil, schema, false)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("output type mismatch: expected schema type %s, got %T", schema.Type, nil)
+		}
+		return nil, nil
+	}
+
 	if err := ValidateMapOnSchema(outputMap, schema, false); err != nil { // isInput = false
 		return nil, err
 	}
