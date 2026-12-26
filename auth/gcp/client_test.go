@@ -1911,3 +1911,54 @@ func TestMarkersAreBudgetedAgainstTheCap(t *testing.T) {
 		t.Errorf("Body = %d bytes, want it capped to %d", got, want)
 	}
 }
+
+// TestContinueURISurvivesTheUserIDMarker pins the HTTP error path from #1539:
+// a UserID contained in an escaped ContinueURI must not leave the rest of the
+// URI visible around the marker, while a body naming only the UserID still
+// comes back scrubbed.
+func TestContinueURISurvivesTheUserIDMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		user string
+		uri  string
+		body string
+		want string
+	}{{
+		name: "escaped URI containing UserID in host",
+		user: "app",
+		uri:  "https://my-app.test/oauth/callback",
+		body: `error at https:\/\/my-app.test\/oauth\/callback`,
+		want: "error at " + redactedMarker,
+	}, {
+		name: "escaped URI containing UserID in path",
+		user: "alice",
+		uri:  "https://cb.test/u/alice/done",
+		body: `error at https:\/\/cb.test\/u\/alice\/done`,
+		want: "error at " + redactedMarker,
+	}, {
+		name: "body naming only UserID is still scrubbed and shown",
+		user: "alice",
+		uri:  "https://cb.test/u/alice/done",
+		body: "permission denied for alice",
+		want: "permission denied for " + redactedMarker,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+
+			_, err := newTestClient(t, srv).RetrieveCredential(t.Context(), Request{
+				Resource: authProviderResource, UserID: tc.user, ContinueURI: tc.uri,
+			})
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) {
+				t.Fatalf("RetrieveCredential() error = %v, want *APIError", err)
+			}
+			if apiErr.Body != tc.want {
+				t.Errorf("APIError.Body = %q, want %q", apiErr.Body, tc.want)
+			}
+		})
+	}
+}
