@@ -67,6 +67,10 @@ type State struct {
 	InstructionProvider       InstructionProvider
 	GlobalInstruction         string
 	GlobalInstructionProvider InstructionProvider
+	// StaticInstruction is placed in the system instruction without state
+	// injection. When it has parts, Instruction and InstructionProvider are
+	// sent as a labeled user content instead. Nil or no parts means unset.
+	StaticInstruction *genai.Content
 
 	DisallowTransferToParent bool
 	DisallowTransferToPeers  bool

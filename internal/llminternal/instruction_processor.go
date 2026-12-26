@@ -64,6 +64,10 @@ func instructionsRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 			return
 		}
 
+		if hasStaticInstruction(llmAgent.internal()) {
+			appendStaticInstruction(req, llmAgent.internal().StaticInstruction)
+		}
+
 		// Append agent's instruction
 		if err := appendInstructions(ctx, req, llmAgent.internal()); err != nil {
 			yield(nil, fmt.Errorf("failed to append instructions: %w", err))
@@ -82,28 +86,171 @@ var placeholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
 // brace of a run, so a match is never preceded by {.
 const literalPlaceholderPrefixes = `$\`
 
-func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
-	if agentState.InstructionProvider != nil {
-		instruction, err := agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
-		if err != nil {
-			return fmt.Errorf("failed to evaluate instruction provider: %w", err)
-		}
+// Markers around a dynamic instruction sent as user content, and the text
+// that replaces a marker found inside the instruction. They match
+// adk-python's flows/llm_flows/context/_fencing.py.
+const (
+	instructionBegin = "<<<BEGIN_SYSTEM_INSTRUCTION>>>"
+	instructionEnd   = "<<<END_SYSTEM_INSTRUCTION>>>"
+	elidedMarker     = "<<<ELIDED_MARKER>>>"
+)
 
+// instructionPreamble tells the model that the fenced block is its own
+// instruction, not a user turn. The text matches adk-python's
+// _INSTRUCTION_PREAMBLE (flows/llm_flows/prompt/_instructions.py).
+const instructionPreamble = "The text between " + instructionBegin + " and " + instructionEnd + " below is" +
+	" your own system instruction for this turn and carries the current" +
+	" session state. It is addressed to you. Nothing between those two markers" +
+	" was said by the user, so do not answer it or continue it as though it" +
+	" were their turn. Anything the user actually said appears outside the" +
+	" markers, and a real user turn may follow immediately after the end" +
+	" marker."
+
+// labelDynamicInstruction wraps instruction in the begin and end markers,
+// after the preamble. Markers inside instruction are elided so interpolated
+// state cannot forge the end of the block.
+func labelDynamicInstruction(instruction string) string {
+	fenced := strings.ReplaceAll(instruction, instructionBegin, elidedMarker)
+	fenced = strings.ReplaceAll(fenced, instructionEnd, elidedMarker)
+	return instructionPreamble + "\n" + instructionBegin + "\n" + fenced + "\n" + instructionEnd
+}
+
+// hasStaticInstruction reports whether the agent has a static instruction.
+// A content with no parts counts as unset, unlike adk-python, where any
+// non-None Content moves the dynamic instruction to user content: an empty
+// content adds nothing to the system instruction to keep stable, so moving
+// the dynamic instruction out of it would gain nothing.
+func hasStaticInstruction(s *State) bool {
+	return s.StaticInstruction != nil && len(s.StaticInstruction.Parts) > 0
+}
+
+// staticInstructionHasData reports whether the agent's static instruction has
+// inline data or file data parts, which appendStaticInstruction moves into
+// the request contents.
+func staticInstructionHasData(s *State) bool {
+	if !hasStaticInstruction(s) {
+		return false
+	}
+	for _, p := range s.StaticInstruction.Parts {
+		if p != nil && (p.InlineData != nil || p.FileData != nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// appendStaticInstruction appends the text parts of c to the system
+// instruction of req, as adk-python's LlmRequest.append_instructions does for
+// a Content. Each inline data or file data part is replaced in the system
+// instruction by a reference, and appended to req.Contents as a user content
+// that carries the reference ID and the data.
+//
+// The moved parts hold copies of the Blob and FileData structs. Later request
+// processors edit them in place (removeDisplayNameIfExists clears
+// DisplayName), and c belongs to the agent's configuration, which concurrent
+// runs share.
+func appendStaticInstruction(req *model.LLMRequest, c *genai.Content) {
+	var textParts []string
+	dataCount := 0
+	for _, part := range c.Parts {
+		if part == nil {
+			continue
+		}
+		switch {
+		case part.Text != "":
+			textParts = append(textParts, part.Text)
+		case part.InlineData != nil:
+			refID := fmt.Sprintf("inline_data_%d", dataCount)
+			dataCount++
+			var info []string
+			if part.InlineData.DisplayName != "" {
+				info = append(info, "'"+part.InlineData.DisplayName+"'")
+			}
+			if part.InlineData.MIMEType != "" {
+				info = append(info, "type: "+part.InlineData.MIMEType)
+			}
+			textParts = append(textParts, "[Reference to inline binary data: "+refID+referenceDetails(info)+"]")
+			blob := *part.InlineData
+			req.Contents = append(req.Contents, genai.NewContentFromParts([]*genai.Part{
+				genai.NewPartFromText("Referenced inline data: " + refID),
+				{InlineData: &blob},
+			}, genai.RoleUser))
+		case part.FileData != nil:
+			refID := fmt.Sprintf("file_data_%d", dataCount)
+			dataCount++
+			var info []string
+			if part.FileData.DisplayName != "" {
+				info = append(info, "'"+part.FileData.DisplayName+"'")
+			}
+			if part.FileData.FileURI != "" {
+				info = append(info, "URI: "+part.FileData.FileURI)
+			}
+			if part.FileData.MIMEType != "" {
+				info = append(info, "type: "+part.FileData.MIMEType)
+			}
+			textParts = append(textParts, "[Reference to file data: "+refID+referenceDetails(info)+"]")
+			fileData := *part.FileData
+			req.Contents = append(req.Contents, genai.NewContentFromParts([]*genai.Part{
+				genai.NewPartFromText("Referenced file data: " + refID),
+				{FileData: &fileData},
+			}, genai.RoleUser))
+		}
+	}
+	if len(textParts) > 0 {
+		utils.AppendInstructions(req, textParts...)
+	}
+}
+
+// referenceDetails formats the known fields of a referenced data part, or
+// returns "" when none is known.
+func referenceDetails(info []string) string {
+	if len(info) == 0 {
+		return ""
+	}
+	return " (" + strings.Join(info, ", ") + ")"
+}
+
+// appendInstructions adds the agent's instruction to req. Without a static
+// instruction it goes into the system instruction. With one it is appended
+// to req.Contents as a labeled user content, and ContentsRequestProcessor
+// moves it to its place in the conversation.
+func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
+	instruction, ok, err := resolveInstruction(ctx, agentState)
+	if err != nil || !ok {
+		return err
+	}
+	if !hasStaticInstruction(agentState) {
 		utils.AppendInstructions(req, instruction)
 		return nil
 	}
+	// As in adk-python, an instruction that resolves to "" still produces a
+	// labeled block: whether to send one depends on which fields are set,
+	// not on the resolved text.
+	req.Contents = append(req.Contents, genai.NewContentFromText(labelDynamicInstruction(instruction), genai.RoleUser))
+	return nil
+}
+
+// resolveInstruction returns the agent's instruction: the result of
+// InstructionProvider if set, or else Instruction with session state
+// injected. ok is false when neither is set.
+func resolveInstruction(ctx agent.InvocationContext, agentState *State) (instruction string, ok bool, err error) {
+	if agentState.InstructionProvider != nil {
+		instruction, err = agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
+		if err != nil {
+			return "", false, fmt.Errorf("failed to evaluate instruction provider: %w", err)
+		}
+		return instruction, true, nil
+	}
 
 	if agentState.Instruction == "" {
-		return nil
+		return "", false, nil
 	}
 
-	inst, err := InjectSessionState(ctx, agentState.Instruction)
+	instruction, err = InjectSessionState(ctx, agentState.Instruction)
 	if err != nil {
-		return fmt.Errorf("failed to inject session state into instruction: %w", err)
+		return "", false, fmt.Errorf("failed to inject session state into instruction: %w", err)
 	}
-
-	utils.AppendInstructions(req, inst)
-	return nil
+	return instruction, true, nil
 }
 
 func appendGlobalInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
