@@ -61,6 +61,7 @@ package gemini
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -316,6 +317,11 @@ func (m *geminiModel) Name() string {
 
 // GenerateContent calls the underlying model.
 func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	if req == nil {
+		return func(yield func(*model.LLMResponse, error) bool) {
+			yield(nil, errors.New("gemini: request must not be nil"))
+		}
+	}
 	m.maybeAppendUserContent(req)
 	if req.Config == nil {
 		req.Config = &genai.GenerateContentConfig{}
