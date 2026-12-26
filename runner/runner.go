@@ -837,8 +837,8 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 		// after it in a sequence still run, and an LLM agent among them sees
 		// the user's answer as context, unless the node's call is on a branch
 		// it cannot see, as when the workflow fans out inside a parallel agent
-		// (#2204). The workflow resumes the interrupted node only for an
-		// adk_request_input response; any other response restarts the graph.
+		// (#2204). The workflow recognizes replies to input requests and
+		// long-running tool IDs from the resumed invocation.
 		// The first response in the message decides the route.
 		agentToRun, branch := r.rootAgent, ""
 		routedToCaller := false

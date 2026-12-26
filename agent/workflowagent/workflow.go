@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"slices"
 
 	"google.golang.org/genai"
 
@@ -85,7 +86,7 @@ func New(cfg Config) (agent.Agent, error) {
 // workflowAgent is the wrapper that dispatches between
 // Workflow.Run (fresh turn) and Workflow.Resume (resume turn).
 // The dispatch decision is made by inspecting ctx.UserContent for
-// a FunctionResponse targeting a previously-emitted RequestInput.
+// a FunctionResponse targeting a workflow interrupt.
 // The workflow's RunState is reconstructed from session event
 // history on a resume turn, rather than held on this struct, so a
 // single *workflowAgent safely services many concurrent sessions.
@@ -95,7 +96,7 @@ type workflowAgent struct {
 
 // run is the agent.Config.Run callback. It dispatches between
 // Workflow.Resume (when the inbound user content carries a
-// FunctionResponse to a previously-emitted RequestInput) and
+// FunctionResponse to a workflow interrupt) and
 // Workflow.Run (every other turn).
 func (a *workflowAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
@@ -122,7 +123,7 @@ func (a *workflowAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Even
 }
 
 // detectResume inspects the inbound user message for FunctionResponses
-// targeting a previously-emitted RequestInput. Returns the
+// targeting a workflow interrupt. Returns the
 // responses map keyed by InterruptID (suitable for
 // Workflow.Resume), the RunState reconstructed from session history,
 // and true if this turn is a resume; (nil, nil, false) for a fresh
@@ -135,7 +136,7 @@ func (a *workflowAgent) detectResume(ctx agent.InvocationContext) (map[string]an
 
 	responses := map[string]any{}
 	for _, fr := range frs {
-		if fr.Name != workflow.WorkflowInputFunctionCallName {
+		if fr.Name != workflow.WorkflowInputFunctionCallName && !a.raisedInterrupt(ctx, fr.ID) {
 			continue
 		}
 		responses[fr.ID] = decodeWorkflowInputResponse(fr)
@@ -168,6 +169,30 @@ func (a *workflowAgent) detectResume(ctx agent.InvocationContext) (map[string]an
 	}
 
 	return responses, state, true, nil
+}
+
+// raisedInterrupt matches tool replies by ID within the resumed invocation.
+// The runner may already have stored this reply. Include answered IDs so a
+// duplicate reaches Resume's no-op check instead of starting the graph again.
+func (a *workflowAgent) raisedInterrupt(ctx agent.InvocationContext, id string) bool {
+	if id == "" || ctx.Session() == nil {
+		return false
+	}
+	// Sibling workflows can share an invocation. Only accept IDs from
+	// events stamped for this graph by workflow.scheduler.stampEvent.
+	// Histories without that stamp retain the existing RequestInput path.
+	key := "adk.workflow.base_path." + a.workflow.Name()
+	events := ctx.Session().Events()
+	for i := events.Len() - 1; i >= 0; i-- {
+		ev := events.At(i)
+		if ev == nil || ev.Partial || ev.InvocationID != ctx.InvocationID() {
+			continue
+		}
+		if _, own := ev.CustomMetadata[key]; own && slices.Contains(ev.LongRunningToolIDs, id) {
+			return true
+		}
+	}
+	return false
 }
 
 // decodeWorkflowInputResponse extracts the user-supplied payload
