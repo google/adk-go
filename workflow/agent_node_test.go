@@ -962,3 +962,37 @@ func TestOwnerMarker_ClearsOnMismatchAndNonTerminalNode(t *testing.T) {
 		t.Errorf("non-terminal withAgentNodeOwner kept owner marker %+v, want nil", owner)
 	}
 }
+
+type fallbackAncestorsIC struct {
+	agent.InvocationContext
+	ancestors []string
+}
+
+func (f *fallbackAncestorsIC) OutputForAncestors() []string { return f.ancestors }
+
+func TestWithOwnerOutputFor_PreservesFallbackOutputForAncestors(t *testing.T) {
+	t.Parallel()
+
+	myAgent, err := agent.New(agent.Config{Name: "wrapped"})
+	if err != nil {
+		t.Fatalf("agent.New: %v", err)
+	}
+	node, err := NewAgentNode(myAgent, defaultNodeConfig)
+	if err != nil {
+		t.Fatalf("NewAgentNode: %v", err)
+	}
+	baseIC := internalcontext.NewInvocationContext(t.Context(), internalcontext.InvocationContextParams{
+		Agent:        myAgent,
+		Session:      &mockSession{id: "s"},
+		InvocationID: "inv-fallback",
+	})
+	withOwner := withAgentNodeOwner(agent.Promote(baseIC), node, []string{"owner@1"})
+	// Wrapping in an out-of-module InvocationContext that provides
+	// OutputForAncestors causes agent.Promote(dec) to have nil
+	// outputForAncestors and rely on the c.Context fallback.
+	dec := &fallbackAncestorsIC{InvocationContext: withOwner, ancestors: []string{"existing@1"}}
+	got := withOwnerOutputFor(agent.Promote(dec))
+	if diff := cmp.Diff([]string{"existing@1", "owner@1"}, got.OutputForAncestors()); diff != "" {
+		t.Errorf("OutputForAncestors mismatch (-want +got):\n%s", diff)
+	}
+}

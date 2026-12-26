@@ -1004,7 +1004,8 @@ func (s *scheduler) handleEvent(it eventItem) {
 	// (the node name is not otherwise on the event — Author is the
 	// workflow agent, not the node). Matches adk-python, which sets
 	// node_info.path on every event and attributes by it.
-	if path == "" {
+	defaultedPath := path == ""
+	if defaultedPath {
 		if it.ev.NodeInfo == nil {
 			it.ev.NodeInfo = &session.NodeInfo{}
 		}
@@ -1037,6 +1038,12 @@ func (s *scheduler) handleEvent(it eventItem) {
 			// the registry is out of sync. Fail rather than forward
 			// unvalidated.
 			nr.recordErr(fmt.Errorf("%w: output validation: node %q not found in graph", ErrNodeFailed, it.nodeName))
+			return
+		}
+		if !outputCountsFor(n, it.ev, path) {
+			if defaultedPath && it.ev.Author != "" && len(it.ev.LongRunningToolIDs) == 0 && it.ev.RequestedInput == nil {
+				it.ev.NodeInfo.Path = path + "/" + it.ev.Author
+			}
 			return
 		}
 		validated, err := validateAndStampOutput(n, out, it.ev)

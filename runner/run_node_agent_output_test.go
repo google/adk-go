@@ -28,6 +28,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/loopagent"
 	"google.golang.org/adk/v2/agent/workflowagents/parallelagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
@@ -566,6 +567,31 @@ func TestRunNode_AgentNodeChildOutput(t *testing.T) {
 			},
 			want: nil,
 		},
+		{
+			name: "static_terminal_composite_agent_node_in_workflow_returns_nil",
+			build: func(t *testing.T) agent.Agent {
+				foreign := newOutputEmittingAgent(t, "foreign", "FOREIGN")
+				seq, err := sequentialagent.New(sequentialagent.Config{
+					AgentConfig: agent.Config{Name: "seq", SubAgents: []agent.Agent{foreign}},
+				})
+				if err != nil {
+					t.Fatalf("sequentialagent.New: %v", err)
+				}
+				seqNode, err := workflow.NewAgentNode(seq, workflow.NodeConfig{})
+				if err != nil {
+					t.Fatalf("NewAgentNode(seq): %v", err)
+				}
+				sub, err := workflowagent.New(workflowagent.Config{
+					Name:  "sub",
+					Edges: workflow.Chain(workflow.Start, seqNode),
+				})
+				if err != nil {
+					t.Fatalf("workflowagent.New(sub): %v", err)
+				}
+				return sub
+			},
+			want: nil,
+		},
 	}
 
 	for _, tc := range tests {
@@ -838,6 +864,217 @@ func TestRunNode_AgentNodeChildOutput_AfterNestedResume(t *testing.T) {
 			t.Errorf("foreign agent runs = %d, want 2 (cached foreign output skipped re-run)", runs)
 		}
 	})
+
+	t.Run("negative_direct_inner_raw_workflow_resume_inside_dynamic_run_node_discarded", func(t *testing.T) {
+		t.Parallel()
+		innerLeaf := workflow.NewFunctionNode("leaf", func(_ agent.Context, in any) (string, error) {
+			return fmt.Sprintf("LEAF(%v)", in), nil
+		}, workflow.NodeConfig{})
+		innerW, err := workflow.New("inner_raw", workflow.Chain(workflow.Start, newAskerNode("ask-1"), innerLeaf))
+		if err != nil {
+			t.Fatalf("workflow.New(inner_raw): %v", err)
+		}
+		body := workflow.NewDynamicNode("body",
+			func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+				state, err := innerW.ReconstructRunState(ctx.Session(), ctx.InvocationID())
+				if err != nil {
+					return nil, err
+				}
+				var events iter.Seq2[*session.Event, error]
+				if state != nil {
+					events = innerW.Resume(ctx, state, map[string]any{"ask-1": "yes"})
+				} else {
+					events = innerW.Run(ctx)
+				}
+				interrupted := false
+				for ev, err := range events {
+					if err != nil {
+						return nil, err
+					}
+					if ev != nil && ev.RequestedInput != nil {
+						interrupted = true
+					}
+					if err := emit(ev); err != nil {
+						return nil, err
+					}
+				}
+				if interrupted {
+					return nil, workflow.ErrNodeInterrupted
+				}
+				return nil, nil
+			}, workflow.NodeConfig{RerunOnResume: new(true)})
+		runResumeAndCheckNode(t, body, nil)
+	})
+
+	t.Run("foreign_output_on_pause_event_invalidates_retry_cache", func(t *testing.T) {
+		t.Parallel()
+		runs := 0
+		outer, err := agent.New(agent.Config{
+			Name: "outer",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					runs++
+					if runs == 1 {
+						partial := session.NewEvent(ctx, ctx.InvocationID())
+						partial.Author = "outer"
+						partial.Output = "PARTIAL"
+						partial.Content = genai.NewContentFromText("PARTIAL", genai.RoleModel)
+						if !yield(partial, nil) {
+							return
+						}
+						pause := session.NewEvent(ctx, ctx.InvocationID())
+						pause.Author = "sub"
+						pause.Output = "SUB_OUT"
+						pause.RequestedInput = &session.RequestInput{
+							InterruptID: "ask-1",
+							Message:     "confirm?",
+						}
+						pause.Content = genai.NewContentFromText("SUB_OUT", genai.RoleModel)
+						yield(pause, nil)
+						return
+					}
+					finalEv := session.NewEvent(ctx, ctx.InvocationID())
+					finalEv.Author = "outer"
+					finalEv.Output = "FINAL"
+					finalEv.Content = genai.NewContentFromText("FINAL", genai.RoleModel)
+					yield(finalEv, nil)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("agent.New(outer): %v", err)
+		}
+		outerNode, err := workflow.NewAgentNode(outer, workflow.NodeConfig{})
+		if err != nil {
+			t.Fatalf("NewAgentNode(outer): %v", err)
+		}
+
+		attempts := 0
+		var attempt2Out any
+		dispatch := workflow.NewDynamicNode("dispatch",
+			func(ctx agent.Context, in any, _ func(*session.Event) error) (any, error) {
+				attempts++
+				out, err := workflow.RunNode[any](ctx, outerNode, in, workflow.WithRunID("stable"))
+				if err != nil {
+					if attempts == 1 && errors.Is(err, workflow.ErrNodeInterrupted) {
+						return nil, errors.New("retry after foreign pause")
+					}
+					return nil, err
+				}
+				attempt2Out = out
+				return out, nil
+			}, workflow.NodeConfig{RetryConfig: &workflow.RetryConfig{MaxAttempts: 2}})
+		top, err := workflowagent.New(workflowagent.Config{
+			Name:  "top",
+			Edges: workflow.Chain(workflow.Start, dispatch),
+		})
+		if err != nil {
+			t.Fatalf("workflowagent.New(top): %v", err)
+		}
+		r, err := runner.New(runner.Config{
+			Agent:             top,
+			SessionService:    session.InMemoryService(),
+			AppName:           "app",
+			AutoCreateSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatalf("runner.Run: %v", err)
+			}
+		}
+		if attempt2Out != "FINAL" {
+			t.Errorf("attempt 2 RunNode(WithRunID(stable)) = %v, want %q (foreign pause event failed to invalidate partial cache)", attempt2Out, "FINAL")
+		}
+		if runs != 2 {
+			t.Errorf("outer agent runs = %d, want 2 (stale partial output served from cache)", runs)
+		}
+	})
+}
+
+func TestStaticAgentNode_ForeignOutputDoesNotTriggerMultipleOutputs(t *testing.T) {
+	t.Parallel()
+
+	inner, err := agent.New(agent.Config{
+		Name: "inner",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				// Non-final event with Output (mirroring a nested task agent's
+				// finish_task success FR forwarded through transfer_to_agent).
+				ev := session.NewEvent(ctx, ctx.InvocationID())
+				ev.Author = "inner"
+				ev.Output = map[string]any{"result": "FROM INNER"}
+				ev.Content = &genai.Content{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{{
+						FunctionResponse: &genai.FunctionResponse{
+							ID:       "ft-inner",
+							Name:     workflowinternal.FinishTaskToolName,
+							Response: map[string]any{"result": workflowinternal.FinishTaskSuccessResult},
+						},
+					}},
+				}
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New(inner): %v", err)
+	}
+
+	transferFC := &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{
+		FunctionCall: &genai.FunctionCall{
+			ID:   "tr-inner",
+			Name: "transfer_to_agent",
+			Args: map[string]any{"agent_name": "inner"},
+		},
+	}}}
+
+	outer, err := llmagent.New(llmagent.Config{
+		Name:      "outer",
+		Model:     &scriptedModel{responses: []*genai.Content{transferFC, genai.NewContentFromText("FROM OUTER", genai.RoleModel)}},
+		Mode:      llmagent.ModeSingleTurn,
+		SubAgents: []agent.Agent{inner},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New(outer): %v", err)
+	}
+	outerNode, err := workflow.NewAgentNode(outer, workflow.NodeConfig{})
+	if err != nil {
+		t.Fatalf("NewAgentNode(outer): %v", err)
+	}
+	var consumerInput any
+	consumer := workflow.NewFunctionNode("consumer", func(_ agent.Context, in any) (string, error) {
+		consumerInput = in
+		return "DONE", nil
+	}, workflow.NodeConfig{})
+	wf, err := workflowagent.New(workflowagent.Config{
+		Name:  "wf",
+		Edges: workflow.Chain(workflow.Start, outerNode, consumer),
+	})
+	if err != nil {
+		t.Fatalf("workflowagent.New(wf): %v", err)
+	}
+	r, err := runner.New(runner.Config{
+		Agent:             wf,
+		SessionService:    session.InMemoryService(),
+		AppName:           "app",
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("runner.Run: %v", err)
+		}
+	}
+	if consumerInput != "FROM OUTER" {
+		t.Errorf("consumer input = %#v, want %q", consumerInput, "FROM OUTER")
+	}
 }
 
 func runResumeAndCheck(t *testing.T, child agent.Agent, want any) {

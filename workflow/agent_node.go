@@ -382,6 +382,7 @@ func withOwnerOutputFor(ctx agent.Context) agent.Context {
 	if owner == nil {
 		return ctx
 	}
+	existing := ctx.OutputForAncestors()
 	cleared := context.WithValue(ctx, agentNodeOwnerKey{}, (*agentNodeOwner)(nil))
 	if next := ctx.WithAgentContext(cleared); next != nil {
 		ctx = next
@@ -389,7 +390,7 @@ func withOwnerOutputFor(ctx agent.Context) agent.Context {
 	if !sameAgent(ctx.Agent(), owner.agent) {
 		return ctx
 	}
-	ancestors := append(slices.Clone(ctx.OutputForAncestors()), owner.outputFor...)
+	ancestors := append(slices.Clone(existing), owner.outputFor...)
 	return ctx.WithDelta(&agent.CommonContextDelta{
 		OutputForAncestors: &ancestors,
 	})

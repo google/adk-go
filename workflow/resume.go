@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -100,11 +101,25 @@ func (w *Workflow) Resume(
 			return
 		}
 
-		if !w.isRootWrapper && len(ctx.OutputForAncestors()) > 0 {
-			ancestors := []string{}
-			ctx = ctx.WithDelta(&agent.CommonContextDelta{
-				OutputForAncestors: &ancestors,
-			})
+		if !w.isRootWrapper {
+			clearPath := ctx.SubScheduler() != nil ||
+				(ctx.Path() != "" && (w.name == "" || (ctx.Path() != w.name+"@1" && !strings.HasSuffix(ctx.Path(), "/"+w.name+"@1"))))
+			if clearPath || len(ctx.OutputForAncestors()) > 0 || ctx.SubScheduler() != nil {
+				delta := &agent.CommonContextDelta{}
+				if clearPath && ctx.Path() != "" {
+					emptyPath := ""
+					delta.Path = &emptyPath
+				}
+				if len(ctx.OutputForAncestors()) > 0 {
+					ancestors := []string{}
+					delta.OutputForAncestors = &ancestors
+				}
+				if ctx.SubScheduler() != nil {
+					var subScheduler agent.DynamicSubScheduler
+					delta.SubScheduler = &subScheduler
+				}
+				ctx = ctx.WithDelta(delta)
+			}
 		}
 		ctx := withOwnerOutputFor(ctx)
 		s := newScheduler(ctx, w.graph, w.maxConcurrency)

@@ -485,7 +485,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			// under the child. If Path was just defaulted to childPath, move
 			// it under a non-colliding descendant path so rehydrateCache does
 			// not cache this foreign output as childPath's result on resume.
-			if defaultedPath && ev.Author != "" {
+			if defaultedPath && ev.Author != "" && len(ev.LongRunningToolIDs) == 0 && ev.RequestedInput == nil {
 				ev.NodeInfo.Path = childPath + "/" + ev.Author
 			}
 			childOut, hasChildOutput = nil, false
