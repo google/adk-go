@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -327,7 +328,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		InvocationContextDelta: &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope},
 	}
 
-	childCtx := s.parentCtx.WithDelta(delta)
+	childCtx := withAgentNodeOwner(s.parentCtx.WithDelta(delta), child, append([]string{childPath}, childAncestors...))
 
 	// Emit an "invoke_node <name>" span nested under the dynamic
 	// node's span (carried in s.parentCtx), so RunNode-driven
@@ -426,10 +427,13 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		// a Path (e.g. MessageAsOutput), so fill the Path when empty
 		// rather than only when NodeInfo is nil; a nested dynamic node
 		// that already set its own Path keeps it.
+		defaultedPath := false
 		if ev.NodeInfo == nil {
 			ev.NodeInfo = &session.NodeInfo{Path: childPath}
+			defaultedPath = true
 		} else if ev.NodeInfo.Path == "" {
 			ev.NodeInfo.Path = childPath
+			defaultedPath = true
 		}
 		// Tag the event for scope filtering; mirrors adk-python
 		// NodeRunner._enrich_event.
@@ -476,8 +480,18 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			}
 		}
 		childOut, hasChildOutput := childEventOutput(ev)
+		if hasChildOutput && !outputCountsFor(child, ev, childPath) {
+			// Forwarded from a node or transferred/composite agent nested
+			// under the child. If Path was just defaulted to childPath, move
+			// it under a non-colliding descendant path so rehydrateCache does
+			// not cache this foreign output as childPath's result on resume.
+			if defaultedPath && ev.Author != "" {
+				ev.NodeInfo.Path = childPath + "/" + ev.Author
+			}
+			childOut, hasChildOutput = nil, false
+		}
 		delegatedCompletion := false
-		if !hasChildOutput && ev.NodeInfo.Path == childPath {
+		if !hasChildOutput && (ev.NodeInfo.Path == childPath || slices.Contains(ev.NodeInfo.OutputFor, childPath)) {
 			childOut, delegatedCompletion = completedDelegatedOutput(ev)
 			hasChildOutput = delegatedCompletion && childOut != nil
 		}
@@ -499,7 +513,7 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			// its ancestors (the parent then suppresses its own terminal
 			// event). Mirrors adk-python _enrich_event. A nested child
 			// that already stamped its chain keeps it.
-			if !delegatedCompletion && ev.NodeInfo.OutputFor == nil {
+			if !delegatedCompletion && len(ev.NodeInfo.OutputFor) == 0 {
 				outputFor := []string{ev.NodeInfo.Path}
 				if opts.useAsOutput {
 					outputFor = append(outputFor, s.parentPath)

@@ -106,6 +106,16 @@ func (a *workflowAgent) run(ctx agent.InvocationContext) iter.Seq2[*session.Even
 		}
 		if ok {
 			exCtx := agent.Promote(ctx)
+			if exCtx.Path() != "" || len(exCtx.OutputForAncestors()) > 0 || exCtx.SubScheduler() != nil {
+				emptyPath := ""
+				ancestors := []string{}
+				var subScheduler agent.DynamicSubScheduler
+				exCtx = exCtx.WithDelta(&agent.CommonContextDelta{
+					Path:               &emptyPath,
+					OutputForAncestors: &ancestors,
+					SubScheduler:       &subScheduler,
+				})
+			}
 			for ev, err := range a.workflow.Resume(exCtx, state, responses) {
 				if !yield(ev, err) {
 					return

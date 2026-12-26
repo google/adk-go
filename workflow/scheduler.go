@@ -483,6 +483,11 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 		SubScheduler:       &dss,
 		OutputForAncestors: &ofa,
 	})
+	// Hand a wrapped agent only this node's terminal ancestors, not nodePath:
+	// a static node's own output comes from events emitted directly at nodePath,
+	// while a terminal AgentNode wrapping a workflow forwards its terminal
+	// output to enclosing ancestors (such as a parent RunNode child).
+	perNodeCtx = withAgentNodeOwner(perNodeCtx, n, ofa)
 
 	if cfg.Timeout > 0 {
 		perNodeCtx, cancel = perNodeCtx.WithAgentTimeout(cfg.Timeout)
@@ -930,12 +935,22 @@ func defaultContentRole(c *genai.Content) string {
 }
 
 // terminalAncestors returns the ancestor paths for a terminal node's output,
-// or nil if nodeName is not terminal or the workflow is running at root level.
+// or nil if nodeName is not terminal or the workflow has neither a path nor
+// enclosing ancestors. A workflow resumed or entered via Workflow.RunNode
+// behind an AgentNode has no path of its own but can still carry ancestors, so
+// those are kept.
 func (s *scheduler) terminalAncestors(nodeName string) []string {
-	if !s.terminals[nodeName] || s.parentCtx.Path() == "" {
+	if !s.terminals[nodeName] {
 		return nil
 	}
-	return append([]string{s.parentCtx.Path()}, s.parentCtx.OutputForAncestors()...)
+	ancestors := s.parentCtx.OutputForAncestors()
+	if s.parentCtx.Path() == "" {
+		if len(ancestors) == 0 {
+			return nil
+		}
+		return slices.Clone(ancestors)
+	}
+	return append([]string{s.parentCtx.Path()}, ancestors...)
 }
 
 // handleEvent updates the per-node accumulator. The event has
@@ -1009,6 +1024,7 @@ func (s *scheduler) handleEvent(it eventItem) {
 		}
 		it.ev.CustomMetadata[workflowDelegatedOutputKey] = validated
 		nr.setOutput(validated, it.nodeName)
+		it.ev.NodeInfo.OutputFor = append([]string{path}, s.terminalAncestors(it.nodeName)...)
 		return
 	}
 	if it.ev.Routes != nil {

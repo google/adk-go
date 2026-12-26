@@ -707,39 +707,49 @@ func runTask(a agent.Agent, ic agent.InvocationContext, yield func(*session.Even
 			yield(nil, err)
 			return
 		}
-		if fc := extractFinishTaskFC(ev); fc != nil {
-			// Remember the latest FC's args; wait for FinishTaskTool's
-			// FR before terminating. On validation failure the FR will
-			// NOT be the success message — the LLM sees the error and
-			// retries.
-			pendingFCArgs = maps.Clone(fc.Args)
-			if !yield(ev, nil) {
-				return
+		// Unlike adk-python (which exits run_llm_agent_as_node on
+		// transfer_to_agent and drives transfer hops in the workflow
+		// scheduler), adk-go runs transfer_to_agent inline inside this agent's
+		// flow and forwards the target's events, so a finish_task call or
+		// response may belong to another (nested) task agent. Only this
+		// agent's own finish_task completes this task. Ownership is decided
+		// by Author, which is the agent's name, so a same-named task agent
+		// nested under a transfer target is not distinguished from this one.
+		if ev != nil && ev.Author == a.Name() {
+			if fc := extractFinishTaskFC(ev); fc != nil {
+				// Remember the latest FC's args; wait for FinishTaskTool's
+				// FR before terminating. On validation failure the FR will
+				// NOT be the success message — the LLM sees the error and
+				// retries.
+				pendingFCArgs = maps.Clone(fc.Args)
+				if !yield(ev, nil) {
+					return
+				}
+				continue
 			}
-			continue
-		}
-		if pendingFCArgs != nil && isFinishTaskSuccessFR(ev) {
-			wrapperKey := ""
-			if finishTool != nil {
-				wrapperKey = finishTool.WrapperKey()
-			}
-			if wrapperKey != "" {
-				if v, ok := pendingFCArgs[wrapperKey]; ok {
-					ev.Output = v
+			if pendingFCArgs != nil && isFinishTaskSuccessFR(ev) {
+				wrapperKey := ""
+				if finishTool != nil {
+					wrapperKey = finishTool.WrapperKey()
+				}
+				if wrapperKey != "" {
+					if v, ok := pendingFCArgs[wrapperKey]; ok {
+						ev.Output = v
+					} else {
+						ev.Output = pendingFCArgs
+					}
 				} else {
 					ev.Output = pendingFCArgs
 				}
-			} else {
-				ev.Output = pendingFCArgs
-			}
-			if key := outputKeyOf(a); key != "" && ev.Output != nil {
-				if ev.Actions.StateDelta == nil {
-					ev.Actions.StateDelta = map[string]any{}
+				if key := outputKeyOf(a); key != "" && ev.Output != nil {
+					if ev.Actions.StateDelta == nil {
+						ev.Actions.StateDelta = map[string]any{}
+					}
+					ev.Actions.StateDelta[key] = ev.Output
 				}
-				ev.Actions.StateDelta[key] = ev.Output
+				yield(ev, nil)
+				return
 			}
-			yield(ev, nil)
-			return
 		}
 		if !yield(ev, nil) {
 			return
