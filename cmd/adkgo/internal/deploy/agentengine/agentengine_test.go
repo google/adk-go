@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -285,6 +286,68 @@ func TestComputeFlags_AcceptsNonASCIIEntryPoint(t *testing.T) {
 	}
 }
 
+// TestComputeFlags_SplitsEntryPointWithHostSeparators guards the split of the
+// absolute entry point path on Windows, where filepath.Abs returns backslashes:
+// split on '/' alone, the whole path became the executable name and failed the
+// allowlist. The RUN line runs on Linux, so the path it carries must use
+// forward slashes whatever separator the user typed.
+func TestComputeFlags_SplitsEntryPointWithHostSeparators(t *testing.T) {
+	entryPoints := map[string]string{"forward slashes": "cmd/quickstart/main.go"}
+	if filepath.Separator == '\\' {
+		entryPoints["backslashes"] = `cmd\quickstart\main.go`
+	}
+	wantDir, err := filepath.Abs(filepath.Join("cmd", "quickstart"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir += string(filepath.Separator)
+	for name, entryPoint := range entryPoints {
+		t.Run(name, func(t *testing.T) {
+			resetFlags(t, entryPoint)
+			flags.agentEngine.serverPort = 8080
+
+			if err := flags.computeFlags(); err != nil {
+				t.Fatalf("computeFlags() = %v, want no error", err)
+			}
+			if flags.build.execFile != "main" {
+				t.Errorf("execFile = %q, want %q", flags.build.execFile, "main")
+			}
+			if flags.source.srcBasePath != wantDir {
+				t.Errorf("srcBasePath = %q, want %q", flags.source.srcBasePath, wantDir)
+			}
+			if err := flags.prepareDockerfile(); err != nil {
+				t.Fatalf("prepareDockerfile() = %v, want no error", err)
+			}
+			content, err := os.ReadFile(flags.build.dockerfileBuildPath)
+			if err != nil {
+				t.Fatalf("cannot read the generated Dockerfile: %v", err)
+			}
+			if want := "-o main cmd/quickstart/main.go\n"; !strings.Contains(string(content), want) {
+				t.Errorf("generated Dockerfile has no RUN line ending in %q:\n%s", want, content)
+			}
+		})
+	}
+}
+
+// TestComputeFlags_RejectionQuotesEntryPointAsTyped guards that a rejected
+// executable name is reported with --entry_point_path as the user typed it,
+// not with the forward slashes it is converted to for the RUN line.
+func TestComputeFlags_RejectionQuotesEntryPointAsTyped(t *testing.T) {
+	if filepath.Separator != '\\' {
+		t.Skip("only a backslash separator is converted")
+	}
+	const entryPoint = `cmd\my agent.go`
+	resetFlags(t, entryPoint)
+
+	err := flags.computeFlags()
+	if err == nil {
+		t.Fatal("computeFlags() = nil, want an error rejecting the executable name")
+	}
+	if want := fmt.Sprintf("derived from --entry_point_path %q", entryPoint); !strings.Contains(err.Error(), want) {
+		t.Errorf("computeFlags() error = %v, want it to contain %s", err, want)
+	}
+}
+
 // TestComputeFlags_RejectionLeavesNoTempDir pins the ordering of every check
 // that can fail against os.MkdirTemp. cleanTemp only runs after a fully
 // successful deploy, there is no defer, so a check that fires after the temp
@@ -526,5 +589,46 @@ func TestCreateRequest_SecretEnv(t *testing.T) {
 	got := req.ReasoningEngine.Spec.DeploymentSpec.SecretEnv
 	if len(got) != 1 || got[0].Name != "API_KEY" || got[0].SecretRef.Secret != "my-secret" || got[0].SecretRef.Version != "latest" {
 		t.Errorf("SecretEnv = %v, want API_KEY=my-secret:latest", got)
+	}
+}
+
+// TestCreateArchive_ArchiveArgumentHasNoDriveLetter guards against GNU tar
+// reading an absolute -f path such as C:\tmp\archive.tgz as host:file on
+// Windows. A fake tar on PATH rejects an absolute -f argument the way GNU tar
+// rejects a drive-letter one, so createArchive must pass a path relative to the
+// working directory it gives tar.
+func TestCreateArchive_ArchiveArgumentHasNoDriveLetter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as a fake tar")
+	}
+	binDir := t.TempDir()
+	script := `#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -czf) f="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+case "$f" in
+  /*|*:*) echo "tar: Cannot connect to $f: resolve failed" >&2; exit 128 ;;
+esac
+: > "$f"
+`
+	if err := os.WriteFile(filepath.Join(binDir, "tar"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tempDir := t.TempDir()
+	f := &deployAgentEngineFlags{}
+	f.source.sourceDir = t.TempDir()
+	f.build.tempDir = tempDir
+	f.build.archivePath = tempDir + "/archive.tgz"
+
+	if err := f.createArchive(); err != nil {
+		t.Fatalf("createArchive() = %v, want no error when tar rejects an absolute -f path", err)
+	}
+	if _, err := os.Stat(f.build.archivePath); err != nil {
+		t.Errorf("archive not written: %v", err)
 	}
 }
