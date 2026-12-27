@@ -3703,8 +3703,8 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		}
 	}
 
-	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 24999, "e75af1626734609190c428939b46aa09bb03e3d5d051fd2e414f3e69a5f64666")
-	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23563, "edf8354f834e7d773ec1e870facfb8796f01952355edce712499bff51fee576e")
+	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25083, "467749ca890289f33d0bb3ade3ea0e890fd88ac313712fd5d2b6eb7f089b30bf")
+	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23647, "9b39b71727b36001fbe04c6f64b1e05461f7db523005bb5af142291351b22d34")
 
 	if !strings.Contains(sessionDef.Query, "session_rollup AS (") {
 		t.Error("v_eval_session missing session_rollup CTE")
@@ -3838,43 +3838,43 @@ func TestEvalViewDefinitions_PayloadColumnDenylistProjection(t *testing.T) {
 	}{
 		{
 			name:              "default",
-			wantSessionLen:    24999,
-			wantSessionSHA256: "e75af1626734609190c428939b46aa09bb03e3d5d051fd2e414f3e69a5f64666",
-			wantTurnLen:       23563,
-			wantTurnSHA256:    "edf8354f834e7d773ec1e870facfb8796f01952355edce712499bff51fee576e",
+			wantSessionLen:    25083,
+			wantSessionSHA256: "467749ca890289f33d0bb3ade3ea0e890fd88ac313712fd5d2b6eb7f089b30bf",
+			wantTurnLen:       23647,
+			wantTurnSHA256:    "9b39b71727b36001fbe04c6f64b1e05461f7db523005bb5af142291351b22d34",
 		},
 		{
 			name:              "deny content_parts",
 			denylist:          []string{columnContentParts},
-			wantSessionLen:    25112,
-			wantSessionSHA256: "6627a7c86b15918208e5a816039773dfe5d5c863c4cb06479eb482914f585c07",
-			wantTurnLen:       23676,
-			wantTurnSHA256:    "becf79155965de5f6eb5d77cb581522f607b8a4014bc41ecbd63d09537c11eef",
+			wantSessionLen:    25196,
+			wantSessionSHA256: "7d1b58d3f98d514dc99b5181dcb7ceb8d51f49fcdceac9b0626c628f54d45de3",
+			wantTurnLen:       23760,
+			wantTurnSHA256:    "ac3614e93948f538d519b2bf9207ea15114e29386f32c0d373245e144eacd11e",
 		},
 		{
 			name:              "deny attributes",
 			denylist:          []string{columnAttributes},
-			wantSessionLen:    25021,
-			wantSessionSHA256: "1fbe7038423268370b69f4e4ec2c0a7df5eb0a48ddf741e9062a4cbf87b1f92e",
-			wantTurnLen:       23585,
-			wantTurnSHA256:    "c3a2ebdd135e19af08b768878b871ac63484b42f982c29517da6c5d7a65f7bbe",
+			wantSessionLen:    25105,
+			wantSessionSHA256: "266daecd90870ef39f4895622d11972cbf635bdbf6ff1edbd1e48c8c48fb818c",
+			wantTurnLen:       23669,
+			wantTurnSHA256:    "47968f6667149b79004056a45b889309b7a3aad4990984e9b589608a44c85fa8",
 		},
 		{
 			name:              "deny latency_ms",
 			denylist:          []string{columnLatencyMS},
-			wantSessionLen:    25021,
-			wantSessionSHA256: "1538327b57e94bf280986d5ef0741fc5352bd8f3bfe3ede1d733306394132d6b",
-			wantTurnLen:       23585,
-			wantTurnSHA256:    "c83cb8950c4d720dc9eee50899be5907087ffe31985ef425ca7a2f7661bf13d1",
+			wantSessionLen:    25105,
+			wantSessionSHA256: "378b17ae534c7feb01952738a272b33eefb06de725172d2dfb2fb48d207cf97f",
+			wantTurnLen:       23669,
+			wantTurnSHA256:    "0b9f9d46789ad913a00a1aacd8dd01bfc7f709cb60570cc33b62cc691bfb0c64",
 		},
 		{
 			name:              "deny all three with custom ViewPrefix",
 			viewPrefix:        "custom_p",
 			denylist:          []string{columnContentParts, columnAttributes, columnLatencyMS},
-			wantSessionLen:    25163,
-			wantSessionSHA256: "32dcab60beb524a9259409d6857f85d5f379abef3910e83f9ffcf2b906bc5668",
-			wantTurnLen:       23727,
-			wantTurnSHA256:    "3ddf61b1086a7499270240b8f36257c515aeafce39e6e8db9e91fad969a02c23",
+			wantSessionLen:    25247,
+			wantSessionSHA256: "f77c71292a85384f5aa40f66c19b5b8aba74cbf714418037926dbaef8abfecc2",
+			wantTurnLen:       23811,
+			wantTurnSHA256:    "70e5b50d513b58f55ef6672bc11629a0ba0e1b28d111cf8bbaf8c167df652133",
 		},
 	}
 
@@ -3958,19 +3958,19 @@ func TestViewAndEvalViewDefinitions_TableNameUnicodeAndControlChars(t *testing.T
 			name:              "ASCII space",
 			tableName:         "table 01",
 			wantEvalSHA:       true,
-			wantSessionLen:    25006,
-			wantSessionSHA256: "721761717f7a80093108a8d6e3494fca2d18660a5b6c4d29e7daa90f272ca75b",
-			wantTurnLen:       23570,
-			wantTurnSHA256:    "f6728d9f848f79e0c80f9e34a9045d31cce02c53cbfb21943dede316d196efda",
+			wantSessionLen:    25090,
+			wantSessionSHA256: "ce1c1413ec92e0d042e9a6dbc219183d3c5703d4c87dd969b3c9c6ecf98be5ee",
+			wantTurnLen:       23654,
+			wantTurnSHA256:    "4f7b0252e10eeb8ce41558cae19ebf1db3b198a4b2ff3809254f16929814c7e2",
 		},
 		{
 			name:              "Unicode Zs NO-BREAK SPACE",
 			tableName:         "table\u00a001",
 			wantEvalSHA:       true,
-			wantSessionLen:    25007,
-			wantSessionSHA256: "41dc08897662777e49dd836818c6636d92bf536248f7e6ceb03f8a0022a53835",
-			wantTurnLen:       23571,
-			wantTurnSHA256:    "496339a353a88934bb62edd5bccc37285debe6332693f50954e3e184b1c3b2b1",
+			wantSessionLen:    25091,
+			wantSessionSHA256: "7d9d8ad272e5dadb4e85c0dcc74e826166cd3ff814bd01fea021b92581e368d6",
+			wantTurnLen:       23655,
+			wantTurnSHA256:    "cb9d9570f1b7616a98dcaeb2baec93964afe7d2fa70b05e83a4004397e09a14f",
 		},
 		{
 			name:      "Unicode Zs EM SPACE",
