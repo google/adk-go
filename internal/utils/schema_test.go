@@ -520,3 +520,42 @@ func TestValidateOutputSchema(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateOutput(t *testing.T) {
+	city := map[string]*genai.Schema{"city": {Type: genai.TypeString}}
+	nilMap := map[string]any(nil)
+	tests := []struct {
+		name    string
+		schema  *genai.Schema
+		output  string
+		want    any
+		wantErr bool
+	}{
+		{name: "object", schema: &genai.Schema{Type: genai.TypeObject, Properties: city}, output: `{"city":"Paris"}`, want: map[string]any{"city": "Paris"}},
+		{name: "object null", schema: &genai.Schema{Type: genai.TypeObject, Properties: city}, output: `null`, want: nilMap},
+		{name: "lowercase object null", schema: &genai.Schema{Type: "object", Properties: city}, output: `null`, want: nilMap},
+		{name: "unspecified type null", schema: &genai.Schema{Type: genai.TypeUnspecified, Properties: city}, output: `null`, want: nilMap},
+		{name: "unset type null", schema: &genai.Schema{Properties: city}, output: `null`, want: nilMap},
+		{
+			name:   "unset type with properties and anyOf",
+			schema: &genai.Schema{Properties: city, AnyOf: []*genai.Schema{{Required: []string{"city"}}}},
+			output: `{"city":"Paris"}`,
+			want:   map[string]any{"city": "Paris"},
+		},
+		{name: "anyOf", schema: &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}}, output: `"a"`, want: "a"},
+		{name: "anyOf without a match", schema: &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}}, output: `{}`, wantErr: true},
+		{name: "string", schema: &genai.Schema{Type: genai.TypeString}, output: `"a"`, want: "a"},
+		{name: "string mismatch", schema: &genai.Schema{Type: genai.TypeString}, output: `1`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateOutput(tc.output, tc.schema)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateOutput() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ValidateOutput() = %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
