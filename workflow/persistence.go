@@ -73,16 +73,6 @@ type nodeTrigger struct {
 	hasInput bool
 }
 
-// recordedTrigger returns the trigger that the scheduler of workflowName
-// stored on ev, the event at position at, or nil if there is none.
-func recordedTrigger(ev *session.Event, workflowName string, at int) *nodeTrigger {
-	from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+workflowName].(string)
-	if !ok {
-		return nil
-	}
-	return &nodeTrigger{from: from, at: at}
-}
-
 // eventsBefore is the part of events before position n.
 type eventsBefore struct {
 	events session.Events
@@ -108,7 +98,7 @@ func (e eventsBefore) All() iter.Seq[*session.Event] {
 func (w *Workflow) resolveTriggerInputs(scans map[string]*nodeScanState, events session.Events, nodesByName map[string]Node, invocationID string) {
 	for _, scan := range scans {
 		t := scan.trigger
-		if t == nil || t.from == Start.Name() {
+		if t == nil || t.hasInput || t.from == Start.Name() {
 			continue
 		}
 		outputs, _ := collectNodeOutputs(eventsBefore{events, t.at}, nodesByName, invocationID, w.name)
@@ -274,7 +264,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 
 	// Stage 1: scan history into a per-node view of the pause
 	// (interrupts raised, responses that resolved them, schemas).
-	scans := scanHistory(events, nodesByName, invocationID, w.name)
+	scans := w.scanHistory(events, nodesByName, invocationID)
 	w.resolveTriggerInputs(scans, events, nodesByName, invocationID)
 
 	// Stage 2: gather the inputs inferNodeState needs to rebuild a
@@ -322,7 +312,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 // each interrupt's declared response schema, and the latest result or
 // failure. invocationID, when non-empty,
 // restricts the scan to that invocation's events.
-func scanHistory(events session.Events, nodesByName map[string]Node, invocationID, workflowName string) map[string]*nodeScanState {
+func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Node, invocationID string) map[string]*nodeScanState {
 	scans := map[string]*nodeScanState{}
 	interruptOwner := map[string]string{} // interrupt ID -> node name
 	scanFor := func(name string) *nodeScanState {
@@ -338,6 +328,23 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		return s
 	}
 
+	// A handoff forwards a reply without emitting an output event. Capture
+	// it before a later visit or another reply changes the predecessor.
+	recordedTrigger := func(ev *session.Event, at int) *nodeTrigger {
+		from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+w.name].(string)
+		if !ok {
+			return nil
+		}
+		t := &nodeTrigger{from: from, at: at}
+		if prior := scans[from]; prior != nil {
+			ns, err := w.inferNodeState(nodesByName[from], prior, nil, nil)
+			if err == nil && ns.Status == NodeCompleted && len(ns.ResumedInputs) > 0 {
+				t.input, t.hasInput = ns.Output, true
+			}
+		}
+		return t
+	}
+
 	for i := range events.Len() {
 		ev := events.At(i)
 		if ev == nil {
@@ -349,7 +356,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		if ev.Partial {
 			continue
 		}
-		ev = graphHistoryEvent(ev, workflowName)
+		ev = graphHistoryEvent(ev, w.name)
 
 		// A user FunctionResponse resolves an interrupt — not the
 		// tool's own initial "pending" response (authored by the
@@ -385,6 +392,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		if _, ok := nodesByName[owner]; !ok {
 			continue
 		}
+		trigger := recordedTrigger(ev, i)
 		s := scanFor(owner)
 		for _, name := range eventOutputOwners(ev, nodesByName) {
 			sf := scanFor(name)
@@ -398,7 +406,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				sf.finished, sf.failed = true, false
 			} else if outcome := workflowNodeOutcome(ev); outcome != "" {
 				sf.branch = ev.Branch
-				sf.trigger = recordedTrigger(ev, workflowName, i)
+				sf.trigger = trigger
 				sf.finished = false
 				// A sibling failure may cancel an asker just after its
 				// pause was persisted. Its interrupt still owns the resume;
@@ -410,7 +418,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 			}
 		}
 		if raisesInterrupt(ev) {
-			s.trigger = recordedTrigger(ev, workflowName, i)
+			s.trigger = trigger
 		}
 		for _, id := range ev.LongRunningToolIDs {
 			if id == "" {
