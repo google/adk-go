@@ -62,7 +62,7 @@ func run(ctx context.Context) error {
 	}
 	defer func() { _ = db.Close() }()
 
-	llm, err := gemini.NewModel(ctx, "gemini-4-helium", &genai.ClientConfig{})
+	llm, err := gemini.NewModel(ctx, "gemini-3.8-flash", &genai.ClientConfig{})
 	if err != nil {
 		return fmt.Errorf("gemini.NewModel: %w", err)
 	}
