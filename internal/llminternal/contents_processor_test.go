@@ -971,6 +971,152 @@ func TestContentsRequestProcessor_TaskInputFromUserContentFallback(t *testing.T)
 	}
 }
 
+func TestContentsRequestProcessor_ScopedUserEventDoesNotDuplicateUserContent(t *testing.T) {
+	t.Parallel()
+	const scope = "wf:node-1"
+	userInput := genai.NewContentFromText("do the thing", genai.RoleUser)
+
+	events := []*session.Event{
+		{
+			Author:         "user",
+			IsolationScope: scope,
+			LLMResponse: model.LLMResponse{
+				Content: userInput,
+			},
+		},
+	}
+
+	tests := []struct {
+		name   string
+		mode   llmagent.Mode
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name:   "single_turn mode does not duplicate user event",
+			mode:   llmagent.ModeSingleTurn,
+			events: events,
+			want: []*genai.Content{
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{Text: "do the thing"},
+						{Text: llminternal.SingleTurnNudge},
+					},
+				},
+			},
+		},
+		{
+			name:   "task mode does not duplicate user event",
+			mode:   llmagent.ModeTask,
+			events: events,
+			want: []*genai.Content{
+				{
+					Role:  genai.RoleUser,
+					Parts: []*genai.Part{{Text: "do the thing"}},
+				},
+			},
+		},
+		{
+			name: "single_turn mode does not duplicate existing nudge",
+			mode: llmagent.ModeSingleTurn,
+			events: []*session.Event{
+				{
+					Author:         "user",
+					IsolationScope: scope,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role: genai.RoleUser,
+							Parts: []*genai.Part{
+								{Text: "do the thing"},
+								{Text: llminternal.SingleTurnNudge},
+							},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{Text: "do the thing"},
+						{Text: llminternal.SingleTurnNudge},
+					},
+				},
+			},
+		},
+		{
+			name: "single_turn mode still prepends userContent when session only has tool response",
+			mode: llmagent.ModeSingleTurn,
+			events: []*session.Event{
+				{
+					Author:         "scopedAgent",
+					IsolationScope: scope,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role:  "model",
+							Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup"}}},
+						},
+					},
+				},
+				{
+					Author:         "user",
+					IsolationScope: scope,
+					LLMResponse: model.LLMResponse{
+						Content: &genai.Content{
+							Role:  genai.RoleUser,
+							Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "lookup", Response: map[string]any{"ok": true}}}},
+						},
+					},
+				},
+			},
+			want: []*genai.Content{
+				{
+					Role: genai.RoleUser,
+					Parts: []*genai.Part{
+						{Text: "do the thing"},
+						{Text: llminternal.SingleTurnNudge},
+					},
+				},
+				{
+					Role:  "model",
+					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "c1", Name: "lookup"}}},
+				},
+				{
+					Role:  genai.RoleUser,
+					Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "c1", Name: "lookup", Response: map[string]any{"ok": true}}}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name:  "scopedAgent",
+				Model: &testModel{},
+				Mode:  tc.mode,
+			}))
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:          a,
+				IsolationScope: scope,
+				UserContent:    userInput,
+				Session:        &fakeSession{events: tc.events},
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor failed: %v", err)
+				}
+			}
+			if diff := cmp.Diff(tc.want, req.Contents); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestContentsRequestProcessor(t *testing.T) {
 	const agentName = "testAgent"
 	testModel := &testModel{}
