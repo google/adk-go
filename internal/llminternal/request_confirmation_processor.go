@@ -49,7 +49,12 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 
 		var events []*session.Event
 		if ctx.Session() != nil {
+			branch := ctx.Branch()
+			isolationScope := ctx.IsolationScope()
 			for e := range ctx.Session().Events().All() {
+				if !utils.EventBelongsToBranch(branch, e.Branch) || e.IsolationScope != isolationScope {
+					continue
+				}
 				events = append(events, e)
 			}
 		}

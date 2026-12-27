@@ -1219,3 +1219,144 @@ func TestRequestConfirmationResumesOnlyRequestConfirmationCalls(t *testing.T) {
 		t.Errorf("RequestConfirmationRequestProcessor() resumed function call IDs diff (-want +got):\n%s", diff)
 	}
 }
+
+func TestRequestConfirmationIsolatesScopeAndBranch(t *testing.T) {
+	agnt, tools, err := newMockLlmAgent()
+	if err != nil {
+		t.Fatalf("newMockLlmAgent() failed: %v", err)
+	}
+	userConfirmationJSON, err := json.Marshal(toolconfirmation.ToolConfirmation{Confirmed: true})
+	if err != nil {
+		t.Fatalf("json.Marshal() failed: %v", err)
+	}
+	confirmationReq := func(confID, origID string) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{
+			Name: toolconfirmation.FunctionCallName,
+			ID:   confID,
+			Args: map[string]any{
+				"originalFunctionCall": map[string]any{
+					"name": mockToolName,
+					"args": map[string]any{"param1": "test"},
+					"id":   origID,
+				},
+			},
+		}}
+	}
+	userConfirmation := func(confID string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			Name:     toolconfirmation.FunctionCallName,
+			ID:       confID,
+			Response: map[string]any{"response": string(userConfirmationJSON)},
+		}}
+	}
+
+	tests := []struct {
+		name           string
+		branch         string
+		isolationScope string
+		events         []*session.Event
+		wantIDs        []string
+	}{
+		{
+			name:           "other scope does not resume scope-a confirmation",
+			isolationScope: "scope-b",
+			events: []*session.Event{
+				{
+					Author:         "testAgent",
+					IsolationScope: "scope-a",
+					LLMResponse:    model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{confirmationReq("conf-a", "orig-a")}}},
+				},
+				{
+					Author:         "user",
+					IsolationScope: "scope-a",
+					LLMResponse:    model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{userConfirmation("conf-a")}}},
+				},
+			},
+			wantIDs: nil,
+		},
+		{
+			name:           "interleaved user event in other scope does not hide scope-a confirmation",
+			isolationScope: "scope-a",
+			events: []*session.Event{
+				{
+					Author:         "testAgent",
+					IsolationScope: "scope-a",
+					LLMResponse:    model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{confirmationReq("conf-a", "orig-a")}}},
+				},
+				{
+					Author:         "user",
+					IsolationScope: "scope-a",
+					LLMResponse:    model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{userConfirmation("conf-a")}}},
+				},
+				{
+					Author:         "user",
+					IsolationScope: "scope-b",
+					LLMResponse:    model.LLMResponse{Content: genai.NewContentFromText("unrelated message", "user")},
+				},
+			},
+			wantIDs: []string{"orig-a"},
+		},
+		{
+			name:   "sibling branch does not resume branch-1 confirmation",
+			branch: "root.branch2",
+			events: []*session.Event{
+				{
+					Author:      "testAgent",
+					Branch:      "root.branch1",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{confirmationReq("conf-1", "orig-1")}}},
+				},
+				{
+					Author:      "user",
+					Branch:      "root.branch1",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{userConfirmation("conf-1")}}},
+				},
+			},
+			wantIDs: nil,
+		},
+		{
+			name:   "interleaved sibling branch user event does not hide branch-1 confirmation",
+			branch: "root.branch1",
+			events: []*session.Event{
+				{
+					Author:      "testAgent",
+					Branch:      "root.branch1",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{confirmationReq("conf-1", "orig-1")}}},
+				},
+				{
+					Author:      "user",
+					Branch:      "root.branch1",
+					LLMResponse: model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{userConfirmation("conf-1")}}},
+				},
+				{
+					Author:      "user",
+					Branch:      "root.branch2",
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("sibling message", "user")},
+				},
+			},
+			wantIDs: []string{"orig-1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent:          agnt,
+				Session:        &fakeSession{events: tc.events},
+				Branch:         tc.branch,
+				IsolationScope: tc.isolationScope,
+			})
+			var gotIDs []string
+			for event, err := range llminternal.RequestConfirmationRequestProcessor(ctx, &model.LLMRequest{}, &llminternal.Flow{Tools: tools}) {
+				if err != nil {
+					t.Fatalf("RequestConfirmationRequestProcessor() returned error: %v", err)
+				}
+				for _, resp := range utils.FunctionResponses(event.Content) {
+					gotIDs = append(gotIDs, resp.ID)
+				}
+			}
+			if diff := cmp.Diff(tc.wantIDs, gotIDs); diff != "" {
+				t.Errorf("resumed function call IDs mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
