@@ -1700,3 +1700,63 @@ func TestExecuteSQL_WriteModeProtectedPanicDuringCreationRecovered(t *testing.T)
 		t.Fatalf("Run() after panic = %v, %v, want SUCCESS", got, err)
 	}
 }
+
+// TestExecuteSQL_WriteModeProtectedFailedCreationSharedWithWaiters checks that
+// a failed create is shared with the callers waiting on it rather than each
+// one starting its own create.
+func TestExecuteSQL_WriteModeProtectedFailedCreationSharedWithWaiters(t *testing.T) {
+	var created atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseGate)
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {status: http.StatusForbidden, bodyFor: func(body string) string {
+			if !strings.Contains(body, `"createSession":true`) {
+				return selectDryRun
+			}
+			if created.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			return `{"error":{"code":403,"message":"access denied"}}`
+		}},
+		queryPath: {body: ddlResult},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+
+	waiting := newDoneSignalContext(t.Context())
+	leader, waiter := sameSessionContexts(t, t.Context(), waiting)
+	type runResult struct {
+		got map[string]any
+		err error
+	}
+	leaderDone := make(chan runResult, 1)
+	go func() {
+		got, err := tl.Run(leader, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		leaderDone <- runResult{got, err}
+	}()
+	<-entered
+
+	waiterDone := make(chan runResult, 1)
+	go func() {
+		got, err := tl.Run(waiter, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		waiterDone <- runResult{got, err}
+	}()
+	<-waiting.waiting
+	releaseGate()
+
+	for _, done := range []chan runResult{leaderDone, waiterDone} {
+		got := <-done
+		if got.err != nil || got.got["status"] != "ERROR" {
+			t.Errorf("Run() = %v, %v, want an ERROR result", got.got, got.err)
+		}
+		if details, _ := got.got["error_details"].(string); !strings.Contains(details, "access denied") {
+			t.Errorf("error_details = %q, want the create failure", details)
+		}
+	}
+	if n := created.Load(); n != 1 {
+		t.Errorf("created %d BigQuery sessions, want 1", n)
+	}
+}
