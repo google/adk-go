@@ -258,6 +258,13 @@ func generateContentResultAttributes(params generateContentResult) []attribute.K
 			// Omitted rather than guessed when the model reported none, as in
 			// adk-python's _to_finish_reason.
 			finishReason = reportedFinishReason(params.Response, err)
+			// A stream can report STOP in a chunk of its own, after the chunks
+			// that hold the tool calls, as Gemini 3 models do.
+			if finishReason == finishStop && slices.ContainsFunc(params.Responses, func(r *model.LLMResponse) bool {
+				return hasFunctionCall(r.Content)
+			}) {
+				finishReason = finishToolCall
+			}
 		}
 		if finishReason != "" {
 			attrs = append(attrs, semconv.GenAIResponseFinishReasons(finishReason))
