@@ -15,11 +15,16 @@
 package adka2a
 
 import (
+	"context"
 	"errors"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/log"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/genai"
@@ -575,24 +580,434 @@ func makeTerminalEvents(processor *eventProcessor) []a2a.Event {
 	return result
 }
 
+type recordedWarn struct {
+	message string
+	errText string
+}
+
+type warnLogRecorder struct {
+	mu      sync.Mutex
+	records []recordedWarn
+}
+
+func (r *warnLogRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (r *warnLogRecorder) Handle(_ context.Context, rec slog.Record) error {
+	if rec.Level != slog.LevelWarn {
+		return nil
+	}
+	var errText string
+	rec.Attrs(func(attr slog.Attr) bool {
+		if attr.Key == "error" {
+			errText = attr.Value.String()
+			return false
+		}
+		return true
+	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = append(r.records, recordedWarn{message: rec.Message, errText: errText})
+	return nil
+}
+
+func (r *warnLogRecorder) WithAttrs([]slog.Attr) slog.Handler { return r }
+func (r *warnLogRecorder) WithGroup(string) slog.Handler      { return r }
+
+func (r *warnLogRecorder) agentRunFailedWarns() []recordedWarn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []recordedWarn
+	for _, rec := range r.records {
+		if rec.message == "agent run failed" {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func TestEventProcessor_MakeTaskFailedEvent(t *testing.T) {
 	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
 	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
 	cause := errors.New("internal db connection refused")
 
-	t.Run("redacted by default", func(t *testing.T) {
+	t.Run("redacted by default logs warning", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
 		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
-		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		event := processor.makeTaskFailedEvent(ctx, cause, nil)
 		if got := event.Status.Message.Parts[0].Text(); got != "agent run failed" {
 			t.Fatalf("task status message = %q, want %q", got, "agent run failed")
 		}
+		gotWarns := warns.agentRunFailedWarns()
+		if len(gotWarns) != 1 {
+			t.Fatalf("got %d warn logs, want 1", len(gotWarns))
+		}
+		if gotWarns[0].errText != cause.Error() {
+			t.Fatalf("logged error = %q, want %q", gotWarns[0].errText, cause.Error())
+		}
 	})
 
-	t.Run("exposed when configured", func(t *testing.T) {
+	t.Run("exposed when configured skips warning", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
 		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), true)
-		event := processor.makeTaskFailedEvent(t.Context(), cause, nil)
+		event := processor.makeTaskFailedEvent(ctx, cause, nil)
 		if got := event.Status.Message.Parts[0].Text(); got != cause.Error() {
 			t.Fatalf("task status message = %q, want %q", got, cause.Error())
+		}
+		if gotWarns := warns.agentRunFailedWarns(); len(gotWarns) != 0 {
+			t.Fatalf("got %d warn logs, want 0", len(gotWarns))
+		}
+	})
+
+	t.Run("redacted remote event strips a2a:response metadata", func(t *testing.T) {
+		failedResp := map[string]any{
+			"status": map[string]any{
+				"state":   "TASK_STATE_FAILED",
+				"message": map[string]any{"parts": []any{map[string]any{"text": "secret"}}},
+			},
+		}
+
+		t.Run("preserves sibling custom metadata keys", func(t *testing.T) {
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+			ev := &session.Event{
+				LLMResponse: model.LLMResponse{
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:   "remote-1",
+						customMetaResponseKey: failedResp,
+						"user_key":            "keep",
+					},
+				},
+			}
+			failed := processor.makeTaskFailedEvent(t.Context(), cause, ev)
+			cm, ok := failed.Metadata[metadataCustomMetaKey].(map[string]any)
+			if !ok {
+				t.Fatalf("metadata[%q] = %T, want map[string]any", metadataCustomMetaKey, failed.Metadata[metadataCustomMetaKey])
+			}
+			if _, hasResp := cm[customMetaResponseKey]; hasResp {
+				t.Fatalf("metadata[%q] still contains %q: %v", metadataCustomMetaKey, customMetaResponseKey, cm)
+			}
+			if cm["user_key"] != "keep" || cm[customMetaTaskIDKey] != "remote-1" {
+				t.Fatalf("sibling custom metadata lost: %v", cm)
+			}
+			if _, stillOnInput := ev.CustomMetadata[customMetaResponseKey]; !stillOnInput {
+				t.Fatalf("input event.CustomMetadata was mutated")
+			}
+		})
+
+		t.Run("deletes empty custom metadata container", func(t *testing.T) {
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+			ev := &session.Event{
+				LLMResponse: model.LLMResponse{
+					CustomMetadata: map[string]any{
+						customMetaResponseKey: failedResp,
+					},
+				},
+			}
+			failed := processor.makeTaskFailedEvent(t.Context(), cause, ev)
+			if _, exists := failed.Metadata[metadataCustomMetaKey]; exists {
+				t.Fatalf("empty %q container was not deleted: %v", metadataCustomMetaKey, failed.Metadata[metadataCustomMetaKey])
+			}
+		})
+
+		t.Run("exposed remote event preserves a2a:response metadata", func(t *testing.T) {
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), true)
+			ev := &session.Event{
+				LLMResponse: model.LLMResponse{
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:   "remote-1",
+						customMetaResponseKey: failedResp,
+					},
+				},
+			}
+			failed := processor.makeTaskFailedEvent(t.Context(), cause, ev)
+			cm, ok := failed.Metadata[metadataCustomMetaKey].(map[string]any)
+			if !ok {
+				t.Fatalf("metadata[%q] = %T, want map[string]any", metadataCustomMetaKey, failed.Metadata[metadataCustomMetaKey])
+			}
+			if _, hasResp := cm[customMetaResponseKey]; !hasResp {
+				t.Fatalf("metadata[%q] missing %q when ExposeErrorDetails is true: %v", metadataCustomMetaKey, customMetaResponseKey, cm)
+			}
+		})
+	})
+}
+
+func TestEventProcessor_RemoteAgentErrorRedaction(t *testing.T) {
+	task := &a2a.Task{ID: a2a.NewTaskID(), ContextID: a2a.NewContextID()}
+	reqCtx := &a2asrv.ExecutorContext{TaskID: task.ID, ContextID: task.ContextID}
+	realisticFailedResp := map[string]any{
+		"status": map[string]any{
+			"state":   "TASK_STATE_FAILED",
+			"message": map[string]any{"parts": []any{map[string]any{"text": "internal db connection refused"}}},
+		},
+	}
+
+	testCases := []struct {
+		name                   string
+		event                  *session.Event
+		exposeErrorDetails     bool
+		wantArtifact           bool
+		wantStatusText         string
+		wantExtraDataPart      map[string]any
+		wantResponseMetaKept   bool
+		wantCustomMetaOmitted  bool
+		wantKeptCustomMetaKeys []string
+		wantWarnCount          int
+		wantWarnContain        string
+		wantCauseContain       string
+	}{
+		{
+			name: "ADK remote peer failure redacted by default",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorMessage: "agent run failed: internal db connection refused",
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:   "remote-task-1",
+						customMetaResponseKey: realisticFailedResp,
+					},
+				},
+			},
+			wantStatusText:         "agent run failed",
+			wantKeptCustomMetaKeys: []string{customMetaTaskIDKey},
+			wantWarnCount:          1,
+			wantWarnContain:        "internal db connection refused",
+			wantCauseContain:       "internal db connection refused",
+		},
+		{
+			name: "non-ADK multi-part and duplicate failure drops all text parts",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromParts([]*genai.Part{
+						genai.NewPartFromText("query failed"),
+						genai.NewPartFromText("query failed"),
+						genai.NewPartFromText("postgres://user:pass@10.0.0.5:5432/db stack trace"),
+					}, genai.RoleModel),
+					ErrorMessage: "query failed",
+					CustomMetadata: map[string]any{
+						customMetaContextIDKey: "remote-ctx-1",
+					},
+				},
+			},
+			wantStatusText:         "agent run failed",
+			wantKeptCustomMetaKeys: []string{customMetaContextIDKey},
+			wantWarnCount:          1,
+			wantWarnContain:        "query failed",
+			wantCauseContain:       "query failed",
+		},
+		{
+			name: "remote peer failure via response metadata redacted while keeping extra DataPart",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromParts([]*genai.Part{
+						genai.NewPartFromText("agent run failed: upstream unauthorized"),
+						{InlineData: &genai.Blob{
+							Data:     []byte(`<a2a_datapart_json>{"error_type":"auth_required"}</a2a_datapart_json>`),
+							MIMEType: "text/plain",
+						}},
+					}, genai.RoleModel),
+					ErrorMessage:   "agent run failed: upstream unauthorized",
+					CustomMetadata: map[string]any{customMetaResponseKey: realisticFailedResp},
+				},
+			},
+			wantStatusText:        "agent run failed",
+			wantExtraDataPart:     map[string]any{"error_type": "auth_required"},
+			wantCustomMetaOmitted: true,
+			wantWarnCount:         1,
+			wantWarnContain:       "upstream unauthorized",
+			wantCauseContain:      "upstream unauthorized",
+		},
+		{
+			name: "remote peer failure exposed when configured",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorMessage: "agent run failed: internal db connection refused",
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:   "remote-task-1",
+						customMetaResponseKey: realisticFailedResp,
+					},
+				},
+			},
+			exposeErrorDetails:   true,
+			wantStatusText:       `llm error response: "agent run failed: internal db connection refused"`,
+			wantResponseMetaKept: true,
+			wantWarnCount:        0,
+			wantCauseContain:     "internal db connection refused",
+		},
+		{
+			name: "model backend LLM error stays relayed even when redacted",
+			event: &session.Event{
+				LLMResponse: model.LLMResponse{
+					ErrorCode:    "503",
+					ErrorMessage: "model overloaded",
+				},
+			},
+			wantStatusText:        `llm error response (code 503): "model overloaded"`,
+			wantCustomMetaOmitted: true,
+			wantWarnCount:         0,
+			wantCauseContain:      "model overloaded",
+		},
+	}
+
+	assertResponseMeta := func(t *testing.T, meta map[string]any, wantKept, wantOmitted bool, wantSiblingKeys ...string) {
+		t.Helper()
+		cm, hasContainer := meta[metadataCustomMetaKey].(map[string]any)
+		if wantOmitted {
+			if hasContainer {
+				t.Fatalf("metadata[%q] = %v, want omitted", metadataCustomMetaKey, cm)
+			}
+			return
+		}
+		if wantKept {
+			if !hasContainer {
+				t.Fatalf("metadata[%q] missing, want present with %q", metadataCustomMetaKey, customMetaResponseKey)
+			}
+			if _, hasResp := cm[customMetaResponseKey]; !hasResp {
+				t.Fatalf("metadata[%q] missing %q: %v", metadataCustomMetaKey, customMetaResponseKey, cm)
+			}
+			return
+		}
+		if hasContainer {
+			if _, hasResp := cm[customMetaResponseKey]; hasResp {
+				t.Fatalf("metadata[%q] still contains %q: %v", metadataCustomMetaKey, customMetaResponseKey, cm)
+			}
+		}
+		for _, key := range wantSiblingKeys {
+			if !hasContainer {
+				t.Fatalf("metadata[%q] missing, want preserved sibling key %q", metadataCustomMetaKey, key)
+			}
+			if _, ok := cm[key]; !ok {
+				t.Fatalf("metadata[%q] lost sibling key %q: %v", metadataCustomMetaKey, key, cm)
+			}
+		}
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			warns := &warnLogRecorder{}
+			ctx := log.AttachLogger(t.Context(), slog.New(warns))
+			processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), tc.exposeErrorDetails)
+
+			artifact, err := processor.process(ctx, tc.event)
+			if err != nil {
+				t.Fatalf("processor.process() error = %v, want nil", err)
+			}
+			if (artifact != nil) != tc.wantArtifact {
+				t.Fatalf("processor.process() artifact = %v, wantArtifact=%v", artifact, tc.wantArtifact)
+			}
+			if processor.failedCause == nil || !strings.Contains(processor.failedCause.Error(), tc.wantCauseContain) {
+				t.Fatalf("failedCause = %v, want containing %q", processor.failedCause, tc.wantCauseContain)
+			}
+
+			finalStatus := processor.makeFinalStatusUpdate()
+			if finalStatus == nil || finalStatus.Status.State != a2a.TaskStateFailed {
+				t.Fatalf("finalStatus = %v, want TaskStateFailed", finalStatus)
+			}
+			gotParts := finalStatus.Status.Message.Parts
+			wantLen := 1
+			if tc.wantExtraDataPart != nil {
+				wantLen = 2
+			}
+			if len(gotParts) != wantLen {
+				t.Fatalf("len(Parts) = %d, want %d (%v)", len(gotParts), wantLen, gotParts)
+			}
+			if gotParts[0].Text() != tc.wantStatusText {
+				t.Fatalf("Parts[0].Text() = %q, want %q", gotParts[0].Text(), tc.wantStatusText)
+			}
+			if tc.wantExtraDataPart != nil {
+				if diff := cmp.Diff(tc.wantExtraDataPart, gotParts[1].Data()); diff != "" {
+					t.Fatalf("Parts[1].Data() mismatch (-want,+got):\n%s", diff)
+				}
+			}
+
+			assertResponseMeta(t, finalStatus.Metadata, tc.wantResponseMetaKept, tc.wantCustomMetaOmitted, tc.wantKeptCustomMetaKeys...)
+
+			gotWarns := warns.agentRunFailedWarns()
+			if len(gotWarns) != tc.wantWarnCount {
+				t.Fatalf("got %d warn logs, want %d", len(gotWarns), tc.wantWarnCount)
+			}
+			if tc.wantWarnCount > 0 && !strings.Contains(gotWarns[0].errText, tc.wantWarnContain) {
+				t.Fatalf("logged error = %q, want containing %q", gotWarns[0].errText, tc.wantWarnContain)
+			}
+		})
+	}
+
+	t.Run("ErrorCode-only remote artifact event preserves text and strips response metadata", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+
+		ev := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content:   genai.NewContentFromText("partial answer before limit", genai.RoleModel),
+				ErrorCode: "MAX_TOKENS",
+				CustomMetadata: map[string]any{
+					customMetaTaskIDKey:   "remote-task-1",
+					customMetaResponseKey: map[string]any{"status": map[string]any{"state": "TASK_STATE_WORKING"}},
+				},
+			},
+		}
+		artifact, err := processor.process(ctx, ev)
+		if err != nil {
+			t.Fatalf("processor.process() error = %v", err)
+		}
+		if artifact == nil || len(artifact.Artifact.Parts) != 1 || artifact.Artifact.Parts[0].Text() != "partial answer before limit" {
+			t.Fatalf("artifact = %v, want 1 text part preserving peer answer", artifact)
+		}
+		assertResponseMeta(t, artifact.Metadata, false, false, customMetaTaskIDKey)
+	})
+
+	t.Run("second non-ADK remote peer failure still strips raw error from artifact", func(t *testing.T) {
+		warns := &warnLogRecorder{}
+		ctx := log.AttachLogger(t.Context(), slog.New(warns))
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+
+		first := &session.Event{
+			LLMResponse: model.LLMResponse{
+				ErrorMessage:   "agent run failed: first failure",
+				CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-1"},
+			},
+		}
+		second := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content:        genai.NewContentFromText("postgres://secret-second-failure", genai.RoleModel),
+				ErrorMessage:   "postgres://secret-second-failure",
+				CustomMetadata: map[string]any{customMetaTaskIDKey: "remote-task-2"},
+			},
+		}
+		if _, err := processor.process(ctx, first); err != nil {
+			t.Fatalf("first processor.process() error = %v", err)
+		}
+		artifact, err := processor.process(ctx, second)
+		if err != nil {
+			t.Fatalf("second processor.process() error = %v", err)
+		}
+		if artifact != nil {
+			t.Fatalf("second processor.process() artifact = %v, want nil (raw error text must be stripped)", artifact)
+		}
+		finalStatus := processor.makeFinalStatusUpdate()
+		if len(finalStatus.Status.Message.Parts) != 1 || finalStatus.Status.Message.Parts[0].Text() != "agent run failed" {
+			t.Fatalf("finalStatus parts = %v, want single redacted part", finalStatus.Status.Message.Parts)
+		}
+	})
+
+	t.Run("model backend LLM error with content still emits artifact", func(t *testing.T) {
+		processor := newEventProcessor(reqCtx, invocationMeta{}, nil, newLegacyArtifactMaker(reqCtx), false)
+		ev := &session.Event{
+			LLMResponse: model.LLMResponse{
+				Content:      genai.NewContentFromText("partial model output", genai.RoleModel),
+				ErrorMessage: "model overloaded",
+			},
+		}
+		artifact, err := processor.process(t.Context(), ev)
+		if err != nil {
+			t.Fatalf("processor.process() error = %v", err)
+		}
+		if artifact == nil || len(artifact.Artifact.Parts) != 1 || artifact.Artifact.Parts[0].Text() != "partial model output" {
+			t.Fatalf("artifact = %v, want model output artifact", artifact)
+		}
+		finalStatus := processor.makeFinalStatusUpdate()
+		if len(finalStatus.Status.Message.Parts) != 2 || finalStatus.Status.Message.Parts[0].Text() != `llm error response: "model overloaded"` {
+			t.Fatalf("finalStatus parts = %v, want relayed model error + partial content", finalStatus.Status.Message.Parts)
 		}
 	})
 }
