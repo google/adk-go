@@ -1479,35 +1479,12 @@ func TestExecuteSQL_WriteModeProtectedConcurrentFirstCallsCreateOneSession(t *te
 	// The first caller starts the creation; the second joins its cr.
 	waiting := newDoneSignalContext(t.Context())
 	first, second := sameSessionContexts(t, t.Context(), waiting)
-	firstDone := make(chan struct {
-		got map[string]any
-		err error
-	}, 1)
-	go func() {
-		got, err := tl.Run(first, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		firstDone <- struct {
-			got map[string]any
-			err error
-		}{got, err}
-	}()
+	firstDone := runSQLAsync(tl, first)
 	<-started
-	secondDone := make(chan struct {
-		got map[string]any
-		err error
-	}, 1)
-	go func() {
-		got, err := tl.Run(second, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		secondDone <- struct {
-			got map[string]any
-			err error
-		}{got, err}
-	}()
+	secondDone := runSQLAsync(tl, second)
 	<-waiting.waiting
 	close(release)
-	for _, done := range []chan struct {
-		got map[string]any
-		err error
-	}{firstDone, secondDone} {
+	for _, done := range []<-chan runResult{firstDone, secondDone} {
 		got := <-done
 		if got.err != nil || got.got["status"] != "SUCCESS" {
 			t.Errorf("Run() = %v, %v, want SUCCESS", got.got, got.err)
@@ -1535,6 +1512,21 @@ func sameSessionContexts(t *testing.T, base, other context.Context) (agent.Conte
 		t.Fatalf("session Create() error = %v", err)
 	}
 	return newToolContextInSession(t, base, created.Session), newToolContextInSession(t, other, created.Session)
+}
+
+type runResult struct {
+	got map[string]any
+	err error
+}
+
+// runSQLAsync runs execute_sql in the background and returns its result.
+func runSQLAsync(tl runnable, ctx agent.Context) <-chan runResult {
+	done := make(chan runResult, 1)
+	go func() {
+		got, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
+		done <- runResult{got, err}
+	}()
+	return done
 }
 
 // TestExecuteSQL_WriteModeProtectedCanceledLeaderDoesNotFailWaiters checks
@@ -1571,15 +1563,7 @@ func TestExecuteSQL_WriteModeProtectedCanceledLeaderDoesNotFailWaiters(t *testin
 	}()
 	<-entered
 
-	type runResult struct {
-		got map[string]any
-		err error
-	}
-	waiterDone := make(chan runResult, 1)
-	go func() {
-		got, err := tl.Run(waiter, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		waiterDone <- runResult{got, err}
-	}()
+	waiterDone := runSQLAsync(tl, waiter)
 	<-waiting.waiting
 	cancelLeader()
 	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
@@ -1618,19 +1602,11 @@ func TestExecuteSQL_WriteModeProtectedCanceledWaiterReturnsPromptly(t *testing.T
 	waiterCtx, cancelWaiter := context.WithCancel(t.Context())
 	waiting := newDoneSignalContext(waiterCtx)
 	leader, waiter := sameSessionContexts(t, t.Context(), waiting)
-	type runResult struct {
-		got map[string]any
-		err error
-	}
 	var releaseOnce sync.Once
 	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseGate)
 
-	leaderDone := make(chan runResult, 1)
-	go func() {
-		got, err := tl.Run(leader, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		leaderDone <- runResult{got, err}
-	}()
+	leaderDone := runSQLAsync(tl, leader)
 	<-entered
 
 	waiterErr := make(chan error, 1)
@@ -1728,26 +1704,13 @@ func TestExecuteSQL_WriteModeProtectedFailedCreationSharedWithWaiters(t *testing
 
 	waiting := newDoneSignalContext(t.Context())
 	leader, waiter := sameSessionContexts(t, t.Context(), waiting)
-	type runResult struct {
-		got map[string]any
-		err error
-	}
-	leaderDone := make(chan runResult, 1)
-	go func() {
-		got, err := tl.Run(leader, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		leaderDone <- runResult{got, err}
-	}()
+	leaderDone := runSQLAsync(tl, leader)
 	<-entered
-
-	waiterDone := make(chan runResult, 1)
-	go func() {
-		got, err := tl.Run(waiter, map[string]any{"project_id": "p", "query": "SELECT 1"})
-		waiterDone <- runResult{got, err}
-	}()
+	waiterDone := runSQLAsync(tl, waiter)
 	<-waiting.waiting
 	releaseGate()
 
-	for _, done := range []chan runResult{leaderDone, waiterDone} {
+	for _, done := range []<-chan runResult{leaderDone, waiterDone} {
 		got := <-done
 		if got.err != nil || got.got["status"] != "ERROR" {
 			t.Errorf("Run() = %v, %v, want an ERROR result", got.got, got.err)
