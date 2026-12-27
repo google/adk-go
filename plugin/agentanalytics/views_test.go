@@ -6593,6 +6593,78 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 		}
 	})
 
+	t.Run("hitl_requests_are_not_tool_calls", func(t *testing.T) {
+		const custom = "adk_request_input_custom"
+		var rows []map[string]any
+		add := func(kind, name string) {
+			n := len(rows)
+			rows = append(rows, map[string]any{
+				"session_id": "s", "invocation_id": "i", "user_id": "u", "agent": "helper",
+				"timestamp": time.Unix(int64(n), 0), "event_id": strconv.Itoa(n), "event_type": kind,
+				columnContent: fmt.Sprintf(`{"tool":%q,"args":{}}`, name),
+			})
+		}
+		add(EventToolStarting, "adk_request_credential")
+		add(EventHITLCredentialRequest, "adk_request_credential")
+		// Three attempts to get confirmation must not trigger the tool loop detector.
+		for range 3 {
+			add(EventToolStarting, "adk_request_confirmation")
+		}
+		add(EventHITLConfirmationRequest, "adk_request_confirmation")
+		add(EventToolStarting, "adk_request_input")
+		add(EventHITLInputRequest, "adk_request_input")
+		add(EventToolStarting, "transfer_to_agent")
+		add(EventToolStarting, custom)
+
+		single := rows
+
+		// Framework calls must not split a real run of identical tool calls.
+		add(EventToolStarting, "adk_request_input")
+		add(EventToolStarting, custom)
+		add(EventToolStarting, custom)
+
+		for _, def := range defaultDefs {
+			check := func(input []map[string]any, wantCount int64, wantLoop bool) evalViewExecResultRow {
+				t.Helper()
+				got := executeEvalViewSQL(t, def.Query, input)
+				if len(got) != 1 {
+					t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
+				}
+				r := got[0]
+				if r.ToolCallCount != wantCount || r.MaxConsecutiveIdenticalToolCalls != wantCount || r.HasToolLoop != wantLoop {
+					t.Errorf("%s tool metrics = (%d, %d, %v), want (%d, %d, %v)",
+						def.Name, r.ToolCallCount, r.MaxConsecutiveIdenticalToolCalls, r.HasToolLoop, wantCount, wantCount, wantLoop)
+				}
+				return r
+			}
+			r := check(single, 1, false)
+			if !slices.Equal(r.DistinctToolsUsed, []string{custom}) {
+				t.Errorf("%s should report only the custom tool, got %d distinct tools", def.Name, len(r.DistinctToolsUsed))
+			}
+			turns, _ := r.Trace["turns"].([]any)
+			if len(turns) != 1 {
+				t.Fatalf("%s returned %d turns, want 1", def.Name, len(turns))
+			}
+			turn, _ := turns[0].(map[string]any)
+			events, _ := turn["events"].([]any)
+			want := []string{"adk_request_credential", "adk_request_confirmation", "adk_request_input", custom}
+			if len(events) != len(want) {
+				t.Fatalf("%s returned %d trace events, want %d", def.Name, len(events), len(want))
+			}
+			for i, name := range want {
+				event, _ := events[i].(map[string]any)
+				content, _ := event["content"].(map[string]any)
+				wantParts := []any{map[string]any{
+					"function_call": map[string]any{"name": name, "args": map[string]any{}},
+				}}
+				if !cmp.Equal(content["parts"], wantParts) {
+					t.Errorf("%s event %d has the wrong function call", def.Name, i)
+				}
+			}
+			check(rows, 3, true)
+		}
+	})
+
 	t.Run("deduplicates_retried_event_id_and_preserves_empty_event_id_and_prefers_clean_copy", func(t *testing.T) {
 		lookupTool := &declaredTool{
 			fakeTool: fakeTool{name: "lookup_item", description: "Looks up an item"},

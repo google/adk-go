@@ -703,7 +703,14 @@ const evalViewCTEsTemplate = `WITH
       *,
       (
         event_type = 'TOOL_STARTING'
-        AND COALESCE(tool_name, '') != 'transfer_to_agent'
+        -- Transfers and requests for human input have their own trace events.
+        -- Unlike ADK Python, Go still counts starts with a missing tool name.
+        AND COALESCE(tool_name, '') NOT IN (
+          'transfer_to_agent',
+          'adk_request_credential',
+          'adk_request_confirmation',
+          'adk_request_input'
+        )
       ) AS is_tool_call,
       CASE
         WHEN event_type != 'AGENT_RESPONSE' THEN NULL
@@ -850,14 +857,7 @@ const evalViewCTEsTemplate = `WITH
             'parts', JSON_ARRAY(JSON_OBJECT('text', message_text))
           )
         WHEN
-          (
-            is_tool_call
-            AND COALESCE(tool_name, '') NOT IN (
-              'adk_request_credential',
-              'adk_request_confirmation',
-              'adk_request_input'
-            )
-          )
+          is_tool_call
           OR event_type IN (
             'HITL_CREDENTIAL_REQUEST',
             'HITL_CONFIRMATION_REQUEST',
