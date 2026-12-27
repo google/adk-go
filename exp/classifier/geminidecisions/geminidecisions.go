@@ -314,49 +314,82 @@ func (c *Classifier) Classify(
 		return nil, err
 	}
 
-	var (
-		vertexAI bool
-		apiKey   string
-	)
-	if c.vertexAI != nil {
-		vertexAI = *c.vertexAI
-	} else {
-		apiKey = c.resolveAPIKey()
-		vertexAI = apiKey == "" && isEnterpriseModeEnabled()
-		if err := checkBackendOptions(vertexAI, c.apiKey, c.project, c.location, c.credentials); err != nil {
-			return nil, err
-		}
+	vertexAI, apiKey, err := c.resolveBackend()
+	if err != nil {
+		return nil, err
+	}
+	names, normalized, wireQuestions, err := prepareQuestions(questions)
+	if err != nil {
+		return nil, err
+	}
+	if !vertexAI && apiKey == "" {
+		return nil, fmt.Errorf("%w: set GOOGLE_API_KEY or GEMINI_API_KEY, or pass Config.APIKey", ErrMissingAPIKey)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
+	respBytes, blocked, err := c.sendRequest(ctx, vertexAI, apiKey, wireRequest{
+		Model:     c.model,
+		Input:     wireInput,
+		Questions: wireQuestions,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if blocked {
+		return refusalResponse(names), nil
+	}
+	return parseResponse(respBytes, names, normalized)
+}
+
+func (c *Classifier) resolveBackend() (bool, string, error) {
+	if c.vertexAI != nil {
+		var apiKey string
+		if !*c.vertexAI {
+			apiKey = c.resolveAPIKey()
+		}
+		return *c.vertexAI, apiKey, nil
+	}
+	apiKey := c.resolveAPIKey()
+	vertexAI := apiKey == "" && isEnterpriseModeEnabled()
+	if err := checkBackendOptions(vertexAI, c.apiKey, c.project, c.location, c.credentials); err != nil {
+		return false, "", err
+	}
+	return vertexAI, apiKey, nil
+}
+
+func prepareQuestions(questions map[string]classifier.Question) (
+	[]string,
+	map[string]classifier.Question,
+	map[string]wireQuestion,
+	error,
+) {
 	names := slices.Sorted(maps.Keys(questions))
 	normalized := make(map[string]classifier.Question, len(questions))
 	wireQuestions := make(map[string]wireQuestion, len(questions))
 	for _, name := range names {
 		q := questions[name]
 		if err := classifier.ValidateQuestion(q); err != nil {
-			return nil, fmt.Errorf("question %q: %w", name, err)
+			return nil, nil, nil, fmt.Errorf("question %q: %w", name, err)
 		}
 		norm := cloneQuestion(derefQuestion(q))
 		normalized[name] = norm
 		wq, err := questionToWire(name, norm)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		wireQuestions[name] = wq
 	}
+	return names, normalized, wireQuestions, nil
+}
 
-	if !vertexAI {
-		if apiKey == "" {
-			apiKey = c.resolveAPIKey()
-		}
-		if apiKey == "" {
-			return nil, fmt.Errorf("%w: set GOOGLE_API_KEY or GEMINI_API_KEY, or pass Config.APIKey", ErrMissingAPIKey)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
+func (c *Classifier) sendRequest(
+	ctx context.Context,
+	vertexAI bool,
+	apiKey string,
+	payload wireRequest,
+) ([]byte, bool, error) {
 	location := c.location
 	if location == "" {
 		location = DefaultVertexLocation
@@ -371,22 +404,18 @@ func (c *Classifier) Classify(
 	}
 	toGoogle := isGoogleAPIBaseURL(baseURL)
 	if vertexAI && c.credentials == nil && !toGoogle {
-		return nil, fmt.Errorf("%w: Application Default Credentials are only sent to https://*.googleapis.com hosts; pass Config.Credentials for another BaseURL", ErrInvalidConfig)
+		return nil, false, fmt.Errorf("%w: Application Default Credentials are only sent to https://*.googleapis.com hosts; pass Config.Credentials for another BaseURL", ErrInvalidConfig)
 	}
 
-	bodyBytes, err := json.Marshal(wireRequest{
-		Model:     c.model,
-		Input:     wireInput,
-		Questions: wireQuestions,
-	})
+	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("%w: encoding request payload", classifier.ErrInvalidInput)
+		return nil, false, fmt.Errorf("%w: encoding request payload", classifier.ErrInvalidInput)
 	}
 
 	transport, perRequestTimeout := c.transportForRequest()
 	attemptCtx := ctx
-	var cancel context.CancelFunc
 	if perRequestTimeout > 0 {
+		var cancel context.CancelFunc
 		attemptCtx, cancel = context.WithTimeout(ctx, perRequestTimeout)
 		defer cancel()
 	}
@@ -397,51 +426,10 @@ func (c *Classifier) Classify(
 		quotaProject string
 	)
 	if vertexAI {
-		creds, err := c.vertexCredentials(ctx, attemptCtx)
+		endpoint, authHeader, quotaProject, err = c.vertexEndpointAndAuth(ctx, attemptCtx, baseURL, location)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		tok, err := creds.Token(attemptCtx)
-		if err != nil {
-			return nil, sanitizeAuthError(ctx, err)
-		}
-		if tok == nil || tok.Value == "" {
-			return nil, fmt.Errorf("%w: credentials returned an empty access token", ErrCredentials)
-		}
-		project := c.project
-		if project == "" {
-			project = os.Getenv("GOOGLE_CLOUD_PROJECT")
-		}
-		if project == "" && c.credentials == nil {
-			p, err := creds.ProjectID(attemptCtx)
-			if err != nil {
-				return nil, sanitizeAuthError(ctx, err)
-			}
-			project = p
-		}
-		// Unlike adk-python (src/google/adk/labs/classifiers/_gemini_decisions_classifier.py:560-574),
-		// Go does not directly probe the GCE metadata server for explicit credentials or file ADC
-		// without project_id, avoiding a direct compute/metadata dependency (tracked as follow-up).
-		if project == "" {
-			return nil, fmt.Errorf("%w: Vertex AI requires a Google Cloud project; set GOOGLE_CLOUD_PROJECT or pass Config.Project", ErrInvalidConfig)
-		}
-		if err := checkProjectID(project); err != nil {
-			return nil, err
-		}
-		// Unlike adk-python (src/google/adk/labs/classifiers/_gemini_decisions_classifier.py:599-601),
-		// creds.QuotaProjectID preserves cloud.google.com/go/auth's GOOGLE_CLOUD_QUOTA_PROJECT
-		// fallback on explicit credentials when no quota project provider is configured.
-		qp, err := creds.QuotaProjectID(attemptCtx)
-		if err != nil {
-			return nil, sanitizeAuthError(ctx, err)
-		}
-		quotaProject = qp
-		authHeader = "Bearer " + tok.Value
-		apiVer := c.apiVersion
-		if apiVer == "" {
-			apiVer = DefaultVertexAPIVersion
-		}
-		endpoint = baseURL + "/" + apiVer + "/projects/" + project + "/locations/" + location + "/decisions"
 	} else {
 		apiVer := c.apiVersion
 		if apiVer == "" {
@@ -452,7 +440,7 @@ func (c *Classifier) Classify(
 
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return nil, fmt.Errorf("%w: invalid request URL", ErrInvalidConfig)
+		return nil, false, fmt.Errorf("%w: invalid request URL", ErrInvalidConfig)
 	}
 	if vertexAI {
 		req.Header.Set("Authorization", authHeader)
@@ -476,22 +464,82 @@ func (c *Classifier) Classify(
 	// adds client-label context support (matching exp/classifier/llm.go and typesafe).
 	req.Header = version.WithTrackingHeaders(req.Header, trackingDest)
 
+	return roundTripAndRead(ctx, transport, req)
+}
+
+func (c *Classifier) vertexEndpointAndAuth(
+	ctx, attemptCtx context.Context,
+	baseURL, location string,
+) (endpoint, authHeader, quotaProject string, err error) {
+	creds, err := c.vertexCredentials(ctx, attemptCtx)
+	if err != nil {
+		return "", "", "", err
+	}
+	tok, err := creds.Token(attemptCtx)
+	if err != nil {
+		return "", "", "", sanitizeAuthError(ctx, err)
+	}
+	if tok == nil || tok.Value == "" {
+		return "", "", "", fmt.Errorf("%w: credentials returned an empty access token", ErrCredentials)
+	}
+	project := c.project
+	if project == "" {
+		project = os.Getenv("GOOGLE_CLOUD_PROJECT")
+	}
+	if project == "" && c.credentials == nil {
+		p, projErr := creds.ProjectID(attemptCtx)
+		if projErr != nil {
+			return "", "", "", sanitizeAuthError(ctx, projErr)
+		}
+		project = p
+	}
+	// Unlike adk-python (src/google/adk/labs/classifiers/_gemini_decisions_classifier.py:560-574),
+	// Go does not directly probe the GCE metadata server for explicit credentials or file ADC
+	// without project_id, avoiding a direct compute/metadata dependency (tracked as follow-up).
+	if project == "" {
+		return "", "", "", fmt.Errorf("%w: Vertex AI requires a Google Cloud project; set GOOGLE_CLOUD_PROJECT or pass Config.Project", ErrInvalidConfig)
+	}
+	if projErr := checkProjectID(project); projErr != nil {
+		return "", "", "", projErr
+	}
+	// Unlike adk-python (src/google/adk/labs/classifiers/_gemini_decisions_classifier.py:599-601),
+	// creds.QuotaProjectID preserves cloud.google.com/go/auth's GOOGLE_CLOUD_QUOTA_PROJECT
+	// fallback on explicit credentials when no quota project provider is configured.
+	quotaProject, err = creds.QuotaProjectID(attemptCtx)
+	if err != nil {
+		return "", "", "", sanitizeAuthError(ctx, err)
+	}
+	apiVer := c.apiVersion
+	if apiVer == "" {
+		apiVer = DefaultVertexAPIVersion
+	}
+	endpoint = baseURL + "/" + apiVer + "/projects/" + project + "/locations/" + location + "/decisions"
+	return endpoint, "Bearer " + tok.Value, quotaProject, nil
+}
+
+// roundTripAndRead executes req on transport and returns either the bounded 2xx
+// response body or blocked=true when an HTTP 400 payload carries a safety block code.
+func roundTripAndRead(
+	ctx context.Context,
+	transport http.RoundTripper,
+	req *http.Request,
+) ([]byte, bool, error) {
 	if transport == nil {
-		return nil, errors.New("geminidecisions: transport error: no HTTP transport configured")
+		return nil, false, errors.New("geminidecisions: transport error: no HTTP transport configured")
 	}
 	resp, err := transport.RoundTrip(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, false, ctxErr
 		}
-		return nil, sanitizeTransportError(err)
+		return nil, false, sanitizeTransportError(err)
 	}
 	if resp == nil {
-		return nil, errors.New("geminidecisions: transport returned nil response")
+		return nil, false, errors.New("geminidecisions: transport returned nil response")
 	}
 	if resp.Body == nil {
 		if resp.ContentLength > 0 {
-			return nil, errors.New("geminidecisions: transport returned nil response body with positive content length")
+			return nil, false, errors.New("geminidecisions: transport returned nil response body with positive content length")
 		}
 		resp.Body = http.NoBody
 	}
@@ -501,15 +549,15 @@ func (c *Classifier) Classify(
 		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
 		if readErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return nil, false, ctxErr
 			}
-			return nil, sanitizeTransportError(readErr)
+			return nil, false, sanitizeTransportError(readErr)
 		}
 		code := extractStringErrorCode(errBody)
 		if _, blocked := blockedCodes[code]; blocked {
-			return refusalResponse(names), nil
+			return nil, true, nil
 		}
-		return nil, &APIError{
+		return nil, false, &APIError{
 			StatusCode: http.StatusBadRequest,
 			RequestID:  extractRequestID(resp.Header),
 			ErrorCode:  sanitizeErrorCode(code),
@@ -519,20 +567,20 @@ func (c *Classifier) Classify(
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
-		return nil, newStatusAPIError(resp.StatusCode, resp.Header)
+		return nil, false, newStatusAPIError(resp.StatusCode, resp.Header)
 	}
 
 	respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if readErr != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, false, ctxErr
 		}
-		return nil, sanitizeTransportError(readErr)
+		return nil, false, sanitizeTransportError(readErr)
 	}
 	if len(respBytes) > maxResponseBytes {
-		return nil, fmt.Errorf("%w: response body exceeds %d bytes", ErrMalformedResponse, maxResponseBytes)
+		return nil, false, fmt.Errorf("%w: response body exceeds %d bytes", ErrMalformedResponse, maxResponseBytes)
 	}
-	return parseResponse(respBytes, names, normalized)
+	return respBytes, false, nil
 }
 
 func (c *Classifier) resolveAPIKey() string {
@@ -878,15 +926,23 @@ func mediaBlockType(mimeType string) (string, string) {
 	}
 }
 
+func renderInstructions(name string, raw any) (string, error) {
+	if raw == nil {
+		return "", fmt.Errorf("%w: geminidecisions requires instructions for question %q", classifier.ErrInvalidQuestion, name)
+	}
+	instr, err := renderJSONContent(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: question %q instructions: %w", classifier.ErrInvalidQuestion, name, err)
+	}
+	return instr, nil
+}
+
 func questionToWire(name string, q classifier.Question) (wireQuestion, error) {
 	switch v := q.(type) {
 	case classifier.Choice:
-		if v.Instructions == nil {
-			return wireQuestion{}, fmt.Errorf("%w: geminidecisions requires instructions for question %q", classifier.ErrInvalidQuestion, name)
-		}
-		instr, err := renderJSONContent(v.Instructions)
+		instr, err := renderInstructions(name, v.Instructions)
 		if err != nil {
-			return wireQuestion{}, fmt.Errorf("%w: question %q instructions: %w", classifier.ErrInvalidQuestion, name, err)
+			return wireQuestion{}, err
 		}
 		criteria := make(map[string]string, len(v.Criteria))
 		for _, label := range slices.Sorted(maps.Keys(v.Criteria)) {
@@ -908,12 +964,9 @@ func questionToWire(name string, q classifier.Question) (wireQuestion, error) {
 		}, nil
 
 	case classifier.Binary:
-		if v.Instructions == nil {
-			return wireQuestion{}, fmt.Errorf("%w: geminidecisions requires instructions for question %q", classifier.ErrInvalidQuestion, name)
-		}
-		instr, err := renderJSONContent(v.Instructions)
+		instr, err := renderInstructions(name, v.Instructions)
 		if err != nil {
-			return wireQuestion{}, fmt.Errorf("%w: question %q instructions: %w", classifier.ErrInvalidQuestion, name, err)
+			return wireQuestion{}, err
 		}
 		wq := wireQuestion{
 			Type:         "noul",
@@ -930,12 +983,9 @@ func questionToWire(name string, q classifier.Question) (wireQuestion, error) {
 
 	default:
 		sc := q.(classifier.Score)
-		if sc.Instructions == nil {
-			return wireQuestion{}, fmt.Errorf("%w: geminidecisions requires instructions for question %q", classifier.ErrInvalidQuestion, name)
-		}
-		instr, err := renderJSONContent(sc.Instructions)
+		instr, err := renderInstructions(name, sc.Instructions)
 		if err != nil {
-			return wireQuestion{}, fmt.Errorf("%w: question %q instructions: %w", classifier.ErrInvalidQuestion, name, err)
+			return wireQuestion{}, err
 		}
 		criteria := make([]string, len(sc.Criteria))
 		for i, level := range sc.Criteria {
