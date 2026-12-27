@@ -241,10 +241,8 @@ func TestPluginManager_CallbackPanicBecomesAnError(t *testing.T) {
 			// the panic value nor the stack may travel in it. They go to the
 			// span instead; TestPluginManager_CallbackPanicReachesTheSpan
 			// covers that half.
-			for _, leaked := range []string{pluginPanicValue, "\nstack: ", "goroutine "} {
-				if strings.Contains(err.Error(), leaked) {
-					t.Errorf("the error carries %q, want it redacted:\n%v", leaked, err)
-				}
+			if leaked := leakedPanicDetail(err); leaked != "" {
+				t.Errorf("the error carries %q, want it redacted:\n%v", leaked, err)
 			}
 			// The stack and the panic value must not reach the model. A
 			// plugin runs for a sub-agent call too, so this error becomes a
@@ -351,6 +349,19 @@ func recordPanicOnSpan(t *testing.T, capture string, cfg func(*plugin.Config), c
 	return recorded, status
 }
 
+// leakedPanicDetail returns the first piece of a recovered panic that err
+// still carries, or "" when err is redacted. The caller's error text is what
+// reaches a client, so the panic value and either spelling of the stack are
+// the three things it may never contain.
+func leakedPanicDetail(err error) string {
+	for _, leaked := range []string{pluginPanicValue, "\nstack: ", "goroutine "} {
+		if strings.Contains(err.Error(), leaked) {
+			return leaked
+		}
+	}
+	return ""
+}
+
 func carries(recorded []string, want ...string) bool {
 	return slices.ContainsFunc(recorded, func(msg string) bool {
 		for _, w := range want {
@@ -435,6 +446,23 @@ func TestPluginManager_CallbackPanicReachesTheSpan(t *testing.T) {
 				}
 				if onSpan := carries(recorded, pluginPanicValue, cb.callback); onSpan != tc.wantOnSpan {
 					t.Errorf("the panic value is on the span = %v, want %v; recorded %q", onSpan, tc.wantOnSpan, recorded)
+				}
+				// Capture mode decides what the span carries, never what the
+				// caller is handed: runErr travels to a client as its own
+				// text on every transport. Asserted in both modes because a
+				// leak written into the SPAN_ONLY branch would otherwise pass
+				// here and in the redaction test above, which runs on the
+				// default capture setting alone.
+				if leaked := leakedPanicDetail(runErr); leaked != "" {
+					t.Errorf("the run error carries %q under capture %q, want it redacted:\n%v", leaked, tc.capture, runErr)
+				}
+				// Redaction must not have cost the error its attribution: a
+				// deployment with several plugins reads these two names to
+				// tell which one failed.
+				for _, want := range []string{`plugin "panicker"`, cb.callback} {
+					if !strings.Contains(runErr.Error(), want) {
+						t.Errorf("the run error does not mention %q:\n%v", want, runErr)
+					}
 				}
 			})
 		}

@@ -16,6 +16,7 @@ package vertexai
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -324,5 +325,18 @@ func TestAddSessionToMemory_TimestampErrorsOmitState(t *testing.T) {
 				t.Error("invalid timestamp reached GenerateMemories")
 			}
 		})
+	}
+}
+
+func TestUnsupportedMethods(t *testing.T) {
+	svc := newTestMemoryService(t, &fakeMemoryBank{}, "")
+	if err := svc.AddEventsToMemory(t.Context(), &memory.AddEventsRequest{}); !errors.Is(err, memory.ErrAddEventsUnsupported) {
+		t.Errorf("AddEventsToMemory() error = %v, want ErrAddEventsUnsupported", err)
+	}
+	if err := svc.AddMemory(t.Context(), &memory.AddMemoryRequest{}); !errors.Is(err, memory.ErrAddMemoryUnsupported) {
+		t.Errorf("AddMemory() error = %v, want ErrAddMemoryUnsupported", err)
+	}
+	if err := svc.DeleteMemory(t.Context(), &memory.DeleteRequest{}); !errors.Is(err, memory.ErrDeleteUnsupported) {
+		t.Errorf("DeleteMemory() error = %v, want ErrDeleteUnsupported", err)
 	}
 }

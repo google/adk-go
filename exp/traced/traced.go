@@ -51,7 +51,7 @@ import (
 // the provider and backend of the innermost model, which a wrapper outside ADK
 // cannot report itself.
 func GenerateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
-	served := innermost(m)
+	served := genaiprovider.Innermost(m)
 	backend := googlellm.GetGoogleLLMVariant(served)
 	params := telemetry.GenerateContentParams{
 		ModelName:    m.Name(),
@@ -74,21 +74,6 @@ func GenerateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 			}
 		}
 	})
-}
-
-// innermost follows m's Unwrap methods to the model that serves its calls.
-func innermost(m model.LLM) model.LLM {
-	for {
-		w, ok := m.(interface{ Unwrap() model.LLM })
-		if !ok {
-			return m
-		}
-		inner := w.Unwrap()
-		if inner == nil {
-			return m
-		}
-		m = inner
-	}
 }
 
 // RunTool runs call, a call of t, with run and returns run's result. t is nil

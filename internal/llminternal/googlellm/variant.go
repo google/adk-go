@@ -107,30 +107,27 @@ func IsGeminiAPIVariant(llm model.LLM) bool {
 	return GetGoogleLLMVariant(llm) == genai.BackendGeminiAPI
 }
 
-// IsGemini3xLive returns true for Gemini 3.x Live models, and for current Live
-// models whose names have no version number, other than Live Translate. For a
-// name with no version number it follows adk-python's
-// _is_gemini_3_or_newer_live; a numbered name has to start with "gemini-3.".
-func IsGemini3xLive(model string) bool {
+// IsGemini3OrNewerLive returns true for Gemini 3 and later Live models,
+// including current Live models whose names have no version number, other than
+// Live Translate. Follows adk-python's _is_gemini_3_or_newer_live.
+func IsGemini3OrNewerLive(model string) bool {
 	name := extractModelName(model)
-	return (strings.HasPrefix(name, "gemini-3.") || isCurrentUnnumberedGemini(name)) &&
+	version, _ := extractGeminiVersion(model)
+	return (version >= 3 || isCurrentUnnumberedGemini(name)) &&
 		strings.Contains(name, "-live") && !isGeminiLiveTranslate(model)
 }
 
-// IsUnnumberedGeminiLive returns true for the models IsGemini3xLive matches
-// whose names have no version number.
-func IsUnnumberedGeminiLive(model string) bool {
-	return isCurrentUnnumberedGemini(extractModelName(model)) && IsGemini3xLive(model)
+// IsGemini4OrNewerLive returns true for the models IsGemini3OrNewerLive matches
+// that are Gemini 4 or later, or whose names have no version number.
+func IsGemini4OrNewerLive(model string) bool {
+	version, numbered := extractGeminiVersion(model)
+	return (!numbered || version >= 4) && IsGemini3OrNewerLive(model)
 }
 
-// isGeminiLiveTranslate reports whether model is Gemini 3.5 Live Translate, or
-// a current Live Translate model whose name has no version number.
+// isGeminiLiveTranslate reports whether model is a Gemini Live Translate model
+// of any version.
 func isGeminiLiveTranslate(model string) bool {
-	name := extractModelName(model)
-	if isCurrentUnnumberedGemini(name) {
-		return strings.Contains(name, "-live-translate")
-	}
-	return strings.HasPrefix(name, "gemini-3.5-live-translate")
+	return IsGeminiModel(model) && strings.Contains(extractModelName(model), "-live-translate")
 }
 
 func extractModelName(model string) string {

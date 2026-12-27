@@ -40,10 +40,9 @@ const maxSearchResults = 10
 // Searches return at most ten entries, ranked by the number of distinct query
 // words they match. Ties follow session insertion order, then event order.
 //
-// The returned Service also implements [EventAdder]. AddEventsToMemory appends
-// to the bucket of req.SessionID and keeps the first stored event of each
-// non-empty event ID in that bucket; AddSessionToMemory replaces the bucket of
-// the session.
+// AddEventsToMemory appends to the bucket of req.SessionID and keeps the first
+// stored event of each non-empty event ID in that bucket; AddSessionToMemory
+// replaces the bucket of the session.
 //
 // Both add methods skip nil events and events whose content is nil or holds
 // no non-nil part; such an event does not reserve its ID. Thought parts are
@@ -66,15 +65,18 @@ const maxSearchResults = 10
 // Returned entries carry the stored event's ID, Author, Timestamp and
 // CustomMetadata. They share the event's parts and metadata with the service
 // and with the events that were added, so callers must not modify them.
-// AddSessionToMemory, AddEventsToMemory and SearchMemory return an error for a
-// nil session or request.
+// AddSessionToMemory, AddEventsToMemory, DeleteMemory and SearchMemory return an
+// error for a nil session or request.
+//
+// DeleteMemory removes every stored event of the user whose ID is the given
+// memory ID, in every session bucket, and remembers the ID so that adding the
+// same session or events again does not restore it. AddMemory is not supported
+// and returns [ErrAddMemoryUnsupported].
 func InMemoryService() Service {
 	return &inMemoryService{
 		store: make(map[key]*userMemories),
 	}
 }
-
-var _ EventAdder = (*inMemoryService)(nil)
 
 type key struct {
 	appName, userID string
@@ -106,6 +108,9 @@ type value struct {
 type userMemories struct {
 	sessions     map[sessionKey][]value
 	sessionOrder []sessionKey
+	// deleted holds the IDs removed by DeleteMemory, which the add methods
+	// skip so that re-ingesting a session does not restore them.
+	deleted map[string]struct{}
 }
 
 // inMemoryService is an in-memory implementation of Service.
@@ -133,7 +138,7 @@ func (s *inMemoryService) AddSessionToMemory(ctx context.Context, curSession ses
 
 	sk := sessionKey{id: curSession.ID()}
 	v := s.ensureUserBucket(key{appName: curSession.AppName(), userID: curSession.UserID()}, sk)
-	v.sessions[sk] = values
+	v.sessions[sk] = slices.DeleteFunc(values, v.isDeleted)
 	return nil
 }
 
@@ -166,6 +171,9 @@ func (s *inMemoryService) AddEventsToMemory(ctx context.Context, req *AddEventsR
 		}
 	}
 	for _, val := range values {
+		if v.isDeleted(val) {
+			continue
+		}
 		if val.id != "" {
 			if _, ok := existingIDs[val.id]; ok {
 				continue
@@ -194,6 +202,49 @@ func (s *inMemoryService) ensureUserBucket(k key, sk sessionKey) *userMemories {
 		v.sessions[sk] = nil
 	}
 	return v
+}
+
+func (s *inMemoryService) AddMemory(context.Context, *AddMemoryRequest) error {
+	return ErrAddMemoryUnsupported
+}
+
+func (s *inMemoryService) DeleteMemory(ctx context.Context, req *DeleteRequest) error {
+	if req == nil {
+		return errors.New("memory: DeleteRequest must not be nil")
+	}
+	if req.MemoryID == "" {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	v, ok := s.store[key{appName: req.AppName, userID: req.UserID}]
+	if !ok {
+		return nil
+	}
+	removed := false
+	for sk, values := range v.sessions {
+		kept := slices.DeleteFunc(values, func(e value) bool { return e.id == req.MemoryID })
+		if len(kept) != len(values) {
+			v.sessions[sk] = kept
+			removed = true
+		}
+	}
+	// Only IDs that were stored are remembered, as in adk-python, so a
+	// delete of an unknown ID cannot block a later add.
+	if removed {
+		if v.deleted == nil {
+			v.deleted = make(map[string]struct{})
+		}
+		v.deleted[req.MemoryID] = struct{}{}
+	}
+	return nil
+}
+
+func (v *userMemories) isDeleted(e value) bool {
+	_, ok := v.deleted[e.id]
+	return ok
 }
 
 // buildValue returns the stored form of event. It reports false for an event

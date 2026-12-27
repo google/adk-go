@@ -31,6 +31,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -41,6 +43,7 @@ import (
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/httprr"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
@@ -909,6 +912,264 @@ func TestParallelAgent_CancelAfterSiblingErrorKeepsError(t *testing.T) {
 		if !sawErr {
 			t.Fatalf("run %d: sibling error was hidden by a later caller cancel", i)
 		}
+	}
+}
+
+// A panic in a sub-agent fails the run instead of ending the process, as an
+// exception raised in a branch does in adk-python (parallel_agent.py). The run
+// error and every span status stay generic; only opt-in span content capture
+// records the panic value and the stack, in an exception event on the parallel
+// agent's span that names the sub-agent.
+func TestParallelAgent_PanicDetailOnSpanOnly(t *testing.T) {
+	const secret, stackMarker = "secret-user-data-123", "\nstack: goroutine "
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{
+		{capture: "", wantDetail: false},
+		{capture: "SPAN_ONLY", wantDetail: true},
+	} {
+		t.Run(fmt.Sprintf("capture=%q", tc.capture), func(t *testing.T) {
+			// Registered before Setenv so, with last-in-first-out cleanups, the
+			// environment is restored before the capture mode is re-read.
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+			exp := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+
+			boom, err := agent.New(agent.Config{
+				Name: "boom",
+				Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(func(*session.Event, error) bool) { panic(secret) }
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			parallelAgent, err := parallelagent.New(parallelagent.Config{
+				AgentConfig: agent.Config{Name: "par", SubAgents: []agent.Agent{boom}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := runner.New(runner.Config{AppName: "test_app", Agent: parallelAgent, SessionService: session.InMemoryService(), AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var errs []string
+			for _, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					errs = append(errs, err.Error())
+				}
+			}
+			if want := []string{`failed to run sub-agent "boom": panicked`}; !slices.Equal(errs, want) {
+				t.Errorf("run errors = %.300q, want %q", errs, want)
+			}
+
+			var valueOn, stackOn []string
+			for _, s := range exp.GetSpans() {
+				if strings.Contains(s.Status.Description, secret) || strings.Contains(s.Status.Description, stackMarker) {
+					t.Errorf("span %q status description = %.200q, want it without the panic detail", s.Name, s.Status.Description)
+				}
+				for _, ev := range s.Events {
+					for _, a := range ev.Attributes {
+						if strings.Contains(a.Value.Emit(), secret) {
+							valueOn = append(valueOn, s.Name+": "+ev.Name)
+							if want := `failed to run sub-agent "boom": panicked: ` + secret; !strings.HasPrefix(a.Value.Emit(), want) {
+								t.Errorf("%s %s = %.100q, want it to start with %q", s.Name, a.Key, a.Value.Emit(), want)
+							}
+						}
+						if strings.Contains(a.Value.Emit(), stackMarker) {
+							stackOn = append(stackOn, s.Name+": "+ev.Name)
+						}
+					}
+				}
+			}
+			var want []string
+			if tc.wantDetail {
+				want = []string{"invoke_agent par: exception"}
+			}
+			if !slices.Equal(valueOn, want) || !slices.Equal(stackOn, want) {
+				t.Errorf("panic value on %q, stack on %q, want both on %q", valueOn, stackOn, want)
+			}
+		})
+	}
+}
+
+// A sibling's recovered panic must reach the caller like a sibling's error does
+// when a direct sub-agent escalates after it (see
+// TestParallelAgent_SiblingErrorSurvivesEscalate).
+func TestParallelAgent_SiblingPanicSurvivesEscalate(t *testing.T) {
+	// The escalator waits for the panic to cancel its context and then
+	// escalates anyway, so the panic always comes first. The parallel agent
+	// then picks between the cancel and the escalation at random, so repeat.
+	for i := range 50 {
+		panicking, err := agent.New(agent.Config{
+			Name: "panicking",
+			Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(func(*session.Event, error) bool) { panic(errors.New("boom")) }
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		escalator, err := agent.New(agent.Config{
+			Name: "escalator",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					<-ctx.Done()
+					yield(&session.Event{
+						LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("escalating", genai.RoleModel)},
+						Actions:     session.EventActions{Escalate: true},
+					}, nil)
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parallelAgent, err := parallelagent.New(parallelagent.Config{
+			AgentConfig: agent.Config{Name: "par", SubAgents: []agent.Agent{panicking, escalator}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := runner.New(runner.Config{AppName: "test_app", Agent: parallelAgent, SessionService: session.InMemoryService(), AutoCreateSession: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sawErr := false
+		for _, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil && err.Error() == `failed to run sub-agent "panicking": panicked` {
+				sawErr = true
+			}
+		}
+		if !sawErr {
+			t.Fatalf("run %d: sibling panic was not returned after an escalate", i)
+		}
+	}
+}
+
+// A panic recovered inside a nested ParallelAgent must reach the caller like an
+// error yielded there does when the outer agent's direct sub-agent escalates
+// while the inner agent is still cleaning up (see
+// TestParallelAgent_NestedErrorSurvivesEscalate).
+func TestParallelAgent_NestedPanicSurvivesEscalate(t *testing.T) {
+	parallel := func(name string, subAgents ...agent.Agent) agent.Agent {
+		return must(parallelagent.New(parallelagent.Config{AgentConfig: agent.Config{Name: name, SubAgents: subAgents}}))
+	}
+	panicking := must(agent.New(agent.Config{
+		Name: "panicking",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(func(*session.Event, error) bool) {
+				// Panics with a runtime.Error; the other panic tests use a
+				// string and an error value.
+				var state any
+				_ = state.(string)
+			}
+		},
+	}))
+	// Canceled once the inner agent has recovered the panic, slow keeps the
+	// inner agent cleaning up while the escalator runs.
+	canceled := make(chan struct{})
+	slow := must(agent.New(agent.Config{
+		Name: "slow",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(func(*session.Event, error) bool) {
+				<-ctx.Done()
+				close(canceled)
+				time.Sleep(300 * time.Millisecond)
+			}
+		},
+	}))
+	escalator := must(agent.New(agent.Config{
+		Name: "escalator",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				<-canceled
+				yield(&session.Event{
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("escalating", genai.RoleModel)},
+					Actions:     session.EventActions{Escalate: true},
+				}, nil)
+			}
+		},
+	}))
+	outer := parallel("outer", parallel("inner", panicking, slow), escalator)
+	r, err := runner.New(runner.Config{AppName: "test_app", Agent: outer, SessionService: session.InMemoryService(), AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The deadline only bounds a regression where the run never cancels slow.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var errs []string
+	for ev, err := range r.Run(ctx, "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			errs = append(errs, err.Error())
+		}
+		if ev != nil && ev.Actions.Escalate {
+			t.Errorf("escalate event yielded after a nested panic, want the error instead")
+		}
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("run ended only at the test deadline")
+	}
+	if want := []string{`failed to run sub-agent "inner": failed to run sub-agent "panicking": panicked`}; !slices.Equal(errs, want) {
+		t.Errorf("run errors = %q, want %q", errs, want)
+	}
+}
+
+// A panic in a branch that a direct sub-agent's escalation canceled is handled
+// like an error yielded there: the run still ends with the escalation.
+func TestParallelAgent_CanceledBranchPanicKeepsEscalate(t *testing.T) {
+	escalator := must(agent.New(agent.Config{
+		Name: "escalator",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				yield(&session.Event{
+					LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("escalating", genai.RoleModel)},
+					Actions:     session.EventActions{Escalate: true},
+				}, nil)
+			}
+		},
+	}))
+	var panicked atomic.Bool
+	panicking := must(agent.New(agent.Config{
+		Name: "panicking",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(func(*session.Event, error) bool) {
+				<-ctx.Done()
+				panicked.Store(true)
+				panic("cleanup failed")
+			}
+		},
+	}))
+	parallelAgent := must(parallelagent.New(parallelagent.Config{
+		AgentConfig: agent.Config{Name: "par", SubAgents: []agent.Agent{escalator, panicking}},
+	}))
+	r, err := runner.New(runner.Config{AppName: "test_app", Agent: parallelAgent, SessionService: session.InMemoryService(), AutoCreateSession: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sawEscalate := false
+	for ev, err := range r.Run(t.Context(), "user_id", "session_id", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Errorf("run yielded error %v, want the escalation", err)
+		}
+		if ev != nil && ev.Actions.Escalate {
+			sawEscalate = true
+		}
+	}
+	if !sawEscalate {
+		t.Errorf("escalation was not yielded")
+	}
+	if !panicked.Load() {
+		t.Errorf("the canceled branch did not panic")
 	}
 }
 
