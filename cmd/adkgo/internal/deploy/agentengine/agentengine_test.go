@@ -285,6 +285,68 @@ func TestComputeFlags_AcceptsNonASCIIEntryPoint(t *testing.T) {
 	}
 }
 
+// TestComputeFlags_SplitsEntryPointWithHostSeparators guards the split of the
+// absolute entry point path on Windows, where filepath.Abs returns backslashes:
+// split on '/' alone, the whole path became the executable name and failed the
+// allowlist. The RUN line runs on Linux, so the path it carries must use
+// forward slashes whatever separator the user typed.
+func TestComputeFlags_SplitsEntryPointWithHostSeparators(t *testing.T) {
+	entryPoints := map[string]string{"forward slashes": "cmd/quickstart/main.go"}
+	if filepath.Separator == '\\' {
+		entryPoints["backslashes"] = `cmd\quickstart\main.go`
+	}
+	wantDir, err := filepath.Abs(filepath.Join("cmd", "quickstart"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir += string(filepath.Separator)
+	for name, entryPoint := range entryPoints {
+		t.Run(name, func(t *testing.T) {
+			resetFlags(t, entryPoint)
+			flags.agentEngine.serverPort = 8080
+
+			if err := flags.computeFlags(); err != nil {
+				t.Fatalf("computeFlags() = %v, want no error", err)
+			}
+			if flags.build.execFile != "main" {
+				t.Errorf("execFile = %q, want %q", flags.build.execFile, "main")
+			}
+			if flags.source.srcBasePath != wantDir {
+				t.Errorf("srcBasePath = %q, want %q", flags.source.srcBasePath, wantDir)
+			}
+			if err := flags.prepareDockerfile(); err != nil {
+				t.Fatalf("prepareDockerfile() = %v, want no error", err)
+			}
+			content, err := os.ReadFile(flags.build.dockerfileBuildPath)
+			if err != nil {
+				t.Fatalf("cannot read the generated Dockerfile: %v", err)
+			}
+			if want := "-o main cmd/quickstart/main.go\n"; !strings.Contains(string(content), want) {
+				t.Errorf("generated Dockerfile has no RUN line ending in %q:\n%s", want, content)
+			}
+		})
+	}
+}
+
+// TestComputeFlags_RejectionQuotesEntryPointAsTyped guards that a rejected
+// executable name is reported with --entry_point_path as the user typed it,
+// not with the forward slashes it is converted to for the RUN line.
+func TestComputeFlags_RejectionQuotesEntryPointAsTyped(t *testing.T) {
+	if filepath.Separator != '\\' {
+		t.Skip("only a backslash separator is converted")
+	}
+	const entryPoint = `cmd\my agent.go`
+	resetFlags(t, entryPoint)
+
+	err := flags.computeFlags()
+	if err == nil {
+		t.Fatal("computeFlags() = nil, want an error rejecting the executable name")
+	}
+	if want := fmt.Sprintf("derived from --entry_point_path %q", entryPoint); !strings.Contains(err.Error(), want) {
+		t.Errorf("computeFlags() error = %v, want it to contain %s", err, want)
+	}
+}
+
 // TestComputeFlags_RejectionLeavesNoTempDir pins the ordering of every check
 // that can fail against os.MkdirTemp. cleanTemp only runs after a fully
 // successful deploy, there is no defer, so a check that fires after the temp

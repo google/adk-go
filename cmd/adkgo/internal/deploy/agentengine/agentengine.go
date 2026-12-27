@@ -179,7 +179,12 @@ func (f *deployAgentEngineFlags) computeFlags() error {
 				return errors.New("--secret is not supported with --agent_engine_id: this command cannot set secrets when updating an existing Agent Engine")
 			}
 			f.agentEngine.secretEnv = secretEnv
-			f.source.origEntryPointPath = f.source.entryPointPath
+			// The flag value as typed, for the rejection message below: the user
+			// has to be able to find it in their own command line.
+			typedEntryPointPath := f.source.entryPointPath
+			// origEntryPointPath is written into a RUN line that runs on Linux,
+			// so a Windows path has to reach it with forward slashes.
+			f.source.origEntryPointPath = filepath.ToSlash(f.source.entryPointPath)
 			absp, err := filepath.Abs(f.source.entryPointPath)
 			if err != nil {
 				return fmt.Errorf("cannot make an absolute path from '%v': %w", f.source.entryPointPath, err)
@@ -193,7 +198,7 @@ func (f *deployAgentEngineFlags) computeFlags() error {
 			// empty agentEngine_<timestamp>_* directory behind. Nothing above
 			// needs the directory; every field that resolves against it
 			// (execPath, dockerfileBuildPath, archivePath) is assigned below.
-			dir, file := path.Split(f.source.entryPointPath)
+			dir, file := filepath.Split(f.source.entryPointPath)
 			f.source.srcBasePath = dir
 			f.source.entryPointPath = file
 			if f.build.execPath == "" {
@@ -209,7 +214,7 @@ func (f *deployAgentEngineFlags) computeFlags() error {
 			// not just the quote/newline blocklist used where a value only
 			// reaches a non-shell-form context (COPY path, CMD exec array).
 			if err := util.ValidateShellArgSafe(f.build.execFile,
-				fmt.Sprintf("executable name derived from --entry_point_path %q:", f.source.origEntryPointPath)); err != nil {
+				fmt.Sprintf("executable name derived from --entry_point_path %q:", typedEntryPointPath)); err != nil {
 				return err
 			}
 			if err := util.ValidateShellArgSafe(f.source.origEntryPointPath, "--entry_point_path"); err != nil {
