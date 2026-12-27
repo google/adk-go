@@ -61,9 +61,18 @@ func splitScriptRuns(text string) string {
 			out = append(out, word)
 			continue
 		}
+		// A mark stays in the run of the character before it; one with no
+		// character before it, such as U+FE0F, is dropped.
+		word = strings.TrimLeftFunc(word, isMark)
+		if word == "" {
+			continue
+		}
 		start := 0
 		var latin bool
 		for i, r := range word {
+			if isMark(r) {
+				continue
+			}
 			next := isLatin(r)
 			if i > 0 && next != latin {
 				out = append(out, word[start:i])
@@ -74,6 +83,10 @@ func splitScriptRuns(text string) string {
 		out = append(out, word[start:])
 	}
 	return strings.Join(out, " ")
+}
+
+func isMark(r rune) bool {
+	return r >= utf8.RuneSelf && unicode.IsMark(r)
 }
 
 func isASCII(text string) bool {

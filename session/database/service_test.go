@@ -188,6 +188,49 @@ func TestDatabaseService_AppendEvent_TranscriptionsRoundTrip(t *testing.T) {
 	}
 }
 
+// TestDatabaseService_AppendEvent_LiveSessionIDRoundTrip checks that an
+// event's live session id is stored in the live_session_id column and comes
+// back from Get, and that an event without one reads back with it empty. It
+// fails if the column is not written or not read.
+func TestDatabaseService_AppendEvent_LiveSessionIDRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	s := emptyService(t)
+
+	created, err := s.Create(ctx, &session.CreateRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	withID := &session.Event{ID: "live_event", Author: "agent"}
+	withID.LiveSessionID = "live-sess-db-1"
+	without := &session.Event{ID: "plain_event", Author: "agent"}
+	for _, ev := range []*session.Event{withID, without} {
+		if err := s.AppendEvent(ctx, created.Session, ev); err != nil {
+			t.Fatalf("AppendEvent(%s): %v", ev.ID, err)
+		}
+	}
+
+	var stored []sql.NullString
+	if err := s.db.Table("events").Where("session_id = ?", created.Session.ID()).Order("id").Pluck("live_session_id", &stored).Error; err != nil {
+		t.Fatalf("reading live_session_id: %v", err)
+	}
+	got, err := s.Get(ctx, &session.GetRequest{AppName: "app", UserID: "user", SessionID: created.Session.ID()})
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	want := []sql.NullString{{String: "live-sess-db-1", Valid: true}, {}}
+	if diff := cmp.Diff(want, stored); diff != "" {
+		t.Errorf("live_session_id column, ordered by event id, mismatch (-want +got):\n%s", diff)
+	}
+	ids := map[string]string{}
+	for ev := range got.Session.Events().All() {
+		ids[ev.ID] = ev.LiveSessionID
+	}
+	if diff := cmp.Diff(map[string]string{"live_event": "live-sess-db-1", "plain_event": ""}, ids); diff != "" {
+		t.Errorf("LiveSessionID by event mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestDatabaseService_AppendEvent_CacheMetadataRoundTrip guards that context
 // cache state survives storage. Without it the next invocation cannot find the
 // cache the last one created, and creates another.
@@ -1328,5 +1371,68 @@ func TestDatabaseService_ListTieBreaksByUserThenID(t *testing.T) {
 	}
 	if want := []string{"u1/a", "u1/b", "u2/a"}; !slices.Equal(got, want) {
 		t.Errorf("List() order = %v, want %v", got, want)
+	}
+}
+
+func Test_databaseService_AppendEventZeroTimestamp(t *testing.T) {
+	t0 := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+	t2 := t0.Add(20 * time.Second)
+
+	svc := emptyService(t)
+
+	if _, err := svc.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t0 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s1",
+	}); err != nil {
+		t.Fatalf("Create(s1) error = %v", err)
+	}
+	c2, err := svc.Create(platform.WithTimeProvider(t.Context(), func() time.Time { return t1 }), &session.CreateRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+	})
+	if err != nil {
+		t.Fatalf("Create(s2) error = %v", err)
+	}
+
+	ev := &session.Event{
+		ID:           "e1",
+		Author:       "user",
+		InvocationID: "inv1",
+	}
+	appendCtx := platform.WithTimeProvider(t.Context(), func() time.Time { return t2 })
+	if err := svc.AppendEvent(appendCtx, c2.Session, ev); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+
+	if got := c2.Session.LastUpdateTime(); !got.Equal(t2) {
+		t.Errorf("LastUpdateTime() = %v, want %v", got, t2)
+	}
+
+	listed, err := svc.List(t.Context(), &session.ListRequest{AppName: "app", UserID: "user"})
+	if err != nil {
+		t.Fatalf("List() error = %v", err)
+	}
+	var gotIDs []string
+	for _, sess := range listed.Sessions {
+		gotIDs = append(gotIDs, sess.ID())
+	}
+	if want := []string{"s1", "s2"}; !slices.Equal(gotIDs, want) {
+		t.Errorf("List() order = %v, want %v", gotIDs, want)
+	}
+
+	got, err := svc.Get(t.Context(), &session.GetRequest{
+		AppName:   "app",
+		UserID:    "user",
+		SessionID: "s2",
+		After:     t1.Add(5 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Session.Events().Len() != 1 {
+		t.Errorf("Get(After) returned %d events, want 1", got.Session.Events().Len())
 	}
 }

@@ -166,9 +166,10 @@ func (c *DebugAPIController) EventGraphHandler(rw http.ResponseWriter, req *http
 	fr := functionalResponses(event)
 
 	if len(fc) > 0 {
+		// A call goes from the agent to the tool; a response comes back.
 		for _, f := range fc {
 			if f.Name != "" {
-				highlightedPairs = append(highlightedPairs, []string{f.Name, event.Author})
+				highlightedPairs = append(highlightedPairs, []string{event.Author, f.Name})
 			}
 		}
 	} else if len(fr) > 0 {

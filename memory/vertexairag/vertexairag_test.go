@@ -710,13 +710,13 @@ func TestSearchMemoryMergesOverlappingContextEvents(t *testing.T) {
 						{
 							// Context 2 for sess-1: disjoint from Context 1 directly, but overlaps via Context 3 (timestamp 20).
 							SourceDisplayName: sess1,
-							Text:              `{"author":"model","timestamp":20,"text":"s1-t20-later"}`,
+							Text:              `{"author":"model","timestamp":20,"text":"s1-t20"}`,
 						},
 						{
 							// Context 3 for sess-1: links Context 1 (timestamp 30) and Context 2 (timestamp 20).
 							SourceDisplayName: sess1,
 							Text: strings.Join([]string{
-								`{"author":"user","timestamp":30,"text":"s1-t30-dup"}`,
+								`{"author":"user","timestamp":30,"text":"s1-t30"}`,
 								`{"author":"model","timestamp":20,"text":"s1-t20"}`,
 							}, "\n"),
 						},
@@ -758,16 +758,70 @@ func TestSearchMemoryMergesOverlappingContextEvents(t *testing.T) {
 	}
 }
 
-func TestMergeEventLists(t *testing.T) {
-	ev := func(author string, ts float64) parsedEvent {
-		return parsedEvent{author: author, timestampSeconds: ts}
+func TestSearchMemoryKeepsDistinctEventsAtSameTimestamp(t *testing.T) {
+	source := buildSourceDisplayName("demo", "alice", "sess-1")
+	fake := &fakeRAGBackend{
+		retrieveFn: func(context.Context, *aiplatformpb.RetrieveContextsRequest) (*aiplatformpb.RetrieveContextsResponse, error) {
+			return &aiplatformpb.RetrieveContextsResponse{
+				Contexts: &aiplatformpb.RagContexts{
+					Contexts: []*aiplatformpb.RagContexts_Context{
+						{
+							SourceDisplayName: source,
+							Text:              `{"author":"user","timestamp":100,"text":"question"}`,
+						},
+						{
+							SourceDisplayName: source,
+							Text: strings.Join([]string{
+								`{"author":"model","timestamp":100,"text":"answer"}`,
+								`{"author":"model","timestamp":100,"text":"question"}`,
+								`{"author":"user","timestamp":100,"text":"follow-up"}`,
+								`{"author":"user","timestamp":101,"text":"question"}`,
+							}, "\n"),
+						},
+						{
+							SourceDisplayName: source,
+							Text:              `{"author":"model","timestamp":100,"text":"answer"}`,
+						},
+					},
+				},
+			}, nil
+		},
 	}
-	authors := func(lists [][]parsedEvent) [][]string {
+
+	resp, err := newTestService(Config{RAGCorpus: "corpus"}, fake).SearchMemory(t.Context(), &memory.SearchRequest{
+		AppName: "demo",
+		UserID:  "alice",
+		Query:   "anything",
+	})
+	if err != nil {
+		t.Fatalf("SearchMemory() error = %v", err)
+	}
+
+	wantAuthors := []string{"user", "model", "model", "user", "user"}
+	wantTexts := []string{"question", "answer", "question", "follow-up", "question"}
+	if len(resp.Memories) != len(wantAuthors) {
+		t.Fatalf("SearchMemory() returned %d memories, want %d", len(resp.Memories), len(wantAuthors))
+	}
+	for i, entry := range resp.Memories {
+		if entry.Author != wantAuthors[i] {
+			t.Errorf("memory %d has the wrong author", i)
+		}
+	}
+	if !slices.Equal(memoryTexts(resp), wantTexts) {
+		t.Error("SearchMemory() returned unexpected text or order")
+	}
+}
+
+func TestMergeEventLists(t *testing.T) {
+	ev := func(author string, ts float64) transcriptEvent {
+		return transcriptEvent{Author: author, Timestamp: ts}
+	}
+	authors := func(lists [][]transcriptEvent) [][]string {
 		var out [][]string
 		for _, l := range lists {
 			var names []string
 			for _, e := range l {
-				names = append(names, e.author)
+				names = append(names, e.Author)
 			}
 			out = append(out, names)
 		}
@@ -776,25 +830,30 @@ func TestMergeEventLists(t *testing.T) {
 
 	for _, tt := range []struct {
 		name  string
-		input [][]parsedEvent
+		input [][]transcriptEvent
 		want  [][]string
 	}{
 		{
 			name:  "keeps every new event that shares a timestamp",
-			input: [][]parsedEvent{{ev("a", 1)}, {ev("a", 1), ev("x", 0), ev("y", 0)}},
-			want:  [][]string{{"a", "x", "y"}},
+			input: [][]transcriptEvent{{ev("a", 1)}, {ev("a", 1), ev("x", 0), ev("x", 0), ev("y", 0)}},
+			want:  [][]string{{"a", "x", "x", "y"}},
 		},
 		{
-			name:  "drops events whose timestamp is already present",
-			input: [][]parsedEvent{{ev("a", 1), ev("b", 2)}, {ev("b-dup", 2), ev("c", 3)}},
+			name:  "merges lists whose shared timestamp has distinct events",
+			input: [][]transcriptEvent{{ev("a", 2)}, {ev("b", 2), ev("c", 1)}},
+			want:  [][]string{{"a", "b", "c"}},
+		},
+		{
+			name:  "drops identical events across merged lists",
+			input: [][]transcriptEvent{{ev("a", 1), ev("b", 2)}, {ev("b", 2), ev("c", 3)}},
 			want:  [][]string{{"a", "b", "c"}},
 		},
 		{
 			// The last list joins first and brings timestamp 2, so the earlier
 			// "b" list then overlaps and adds nothing new.
 			name:  "merges transitively and keeps disjoint lists apart",
-			input: [][]parsedEvent{{ev("a", 1)}, {ev("z", 9)}, {ev("b", 2)}, {ev("a-dup", 1), ev("b-dup", 2)}},
-			want:  [][]string{{"a", "b-dup"}, {"z"}},
+			input: [][]transcriptEvent{{ev("a", 1)}, {ev("z", 9)}, {ev("b", 2)}, {ev("a", 1), ev("b", 2)}},
+			want:  [][]string{{"a", "b"}, {"z"}},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1161,4 +1220,17 @@ func TestNewService(t *testing.T) {
 			t.Errorf("RagResources = %v, want one unscoped resource", resources)
 		}
 	})
+}
+
+func TestUnsupportedMethods(t *testing.T) {
+	svc := newTestService(Config{}, &fakeRAGBackend{})
+	if err := svc.AddEventsToMemory(t.Context(), &memory.AddEventsRequest{}); !errors.Is(err, memory.ErrAddEventsUnsupported) {
+		t.Errorf("AddEventsToMemory() error = %v, want ErrAddEventsUnsupported", err)
+	}
+	if err := svc.AddMemory(t.Context(), &memory.AddMemoryRequest{}); !errors.Is(err, memory.ErrAddMemoryUnsupported) {
+		t.Errorf("AddMemory() error = %v, want ErrAddMemoryUnsupported", err)
+	}
+	if err := svc.DeleteMemory(t.Context(), &memory.DeleteRequest{}); !errors.Is(err, memory.ErrDeleteUnsupported) {
+		t.Errorf("DeleteMemory() error = %v, want ErrDeleteUnsupported", err)
+	}
 }

@@ -958,7 +958,8 @@ const evalViewCTEsTemplate = `WITH
         ),
         FALSE
       ) AS has_error,
-      LOGICAL_OR(COALESCE(is_truncated, FALSE)) AS has_truncated_content,
+      LOGICAL_OR(event_content IS NOT NULL AND COALESCE(is_truncated, FALSE))
+        AS has_truncated_content,
       COALESCE(MAX(tool_call_run_length), 0) >= 3 AS has_tool_loop,
       COALESCE(MAX(tool_call_run_length), 0)
         AS max_consecutive_identical_tool_calls,
@@ -1037,6 +1038,7 @@ const evalViewCTEsTemplate = `WITH
       (
         has_user_message
         AND is_complete
+        AND NOT has_truncated_content
         AND COALESCE(ARRAY_LENGTH(events), 0) > 0
       ) AS eval_ready,
       (
@@ -1066,6 +1068,7 @@ const evalViewCTEsTemplate = `WITH
             )
           )
         )
+        AND NOT has_truncated_content
         AND COALESCE(ARRAY_LENGTH(events), 0) > 0
       ) AS session_turn_eval_ready
     FROM

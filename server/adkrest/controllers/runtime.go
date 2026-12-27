@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -615,7 +616,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	}
 
 	if appName == "" || userID == "" || sessionID == "" {
-		return fmt.Errorf("appName, userId, and sessionId are required")
+		return newStatusError(errors.New("appName, userId, and sessionId are required"), http.StatusBadRequest)
 	}
 
 	// Before the upgrade, so a refusal is an ordinary HTTP response the client
@@ -773,7 +774,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 
 		err = ws.WriteJSON(models.FromSessionEvent(*event))
 		if err != nil {
-			if !errors.Is(err, websocket.ErrCloseSent) {
+			if !errors.Is(err, websocket.ErrCloseSent) && !errors.Is(err, net.ErrClosed) {
 				log.Printf("WebSocket write error for app %s: %v", appName, err) //nolint:forbidigo // pre-slog call site
 			}
 			break

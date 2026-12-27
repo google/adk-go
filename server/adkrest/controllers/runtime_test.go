@@ -601,6 +601,36 @@ func TestRunLiveHandlerUsesConfiguredCheckOrigin(t *testing.T) {
 	}
 }
 
+// TestRunLiveHandler_MissingParameterIsBadRequest pins that a /run_live request
+// without appName, userId or sessionId is a client error, as it is on the other
+// endpoints, not a 500.
+func TestRunLiveHandler_MissingParameterIsBadRequest(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+	}{
+		{name: "no appName", query: "userId=u&sessionId=s"},
+		{name: "no userId", query: "appName=a&sessionId=s"},
+		{name: "no sessionId", query: "appName=a&userId=u"},
+		{name: "no parameters", query: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			controller := NewRuntimeAPIControllerWithConfig(RuntimeAPIControllerConfig{
+				SessionService: session.InMemoryService(),
+				AgentLoader:    agent.NewSingleLoader(nil),
+			})
+
+			rr := httptest.NewRecorder()
+			NewErrorHandler(controller.RunLiveHandler)(rr, httptest.NewRequest(http.MethodGet, "/run_live?"+tt.query, nil))
+
+			if want := http.StatusBadRequest; rr.Code != want {
+				t.Errorf("status = %d, want %d (body %q)", rr.Code, want, rr.Body.String())
+			}
+		})
+	}
+}
+
 // failingGetSessionService is a session service whose Get fails for a reason
 // other than a missing session.
 type failingGetSessionService struct {

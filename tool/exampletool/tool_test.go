@@ -321,7 +321,7 @@ test_output
 my_tool(arg1='val1')
 ` + "```" + `
 ` + "```" + `
-&{<nil>  []  my_tool map[result:ok]}
+{"name":"my_tool","response":{"result":"ok"}}
 ` + "```" + `
 End example
 
@@ -437,7 +437,7 @@ my_tool(arg1='val1')
 ` + "```" + `
 [user]
 ` + "```" + `
-&{<nil>  []  my_tool map[result:ok]}
+{"name":"my_tool","response":{"result":"ok"}}
 ` + "```" + `
 End example
 
@@ -491,7 +491,7 @@ my_tool(arg1='val1')
 ` + "```" + `
 [user]
 ` + "```" + `
-&{<nil>  []  my_tool map[result:ok]}
+{"name":"my_tool","response":{"result":"ok"}}
 ` + "```" + `
 End example
 
@@ -544,7 +544,7 @@ my_tool(arg1='val1')
 ` + "```" + `
 [user]
 ` + "```" + `
-&{<nil>  []  my_tool map[result:ok]}
+{"name":"my_tool","response":{"result":"ok"}}
 ` + "```" + `
 End example
 
@@ -598,7 +598,7 @@ my_tool(arg1='val1')
 ` + "```" + `
 [user]
 ` + "```tool_outputs" + `
-&{<nil>  []  my_tool map[result:ok]}
+{"name":"my_tool","response":{"result":"ok"}}
 ` + "```" + `
 End example
 
@@ -688,6 +688,41 @@ func TestExampleTool_ProcessRequestStableArgumentOrder(t *testing.T) {
 		if got := req.Config.SystemInstruction.Parts[0].Text; !strings.Contains(got, wantCall) {
 			t.Fatalf("system instruction does not contain %q:\n%s", wantCall, got)
 		}
+	}
+}
+
+func TestExampleTool_ProcessRequestFunctionResponseJSON(t *testing.T) {
+	willContinue := true
+	et, err := New(ExampleToolConfig{Examples: []*Example{{
+		Input: genai.NewContentFromText("weather in Kraków?", "user"),
+		Output: []*genai.Content{{
+			Role: "user",
+			Parts: []*genai.Part{{
+				FunctionResponse: &genai.FunctionResponse{
+					ID:           "call_1",
+					Name:         "get_weather",
+					WillContinue: &willContinue,
+					Response:     map[string]any{"city": "Kraków", "note": "temp < 5"},
+				},
+			}},
+		}},
+	}}})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	req := &model.LLMRequest{Model: "gemini-2.5-flash"}
+	ctx := &mockToolContext{
+		Context:     t.Context(),
+		userContent: genai.NewContentFromText("query", "user"),
+	}
+	if err := et.ProcessRequest(ctx, req); err != nil {
+		t.Fatalf("ProcessRequest() error = %v", err)
+	}
+
+	// As adk-python renders it: JSON without unset fields, no HTML escaping.
+	const wantResponse = `{"willContinue":true,"id":"call_1","name":"get_weather","response":{"city":"Kraków","note":"temp < 5"}}`
+	if got := req.Config.SystemInstruction.Parts[0].Text; !strings.Contains(got, wantResponse) {
+		t.Errorf("system instruction does not contain %q:\n%s", wantResponse, got)
 	}
 }
 

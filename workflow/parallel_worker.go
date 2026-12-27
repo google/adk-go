@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -63,7 +64,8 @@ func NewParallelWorker(name string, wrapped Node, maxConcurrency int, cfg NodeCo
 // If any of the wrapped node executions returns a non-retryable error, the workflow
 // will fail fast, cancel other in-flight workers, and return this first encountered error.
 // When several items fail at about the same time, which of their errors is
-// returned is not specified.
+// returned is not specified. A panic in the wrapped node is recovered and
+// handled as an error for the item it was running on.
 //
 // If ctx is done by the time the workers finish and no item has failed, Run
 // returns ctx.Err() and yields no output, even if every item succeeded. An
@@ -248,11 +250,23 @@ func (n *ParallelWorker) runWorker(ctx agent.Context, idx int, item any, sem cha
 // runWrappedOnce runs the wrapped node once for item under its own
 // invoke_node span, so each item and each retry attempt is a distinct
 // span. Kept a separate function so the deferred span.end() fires per
-// attempt instead of piling up across runWorker's retry loop.
+// attempt instead of piling up across runWorker's retry loop. A panic in
+// the wrapped node is recovered and reported as the attempt's error, so
+// it does not escape the worker's goroutine and end the process.
 func (n *ParallelWorker) runWrappedOnce(ctx agent.Context, item any) (outputs []any, err error) {
 	span, ctx := startNodeSpan(ctx, n.wrapped)
 	defer func() {
-		span.recordError(err, nil)
+		if r := recover(); r != nil {
+			// The panic value can carry anything the node held, and the run
+			// error can reach REST clients and models: return a generic error,
+			// and leave the value and the stack to recordPanic, which records
+			// them on a span only when content capture allows it.
+			name := n.wrapped.Name()
+			err = fmt.Errorf("node %q panicked", name)
+			span.recordPanic(err, fmt.Errorf("node %q panicked: %v\nstack: %s", name, r, debug.Stack()))
+		} else {
+			span.recordError(err, nil)
+		}
 		span.end()
 	}()
 

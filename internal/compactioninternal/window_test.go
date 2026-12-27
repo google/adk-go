@@ -670,6 +670,38 @@ func TestSelectSlidingWindowSurvivesBlockedHead(t *testing.T) {
 	}
 }
 
+// TestSkipBlockedHeadChoosesTheLongestRun pins that a short balanced exchange
+// between two blocked heads is not preferred over the long balanced run that
+// follows the second blockage.
+//
+// Returning the first valid run summarized a handful of events and left the
+// long run behind the second blockage raw, costing a summarizer call that
+// barely shrinks the prompt.
+func TestSkipBlockedHeadChoosesTheLongestRun(t *testing.T) {
+	t.Parallel()
+
+	window := []*session.Event{
+		// First blockage: c1 never gets a response.
+		callEvent("stuck1", "inv1", 1, "c1"),
+		// A short balanced exchange between the two blockages.
+		callEvent("mid-call", "inv2", 2, "c2"),
+		responseEvent("mid-resp", "inv2", 3, "c2"),
+		// Second blockage: c3 never gets a response.
+		callEvent("stuck2", "inv3", 4, "c3"),
+		// The longest balanced run follows the second blockage.
+		callEvent("call1", "inv4", 5, "c4"),
+		responseEvent("resp1", "inv4", 6, "c4"),
+		callEvent("call2", "inv5", 7, "c5"),
+		responseEvent("resp2", "inv5", 8, "c5"),
+	}
+
+	got := ids(skipBlockedHead(window))
+	want := []string{"call1", "resp1", "call2", "resp2"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("skipBlockedHead() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestLongestSelfContainedPrefixIDlessCall pins that a call with no ID is
 // treated as an obligation. Pairing is keyed on the ID, which is optional, so
 // keying an ID-less call on "" would let the trim that protects every other

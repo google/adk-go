@@ -16,6 +16,7 @@ package utils
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"google.golang.org/genai"
@@ -191,6 +192,141 @@ func TestMatchType(t *testing.T) {
 			wantErr:   true, // This will fail ValidateMapOnSchema, which returns error
 		},
 		{
+			name:      "anyOf matches first branch",
+			value:     "abc",
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeInteger}}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "anyOf matches second branch",
+			value:     7.0,
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeInteger}}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "anyOf matches no branch",
+			value:     true,
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeInteger}}},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "anyOf with null branch accepts nil",
+			value:     nil,
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeNULL}}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "anyOf without null branch rejects nil",
+			value:     nil,
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeInteger}}},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "nullable anyOf accepts nil",
+			value:     nil,
+			schema:    &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}, Nullable: new(true)},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:  "anyOf object branches match second",
+			value: map[string]any{"text": "hi"},
+			schema: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"url": {Type: genai.TypeString}}, Required: []string{"url"}},
+				{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"text": {Type: genai.TypeString}}, Required: []string{"text"}},
+			}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:  "anyOf object branches match none",
+			value: map[string]any{"other": "hi"},
+			schema: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"url": {Type: genai.TypeString}}, Required: []string{"url"}},
+				{Type: genai.TypeObject, Properties: map[string]*genai.Schema{"text": {Type: genai.TypeString}}, Required: []string{"text"}},
+			}},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:  "anyOf array items",
+			value: []any{"a", 1.0, nil},
+			schema: &genai.Schema{Type: genai.TypeArray, Items: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString}, {Type: genai.TypeInteger}, {Type: genai.TypeNULL},
+			}}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:  "anyOf array items mismatch",
+			value: []any{"a", 1.5},
+			schema: &genai.Schema{Type: genai.TypeArray, Items: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString}, {Type: genai.TypeInteger},
+			}}},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "anyOf with unspecified type",
+			value:     "abc",
+			schema:    &genai.Schema{Type: genai.TypeUnspecified, AnyOf: []*genai.Schema{{Type: genai.TypeString}}},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			// The value fails both anyOf branches, but Type alone decides.
+			name:  "typed schema ignores anyOf",
+			value: map[string]any{},
+			schema: &genai.Schema{
+				Type:       genai.TypeObject,
+				Properties: map[string]*genai.Schema{"a": {Type: genai.TypeString}, "b": {Type: genai.TypeString}},
+				AnyOf:      []*genai.Schema{{Required: []string{"a"}}, {Required: []string{"b"}}},
+			},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "null match",
+			value:     nil,
+			schema:    &genai.Schema{Type: genai.TypeNULL},
+			isInput:   true,
+			wantMatch: true,
+			wantErr:   false,
+		},
+		{
+			name:      "null mismatch",
+			value:     "test",
+			schema:    &genai.Schema{Type: genai.TypeNULL},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   false,
+		},
+		{
+			name:      "no type and no anyOf",
+			value:     "test",
+			schema:    &genai.Schema{},
+			isInput:   true,
+			wantMatch: false,
+			wantErr:   true,
+		},
+		{
 			name:      "unsupported type",
 			value:     123,
 			schema:    &genai.Schema{Type: "UNSUPPORTED"},
@@ -309,6 +445,22 @@ func TestValidateMapOnSchema(t *testing.T) {
 	}
 }
 
+func TestValidateMapOnSchema_AnyOfMismatchOmitsValue(t *testing.T) {
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"id": {AnyOf: []*genai.Schema{{Type: genai.TypeInteger}, {Type: genai.TypeBoolean}}},
+		},
+	}
+	err := ValidateMapOnSchema(map[string]any{"id": "secret-value"}, schema, false)
+	if err == nil {
+		t.Fatal("ValidateMapOnSchema() succeeded unexpectedly, want error")
+	}
+	if strings.Contains(err.Error(), "secret-value") {
+		t.Error("ValidateMapOnSchema() error contains the argument value")
+	}
+}
+
 func TestValidateOutputSchema(t *testing.T) {
 	schema := &genai.Schema{
 		Type: genai.TypeObject,
@@ -364,6 +516,45 @@ func TestValidateOutputSchema(t *testing.T) {
 			}
 			if !tt.wantErr && !reflect.DeepEqual(gotOutput, tt.wantOutput) {
 				t.Errorf("ValidateOutputSchema() = %v, want %v", gotOutput, tt.wantOutput)
+			}
+		})
+	}
+}
+
+func TestValidateOutput(t *testing.T) {
+	city := map[string]*genai.Schema{"city": {Type: genai.TypeString}}
+	nilMap := map[string]any(nil)
+	tests := []struct {
+		name    string
+		schema  *genai.Schema
+		output  string
+		want    any
+		wantErr bool
+	}{
+		{name: "object", schema: &genai.Schema{Type: genai.TypeObject, Properties: city}, output: `{"city":"Paris"}`, want: map[string]any{"city": "Paris"}},
+		{name: "object null", schema: &genai.Schema{Type: genai.TypeObject, Properties: city}, output: `null`, want: nilMap},
+		{name: "lowercase object null", schema: &genai.Schema{Type: "object", Properties: city}, output: `null`, want: nilMap},
+		{name: "unspecified type null", schema: &genai.Schema{Type: genai.TypeUnspecified, Properties: city}, output: `null`, want: nilMap},
+		{name: "unset type null", schema: &genai.Schema{Properties: city}, output: `null`, want: nilMap},
+		{
+			name:   "unset type with properties and anyOf",
+			schema: &genai.Schema{Properties: city, AnyOf: []*genai.Schema{{Required: []string{"city"}}}},
+			output: `{"city":"Paris"}`,
+			want:   map[string]any{"city": "Paris"},
+		},
+		{name: "anyOf", schema: &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}}, output: `"a"`, want: "a"},
+		{name: "anyOf without a match", schema: &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}}, output: `{}`, wantErr: true},
+		{name: "string", schema: &genai.Schema{Type: genai.TypeString}, output: `"a"`, want: "a"},
+		{name: "string mismatch", schema: &genai.Schema{Type: genai.TypeString}, output: `1`, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateOutput(tc.output, tc.schema)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateOutput() error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ValidateOutput() = %#v, want %#v", got, tc.want)
 			}
 		})
 	}

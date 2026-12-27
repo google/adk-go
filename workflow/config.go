@@ -114,7 +114,7 @@ type RetryConfig struct {
 	// Initial delay before the first retry, in fractions of a second. If not specified, default to 1 second.
 	InitialDelay time.Duration
 
-	// Maximum delay between retries, in fractions of a second. If not specified, default to 60 seconds.
+	// Maximum delay between retries, including jitter. If not specified, default to 60 seconds.
 	MaxDelay time.Duration
 
 	// BackoffFactor is the per-attempt multiplier applied to the
@@ -124,7 +124,8 @@ type RetryConfig struct {
 	BackoffFactor float64
 
 	// Jitter is a randomness factor in [0.0, 1.0]. The actual delay
-	// is sampled from delay * (1 ± Jitter). Zero means deterministic
+	// is sampled from delay * (1 ± Jitter). A positive MaxDelay caps the base
+	// delay at MaxDelay / (1 + Jitter) before sampling. Zero jitter means deterministic
 	// delays.
 	Jitter float64
 
