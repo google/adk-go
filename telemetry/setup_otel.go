@@ -17,6 +17,7 @@ package telemetry
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -196,7 +197,10 @@ func resolveResource(ctx context.Context, cfg *config) (*resource.Resource, erro
 	// Lastly, merge with the resource from config.
 	if cfg.resource != nil {
 		r, err = resource.Merge(r, cfg.resource)
-		if err != nil {
+		// The two schema URLs differ whenever the caller's semconv package is not
+		// the one this OTel SDK uses. The merged resource then has every attribute
+		// and no schema URL, so it is still good to use.
+		if err != nil && !errors.Is(err, resource.ErrSchemaURLConflict) {
 			return nil, fmt.Errorf("failed to merge with config resource: %w", err)
 		}
 	}

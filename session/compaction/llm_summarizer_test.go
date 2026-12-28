@@ -1054,6 +1054,159 @@ func TestDefaultSummarizerDoesNotRefuseItsOwnBudget(t *testing.T) {
 	}
 }
 
+func TestShrinkPassFitsEscapedNewlinesWithinBudget(t *testing.T) {
+	t.Parallel()
+
+	var events []*session.Event
+	for i := range 110 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{Text: strings.Repeat("abcd\n", 600)}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars || got < defaultMaxTranscriptChars-1000 {
+		t.Errorf("rendered transcript has %d runes, want in [%d, %d]", got, defaultMaxTranscriptChars-1000, defaultMaxTranscriptChars)
+	}
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
+	}
+}
+
+func TestShrinkPassFitsToolResponsesWithEscapedNewlines(t *testing.T) {
+	t.Parallel()
+
+	var events []*session.Event
+	for i := range 110 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{FunctionResponse: &genai.FunctionResponse{
+				Name:     "read_log",
+				Response: map[string]any{"body": strings.Repeat("abcd\n", 600)},
+			}}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:          m,
+		PromptTemplate: ConversationHistoryPlaceholder,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > defaultMaxTranscriptChars || got < defaultMaxTranscriptChars-1000 {
+		t.Errorf("rendered transcript has %d runes, want in [%d, %d]", got, defaultMaxTranscriptChars-1000, defaultMaxTranscriptChars)
+	}
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
+	}
+}
+
+func TestShrinkPassDoesNotExpandShortParts(t *testing.T) {
+	t.Parallel()
+
+	const budget = 600
+	cases := []struct {
+		name                string
+		maxToolContentChars int
+	}{
+		{name: "default cap", maxToolContentChars: 0},
+		{name: "truncation disabled", maxToolContentChars: -1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var events []*session.Event
+			for i := range 30 {
+				events = append(events, newEvent(fmt.Sprintf("short-%d", i), "inv1", i+1, "user",
+					&genai.Part{Text: "ok"}))
+			}
+			for i := range 2 {
+				events = append(events, newEvent(fmt.Sprintf("big-%d", i), "inv1", 31+i, "user",
+					&genai.Part{Text: strings.Repeat("x", 1000)}))
+			}
+
+			m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+			prompt := promptFor(t, LLMSummarizerConfig{
+				Model:               m,
+				PromptTemplate:      ConversationHistoryPlaceholder,
+				MaxTranscriptChars:  budget,
+				MaxToolContentChars: tc.maxToolContentChars,
+			}, events)
+			if got := utf8.RuneCountInString(prompt); got > budget {
+				t.Errorf("rendered transcript has %d runes, want <= %d", got, budget)
+			}
+			if strings.Contains(prompt, "user: ... [truncated 2 chars]") {
+				t.Errorf("shrink pass expanded short \"ok\" turn:\n%s", prompt)
+			}
+			if !strings.Contains(prompt, strings.Repeat("x", 100)) {
+				t.Errorf("shrink pass dropped large turn content:\n%s", prompt)
+			}
+		})
+	}
+}
+
+func TestShrinkPassComparesEscapedWidthForShortParts(t *testing.T) {
+	t.Parallel()
+
+	const budget = 4300
+	var events []*session.Event
+	for i := range 100 {
+		events = append(events, newEvent(fmt.Sprintf("e%d", i), "inv1", i+1, "user",
+			&genai.Part{Text: strings.Repeat("\n", 24)}))
+	}
+
+	m := &fakeModel{responses: []*model.LLMResponse{summaryResponse("done")}}
+	prompt := promptFor(t, LLMSummarizerConfig{
+		Model:              m,
+		PromptTemplate:     ConversationHistoryPlaceholder,
+		MaxTranscriptChars: budget,
+	}, events)
+	if got := utf8.RuneCountInString(prompt); got > budget {
+		t.Errorf("rendered transcript has %d runes, want <= %d", got, budget)
+	}
+	if got := strings.Count(prompt, "\n"); got != len(events)-1 {
+		t.Errorf("rendered transcript has %d newlines, want %d", got, len(events)-1)
+	}
+}
+
+func TestShrinkPassEnforcesOneRuneFloor(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		newEvent("e0", "inv1", 1, "user", &genai.Part{Text: strings.Repeat("x", 500)}),
+	}
+
+	// Budget 31 fits only cap=0 ("user: ... [truncated 500 chars]"); 32 fits cap=1.
+	tooSmall, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:              &fakeModel{},
+		MaxTranscriptChars: 31,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer(31) error = %v", err)
+	}
+	if got, err := tooSmall.renderTranscript(events); err == nil {
+		t.Errorf("renderTranscript(budget=31) = %q, want error", got)
+	}
+
+	exactOne, err := NewLLMSummarizer(LLMSummarizerConfig{
+		Model:              &fakeModel{},
+		MaxTranscriptChars: 32,
+	})
+	if err != nil {
+		t.Fatalf("NewLLMSummarizer(32) error = %v", err)
+	}
+	got, err := exactOne.renderTranscript(events)
+	if err != nil {
+		t.Fatalf("renderTranscript(budget=32) error = %v", err)
+	}
+	const want = "user: x... [truncated 499 chars]"
+	if got != want {
+		t.Errorf("renderTranscript(budget=32) = %q, want %q", got, want)
+	}
+}
+
 func TestDefaultPromptRequiresFactsBeCarriedForwardVerbatim(t *testing.T) {
 	t.Parallel()
 
