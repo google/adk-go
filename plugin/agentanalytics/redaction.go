@@ -177,6 +177,9 @@ func redactErrorMessage(msg string) string {
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 			if decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, budget); err == nil && !exceeded {
 				redacted, valChanged, valLost := redactJSONValue(decoded, 1, laterPass, true, budget)
+				if !jsonObjectKeysSettled(redacted, 1) {
+					return redactedSensitiveTextPlaceholder, true, true
+				}
 				scrubbed, strChanged := scrubErrorJSONStrings(redacted, 1)
 				if valChanged || sawDup || valLost || strChanged {
 					b, err := json.Marshal(scrubbed)
@@ -755,6 +758,43 @@ func scrubErrorJSONStrings(v any, depth int) (any, bool) {
 	}
 }
 
+// jsonObjectKeysSettled rejects a decoded JSON tree whose object keys are
+// unresolved encoded credential names. Values are checked separately.
+func jsonObjectKeysSettled(v any, depth int) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if depth >= maxSanitizeDepth {
+			return false
+		}
+		for key, val := range x {
+			if !jsonKeySettled(key) {
+				return false
+			}
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		if depth >= maxSanitizeDepth {
+			return false
+		}
+		for _, val := range x {
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func jsonKeySettled(key string) bool {
+	if key == redactedSensitiveTextPlaceholder {
+		return false
+	}
+	canonical := canonicalizeCredentialMarker(key)
+	return canonical == key || !isSensitiveKey(canonical)
+}
+
 func hasCrossFieldRunOnValue(str string) bool {
 	if !mayMatchTextPatterns(str) {
 		return false
@@ -1228,14 +1268,20 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 				}
 				d := skipSpace(s, qEnd, delimSpace)
 				if d < len(s) && (s[d] == '=' || s[d] == ':') {
-					out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
+					if sensitiveKeyStart(s, tempStart, kEnd) >= 0 {
+						out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
+					}
 					from = d + 1
 					floor = d + 1
 					continue
 				}
 			}
 		}
-		out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		// Keep a colon-preceded continuation span (temp:a:b): nested-key
+		// classification still needs it to extend an earlier temp: segment.
+		if sensitiveKeyStart(s, start, keyEnd) >= 0 || (start > 0 && s[start-1] == ':') {
+			out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		}
 		from = delim + 1
 		floor = delim + 1
 	}
@@ -1367,8 +1413,16 @@ func redactTextPatternPairs(s string) string {
 			coveredEnd = end
 			continue
 		}
+		outQuote := quote
+		if quote == "'" && strings.Contains(inner, `\'`) && strings.ContainsAny(inner, delimSpace+",;") {
+			// A libpq single-quoted value with an escaped apostrophe reads as
+			// punctuation after the order check unescapes it. Drop the quotes
+			// on the rewritten value so that check keeps the surrounding DSN
+			// fields without a quote-boundary exception.
+			outQuote = ""
+		}
 		b.WriteString(s[last:keyStart])
-		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + quote + redactedValue + quote)
+		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + outQuote + redactedValue + outQuote)
 		last = end
 		coveredEnd = end
 	}
