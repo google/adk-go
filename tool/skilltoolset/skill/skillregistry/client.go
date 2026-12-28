@@ -121,6 +121,9 @@ func (c *client) iterateDo(acc func(*agentregistry.Skill) (bool, error)) error {
 		pageToken = resp.NextPageToken
 		cont := true
 		for _, sk := range resp.Skills {
+			if sk == nil {
+				continue
+			}
 			if !c.includeUnusableSkills && !isUsableSkill(sk.State) {
 				continue
 			}
