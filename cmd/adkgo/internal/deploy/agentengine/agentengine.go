@@ -570,7 +570,7 @@ func (f *deployAgentEngineFlags) gcloudUpdateAgentEngine(opts ...option.ClientOp
 
 			if f.agentEngine.memoryBank.deploy {
 				req.ReasoningEngine.ContextSpec = f.memoryBankContextSpec()
-				req.UpdateMask.Paths = append(req.UpdateMask.Paths, "spec.context_spec")
+				req.UpdateMask.Paths = append(req.UpdateMask.Paths, "context_spec")
 			}
 
 			p("Sending UpdateReasoningEngine request...")
