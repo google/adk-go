@@ -293,6 +293,30 @@ func TestWorkflowAgent_Resume_StringAnswer(t *testing.T) {
 			want:   "94103",
 		},
 		{
+			name:   "anyOf string type list or null",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Types: []string{"string"}}, null}},
+			reply:  map[string]any{"result": "94103"},
+			want:   "94103",
+		},
+		{
+			name:   "oneOf string type list or null",
+			schema: &jsonschema.Schema{OneOf: []*jsonschema.Schema{{Types: []string{"string"}}, null}},
+			reply:  map[string]any{"result": "94103"},
+			want:   "94103",
+		},
+		{
+			name:   "anyOf nullable string type list",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Types: []string{"string", "null"}}}},
+			reply:  map[string]any{"result": "94103"},
+			want:   "94103",
+		},
+		{
+			name:   "anyOf type list with integer is decoded",
+			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Types: []string{"string", "integer"}}, null}},
+			reply:  map[string]any{"result": "94103"},
+			want:   float64(94103),
+		},
+		{
 			name:   "anyOf string or integer is decoded",
 			schema: &jsonschema.Schema{AnyOf: []*jsonschema.Schema{text, number}},
 			reply:  map[string]any{"result": "94103"},

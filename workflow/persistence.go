@@ -939,10 +939,14 @@ func expectsText(schema *jsonschema.Schema) bool {
 			options = schema.OneOf
 		}
 		for _, option := range options {
-			if option == nil || option.Type == "" {
+			if option == nil || (option.Type == "" && len(option.Types) == 0) {
 				return false
 			}
-			types = append(types, option.Type)
+			if option.Type != "" {
+				types = append(types, option.Type)
+			} else {
+				types = append(types, option.Types...)
+			}
 		}
 	}
 	return slices.Contains(types, "string") &&
