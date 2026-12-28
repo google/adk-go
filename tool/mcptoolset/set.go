@@ -566,9 +566,8 @@ type Config struct {
 	// tool.StringPredicate can be convenient if there's a known fixed list of tool names.
 	ToolFilter tool.Predicate
 
-	// RequireConfirmation flags whether the tools from this toolset must always ask for user confirmation
-	// before execution. If set to true, the ADK framework will automatically initiate
-	// a Human-in-the-Loop (HITL) confirmation request when a tool is invoked.
+	// RequireConfirmation requires user confirmation before executing a tool
+	// if RequireConfirmationProvider is nil.
 	RequireConfirmation bool
 
 	// ElicitationHandler handles MCP elicitation requests. Setting it advertises
@@ -603,16 +602,12 @@ type Config struct {
 	// in mcp.ClientOptions instead. Custom clients manage their own handlers.
 	ElicitationHandler func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error)
 
-	// RequireConfirmationProvider allows for dynamic determination of whether
-	// user confirmation is needed. This field is a function called at runtime to decide if
-	// a confirmation request should be sent. The function takes the toolName and tool's input parameters as arguments.
-	// This provider offers more flexibility than the static RequireConfirmation flag,
-	// enabling conditional confirmation based on the invocation details.
-	// If set, this takes precedence over the RequireConfirmation flag.
-	//
-	// Required signature for a provider function:
-	// func(name string, toolInput any) bool
-	// Returning true means confirmation is required.
+	// RequireConfirmationProvider decides whether confirmation is required from
+	// the tool's exposed name and input. When set, it replaces
+	// RequireConfirmation rather than adding to it: a true result requests
+	// confirmation, and a false result does not, regardless of the static flag.
+	// The provider is not called again when the tool receives an approval or
+	// rejection.
 	RequireConfirmationProvider tool.ConfirmationProvider
 
 	// MetadataProvider, when set, is called before each tool call is sent to
