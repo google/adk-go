@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -43,6 +44,7 @@ const (
 	maxRedactionPasses           = 4
 	maxBasicCredentialBytes      = 16 * 1024
 	maxNestedKeyLen              = 128
+	quoteCheckpointStride        = 64
 	maxRewriteGrowth             = 8
 	maxRewriteSlack              = 4096
 
@@ -143,6 +145,14 @@ func redactTextEntry(in string, depth int, budget *nodeBudget, checkHarmlessOnFi
 		redacted, changed, lost := redactJSONTextPass(s, depth, laterPass, b)
 		if !changed {
 			if scrubbed := scrubErrorText(s); scrubbed != s {
+				if scrubbed == redactedSensitiveTextPlaceholder && startsWithJSONContainer(s) {
+					if out, changed, ok := scrubValidJSONStrings(s, depth); ok {
+						if !changed {
+							return s, false, true
+						}
+						return out, true, false
+					}
+				}
 				return scrubbed, true, false
 			}
 			return s, false, true
@@ -155,6 +165,12 @@ func redactTextEntry(in string, depth int, budget *nodeBudget, checkHarmlessOnFi
 		}
 		if scrubbed := scrubErrorText(redacted); scrubbed != redacted {
 			if startsWithJSONContainer(s) && !json.Valid([]byte(scrubbed)) {
+				if out, changed, ok := scrubValidJSONStrings(redacted, depth); ok {
+					if !changed {
+						return redacted, true, false
+					}
+					return out, true, false
+				}
 				return redactedSensitiveTextPlaceholder, true, true
 			}
 			return scrubbed, true, false
@@ -177,6 +193,9 @@ func redactErrorMessage(msg string) string {
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 			if decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, budget); err == nil && !exceeded {
 				redacted, valChanged, valLost := redactJSONValue(decoded, 1, laterPass, true, budget)
+				if !jsonObjectKeysSettled(redacted, 1) {
+					return redactedSensitiveTextPlaceholder, true, true
+				}
 				scrubbed, strChanged := scrubErrorJSONStrings(redacted, 1)
 				if valChanged || sawDup || valLost || strChanged {
 					b, err := json.Marshal(scrubbed)
@@ -755,6 +774,196 @@ func scrubErrorJSONStrings(v any, depth int) (any, bool) {
 	}
 }
 
+// scrubValidJSONStrings scrubs each decoded string of a valid JSON document on
+// its own. A valid document whose whole-text scrub fails closed because an
+// escaped quote inside one string sits next to a redacted value returns to
+// this per-string pass: for example a JSON text part whose message contains
+// `password=\"[REDACTED]\"` keeps its request_id sibling. Other fail-closed
+// shapes (cross-field headers, encoded credentials and the like) keep the
+// whole-document placeholder.
+func scrubValidJSONStrings(s string, depth int) (string, bool, bool) {
+	if depth >= maxSanitizeDepth {
+		return "", false, false
+	}
+	local := &nodeBudget{remaining: maxSanitizeNodes}
+	trimmed := trimBOMAndSpace(s)
+	decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, local)
+	if err != nil || sawDup || exceeded {
+		return "", false, false
+	}
+	if !jsonValueHasQuotedSensitiveAssignment(decoded) {
+		return "", false, false
+	}
+	scrubbed, changed := scrubErrorJSONStrings(decoded, depth+1)
+	if !jsonStringLeavesSettled(scrubbed, depth+1) {
+		return "", false, false
+	}
+	if !changed {
+		if scrubErrorTokens(s) != s {
+			return "", false, false
+		}
+		if hasCrossFieldRunOnValue(s) {
+			return "", false, false
+		}
+		return s, false, true
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(scrubbed); err != nil || rewritesTooLong(trimmed, buf.Bytes()) {
+		return "", false, false
+	}
+	out := strings.TrimSuffix(buf.String(), "\n")
+	// Only take this path when the reconstructed document is already settled
+	// under the text patterns. This check sees the re-escaped JSON text, so it
+	// catches cross-escape-boundary shapes that the per-leaf check cannot; a
+	// double-escaped BOM inside a URI still fails closed as before.
+	if scrubErrorTokens(out) != out {
+		return "", false, false
+	}
+	if hasCrossFieldRunOnValue(out) {
+		return "", false, false
+	}
+	return out, true, true
+}
+
+// jsonStringLeavesSettled reports whether every string leaf of a decoded JSON
+// document is unchanged by a second scrubErrorText pass and is not an
+// unresolved sensitive-text placeholder. It keeps the per-string fallback
+// from accepting a leaf that still fails closed.
+func jsonStringLeavesSettled(v any, depth int) bool {
+	if depth >= maxSanitizeDepth {
+		return false
+	}
+	switch x := v.(type) {
+	case string:
+		return x != redactedSensitiveTextPlaceholder && scrubErrorText(x) == x
+	case map[string]any:
+		for key, val := range x {
+			if !jsonKeySettled(key) {
+				return false
+			}
+			if !jsonStringLeavesSettled(val, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		for _, val := range x {
+			if !jsonStringLeavesSettled(val, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// jsonObjectKeysSettled rejects a decoded JSON tree whose object keys still
+// scrub to something else (for example an object key that embeds a password
+// assignment or a credential-bearing URL). Values are checked separately.
+func jsonObjectKeysSettled(v any, depth int) bool {
+	if depth >= maxSanitizeDepth {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for key, val := range x {
+			if !jsonKeySettled(key) {
+				return false
+			}
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		for _, val := range x {
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func jsonKeySettled(key string) bool {
+	if key == redactedSensitiveTextPlaceholder {
+		return false
+	}
+	if canonical := canonicalizeCredentialMarker(key); canonical != key && isSensitiveKey(canonical) {
+		// A percent/escape-obfuscated sensitive object key is unresolved just
+		// like its literal spelling. Standalone key scrubbing does not decode
+		// these forms, so reject them before accepting the document.
+		return false
+	}
+	if scrubErrorText(key) == key {
+		return true
+	}
+	return isCleanTempJSONKey(key)
+}
+
+// isCleanTempJSONKey accepts state keys whose only structure is optional
+// user:/app: prefixes, temp:, and a non-empty colon-separated chain of key-name
+// bytes. A temp: key that embeds any assignment, whitespace, URI or escaped
+// content is not clean and still fails closed.
+func isCleanTempJSONKey(key string) bool {
+	rest, isTemp := stripStatePrefixes(key)
+	if !isTemp {
+		return false
+	}
+	suffix := rest[len("temp:"):]
+	if suffix == "" {
+		return false
+	}
+	segment := 0
+	for i := range len(suffix) {
+		switch c := suffix[i]; {
+		case c == ':':
+			if segment == 0 {
+				return false
+			}
+			segment = 0
+		case isKeyNameByte(c):
+			segment++
+		default:
+			return false
+		}
+	}
+	return segment > 0
+}
+
+// hasQuotedSensitiveAssignment reports whether s assigns a quoted value to a
+// sensitive key, as in `password="[REDACTED]"`. The JSON text follow-ups are
+// about a quoted value whose closing quote is escaped in the enclosing JSON.
+func hasQuotedSensitiveAssignment(s string) bool {
+	if !mayMatchTextPatterns(s) {
+		return false
+	}
+	for _, m := range textKeyPrefixSpans(s) {
+		if sensitiveKeyStart(s, m.start, m.keyEnd) < 0 {
+			continue
+		}
+		if v := skipSpace(s, m.end, delimSpace); v < len(s) && quotedValueRe.FindString(s[v:]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func jsonValueHasQuotedSensitiveAssignment(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return hasQuotedSensitiveAssignment(x)
+	case map[string]any:
+		for _, val := range x {
+			if jsonValueHasQuotedSensitiveAssignment(val) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(x, jsonValueHasQuotedSensitiveAssignment)
+	}
+	return false
+}
+
 func hasCrossFieldRunOnValue(str string) bool {
 	if !mayMatchTextPatterns(str) {
 		return false
@@ -1012,19 +1221,109 @@ func bareValueEnd(s string, start int, stop string, cache *int) int {
 // matchValueToken returns the end offset of a quoted or bare value at valStart,
 // extending past a closing quote when glued to word bytes.
 func matchValueToken(s string, valStart int, bareStop string) int {
-	return matchValueTokenCached(s, valStart, bareStop, nil)
+	return matchValueTokenCached(s, valStart, bareStop, nil, true)
 }
 
-func matchValueTokenCached(s string, valStart int, bareStop string, bareCache *int) int {
+func matchValueTokenText(s string, valStart int, bareStop string) int {
+	return matchValueTokenCached(s, valStart, bareStop, nil, false)
+}
+
+func matchValueTokenCached(s string, valStart int, bareStop string, bareCache *int, stopAtDoubleQuote bool) int {
 	if valStart < len(s) && (s[valStart] == '"' || s[valStart] == '\'' || s[valStart] == '\\') {
+		if s[valStart] == '\'' {
+			if e := singleQuotedDoubledEnd(s, valStart, stopAtDoubleQuote); e > valStart && quotedValueEnds(s[valStart:], e-valStart) {
+				return e
+			}
+		}
 		if q := quotedValueRe.FindString(s[valStart:]); q != "" {
 			if quotedValueEnds(s[valStart:], len(q)) {
+				return valStart + len(q)
+			}
+			_, quote := unquoteValue(q)
+			if quote == `"` && strings.HasPrefix(s[valStart+len(q):], quote) {
+				if inner, _ := unquoteValue(q); isRedactedValue(inner) {
+					return bareValueEnd(s, valStart+len(q), bareStop, bareCache)
+				}
+				// Adjacent quoted segments ("a""b"): keep the first segment
+				// here so extendShellQuotedValue can consume the rest.
 				return valStart + len(q)
 			}
 			return bareValueEnd(s, valStart+len(q), bareStop, bareCache)
 		}
 	}
-	return bareValueEnd(s, valStart, bareStop, bareCache)
+	end := bareValueEnd(s, valStart, bareStop, bareCache)
+	if !stopAtDoubleQuote && valStart < len(s) && s[valStart] != '"' && s[valStart] != '\'' && s[valStart] != '\\' {
+		end = extendBareQuotedEnd(s, valStart, end)
+	}
+	return end
+}
+
+func extendBareQuotedEnd(s string, valStart, valEnd int) int {
+	for i := valStart; i < valEnd; i++ {
+		if s[i] != '"' && s[i] != '\'' {
+			continue
+		}
+		if strings.ContainsAny(s[valStart:i], "=:({[") {
+			// A nested assignment or temp: chain has its own parser/redactor;
+			// do not let its quoted tail extend the outer bare token.
+			return valEnd
+		}
+		q := s[i]
+		j, closed := i+1, false
+		for j < len(s) {
+			if s[j] == '\r' || s[j] == '\n' {
+				break
+			}
+			if s[j] == '\\' && j+1 < len(s) {
+				j += 2
+				continue
+			}
+			if s[j] == q {
+				j++
+				closed = true
+				break
+			}
+			j++
+		}
+		if !closed {
+			return valEnd
+		}
+		if j > valEnd {
+			return j
+		}
+		i = j - 1
+	}
+	return valEnd
+}
+
+// singleQuotedDoubledEnd returns the offset just past a single-quoted value
+// that uses SQL/libpq doubled-quote escaping ('abc”def') as well as the
+// backslash escapes the quoted-value pattern already understands. It returns
+// -1 when the quote does not close.
+func singleQuotedDoubledEnd(s string, start int, stopAtDoubleQuote bool) int {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == '\r' || s[i] == '\n' {
+			return -1
+		}
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) && (s[i+1] == '\r' || s[i+1] == '\n') {
+				return -1
+			}
+			i++
+		case '\'':
+			if i+1 < len(s) && s[i+1] == '\'' {
+				i++
+				continue
+			}
+			return i + 1
+		case '"':
+			if stopAtDoubleQuote {
+				return -1
+			}
+		}
+	}
+	return -1
 }
 
 func redactJSONPatternPairs(s string) string {
@@ -1061,7 +1360,7 @@ func redactJSONPatternPairs(s string) string {
 				}
 			}
 		} else if s[valStart] != '{' && s[valStart] != '[' {
-			if kind, _ := nestsSensitiveKeyInMatches(s, valStart, valEnd, lineStart && !isBaseSensitiveKey(trimmedKey, false), nil, 0); kind == nestedKey {
+			if kind, _ := nestsSensitiveKeyInMatches(s, valStart, valEnd, lineStart && !isBaseSensitiveKey(trimmedKey, false), nil, 0, nil); kind == nestedKey {
 				continue
 			} else if kind == valueEndingInKeyName {
 				valEnd = extendOverlappingTextPair(s, valStart, valEnd)
@@ -1085,7 +1384,7 @@ func redactJSONPatternPairs(s string) string {
 					continue
 				}
 				if s[nv] == '"' || s[nv] == '\'' || s[nv] == '\\' {
-					valEnd = max(valEnd, matchValueTokenCached(s, nv, regexpSpace+",}", &bareEnd))
+					valEnd = max(valEnd, matchValueTokenCached(s, nv, regexpSpace+",}", &bareEnd, true))
 					continue
 				}
 				if nv < bareEnd {
@@ -1155,12 +1454,134 @@ type textKeyMatch struct {
 	start, keyEnd, quoteEnd, end int
 }
 
+// isKeyNameByte reports whether c can appear in a colon-separated key name
+// (for example "cache" or "item" in "temp:cache:item").
+func isKeyNameByte(c byte) bool {
+	return isWordByte(c) || c == '.' || c == '-'
+}
+
+// extendNestedTempKey parses the rest of a colon-separated temp: key whose
+// first segment ended at afterColon. It returns the end of the full key and
+// of its assignment when the name is followed by an unambiguous "=" or ":"
+// delimiter (for example "temp:cache:item: V" or "temp:auth:session = V").
+// Quotes and other punctuation are left to the caller's existing rules; when
+// the boundary is ambiguous it returns false so the caller keeps its shorter
+// first-colon match, which still redacts the value.
+func extendNestedTempKey(s string, afterColon int) (keyEnd, quoteEnd, end int, ok bool) {
+	if afterColon >= len(s) || !isKeyNameByte(s[afterColon]) {
+		return 0, 0, 0, false
+	}
+	for i := afterColon; i < len(s) && i-afterColon <= maxNestedKeyLen; i++ {
+		c := s[i]
+		switch {
+		case isKeyNameByte(c):
+			if !(c >= 'a' && c <= 'z' || c == '-' || c == '_') {
+				// Additional temp: subkey segments must be lowercase
+				// word-like names. Uppercase or digit-bearing segments are
+				// value-looking tokens such as ghp_SECRET and must stay in
+				// the redacted value, not become part of the key.
+				return 0, 0, 0, false
+			}
+		case c == ':':
+			if i == afterColon {
+				return 0, 0, 0, false
+			}
+			if i+1 < len(s) && isKeyNameByte(s[i+1]) {
+				continue
+			}
+			if i+1 < len(s) && isTempBoundarySpace(s[i+1]) {
+				return i, i, i + 1, true
+			}
+			if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\'') {
+				return i, i, i + 1, true
+			}
+			return 0, 0, 0, false
+		case c == '=':
+			if i == afterColon || i+1 >= len(s) || (s[i+1] != '"' && s[i+1] != '\'') {
+				return 0, 0, 0, false
+			}
+			return i, i, i + 1, true
+		case c == '"' || c == '\'':
+			// A quoted nested key closes before its delimiter:
+			// 'user:temp:cache:item': 'SECRET'.
+			if i == afterColon {
+				return 0, 0, 0, false
+			}
+			if d := skipSpace(s, i+1, delimSpace); d < len(s) && !strings.ContainsAny(s[i+1:d], "\r\n") &&
+				(s[d] == ':' || s[d] == '=') && quotedTempKeyAt(s, afterColon, i) {
+				return i, i + 1, d + 1, true
+			}
+			return 0, 0, 0, false
+		case strings.IndexByte(delimSpace, c) >= 0:
+			if c == '\r' || c == '\n' {
+				return 0, 0, 0, false
+			}
+			if i == afterColon {
+				return 0, 0, 0, false
+			}
+			if d := skipSpace(s, i, delimSpace); d < len(s) && (s[d] == '=' || s[d] == ':') {
+				if strings.ContainsAny(s[i:d], "\r\n") {
+					return 0, 0, 0, false
+				}
+				return i, i, d + 1, true
+			}
+			return 0, 0, 0, false
+		default:
+			return 0, 0, 0, false
+		}
+	}
+	return 0, 0, 0, false
+}
+
+func isTempBoundarySpace(c byte) bool {
+	return c != '\r' && c != '\n' && strings.IndexByte(delimSpace, c) >= 0
+}
+
+// quotedTempKeyAt reports whether the temp: chain ending at closeQuote sits
+// inside a quoted key such as 'user:temp:cache:item':. The quote char at
+// closeQuote must match an earlier quote on the line, and the text between
+// them must be only the key name chain (letters/digits/._-/ :).
+func quotedTempKeyAt(s string, afterColon, closeQuote int) bool {
+	q := s[closeQuote]
+	start := afterColon - len("temp:")
+	if start < 0 {
+		return false
+	}
+	// Walk back only over key-name/colon bytes to the matching opening quote.
+	// This is O(length of this key), not O(prefix of a long single-line log),
+	// and never invents an opening quote when none exists.
+	contentStart := start
+	for contentStart > 0 {
+		c := s[contentStart-1]
+		if c == q {
+			break
+		}
+		if c != ':' && !isKeyNameByte(c) {
+			return false
+		}
+		contentStart--
+	}
+	if contentStart == 0 || s[contentStart-1] != q {
+		return false
+	}
+	content := s[contentStart:closeQuote]
+	if content == "" {
+		return false
+	}
+	for i := range len(content) {
+		if content[i] != ':' && !isKeyNameByte(content[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func prevKeyRuneSize(s string, pos, floor int) int {
 	if pos <= floor {
 		return 0
 	}
 	if c := s[pos-1]; c < utf8.RuneSelf {
-		if isWordByte(c) || c == '.' || c == '-' {
+		if isKeyNameByte(c) {
 			return 1
 		}
 		return 0
@@ -1178,10 +1599,12 @@ func prevKeyRuneSize(s string, pos, floor int) int {
 // expression across every byte of large logs (which is much slower on
 // multi-hundred-KB inputs, especially under -race). It also anchors "."- and
 // "-"-prefixed temp: keys (such as "state.temp:x=V", "--temp:scratch=V", and
-// `log: "x": " state.temp:x"="<value>"`) at "temp:". Callers filter the
-// returned spans with sensitiveKeyStart.
+// `log: "x": " state.temp:x"="<value>"`) at "temp:". A span is appended only
+// when sensitiveKeyStart finds a sensitive key in it, so callers can use the
+// returned spans directly.
 func textKeyPrefixSpans(s string) []textKeyMatch {
 	var out []textKeyMatch
+	var quoteProbe outerQuotes
 	for from, floor := 0, 0; from < len(s); {
 		rel := strings.IndexAny(s[from:], "=:")
 		if rel < 0 {
@@ -1228,14 +1651,30 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 				}
 				d := skipSpace(s, qEnd, delimSpace)
 				if d < len(s) && (s[d] == '=' || s[d] == ':') {
-					out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
+					if s[d] == ':' {
+						if nkEnd, nqEnd, nEnd, ok := extendNestedTempKey(s, d+1); ok {
+							if tempValueStartsAt(s, nEnd, quoteProbe.activeAt(s, nEnd)) {
+								if sensitiveKeyStart(s, tempStart, nkEnd) >= 0 {
+									out = append(out, textKeyMatch{tempStart, nkEnd, nqEnd, nEnd})
+									from = nEnd
+									floor = nEnd
+									continue
+								}
+							}
+						}
+					}
+					if sensitiveKeyStart(s, tempStart, kEnd) >= 0 {
+						out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
+					}
 					from = d + 1
 					floor = d + 1
 					continue
 				}
 			}
 		}
-		out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		if sensitiveKeyStart(s, start, keyEnd) >= 0 {
+			out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		}
 		from = delim + 1
 		floor = delim + 1
 	}
@@ -1256,6 +1695,488 @@ func extendOverlappingTextPair(s string, valStart, valEnd int) int {
 		}
 	}
 	return valEnd
+}
+
+// outerQuotes follows the quote that is still open at a given byte, ignoring
+// escaped quotes and English contractions. It is used to keep a quoted value
+// that sits inside a larger quoted string from swallowing the closing quote.
+// Queries are usually in non-decreasing byte order; backward queries enable
+// periodic checkpoints rather than rescanning from zero. A real newline clears
+// the active quote so an unmatched prose quote cannot poison later lines.
+type outerQuotes struct {
+	pos         int
+	active      byte
+	bs          int
+	activeStart int
+	single      *singleQuotedCommand
+	historyOn   bool
+	checkpoints []quoteCheckpoint
+}
+
+type quoteCheckpoint struct {
+	active      byte
+	bs          int
+	activeStart int
+}
+
+// singleQuotedCommand caches the decoded inner command and raw-end offsets
+// for one enclosing single-quoted sh -c '...' argument. Without the cache,
+// every quoted assignment in the same command re-decodes the whole remainder
+// and rebuilds its offset table (quadratic in the number of assignments).
+type singleQuotedCommand struct {
+	open    int
+	valid   bool
+	decoded string
+	rawEnds []int
+}
+
+func stepOuterQuoteState(s string, i int, active byte, bs int) (byte, int) {
+	switch s[i] {
+	case '\n':
+		return 0, 0
+	case '\\':
+		return active, bs + 1
+	case '"':
+		if bs%2 == 0 {
+			switch active {
+			case 0:
+				active = '"'
+			case '"':
+				active = 0
+			}
+		}
+		return active, 0
+	case '\'':
+		if bs%2 == 0 {
+			prevWord, nextWord := false, false
+			if i > 0 {
+				r, _ := utf8.DecodeLastRuneInString(s[:i])
+				prevWord = isWordRune(r)
+			}
+			if i+1 < len(s) {
+				r, _ := utf8.DecodeRuneInString(s[i+1:])
+				nextWord = isWordRune(r)
+			}
+			switch active {
+			case '\'':
+				// A contraction such as it's stays inside the single-quoted
+				// phrase; a closing quote after it or fine. does not.
+				if !(prevWord && nextWord) {
+					active = 0
+				}
+			case 0:
+				// An apostrophe directly after a word byte is a contraction
+				// or a possessive (it's, users', a'b), not an opening quote.
+				if !prevWord {
+					active = '\''
+				}
+			}
+		}
+		return active, 0
+	default:
+		return active, 0
+	}
+}
+
+func isWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+}
+
+func (q *outerQuotes) advance(s string, i int) {
+	if i > len(s) {
+		i = len(s)
+	}
+	if i < q.pos {
+		if q.historyOn {
+			base := i / quoteCheckpointStride
+			if base < len(q.checkpoints) {
+				cp := q.checkpoints[base]
+				q.pos, q.active, q.bs, q.activeStart = base*quoteCheckpointStride, cp.active, cp.bs, cp.activeStart
+			} else {
+				q.pos, q.active, q.bs, q.activeStart = 0, 0, 0, -1
+			}
+		} else {
+			// Backward queries (nested pair classifiers) used to rescan from
+			// the start and made long interleaved shapes quadratic. Enable
+			// periodic checkpoints on the first one; subsequent backward
+			// queries only replay the remainder of one block.
+			q.historyOn = true
+			q.pos, q.active, q.bs, q.activeStart = 0, 0, 0, -1
+			q.checkpoints = q.checkpoints[:0]
+		}
+	} else if q.historyOn && q.pos < i {
+		base := i / quoteCheckpointStride
+		if base < len(q.checkpoints) {
+			boundary := base * quoteCheckpointStride
+			if boundary > q.pos {
+				cp := q.checkpoints[base]
+				q.pos, q.active, q.bs, q.activeStart = boundary, cp.active, cp.bs, cp.activeStart
+			}
+		}
+	}
+	for q.pos < i {
+		if q.historyOn && q.pos%quoteCheckpointStride == 0 && len(q.checkpoints) == q.pos/quoteCheckpointStride {
+			q.checkpoints = append(q.checkpoints, quoteCheckpoint{active: q.active, bs: q.bs, activeStart: q.activeStart})
+		}
+		if q.active == '\'' && s[q.pos] == '\'' {
+			if n := singleQuoteEscapeLen(s, q.pos); n > 0 && q.pos+n <= i {
+				q.pos += n
+				q.bs = 0
+				for q.historyOn && len(q.checkpoints)*quoteCheckpointStride <= q.pos {
+					// A multi-byte quote idiom may jump over a checkpoint
+					// boundary; the state is unchanged inside the idiom, so
+					// record the boundary now with the post-skip state.
+					q.checkpoints = append(q.checkpoints, quoteCheckpoint{active: q.active, bs: q.bs, activeStart: q.activeStart})
+				}
+				continue
+			}
+		}
+		if q.active == '\'' && s[q.pos] == '\'' && q.bs%2 == 0 && q.activeStart > 0 &&
+			(s[q.activeStart-1] == '=' || s[q.activeStart-1] == ':') {
+			prevWord, nextWord := false, false
+			if q.pos > 0 {
+				r, _ := utf8.DecodeLastRuneInString(s[:q.pos])
+				prevWord = isWordRune(r)
+			}
+			if q.pos+1 < len(s) {
+				r, _ := utf8.DecodeRuneInString(s[q.pos+1:])
+				nextWord = isWordRune(r)
+			}
+			if prevWord && nextWord {
+				// Inside an assignment value a quote between word bytes closes
+				// the shell/SQL value (FOO='a'b); it is not an English
+				// contraction in a prose phrase.
+				q.active, q.bs, q.activeStart = 0, 0, -1
+				q.pos++
+				continue
+			}
+		}
+		prev := q.active
+		q.active, q.bs = stepOuterQuoteState(s, q.pos, q.active, q.bs)
+		switch {
+		case q.active == 0:
+			q.activeStart = -1
+		case prev == 0:
+			q.activeStart = q.pos
+		}
+		q.pos++
+	}
+}
+
+func (q *outerQuotes) isOpen(s string, i int, quote byte) bool {
+	q.advance(s, i)
+	if q.active == '\'' && i < len(s) && s[i] == '\'' && singleQuoteEscapeLen(s, i) == 0 {
+		// A bare quote at the value start is the closing quote of a stale
+		// open-single state (for example export FOO='a'b; ...), not an
+		// enclosing sh -c '...' command. POSIX '\'' stores an inner quote
+		// in that command and is handled by the outer-single decoder.
+		q.active, q.bs, q.activeStart = 0, 0, -1
+	}
+	return q.active == quote
+}
+
+func singleQuoteEscapeLen(s string, i int) int {
+	if i+3 < len(s) && s[i] == '\'' && s[i+1] == '\\' && s[i+2] == '\'' && s[i+3] == '\'' {
+		return 4 // POSIX '\''
+	}
+	if i+4 < len(s) && s[i] == '\'' && s[i+1] == '"' && s[i+2] == '\'' && s[i+3] == '"' && s[i+4] == '\'' {
+		return 5 // shlex.quote '"'"'
+	}
+	return 0
+}
+
+func (q *outerQuotes) activeAt(s string, i int) byte {
+	q.advance(s, i)
+	return q.active
+}
+
+// extendShellQuotedValue extends a complete quoted value over the adjacent
+// quoted and unquoted segments of the same shell word, such as the
+// "'O'"'"'Brien VALUE'" value that shlex.quote produces for "O'Brien VALUE".
+// A value already inside an enclosing quote is left alone so the enclosing
+// string's closing quote and following siblings stay intact.
+func extendShellQuotedValue(s string, valStart, valEnd int, quotes *outerQuotes) int {
+	if valEnd <= valStart || valEnd >= len(s) {
+		return valEnd
+	}
+	outerOpen := quotes.isOpen(s, valStart, '"') || quotes.isOpen(s, valStart, '\'')
+	outerQuote := byte(0)
+	if outerOpen {
+		outerQuote = quotes.active
+	}
+	if outerQuote == '\'' {
+		if end, ok := extendShellQuotedValueInsideSingle(s, valStart, quotes); ok {
+			return end
+		}
+		return valEnd
+	}
+	_, quote := unquoteValue(s[valStart:valEnd])
+	if quote == "" {
+		return valEnd
+	}
+	if s[valEnd] != '"' && s[valEnd] != '\'' && s[valEnd] != '\\' {
+		return valEnd
+	}
+	end := valEnd
+	lastQuote := quote[len(quote)-1]
+	for end < len(s) {
+		c := s[end]
+		if c == '\\' && end+1 < len(s) {
+			if outerQuote == '"' {
+				// Raw JSON inside an enclosing double quote: an odd run of
+				// backslashes before a quote makes it escaped content (for
+				// example \\\" in a JSON string leaf). A single \"'\" is the
+				// escaped form of shlex's "'" glue.
+				k := 1
+				for end+k < len(s) && s[end+k] == '\\' {
+					k++
+				}
+				if end+k < len(s) && s[end+k] == '"' {
+					if k == 1 && end+4 < len(s) && s[end+2] == '\'' && s[end+3] == '\\' && s[end+4] == '"' {
+						end += 5
+						continue
+					}
+					if k == 1 {
+						break
+					}
+					if k%2 == 1 {
+						end += k + 1
+						continue
+					}
+					break
+				}
+			}
+			next := s[end+1]
+			if next != '"' && next != '\'' {
+				break
+			}
+			if outerQuote != 0 && next == outerQuote {
+				// Inside an enclosing double quote, \"'\" is the escaped
+				// form of shlex's "'" glue. Other escaped outer quotes are
+				// literal content and must not pair with a bare quote.
+				if outerQuote == '"' && end+4 < len(s) && s[end+2] == '\'' && s[end+3] == '\\' && s[end+4] == '"' {
+					end += 5
+					continue
+				}
+				break
+			}
+			if outerQuote == 0 && (next != lastQuote || end+2 >= len(s) || s[end+2] != next) {
+				break
+			}
+			end += 2
+			continue
+		}
+		if c == '"' || c == '\'' {
+			if outerQuote != 0 && c == outerQuote {
+				// The unescaped enclosing quote closes the outer string.
+				// Never consume it or let a quoted segment scan across it.
+				break
+			}
+			j := end + 1
+			closed := false
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					j += 2
+					continue
+				}
+				if s[j] == c {
+					j++
+					closed = true
+					break
+				}
+				if outerQuote != 0 && s[j] == outerQuote {
+					break
+				}
+				j++
+			}
+			if !closed {
+				break
+			}
+			if !shellQuotedJoinAllowed(s, end, j, c, lastQuote) {
+				break
+			}
+			end = j
+			lastQuote = c
+			continue
+		}
+		if strings.IndexByte(regexpSpace+",;)]}&{[", c) >= 0 {
+			break
+		}
+		end++
+	}
+	return end
+}
+
+func shellQuotedJoinAllowed(s string, start, end int, c, lastQuote byte) bool {
+	if start+1 >= end {
+		return false
+	}
+	inner := s[start+1 : end-1]
+	if len(inner) == 0 {
+		return false
+	}
+	if isWordByte(inner[0]) {
+		return true
+	}
+	// shlex.quote's exact glue: close a quote, quote the quote char with the
+	// other quote type, then open the original quote again ("'"'"'...").
+	return len(inner) == 1 && inner[0] == lastQuote && c != lastQuote &&
+		end < len(s) && s[end] == lastQuote
+}
+
+// extendShellQuotedValueInsideSingle handles a quoted value inside a shell
+// single-quoted command such as sh -c '...'. Inside that outer quote the
+// POSIX shell quote-escape idiom encodes a literal quote. The enclosing command is decoded
+// once per outerQuotes cache and reused for every assignment it contains,
+// then the decoded value end is mapped back to the raw string.
+func extendShellQuotedValueInsideSingle(s string, valStart int, quotes *outerQuotes) (int, bool) {
+	if valStart >= len(s) || (s[valStart] != '"' && s[valStart] != '\'' && s[valStart] != '\\') {
+		return 0, false
+	}
+	open := quotes.activeStart
+	if open < 0 || open >= len(s) {
+		return 0, false
+	}
+	cache := quotes.single
+	if cache == nil || cache.open != open {
+		decoded, rawEnds, valid := decodeSingleQuotedCommand(s, open)
+		cache = &singleQuotedCommand{open: open, valid: valid, decoded: decoded, rawEnds: rawEnds}
+		quotes.single = cache
+	}
+	if !cache.valid || len(cache.rawEnds) == 0 {
+		return 0, false
+	}
+	idx, found := slices.BinarySearch(cache.rawEnds, valStart)
+	dStart := idx
+	if found {
+		dStart++
+	}
+	if dStart >= len(cache.decoded) {
+		return 0, false
+	}
+	valEnd := matchValueTokenText(cache.decoded, dStart, regexpSpace+",;&")
+	if valEnd <= dStart {
+		return 0, false
+	}
+	if _, quote := unquoteValue(cache.decoded[dStart:valEnd]); quote == "" {
+		return 0, false
+	}
+	end := extendShellQuotedValueDecoded(cache.decoded, dStart, valEnd)
+	if end <= dStart || end > len(cache.rawEnds) {
+		return 0, false
+	}
+	rawEnd := cache.rawEnds[end-1]
+	if rawEnd <= valStart {
+		return 0, false
+	}
+	return rawEnd, true
+}
+
+func decodeSingleQuotedCommand(s string, open int) (string, []int, bool) {
+	if open < 0 || open >= len(s) || s[open] != '\'' {
+		return "", nil, false
+	}
+	closeIdx := -1
+	for i := open + 1; i < len(s); {
+		if s[i] == '\'' {
+			if n := singleQuoteEscapeLen(s, i); n > 0 {
+				i += n
+				continue
+			}
+			closeIdx = i
+			break
+		}
+		i++
+	}
+	if closeIdx < 0 {
+		return "", nil, false
+	}
+	n := closeIdx - open - 1
+	var b strings.Builder
+	b.Grow(n)
+	rawEnds := make([]int, 0, n)
+	for i := open + 1; i < closeIdx; {
+		if s[i] == '\'' {
+			if n := singleQuoteEscapeLen(s, i); n > 0 {
+				b.WriteByte('\'')
+				rawEnds = append(rawEnds, i+n)
+				i += n
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		rawEnds = append(rawEnds, i+1)
+		i++
+	}
+	return b.String(), rawEnds, true
+}
+
+// extendShellQuotedValueDecoded extends a quoted value in the decoded inner
+// command of sh -c '...'. An escaped quote followed by ordinary word content
+// is treated as an opening delimiter for the rest of that shell word.
+func extendShellQuotedValueDecoded(s string, valStart, valEnd int) int {
+	if valEnd <= valStart || valEnd >= len(s) {
+		return valEnd
+	}
+	end := valEnd
+	for end < len(s) {
+		c := s[end]
+		if c == '\\' && end+1 < len(s) {
+			q := s[end+1]
+			if q != '"' && q != '\'' {
+				break
+			}
+			if end+2 < len(s) && s[end+2] == q {
+				end += 2
+				continue
+			}
+			j := end + 2
+			closed := false
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					j += 2
+					continue
+				}
+				if s[j] == q {
+					j++
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				break
+			}
+			end = j
+			continue
+		}
+		if c == '"' || c == '\'' {
+			j := end + 1
+			closed := false
+			for j < len(s) {
+				if s[j] == '\\' && j+1 < len(s) {
+					j += 2
+					continue
+				}
+				if s[j] == c {
+					j++
+					closed = true
+					break
+				}
+				j++
+			}
+			if !closed {
+				break
+			}
+			end = j
+			continue
+		}
+		if strings.IndexByte(regexpSpace+",;)]}&{[", c) >= 0 {
+			break
+		}
+		end++
+	}
+	return end
 }
 
 // isPathPrefixedDottedKey skips bare Go *os.PathError filenames such as
@@ -1302,6 +2223,7 @@ func redactTextPatternPairs(s string) string {
 	}
 	var b strings.Builder
 	var brackets openBrackets
+	var quotes outerQuotes
 	last, coveredEnd := 0, 0
 	for i, loc := range matches {
 		keyStart := sensitiveKeyStart(s, loc.start, loc.keyEnd)
@@ -1312,18 +2234,19 @@ func redactTextPatternPairs(s string) string {
 		if valStart >= len(s) || isPathPrefixedDottedKey(s, last, keyStart, loc.keyEnd, s[loc.end-1], valStart) {
 			continue
 		}
-		valEnd := matchValueToken(s, valStart, regexpSpace+",;&")
+		valEnd := matchValueTokenCached(s, valStart, regexpSpace+",;&", nil, quotes.isOpen(s, valStart, '"'))
 		if valEnd == valStart {
 			continue
 		}
+		valEnd = extendShellQuotedValue(s, valStart, valEnd, &quotes)
 		open := brackets.before(s, keyStart)
-		kind, pairIdx := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, i+1)
+		kind, pairIdx := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, i+1, &quotes)
 		if kind == nestedKey {
 			continue
 		}
 		var end int
 		if kind == valueEndingInKeyName {
-			end, _, _ = nestedPairEndInMatches(s, pairIdx, valEnd, open, matches, nil, nil)
+			end, _, _ = nestedPairEndInMatches(s, pairIdx, valEnd, open, matches, &quotes, nil, nil)
 		} else {
 			end = textValueEnd(s, valStart, valEnd, open)
 			_, valQuote := unquoteValue(s[valStart:valEnd])
@@ -1341,7 +2264,7 @@ func redactTextPatternPairs(s string) string {
 						strings.IndexByte(`{["'\`, s[nv]) < 0 {
 						continue
 					}
-					ext, lastIdx, cEnd := nestedPairEndInMatches(s, j, end, open, matches, &bareCache, &checkedBareEnd)
+					ext, lastIdx, cEnd := nestedPairEndInMatches(s, j, end, open, matches, &quotes, &bareCache, &checkedBareEnd)
 					if ext > end {
 						end = ext
 					}
@@ -1367,8 +2290,32 @@ func redactTextPatternPairs(s string) string {
 			coveredEnd = end
 			continue
 		}
+		outQuote := quote
+		if quote == "" && valStart < len(s) && (s[valStart] == '"' || s[valStart] == '\'') && strings.Contains(valSpan, `\"`) {
+			// The concatenated shell value started with an opening quote but
+			// ends on an escaped mismatch. Keep the opening delimiter on the
+			// replacement so the redacted value remains a quoted shell word
+			// (and valid JSON text when this is inside a JSON string).
+			outQuote = string(s[valStart])
+		}
+		if quote == "'" && strings.Contains(inner, `\'`) && strings.ContainsAny(inner, delimSpace+",;") {
+			// A libpq single-quoted value with an escaped apostrophe reads as
+			// punctuation after the order check unescapes it. Drop the quotes
+			// on the rewritten value so that check keeps the surrounding DSN
+			// fields without a quote-boundary exception.
+			outQuote = ""
+		}
 		b.WriteString(s[last:keyStart])
-		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + quote + redactedValue + quote)
+		if hasStackedTempColon(s[keyStart:loc.keyEnd]) {
+			// Keep the whitespace that marked a colon-nested temp: key as a
+			// key boundary so a second pass reads the redacted output the same
+			// way instead of folding the namespace back into the value.
+			b.WriteString(s[keyStart:valStart] + outQuote)
+			b.WriteString(redactedValue)
+			b.WriteString(outQuote)
+		} else {
+			b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + outQuote + redactedValue + outQuote)
+		}
 		last = end
 		coveredEnd = end
 	}
@@ -1396,7 +2343,7 @@ const (
 // valueEndingInKeyName when a same-line value ends in a sensitive key name (for
 // example, "password=dev-SECRET-password: dial tcp") so both pairs are redacted
 // together.
-func nestsSensitiveKeyInMatches(s string, start, end int, lineStart bool, matches []textKeyMatch, nextIdx int) (nestedKeyKind, int) {
+func nestsSensitiveKeyInMatches(s string, start, end int, lineStart bool, matches []textKeyMatch, nextIdx int, quotes *outerQuotes) (nestedKeyKind, int) {
 	if end-start > maxNestedKeyLen || s[start] == '{' || (s[start] == '[' && !strings.HasPrefix(s[start:], redactedValue)) {
 		return notNestedKey, -1
 	}
@@ -1440,7 +2387,14 @@ func nestsSensitiveKeyInMatches(s string, start, end int, lineStart bool, matche
 	}
 	if q := strings.IndexAny(v, "\"'\\{["); q > 0 && (v[q-1] == ':' || v[q-1] == '=') {
 		isContainer := v[q] == '{' || (v[q] == '[' && !isRedactedPlaceholderPrefix(s[start+q:], false))
-		if (isContainer || len(quotedValueRe.FindString(s[start+q:])) > end-start-q) && valueStartsAt(s, start+q) {
+		quotedEnd := start + q
+		if qm := quotedValueRe.FindString(s[start+q:]); qm != "" {
+			quotedEnd += len(qm)
+			if quotes != nil {
+				quotedEnd = extendShellQuotedValue(s, start+q, quotedEnd, quotes)
+			}
+		}
+		if (isContainer || quotedEnd > end) && valueStartsAt(s, start+q) {
 			if kind, idx := classifyNestedCandidate(v[:q-1], start, q-1, lineStart, matches, nextIdx); kind != notNestedKey {
 				return kind, idx
 			}
@@ -1515,7 +2469,7 @@ func hasTrailingUnicodeSpace(s string) bool {
 // when the terminal value starts with "{" or "[". When bareCache and
 // checkedBareEnd are non-nil (quoted-value scan), repeated bare scans and
 // dominated closer trims are skipped in O(1).
-func nestedPairEndInMatches(s string, idx, fallback, open int, matches []textKeyMatch, bareCache, checkedBareEnd *int) (end, lastIdx, containerEnd int) {
+func nestedPairEndInMatches(s string, idx, fallback, open int, matches []textKeyMatch, quotes *outerQuotes, bareCache, checkedBareEnd *int) (end, lastIdx, containerEnd int) {
 	if idx < 0 || idx >= len(matches) {
 		return fallback, idx, 0
 	}
@@ -1527,11 +2481,18 @@ func nestedPairEndInMatches(s string, idx, fallback, open int, matches []textKey
 		if valStart >= len(s) {
 			return valStart, lastIdx, 0
 		}
-		valEnd := matchValueTokenCached(s, valStart, regexpSpace+",;&", bareCache)
+		stopAtDoubleQuote := true
+		if quotes != nil {
+			stopAtDoubleQuote = quotes.isOpen(s, valStart, '"')
+		}
+		valEnd := matchValueTokenCached(s, valStart, regexpSpace+",;&", bareCache, stopAtDoubleQuote)
 		if valEnd == valStart {
 			return valStart, lastIdx, 0
 		}
-		kind, next := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, idx+1)
+		if quotes != nil {
+			valEnd = extendShellQuotedValue(s, valStart, valEnd, quotes)
+		}
+		kind, next := nestsSensitiveKeyInMatches(s, valStart, valEnd, strings.ContainsAny(s[loc.end:valStart], "\r\n"), matches, idx+1, quotes)
 		if kind == notNestedKey || next <= idx {
 			if s[valStart] == '{' || s[valStart] == '[' {
 				containerEnd = sensitiveValueEnd(s, valStart, valStart)
@@ -1611,6 +2572,34 @@ func valueStartsAt(s string, i int) bool {
 			inner, _ := unquoteValue(q)
 			return hasNonEmptyTextValue(inner, false)
 		}
+	}
+	return hasNonEmptyTextValue(rest, true)
+}
+
+// tempValueStartsAt is valueStartsAt for the end of an extended temp: key.
+// It stops at line endings and treats a quote as an opening only when it
+// closes with content, so the quote closing an enclosing JSON string does not
+// count as a value. This keeps trailing ": " tails on the shorter key match.
+func tempValueStartsAt(s string, i int, enclosingQuote byte) bool {
+	rest := s[i:]
+	for rest != "" && rest[0] != '\r' && rest[0] != '\n' && strings.IndexByte(delimSpace, rest[0]) >= 0 {
+		rest = rest[1:]
+	}
+	if rest == "" || rest[0] == '\r' || rest[0] == '\n' {
+		return false
+	}
+	if strings.IndexByte("\"'\\", rest[0]) >= 0 {
+		if enclosingQuote != 0 && rest[0] == enclosingQuote {
+			// This quote closes an enclosing JSON/shell string rather than
+			// opening the extended temp key's value.
+			return false
+		}
+		q := quotedValueRe.FindString(rest)
+		if q == "" || !quotedValueEnds(rest, len(q)) {
+			return false
+		}
+		inner, _ := unquoteValue(q)
+		return hasNonEmptyTextValue(inner, false)
 	}
 	return hasNonEmptyTextValue(rest, true)
 }

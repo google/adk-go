@@ -19,6 +19,7 @@ import (
 	"math"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1065,6 +1066,398 @@ func TestRedactJSONAndSmartTruncate(t *testing.T) {
 	})
 }
 
+// TestRedactionFollowUps2566 pins the follow-ups from #2515: nested temp:
+// keys and shell-concatenated quoted values are missed redactions, while escaped
+// JSON quotes and libpq backslash quoting must not swallow sibling fields and
+// metric counters must stay readable.
+func TestRedactionFollowUps2566(t *testing.T) {
+	runInParallel(t)
+
+	t.Run("colon-nested temp: state keys", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"state prefix and two colons", "user:temp:cache:item: VALUE", "user:temp:cache:item: [REDACTED]"},
+			{"colon value with spaces", "temp:auth:session = VALUE", "temp:auth:session = [REDACTED]"},
+			{"nested temp key before equals", "temp:cache:item = V", "temp:cache:item = [REDACTED]"},
+			{"quoted value after a nested temp key", `temp:cache:item: "SECRET"`, `temp:cache:item: "[REDACTED]"`},
+			{"plain temp key still works", "temp:session=abc next=1", "temp:session=[REDACTED] next=1"},
+		})
+	})
+
+	t.Run("shell-concatenated quoted values", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"shlex.quote password with an apostrophe", `export DB_PASSWORD='O'"'"'Brien VALUE'; run`, `export DB_PASSWORD='[REDACTED]'; run`},
+			{"adjacent quoted segments", `password='fixture-'"S3CR3T"`, `password=[REDACTED]`},
+			{"quoted value inside outer quotes keeps sibling", `log: "password='fixture-'" other="val"`, `log: "password='[REDACTED]'" other="val"`},
+		})
+	})
+
+	t.Run("escaped quotes in JSON string values keep sibling fields", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"already redacted quoted password", `{"message":"password=\"[REDACTED]\"","request_id":"r17"}`, `{"message":"password=\"[REDACTED]\"","request_id":"r17"}`},
+			{"quoted password value", `{"message":"password=\"SECRET123\"","request_id":"r17"}`, `{"message":"password=\"[REDACTED]\"","request_id":"r17"}`},
+		})
+	})
+
+	t.Run("libpq backslash-quoted values", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"escaped apostrophe in password", `connect failed: host=db password='it\'s x' dbname=catalog`, `connect failed: host=db password=[REDACTED] dbname=catalog`},
+			{"escaped apostrophe keeps DSN parameter", `host=db password='it\'s x' dbname=catalog`, `host=db password=[REDACTED] dbname=catalog`},
+		})
+	})
+
+	t.Run("metric keys stay readable", func(t *testing.T) {
+		kept := []redactionCase{
+			{"usage counters", "prompt_token_count=10 candidates_token_count=5 total_token_count=15 thoughts_token_count=4 cached_content_token_count=3 tool_use_prompt_token_count=2", ""},
+			{"usage counters in JSON", `{"prompt_token_count":10,"candidates_token_count":5,"total_token_count":15,"thoughts_token_count":4,"cached_content_token_count":3,"tool_use_prompt_token_count":2}`, ""},
+			{"usage metadata JSON", `{"usage_metadata":{"prompt_token_count":10,"candidates_token_count":5,"total_token_count":15}}`, ""},
+		}
+		for i := range kept {
+			kept[i].want = kept[i].in
+		}
+		checkRedaction(t, kept)
+	})
+
+	t.Run("reviewer rework: temp keys do not cross whitespace", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"secret before a colon status", `user:temp:token: ghp_SECRET123: expired`, `user:temp:token:[REDACTED] expired`},
+			{"secret after a newline", "temp:session:\n  sk-SECRET-1234: expired", "temp:session:[REDACTED] expired"},
+			{"secret before an equals status", `temp:auth: SECRET_TOKEN = expired`, `temp:auth:[REDACTED]`},
+		})
+	})
+
+	t.Run("reviewer rework: nested temp key delimiter shapes", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"immediate equals", `user:temp:cache:item="SECRET123 SECRET456"`, `user:temp:cache:item="[REDACTED]"`},
+			{"immediate colon before quote", `user:temp:cache:item:"SECRET123 SECRET456"`, `user:temp:cache:item:"[REDACTED]"`},
+			{"single-quoted nested key", `'user:temp:cache:item': 'SECRET123'`, `'user:temp:cache:item': '[REDACTED]'`},
+		})
+	})
+
+	t.Run("reviewer rework: shell and libpq quoting gaps", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"shell quotes inside an outer double quote", `bash -c "export DB_PASSWORD='O'\"'\"'Brien SECRET456'; run"`, `bash -c "export DB_PASSWORD='[REDACTED]'; run"`},
+			{"plural possessive before the assignment", `users' cmd: export DB_PASSWORD='O'"'"'Brien SECRET456'; run`, `users' cmd: export DB_PASSWORD='[REDACTED]'; run`},
+			{"libpq doubled single quote", `connect failed: host=db password='abc''def SECRET123' dbname=catalog`, `connect failed: host=db password='[REDACTED]' dbname=catalog`},
+			{"shell quotes after a nested key", `credentials: password='O'"'"'Brien SECRET456' host=db`, `credentials: password='[REDACTED]' host=db`},
+		})
+	})
+
+	t.Run("reviewer rework: JSON object keys are validated", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"password assignment in a key", `{"message":"password=\"[REDACTED]\"","connect password=SECRET123":1}`, redactedSensitiveTextPlaceholder},
+			{"credential URL in a key", `{"message":"password=\"[REDACTED]\"","https://user:SECRET123@example.com/x":1}`, redactedSensitiveTextPlaceholder},
+			{"encoded assignment in a key", `{"message":"password=\"SECRET_A\"","pass%77ord=SECRET123":1}`, redactedSensitiveTextPlaceholder},
+		})
+	})
+
+	t.Run("reviewer rework: sensitive sibling keeps readable fields", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"sibling token and request id",
+				`{"message":"password=\"SECRET123\"","request_id":"r17","token":"SECRET_TOK"}`,
+				`{"message":"password=\"[REDACTED]\"","request_id":"r17","token":"[REDACTED]"}`,
+			},
+		})
+	})
+
+	t.Run("review2: JSON temp keys and object keys fail closed", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"temp password assignment with placeholder sibling", `{"message":"password=\"[REDACTED]\"","temp:password=SECRET123":"[REDACTED]"}`, redactedSensitiveTextPlaceholder},
+			{"temp password assignment numeric sibling", `{"message":"password=\"[REDACTED]\"","temp:password=SECRET123":1}`, redactedSensitiveTextPlaceholder},
+			{"temp credential URL key", `{"message":"password=\"[REDACTED]\"","temp:https://u:SECRET123@h/x":1}`, redactedSensitiveTextPlaceholder},
+			{"temp percent-encoded assignment key", `{"message":"password=\"[REDACTED]\"","temp:pass%77ord=SECRET123":1}`, redactedSensitiveTextPlaceholder},
+			{"user temp bearer key", `{"message":"password=\"[REDACTED]\"","user:temp:Authorization: Bearer SECRET123":1}`, redactedSensitiveTextPlaceholder},
+			{"nested object temp key", `{"message":"password=\"[REDACTED]\"","nested":{"temp:password=SECRET123":1}}`, redactedSensitiveTextPlaceholder},
+		})
+	})
+
+	t.Run("review2: shell quoting stops at outer closing quotes", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"escaped quote in outer double string", `bash -c "export DB_PASSWORD='a'\''b SECRET456'; run"`, `bash -c "export DB_PASSWORD=[REDACTED]; run"`},
+			{"escaped outer quote inside JSON", `{"cmd":"DB_PASSWORD='a'\" foo","request_id":"r17"}`, `{"cmd":"DB_PASSWORD='[REDACTED]'\" foo","request_id":"r17"}`},
+			{"outer closing quote before requested id", `bash -c "export DB_PASSWORD='O'\"'\"'Brien SECRET456'" request_id="r17"`, `bash -c "export DB_PASSWORD='[REDACTED]'" request_id="r17"`},
+			{"outer closing quote inside JSON keeps requested id", `{"cmd":"export DB_PASSWORD='O'\"'\"'Brien SECRET456'","request_id":"r17"}`, `{"cmd":"export DB_PASSWORD='[REDACTED]'","request_id":"r17"}`},
+			{"outer closing quote before bare requested id", `bash -c "export DB_PASSWORD='O'\"'\"'Brien SECRET456'" request_id=r17`, `bash -c "export DB_PASSWORD='[REDACTED]'" request_id=r17`},
+		})
+	})
+
+	t.Run("review2: quoted temp equals and libpq whitespace boundaries", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"quoted nested temp key before equals", `'user:temp:cache:item' = 'SECRET123'`, `'user:temp:cache:item' = '[REDACTED]'`},
+			{"escaped apostrophe then tab in libpq value", "password='it\\'s\tx' dbname=catalog", "password=[REDACTED] dbname=catalog"},
+			{"escaped apostrophe then comma in libpq value", "password='it\\'s,x' dbname=catalog", "password=[REDACTED] dbname=catalog"},
+		})
+	})
+
+	t.Run("review3: temp extension requires a non-empty same-line value", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"trailing colon and space", `temp:token:ghp_SECRET123: `, `temp:token:[REDACTED] `},
+			{"trailing colon and several spaces", `user:temp:token:ghp_SECRET123:   `, `user:temp:token:[REDACTED]   `},
+			{"trailing equals", `temp:token:ghp_SECRET123 =`, `temp:token:[REDACTED] =`},
+			{"trailing colon newline", "temp:token:ghp_SECRET123:\n", "temp:token:[REDACTED]\n"},
+			{"trailing colon comma inside text", `err (temp:token:ghp_SECRET123: , code=500)`, `err (temp:token:[REDACTED] , code=500)`},
+			{"empty double-quoted tail", `temp:token:ghp_SECRET123=""`, `temp:token:[REDACTED]`},
+			{"empty single-quoted tail", `temp:token:ghp_SECRET123=''`, `temp:token:[REDACTED]`},
+			{"empty colon-quoted tail", `temp:token:ghp_SECRET123:""`, `temp:token:[REDACTED]`},
+			{"newline before equals", "error reading temp:token:ghp_SECRET123\n================", "error reading temp:token:[REDACTED]\n================"},
+			{"newline before colon detail", "error reading temp:token:ghp_SECRET123\n: details", "error reading temp:token:[REDACTED]\n: details"},
+			{"quoted key newline before equals", "'temp:token:ghp_SECRET123'\n================", "'temp:token:[REDACTED]\n================"},
+			{"JSON leaf ending in colon space", `{"err":"temp:token:ghp_SECRET123: ","request_id":"r17"}`, `{"err":"temp:token:[REDACTED] ","request_id":"r17"}`},
+		})
+	})
+
+	t.Run("review3: doubled single quotes stop at newline and JSON boundaries", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"JSON sibling after an unclosed doubled quote",
+				`{"cmd":"DB_PASSWORD='abc''def ghi","note":"' ","request_id":"r17"}`,
+				`{"cmd":"DB_PASSWORD=[REDACTED] ghi","note":"' ","request_id":"r17"}`,
+			},
+			{
+				"newline after an unclosed doubled quote",
+				"DB_PASSWORD='abc''def\nnote=' ' request_id=r17",
+				"DB_PASSWORD=[REDACTED]\nnote=' ' request_id=r17",
+			},
+		})
+	})
+
+	t.Run("review3: shell quote state and outer single-quoted commands", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"contraction in a single-quoted note", `note: 'it's fine.'; export DB_PASSWORD='O'"'"'Brien SECRET456'; run`, `note: 'it's fine.'; export DB_PASSWORD='[REDACTED]'; run`},
+			{"contraction with digits in a single-quoted note", `note: 'it's 2026'; export DB_PASSWORD='O'"'"'Brien SECRET456'; run`, `note: 'it's 2026'; export DB_PASSWORD='[REDACTED]'; run`},
+			{"apostrophe glued to a word before the assignment", `export FOO=a'b 2'; export DB_PASSWORD='O'"'"'Brien SECRET456'; run`, `export FOO=a'b 2'; export DB_PASSWORD='[REDACTED]'; run`},
+			{"adjacent double-quoted segments", `export DB_PASSWORD="a""b SECRET456"; run`, `export DB_PASSWORD="[REDACTED]"; run`},
+			{"sh -c with an escaped quote concat", `sh -c 'export DB_PASSWORD="a"\"b SECRET456"; run'`, `sh -c 'export DB_PASSWORD="[REDACTED]"; run'`},
+			{"sh -c with POSIX single-quote idiom", `sh -c 'export DB_PASSWORD="a"'\''b SECRET456'\''; run'`, `sh -c 'export DB_PASSWORD=[REDACTED]; run'`},
+			{"sh -c with double POSIX single-quote idioms", `sh -c 'export DB_PASSWORD='\''O'\''"'\''"'\''Brien SECRET456'\''; run'`, `sh -c 'export DB_PASSWORD=[REDACTED]; run'`},
+		})
+	})
+
+	t.Run("review3: clean colon temp JSON keys stay readable across entry points", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{"clean temp colon key", `{"temp:cache:foo":"bar"}`, `{"temp:cache:foo":"[REDACTED]"}`},
+			{"clean user temp colon key keeps request id", `{"user:temp:cache:item":"SECRET123","request_id":"r17"}`, `{"request_id":"r17","user:temp:cache:item":"[REDACTED]"}`},
+			{"temp equals key still fails closed", `{"temp:cache=foo":"bar"}`, redactedSensitiveTextPlaceholder},
+		})
+	})
+
+	t.Run("review3: unrelated escaped quote does not discard JSON siblings", func(t *testing.T) {
+		msg := `{"msg":"token=abc\u005cnpassword: SECRET123","note":"say \\\"hi\\\"","request_id":"r17"}`
+		want := `{"msg":"[REDACTED_SENSITIVE_TEXT]","note":"say \\\"hi\\\"","request_id":"r17"}`
+		if got := redactErrorMessage(msg); got != want {
+			t.Fatalf("redactErrorMessage(%q) = %q, want %q", msg, got, want)
+		}
+	})
+
+	t.Run("review4: enclosing closing quote is not a temp value", func(t *testing.T) {
+		cases := []struct {
+			name, in, wantText, wantError string
+		}{
+			{
+				"at-sign next JSON field",
+				`{"err":"temp:token:ghp_SECRET123: ","@timestamp":"2026-12-28T00:00:00Z"}`,
+				`{"err":"temp:token:[REDACTED] ","@timestamp":"2026-12-28T00:00:00Z"}`,
+				`{"@timestamp":"2026-12-28T00:00:00Z","err":"temp:token:[REDACTED] "}`,
+			},
+			{
+				"dollar-sign next JSON field",
+				`{"err":"temp:token:ghp_SECRET123: ","$id":"abc"}`,
+				`{"err":"temp:token:[REDACTED] ","$id":"abc"}`,
+				`{"$id":"abc","err":"temp:token:[REDACTED] "}`,
+			},
+			{
+				"slash next quoted field",
+				`err="temp:token:c2VjcmV0cGE=" path="/var/log"`,
+				`err="temp:token:[REDACTED] path="/var/log"`,
+				`err="temp:token:[REDACTED] path="/var/log"`,
+			},
+		}
+		for _, tc := range cases {
+			for _, ep := range textEntryPoints {
+				want := tc.wantText
+				if ep.name == "redactErrorMessage" {
+					want = tc.wantError
+				}
+				if got := ep.redact(t, tc.in); got != want {
+					t.Errorf("%s %s = %q, want %q", tc.name, ep.name, got, want)
+				}
+			}
+		}
+	})
+
+	t.Run("review4: multiline sh -c keeps outer quote and sibling fields", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"multiline bash -c with outer double quote",
+				"bash -c \"set -e\nexport DB_PASSWORD='a'\" request_id=\"r17\"",
+				"bash -c \"set -e\nexport DB_PASSWORD='[REDACTED]'\" request_id=\"r17\"",
+			},
+			{
+				"multiline sh -c with outer single quote",
+				"sh -c 'set -e\nexport DB_PASSWORD=\"a\"' request_id='r17'",
+				"sh -c 'set -e\nexport DB_PASSWORD=\"[REDACTED]\"' request_id='r17'",
+			},
+		})
+	})
+
+	t.Run("review4: glued closing quote after an earlier assignment", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"word byte after a closing quote",
+				`export FOO='a'b; export DB_PASSWORD='O'"'"'Brien SECRET456'; run`,
+				`export FOO='a'b; export DB_PASSWORD='[REDACTED]'; run`,
+			},
+		})
+	})
+
+	t.Run("review4: bounded quoted-temp backsearch still covers a long quoted prefix", func(t *testing.T) {
+		in := "'" + strings.Repeat("a", 300) + ":user:temp:cache:item': 'SECRET123'"
+		for _, ep := range textEntryPoints {
+			if got := ep.redact(t, in); strings.Contains(got, "SECRET123") {
+				t.Errorf("%s left a secret: %.140q", ep.name, got)
+			}
+		}
+	})
+
+	t.Run("review5: temp values are not promoted into multi-colon keys", func(t *testing.T) {
+		longPrefix := "path=" + strings.Repeat("segment_", 33)
+		longIn := longPrefix + `:temp:a:SECRET": status=500`
+		longWant := longPrefix + `:temp:a:[REDACTED] status=500`
+		checkRedaction(t, []redactionCase{
+			{"long path before a temp value", longIn, longWant},
+			{"secret before timeout", `save temp:token:ghp_S3CR3T: timeout`, `save temp:token:[REDACTED] timeout`},
+			{"quoted temp secret", `parse "temp:token:ghp_S3CR3T": not found`, `parse "temp:token:[REDACTED] found`},
+			{"temp secret before quoted value", `temp:token:S3CR3T="denied"`, `temp:token:[REDACTED]`},
+			{"quoted segment before temp value", `x='ok':temp:a:SECRETVALUE':x`, `x='ok':temp:a:[REDACTED]`},
+			{"quoted temp secret with trailing space", `b'temp:token:ghp_S3CR3T: '`, `b'temp:token:[REDACTED] '`},
+			{"quoted temp secret and sibling field", `b'temp:token:ghp_S3CR3T: ', '@x': 1`, `b'temp:token:[REDACTED] ', '@x': 1`},
+			{
+				"multiline disk line before temp JSON",
+				"disk is 3.5\" wide\n{\"err\":\"temp:token:ghp_S3CR3T: \",\"@timestamp\":\"2026\"}",
+				"disk is 3.5\" wide\n{\"err\":\"temp:token:[REDACTED] \",\"@timestamp\":\"2026\"}",
+			},
+		})
+	})
+
+	t.Run("review5: quote state resets per line and joins only real shell glue", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"unmatched double quote does not poison the next JSON lines",
+				"disk is 3.5\" wide\n{\"cmd\":\"login password='abc'\",\"request_id\":\"r17\"}\n{\"cmd\":\"ls\",\"request_id\":\"r18\"}",
+				"disk is 3.5\" wide\n{\"cmd\":\"login password='[REDACTED]'\",\"request_id\":\"r17\"}\n{\"cmd\":\"ls\",\"request_id\":\"r18\"}",
+			},
+			{
+				"unmatched quote on line one does not leak the next shlex value",
+				"line1: unexpected \" in input\nexport DB_PASSWORD='O'\"'\"'Brien SECRET456'; run",
+				"line1: unexpected \" in input\nexport DB_PASSWORD='[REDACTED]'; run",
+			},
+			{
+				"unmatched single quote on line one does not leak the next adjacent quotes",
+				"line1: see 'note below\nexport DB_PASSWORD=\"a\"\"b SECRET456\"; run",
+				"line1: see 'note below\nexport DB_PASSWORD=\"[REDACTED]\"; run",
+			},
+			{
+				"stale assignment quote before adjacent double segments",
+				`export FOO='a'b; export DB_PASSWORD="a""b SECRET456"; run`,
+				`export FOO='a'b; export DB_PASSWORD="[REDACTED]"; run`,
+			},
+		})
+	})
+
+	t.Run("review5: whole-message wipes and SQL double quotes", func(t *testing.T) {
+		checkRedaction(t, []redactionCase{
+			{
+				"psql command inside exec quotes",
+				`exec "psql \"host=db password='S3CR3T'\"" : exit status 1, request_id=r17`,
+				`exec "psql \"host=db password='[REDACTED]'\"" : exit status 1, request_id=r17`,
+			},
+			{
+				"psql command inside JSON leaf",
+				`tool failed: {"command":"psql \"host=db password='S3CR3T'\"","request_id":"r17"}`,
+				`tool failed: {"command":"psql \"host=db password='[REDACTED]'\"","request_id":"r17"}`,
+			},
+			{
+				"body byte literal keeps trailing fields",
+				`body b'password="abc"', request_id='r17', host='db1'`,
+				`body b'password="[REDACTED]"', request_id='r17', host='db1'`,
+			},
+			{
+				"SQL doubled quote literal contains double quotes",
+				`password='abc''def "ghi" SECRET123'`,
+				`password='[REDACTED]'`,
+			},
+			{
+				"shlex.quote sh -c single-quoted command",
+				`sh -c 'export DB_PASSWORD="O'"'"'Brien SECRET456"; run'`,
+				`sh -c 'export DB_PASSWORD="[REDACTED]"; run'`,
+			},
+			{
+				"bare prefix concatenated with a quoted value",
+				`DB_PASSWORD=abc'S3CR3T V4LUE' run`,
+				`DB_PASSWORD=[REDACTED] run`,
+			},
+			{
+				"percent-encoded password JSON key fails closed",
+				`{"note":"password=\"x\"","pass%77ord":"S3CR3T","request_id":"r17"}`,
+				redactedSensitiveTextPlaceholder,
+			},
+			{
+				"percent-encoded api key JSON key fails closed",
+				`{"note":"password=\"x\"","api%5fkey":"S3CR3T","request_id":"r17"}`,
+				redactedSensitiveTextPlaceholder,
+			},
+		})
+	})
+
+	t.Run("review5: escaped JSON leaves keep their siblings", func(t *testing.T) {
+		cases := []struct {
+			name, in, wantError, wantText string
+		}{
+			{
+				"review3 escaped quote concat",
+				`{"cmd":"DB_PASSWORD='a'\\\"SECRET456\\\"","request_id":"r17"}`,
+				`{"cmd":"[REDACTED_SENSITIVE_TEXT]","request_id":"r17"}`,
+				redactedSensitiveTextPlaceholder,
+			},
+			{
+				"escaped quotes with percent-encoded assignment",
+				`{"err":"say \\\"hi\\\" pass%77ord%3DS3CR3T","request_id":"r17"}`,
+				`{"err":"[REDACTED_SENSITIVE_TEXT]","request_id":"r17"}`,
+				redactedSensitiveTextPlaceholder,
+			},
+			{
+				"escaped apostrophe with percent-encoded assignment",
+				`{"detail":"SELECT 'it\\'s' -- pass%77ord=SECRET123","request_id":"r17"}`,
+				`{"detail":"[REDACTED_SENSITIVE_TEXT]","request_id":"r17"}`,
+				redactedSensitiveTextPlaceholder,
+			},
+		}
+		for _, tc := range cases {
+			for _, ep := range textEntryPoints {
+				want := tc.wantText
+				if ep.name == "redactErrorMessage" {
+					want = tc.wantError
+				}
+				if got := ep.redact(t, tc.in); got != want {
+					t.Errorf("%s %s = %q, want %q", tc.name, ep.name, got, want)
+				}
+			}
+		}
+	})
+}
+
+// TestTextKeyPrefixSpansMetricAllocs checks that dense non-sensitive metric
+// assignments do not allocate a span per candidate.
+func TestTextKeyPrefixSpansMetricAllocs(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation count is inflated under -race")
+	}
+	diag := "password=SECRET " + strings.Repeat("metric_one=1 ", 1<<13)
+	if allocs := testing.AllocsPerRun(5, func() { _ = textKeyPrefixSpans(diag) }); allocs > 2 {
+		t.Errorf("textKeyPrefixSpans allocs = %.0f, want <= 2", allocs)
+	}
+}
+
 // TestRedactionIdempotency checks that redacting text that was redacted
 // already changes nothing, through every text entry point and through
 // scrubErrorText, the pattern pass that they share.
@@ -1087,6 +1480,9 @@ func TestRedactionIdempotency(t *testing.T) {
 		`bad config {"DB_PASSWORD": "hunter2"} rejected`,
 		"credentials:\n  DB_PASSWORD: SECRET123\n  region: us",
 		"password=foo_password: SECRET123 ok=1",
+		"user:temp:cache:item: VALUE",
+		`export DB_PASSWORD='O'"'"'Brien VALUE'; run`,
+		`connect failed: host=db password='it\'s x' dbname=catalog`,
 		// URIs.
 		"GET https://h/p?db_password=hunter2&x=1",
 		"see https://user:pass@example.com/x for details",
@@ -1098,6 +1494,8 @@ func TestRedactionIdempotency(t *testing.T) {
 		`{"args":"{\"token\":{\"value\":\"SECRET123\"},\"status\":\"ok\"}"}`,
 		`{"password":"p","note":"kept","aa_secret":"Authorization: x"}`,
 		`{"error":"unexpected token \":\" at line 3"}`,
+		`{"message":"password=\"[REDACTED]\"","request_id":"r17"}`,
+		`{"message":"password=\"SECRET123\"","request_id":"r17"}`,
 		`{"u":"https://u:p@example.com/p","ok":1}`,
 		// Text that fails closed.
 		"pass%77ord=SECRET123",
@@ -1107,6 +1505,7 @@ func TestRedactionIdempotency(t *testing.T) {
 		"[INFO] ready",
 		"open /etc/ssl/private.key: no such file or directory",
 		"next_page_token=abc prompt_tokens=5",
+		"prompt_token_count=10 candidates_token_count=5 total_token_count=15",
 		"plain text",
 		"",
 		// Placeholders.
@@ -1182,6 +1581,9 @@ func TestRedactionLinearTimeScaling(t *testing.T) {
 		{"URIs with a credential", 256 << 10, func(n int) string { return strings.Repeat("see https://h/p?token=SECRET123&x=1 ok\n", n/40) }},
 		{"quotes that do not close", 100 << 10, func(n int) string { return strings.Repeat(`token="a `, n/9) }},
 		{"quoted fragments after a quoted key", 100 << 10, func(n int) string { return `"api.key": failed: ` + strings.Repeat(`"x `, n/3) }},
+		{"escaped quotes after a closed quoted shell value", 64 << 10, func(n int) string {
+			return "password='a'\"" + strings.Repeat("\\\"", n/2) + " tail=ok"
+		}},
 		{"backslashes before a pair", 100 << 10, func(n int) string { return strings.Repeat(`\`, n) + " dbPassword=SECRET123" }},
 		{"long key name", 256 << 10, func(n int) string { return strings.Repeat("a", n) + "password=x" }},
 		{"key name with many dashes", 256 << 10, func(n int) string { return strings.Repeat("a-", n/2) + "page-token=SECRET123" }},
@@ -1205,6 +1607,27 @@ func TestRedactionLinearTimeScaling(t *testing.T) {
 		{"malformed JSON log lines", 1 << 20, func(n int) string {
 			return strings.Repeat("[INFO] fetched https://example.com/docs/page?id=42 in 12 ms\n", n/60)
 		}},
+		{"single-quoted sh -c with many quoted assignments", 64 << 10, func(n int) string {
+			return "sh -c '" + strings.Repeat(`DB_PASSWORD="x" `, n/16) + "'"
+		}},
+		{"quoted temp keys on one long line", 64 << 10, func(n int) string {
+			return strings.Repeat(`"user:temp:a:b":"v" `, n/22)
+		}},
+		{"many short single-quoted commands", 64 << 10, func(n int) string {
+			return strings.Repeat(`'TOKEN="a"' `, n/12+1)
+		}},
+		{"many separate sh -c commands", 64 << 10, func(n int) string {
+			return strings.Repeat(`sh -c 'token="a"' `, n/19+1)
+		}},
+		{"sh -c commands with POSIX quote idioms", 64 << 10, func(n int) string {
+			return strings.Repeat(`sh -c 'A='\''x'\''; TOKEN="a";' `, n/38+1)
+		}},
+		{"token equals quoted word quote space", 64 << 10, func(n int) string {
+			return strings.Repeat(`token=x="a"' '`, n/15+1)
+		}},
+		{"escaped quote token equals single-quoted a", 64 << 10, func(n int) string {
+			return strings.Repeat(`\"token='a'`, n/12+1) + "'"
+		}},
 	}
 	for _, shape := range shapes {
 		t.Run(shape.name, func(t *testing.T) {
@@ -1220,6 +1643,56 @@ func TestRedactionLinearTimeScaling(t *testing.T) {
 			}
 			if ratio, tSmall, tLarge := linearRatio(maxRatio, func() { redact(small) }, func() { redact(large) }); ratio > maxRatio {
 				t.Errorf("%d bytes took %v and %d bytes took %v: ratio %.0f, want at most %d for a linear redaction", len(small), tSmall, len(large), tLarge, ratio, maxRatio)
+			}
+		})
+	}
+}
+
+func scalingShellAssignments(n int) string {
+	return "sh -c '" + strings.Repeat(`DB_PASSWORD="x" `, n) + "'"
+}
+
+func scalingQuotedTempJSON(n int) string {
+	entry := `"user:temp:a:b":"v"`
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range n {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(entry)
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+// BenchmarkRedactionShellAssignments measures the quoted assignments inside
+// one sh -c '...' command. Decoding that outer command must be linear in the
+// number of assignments; rebuild it for every assignment and the cost is
+// quadratic.
+func BenchmarkRedactionShellAssignments(b *testing.B) {
+	for _, count := range []int{64, 128, 256} {
+		s := scalingShellAssignments(count)
+		b.Run(strconv.Itoa(count)+"_"+strconv.Itoa(len(s))+"B", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(s)))
+			for range b.N {
+				_ = redactErrorMessage(s)
+			}
+		})
+	}
+}
+
+// BenchmarkRedactionQuotedTempKeys measures the quoted-key walker on a single
+// long JSON line. Its backward delimiter lookup is bounded so this is linear.
+func BenchmarkRedactionQuotedTempKeys(b *testing.B) {
+	for _, count := range []int{2000, 4000, 8000} {
+		s := scalingQuotedTempJSON(count)
+		b.Run(strconv.Itoa(count)+"_"+strconv.Itoa(len(s))+"B", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(s)))
+			for range b.N {
+				_ = textKeyPrefixSpans(s)
 			}
 		})
 	}
