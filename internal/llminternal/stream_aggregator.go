@@ -17,7 +17,6 @@ package llminternal
 import (
 	"context"
 	"iter"
-	"maps"
 	"reflect"
 	"strings"
 
@@ -191,6 +190,9 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 		part.FunctionCall.ID = s.currentFunctionID
 	}
 	for _, arg := range part.FunctionCall.PartialArgs {
+		if arg == nil {
+			continue
+		}
 		if path, container := closedContainer(arg); container != nil {
 			s.setEmptyContainer(path, container)
 			continue
@@ -255,12 +257,18 @@ func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.P
 		// append this one to whatever of it has already been assembled.
 		existingValue, _ := valueByPath(s.currentFunctionArgs, segments)
 
-		// Append to existing string or set new value
-		if str, ok := existingValue.(string); ok {
-			value = str + stringChunk
-		} else {
-			value = stringChunk
+		// Append to the existing builder, or start a new one. Concatenating a
+		// string per chunk recopies the whole argument each time and makes a
+		// long streamed argument quadratic in the number of chunks.
+		b, ok := existingValue.(*strings.Builder)
+		if !ok {
+			b = &strings.Builder{}
+			if str, ok := existingValue.(string); ok {
+				b.WriteString(str)
+			}
 		}
+		b.WriteString(stringChunk)
+		value = b
 	} else if partialArg.NumberValue != nil {
 		value = *partialArg.NumberValue
 		hasValue = true
@@ -489,11 +497,33 @@ func (s *streamingResponseAggregator) flushTextBufferToSequence() {
 	}
 }
 
+// materializeFunctionArgs replaces the *strings.Builder placeholders in a
+// function call's assembled arguments with their completed strings.
+func materializeFunctionArgs(args any) any {
+	switch v := args.(type) {
+	case *strings.Builder:
+		return v.String()
+	case map[string]any:
+		for key, value := range v {
+			v[key] = materializeFunctionArgs(value)
+		}
+	case []any:
+		for i, value := range v {
+			v[i] = materializeFunctionArgs(value)
+		}
+	}
+	return args
+}
+
 func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 	if s.currentFunctionName != "" {
+		var args map[string]any
+		if s.currentFunctionArgs != nil {
+			args, _ = materializeFunctionArgs(s.currentFunctionArgs).(map[string]any)
+		}
 		fc := &genai.FunctionCall{
 			Name: s.currentFunctionName,
-			Args: maps.Clone(s.currentFunctionArgs),
+			Args: args,
 			ID:   s.currentFunctionID,
 		}
 

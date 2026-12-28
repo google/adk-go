@@ -33,7 +33,6 @@ import (
 
 	"github.com/gorilla/mux"
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/sdk/resource"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -158,6 +157,17 @@ func (telemetryFailSublauncher) SetupSubrouters(r *mux.Router, c *launcher.Confi
 	return nil
 }
 
+// failingTelemetryOptions makes telemetry init fail without touching the
+// network: export to Google Cloud needs a project, and there is none.
+func failingTelemetryOptions(t *testing.T) []telemetry.Option {
+	t.Helper()
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	return []telemetry.Option{
+		telemetry.WithOtelToCloud(true),
+		telemetry.WithGoogleCredentials(&google.Credentials{}),
+	}
+}
+
 // TestRunDoesNotLeakListenerWhenTelemetryInitFails covers issue #1350: when
 // telemetry initialization fails, Run must not leave an HTTP listener bound.
 func TestRunDoesNotLeakListenerWhenTelemetryInitFails(t *testing.T) {
@@ -175,12 +185,7 @@ func TestRunDoesNotLeakListenerWhenTelemetryInitFails(t *testing.T) {
 		t.Fatalf("Parse() failed: %v", err)
 	}
 
-	// A resource whose schema URL conflicts with resource.Default()'s makes
-	// resource.Merge fail, so telemetry init fails without touching the network.
-	bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
-	config := &launcher.Config{
-		TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
-	}
+	config := &launcher.Config{TelemetryOptions: failingTelemetryOptions(t)}
 
 	if err := l.Run(context.Background(), config); err == nil {
 		t.Fatalf("Run() succeeded, want telemetry initialization failure")
@@ -610,10 +615,7 @@ func TestRunDoesNotAnnounceURLWhenTelemetryInitFails(t *testing.T) {
 		t.Fatalf("Parse() failed: %v", err)
 	}
 
-	bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
-	config := &launcher.Config{
-		TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
-	}
+	config := &launcher.Config{TelemetryOptions: failingTelemetryOptions(t)}
 
 	if err := l.Run(t.Context(), config); err == nil || !strings.Contains(err.Error(), "telemetry initialization failed") {
 		t.Fatalf("Run() error = %v, want error containing %q", err, "telemetry initialization failed")
