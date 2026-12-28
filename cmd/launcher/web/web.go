@@ -229,7 +229,7 @@ func (w *webLauncher) Run(ctx context.Context, config *launcher.Config) error {
 	}
 	log.Println()
 
-	srv := w.buildHTTPServer(router)
+	srv := w.buildHTTPServer(telemetryService.HTTPMiddleware(router))
 
 	errChan := make(chan error, 1)
 	go func() {

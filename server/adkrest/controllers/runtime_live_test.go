@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,10 +37,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/server/adkrest/internal/fakes"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/fileuri"
@@ -347,6 +351,13 @@ func TestRunLiveHandler_FileURIPolicy(t *testing.T) {
 // goroutine, which net/http does not recover, so without the handler's own
 // recover the panic would end the test binary.
 func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
+	var logs synchronizedBuffer
+	originalOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(originalOutput) })
+	spans := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
 	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
 		panic("predicate bug")
 	})
@@ -387,6 +398,12 @@ func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
 		t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
 	}
 	waitForHandlerExit(t, exits)
+	if got := logs.String(); !strings.Contains(got, "panic: string\ngoroutine ") || strings.Contains(got, "predicate bug") {
+		t.Errorf("logs = %q, want the panic's type and stack without its value", got)
+	}
+	if got := spans.GetSpans(); !slices.ContainsFunc(got, func(s tracetest.SpanStub) bool { return s.Name == "node_panic" }) {
+		t.Errorf("spans = %v, want a node_panic span", got)
+	}
 	select {
 	case req := <-liveSession.requests:
 		t.Errorf("a message reached the live session after the predicate panicked: %#v", req)
@@ -454,6 +471,84 @@ func TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent(t *testing.T) {
 		t.Fatal("no close after the predicate panicked")
 	}
 	waitForHandlerExit(t, exits)
+}
+
+type panickingSendLiveSession struct {
+	*recordingLiveSession
+}
+
+func (s *panickingSendLiveSession) Send(agent.LiveRequest) error {
+	panic("send bug")
+}
+
+// TestRunLiveHandler_SendPanics checks that a panic in Send ends only its own
+// connection, and that its value is never logged and goes on a span only with
+// content capture. Send runs on the reader goroutine, which net/http does not
+// recover, so without the handler's own recover the panic would end the test
+// binary.
+func TestRunLiveHandler_SendPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		messageType int
+		message     string
+		capture     string
+		wantOnSpan  bool
+	}{
+		{"text", websocket.TextMessage, `{"content":{"role":"user","parts":[{"text":"hi"}]}}`, "", false},
+		{"binary with content capture", websocket.BinaryMessage, "audio", "SPAN_ONLY", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs synchronizedBuffer
+			originalOutput := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(originalOutput) })
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+			spans := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
+			liveSession := &panickingSendLiveSession{recordingLiveSession: newRecordingLiveSession()}
+			conn, handlerDone := dialRunLiveHandler(t, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return liveSession, func(func(*session.Event, error) bool) { <-liveSession.closed }, nil
+			})
+			if err := conn.WriteMessage(tc.messageType, []byte(tc.message)); err != nil {
+				t.Fatalf("WriteMessage() failed: %v", err)
+			}
+			// The fixed reason, never the panic value.
+			if got := readCloseError(t, conn); got.Code != websocket.CloseInternalServerErr || got.Text != "internal error" {
+				t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
+			}
+			waitForHandlerExit(t, handlerDone)
+
+			got := logs.String()
+			for _, want := range []string{"panic: string", "(*panickingSendLiveSession).Send"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("logs = %q, want %q", got, want)
+				}
+			}
+			if strings.Contains(got, "send bug") {
+				t.Errorf("logs = %q, want no panic value", got)
+			}
+
+			var recorded string
+			for _, span := range spans.GetSpans() {
+				recorded += span.Status.Description
+				for _, event := range span.Events {
+					for _, attr := range event.Attributes {
+						recorded += attr.Value.AsString()
+					}
+				}
+			}
+			if !strings.Contains(recorded, "/run_live reader panicked") {
+				t.Errorf("recorded on spans = %q, want the panic on one", recorded)
+			}
+			value, stack := strings.Contains(recorded, "send bug"), strings.Contains(recorded, "send bug\nstack: goroutine ")
+			if value != tc.wantOnSpan || stack != tc.wantOnSpan {
+				t.Errorf("recorded on spans = %q, want the panic's value and stack on them = %t", recorded, tc.wantOnSpan)
+			}
+		})
+	}
 }
 
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {
