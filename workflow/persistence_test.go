@@ -171,6 +171,66 @@ func TestReconstructRunState_LatestOutcome(t *testing.T) {
 	}
 }
 
+func TestResume_ReconstructBeforeReply(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		directStart bool
+		reenter     bool
+		wantTrigger string
+		wantOutput  string
+		wantCalls   int32
+	}{
+		{name: "re-entry", reenter: true, wantTrigger: "prepare", wantOutput: "draft", wantCalls: 2},
+		{name: "start_input", directStart: true, reenter: true, wantTrigger: Start.Name(), wantOutput: "seed", wantCalls: 2},
+		{name: "handoff", wantOutput: "yes", wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, input any, emit func(*session.Event) error) (any, error) {
+				calls.Add(1)
+				reply, err := ResumeOrRequestInput(ctx, emit, session.RequestInput{InterruptID: "approval"})
+				if err != nil {
+					return nil, err
+				}
+				if reply != "yes" {
+					t.Error("re-entry did not receive the reply")
+				}
+				return input, nil
+			}, NodeConfig{RerunOnResume: &tc.reenter})
+			edges := Chain(Start, ask)
+			if !tc.directStart {
+				edges = Chain(Start, constNode("prepare", "draft"), ask)
+			}
+			wf := mustNew(t, edges)
+			ctx := newSeededMockCtx(t)
+			// Run emits the pause, but the original user event belongs to the session.
+			seed := &session.Event{Author: "user"}
+			seed.Content = ctx.UserContent()
+			events := append(sliceEvents{seed}, drain(t, wf.Run(ctx))...)
+
+			// Restore before the reply arrives. Only Resume sees the reply.
+			state, err := wf.ReconstructRunState(fakeSession{events: events}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns := nodeState(t, state, "ask")
+			if ns.Status != NodeWaiting || ns.TriggeredBy != tc.wantTrigger {
+				t.Error("unexpected waiting state or trigger")
+			}
+			if tc.reenter && ns.Input != tc.wantOutput {
+				t.Error("waiting node lost its original input before the reply")
+			}
+			drain(t, wf.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{"approval": "yes"}))
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Errorf("ask called %d times, want %d", got, tc.wantCalls)
+			}
+			if ns.Status != NodeCompleted || ns.Output != tc.wantOutput {
+				t.Error("expected the original input on re-entry and the reply on handoff")
+			}
+		})
+	}
+}
+
 func TestReconstructRunState_PreviouslyResumedReentry(t *testing.T) {
 	c := NewFunctionNode("c", func(agent.Context, any) (string, error) { return "result", nil }, NodeConfig{RerunOnResume: new(true)})
 	wf, err := New("root", []Edge{{From: Start, To: c}})
@@ -243,6 +303,12 @@ func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
 		ev.Content.Parts[0].FunctionResponse.ID = id
 		return ev
 	}
+	nullReply := answered("choice")
+	nullReply.Content.Parts[0].FunctionResponse.Response["response"] = nil
+	quantity := raised("b", "quantity")
+	quantity.RequestedInput = &session.RequestInput{InterruptID: "quantity", ResponseSchema: &jsonschema.Schema{Type: "integer"}}
+	corrected := answered("quantity")
+	corrected.Content.Parts[0].FunctionResponse.Response["response"] = 2
 	// recorded adds the scheduler's trigger record for workflow "wf".
 	recorded := func(ev *session.Event, from string) *session.Event {
 		if ev.CustomMetadata == nil {
@@ -287,6 +353,54 @@ func TestReconstructRunState_RerunInputFromTrigger(t *testing.T) {
 			name:        "recorded_trigger",
 			edges:       routedElsewhere,
 			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			wantTrigger: "b",
+			wantInput:   "B",
+		},
+		{
+			// b handed off a reply without emitting an output. Its later
+			// visit must not change what ask received at the pause.
+			name:        "handoff_before_record",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "choice"), answered("choice")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), finished("b", "later")},
+			wantStatus:  NodeWaiting,
+			wantTrigger: "b",
+			wantInput:   "approved",
+		},
+		{
+			// A null reply is still an input when retrying a failed successor.
+			name:        "null_handoff_before_failure",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "choice"), nullReply},
+			pause:       []*session.Event{recorded(failed("ask"), "b")},
+			wantStatus:  NodeFailed,
+			wantTrigger: "b",
+		},
+		{
+			// A later correction makes the final history valid, but cannot
+			// supply an input that was invalid at the trigger.
+			name:        "invalid_at_trigger",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), quantity, answered("quantity")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b"), corrected, answered("approval")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			// An answered interrupt does not imply a handoff when another
+			// interrupt is still open. Keep the missing-output fallback.
+			name:        "incomplete_handoff",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), raised("b", "first"), raised("b", "second"), answered("first")},
+			wantTrigger: "a",
+			wantInput:   "A",
+		},
+		{
+			name:        "waiting_before_direct_resume",
+			edges:       routedElsewhere,
+			history:     []*session.Event{finished("a", "A", "skip"), finished("b", "B")},
+			pause:       []*session.Event{recorded(raised("ask", "approval"), "b")},
+			wantStatus:  NodeWaiting,
 			wantTrigger: "b",
 			wantInput:   "B",
 		},
