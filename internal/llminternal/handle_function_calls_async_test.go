@@ -16,6 +16,7 @@ package llminternal_test
 
 import (
 	"context"
+	"errors"
 	"iter"
 	"testing"
 	"time"
@@ -621,6 +622,162 @@ func TestHandleFunctionCalls_SetModelResponseWithoutArgs(t *testing.T) {
 			}
 			if diff := cmp.Diff(map[string]any{}, gotOut); diff != "" {
 				t.Errorf("state[out] mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// setModelResponseCall is a model turn that answers through set_model_response,
+// once for each args.
+func setModelResponseCall(args ...map[string]any) *genai.Content {
+	content := &genai.Content{Role: genai.RoleModel}
+	for _, a := range args {
+		content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{Name: "set_model_response", Args: a}})
+	}
+	return content
+}
+
+// A set_model_response call ends the turn only when it gave an answer. The
+// error of a rejected or failed call goes back to the model, which can then
+// correct its answer, as with any other tool.
+func TestHandleFunctionCalls_SetModelResponseEndsTurnOnlyWithAnswer(t *testing.T) {
+	schema := &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"count": {Type: genai.TypeInteger},
+			"error": {Type: genai.TypeString},
+		},
+	}
+	invalid := map[string]any{"count": "three"}
+	valid := map[string]any{"count": 3.0}
+	const validText = `{"count":3}`
+
+	afterToolCalls := 0
+	cases := []struct {
+		name      string
+		responses []*genai.Content
+		cfg       llmagent.Config
+		// wantTexts are the texts the run yields, the final answer last.
+		wantTexts    []string
+		wantRequests int
+	}{
+		{
+			name:         "valid answer",
+			responses:    []*genai.Content{setModelResponseCall(valid)},
+			wantTexts:    []string{validText},
+			wantRequests: 1,
+		},
+		{
+			name:         "rejected answer is retried",
+			responses:    []*genai.Content{setModelResponseCall(invalid), setModelResponseCall(valid)},
+			cfg:          llmagent.Config{OutputKey: "out"},
+			wantTexts:    []string{validText},
+			wantRequests: 2,
+		},
+		{
+			name:         "valid answer next to a rejected one",
+			responses:    []*genai.Content{setModelResponseCall(invalid, valid)},
+			wantTexts:    []string{validText},
+			wantRequests: 1,
+		},
+		{
+			name:      "on-tool-error callback replaces the error with guidance",
+			responses: []*genai.Content{setModelResponseCall(invalid), setModelResponseCall(valid)},
+			cfg: llmagent.Config{OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{
+				func(agent.Context, tool.Tool, map[string]any, error) (map[string]any, error) {
+					return map[string]any{"guidance": "count is a number"}, nil
+				},
+			}},
+			wantTexts:    []string{validText},
+			wantRequests: 2,
+		},
+		{
+			name:      "on-tool-error callback answers",
+			responses: []*genai.Content{setModelResponseCall(invalid)},
+			cfg: llmagent.Config{OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{
+				func(agent.Context, tool.Tool, map[string]any, error) (map[string]any, error) {
+					return map[string]any{"count": 0}, nil
+				},
+			}},
+			wantTexts:    []string{`{"count":0}`},
+			wantRequests: 1,
+		},
+		{
+			name:      "after-tool callback fails the first call",
+			responses: []*genai.Content{setModelResponseCall(valid), setModelResponseCall(valid)},
+			cfg: llmagent.Config{AfterToolCallbacks: []llmagent.AfterToolCallback{
+				func(agent.Context, tool.Tool, map[string]any, map[string]any, error) (map[string]any, error) {
+					if afterToolCalls++; afterToolCalls == 1 {
+						return nil, errors.New("count again")
+					}
+					return nil, nil
+				},
+			}},
+			wantTexts:    []string{validText},
+			wantRequests: 2,
+		},
+		{
+			name:      "after-tool callback adds a key the schema lacks",
+			responses: []*genai.Content{setModelResponseCall(valid)},
+			cfg: llmagent.Config{AfterToolCallbacks: []llmagent.AfterToolCallback{
+				func(_ agent.Context, _ tool.Tool, _, result map[string]any, _ error) (map[string]any, error) {
+					return map[string]any{"count": result["count"], "source": "model"}, nil
+				},
+			}},
+			wantTexts:    []string{`{"count":3,"source":"model"}`},
+			wantRequests: 1,
+		},
+		{
+			name:      "before-tool callback answers",
+			responses: []*genai.Content{setModelResponseCall(invalid)},
+			cfg: llmagent.Config{BeforeToolCallbacks: []llmagent.BeforeToolCallback{
+				func(agent.Context, tool.Tool, map[string]any) (map[string]any, error) {
+					return map[string]any{"count": 1}, nil
+				},
+			}},
+			wantTexts:    []string{`{"count":1}`},
+			wantRequests: 1,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := &testutil.MockModel{Responses: tc.responses}
+			cfg := tc.cfg
+			cfg.Name = "tester"
+			cfg.Model = llm
+			cfg.Tools = []tool.Tool{&argsRecordingTool{}}
+			cfg.OutputSchema = schema
+			a, err := llmagent.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var texts []string
+			var gotOut any
+			for ev, err := range testutil.NewTestAgentRunner(t, a).Run(t, "s", "go") {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, part := range ev.Content.Parts {
+					if part.Text != "" {
+						texts = append(texts, part.Text)
+					}
+				}
+				if v, ok := ev.Actions.StateDelta["out"]; ok {
+					gotOut = v
+				}
+			}
+
+			if diff := cmp.Diff(tc.wantTexts, texts); diff != "" {
+				t.Errorf("run texts mismatch (-want +got):\n%s", diff)
+			}
+			if len(llm.Requests) != tc.wantRequests {
+				t.Errorf("model called %d times, want %d", len(llm.Requests), tc.wantRequests)
+			}
+			if cfg.OutputKey != "" {
+				if diff := cmp.Diff(valid, gotOut); diff != "" {
+					t.Errorf("state[%s] mismatch (-want +got):\n%s", cfg.OutputKey, diff)
+				}
 			}
 		})
 	}

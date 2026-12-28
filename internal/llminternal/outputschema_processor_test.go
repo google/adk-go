@@ -348,7 +348,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event)
+		got, err := retrieveStructuredModelResponse(event, nil)
 		if err != nil {
 			t.Fatalf("GetStructuredModelResponse error: %v", err)
 		}
@@ -381,7 +381,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 			},
 		}
 
-		got, err := retrieveStructuredModelResponse(event)
+		got, err := retrieveStructuredModelResponse(event, nil)
 		if err != nil {
 			t.Fatal("Expected nil for tool name mismatch, got error")
 		}
@@ -391,7 +391,7 @@ func TestGetStructuredModelResponse(t *testing.T) {
 	})
 
 	t.Run("NilEvent", func(t *testing.T) {
-		got, err := retrieveStructuredModelResponse(nil)
+		got, err := retrieveStructuredModelResponse(nil, nil)
 		if err != nil {
 			t.Fatal("Expected nil for nil event, got error")
 		}

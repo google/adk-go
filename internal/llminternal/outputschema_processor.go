@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"sync"
 
 	"google.golang.org/genai"
 
@@ -25,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
@@ -83,13 +85,19 @@ func createFinalModelResponseEvent(invocationContext agent.InvocationContext, re
 }
 
 // retrieveStructuredModelResponse checks if function response contains set_model_response tool and extract JSON.
-func retrieveStructuredModelResponse(ev *session.Event) (string, error) {
+// A call that did not give the final answer is skipped, so that its error goes
+// back to the model like that of any other tool. tools are the tools the calls
+// were made with.
+func retrieveStructuredModelResponse(ev *session.Event, tools map[string]tool.Tool) (string, error) {
 	if ev == nil || ev.LLMResponse.Content == nil {
 		return "", nil
 	}
 
 	for _, part := range ev.LLMResponse.Content.Parts {
 		if part.FunctionResponse != nil && part.FunctionResponse.Name == "set_model_response" {
+			if t, ok := tools[part.FunctionResponse.Name].(*setModelResponseTool); ok && !t.answered(part.FunctionResponse.ID) {
+				continue
+			}
 			bytes, err := json.Marshal(part.FunctionResponse.Response)
 			if err != nil {
 				return "", fmt.Errorf("failed to marshal set_model_response: %w", err)
@@ -124,6 +132,28 @@ func needOutputSchemaProcessor(state *State) bool {
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
 	schema *genai.Schema
+	// answers holds the IDs of the calls that gave the final answer. The
+	// function response alone does not tell an error from an answer, because
+	// the schema may have an "error" property of its own.
+	answers sync.Map
+}
+
+// settle records the outcome of a call after its callbacks have run. A failed
+// call gives no answer. An on-tool-error or before-tool callback can still
+// give one, with a response that fits the schema.
+func (t *setModelResponseTool) settle(callID string, response map[string]any, err error) {
+	switch {
+	case err != nil:
+		t.answers.Delete(callID)
+	case utils.ValidateMapOnSchema(response, t.schema, false) == nil:
+		t.answers.Store(callID, true)
+	}
+}
+
+// answered reports whether the call gave the final answer.
+func (t *setModelResponseTool) answered(callID string) bool {
+	_, ok := t.answers.Load(callID)
+	return ok
 }
 
 func (t *setModelResponseTool) Name() string {
@@ -154,5 +184,6 @@ func (t *setModelResponseTool) Run(ctx agent.Context, args any) (map[string]any,
 	if err := utils.ValidateMapOnSchema(m, t.schema, false); err != nil {
 		return nil, fmt.Errorf("invalid output schema: %w", err)
 	}
+	t.answers.Store(ctx.FunctionCallID(), true)
 	return m, nil
 }
