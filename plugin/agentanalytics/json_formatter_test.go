@@ -1121,7 +1121,7 @@ func TestRedactErrorMessage(t *testing.T) {
 		{
 			name: "JSON document with equals sign in temp key redacts the value",
 			msg:  `{"temp:cache=foo": "bar"}`,
-			want: `{"temp:cache=foo":"[REDACTED]"}`,
+			want: redactedSensitiveTextPlaceholder,
 		},
 		{
 			name: "JSON document with colon in temp key redacts the value",
