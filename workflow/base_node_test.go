@@ -487,3 +487,43 @@ func TestDefaultValidateOutput_MultiTypeRoot(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateAndStampOutput_MessageAsOutput(t *testing.T) {
+	tests := []struct {
+		name     string
+		types    []string
+		text     string
+		want     any
+		wantFlag bool
+	}{
+		{"text parsed to a record", []string{"object"}, `{"a":1}`, map[string]any{"a": float64(1)}, false},
+		{"text parsed to null", []string{"object", "null"}, `null`, nil, true},
+		{"text kept as text", []string{"string"}, `hello`, "hello", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			schema, err := (&jsonschema.Schema{Types: tt.types}).Resolve(nil)
+			if err != nil {
+				t.Fatalf("Resolve() error = %v", err)
+			}
+			node := &FunctionNode{BaseNode: NewBaseNodeWithSchemas("n", "", NodeConfig{}, nil, schema)}
+			ev := &session.Event{Output: tt.text, NodeInfo: &session.NodeInfo{MessageAsOutput: true}}
+
+			got, err := validateAndStampOutput(node, tt.text, ev)
+			if err != nil {
+				t.Fatalf("validateAndStampOutput() error = %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("output mismatch (-want +got):\n%s", diff)
+			}
+			if ev.NodeInfo.MessageAsOutput != tt.wantFlag {
+				t.Errorf("MessageAsOutput = %v, want %v", ev.NodeInfo.MessageAsOutput, tt.wantFlag)
+			}
+
+			// An event without NodeInfo has no flag to clear.
+			if _, err := validateAndStampOutput(node, tt.text, &session.Event{Output: tt.text}); err != nil {
+				t.Errorf("validateAndStampOutput() without NodeInfo error = %v", err)
+			}
+		})
+	}
+}
