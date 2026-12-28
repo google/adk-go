@@ -65,7 +65,7 @@ func instructionsRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		}
 
 		// Append agent's instruction
-		if err := appendInstructions(ctx, req, llmAgent.internal()); err != nil {
+		if err := appendInstructions(ctx, req, llmAgent.internal(), f); err != nil {
 			yield(nil, fmt.Errorf("failed to append instructions: %w", err))
 			return
 		}
@@ -82,18 +82,22 @@ var placeholderRegex = regexp.MustCompile(`{+[^{}]*}+`)
 // brace of a run, so a match is never preceded by {.
 const literalPlaceholderPrefixes = `$\`
 
-func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State) error {
+func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agentState *State, f *Flow) error {
+	overlay, _ := activeLiveOverlayFor(ctx, agentState, f)
 	if agentState.InstructionProvider != nil {
 		instruction, err := agentState.InstructionProvider(icontext.NewReadonlyContext(ctx))
 		if err != nil {
 			return fmt.Errorf("failed to evaluate instruction provider: %w", err)
 		}
 
-		utils.AppendInstructions(req, instruction)
+		utils.AppendInstructions(req, instruction+overlay.InstructionSuffix)
 		return nil
 	}
 
 	if agentState.Instruction == "" {
+		if overlay.InstructionSuffix != "" {
+			utils.AppendInstructions(req, overlay.InstructionSuffix)
+		}
 		return nil
 	}
 
@@ -102,7 +106,7 @@ func appendInstructions(ctx agent.InvocationContext, req *model.LLMRequest, agen
 		return fmt.Errorf("failed to inject session state into instruction: %w", err)
 	}
 
-	utils.AppendInstructions(req, inst)
+	utils.AppendInstructions(req, inst+overlay.InstructionSuffix)
 	return nil
 }
 

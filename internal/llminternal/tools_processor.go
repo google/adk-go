@@ -23,6 +23,7 @@ import (
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 )
 
 // toolProcessor populates f.Tools on every step by re-evaluating each
@@ -36,8 +37,9 @@ func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) 
 			yield(nil, fmt.Errorf("agent %v is not an LLMAgent", ctx.Agent().Name()))
 			return
 		}
-		tools := slices.Clip(Reveal(llmAgent).Tools)
-		for _, toolSet := range Reveal(llmAgent).Toolsets {
+		state := Reveal(llmAgent)
+		tools := slices.Clip(state.Tools)
+		for _, toolSet := range state.Toolsets {
 			tsTools, err := toolSet.Tools(icontext.NewReadonlyContext(ctx))
 			if err != nil {
 				yield(nil, fmt.Errorf("failed to extract tools from the tool set %q: %w", toolSet.Name(), err))
@@ -46,6 +48,23 @@ func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) 
 
 			tools = append(tools, tsTools...)
 		}
+		if overlay, ok := activeLiveOverlayFor(ctx, state, f); ok {
+			for _, extra := range overlay.Tools {
+				if extra == nil || hasToolNamed(tools, extra.Name()) {
+					continue
+				}
+				tools = append(tools, extra)
+			}
+		}
 		f.Tools = tools
 	}
+}
+
+func hasToolNamed(tools []tool.Tool, name string) bool {
+	for _, t := range tools {
+		if t.Name() == name {
+			return true
+		}
+	}
+	return false
 }
