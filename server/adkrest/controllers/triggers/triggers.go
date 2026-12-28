@@ -290,6 +290,19 @@ func calculateBackoff(attempt int, base, maxDelay time.Duration) time.Duration {
 	return delay + jitter
 }
 
+// triggerUserID returns the user ID a delivery runs as: the name of the
+// resource it came from, or fallback when the request names none. Slashes are
+// replaced, because neither a REST path segment nor the Firestore session
+// service accepts them. It matches adk-python's _make_trigger_user_id
+// (cli/trigger_routes.py).
+func triggerUserID(resource, fallback string) string {
+	resource = strings.Trim(strings.TrimSpace(resource), "/")
+	if resource == "" {
+		return fallback
+	}
+	return strings.ReplaceAll(resource, "/", "--")
+}
+
 // Resolve the target app name from the request.
 func appName(r *http.Request) (string, error) {
 	vars := mux.Vars(r)

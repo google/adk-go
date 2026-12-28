@@ -154,10 +154,7 @@ func (c *EventarcController) EventarcTriggerHandler(w http.ResponseWriter, r *ht
 		return
 	}
 
-	userID := event.Source
-	if userID == "" {
-		userID = eventArcDefaultUserID
-	}
+	userID := triggerUserID(event.Source, eventArcDefaultUserID)
 
 	// Semaphore limits concurrent agent calls based on the TriggerConfig.
 	if c.semaphore != nil {
