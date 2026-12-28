@@ -21,6 +21,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/logctx"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -48,9 +49,23 @@ func NewInvocationContext(ctx context.Context, params InvocationContextParams) a
 		params.InvocationID = "e-" + platform.NewUUID(ctx)
 	}
 	return &InvocationContext{
-		Context: ctx,
-		params:  params,
+		Context:  ctx,
+		params:   params,
+		logState: logctx.InvocationState(ctx, invocationLog(params)),
 	}
+}
+
+// invocationLog returns the attributes the invocation's logger carries. A
+// session or agent left unset, as in many tests, leaves its attributes empty.
+func invocationLog(params InvocationContextParams) logctx.Invocation {
+	inv := logctx.Invocation{InvocationID: params.InvocationID, Branch: params.Branch}
+	if s := params.Session; s != nil {
+		if id, ok := adkcontext.Recovered(func() [2]string { return [2]string{s.AppName(), s.ID()} }); ok {
+			inv.AppName, inv.SessionID = id[0], id[1]
+		}
+	}
+	inv.AgentName = agentName(params.Agent)
+	return inv
 }
 
 type InvocationContext struct {
@@ -58,6 +73,9 @@ type InvocationContext struct {
 	adkcontext.Marker
 
 	params InvocationContextParams
+	// logState is the logger state this invocation answers logctx's key with,
+	// or nil to look it up in the embedded context.
+	logState any
 }
 
 func (c *InvocationContext) Artifacts() agent.Artifacts {
@@ -104,9 +122,12 @@ func (c *InvocationContext) Ended() bool {
 	return c.params.EndInvocation
 }
 
+// WithContext replaces the embedded context. The logger stays c's unless ctx
+// carries one from inside an invocation (see logctx.Rebase).
 func (c *InvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
 	newCtx := *c
 	newCtx.Context = ctx
+	newCtx.logState = logctx.Rebase(newCtx.logState, ctx)
 	return &newCtx
 }
 
@@ -127,6 +148,9 @@ func (c *InvocationContext) WithContext(ctx context.Context) agent.InvocationCon
 func (c *InvocationContext) Value(key any) any {
 	if c == nil {
 		return nil
+	}
+	if c.logState != nil && logctx.IsKey(key) {
+		return c.logState
 	}
 	if key == adkcontext.IdentityKey {
 		if id, ok := adkcontext.Recovered(func() agent.Identity {
@@ -163,6 +187,7 @@ func (c *InvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.I
 	}
 	if d.Context != nil {
 		res.Context = *d.Context
+		res.logState = logctx.Rebase(res.logState, res.Context)
 	}
 	if d.Branch != nil {
 		res.params.Branch = *d.Branch
@@ -170,8 +195,21 @@ func (c *InvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.I
 	if d.IsolationScope != nil {
 		res.params.IsolationScope = *d.IsolationScope
 	}
+	if d.Agent != nil || d.Branch != nil {
+		res.logState = logctx.AgentState(&res, agentName(res.params.Agent), res.params.Branch)
+	}
 
 	return &res
+}
+
+// agentName returns a's name, or "" for a nil a or one whose Name panics, as
+// some test doubles do.
+func agentName(a agent.Agent) string {
+	if a == nil {
+		return ""
+	}
+	name, _ := adkcontext.Recovered(a.Name)
+	return name
 }
 
 // Asserted rather than left to the [adkcontext.Marker] embed: a type whose only
