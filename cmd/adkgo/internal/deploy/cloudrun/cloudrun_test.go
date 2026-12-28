@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -461,6 +462,39 @@ func TestPrepareDockerfile_BindsAllInterfaces(t *testing.T) {
 	}
 	if !slices.Contains(args, "8080") {
 		t.Errorf("CMD args = %q, want them to carry the server port %q", args, "8080")
+	}
+}
+
+// TestGcloudDeployToCloudRun_PassesServerPort runs the deploy against a gcloud
+// that records its arguments. Cloud Run sends requests to 8080 unless it is told
+// another port, so a server on any other --server_port would never be reached.
+func TestGcloudDeployToCloudRun_PassesServerPort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake gcloud is a shell script")
+	}
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > args\n"
+	if err := os.WriteFile(filepath.Join(bin, "gcloud"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	f := &deployCloudRunFlags{}
+	f.build.tempDir = t.TempDir()
+	f.cloudRun.serviceName = "my-service"
+	f.cloudRun.serverPort = 9091
+	if err := f.gcloudDeployToCloudRun(); err != nil {
+		t.Fatalf("gcloudDeployToCloudRun() = %v, want no error", err)
+	}
+
+	recorded, err := os.ReadFile(filepath.Join(f.build.tempDir, "args"))
+	if err != nil {
+		t.Fatalf("cannot read the recorded gcloud arguments: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(recorded)), "\n")
+	i := slices.Index(args, "--port")
+	if i < 0 || i+1 == len(args) || args[i+1] != "9091" {
+		t.Errorf("gcloud arguments = %q, want --port 9091 among them", args)
 	}
 }
 
