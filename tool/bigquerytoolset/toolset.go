@@ -164,9 +164,12 @@ func newTool[TArgs any](b *bigQuery, name, description string, run func(agent.Co
 	}
 	defaulted := b.applyDefaults(schema)
 
+	// Embedded description files have CRLF line endings in Windows checkouts
+	// with core.autocrlf=true.
+	description = strings.TrimRight(strings.ReplaceAll(description, "\r\n", "\n"), "\n")
 	inner, err := functiontool.New(functiontool.Config{
 		Name:        name,
-		Description: strings.TrimRight(description, "\n"),
+		Description: description,
 		InputSchema: schema,
 	}, func(ctx agent.Context, args TArgs) (any, error) {
 		result, err := run(ctx, args)

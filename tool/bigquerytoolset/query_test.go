@@ -101,6 +101,9 @@ func TestExecuteSQL_Declaration(t *testing.T) {
 			t.Errorf("description contains %q, which the Go tool does not have", arg)
 		}
 	}
+	if strings.Contains(decl.Description, "\r") {
+		t.Errorf("description contains a carriage return")
+	}
 	if strings.HasSuffix(decl.Description, "\n") {
 		t.Errorf("description ends with a newline")
 	}
@@ -846,7 +849,11 @@ func TestExecuteSQL_WriteModeDescription(t *testing.T) {
 		f := newFakeBigQuery(t, nil)
 		ts := newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: tc.mode})
 		got := toolByName(t, ts, "execute_sql").Declaration().Description
-		if got != strings.TrimRight(tc.want, "\n") {
+		if strings.Contains(got, "\r") {
+			t.Errorf("WriteMode %q: description contains a carriage return", tc.mode)
+		}
+		want := strings.TrimRight(strings.ReplaceAll(tc.want, "\r\n", "\n"), "\n")
+		if got != want {
 			t.Errorf("WriteMode %q: description is not the one for that mode", tc.mode)
 		}
 	}

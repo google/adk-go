@@ -305,6 +305,9 @@ func TestToolset_Declarations(t *testing.T) {
 			if !strings.HasPrefix(decl.Description, descriptionFirstLine[name]) {
 				t.Errorf("description = %q, want it to start with %q", firstLine(decl.Description), descriptionFirstLine[name])
 			}
+			if strings.Contains(decl.Description, "\r") {
+				t.Errorf("description contains a carriage return")
+			}
 			if strings.HasSuffix(decl.Description, "\n") {
 				t.Errorf("description ends with a newline")
 			}
@@ -321,6 +324,45 @@ var descriptionFirstLine = map[string]string{
 	"list_table_ids":   "List table ids in a BigQuery dataset.",
 	"get_table_info":   "Get metadata information about a BigQuery table.",
 	"get_job_info":     "Get metadata information about a BigQuery job.",
+}
+
+func TestNewTool_NormalizesCRLFDescription(t *testing.T) {
+	type emptyArgs struct{}
+	tests := []struct {
+		name        string
+		description string
+		want        string
+	}{
+		{
+			name:        "crlf lines and trailing crlf",
+			description: "First line.\r\nSecond line.\r\n",
+			want:        "First line.\nSecond line.",
+		},
+		{
+			name:        "multiple trailing crlf",
+			description: "First line.\r\n\r\n",
+			want:        "First line.",
+		},
+		{
+			name:        "lf lines and trailing lf",
+			description: "First line.\nSecond line.\n",
+			want:        "First line.\nSecond line.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tl, err := newTool(&bigQuery{}, "test_tool", tc.description, func(agent.Context, emptyArgs) (any, error) {
+				return nil, nil
+			})
+			if err != nil {
+				t.Fatalf("newTool() error = %v", err)
+			}
+			got := tl.(toolinternal.FunctionTool).Declaration().Description
+			if got != tc.want {
+				t.Errorf("Declaration().Description = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func TestToolset_DefaultIDsMakeArgsOptional(t *testing.T) {
