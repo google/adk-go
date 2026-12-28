@@ -100,12 +100,12 @@ func stdBase64Fields(v any) {
 			switch k {
 			case "thoughtSignature":
 				if s, ok := val.(string); ok {
-					v[k] = stdBase64(s)
+					v[k] = StdBase64(s)
 				}
 			case "inlineData":
 				if blob, ok := val.(map[string]any); ok {
 					if s, ok := blob["data"].(string); ok {
-						blob["data"] = stdBase64(s)
+						blob["data"] = StdBase64(s)
 					}
 				}
 			}
@@ -118,9 +118,9 @@ func stdBase64Fields(v any) {
 	}
 }
 
-// stdBase64 converts URL-safe base64 to the standard alphabet and restores
+// StdBase64 converts URL-safe base64 to the standard alphabet and restores
 // missing padding. Standard padded input is returned unchanged.
-func stdBase64(s string) string {
+func StdBase64(s string) string {
 	if strings.ContainsAny(s, "-_") {
 		s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
 	}
