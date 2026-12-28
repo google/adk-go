@@ -237,9 +237,10 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 						continue
 					}
 
+					// Keep the displayed answer consistent with the text llmagent saves to OutputKey.
 					var text strings.Builder
 					for _, p := range event.LLMResponse.Content.Parts {
-						if p != nil {
+						if p != nil && !p.Thought {
 							text.WriteString(p.Text)
 						}
 					}

@@ -17,7 +17,45 @@ package console
 import (
 	"strings"
 	"testing"
+
+	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
+	"google.golang.org/adk/v2/cmd/launcher"
+	"google.golang.org/adk/v2/internal/testutil"
 )
+
+func TestConsoleSkipsThoughtParts(t *testing.T) {
+	thought := &genai.Part{Text: "Thinking.", Thought: true}
+	answer := &genai.Part{Text: "Hello!"}
+	responses := map[string][]*genai.Content{
+		"none": {{Role: genai.RoleModel, Parts: []*genai.Part{thought, answer}}},
+		"sse": {
+			{Role: genai.RoleModel, Parts: []*genai.Part{thought}},
+			{Role: genai.RoleModel, Parts: []*genai.Part{answer}},
+		},
+	}
+	for mode, replies := range responses {
+		t.Run(mode, func(t *testing.T) {
+			a, err := llmagent.New(llmagent.Config{
+				Name: "test",
+				Model: &testutil.MockModel{
+					Responses:            replies,
+					StreamResponsesCount: len(replies),
+				},
+			})
+			if err != nil {
+				t.Fatalf("llmagent.New() error = %v", err)
+			}
+			config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+			out := runConsole(t, config, "hi\n", "-streaming_mode", mode)
+			if !strings.Contains(out, "Agent -> Hello!\n") {
+				t.Error("expected the console to print only the answer")
+			}
+		})
+	}
+}
 
 func TestConsolePipedPromptWithoutTrailingNewline(t *testing.T) {
 	tests := []struct {
