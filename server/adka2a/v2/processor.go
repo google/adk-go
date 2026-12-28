@@ -101,6 +101,17 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 
 	resp := event.LLMResponse
 	if resp.ErrorCode != "" || resp.ErrorMessage != "" {
+		remoteFailure := isRemoteAgentFailure(event)
+		if remoteFailure && !p.exposeErrorDetails {
+			stripRedactedResponseMeta(eventMeta)
+			if resp.ErrorMessage != "" {
+				// Guard even subsequent failure events in the same invocation so a second
+				// non-ADK peer failure cannot leak raw error text in Status.Message.Parts.
+				// TODO(#2733): consider whether all parts — including non-text DataPart/FilePart —
+				// should be dropped by default when ExposeErrorDetails is false.
+				parts = dropTextParts(parts)
+			}
+		}
 		// TODO(yarolegovich): consider merging responses if multiple errors can be produced during an invocation
 		if p.failedEvent == nil {
 			// terminal event might add additional keys to its metadata when it's dispatched and these changes should
@@ -108,11 +119,29 @@ func (p *eventProcessor) process(ctx context.Context, event *session.Event) (*a2
 			terminalEventMeta := maps.Clone(eventMeta)
 			err := errorFromResponse(&resp)
 			p.failedCause = err
-			// Matches adk-python (from_adk_event.py:127-132), which still relays
-			// model error responses (event.error_message) to the peer while redacting
-			// uncaught runner exceptions.
-			p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
+			if remoteFailure {
+				// Diverges from adk-python (from_adk_event.py:127-132) for relayed remote
+				// A2A peer failures: events.go maps TaskStateFailed messages into
+				// event.ErrorMessage, which must be redacted by default to avoid leaking
+				// downstream peer internals across trust domains.
+				if !p.exposeErrorDetails {
+					log.Warn(ctx, "agent run failed", "error", err)
+				}
+				p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, p.exposeErrorDetails)
+			} else {
+				// Matches adk-python (from_adk_event.py:127-132), which still relays
+				// model error responses (event.error_message) to the peer while redacting
+				// uncaught runner exceptions.
+				p.failedEvent = toTaskFailedUpdateEvent(p.reqCtx, err, terminalEventMeta, true)
+			}
 			p.failedEvent.Status.Message.Parts = append(p.failedEvent.Status.Message.Parts, parts...)
+		}
+		if remoteFailure && resp.ErrorMessage != "" {
+			// Keep relayed failure parts on Status.Message.Parts only so a forwarding
+			// executor with ExposeErrorDetails: true does not re-emit them as artifacts
+			// that an upstream ExposeErrorDetails: false executor would relay unredacted.
+			// Subsequent remote failures after p.failedEvent is set are also dropped here.
+			return nil, nil
 		}
 	}
 
@@ -157,6 +186,9 @@ func (p *eventProcessor) makeTaskFailedEvent(ctx context.Context, cause error, e
 		if eventMeta, err := toEventMeta(p.meta, event); err != nil {
 			log.Warn(ctx, "failed to convert event metadata for task failed event", "cause", err)
 		} else {
+			if !p.exposeErrorDetails && isRemoteAgentFailure(event) {
+				stripRedactedResponseMeta(eventMeta)
+			}
 			meta = eventMeta
 		}
 	}
@@ -212,4 +244,54 @@ func errorFromResponse(resp *model.LLMResponse) error {
 		return fmt.Errorf("llm error response: %q", resp.ErrorMessage)
 	}
 	return fmt.Errorf("llm error response (code %s): %q", resp.ErrorCode, resp.ErrorMessage)
+}
+
+// isRemoteAgentFailure reports whether event originated from a remote A2A peer
+// rather than a local model backend. Remote A2A converters record task, context,
+// or response metadata under the a2a: prefix.
+func isRemoteAgentFailure(event *session.Event) bool {
+	if event == nil || event.CustomMetadata == nil {
+		return false
+	}
+	for _, key := range []string{customMetaTaskIDKey, customMetaContextIDKey, customMetaResponseKey} {
+		if _, ok := event.CustomMetadata[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// stripRedactedResponseMeta removes the raw downstream A2A response payload
+// from adk_custom_metadata when a remote peer event is redacted, deleting the
+// adk_custom_metadata container if no other keys remain.
+func stripRedactedResponseMeta(meta map[string]any) {
+	cm, ok := meta[metadataCustomMetaKey].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(cm, customMetaResponseKey)
+	if len(cm) == 0 {
+		delete(meta, metadataCustomMetaKey)
+	}
+}
+
+// dropTextParts removes all text parts from parts while preserving non-text
+// parts (such as DataPart or FilePart). Used when redacting a remote A2A peer's
+// failed status message so unannotated or multi-part peer error text is not
+// leaked alongside the redacted status message.
+func dropTextParts(parts []*a2a.Part) []*a2a.Part {
+	if len(parts) == 0 {
+		return parts
+	}
+	kept := make([]*a2a.Part, 0, len(parts))
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		if _, ok := part.Content.(a2a.Text); ok {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return kept
 }
