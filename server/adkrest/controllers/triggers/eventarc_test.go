@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -203,6 +204,159 @@ func TestEventarcTriggerHandler(t *testing.T) {
 				if diff := cmp.Diff(tc.expectedPayload, gotPayload); diff != "" {
 					t.Errorf("payload mismatch (-want +got):\n%s", diff)
 				}
+			}
+		})
+	}
+}
+
+// TestEventarcTriggerHandler_BinaryModeBody checks what the agent receives for
+// binary-mode bodies of different media types. The body need not be JSON, and
+// one that is not must still reach the agent without loss.
+func TestEventarcTriggerHandler_BinaryModeBody(t *testing.T) {
+	// A protobuf message whose bytes are all valid UTF-8, as short messages
+	// made of strings often are.
+	protobufUTF8 := "\x0a\x05hello"
+	notUTF8 := "\x0a\x02\xff\xfe"
+
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		// want holds the fields expected besides the CloudEvents attributes.
+		want map[string]any
+	}{
+		{
+			name:        "plain text",
+			contentType: "text/plain; charset=utf-8",
+			body:        "hello world",
+			want:        map[string]any{"datacontenttype": "text/plain; charset=utf-8", "data": "hello world"},
+		},
+		{
+			name:        "application/xml with a parameter",
+			contentType: "application/xml; charset=utf-8",
+			body:        "<a>b</a>",
+			want:        map[string]any{"datacontenttype": "application/xml; charset=utf-8", "data": "<a>b</a>"},
+		},
+		{
+			name:        "upper-case media type",
+			contentType: "TEXT/PLAIN",
+			body:        "hello world",
+			want:        map[string]any{"datacontenttype": "TEXT/PLAIN", "data": "hello world"},
+		},
+		{
+			name:        "+xml suffix",
+			contentType: "application/atom+xml",
+			body:        "<feed/>",
+			want:        map[string]any{"datacontenttype": "application/atom+xml", "data": "<feed/>"},
+		},
+		{
+			name:        "malformed application/json",
+			contentType: "application/json",
+			body:        `{"a":`,
+			want:        map[string]any{"datacontenttype": "application/json", "data": `{"a":`},
+		},
+		{
+			name:        "malformed +json suffix",
+			contentType: "application/problem+json",
+			body:        `{"a":`,
+			want:        map[string]any{"datacontenttype": "application/problem+json", "data": `{"a":`},
+		},
+		{
+			name:        "text type with a malformed parameter",
+			contentType: "text/plain; charset",
+			body:        "hello world",
+			want:        map[string]any{"datacontenttype": "text/plain; charset", "data": "hello world"},
+		},
+		{
+			name: "text without a content type",
+			body: "hello world",
+			want: map[string]any{"data": "hello world"},
+		},
+		{
+			name:        "text type with bytes that are not UTF-8",
+			contentType: "text/plain",
+			body:        notUTF8,
+			want:        map[string]any{"datacontenttype": "text/plain", "data_base64": base64.StdEncoding.EncodeToString([]byte(notUTF8))},
+		},
+		{
+			name:        "protobuf",
+			contentType: "application/protobuf",
+			body:        notUTF8,
+			want:        map[string]any{"datacontenttype": "application/protobuf", "data_base64": base64.StdEncoding.EncodeToString([]byte(notUTF8))},
+		},
+		{
+			name:        "protobuf that is valid UTF-8",
+			contentType: "application/protobuf",
+			body:        protobufUTF8,
+			want:        map[string]any{"datacontenttype": "application/protobuf", "data_base64": base64.StdEncoding.EncodeToString([]byte(protobufUTF8))},
+		},
+		{
+			name:        "valid JSON is passed as is whatever its content type",
+			contentType: "text/plain",
+			body:        `{"a":1}`,
+			want:        map[string]any{"data": map[string]any{"a": float64(1)}},
+		},
+		{
+			name:        "empty body",
+			contentType: "text/plain",
+			body:        "",
+			want:        map[string]any{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var received []string
+			testAgent, err := agent.New(agent.Config{
+				Name: "test-agent",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						received = append(received, ctx.UserContent().Parts[0].Text)
+						yield(&session.Event{ID: "success-event"}, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+			sessionService := &fakes.FakeSessionService{Sessions: make(map[fakes.SessionKey]fakes.TestSession)}
+			controller := triggers.NewEventarcController(sessionService, agent.NewSingleLoader(testAgent), nil, nil, runner.PluginConfig{}, defaultTriggerConfig)
+
+			req, err := http.NewRequest(http.MethodPost, "/apps/test-agent/triggers/eventarc", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			if tc.contentType != "" {
+				req.Header.Set("Content-Type", tc.contentType)
+			}
+			req.Header.Set("ce-id", "1234-5678")
+			req.Header.Set("ce-type", "com.example.note")
+			req.Header.Set("ce-source", "//example.com/notes")
+			req.Header.Set("ce-specversion", "1.0")
+			req = mux.SetURLVars(req, map[string]string{"app_name": "test-agent"})
+			rr := httptest.NewRecorder()
+
+			controller.EventarcTriggerHandler(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200. Body: %s", rr.Code, rr.Body.String())
+			}
+			if len(received) != 1 {
+				t.Fatalf("agent ran %d times, want 1", len(received))
+			}
+			want := map[string]any{
+				"id":          "1234-5678",
+				"type":        "com.example.note",
+				"source":      "//example.com/notes",
+				"specversion": "1.0",
+			}
+			maps.Copy(want, tc.want)
+			var got map[string]any
+			if err := json.Unmarshal([]byte(received[0]), &got); err != nil {
+				t.Fatalf("agent message is not JSON: %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("agent message mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
