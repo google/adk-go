@@ -1065,8 +1065,8 @@ func TestA2ARemoteAgentStreamingGeminiError(t *testing.T) {
 	if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
 		t.Fatalf("task status message = %v, want 1 part", task.Status.Message)
 	}
-	if got := task.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("task status message = %q, want %q", got, `llm error response: "agent run failed"`)
+	if got := task.Status.Message.Parts[0].Text(); got != "agent run failed" {
+		t.Fatalf("task status message = %q, want %q", got, "agent run failed")
 	}
 	if len(task.Artifacts) != 1 || len(adka2a.WithoutPartialArtifacts(task.Artifacts)) != 0 {
 		t.Fatalf("task artifacts = %v, want single partial artifact", task.Artifacts)
@@ -1505,10 +1505,135 @@ func TestA2AMultiHopStructuredErrorPropagation(t *testing.T) {
 	if len(task1.Status.Message.Parts) != 2 {
 		t.Fatalf("len(task1.Status.Message.Parts) = %d, want len([error text, extra parts]) = 2", len(task1.Status.Message.Parts))
 	}
-	if got := task1.Status.Message.Parts[0].Text(); got != `llm error response: "agent run failed"` {
-		t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, `llm error response: "agent run failed"`)
+	if got := task1.Status.Message.Parts[0].Text(); got != "agent run failed" {
+		t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, "agent run failed")
 	}
 	if diff := cmp.Diff(task1.Status.Message.Parts[1].Data(), structuredErr.Data()); diff != "" {
 		t.Fatalf("wrong structured error part (-want,+got):\n%s", diff)
 	}
+}
+
+func newPlainFailedA2AExecutor(parts ...*a2a.Part) *mockA2AExecutor {
+	return &mockA2AExecutor{
+		executeFn: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				if execCtx.StoredTask == nil {
+					if !yield(a2a.NewSubmittedTask(execCtx, execCtx.Message), nil) {
+						return
+					}
+				}
+				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, a2a.NewMessage(a2a.MessageRoleAgent, parts...)), nil)
+			}
+		},
+	}
+}
+
+func assertTaskOmitsStrings(t *testing.T, task *a2a.Task, forbidden ...string) {
+	t.Helper()
+	rawTask, err := json.Marshal(task)
+	if err != nil {
+		t.Fatalf("json.Marshal(task) error = %v", err)
+	}
+	payload := string(rawTask)
+	for _, needle := range forbidden {
+		if strings.Contains(payload, needle) {
+			t.Fatalf("serialized task leaked %q: %s", needle, payload)
+		}
+	}
+}
+
+func TestA2ARemoteAgentEdgeRedactsDownstreamErrors(t *testing.T) {
+	t.Run("downstream ADK server with ExposeErrorDetails=true behind edge ExposeErrorDetails=false", func(t *testing.T) {
+		brokenAgent := utils.Must(agent.New(agent.Config{
+			Name: "downstream",
+			Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					yield(nil, errors.New("connection error!"))
+				}
+			},
+		}))
+		executorB := newAgentExecutor(brokenAgent, nil, adka2a.OutputArtifactPerRun, true)
+		serverB := startA2AServer(executorB)
+		defer serverB.Close()
+
+		remoteAgent := newA2ARemoteAgent(t, "downstream-remote", serverB)
+		rootAgent := newRootAgent("edge", remoteAgent)
+		executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
+		serverA := startA2AServer(executorA)
+		defer serverA.Close()
+
+		clientA := newA2AClient(t, serverA)
+		task := mustSendMessage(t, clientA, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello")))
+		if task.Status.State != a2a.TaskStateFailed {
+			t.Fatalf("task.Status.State = %q, want %q", task.Status.State, a2a.TaskStateFailed)
+		}
+		if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
+			t.Fatalf("task.Status.Message = %v, want 1 part", task.Status.Message)
+		}
+		if got := task.Status.Message.Parts[0].Text(); got != "agent run failed" {
+			t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, "agent run failed")
+		}
+		assertTaskOmitsStrings(t, task, "connection error!")
+	})
+
+	t.Run("third-party A2A peer failed message without adk_is_error_message is redacted", func(t *testing.T) {
+		serverB := startA2AServer(newPlainFailedA2AExecutor(
+			a2a.NewTextPart("query failed"),
+			a2a.NewTextPart("postgres://user:pass@10.0.0.5:5432 failed"),
+		))
+		defer serverB.Close()
+
+		remoteAgent := newA2ARemoteAgent(t, "third-party-remote", serverB)
+		executorA := newAgentExecutor(remoteAgent, nil, adka2a.OutputArtifactPerRun, false)
+		serverA := startA2AServer(executorA)
+		defer serverA.Close()
+
+		clientA := newA2AClient(t, serverA)
+		task := mustSendMessage(t, clientA, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello")))
+		if task.Status.State != a2a.TaskStateFailed {
+			t.Fatalf("task.Status.State = %q, want %q", task.Status.State, a2a.TaskStateFailed)
+		}
+		if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
+			t.Fatalf("task.Status.Message = %v, want 1 part", task.Status.Message)
+		}
+		if got := task.Status.Message.Parts[0].Text(); got != "agent run failed" {
+			t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, "agent run failed")
+		}
+		if len(task.Artifacts) != 0 {
+			t.Fatalf("task.Artifacts = %v, want empty", task.Artifacts)
+		}
+		assertTaskOmitsStrings(t, task, "query failed", "postgres://")
+	})
+
+	t.Run("3-hop edge(false) -> intermediate(true) -> third-party multi-part failure is redacted", func(t *testing.T) {
+		serverC := startA2AServer(newPlainFailedA2AExecutor(
+			a2a.NewTextPart("query failed"),
+			a2a.NewTextPart("postgres://user:pass@10.0.0.5:5432 failed"),
+		))
+		defer serverC.Close()
+
+		remoteC := newA2ARemoteAgent(t, "third-party-c", serverC)
+		executorB := newAgentExecutor(remoteC, nil, adka2a.OutputArtifactPerRun, true)
+		serverB := startA2AServer(executorB)
+		defer serverB.Close()
+
+		remoteB := newA2ARemoteAgent(t, "intermediate-b", serverB)
+		rootAgent := newRootAgent("edge", remoteB)
+		executorA := newAgentExecutor(rootAgent, nil, adka2a.OutputArtifactPerRun, false)
+		serverA := startA2AServer(executorA)
+		defer serverA.Close()
+
+		clientA := newA2AClient(t, serverA)
+		task := mustSendMessage(t, clientA, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("Hello")))
+		if task.Status.State != a2a.TaskStateFailed {
+			t.Fatalf("task.Status.State = %q, want %q", task.Status.State, a2a.TaskStateFailed)
+		}
+		if task.Status.Message == nil || len(task.Status.Message.Parts) != 1 {
+			t.Fatalf("task.Status.Message = %v, want 1 part", task.Status.Message)
+		}
+		if got := task.Status.Message.Parts[0].Text(); got != "agent run failed" {
+			t.Fatalf("status.Message.Parts[0].Text() = %q, want %q", got, "agent run failed")
+		}
+		assertTaskOmitsStrings(t, task, "query failed", "postgres://")
+	})
 }
