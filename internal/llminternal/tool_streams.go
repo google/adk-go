@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/toolerror"
 	"google.golang.org/adk/v2/internal/toolinternal"
 )
@@ -152,6 +153,12 @@ func (ts *toolStreams) run(stream *toolStream, toolCtx agent.Context, streamTool
 		default:
 		}
 		if err != nil {
+			// This goroutine outlives the call that started it, so the tool's
+			// span has usually ended by now, and an ended span records
+			// nothing. RecordPanicSpan opens a span for the panic instead.
+			if panicErr, ok := err.(*toolinternal.PanicError); ok {
+				telemetry.RecordPanicSpan(toolCtx, panicErr.Redacted(), panicErr)
+			}
 			if ts.sendFn != nil {
 				errorContent := &genai.Content{
 					Role: "user",
@@ -203,6 +210,10 @@ func collectStream(toolCtx agent.Context, streamTool toolinternal.StreamingFunct
 	var sb strings.Builder
 	for chunk, err := range recoverStreamPanic(streamTool, toolCtx, args) {
 		if err != nil {
+			// The stream reports a panic as an error rather than raising it,
+			// whether the tool recovered it or recoverStreamPanic did, so it
+			// never reaches recoverToolPanic.
+			recordRecoveredToolPanic(toolCtx, err)
 			return nil, err
 		}
 		sb.WriteString(chunk)
