@@ -16,6 +16,7 @@ package adka2a
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http/httptest"
@@ -1215,6 +1216,81 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 			isErr, _ := finalStatus.Status.Message.Parts[0].Metadata[metadataIsErrMessageKey].(bool)
 			if !isErr {
 				t.Errorf("metadataIsErrMessageKey = %v, want true", isErr)
+			}
+		})
+	}
+}
+
+func TestExecutor_Cleanup(t *testing.T) {
+	a, err := agent.New(agent.Config{Name: "test_agent"})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	wantCause := errors.New("execution failed")
+
+	tests := []struct {
+		name       string
+		result     a2a.SendMessageResult
+		storedTask *a2a.Task
+		msg        *a2a.Message
+		cause      error
+	}{
+		{
+			name:   "nil result forwards nil and original cause",
+			result: nil,
+			msg:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			cause:  wantCause,
+		},
+		{
+			name:       "typed nil task with input-required stored task does not panic",
+			result:     (*a2a.Task)(nil),
+			storedTask: &a2a.Task{ID: "task-1", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}},
+			msg:        nil,
+			cause:      wantCause,
+		},
+		{
+			name:   "typed nil message forwards result and cause",
+			result: (*a2a.Message)(nil),
+			msg:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")),
+			cause:  wantCause,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var called bool
+			var gotResult a2a.SendMessageResult
+			var gotCause error
+
+			exec := NewExecutor(ExecutorConfig{
+				RunnerConfig: runner.Config{
+					AppName:        "test_app",
+					Agent:          a,
+					SessionService: session.InMemoryService(),
+				},
+				A2AExecutionCleanupCallback: func(_ context.Context, _ *a2asrv.ExecutorContext, _ []*a2a.AgentCard, result a2a.SendMessageResult, cause error) {
+					called = true
+					gotResult = result
+					gotCause = cause
+				},
+			})
+
+			execCtx := &a2asrv.ExecutorContext{
+				TaskID:     "task-1",
+				ContextID:  "ctx-1",
+				Message:    tc.msg,
+				StoredTask: tc.storedTask,
+			}
+			exec.Cleanup(t.Context(), execCtx, tc.result, tc.cause)
+
+			if !called {
+				t.Fatal("A2AExecutionCleanupCallback was not called")
+			}
+			if gotResult != tc.result {
+				t.Errorf("callback result = %#v, want %#v", gotResult, tc.result)
+			}
+			if !errors.Is(gotCause, tc.cause) {
+				t.Errorf("callback cause = %v, want %v", gotCause, tc.cause)
 			}
 		})
 	}
