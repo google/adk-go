@@ -348,12 +348,14 @@ type Config struct {
 	// TODO(ngeorgy): consider to switch to jsonschema for input and output schema.
 	// The input schema when agent is used as a tool.
 	InputSchema *genai.Schema
-	// The output schema when agent replies.
+	// OutputSchema specifies the schema for the agent's reply.
 	//
-	// When OutputSchema is set, the framework transparently injects a
-	// set_model_response tool so the model can still invoke other tools
-	// (function tools, RAG, agent transfer, etc.) while producing structured
-	// output. See internal/llminternal/outputschema_processor.go for details.
+	// In [ModeChat] and [ModeSingleTurn], ADK sends the schema directly
+	// to the model. If tools or toolsets are configured and the model
+	// cannot combine tools with a response schema, ADK instead adds the
+	// set_model_response tool for the final answer.
+	//
+	// In [ModeTask], the schema defines the input to the finish_task tool.
 	//
 	// Live runs (RunLive) ignore OutputSchema: no response schema,
 	// set_model_response tool, or structured-output instruction is added to
@@ -719,7 +721,7 @@ func (a *llmAgent) maybeSaveOutputToArtifact(ctx agent.InvocationContext, event 
 		if strings.TrimSpace(result) == "" {
 			return nil
 		}
-		parsed, err := utils.ValidateOutputSchema(result, a.OutputSchema)
+		parsed, err := utils.ValidateOutput(result, a.OutputSchema)
 		if err != nil {
 			return fmt.Errorf("LlmAgent %q output validation failed", a.Name())
 		}
