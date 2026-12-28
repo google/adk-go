@@ -22,6 +22,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
@@ -330,20 +332,6 @@ func (c *RuntimeAPIController) runAgent(ctx context.Context, runAgentRequest mod
 		events = append(events, event)
 	}
 	return events, nil
-}
-
-// checkLiveContent applies the file URI policy to a /run_live message. It
-// runs on the connection's reader goroutine, which net/http does not recover,
-// so a panicking policy predicate would otherwise stop the process. ok is
-// false when the check panicked. The panic value is dropped unread, so it
-// cannot reach the close reason the caller sees.
-func (c *RuntimeAPIController) checkLiveContent(ctx context.Context, content *genai.Content) (checked *genai.Content, ok bool) {
-	defer func() {
-		if recover() != nil {
-			checked, ok = nil, false
-		}
-	}()
-	return fileuriinternal.CheckContent(ctx, content, c.fileURIPolicy.CheckPart), true
 }
 
 // RunSSEHandler executes an agent run and streams the resulting events using Server-Sent Events (SSE).
@@ -683,10 +671,29 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	// session returns both.
 	defer context.AfterFunc(peerGone, func() { _ = liveSession.Close() })()
 
-	// checkPanicked is closed by the reader when the file URI check panics,
+	// panicked is closed by the reader when application code panics in send,
 	// and readerDone when the reader returns.
-	checkPanicked := make(chan struct{})
+	panicked := make(chan struct{})
 	readerDone := make(chan struct{})
+
+	// send applies the file URI policy to a message and sends it to the agent.
+	// It runs on the reader goroutine, which net/http does not recover, so a
+	// panic in application code, such as the policy predicate or the session
+	// service, would otherwise stop the process. The panic value may hold user
+	// data, so the returned error omits it, and telemetry.RecordPanicSpan
+	// records it on a span only when content capture allows it.
+	send := func(liveReq agent.LiveRequest) (err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				close(panicked)
+				stack := debug.Stack()
+				err = fmt.Errorf("panic: %T\n%s", r, stack)
+				telemetry.RecordPanicSpan(req.Context(), errors.New("/run_live reader panicked"), fmt.Errorf("/run_live reader panicked: %v\nstack: %s", r, stack))
+			}
+		}()
+		liveReq.Content = fileuriinternal.CheckContent(req.Context(), liveReq.Content, c.fileURIPolicy.CheckPart)
+		return liveSession.Send(liveReq)
+	}
 
 	// Spawning goroutine for reading from the client over WebSocket and pushing it to Runner
 	go func() {
@@ -709,7 +716,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 			}
 
 			if messageType == websocket.BinaryMessage {
-				if err := liveSession.Send(agent.LiveRequest{
+				if err := send(agent.LiveRequest{
 					RealtimeInput: &genai.Blob{
 						MIMEType: "audio/pcm;rate=16000",
 						Data:     p,
@@ -729,15 +736,8 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 					break
 				}
 
-				content, ok := c.checkLiveContent(req.Context(), apiReq.Content)
-				if !ok {
-					// The handler sends the close once this goroutine stops
-					// reading; see below.
-					close(checkPanicked)
-					break
-				}
 				liveReq := agent.LiveRequest{
-					Content: content,
+					Content: apiReq.Content,
 				}
 
 				if apiReq.ActivityStart != nil {
@@ -751,7 +751,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 					}
 				}
 
-				if err := liveSession.Send(liveReq); err != nil {
+				if err := send(liveReq); err != nil {
 					log.Printf("Failed to send message to Gemini for app %s: %v", appName, err) //nolint:forbidigo // pre-slog call site
 					break
 				}
@@ -782,7 +782,7 @@ func (c *RuntimeAPIController) RunLiveHandler(rw http.ResponseWriter, req *http.
 	}
 
 	select {
-	case <-checkPanicked:
+	case <-panicked:
 		// Here rather than on the reader: sendClose writes, which only this
 		// goroutine does, and drains the client's frames, which it may do once
 		// the reader has returned. A fixed reason, so the panic never reaches
