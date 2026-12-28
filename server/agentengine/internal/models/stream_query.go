@@ -15,8 +15,11 @@
 package models
 
 import (
+	"encoding/json"
+
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/genaijson"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -31,6 +34,38 @@ type StreamQueryInput struct {
 	UserID    string        `json:"user_id"`
 	SessionID string        `json:"session_id"`
 	Message   genai.Content `json:"message"`
+}
+
+// UnmarshalJSON implements [encoding/json.Unmarshaler].
+func (in *StreamQueryInput) UnmarshalJSON(b []byte) error {
+	type fields StreamQueryInput
+	req := struct {
+		*fields
+		Message messageJSON `json:"message"`
+	}{fields: (*fields)(in)}
+	if err := json.Unmarshal(b, &req); err != nil {
+		return err
+	}
+	in.Message = genai.Content(req.Message)
+	return nil
+}
+
+// messageJSON decodes a message from any Gen AI client. Python's
+// content.model_dump(mode="json") writes snake_case keys and URL-safe base64,
+// which the Python Agent Engine template (AdkApp) accepts next to camelCase.
+type messageJSON genai.Content
+
+// UnmarshalJSON implements [encoding/json.Unmarshaler].
+func (m *messageJSON) UnmarshalJSON(b []byte) error {
+	var content any
+	if err := json.Unmarshal(b, &content); err != nil {
+		return err
+	}
+	normalized, err := json.Marshal(genaijson.NormalizeContent(content))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(normalized, (*genai.Content)(m))
 }
 
 // StreamQueryTextRequest is a struct representing JSON-encoded payload to async_stream_query method with dedicated Input with simple text as the content.

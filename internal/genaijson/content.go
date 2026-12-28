@@ -118,11 +118,12 @@ func stdBase64Fields(v any) {
 	}
 }
 
-// stdBase64 converts URL-safe base64 to the standard alphabet and restores
-// missing padding. Standard padded input is returned unchanged.
+// stdBase64 converts URL-safe base64 to the standard alphabet, drops line
+// breaks, which encoding/json ignores as well, and restores missing padding.
+// Standard padded input on one line is returned unchanged.
 func stdBase64(s string) string {
-	if strings.ContainsAny(s, "-_") {
-		s = strings.NewReplacer("-", "+", "_", "/").Replace(s)
+	if strings.ContainsAny(s, "-_\r\n") {
+		s = strings.NewReplacer("-", "+", "_", "/", "\r", "", "\n", "").Replace(s)
 	}
 	if r := len(s) % 4; r != 0 {
 		s += strings.Repeat("=", 4-r)

@@ -15,6 +15,8 @@
 package models
 
 import (
+	"encoding/json"
+
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/session"
@@ -39,6 +41,20 @@ type StreamingAgentRunWithEventsRunRequest struct {
 	UserID    string        `json:"user_id"`
 	SessionID string        `json:"session_id"`
 	Message   genai.Content `json:"message"`
+}
+
+// UnmarshalJSON implements [encoding/json.Unmarshaler].
+func (r *StreamingAgentRunWithEventsRunRequest) UnmarshalJSON(b []byte) error {
+	type fields StreamingAgentRunWithEventsRunRequest
+	req := struct {
+		*fields
+		Message messageJSON `json:"message"`
+	}{fields: (*fields)(r)}
+	if err := json.Unmarshal(b, &req); err != nil {
+		return err
+	}
+	r.Message = genai.Content(req.Message)
+	return nil
 }
 
 // StreamingAgentRunWithEventsResponse is the response envelope expected by
