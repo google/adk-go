@@ -32,8 +32,10 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"go.opentelemetry.io/otel/sdk/resource"
+	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"golang.org/x/oauth2"
+	"golang.org/x/oauth2/google"
 
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/cmd/launcher"
@@ -155,6 +157,17 @@ func (telemetryFailSublauncher) SetupSubrouters(r *mux.Router, c *launcher.Confi
 	return nil
 }
 
+// failingTelemetryOptions makes telemetry init fail without touching the
+// network: export to Google Cloud needs a project, and there is none.
+func failingTelemetryOptions(t *testing.T) []telemetry.Option {
+	t.Helper()
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "")
+	return []telemetry.Option{
+		telemetry.WithOtelToCloud(true),
+		telemetry.WithGoogleCredentials(&google.Credentials{}),
+	}
+}
+
 // TestRunDoesNotLeakListenerWhenTelemetryInitFails covers issue #1350: when
 // telemetry initialization fails, Run must not leave an HTTP listener bound.
 func TestRunDoesNotLeakListenerWhenTelemetryInitFails(t *testing.T) {
@@ -172,12 +185,7 @@ func TestRunDoesNotLeakListenerWhenTelemetryInitFails(t *testing.T) {
 		t.Fatalf("Parse() failed: %v", err)
 	}
 
-	// A resource whose schema URL conflicts with resource.Default()'s makes
-	// resource.Merge fail, so telemetry init fails without touching the network.
-	bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
-	config := &launcher.Config{
-		TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
-	}
+	config := &launcher.Config{TelemetryOptions: failingTelemetryOptions(t)}
 
 	if err := l.Run(context.Background(), config); err == nil {
 		t.Fatalf("Run() succeeded, want telemetry initialization failure")
@@ -607,10 +615,7 @@ func TestRunDoesNotAnnounceURLWhenTelemetryInitFails(t *testing.T) {
 		t.Fatalf("Parse() failed: %v", err)
 	}
 
-	bad := resource.NewWithAttributes("https://conflicting.invalid/schema/v1")
-	config := &launcher.Config{
-		TelemetryOptions: []telemetry.Option{telemetry.WithResource(bad)},
-	}
+	config := &launcher.Config{TelemetryOptions: failingTelemetryOptions(t)}
 
 	if err := l.Run(t.Context(), config); err == nil || !strings.Contains(err.Error(), "telemetry initialization failed") {
 		t.Fatalf("Run() error = %v, want error containing %q", err, "telemetry initialization failed")
@@ -1073,5 +1078,121 @@ func TestRunAllowedOriginsReachSublaunchers(t *testing.T) {
 		if got := statusFor(router, "/first/x", "localhost:8080", origin); got != http.StatusTeapot {
 			t.Errorf("GET /first/x with Origin %q = %d, want %d", origin, got, http.StatusTeapot)
 		}
+	}
+}
+
+type metricRecordingSublauncher struct {
+	telemetryFailSublauncher
+}
+
+func (s *metricRecordingSublauncher) Keyword() string { return "metricrec" }
+
+func (s *metricRecordingSublauncher) SetupSubrouters(r *mux.Router, _ *launcher.Config) error {
+	r.HandleFunc("/record", func(w http.ResponseWriter, req *http.Request) {
+		counter, err := otel.Meter("web-test").Int64Counter("web_test_requests")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		counter.Add(req.Context(), 1)
+		w.WriteHeader(http.StatusOK)
+	}).Methods(http.MethodGet)
+	return nil
+}
+
+type metricCountingTransport struct {
+	metricExports atomic.Int32
+}
+
+func (mt *metricCountingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/v1/metrics" {
+		mt.metricExports.Add(1)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       http.NoBody,
+		Request:    req,
+	}, nil
+}
+
+// TestRunInstallsTelemetryHTTPMiddleware verifies that webLauncher.Run wraps
+// its HTTP server handler with telemetry.Providers.HTTPMiddleware so metrics
+// drain before a request completes on Agent Engine.
+func TestRunInstallsTelemetryHTTPMiddleware(t *testing.T) {
+	origTP := otel.GetTracerProvider()
+	origMP := otel.GetMeterProvider()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(origTP)
+		otel.SetMeterProvider(origMP)
+	})
+
+	t.Setenv("GOOGLE_CLOUD_AGENT_ENGINE_ID", "1234567890")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen() failed: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("listener Close() failed: %v", err)
+	}
+
+	l := NewLauncher(&metricRecordingSublauncher{}).(*webLauncher)
+	if _, err := l.Parse([]string{"--port", fmt.Sprint(port), "metricrec"}); err != nil {
+		t.Fatalf("Parse() failed: %v", err)
+	}
+
+	transport := &metricCountingTransport{}
+	runCtx, cancel := context.WithCancel(
+		context.WithValue(t.Context(), oauth2.HTTPClient, &http.Client{Transport: transport}),
+	)
+	config := &launcher.Config{
+		TelemetryOptions: []telemetry.Option{
+			telemetry.WithOtelToCloud(true),
+			telemetry.WithGoogleCredentials(&google.Credentials{
+				ProjectID:   "test-project",
+				TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "test-token"}),
+			}),
+		},
+	}
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- l.Run(runCtx, config) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Errorf("Run() error = %v", err)
+		}
+	})
+
+	url := fmt.Sprintf("http://127.0.0.1:%d/record", port)
+	var resp *http.Response
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err = http.Get(url)
+		if err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s status = %d, want 200", url, resp.StatusCode)
+	}
+	// Drain to EOF: the middleware flushes headers/body early and holds the
+	// response EOF until the drain export completes.
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("reading response body failed: %v", err)
+	}
+	if got := transport.metricExports.Load(); got != 1 {
+		t.Errorf("metric exports upon response completion = %d, want 1", got)
 	}
 }
