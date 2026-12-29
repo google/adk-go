@@ -6899,7 +6899,9 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 				}
 				want = append(want, content("model", "text", "Done."))
 
-				// Ignored errors still count, but their truncation must not disqualify the trace.
+				// Count lookup and both unnamed errors. Framework errors do not count.
+				// None of the truncated rows below belong in the trace.
+				const wantErrors = 3
 				ignored := []string{
 					`{}`, `{"tool":""}`, `{"tool":"transfer_to_agent"}`, `{"tool":"adk_request_input"}`,
 					`{"tool":"adk_request_confirmation"}`, `{"tool":"adk_request_credential"}`,
@@ -6914,9 +6916,9 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 					if len(got) != 1 {
 						t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
 					}
-					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != int64(1+len(ignored)) {
+					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != wantErrors {
 						t.Errorf("%s: got %d calls and %d errors, want %d and %d",
-							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, 1+len(ignored))
+							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, wantErrors)
 					}
 					turns, _ := got[0].Trace["turns"].([]any)
 					if len(turns) != 1 {
