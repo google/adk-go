@@ -169,15 +169,55 @@ type ExecutorConfig struct {
 	A2AExecutionCleanupCallback A2AExecutionCleanupCallback
 
 	// ExposeErrorDetails controls whether raw error details from a failed agent run
-	// are sent to the peer in the final failed task status message.
+	// (including relayed failures from remote A2A sub-agents) are sent to the peer
+	// in the final failed task status message.
 	// When false (the default), a generic message ("agent run failed") is sent to
-	// avoid exposing internal details across trust domains. The original error is
-	// logged server-side and passed to AfterExecuteCallback.
+	// avoid exposing internal details across trust domains, and relayed remote A2A
+	// failures drop their a2a:response metadata payload as well as any text parts
+	// (which also drops custom text added by a peer's AfterExecuteCallback, or
+	// pre-failure text merged into a non-streaming failed Task). Non-text parts
+	// (such as DataPart or FilePart) on relayed failures remain preserved; filter
+	// them via GenAIPartConverter, AfterEventCallback, or AfterExecuteCallback if
+	// needed. Note that relayed failures are identified by a2a: metadata keys, so
+	// failure events returned by a custom remoteagent A2AConfig.Converter or
+	// AfterRequestCallbacks without those keys are not redacted here. The original
+	// error is logged server-side and passed to AfterExecuteCallback.
+	//
+	// Model error responses (events carrying an LLMResponse ErrorCode or ErrorMessage
+	// from a model backend rather than a remote A2A peer) are still relayed to the
+	// peer without emitting a redaction warning log, matching adk-python.
 	//
 	// Note that this only applies to task status updates. Errors yielded directly by
 	// Execute (such as a failing RunnerProvider or BeforeExecuteCallback) are delivered
 	// as transport-level JSON-RPC errors; use [a2asrv.NewErrorSanitizer] to sanitize those.
+	// The deprecated server/adka2a wrapper delegates here with ExposeErrorDetails left
+	// false and provides no config field to enable it.
+	//
+	// TODO(#2733): consider whether all parts on a redacted remote failure —
+	// including non-text DataPart/FilePart — should be dropped by default when false.
 	ExposeErrorDetails bool
+
+	// RejectUnauthenticatedToolConfirmations makes the executor reject every
+	// answer to a tool confirmation request that comes from a caller the A2A
+	// server did not authenticate. A caller is authenticated when the
+	// [a2asrv.CallContext] carries a user with Authenticated set and a non-empty
+	// Name, as an authenticating [a2asrv.CallInterceptor] leaves it. This is the
+	// rule that decides whether the request runs as that user's ADK user ID,
+	// and it is checked on the context BeforeExecuteCallback returns.
+	//
+	// A rejected answer is replaced with an adk_request_confirmation function
+	// response of {"confirmed": false} before the agent runs, so the paused tool
+	// call resolves as rejected instead of waiting for another answer, and any
+	// payload the caller sent is discarded. This applies to the parts a custom
+	// A2APartConverter returns as well. The A2A task history still records the
+	// message as the caller sent it. Requests from authenticated callers are
+	// passed on unchanged.
+	//
+	// The default, false, honors answers from any caller, so a deployment that
+	// approves tool calls over A2A without authenticating its callers keeps
+	// working. The option does not decide which authenticated callers may
+	// approve a tool call: an answer from any authenticated caller is honored.
+	RejectUnauthenticatedToolConfirmations bool
 }
 
 var _ a2asrv.AgentExecutor = (*Executor)(nil)
@@ -221,6 +261,11 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			yield(nil, fmt.Errorf("a2a message conversion failed: %w", err))
 			return
 		}
+		// A custom A2APartConverter's output is limited too, as in adk-python.
+		if content.Parts, err = toUserParts(content.Parts); err != nil {
+			yield(nil, err)
+			return
+		}
 
 		executorPlugin, err := newExecutorPlugin()
 		if err != nil {
@@ -245,6 +290,12 @@ func (e *Executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			}
 		}
 		checkContent(ctx, content, e.config.A2APartConverter, e.config.FileURIPolicy)
+
+		// After BeforeExecuteCallback, so the check reads the same context the
+		// ADK user ID is derived from below.
+		if e.config.RejectUnauthenticatedToolConfirmations {
+			rejectUnauthenticatedToolConfirmations(ctx, content)
+		}
 
 		if event, err := HandleInputRequired(execCtx, content); event != nil || err != nil {
 			if err != nil {

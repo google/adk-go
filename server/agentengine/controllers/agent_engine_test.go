@@ -59,7 +59,10 @@ func TestQueryStatus(t *testing.T) {
 	}
 	cfg := &launcher.Config{AgentLoader: agent.NewSingleLoader(a), SessionService: svc}
 	c, err := NewAgentEngineAPIController(svc, 0, 1<<20, []method.MethodHandler{
+		method.NewCreateSessionHandler(svc, "123", "async_create_session", "async"),
+		method.NewGetSessionHandler(svc, "123", "async_get_session", "async"),
 		method.NewListSessionHandler(svc, "123", "async_list_sessions", "async"),
+		method.NewDeleteSessionHandler(svc, "123", "async_delete_session", "async"),
 		method.NewStreamQueryHandler(cfg, "123", "async_stream_query", "stream"),
 		method.NewStreamingAgentRunWithEventsHandler(cfg, "123", "streaming_agent_run_with_events", "async_stream"),
 		failingHandler{},
@@ -80,6 +83,14 @@ func TestQueryStatus(t *testing.T) {
 		{"stream_query without user_id", `{"class_method":"async_stream_query","input":{"session_id":"s-alice","message":"hi"}}`, http.StatusBadRequest, "user_id is required"},
 		{"streaming_agent_run without user_id", `{"class_method":"streaming_agent_run_with_events","input":{"request_json":"{\"session_id\":\"s-alice\",\"message\":{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}}"}}`, http.StatusBadRequest, "user_id is required"},
 		{"list with user_id", `{"class_method":"async_list_sessions","input":{"user_id":"alice"}}`, http.StatusOK, `"s-alice"`},
+		{"unrecognized class_method", `{"class_method":"does_not_exist"}`, http.StatusBadRequest, "unrecognized class method"},
+		{"create_session invalid input JSON", `{"class_method":"async_create_session","input":{"user_id":123}}`, http.StatusBadRequest, "invalid request"},
+		{"get_session invalid input JSON", `{"class_method":"async_get_session","input":{"user_id":123}}`, http.StatusBadRequest, "invalid request"},
+		{"list_sessions invalid input JSON", `{"class_method":"async_list_sessions","input":{"user_id":123}}`, http.StatusBadRequest, "invalid request"},
+		{"delete_session invalid input JSON", `{"class_method":"async_delete_session","input":{"user_id":123}}`, http.StatusBadRequest, "invalid request"},
+		{"stream_query invalid input JSON", `{"class_method":"async_stream_query","input":{"user_id":123}}`, http.StatusBadRequest, "invalid request"},
+		{"streaming_agent_run invalid input JSON", `{"class_method":"streaming_agent_run_with_events","input":{"request_json":123}}`, http.StatusBadRequest, "invalid request"},
+		{"streaming_agent_run invalid request_json", `{"class_method":"streaming_agent_run_with_events","input":{"request_json":"{bad"}}`, http.StatusBadRequest, "invalid request"},
 		{"handler failure", `{"class_method":"fail"}`, http.StatusInternalServerError, "backend unavailable"},
 	}
 	for _, tt := range tests {

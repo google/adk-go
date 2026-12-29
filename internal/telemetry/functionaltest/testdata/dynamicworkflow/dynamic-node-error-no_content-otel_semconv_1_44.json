@@ -35,5 +35,16 @@
     ],
     "logs": []
   },
-  "metric_points": {}
+  "metric_points": {
+    "gen_ai.invoke_workflow.duration": [
+      {
+        "attributes": {
+          "error.type": "*errors.errorString",
+          "gen_ai.operation.name": "invoke_workflow",
+          "gen_ai.workflow.name": "my_workflow"
+        },
+        "value": "PRESENT"
+      }
+    ]
+  }
 }

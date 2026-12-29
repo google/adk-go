@@ -207,7 +207,7 @@ func (f *deployCloudRunFlags) computeFlags() error {
 			// leave an empty cloudrun_<timestamp>_* directory behind. Nothing
 			// above needs the directory; the fields that resolve against it
 			// (execPath, dockerfileBuildPath) are assigned below.
-			dir, file := path.Split(f.source.entryPointPath)
+			dir, file := filepath.Split(f.source.entryPointPath)
 			f.source.srcBasePath = dir
 			f.source.entryPointPath = file
 			if f.build.execPath == "" {

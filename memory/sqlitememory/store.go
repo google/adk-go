@@ -72,14 +72,11 @@ type store struct {
 	maxResults    int
 }
 
-var (
-	_ memory.Service    = (*store)(nil)
-	_ memory.EventAdder = (*store)(nil)
-)
+var _ memory.Service = (*store)(nil)
 
 // New initializes the schema and returns a SQLite memory service. The service
-// supports incremental writes through [memory.AddEventsToMemory]. The caller
-// remains responsible for closing cfg.DB.
+// supports incremental writes through AddEventsToMemory, but not AddMemory or
+// DeleteMemory. The caller remains responsible for closing cfg.DB.
 func New(ctx context.Context, cfg Config) (memory.Service, error) {
 	if cfg.DB == nil {
 		return nil, errors.New("sqlitememory: database must not be nil")
@@ -137,6 +134,16 @@ func (s *store) AddEventsToMemory(ctx context.Context, req *memory.AddEventsRequ
 		return nil
 	}
 	return s.writeEvents(ctx, req.AppName, req.UserID, req.SessionID, slices.Values(req.Events))
+}
+
+// AddMemory implements [memory.Service]. It is not supported.
+func (s *store) AddMemory(context.Context, *memory.AddMemoryRequest) error {
+	return memory.ErrAddMemoryUnsupported
+}
+
+// DeleteMemory implements [memory.Service]. It is not supported.
+func (s *store) DeleteMemory(context.Context, *memory.DeleteRequest) error {
+	return memory.ErrDeleteUnsupported
 }
 
 const upsertEventSQL = `

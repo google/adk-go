@@ -43,8 +43,11 @@ var (
 	// [NewNode], or when a [Node] was not constructed with [NewNode].
 	ErrInvalidNodeConfig = errors.New("classifier: invalid node configuration")
 	// ErrInvalidRoute is returned during [google.golang.org/adk/v2/workflow.New]
-	// when a [Node] has outgoing routed edges it can never emit or leaves one of
-	// its routes uncovered without a Default or unconditional fallback edge.
+	// when a [Node] has outgoing routed edges it can never emit, leaves one of
+	// its routes uncovered without a Default or unconditional fallback edge, or
+	// has dynamic routed edges whose wire strings collide across kinds; it is
+	// also returned by [Node.Run] when routing produces an invalid or undeclared
+	// route.
 	ErrInvalidRoute = errors.New("classifier: invalid outgoing route")
 	// ErrInvalidLLMConfig is returned when [LLMConfig] fails validation in
 	// [NewLLM], or when an [LLMClassifier] was not constructed with [NewLLM].
@@ -55,7 +58,8 @@ var (
 	ErrModelFailure = errors.New("classifier: model failed to classify")
 )
 
-// Classifier answers typed questions about an input with probability distributions.
+// Classifier answers typed questions about an input with probability
+// distributions, or with a [RefusalAnswer] when a provider declines to answer.
 //
 // Classify evaluates every question in questions against input and returns a
 // [Response] whose Answers map uses the same question keys. Every
@@ -279,7 +283,7 @@ func UnmarshalQuestion(data []byte) (Question, error) {
 }
 
 // Answer is a [Classifier]'s answer to a [Question]: [ChoiceAnswer],
-// [BinaryAnswer], or [ScoreAnswer].
+// [BinaryAnswer], [ScoreAnswer], or [RefusalAnswer].
 type Answer interface {
 	isAnswer()
 }
@@ -462,6 +466,30 @@ func (a *ScoreAnswer) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// RefusalAnswer is returned when a [Classifier] declines to answer a [Question],
+// such as when the provider blocks the input.
+type RefusalAnswer struct{}
+
+func (RefusalAnswer) isAnswer() {}
+
+// MarshalJSON encodes a with a "type": "refusal" discriminator, matching
+// adk-python's RefusalAnswer wire format.
+func (RefusalAnswer) MarshalJSON() ([]byte, error) {
+	return []byte(`{"type":"refusal"}`), nil
+}
+
+// UnmarshalJSON decodes a JSON RefusalAnswer, rejecting unknown fields and a
+// mismatched type discriminator.
+func (*RefusalAnswer) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if err := decodeStrict(data, &wire); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidAnswer, err)
+	}
+	return checkDiscriminator(wire.Type, "refusal", ErrInvalidAnswer)
+}
+
 // Response holds the answers produced by a single [Classifier.Classify] call.
 type Response struct {
 	// Answers maps each caller-supplied question name to its [Answer].
@@ -498,8 +526,8 @@ func (r Response) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON decodes a JSON ClassifierResponse, dispatching each entry in
-// answers by its "type" field ("choice", "binary", or "score") and rejecting
-// unknown fields or out-of-range probabilities.
+// answers by its "type" field ("choice", "binary", "score", or "refusal") and
+// rejecting unknown fields or out-of-range probabilities.
 func (r *Response) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		Answers      map[string]json.RawMessage `json:"answers"`
@@ -557,8 +585,9 @@ func ValidateQuestion(q Question) error {
 	}
 }
 
-// ValidateAnswer checks that a is a non-nil [ChoiceAnswer], [BinaryAnswer], or
-// [ScoreAnswer] with finite probabilities and confidence in [0, 1].
+// ValidateAnswer checks that a is a non-nil [ChoiceAnswer], [BinaryAnswer],
+// [ScoreAnswer], or [RefusalAnswer] with finite probabilities and confidence in
+// [0, 1].
 //
 // Unlike adk-python's Pydantic answer models, ValidateAnswer requires non-empty
 // Probabilities on ChoiceAnswer and ScoreAnswer, and non-negative
@@ -588,6 +617,13 @@ func ValidateAnswer(a Answer) error {
 			return fmt.Errorf("%w: answer is nil", ErrInvalidAnswer)
 		}
 		return validateScoreAnswer(*v)
+	case RefusalAnswer:
+		return nil
+	case *RefusalAnswer:
+		if v == nil {
+			return fmt.Errorf("%w: answer is nil", ErrInvalidAnswer)
+		}
+		return nil
 	default:
 		return fmt.Errorf("%w: unsupported answer type %T", ErrInvalidAnswer, a)
 	}
@@ -975,7 +1011,11 @@ func marshalAnswer(a Answer) ([]byte, error) {
 		if v == nil {
 			return nil, fmt.Errorf("%w: answer is nil", ErrInvalidAnswer)
 		}
-	case ChoiceAnswer, BinaryAnswer, ScoreAnswer:
+	case *RefusalAnswer:
+		if v == nil {
+			return nil, fmt.Errorf("%w: answer is nil", ErrInvalidAnswer)
+		}
+	case ChoiceAnswer, BinaryAnswer, ScoreAnswer, RefusalAnswer:
 	default:
 		return nil, fmt.Errorf("%w: unsupported answer type %T", ErrInvalidAnswer, a)
 	}
@@ -1012,6 +1052,12 @@ func unmarshalAnswer(data []byte) (Answer, error) {
 		return ans, nil
 	case "score":
 		var ans ScoreAnswer
+		if err := ans.UnmarshalJSON(data); err != nil {
+			return nil, err
+		}
+		return ans, nil
+	case "refusal":
+		var ans RefusalAnswer
 		if err := ans.UnmarshalJSON(data); err != nil {
 			return nil, err
 		}

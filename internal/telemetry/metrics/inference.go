@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package telemetry
+package metrics
 
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -26,15 +27,26 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/model"
 )
 
-var genAITokenModality = attribute.Key("gen_ai.token.modality")
+var (
+	genAIProviderName  = attribute.Key("gen_ai.provider.name")
+	genAITokenModality = attribute.Key("gen_ai.token.modality")
+)
 
-// clientInference collects what the client inference metrics of one model call record.
-type clientInference struct {
-	params   GenerateContentParams
+// InferenceParams configures the client inference metrics for one model call.
+type InferenceParams struct {
+	Provider  string
+	ModelName string
+	Stream    bool
+}
+
+// Inference collects what the client inference metrics of one model call record.
+type Inference struct {
+	params   InferenceParams
 	provider attribute.KeyValue
 	// start is when the call started, which the first chunk is timed from.
 	start time.Time
@@ -49,19 +61,29 @@ type clientInference struct {
 	sawPartial bool
 }
 
-func newClientInference(params GenerateContentParams, start time.Time) *clientInference {
-	return &clientInference{
+// NewInference starts collecting metrics for one model inference call.
+func NewInference(params InferenceParams, start time.Time) *Inference {
+	return &Inference{
 		params:   params,
 		provider: genAIProviderName.String(params.Provider),
 		start:    start,
 	}
 }
 
-// observe notes one response the model yielded, and records the wait for a
+// RecordError notes the first non-canceled error of the call for its duration
+// and token histograms.
+func (c *Inference) RecordError(err error) {
+	if err == nil || errors.Is(err, context.Canceled) || c.err != nil {
+		return
+	}
+	c.err = err
+}
+
+// Observe notes one response the model yielded, and records the wait for a
 // streamed chunk. A value that carries an error is not timed. The caller
 // reports whether the inference span was still open when the value arrived,
 // since a chunk that arrives after the span ended is not timed.
-func (c *clientInference) observe(ctx context.Context, resp *model.LLMResponse, err error, spanOpen bool) {
+func (c *Inference) Observe(ctx context.Context, resp *model.LLMResponse, err error, spanOpen bool) {
 	if resp == nil {
 		return
 	}
@@ -110,11 +132,13 @@ func carriesOutput(resp *model.LLMResponse) bool {
 	return false
 }
 
-// record records the duration and token usage of the whole call, given how
-// long it took. Every call records the duration and token histograms once,
-// failed calls included, with usage the call did not report as zero tokens.
-// The usage counters get only the tokens the call reported.
-func (c *clientInference) record(ctx context.Context, elapsed time.Duration) {
+// Record records the duration and token usage of the whole call, given how
+// long it took, and accumulates reported tokens into any active agent or
+// workflow scopes on ctx when their experimental features are enabled. Every
+// call records the duration and token histograms once, failed calls included,
+// with usage the call did not report as zero tokens. The usage counters get
+// only the tokens the call reported.
+func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	var responseModel string
 	if len(c.responses) > 0 {
 		responseModel = cmp.Or(c.responses[len(c.responses)-1].ModelVersion, c.params.ModelName)
@@ -122,7 +146,7 @@ func (c *clientInference) record(ctx context.Context, elapsed time.Duration) {
 	attrs := c.attributes(responseModel)
 	histogramAttrs := attrs
 	if c.err != nil {
-		histogramAttrs = append(slices.Clip(attrs), errorType(c.err))
+		histogramAttrs = append(slices.Clip(attrs), errortype.Attribute(c.err))
 	}
 	histogram := metric.WithAttributes(histogramAttrs...)
 	inst := inst()
@@ -138,11 +162,12 @@ func (c *clientInference) record(ctx context.Context, elapsed time.Duration) {
 	// breakdown.
 	addByModality(ctx, inst.usageCacheWriteInputTokens, usage.CacheWrite, nil, attrs)
 	addByModality(ctx, inst.usageReasoningOutputTokens, usage.Reasoning, nil, attrs)
+	accumulateTokens(ctx, usage)
 }
 
 // attributes are the attributes every client inference metric shares. An
 // empty request or response model is left out.
-func (c *clientInference) attributes(responseModel string) []attribute.KeyValue {
+func (c *Inference) attributes(responseModel string) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{semconv.GenAIOperationNameGenerateContent, c.provider}
 	if c.params.ModelName != "" {
 		attrs = append(attrs, semconv.GenAIRequestModel(c.params.ModelName))

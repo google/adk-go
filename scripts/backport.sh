@@ -156,9 +156,7 @@ already_backported() {
   return 1
 }
 
-# True when a backport pull request for this PR is open. A pushed branch with no
-# open pull request leaves the PR queued; a --pr run skips it with a warning,
-# and deleting the branch lets the next --pr run replay it.
+# True when a backport pull request for this PR is open.
 in_flight() {
   local pr="$1" open_prs
   # An open pull request, not merely a branch. Branch-existence conflated "a
@@ -173,6 +171,46 @@ in_flight() {
     --state open --json number --jq 'length')" ||
     die "could not check for an open backport of #${pr}"
   [[ "${open_prs}" != "0" ]]
+}
+
+# Retire the queue entry only if a closed, unmerged backport matches the branch
+# we found. A different tip can be work in progress, even on the same branch.
+decline_backport() {
+  local remote="$1" pr="$2" branch="$3" tip="$4" closed fetch_url push_urls
+  if ! closed="$(gh pr list --repo "${REPO}" --base "${V1_BRANCH}" --head "${branch}" \
+    --state closed --json number,mergedAt,headRefOid,isCrossRepository \
+    --jq 'map(select(.mergedAt == null and .isCrossRepository == false and .headRefOid == "'"${tip}"'")) | .[0].number // empty')"; then
+    warn "  could not check for a closed backport of #${pr}"
+    return 1
+  fi
+  [[ -n "${closed}" ]] || return 1
+  # ls-remote reads the fetch URL, but push can target a different repository
+  # or several of them. Only delete from the endpoint we actually checked.
+  if ! fetch_url="$(git remote get-url "${remote}")" ||
+    ! push_urls="$(git remote get-url --push --all "${remote}")" ||
+    [[ "${fetch_url}" != "${push_urls}" ]]; then
+    warn "  cannot verify that ${remote} pushes only to its fetch URL; leaving ${branch} alone"
+    return 1
+  fi
+  # A PR might have reopened since the queue snapshot. Run the check in a
+  # subshell so a failed lookup leaves this branch stale without ending the run.
+  ( ! in_flight "${pr}" ) || return 1
+
+  # Remove the label first: deleting the branch while still queued would make
+  # the next run recreate a backport that was just declined.
+  if ! gh pr edit "${pr}" --repo "${REPO}" --remove-label "${BACKPORT_LABEL}" >/dev/null; then
+    warn "  could not remove '${BACKPORT_LABEL}' from PR #${pr}"
+    return 1
+  fi
+  local requeue=''
+  if ! git push --quiet --force-with-lease="refs/heads/${branch}:${tip}" "${remote}" ":refs/heads/${branch}"; then
+    warn "  could not delete ${branch}; check it before requeueing #${pr}"
+    requeue=" Check the remaining branch \`${branch}\` and delete it before requeueing."
+  fi
+  gh pr comment "${pr}" --repo "${REPO}" --body \
+    "Backport PR #${closed} was closed without merging, so the \`${BACKPORT_LABEL}\` label was removed.${requeue} Re-add \`${BACKPORT_LABEL}\` to queue this backport again." >/dev/null ||
+    warn "  could not comment on PR #${pr}"
+  info "  backport #${closed} declined; removed '${BACKPORT_LABEL}' from #${pr}"
 }
 
 # Prints "number<TAB>merge-sha<TAB>title" for each pending PR, oldest merge
@@ -267,9 +305,8 @@ later \`${V1_BRANCH}\` change makes it apply, it lands without further action." 
 # Returns 0 on success, 1 on conflict, 2 when the patch is genuinely empty, 3
 # for anything the tooling could not do -- a missing commit, a merge commit that
 # does not carry the whole PR, a worktree, patch, commit, push or PR call that
-# failed -- and 4 when, with --pr, its branch is already pushed. The distinction
-# is what matters: a conflict or a leftover branch is a normal outcome that a
-# human resolves and leaves the run green, while a 3 goes red.
+# failed -- 4 for a stale branch, and 5 for a declined backport. Only 3 fails
+# the run.
 backport_one() {
   local remote="$1" pr="$2" sha="$3"
   local branch="${BRANCH_PREFIX}${pr}"
@@ -284,14 +321,9 @@ backport_one() {
   subject="$(git log -1 --format=%s "${sha}")"
   info "PR #${pr}: ${subject}"
 
-  # in_flight found no open pull request when the queue was built. So a branch
-  # here was left by a backport closed unmerged, by a run that died before
-  # `gh pr create`, or by someone finishing a conflicted backport by hand who
-  # has not opened its pull request yet. A fresh replay cannot be pushed over
-  # it, and only a human can tell these apart, so the warning gives the action
-  # for each and nothing is deleted. A pull request opened after the queue was
-  # built is reported here too, though it is open; the next run sees it and
-  # leaves the PR alone. A local replay pushes nothing, so it does not care.
+  # in_flight found no open pull request when the queue was built. A leftover
+  # branch could also be a push interrupted before `gh pr create`, or someone's
+  # manual backport. Without a matching closed PR, leave the branch alone.
   if [[ "${open_pr}" == true ]]; then
     local existing
     if ! existing="$(git ls-remote --heads "${remote}" "refs/heads/${branch}")"; then
@@ -299,6 +331,9 @@ backport_one() {
       return 3
     fi
     if [[ -n "${existing}" ]]; then
+      if decline_backport "${remote}" "${pr}" "${branch}" "${existing%%$'\t'*}"; then
+        return 5
+      fi
       warn "  ${branch} already exists with no pull request open when this run
   started; skipping. If it holds a backport finished by hand, open its pull
   request. To have #${pr} replayed instead, delete it:
@@ -661,7 +696,7 @@ clone cannot be used, check out with fetch-depth: 0"
   fi
 
   local number sha title status
-  local -a done_prs=() conflicted=() empty=() stale=() broken=()
+  local -a done_prs=() conflicted=() empty=() stale=() declined=() broken=()
   while IFS=$'\t' read -r number sha title; do
     status=0
     backport_one "${remote}" "${number}" "${sha}" || status=$?
@@ -670,11 +705,12 @@ clone cannot be used, check out with fetch-depth: 0"
       1) conflicted+=("${number}") ;;
       2) empty+=("${number}") ;;
       4) stale+=("${number}") ;;
+      5) declined+=("${number}") ;;
       *) broken+=("${number}") ;;
     esac
   done <<<"${queue}"
 
-  info "backported ${#done_prs[@]}, conflicted ${#conflicted[@]}, empty ${#empty[@]}, stale ${#stale[@]}, failed ${#broken[@]}"
+  info "backported ${#done_prs[@]}, conflicted ${#conflicted[@]}, empty ${#empty[@]}, stale ${#stale[@]}, declined ${#declined[@]}, failed ${#broken[@]}"
   [[ ${#conflicted[@]} -eq 0 ]] ||
     warn "needs a manual backport: ${conflicted[*]/#/#}"
   [[ ${#stale[@]} -eq 0 ]] ||

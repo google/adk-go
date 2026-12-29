@@ -24,6 +24,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/session"
@@ -285,8 +286,11 @@ func (p *loggingPlugin) afterModel(ctx agent.Context, resp *model.LLMResponse, e
 		}
 
 		if resp.UsageMetadata != nil {
-			p.log(fmt.Sprintf("   Token Usage - Input: %d, Output: %d",
-				resp.UsageMetadata.PromptTokenCount, resp.UsageMetadata.CandidatesTokenCount))
+			// The same totals the client inference metrics report: input includes
+			// the tool-use prompt tokens and output includes the reasoning tokens,
+			// so a debug log reconciles with the trace (#3041).
+			usage := tokenusage.FromResponses([]*model.LLMResponse{resp})
+			p.log(fmt.Sprintf("   Token Usage - Input: %d, Output: %d", usage.Input, usage.Output))
 		}
 	}
 

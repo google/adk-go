@@ -23,6 +23,8 @@ import (
 	"testing"
 
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -392,6 +394,8 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					tp, exp := newInvocationTraceExporter(t)
+					metricReader := sdkmetric.NewManualReader()
+					telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader)))
 					ctx := t.Context()
 					var parentSC trace.SpanContext
 					if parentTrace {
@@ -512,7 +516,7 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 						}
 					}
 					sp := invocationSpan(t, exp)
-					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error" || outcome == "cancel"
+					failed := wantErr || outcome == "stream_error" || outcome == "multiple_errors" || outcome == "event_error" || outcome == "append_error"
 					wantStatus := codes.Unset
 					if failed {
 						wantStatus = codes.Error
@@ -537,9 +541,6 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 					wantType := ""
 					if failed && os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
 						wantType = "429"
-						if outcome == "cancel" {
-							wantType = "*errors.errorString"
-						}
 					}
 					if errorType != wantType {
 						t.Error("span error.type does not match the failure and schema")
@@ -555,8 +556,239 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 							t.Error("live child outlived invocation span")
 						}
 					}
+
+					var rm metricdata.ResourceMetrics
+					if err := metricReader.Collect(t.Context(), &rm); err != nil {
+						t.Fatal(err)
+					}
+					var wfPoints []metricdata.HistogramDataPoint[float64]
+					for _, sm := range rm.ScopeMetrics {
+						for _, m := range sm.Metrics {
+							if m.Name == "gen_ai.invoke_workflow.duration" {
+								wfPoints = append(wfPoints, m.Data.(metricdata.Histogram[float64]).DataPoints...)
+							}
+						}
+					}
+					if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+						if len(wfPoints) != 1 || wfPoints[0].Count != 1 {
+							t.Fatalf("gen_ai.invoke_workflow.duration points = %+v, want 1", wfPoints)
+						}
+						var gotErrType string
+						for _, kv := range wfPoints[0].Attributes.ToSlice() {
+							if kv.Key == "error.type" {
+								gotErrType = kv.Value.AsString()
+							}
+						}
+						if gotErrType != wantType {
+							t.Errorf("workflow duration error.type = %q, want %q", gotErrType, wantType)
+						}
+					} else if len(wfPoints) != 0 {
+						t.Errorf("legacy schema unexpectedly emitted gen_ai.invoke_workflow.duration: %+v", wfPoints)
+					}
 				})
 			}
+		}
+	})
+}
+
+// RunLive recovers nothing of its own: an unrecovered setup panic reaches the
+// caller, and the deferred span close at runner.go:1086 sees a nil error and
+// records ErrWorkflowPanicked. #2884 reached that branch with a panicking
+// BeforeRunCallback, which the plugin manager now turns into an error, so the
+// panic has to come from somewhere it does not recover — here the live agent
+// itself, called before ownedByIterator is set.
+func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		root := &mockLiveAgent{
+			Agent: mustTraceValue(agent.New(agent.Config{Name: "live"})),
+			runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				panic("SECRET_SETUP_PANIC")
+			},
+		}
+		r := mustTraceValue(New(Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_, _, _ = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+		}()
+		if recovered != "SECRET_SETUP_PANIC" {
+			t.Fatalf("recovered = %v, want %q", recovered, "SECRET_SETUP_PANIC")
+		}
+
+		sp := invocationSpan(t, exp)
+		if sp.Status.Code != codes.Error {
+			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if sp.Status.Description != telemetry.ErrWorkflowPanicked.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, telemetry.ErrWorkflowPanicked.Error())
+		}
+		var errorType string
+		for _, attr := range sp.Attributes {
+			if attr.Key == "error.type" {
+				errorType = attr.Value.AsString()
+			}
+		}
+		wantType := ""
+		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+			wantType = "*errors.errorString"
+		}
+		if errorType != wantType {
+			t.Errorf("span error.type = %q, want %q", errorType, wantType)
+		}
+	})
+}
+
+// A panicking BeforeRunCallback takes the other branch of that defer: the
+// plugin manager turns it into an error naming the plugin and the callback,
+// RunLive returns it at runner.go:1167, and the span records that error
+// instead. RunLive stays consistent with Run, which the Plugin doc promises.
+func TestRunLiveInvocationTrace_BeforeRunPluginPanic(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		p := mustTraceValue(plugin.New(plugin.Config{
+			Name: "panicking",
+			BeforeRunCallback: func(agent.InvocationContext) (*genai.Content, error) {
+				panic("SECRET_SETUP_PANIC")
+			},
+		}))
+		root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"}))}
+		r := mustTraceValue(New(Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
+		}))
+
+		var runErr error
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.Fatalf("a panicking BeforeRunCallback unwound the caller of RunLive: %v", rec)
+				}
+			}()
+			_, _, runErr = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+		}()
+		if runErr == nil {
+			t.Fatal("RunLive returned no error for a panicking BeforeRunCallback")
+		}
+		for _, want := range []string{`plugin "panicking"`, "BeforeRunCallback"} {
+			if !strings.Contains(runErr.Error(), want) {
+				t.Errorf("the error does not mention %q:\n%v", want, runErr)
+			}
+		}
+		// The panic value belongs on the span, not in an error that REST
+		// /run_sse clients and the model read back as text.
+		if strings.Contains(runErr.Error(), "SECRET_SETUP_PANIC") {
+			t.Errorf("the error carries the panic value, want it redacted:\n%v", runErr)
+		}
+
+		sp := invocationSpan(t, exp)
+		if sp.Status.Code != codes.Error {
+			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if sp.Status.Description != runErr.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, runErr.Error())
+		}
+		var errorType string
+		for _, attr := range sp.Attributes {
+			if attr.Key == "error.type" {
+				errorType = attr.Value.AsString()
+			}
+		}
+		wantType := ""
+		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+			wantType = "*toolinternal.PanicError"
+		}
+		if errorType != wantType {
+			t.Errorf("span error.type = %q, want %q", errorType, wantType)
+		}
+	})
+}
+
+func TestNestedRunLiveToolCallsDoNotLeakToOuterAgent(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		reader := sdkmetric.NewManualReader()
+		telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+		liveRoot := &mockLiveAgent{
+			Agent: mustTraceValue(agent.New(agent.Config{Name: "live_root"})),
+			runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return &dummyLiveSession{}, func(func(*session.Event, error) bool) {
+					_, span := telemetry.StartExecuteToolSpan(ctx, telemetry.StartExecuteToolSpanParams{
+						ToolName:  "live_tool",
+						AgentName: "live_root",
+					})
+					span.End()
+				}, nil
+			},
+		}
+		inner := mustTraceValue(New(Config{
+			AppName:           "inner",
+			Agent:             liveRoot,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+
+		outer := mustTraceValue(agent.New(agent.Config{
+			Name: "outer",
+			Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					_, seq, err := inner.RunLive(ctx, "u", "s2", agent.LiveRunConfig{})
+					if err != nil {
+						yield(nil, err)
+						return
+					}
+					for _, err := range seq {
+						if err != nil {
+							yield(nil, err)
+							return
+						}
+					}
+				}
+			},
+		}))
+		r := mustTraceValue(New(Config{
+			AppName:           "outer",
+			Agent:             outer,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+		}))
+		for _, err := range r.Run(t.Context(), "u", "s1", genai.NewContentFromText("hi", genai.RoleUser), agent.RunConfig{}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(t.Context(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		var sawOuter bool
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				if m.Name != "gen_ai.invoke_agent.tool_calls" {
+					continue
+				}
+				for _, p := range m.Data.(metricdata.Histogram[int64]).DataPoints {
+					if v, _ := p.Attributes.Value("gen_ai.agent.name"); v.AsString() == "outer" {
+						sawOuter = true
+						if p.Count != 1 || p.Sum != 0 {
+							t.Errorf("outer agent tool_calls = (count=%d, sum=%d), want (count=1, sum=0)", p.Count, p.Sum)
+						}
+					}
+				}
+			}
+		}
+		if !sawOuter {
+			t.Error("missing gen_ai.invoke_agent.tool_calls datapoint for outer agent")
 		}
 	})
 }

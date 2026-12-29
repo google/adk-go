@@ -178,6 +178,41 @@ func TestComputeFlags_AcceptsNonASCIIEntryPoint(t *testing.T) {
 	}
 }
 
+// TestComputeFlags_SplitsEntryPointWithHostSeparators guards the split of the
+// absolute entry point path on Windows, where filepath.Abs returns backslashes:
+// split on '/' alone, the whole path became the executable name and failed the
+// allowlist, so no deploy could start.
+func TestComputeFlags_SplitsEntryPointWithHostSeparators(t *testing.T) {
+	entryPoints := map[string]string{"forward slashes": "cmd/quickstart/main.go"}
+	if filepath.Separator == '\\' {
+		entryPoints["backslashes"] = `cmd\quickstart\main.go`
+	}
+	wantDir, err := filepath.Abs(filepath.Join("cmd", "quickstart"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDir += string(filepath.Separator)
+	for name, entryPoint := range entryPoints {
+		t.Run(name, func(t *testing.T) {
+			resetFlags(t, entryPoint, "http://127.0.0.1:8081")
+
+			if err := flags.computeFlags(); err != nil {
+				t.Fatalf("computeFlags() = %v, want no error", err)
+			}
+			if flags.build.execFile != "main" {
+				t.Errorf("execFile = %q, want %q", flags.build.execFile, "main")
+			}
+			// compileEntryPoint runs go build on entryPointPath from srcBasePath.
+			if flags.source.entryPointPath != "main.go" {
+				t.Errorf("entryPointPath = %q, want %q", flags.source.entryPointPath, "main.go")
+			}
+			if flags.source.srcBasePath != wantDir {
+				t.Errorf("srcBasePath = %q, want %q", flags.source.srcBasePath, wantDir)
+			}
+		})
+	}
+}
+
 // TestComputeFlags_RejectsWhitespaceInExecFile guards the reason execFile keeps
 // the allowlist here even though this Dockerfile has no RUN instruction. COPY
 // splits its operands on whitespace, so an execFile containing a space emits

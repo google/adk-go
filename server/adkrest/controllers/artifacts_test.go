@@ -146,6 +146,16 @@ func TestLoadArtifactHandler(t *testing.T) {
 			artifactName: "",
 			wantStatus:   http.StatusBadRequest,
 		},
+		{
+			name:         "artifact_name_with_forward_slash",
+			artifactName: "dir/file.txt",
+			wantStatus:   http.StatusBadRequest,
+		},
+		{
+			name:         "artifact_name_with_backslash",
+			artifactName: `dir\file.txt`,
+			wantStatus:   http.StatusBadRequest,
+		},
 	}
 
 	for _, tt := range tc {
@@ -227,6 +237,18 @@ func TestLoadArtifactVersionHandler(t *testing.T) {
 			version:      "99999999999999999999",
 			wantStatus:   http.StatusBadRequest,
 		},
+		{
+			name:         "artifact_name_with_forward_slash",
+			artifactName: "dir/file.txt",
+			version:      "0",
+			wantStatus:   http.StatusBadRequest,
+		},
+		{
+			name:         "artifact_name_with_backslash",
+			artifactName: `dir\file.txt`,
+			version:      "0",
+			wantStatus:   http.StatusBadRequest,
+		},
 	}
 
 	for _, tt := range tc {
@@ -257,30 +279,45 @@ func TestLoadArtifactVersionHandler(t *testing.T) {
 
 func TestDeleteArtifactHandler(t *testing.T) {
 	tc := []struct {
-		name       string
-		service    artifact.Service
-		wantStatus int
+		name         string
+		artifactName string
+		service      artifact.Service
+		wantStatus   int
 	}{
 		{
-			name:       "existing_artifact",
-			service:    artifactServiceWithFile(t),
-			wantStatus: http.StatusOK,
+			name:         "existing_artifact",
+			artifactName: testArtifactName,
+			service:      artifactServiceWithFile(t),
+			wantStatus:   http.StatusOK,
 		},
 		{
 			// The in-memory service reports a missing artifact as success, so a stub
 			// is needed to reach the not-found branch.
-			name:       "missing_artifact",
-			service:    notFoundArtifactService{},
-			wantStatus: http.StatusNotFound,
+			name:         "missing_artifact",
+			artifactName: testArtifactName,
+			service:      notFoundArtifactService{},
+			wantStatus:   http.StatusNotFound,
+		},
+		{
+			name:         "artifact_name_with_forward_slash",
+			artifactName: "dir/file.txt",
+			service:      artifactServiceWithFile(t),
+			wantStatus:   http.StatusBadRequest,
+		},
+		{
+			name:         "artifact_name_with_backslash",
+			artifactName: `dir\file.txt`,
+			service:      artifactServiceWithFile(t),
+			wantStatus:   http.StatusBadRequest,
 		},
 	}
 
 	for _, tt := range tc {
 		t.Run(tt.name, func(t *testing.T) {
 			apiController := controllers.NewArtifactsAPIController(tt.service)
-			req := httptest.NewRequest(http.MethodDelete, "/artifacts/"+testArtifactName, nil)
+			req := httptest.NewRequest(http.MethodDelete, "/artifacts/"+tt.artifactName, nil)
 			req = req.WithContext(authn.WithCaller(t.Context(), &authn.Caller{UserID: testArtifactUser}))
-			req = mux.SetURLVars(req, artifactVars(testArtifactName, ""))
+			req = mux.SetURLVars(req, artifactVars(tt.artifactName, ""))
 			rr := httptest.NewRecorder()
 
 			apiController.DeleteArtifactHandler(rr, req)

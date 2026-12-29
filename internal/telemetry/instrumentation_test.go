@@ -88,7 +88,7 @@ func TestInstrumentInvocation_NestedOpensNoSpan(t *testing.T) {
 			t.Fatalf("InstrumentInvocation() error = %v", err)
 		}
 	}
-	if !outer.IsRecording() {
+	if !outer.timed.span.IsRecording() {
 		t.Error("nested invocation ended the enclosing workflow span")
 	}
 	outer.End()
@@ -115,8 +115,8 @@ func TestInvocationWorkflowSpanOwnership(t *testing.T) {
 				return func(func(*session.Event, error) bool) {
 					invocation = trace.SpanFromContext(ctx)
 					if !resumeChild {
-						var owned trace.Span
-						ctx, owned = StartNodeSpan(ctx, ictx, OperationAgent{Agent: root})
+						var owned *InvocationSpan
+						ctx, owned = startAgentSpan(ctx, ictx, root)
 						owned.End()
 						if !trace.SpanFromContext(ctx).IsRecording() {
 							t.Fatal("root workflow ended the runner's span")
@@ -125,7 +125,7 @@ func TestInvocationWorkflowSpanOwnership(t *testing.T) {
 							t.Fatal("root workflow opened a duplicate span")
 						}
 					}
-					childCtx, childSpan := StartNodeSpan(ctx, ictx, OperationAgent{Agent: child})
+					childCtx, childSpan := startAgentSpan(ctx, ictx, child)
 					if trace.SpanContextFromContext(childCtx).Equal(invocation.SpanContext()) {
 						t.Fatal("child workflow reused the root span")
 					}
@@ -492,7 +492,7 @@ func TestInstrumentGenerateContent_Metrics(t *testing.T) {
 			byModality := func(split map[string]float64) []metricPoint {
 				var out []metricPoint
 				for modality, n := range split {
-					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, genAITokenModality.String(modality)), Value: n})
+					out = append(out, metricPoint{Attrs: with(tc.counterAttrs, attribute.String("gen_ai.token.modality", modality)), Value: n})
 				}
 				return out
 			}
@@ -1122,5 +1122,255 @@ func TestInstrumentGenerateContent_FirstChunkFromSpanStart(t *testing.T) {
 
 	if p := collectMetrics(t, reader)["gen_ai.client.inference.time_to_first_chunk"]; len(p) != 1 || p[0].Value < time.Hour.Seconds() {
 		t.Errorf("time_to_first_chunk = %+v, want one point of at least the hour since the span started", p)
+	}
+}
+
+type customSpanErr struct{}
+
+func (customSpanErr) Error() string { return "custom span failure" }
+
+func TestInstrumentAgent_SpanLifecycle(t *testing.T) {
+	t.Run("error, cancel, early stop, and panic handling", func(t *testing.T) {
+		for _, tc := range []struct {
+			name            string
+			agentType       agentinternal.Type
+			run             func(context.Context, func(*session.Event, error) bool)
+			stopAfterFirst  bool
+			callerPanics    bool
+			panics          bool
+			wantYieldedErrs []error
+			wantStatus      codes.Code
+			wantDesc        string
+			wantErrType     string
+		}{
+			{
+				name:      "first error wins even if followed by event",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(nil, customSpanErr{}) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				wantYieldedErrs: []error{customSpanErr{}, nil},
+				wantStatus:      codes.Error,
+				wantDesc:        "custom span failure",
+				wantErrType:     "google.golang.org/adk/v2/internal/telemetry.customSpanErr",
+			},
+			{
+				name:      "cancel followed by real error records real error and relays both",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(nil, context.Canceled) {
+						yield(nil, customSpanErr{})
+					}
+				},
+				wantYieldedErrs: []error{context.Canceled, customSpanErr{}},
+				wantStatus:      codes.Error,
+				wantDesc:        "custom span failure",
+				wantErrType:     "google.golang.org/adk/v2/internal/telemetry.customSpanErr",
+			},
+			{
+				name:      "cancel alone leaves span unset and relays cancellation",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					yield(nil, fmt.Errorf("aborted: %w", context.Canceled))
+				},
+				wantYieldedErrs: []error{context.Canceled},
+				wantStatus:      codes.Unset,
+			},
+			{
+				name:      "early consumer break is not an error",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(&session.Event{}, nil) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				stopAfterFirst:  true,
+				wantYieldedErrs: []error{nil},
+				wantStatus:      codes.Unset,
+			},
+			{
+				name:      "agent panic records agent panic sentinel",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(context.Context, func(*session.Event, error) bool) {
+					panic("agent exploded")
+				},
+				panics:      true,
+				wantStatus:  codes.Error,
+				wantDesc:    errAgentPanicked.Error(),
+				wantErrType: "*errors.errorString",
+			},
+			{
+				name:      "workflow panic records workflow panic sentinel",
+				agentType: agentinternal.TypeWorkflowAgent,
+				run: func(context.Context, func(*session.Event, error) bool) {
+					panic("workflow exploded")
+				},
+				panics:      true,
+				wantStatus:  codes.Error,
+				wantDesc:    ErrWorkflowPanicked.Error(),
+				wantErrType: "*errors.errorString",
+			},
+			{
+				name:      "caller panic leaves span unset and propagates",
+				agentType: agentinternal.TypeLLMAgent,
+				run: func(_ context.Context, yield func(*session.Event, error) bool) {
+					if yield(&session.Event{}, nil) {
+						yield(&session.Event{}, nil)
+					}
+				},
+				callerPanics:    true,
+				panics:          true,
+				wantYieldedErrs: []error{nil},
+				wantStatus:      codes.Unset,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+				exporter := setupTestTracer(t)
+
+				a := &fakeAgent{State: agentinternal.State{AgentType: tc.agentType}, name: "worker"}
+				ictx := &fakeInvocationContext{t: t, sessionID: "s1", invocationID: "inv1"}
+				var recovered any
+				var gotYielded []error
+				func() {
+					defer func() { recovered = recover() }()
+					for _, err := range InstrumentAgent(t.Context(), ictx, a, tc.run) {
+						gotYielded = append(gotYielded, err)
+						if tc.callerPanics {
+							panic("caller exploded")
+						}
+						if tc.stopAfterFirst {
+							break
+						}
+					}
+				}()
+				if (recovered != nil) != tc.panics {
+					t.Fatalf("panicked = %v, want %v", recovered != nil, tc.panics)
+				}
+				if len(gotYielded) != len(tc.wantYieldedErrs) {
+					t.Fatalf("yielded %d items (%v), want %d", len(gotYielded), gotYielded, len(tc.wantYieldedErrs))
+				}
+				for i, wantErr := range tc.wantYieldedErrs {
+					if !errors.Is(gotYielded[i], wantErr) {
+						t.Errorf("yielded[%d] = %v, want errors.Is(_, %v)", i, gotYielded[i], wantErr)
+					}
+				}
+
+				spans := exporter.GetSpans()
+				if len(spans) != 1 {
+					t.Fatalf("got %d spans, want 1", len(spans))
+				}
+				if spans[0].Status.Code != tc.wantStatus {
+					t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, tc.wantStatus)
+				}
+				if spans[0].Status.Description != tc.wantDesc {
+					t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, tc.wantDesc)
+				}
+				if gotErrType := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; gotErrType != tc.wantErrType {
+					t.Errorf("error.type = %q, want %q", gotErrType, tc.wantErrType)
+				}
+			})
+		}
+	})
+}
+
+func TestInstrumentInvocation_EagerRunPanic(t *testing.T) {
+	setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+	exporter := setupTestTracer(t)
+
+	root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "root"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		for range InstrumentInvocation(t.Context(), root, "s1", func(context.Context) iter.Seq2[*session.Event, error] { //nolint:errcheck // test panics eagerly
+			panic("eager panic")
+		}) {
+		}
+	}()
+	if recovered != "eager panic" {
+		t.Fatalf("recovered = %v, want %q", recovered, "eager panic")
+	}
+
+	spans := exporter.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("got %d spans, want 1", len(spans))
+	}
+	if spans[0].Status.Code != codes.Error {
+		t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, codes.Error)
+	}
+	if spans[0].Status.Description != ErrWorkflowPanicked.Error() {
+		t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, ErrWorkflowPanicked.Error())
+	}
+	if got := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; got != "*errors.errorString" {
+		t.Errorf("error.type = %q, want *errors.errorString", got)
+	}
+}
+
+func TestWrapInvocationIter_PanicHandling(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		seq          iter.Seq2[*session.Event, error]
+		callerPanics bool
+		wantStatus   codes.Code
+		wantDesc     string
+		wantErrType  string
+	}{
+		{
+			name: "iterator panic records workflow panic sentinel",
+			seq: func(func(*session.Event, error) bool) {
+				panic("live iterator exploded")
+			},
+			wantStatus:  codes.Error,
+			wantDesc:    ErrWorkflowPanicked.Error(),
+			wantErrType: "*errors.errorString",
+		},
+		{
+			name: "caller panic inside yield leaves span unset",
+			seq: func(yield func(*session.Event, error) bool) {
+				yield(&session.Event{}, nil)
+			},
+			callerPanics: true,
+			wantStatus:   codes.Unset,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setEnvForTesting(t, map[string]string{adkTelemetrySchemaVersionOptIn: "otel_semconv_1_44"})
+			exporter := setupTestTracer(t)
+
+			root := &fakeAgent{State: agentinternal.State{AgentType: agentinternal.TypeLLMAgent}, name: "root"}
+			_, span := StartInvocationSpan(t.Context(), root, "s1")
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				for _, err := range WrapInvocationIter(span, tc.seq) {
+					if err != nil {
+						t.Errorf("unexpected yielded error: %v", err)
+					}
+					if tc.callerPanics {
+						panic("caller exploded")
+					}
+				}
+			}()
+			if recovered == nil {
+				t.Fatal("expected panic to propagate")
+			}
+
+			spans := exporter.GetSpans()
+			if len(spans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(spans))
+			}
+			if spans[0].Status.Code != tc.wantStatus {
+				t.Errorf("Status.Code = %v, want %v", spans[0].Status.Code, tc.wantStatus)
+			}
+			if spans[0].Status.Description != tc.wantDesc {
+				t.Errorf("Status.Description = %q, want %q", spans[0].Status.Description, tc.wantDesc)
+			}
+			if got := attributesToMap(spans[0].Attributes)[semconv.ErrorTypeKey]; got != tc.wantErrType {
+				t.Errorf("error.type = %q, want %q", got, tc.wantErrType)
+			}
+		})
 	}
 }

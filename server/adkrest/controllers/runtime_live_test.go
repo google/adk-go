@@ -15,9 +15,11 @@
 package controllers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"log"
@@ -25,18 +27,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/server/adkrest/internal/fakes"
 	"google.golang.org/adk/v2/server/adkrest/internal/models"
 	"google.golang.org/adk/v2/server/fileuri"
@@ -122,6 +129,7 @@ func startRunLiveServer(
 	t *testing.T,
 	cfg RuntimeAPIControllerConfig,
 	runLiveFn func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error),
+	wrap ...func(http.ResponseWriter) http.ResponseWriter,
 ) (wsURL string, exits <-chan struct{}) {
 	t.Helper()
 
@@ -149,6 +157,9 @@ func startRunLiveServer(
 	handler := NewErrorHandler(controller.RunLiveHandler)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		defer func() { handlerExits <- struct{}{} }()
+		for _, f := range wrap {
+			rw = f(rw)
+		}
 		handler(rw, req)
 	}))
 	t.Cleanup(server.Close)
@@ -340,6 +351,13 @@ func TestRunLiveHandler_FileURIPolicy(t *testing.T) {
 // goroutine, which net/http does not recover, so without the handler's own
 // recover the panic would end the test binary.
 func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
+	var logs synchronizedBuffer
+	originalOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(originalOutput) })
+	spans := tracetest.NewInMemoryExporter()
+	telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
 	policy := fileuri.Predicate(func(context.Context, fileuri.Request) bool {
 		panic("predicate bug")
 	})
@@ -380,6 +398,12 @@ func TestRunLiveHandler_FileURIPredicatePanics(t *testing.T) {
 		t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
 	}
 	waitForHandlerExit(t, exits)
+	if got := logs.String(); !strings.Contains(got, "panic: string\ngoroutine ") || strings.Contains(got, "predicate bug") {
+		t.Errorf("logs = %q, want the panic's type and stack without its value", got)
+	}
+	if got := spans.GetSpans(); !slices.ContainsFunc(got, func(s tracetest.SpanStub) bool { return s.Name == "node_panic" }) {
+		t.Errorf("spans = %v, want a node_panic span", got)
+	}
 	select {
 	case req := <-liveSession.requests:
 		t.Errorf("a message reached the live session after the predicate panicked: %#v", req)
@@ -447,6 +471,84 @@ func TestRunLiveHandler_FileURIPredicatePanicsAfterQuietAgent(t *testing.T) {
 		t.Fatal("no close after the predicate panicked")
 	}
 	waitForHandlerExit(t, exits)
+}
+
+type panickingSendLiveSession struct {
+	*recordingLiveSession
+}
+
+func (s *panickingSendLiveSession) Send(agent.LiveRequest) error {
+	panic("send bug")
+}
+
+// TestRunLiveHandler_SendPanics checks that a panic in Send ends only its own
+// connection, and that its value is never logged and goes on a span only with
+// content capture. Send runs on the reader goroutine, which net/http does not
+// recover, so without the handler's own recover the panic would end the test
+// binary.
+func TestRunLiveHandler_SendPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		messageType int
+		message     string
+		capture     string
+		wantOnSpan  bool
+	}{
+		{"text", websocket.TextMessage, `{"content":{"role":"user","parts":[{"text":"hi"}]}}`, "", false},
+		{"binary with content capture", websocket.BinaryMessage, "audio", "SPAN_ONLY", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs synchronizedBuffer
+			originalOutput := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(originalOutput) })
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+			spans := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
+			liveSession := &panickingSendLiveSession{recordingLiveSession: newRecordingLiveSession()}
+			conn, handlerDone := dialRunLiveHandler(t, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return liveSession, func(func(*session.Event, error) bool) { <-liveSession.closed }, nil
+			})
+			if err := conn.WriteMessage(tc.messageType, []byte(tc.message)); err != nil {
+				t.Fatalf("WriteMessage() failed: %v", err)
+			}
+			// The fixed reason, never the panic value.
+			if got := readCloseError(t, conn); got.Code != websocket.CloseInternalServerErr || got.Text != "internal error" {
+				t.Errorf("close = %d %q, want %d %q", got.Code, got.Text, websocket.CloseInternalServerErr, "internal error")
+			}
+			waitForHandlerExit(t, handlerDone)
+
+			got := logs.String()
+			for _, want := range []string{"panic: string", "(*panickingSendLiveSession).Send"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("logs = %q, want %q", got, want)
+				}
+			}
+			if strings.Contains(got, "send bug") {
+				t.Errorf("logs = %q, want no panic value", got)
+			}
+
+			var recorded string
+			for _, span := range spans.GetSpans() {
+				recorded += span.Status.Description
+				for _, event := range span.Events {
+					for _, attr := range event.Attributes {
+						recorded += attr.Value.AsString()
+					}
+				}
+			}
+			if !strings.Contains(recorded, "/run_live reader panicked") {
+				t.Errorf("recorded on spans = %q, want the panic on one", recorded)
+			}
+			value, stack := strings.Contains(recorded, "send bug"), strings.Contains(recorded, "send bug\nstack: goroutine ")
+			if value != tc.wantOnSpan || stack != tc.wantOnSpan {
+				t.Errorf("recorded on spans = %q, want the panic's value and stack on them = %t", recorded, tc.wantOnSpan)
+			}
+		})
+	}
 }
 
 func TestRunLiveHandler_ForwardsBinaryAudio(t *testing.T) {
@@ -1314,8 +1416,15 @@ func TestRunLiveHandler_DropsPeerThatStopsReading(t *testing.T) {
 	}
 	// With a cap of one, this handshake succeeds only if the stalled peer's
 	// slot was released.
-	dialLive(t, wsURL)
-	if elapsed := time.Since(start); elapsed >= maxExit {
+	secondConn := dialLive(t, wsURL)
+	elapsed := time.Since(start)
+
+	// Close the second client connection and wait for
+	// its server-side handler to finish before asserting or exiting.
+	_ = secondConn.Close()
+	waitForHandlerExit(t, exits)
+
+	if elapsed >= maxExit {
 		t.Fatalf("second session admitted after %v, want before %v", elapsed, maxExit)
 	}
 }
@@ -2083,5 +2192,97 @@ func TestAcquireLiveSlot_UncappedAlwaysGrants(t *testing.T) {
 		if _, ok := c.acquireLiveSlot(); !ok {
 			t.Fatalf("acquireLiveSlot() #%d refused with the cap disabled", i+1)
 		}
+	}
+}
+
+// liveWriteErrorResponseWriter injects a transport write error after the real
+// WebSocket upgrade. It leaves the handshake and reader on the real socket.
+type liveWriteErrorResponseWriter struct {
+	http.ResponseWriter
+	err    error
+	writes chan<- struct{}
+}
+
+func (w liveWriteErrorResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	return &liveWriteErrorConn{Conn: conn, err: w.err, writes: w.writes}, rw, nil
+}
+
+type liveWriteErrorConn struct {
+	net.Conn
+	err    error
+	writes chan<- struct{}
+}
+
+func (c *liveWriteErrorConn) Write(p []byte) (int, error) {
+	// This small event fits in a single final text frame. HTTP handshake
+	// bytes and WebSocket control frames continue to the real connection.
+	if len(p) > 0 && p[0] == 0x80|websocket.TextMessage {
+		select {
+		case c.writes <- struct{}{}:
+		default:
+		}
+		_ = c.Conn.Close()
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
+}
+
+func TestRunLiveHandler_ClassifiesTransportWriteErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantLog bool
+	}{
+		{name: "closed socket", err: net.ErrClosed},
+		{name: "wrapped closed socket", err: &net.OpError{Op: "write", Net: "tcp", Err: fmt.Errorf("transport: %w", net.ErrClosed)}},
+		{name: "close already sent", err: websocket.ErrCloseSent},
+		{name: "other transport failure", err: errors.New("test transport failure"), wantLog: true},
+		{name: "write timeout", err: &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}, wantLog: true},
+		{name: "connection reset", err: &net.OpError{Op: "write", Net: "tcp", Err: syscall.ECONNRESET}, wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs synchronizedBuffer
+			originalOutput := log.Writer()
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(originalOutput) })
+			liveSession := newRecordingLiveSession()
+			injected := make(chan struct{}, 1)
+			event := makeEvent("invocation-1", testLiveAppName, "tick")
+			continued := make(chan struct{}, 1)
+			wsURL, handlerDone := startRunLiveServer(t, RuntimeAPIControllerConfig{}, func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				return liveSession, func(yield func(*session.Event, error) bool) {
+					if yield(event, nil) {
+						continued <- struct{}{}
+					}
+				}, nil
+			}, func(w http.ResponseWriter) http.ResponseWriter {
+				return liveWriteErrorResponseWriter{ResponseWriter: w, err: tc.err, writes: injected}
+			})
+			_ = dialLive(t, wsURL)
+			waitForHandlerExit(t, handlerDone)
+			select {
+			case <-injected:
+			default:
+				t.Fatal("transport write was not exercised")
+			}
+			select {
+			case <-continued:
+				t.Fatal("handler continued consuming after transport failure")
+			default:
+			}
+			select {
+			case <-liveSession.closed:
+			default:
+				t.Fatal("live session was not closed")
+			}
+			gotLog := strings.Contains(logs.String(), "WebSocket write error for app "+testLiveAppName)
+			if gotLog != tc.wantLog {
+				t.Errorf("write-error log present = %t, want %t", gotLog, tc.wantLog)
+			}
+		})
 	}
 }

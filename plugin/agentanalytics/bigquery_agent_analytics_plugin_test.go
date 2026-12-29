@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -706,6 +707,656 @@ func TestEventsSchema_ColumnOrder(t *testing.T) {
 	if got := EventsSchema()[1].Type; got != bq.StringFieldType {
 		t.Errorf("event_id type = %v, want %v", got, bq.StringFieldType)
 	}
+}
+
+type eventsSchemaFieldSpec struct {
+	Path string
+	Type bq.FieldType
+	Mode string
+}
+
+func (s eventsSchemaFieldSpec) String() string {
+	return fmt.Sprintf("%s:%s:%s", s.Path, s.Type, s.Mode)
+}
+
+func eventsSchemaFieldMode(f *bq.FieldSchema) string {
+	switch {
+	case f == nil:
+		return "INVALID(NIL)"
+	case f.Required && f.Repeated:
+		return "INVALID(REQUIRED+REPEATED)"
+	case f.Repeated:
+		return "REPEATED"
+	case f.Required:
+		return "REQUIRED"
+	default:
+		return "NULLABLE"
+	}
+}
+
+func flattenEventsSchema(schema bq.Schema) []eventsSchemaFieldSpec {
+	var out []eventsSchemaFieldSpec
+	var walk func(fields bq.Schema, prefix string)
+	walk = func(fields bq.Schema, prefix string) {
+		for _, f := range fields {
+			if f == nil {
+				path := "<nil>"
+				if prefix != "" {
+					path = prefix + ".<nil>"
+				}
+				out = append(out, eventsSchemaFieldSpec{Path: path, Mode: "INVALID(NIL)"})
+				continue
+			}
+			path := f.Name
+			if prefix != "" {
+				path = prefix + "." + f.Name
+			}
+			out = append(out, eventsSchemaFieldSpec{
+				Path: path,
+				Type: f.Type,
+				Mode: eventsSchemaFieldMode(f),
+			})
+			if len(f.Schema) > 0 {
+				walk(f.Schema, path)
+			}
+		}
+	}
+	walk(schema, "")
+	return out
+}
+
+var allowedNonZeroFieldSchemaFields = map[string]bool{
+	"Name":        true,
+	"Description": true,
+	"Type":        true,
+	"Required":    true,
+	"Repeated":    true,
+	"Schema":      true,
+}
+
+// checkFieldSchemaConstraints verifies via reflection that every exported
+// bigquery.FieldSchema field beyond Name, Description, Type, Required,
+// Repeated, and Schema is zero/empty so future BigQuery constraint or metadata
+// properties fail closed automatically.
+func checkFieldSchemaConstraints(path string, f *bq.FieldSchema) []string {
+	if f == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(*f)
+	rt := rv.Type()
+	var violations []string
+	for i := range rt.NumField() {
+		sf := rt.Field(i)
+		if !sf.IsExported() || allowedNonZeroFieldSchemaFields[sf.Name] {
+			continue
+		}
+		fv := rv.Field(i)
+		if !fv.IsZero() {
+			violations = append(violations, fmt.Sprintf("field %q sets non-zero constraint/metadata field %s (%v); v1 contract expects unconstrained default schema", path, sf.Name, fv.Interface()))
+		}
+	}
+	return violations
+}
+
+// validateEventsSchemaV1Contract checks that schema preserves every v1
+// baseline column and nested RECORD field with its exact name, type, mode,
+// and relative order, sets no unexpected BigQuery field constraints, and
+// ensures any additive field beyond baseline is NULLABLE or REPEATED (never
+// REQUIRED) and appended after the v1 baseline fields of its parent.
+func validateEventsSchemaV1Contract(baseline []eventsSchemaFieldSpec, schema bq.Schema) []string {
+	var violations []string
+	var checkStructure func(fields bq.Schema, prefix string)
+	checkStructure = func(fields bq.Schema, prefix string) {
+		for i, f := range fields {
+			if f == nil {
+				violations = append(violations, fmt.Sprintf("nil field at %q[%d]", prefix, i))
+				continue
+			}
+			if f.Name == "" {
+				violations = append(violations, fmt.Sprintf("empty field name at %q[%d]", prefix, i))
+				continue
+			}
+			path := f.Name
+			if prefix != "" {
+				path = prefix + "." + f.Name
+			}
+			if f.Type == "" {
+				violations = append(violations, fmt.Sprintf("field %q has empty Type", path))
+			}
+			if f.Required && f.Repeated {
+				violations = append(violations, fmt.Sprintf("field %q sets both Required and Repeated", path))
+			}
+			if f.Type == bq.RecordFieldType && len(f.Schema) == 0 {
+				violations = append(violations, fmt.Sprintf("RECORD field %q has empty nested Schema", path))
+			}
+			if f.Type != bq.RecordFieldType && len(f.Schema) > 0 {
+				violations = append(violations, fmt.Sprintf("non-RECORD field %q (%s) has nested Schema", path, f.Type))
+			}
+			violations = append(violations, checkFieldSchemaConstraints(path, f)...)
+			if len(f.Schema) > 0 {
+				checkStructure(f.Schema, path)
+			}
+		}
+	}
+	checkStructure(schema, "")
+
+	got := flattenEventsSchema(schema)
+	gotByPath := make(map[string]eventsSchemaFieldSpec, len(got))
+	gotIdx := make(map[string]int, len(got))
+	seenLower := make(map[string]string, len(got))
+	for i, entry := range got {
+		lower := strings.ToLower(entry.Path)
+		if prev, dup := seenLower[lower]; dup {
+			violations = append(violations, fmt.Sprintf("duplicate field path %q (conflicts with %q)", entry.Path, prev))
+			continue
+		}
+		seenLower[lower] = entry.Path
+		gotByPath[entry.Path] = entry
+		gotIdx[entry.Path] = i
+	}
+
+	baselineByPath := make(map[string]eventsSchemaFieldSpec, len(baseline))
+	maxSeenIdx := -1
+	maxSeenPath := ""
+	for _, want := range baseline {
+		baselineByPath[want.Path] = want
+		actual, ok := gotByPath[want.Path]
+		if !ok {
+			violations = append(violations, fmt.Sprintf("missing v1 baseline field %s", want))
+			continue
+		}
+		if actual.Type != want.Type {
+			violations = append(violations, fmt.Sprintf("v1 baseline field %q changed type from %s to %s", want.Path, want.Type, actual.Type))
+		}
+		if actual.Mode != want.Mode {
+			violations = append(violations, fmt.Sprintf("v1 baseline field %q changed mode from %s to %s", want.Path, want.Mode, actual.Mode))
+		}
+		idx := gotIdx[want.Path]
+		if maxSeenIdx >= 0 && idx < maxSeenIdx {
+			violations = append(violations, fmt.Sprintf("v1 baseline field %q appeared at index %d before %q at index %d (relative order changed)", want.Path, idx, maxSeenPath, maxSeenIdx))
+		} else {
+			maxSeenIdx = idx
+			maxSeenPath = want.Path
+		}
+	}
+
+	parentOf := func(path string) string {
+		if i := strings.LastIndex(path, "."); i >= 0 {
+			return path[:i]
+		}
+		return ""
+	}
+	lastBaselineChild := make(map[string]int)
+	for _, want := range baseline {
+		idx, ok := gotIdx[want.Path]
+		if !ok {
+			continue
+		}
+		parent := parentOf(want.Path)
+		if cur, seen := lastBaselineChild[parent]; !seen || idx > cur {
+			lastBaselineChild[parent] = idx
+		}
+	}
+
+	for _, actual := range got {
+		if _, inBaseline := baselineByPath[actual.Path]; inBaseline {
+			continue
+		}
+		if actual.Mode != "NULLABLE" && actual.Mode != "REPEATED" {
+			violations = append(violations, fmt.Sprintf("additive field %q has mode %s, want NULLABLE or REPEATED", actual.Path, actual.Mode))
+		}
+		idx, ok := gotIdx[actual.Path]
+		if last, has := lastBaselineChild[parentOf(actual.Path)]; ok && has && idx < last {
+			violations = append(violations, fmt.Sprintf("additive field %q is not appended after the v1 baseline fields of its parent", actual.Path))
+		}
+	}
+	return violations
+}
+
+func assertEventsSchemaGolden(t *testing.T, gotSchema bq.Schema, wantBaseline, wantAdditive []eventsSchemaFieldSpec) {
+	t.Helper()
+	inBaseline := make(map[string]bool, len(wantBaseline))
+	for _, b := range wantBaseline {
+		inBaseline[b.Path] = true
+	}
+	var gotBaseline, gotAdditive []eventsSchemaFieldSpec
+	for _, e := range flattenEventsSchema(gotSchema) {
+		if inBaseline[e.Path] {
+			gotBaseline = append(gotBaseline, e)
+		} else {
+			gotAdditive = append(gotAdditive, e)
+		}
+	}
+	if diff := cmp.Diff(wantBaseline, gotBaseline); diff != "" {
+		t.Fatalf("EventsSchema() baseline field specs mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(wantAdditive, gotAdditive); diff != "" {
+		t.Fatalf("EventsSchema() additive field specs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func cloneFieldSchemaSlice(schema bq.Schema) bq.Schema {
+	out := make(bq.Schema, len(schema))
+	for i, f := range schema {
+		if f == nil {
+			continue
+		}
+		cp := *f
+		if len(f.Schema) > 0 {
+			cp.Schema = cloneFieldSchemaSlice(f.Schema)
+		}
+		out[i] = &cp
+	}
+	return out
+}
+
+func TestEventsSchema_V1CompatibilityContract(t *testing.T) {
+	runInParallel(t)
+
+	// Frozen v1.0.0 baseline of every top-level column and nested RECORD field
+	// (path, BigQuery type, and mode). Never edit v1Baseline in v1.x; append
+	// intentional additive NULLABLE or REPEATED fields (top-level or nested) to
+	// v1AdditiveFields in flattened DFS order so validateEventsSchemaV1Contract
+	// still enforces additive-only and per-parent append rules.
+	v1Baseline := []eventsSchemaFieldSpec{
+		{Path: "timestamp", Type: bq.TimestampFieldType, Mode: "REQUIRED"},
+		{Path: "event_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "event_type", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "agent", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "session_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "invocation_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "user_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "trace_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "span_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "parent_span_id", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content", Type: bq.JSONFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts", Type: bq.RecordFieldType, Mode: "REPEATED"},
+		{Path: "content_parts.mime_type", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.uri", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.object_ref", Type: bq.RecordFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.object_ref.uri", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.object_ref.version", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.object_ref.authorizer", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.object_ref.details", Type: bq.JSONFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.text", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.part_index", Type: bq.IntegerFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.part_attributes", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "content_parts.storage_mode", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "attributes", Type: bq.JSONFieldType, Mode: "NULLABLE"},
+		{Path: "latency_ms", Type: bq.JSONFieldType, Mode: "NULLABLE"},
+		{Path: "status", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "error_message", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		{Path: "is_truncated", Type: bq.BooleanFieldType, Mode: "NULLABLE"},
+	}
+
+	// Intentional additive v1.x fields (must be NULLABLE or REPEATED and
+	// appended after the v1 baseline fields of their parent).
+	var v1AdditiveFields []eventsSchemaFieldSpec
+
+	gotSchema := EventsSchema()
+	if violations := validateEventsSchemaV1Contract(v1Baseline, gotSchema); len(violations) > 0 {
+		t.Fatalf("EventsSchema() violated v1 compatibility contract:\n%s", strings.Join(violations, "\n"))
+	}
+
+	assertEventsSchemaGolden(t, gotSchema, v1Baseline, v1AdditiveFields)
+
+	t.Run("ContractValidatorRejectsBreakingMutations", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mutate  func(bq.Schema) bq.Schema
+			wantSub string
+		}{
+			{
+				name: "flip agent to REQUIRED",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "agent" {
+							f.Required = true
+						}
+					}
+					return s
+				},
+				wantSub: `v1 baseline field "agent" changed mode from NULLABLE to REQUIRED`,
+			},
+			{
+				name: "change status from STRING to JSON",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "status" {
+							f.Type = bq.JSONFieldType
+						}
+					}
+					return s
+				},
+				wantSub: `v1 baseline field "status" changed type from STRING to JSON`,
+			},
+			{
+				name: "empty field Type",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "status" {
+							f.Type = ""
+						}
+					}
+					return s
+				},
+				wantSub: `field "status" has empty Type`,
+			},
+			{
+				name: "change nested content_parts.object_ref.uri type",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for _, sub := range f.Schema {
+								if sub.Name == "object_ref" {
+									for _, leaf := range sub.Schema {
+										if leaf.Name == "uri" {
+											leaf.Type = bq.IntegerFieldType
+										}
+									}
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `v1 baseline field "content_parts.object_ref.uri" changed type from STRING to INTEGER`,
+			},
+			{
+				name: "rename baseline column",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "user_id" {
+							f.Name = "end_user_id"
+						}
+					}
+					return s
+				},
+				wantSub: `missing v1 baseline field user_id:STRING:NULLABLE`,
+			},
+			{
+				name: "remove baseline column",
+				mutate: func(s bq.Schema) bq.Schema {
+					return slices.DeleteFunc(s, func(f *bq.FieldSchema) bool {
+						return f.Name == "is_truncated"
+					})
+				},
+				wantSub: `missing v1 baseline field is_truncated:BOOLEAN:NULLABLE`,
+			},
+			{
+				name: "reorder baseline columns",
+				mutate: func(s bq.Schema) bq.Schema {
+					agentIdx, sessionIdx := -1, -1
+					for i, f := range s {
+						if f.Name == "agent" {
+							agentIdx = i
+						}
+						if f.Name == "session_id" {
+							sessionIdx = i
+						}
+					}
+					if agentIdx >= 0 && sessionIdx >= 0 {
+						s[agentIdx], s[sessionIdx] = s[sessionIdx], s[agentIdx]
+					}
+					return s
+				},
+				wantSub: `v1 baseline field "session_id" appeared at index`,
+			},
+			{
+				name: "insert NULLABLE top-level field before session_id",
+				mutate: func(s bq.Schema) bq.Schema {
+					for i, f := range s {
+						if f.Name == "session_id" {
+							return slices.Insert(s, i, &bq.FieldSchema{Name: "inserted_col", Type: bq.StringFieldType, Required: false})
+						}
+					}
+					return s
+				},
+				wantSub: `additive field "inserted_col" is not appended after the v1 baseline fields of its parent`,
+			},
+			{
+				name: "insert NULLABLE nested field before content_parts.storage_mode",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for i, sub := range f.Schema {
+								if sub.Name == "storage_mode" {
+									f.Schema = slices.Insert(f.Schema, i, &bq.FieldSchema{Name: "inserted_nested", Type: bq.StringFieldType, Required: false})
+									break
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `additive field "content_parts.inserted_nested" is not appended after the v1 baseline fields of its parent`,
+			},
+			{
+				name: "add new top-level REQUIRED column",
+				mutate: func(s bq.Schema) bq.Schema {
+					return append(s, &bq.FieldSchema{Name: "tenant_id", Type: bq.StringFieldType, Required: true})
+				},
+				wantSub: `additive field "tenant_id" has mode REQUIRED, want NULLABLE or REPEATED`,
+			},
+			{
+				name: "add new nested REQUIRED field under content_parts.object_ref",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for _, sub := range f.Schema {
+								if sub.Name == "object_ref" {
+									sub.Schema = append(sub.Schema, &bq.FieldSchema{Name: "etag", Type: bq.StringFieldType, Required: true})
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `additive field "content_parts.object_ref.etag" has mode REQUIRED, want NULLABLE or REPEATED`,
+			},
+			{
+				name: "field sets both Required and Repeated",
+				mutate: func(s bq.Schema) bq.Schema {
+					return append(s, &bq.FieldSchema{Name: "labels", Type: bq.StringFieldType, Required: true, Repeated: true})
+				},
+				wantSub: `field "labels" sets both Required and Repeated`,
+			},
+			{
+				name: "set MaxLength on error_message",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "error_message" {
+							f.MaxLength = 64
+						}
+					}
+					return s
+				},
+				wantSub: `field "error_message" sets non-zero constraint/metadata field MaxLength (64)`,
+			},
+			{
+				name: "set TimestampPrecision on timestamp",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "timestamp" {
+							f.TimestampPrecision = 12
+						}
+					}
+					return s
+				},
+				wantSub: `field "timestamp" sets non-zero constraint/metadata field TimestampPrecision (12)`,
+			},
+			{
+				name: "set Collation on agent",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "agent" {
+							f.Collation = "und:ci"
+						}
+					}
+					return s
+				},
+				wantSub: `field "agent" sets non-zero constraint/metadata field Collation (und:ci)`,
+			},
+			{
+				name: "set DefaultValueExpression on status",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "status" {
+							f.DefaultValueExpression = "'OK'"
+						}
+					}
+					return s
+				},
+				wantSub: `field "status" sets non-zero constraint/metadata field DefaultValueExpression ('OK')`,
+			},
+			{
+				name: "set PolicyTags on user_id",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "user_id" {
+							f.PolicyTags = &bq.PolicyTagList{Names: []string{"projects/p/locations/l/taxonomies/t/policyTags/pt"}}
+						}
+					}
+					return s
+				},
+				wantSub: `field "user_id" sets non-zero constraint/metadata field PolicyTags (`,
+			},
+			{
+				name: "set Precision on nested content_parts.part_index",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for _, sub := range f.Schema {
+								if sub.Name == "part_index" {
+									sub.Precision = 10
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `field "content_parts.part_index" sets non-zero constraint/metadata field Precision (10)`,
+			},
+			{
+				name: "set Scale on nested content_parts.part_index",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for _, sub := range f.Schema {
+								if sub.Name == "part_index" {
+									sub.Scale = 2
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `field "content_parts.part_index" sets non-zero constraint/metadata field Scale (2)`,
+			},
+			{
+				name: "set RoundingMode on nested content_parts.part_index",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "content_parts" {
+							for _, sub := range f.Schema {
+								if sub.Name == "part_index" {
+									sub.RoundingMode = bq.RoundHalfAwayFromZero
+								}
+							}
+						}
+					}
+					return s
+				},
+				wantSub: `field "content_parts.part_index" sets non-zero constraint/metadata field RoundingMode (ROUND_HALF_AWAY_FROM_ZERO)`,
+			},
+			{
+				name: "set RangeElementType on attributes",
+				mutate: func(s bq.Schema) bq.Schema {
+					for _, f := range s {
+						if f.Name == "attributes" {
+							f.RangeElementType = &bq.RangeElementType{Type: bq.DateFieldType}
+						}
+					}
+					return s
+				},
+				wantSub: `field "attributes" sets non-zero constraint/metadata field RangeElementType (`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := tc.mutate(cloneFieldSchemaSlice(EventsSchema()))
+				violations := validateEventsSchemaV1Contract(v1Baseline, mutated)
+				if len(violations) == 0 {
+					t.Fatalf("validateEventsSchemaV1Contract() returned no violations, want substring %q", tc.wantSub)
+				}
+				joined := strings.Join(violations, "\n")
+				if !strings.Contains(joined, tc.wantSub) {
+					t.Fatalf("violations = %q, want substring %q", joined, tc.wantSub)
+				}
+			})
+		}
+	})
+
+	t.Run("ContractValidatorAllowsAdditiveNullableAndRepeatedFields", func(t *testing.T) {
+		baselinePaths := make(map[string]bool, len(v1Baseline))
+		for _, b := range v1Baseline {
+			baselinePaths[b.Path] = true
+		}
+		var keepBaseline func(fields bq.Schema, prefix string) bq.Schema
+		keepBaseline = func(fields bq.Schema, prefix string) bq.Schema {
+			var out bq.Schema
+			for _, f := range fields {
+				p := f.Name
+				if prefix != "" {
+					p = prefix + "." + f.Name
+				}
+				if !baselinePaths[p] {
+					continue
+				}
+				if len(f.Schema) > 0 {
+					f.Schema = keepBaseline(f.Schema, p)
+				}
+				out = append(out, f)
+			}
+			return out
+		}
+		extended := keepBaseline(cloneFieldSchemaSlice(EventsSchema()), "")
+		for _, f := range extended {
+			if f.Name == "content_parts" {
+				for _, sub := range f.Schema {
+					if sub.Name == "object_ref" {
+						sub.Schema = append(sub.Schema, &bq.FieldSchema{Name: "etag", Type: bq.StringFieldType, Required: false})
+					}
+				}
+				f.Schema = append(f.Schema, &bq.FieldSchema{Name: "extra", Type: bq.StringFieldType, Required: false})
+			}
+		}
+		extended = append(extended,
+			&bq.FieldSchema{Name: "extra_label", Type: bq.StringFieldType, Required: false},
+			&bq.FieldSchema{Name: "extra_tags", Type: bq.StringFieldType, Repeated: true},
+			&bq.FieldSchema{
+				Name:     "extra_records",
+				Type:     bq.RecordFieldType,
+				Repeated: true,
+				Schema: bq.Schema{
+					{Name: "key", Type: bq.StringFieldType, Required: false},
+				},
+			},
+		)
+		if violations := validateEventsSchemaV1Contract(v1Baseline, extended); len(violations) != 0 {
+			t.Fatalf("validateEventsSchemaV1Contract(additive NULLABLE/REPEATED) = %v, want none", violations)
+		}
+		wantAdditive := []eventsSchemaFieldSpec{
+			{Path: "content_parts.object_ref.etag", Type: bq.StringFieldType, Mode: "NULLABLE"},
+			{Path: "content_parts.extra", Type: bq.StringFieldType, Mode: "NULLABLE"},
+			{Path: "extra_label", Type: bq.StringFieldType, Mode: "NULLABLE"},
+			{Path: "extra_tags", Type: bq.StringFieldType, Mode: "REPEATED"},
+			{Path: "extra_records", Type: bq.RecordFieldType, Mode: "REPEATED"},
+			{Path: "extra_records.key", Type: bq.StringFieldType, Mode: "NULLABLE"},
+		}
+		assertEventsSchemaGolden(t, extended, v1Baseline, wantAdditive)
+	})
 }
 
 func TestConfig_TableNameDefault(t *testing.T) {
