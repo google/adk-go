@@ -370,12 +370,13 @@ func TestScheduler_DeferredActivationDroppedWhenRunFails(t *testing.T) {
 	})
 }
 
-// TestScheduler_InterruptedNodeTakesDeferredActivation pauses c's
+// TestScheduler_InterruptedNodeHoldsDeferredActivation pauses c's
 // first activation on an interrupt while a second activation of c
-// waits. Workflow resume has no replay to recover a held trigger, so
-// the second activation runs once the first has completed, and its
-// interrupt is asked as well.
-func TestScheduler_InterruptedNodeTakesDeferredActivation(t *testing.T) {
+// arrives. Matching adk-python, adk-js and adk-java, the second
+// trigger is held while c is WAITING on its interrupt, recorded in
+// history, and dispatched once the first activation completes on
+// resume.
+func TestScheduler_InterruptedNodeHoldsDeferredActivation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		releaseB := make(chan struct{})
 		c := NewDynamicNode("c", func(ctx agent.Context, in any, emit func(*session.Event) error) (any, error) {
@@ -391,7 +392,8 @@ func TestScheduler_InterruptedNodeTakesDeferredActivation(t *testing.T) {
 			{From: b, To: c, Route: StringRoute("go")},
 		})
 
-		var interrupts []string
+		var history sliceEvents
+		var turn1Interrupts []string
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -400,17 +402,56 @@ func TestScheduler_InterruptedNodeTakesDeferredActivation(t *testing.T) {
 					t.Errorf("workflow error: %v", err)
 				}
 				if ev != nil {
-					interrupts = append(interrupts, ev.LongRunningToolIDs...)
+					history = append(history, ev)
+					turn1Interrupts = append(turn1Interrupts, ev.LongRunningToolIDs...)
 				}
 			}
 		}()
 		synctest.Wait() // c is paused on its interrupt; b is parked
-		close(releaseB) // b triggers c again
+		close(releaseB) // b triggers c again while c is paused
 		<-done
 
-		slices.Sort(interrupts)
-		if diff := cmp.Diff([]string{"approve-A", "approve-B"}, slices.Compact(interrupts)); diff != "" {
-			t.Errorf("interrupts asked mismatch (-want +got):\n%s", diff)
+		if diff := cmp.Diff([]string{"approve-A"}, turn1Interrupts); diff != "" {
+			t.Fatalf("turn 1 interrupts mismatch (-want +got):\n%s", diff)
+		}
+
+		// Turn 2: answer approve-A; c("A") completes and the held b->c trigger
+		// runs c("B"), asking approve-B.
+		state, err := w.ReconstructRunState(fakeSession{events: history}, "")
+		if err != nil {
+			t.Fatalf("ReconstructRunState turn 2: %v", err)
+		}
+		var turn2Interrupts []string
+		for ev, err := range w.Resume(agent.NewContext(newSeededMockCtx(t)), state, map[string]any{"approve-A": "yes-A"}) {
+			if err != nil {
+				t.Fatalf("Resume turn 2: %v", err)
+			}
+			if ev != nil {
+				history = append(history, ev)
+				turn2Interrupts = append(turn2Interrupts, ev.LongRunningToolIDs...)
+			}
+		}
+		if diff := cmp.Diff([]string{"approve-B"}, turn2Interrupts); diff != "" {
+			t.Fatalf("turn 2 interrupts mismatch (-want +got):\n%s", diff)
+		}
+
+		// Turn 3: answer approve-B; c("B") completes with no leftover triggers.
+		state, err = w.ReconstructRunState(fakeSession{events: history}, "")
+		if err != nil {
+			t.Fatalf("ReconstructRunState turn 3: %v", err)
+		}
+		var turn3Outputs []any
+		for ev, err := range w.Resume(agent.NewContext(newSeededMockCtx(t)), state, map[string]any{"approve-B": "yes-B"}) {
+			if err != nil {
+				t.Fatalf("Resume turn 3: %v", err)
+			}
+			if ev != nil && ev.Output != nil {
+				history = append(history, ev)
+				turn3Outputs = append(turn3Outputs, ev.Output)
+			}
+		}
+		if diff := cmp.Diff([]any{"yes-B"}, turn3Outputs); diff != "" {
+			t.Fatalf("turn 3 outputs mismatch (-want +got):\n%s", diff)
 		}
 	})
 }

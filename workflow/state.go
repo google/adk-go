@@ -141,6 +141,19 @@ type NodeState struct {
 	// duplicates (idempotency).
 	answeredThisTurn bool
 
+	// resolvedAt is the session-event index of the latest user response
+	// that resolved an interrupt on this node. Not persisted; rebuilt
+	// each turn by ReconstructRunState so Resume can distinguish a
+	// successor that already ran for a duplicate answer from one that
+	// ran on an earlier turn before a held trigger paused the node again.
+	resolvedAt int
+
+	// deferredTriggers holds activations that arrived while this node
+	// was paused on an interrupt and have not yet been dispatched.
+	// Rebuilt each turn by ReconstructRunState from session history and
+	// re-queued on the scheduler by Resume. Not persisted directly.
+	deferredTriggers []deferredTrigger
+
 	// Attempt is the number of times this node has been failed.
 	Attempt int `json:"attempt,omitempty"`
 
@@ -158,6 +171,15 @@ type NodeState struct {
 	ResumedInputs map[string]any `json:"resumedInputs,omitempty"`
 }
 
+// deferredTrigger is a held activation for a node paused on an
+// interrupt, rebuilt by ReconstructRunState from session history and
+// re-queued on the scheduler by Resume once the paused activation finishes.
+type deferredTrigger struct {
+	input       any
+	triggeredBy string
+	branch      string
+}
+
 // RunState is the per-invocation lifecycle state for a workflow
 // run. It is not carried across turns as a stored value: a resume
 // turn rebuilds it by scanning session event history (see
@@ -173,6 +195,14 @@ type RunState struct {
 	// and used by Resume to avoid re-triggering a handoff successor
 	// that already ran on a prior turn (idempotency). Not persisted.
 	completed map[string]bool
+
+	// completedAt records the last session-event index at which each
+	// node in completed emitted a completion/output event. Not persisted.
+	completedAt map[string]int
+
+	// eventCount is the number of events scanned by ReconstructRunState.
+	// Not persisted.
+	eventCount int
 }
 
 // NewRunState returns an empty state with the Nodes map
