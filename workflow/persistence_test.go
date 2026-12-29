@@ -775,6 +775,50 @@ func TestReconstructRunState_CancellationAfterInterrupt(t *testing.T) {
 	}
 }
 
+// A resume continues the visit that paused, also when the node was visited
+// again after that. The next visit gets a run ID that no earlier one had.
+func TestReconstructRunState_RunID(t *testing.T) {
+	wf, err := New("wf", []Edge{{From: Start, To: newDummyNode("ask")}, {From: Start, To: newDummyNode("other")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := func(path string) *session.Event {
+		return &session.Event{NodeInfo: &session.NodeInfo{Path: path}}
+	}
+	paused := func(path string) *session.Event {
+		ev := event(path)
+		ev.LongRunningToolIDs = []string{path}
+		ev.CustomMetadata = map[string]any{workflowNodeTriggerPrefix + "wf": Start.Name()}
+		return ev
+	}
+	finished := func(path string) *session.Event {
+		ev := event(path)
+		ev.Output = path
+		return ev
+	}
+	for _, tc := range []struct {
+		name         string
+		events       sliceEvents
+		node         string
+		run, lastRun int
+	}{
+		{"paused", sliceEvents{paused("wf@1/ask@2")}, "ask", 2, 2},
+		{"visited_again_after_the_pause", sliceEvents{paused("wf@1/ask@2"), event("wf@1/ask@3/child@7")}, "ask", 2, 3},
+		{"finished", sliceEvents{finished("wf@1/other@2"), paused("wf@1/ask@1")}, "other", 2, 2},
+		{"ten_visits", sliceEvents{finished("wf@1/other@9"), finished("wf@1/other@10"), paused("wf@1/ask@1")}, "other", 10, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := wf.ReconstructRunState(fakeSession{events: tc.events}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ns := nodeState(t, state, tc.node); ns.run != tc.run || ns.lastRun != tc.lastRun {
+				t.Errorf("run = %d, lastRun = %d, want %d and %d", ns.run, ns.lastRun, tc.run, tc.lastRun)
+			}
+		})
+	}
+}
+
 // A re-entry node on a loop can pause once per visit. An answer belongs to
 // the activation that got it. Once history records that the activation
 // completed, the answer must not count for the next pause of the node.

@@ -21,6 +21,7 @@ import (
 	"maps"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +141,10 @@ type pendingActivation struct {
 	triggeredBy  string
 	branch       string
 	resumeInputs map[string]any // nil for non-resume schedules
+
+	// newVisit is set when an edge led to the node. A retry or a resume
+	// continues a visit, so it keeps the run ID.
+	newVisit bool
 }
 
 // nodeRun accumulates mid-flight state for a running node goroutine.
@@ -331,7 +336,7 @@ func buildNodesByName(g *graph) map[string]Node {
 //
 // scheduleNode runs only on the consumer goroutine.
 func (s *scheduler) scheduleNode(n Node, input any, triggeredBy, branch string) {
-	s.scheduleResumedNode(n, input, triggeredBy, branch, nil)
+	s.schedule(pendingActivation{node: n, input: input, triggeredBy: triggeredBy, branch: branch, newVisit: true})
 }
 
 // atConcurrencyLimit reports whether the number of in-flight
@@ -375,14 +380,18 @@ func (s *scheduler) tryDispatchPending() {
 //
 // scheduleResumedNode runs only on the consumer goroutine.
 func (s *scheduler) scheduleResumedNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any) {
-	act := pendingActivation{
+	s.schedule(pendingActivation{
 		node:         n,
 		input:        input,
 		triggeredBy:  triggeredBy,
 		branch:       branch,
 		resumeInputs: resumeInputs,
-	}
-	if name := n.Name(); s.isBusy(name) || len(s.deferred[name]) > 0 {
+	})
+}
+
+// schedule dispatches act, or defers it while its node is busy.
+func (s *scheduler) schedule(act pendingActivation) {
+	if name := act.node.Name(); s.isBusy(name) || len(s.deferred[name]) > 0 {
 		s.deferred[name] = append(s.deferred[name], act)
 		return
 	}
@@ -394,6 +403,13 @@ func (s *scheduler) scheduleResumedNode(n Node, input any, triggeredBy, branch s
 // either have, or are continuing the node's current activation (a
 // retry).
 func (s *scheduler) dispatch(act pendingActivation) {
+	if act.newVisit {
+		// Its own run ID keeps this visit from finding the stored child
+		// outputs of an earlier one. Matches adk-python's next_run_id.
+		ns := s.state.EnsureNode(act.node.Name())
+		ns.lastRun++
+		ns.run = ns.lastRun
+	}
 	if s.atConcurrencyLimit() {
 		ns := s.state.EnsureNode(act.node.Name())
 		ns.Status = NodePending
@@ -460,14 +476,14 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	cfg := n.Config()
 	var cancel context.CancelFunc
 
-	nodePath := name + "@1"
+	runID := strconv.Itoa(max(s.state.EnsureNode(name).run, 1))
+	nodePath := name + "@" + runID
 	if p := s.parentCtx.Path(); p != "" {
-		nodePath = p + "/" + name + "@1"
+		nodePath = p + "/" + name + "@" + runID
 	} else if s.graph.isRootWrapper {
 		nodePath = ""
 	}
 
-	runID := "1"
 	ofa := s.terminalAncestors(name)
 	var dss agent.DynamicSubScheduler
 	if s.nodesCtx == nil {

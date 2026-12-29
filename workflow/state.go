@@ -141,6 +141,11 @@ type NodeState struct {
 	// duplicates (idempotency).
 	answeredThisTurn bool
 
+	// run is the run ID of the node's current visit, the n in the path
+	// segment "<name>@<n>", and lastRun is the highest one used so far.
+	// Not persisted; rebuilt each turn from the event paths.
+	run, lastRun int
+
 	// Attempt is the number of times this node has been failed.
 	Attempt int `json:"attempt,omitempty"`
 
