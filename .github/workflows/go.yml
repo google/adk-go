@@ -68,6 +68,13 @@ jobs:
     - name: Test
       working-directory: ${{ matrix.module }}
       run: go test -race -mod=readonly -v -count=1 -shuffle=on ./...
+
+    - name: Allocation Budget Tests
+      if: matrix.module == './plugin/agentanalytics'
+      working-directory: ${{ matrix.module }}
+      run: |
+        go test -mod=readonly -count=1 -run '^(TestParentForRunLocked_NestedLookalikeNearestOwner|TestParentForRunLocked_DistinctOpenSpansAllocateNothing)$' .
+        go test -mod=readonly -count=1 -run '^TestParentForRunLocked_EmptyCallerPathWorkflowDescendant$/^insideWorkflowNode_edges_and_zero_allocs$' .
   
   lint:
     needs: discover
