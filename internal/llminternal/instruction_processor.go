@@ -21,6 +21,7 @@ import (
 	"io/fs"
 	"iter"
 	"path"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -196,7 +197,46 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 		return "", nil
 	}
 
-	return fmt.Sprintf("%v", value), nil
+	return stateText(value), nil
+}
+
+// stateText renders a state value for an instruction. An object, a list or a
+// float is written as JSON, where fmt would print Go syntax such as
+// map[city:Paris] or 2.1e+06. adk-python calls str(value), which gives a Python
+// literal (_replace_match, flows/llm_flows/prompt/_instructions_utils.py). JSON
+// is close to it, and it is the form in which this package already hands
+// structured data to a model (buildTaskInputUserContent).
+//
+// A value with a String or Error method keeps that text, and so does a value
+// that JSON cannot hold or a struct that it shows as empty.
+func stateText(value any) string {
+	switch value.(type) {
+	case fmt.Stringer, error:
+		return fmt.Sprintf("%v", value)
+	}
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Slice:
+		if v.IsNil() {
+			return "[]"
+		}
+	case reflect.Map:
+		if v.IsNil() {
+			return "{}"
+		}
+	case reflect.Array, reflect.Struct, reflect.Pointer, reflect.Float32, reflect.Float64:
+	default:
+		return fmt.Sprintf("%v", value)
+	}
+	b, err := marshalJSONNoHTMLEscape(value)
+	for v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	// JSON shows nothing of a struct without exported fields.
+	if err != nil || (v.Kind() == reflect.Struct && string(b) == "{}") {
+		return fmt.Sprintf("%v", value)
+	}
+	return string(b)
 }
 
 // artifactText renders a loaded artifact for an instruction. A text artifact

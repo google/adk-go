@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io/fs"
 	"iter"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -296,6 +297,87 @@ func TestInjectSessionState(t *testing.T) {
 			want:     "Value: ",
 		},
 		// Corresponds to: test_inject_session_state_with_optional_missing_artifact_returns_empty
+		{
+			name:     "object state value is JSON",
+			template: "Order: {order}",
+			state:    map[string]any{"order": map[string]any{"id": 1234567.0, "note": "R&D", "tags": []any{"a", "b"}}},
+			want:     `Order: {"id":1234567,"note":"R&D","tags":["a","b"]}`,
+		},
+		{
+			name:     "list state value is JSON",
+			template: "Tags: {tags}",
+			state:    map[string]any{"tags": []string{"a", "b"}},
+			want:     `Tags: ["a","b"]`,
+		},
+		{
+			name:     "struct state value is JSON",
+			template: "City: {city}",
+			state: map[string]any{"city": struct {
+				Name string `json:"name"`
+			}{"Paris"}},
+			want: `City: {"name":"Paris"}`,
+		},
+		{
+			// A session store that keeps state as JSON returns every number as a float64.
+			name:     "whole number loaded as float64",
+			template: "Order {order_id}, share {share}",
+			state:    map[string]any{"order_id": 1234567.0, "share": 0.5},
+			want:     "Order 1234567, share 0.5",
+		},
+		{
+			name:     "scalar state values",
+			template: "{count} {ready} {wait}",
+			state:    map[string]any{"count": 3, "ready": true, "wait": 90 * time.Second},
+			want:     "3 true 1m30s",
+		},
+		{
+			name:     "state value with a String method",
+			template: "Due {due}",
+			state:    map[string]any{"due": time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)},
+			want:     "Due 2026-01-02 03:04:05 +0000 UTC",
+		},
+		{
+			name:     "state value that is an error",
+			template: "Last error: {last}",
+			state:    map[string]any{"last": errors.New("boom")},
+			want:     "Last error: boom",
+		},
+		{
+			name:     "nil list and object",
+			template: "{tags} {order}",
+			state:    map[string]any{"tags": []string(nil), "order": map[string]any(nil)},
+			want:     "[] {}",
+		},
+		{
+			name:     "struct without exported fields",
+			template: "User {user}",
+			state:    map[string]any{"user": struct{ name string }{"bob"}},
+			want:     "User {bob}",
+		},
+		{
+			name:     "pointer to a struct without exported fields",
+			template: "User {user}",
+			state:    map[string]any{"user": &struct{ name string }{"bob"}},
+			want:     "User &{bob}",
+		},
+		{
+			name:     "pointer, array and float32",
+			template: "{city} {pair} {big}",
+			state: map[string]any{
+				"city": &struct {
+					Name string `json:"name"`
+				}{"Paris"},
+				"pair": [2]string{"a", "b"},
+				"big":  float32(2097152),
+			},
+			want: `{"name":"Paris"} ["a","b"] 2097152`,
+		},
+		{
+			name:     "state value that JSON cannot hold",
+			template: "Ratio {ratio}",
+			state:    map[string]any{"ratio": math.NaN()},
+			want:     "Ratio NaN",
+		},
 		{
 			name:     "optional missing artifact",
 			template: "Optional artifact: {artifact.missing_file?}",

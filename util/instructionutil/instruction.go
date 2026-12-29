@@ -31,6 +31,7 @@ import (
 //     followed by Unicode ID_Continue characters, optionally after an
 //     app:, user: or temp: prefix; otherwise the placeholder is left
 //     as literal text.
+//   - An object, a list or a float from the state is written as JSON.
 //   - {artifact.key_name} can be used to insert the text content of the
 //     artifact named key_name.
 //   - A placeholder directly preceded by $ or \ is treated as a literal,
