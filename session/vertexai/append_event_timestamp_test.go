@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 )
 
@@ -97,5 +98,38 @@ func TestAppendEvent_explicitTimestampPreserved(t *testing.T) {
 	}
 	if got := fake.events[0].GetTimestamp().AsTime(); !got.Equal(want) {
 		t.Errorf("persisted event timestamp = %v, want %v", got, want)
+	}
+}
+
+// TestAppendEvent_partialEventTimestampNotStamped pins that a partial event
+// is skipped before stamping, like the in-memory and database services:
+// the client and local session ignore partials, so the caller's event must
+// not be mutated.
+func TestAppendEvent_partialEventTimestampNotStamped(t *testing.T) {
+	fake := &fakeVertexAiSessionService{}
+	client := newFakeVertexAiClient(t, fake)
+	svc := &vertexAiService{client: client}
+
+	sess := &localSession{
+		appName:   "123",
+		userID:    "user1",
+		sessionID: "owned",
+		state:     map[string]any{},
+	}
+	event := &session.Event{
+		ID:           "partial1",
+		Author:       "user",
+		InvocationID: "inv1",
+		LLMResponse:  model.LLMResponse{Partial: true},
+	}
+
+	if err := svc.AppendEvent(t.Context(), sess, event); err != nil {
+		t.Fatalf("AppendEvent() error = %v", err)
+	}
+	if !event.Timestamp.IsZero() {
+		t.Errorf("partial event Timestamp = %v, want still zero (partials are skipped before stamping)", event.Timestamp)
+	}
+	if got := len(fake.events); got != 0 {
+		t.Errorf("AppendEvent RPCs stored %d events, want 0 for a partial event", got)
 	}
 }

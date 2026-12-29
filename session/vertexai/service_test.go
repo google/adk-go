@@ -56,8 +56,11 @@ const (
 // event with to the zero time, the value the suite's replays were recorded
 // with. They predate the stamping, so every event the suite appends without a
 // timestamp reached Agent Engine as year 1, and rpcreplay matches a request
-// only if its bytes are identical. Remove this once the replays are
-// re-recorded with UPDATE_REPLAYS=true.
+// only if its bytes are identical. The suite needs a pinned clock permanently:
+// platform.Now changes every run, so re-recording with UPDATE_REPLAYS=true and
+// then removing this wrapper would break replay matching on the next run. If
+// the replays are ever re-recorded, pin the clock to that recording's fixed
+// time instead of the zero time.
 type recordedClockService struct {
 	session.Service
 }
