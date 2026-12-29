@@ -101,6 +101,55 @@ func TestRunNode_OutputTypeMismatch(t *testing.T) {
 	}
 }
 
+// Only an output that was read from the session is converted. A child that
+// returns another Go type than the caller asks for is still a mistake.
+func TestRunNode_LiveOutputNotConverted(t *testing.T) {
+	type order struct {
+		ID int64 `json:"id"`
+	}
+	for name, run := range map[string]func(agent.Context) error{
+		"int_as_float":     func(ctx agent.Context) error { return runNodeErr[float64](ctx, 42) },
+		"float_as_int":     func(ctx agent.Context) error { return runNodeErr[int](ctx, 3.0) },
+		"string_as_bytes":  func(ctx agent.Context) error { return runNodeErr[[]byte](ctx, "test") },
+		"map_as_struct":    func(ctx agent.Context) error { return runNodeErr[order](ctx, map[string]any{"error": "none"}) },
+		"slice_as_structs": func(ctx agent.Context) error { return runNodeErr[[]order](ctx, []any{}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := runInOrchestratorWithErr[any](t, func(ctx agent.Context) (any, error) { return nil, run(ctx) })
+			if err == nil || !strings.Contains(err.Error(), "does not satisfy expected") {
+				t.Errorf("err = %v, want type-mismatch message", err)
+			}
+		})
+	}
+}
+
+func runNodeErr[OUT any](ctx agent.Context, output any) error {
+	_, err := RunNode[OUT](ctx, newStubNode("c", output), nil)
+	return err
+}
+
+func TestDecodeReplayedOutput_RefusesNumbersThatMayHaveLostDigits(t *testing.T) {
+	type order struct {
+		ID int64 `json:"id"`
+	}
+	const limit = 1 << 53
+	if got, err := decodeReplayedOutput[order](map[string]any{"id": float64(limit - 1)}); err != nil || got.ID != limit-1 {
+		t.Errorf("got %v, %v, want the largest exact id", got, err)
+	}
+	for name, decode := range map[string]func() (any, error){
+		"int":          func() (any, error) { return decodeReplayedOutput[int64](float64(limit)) },
+		"negative_int": func() (any, error) { return decodeReplayedOutput[int64](float64(-limit)) },
+		"struct":       func() (any, error) { return decodeReplayedOutput[order](map[string]any{"id": float64(limit)}) },
+		"slice":        func() (any, error) { return decodeReplayedOutput[[]int64]([]any{float64(limit)}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got, err := decode(); err == nil {
+				t.Errorf("got %v, want an error", got)
+			}
+		})
+	}
+}
+
 func TestRunNode_PropagatesErrNodeInterrupted(t *testing.T) {
 	asker := newRequestInputNode("asker", "approve?")
 	_, err := runInOrchestratorWithErr[string](t, func(ctx agent.Context) (string, error) {
