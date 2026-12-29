@@ -150,3 +150,99 @@ func TestPromptTokenEstimator_SuffixDoesNotLogPairedResponseAsOrphan(t *testing.
 		t.Errorf("paired response in suffix produced a stale-response notice: %q", output)
 	}
 }
+
+// One user message can carry the results of calls from several model turns.
+// Each call must be followed by its own results only, sent once.
+func TestBuildContents_ResponseEventAnswersSeveralCallEvents(t *testing.T) {
+	event := func(author, role string, parts ...*genai.Part) *session.Event {
+		return &session.Event{Author: author, LLMResponse: model.LLMResponse{Content: &genai.Content{Role: role, Parts: parts}}}
+	}
+	call := func(id string) *genai.Part {
+		return &genai.Part{FunctionCall: &genai.FunctionCall{ID: id, Name: "tool"}}
+	}
+	result := func(id, status string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{ID: id, Name: "tool", Response: map[string]any{"status": status}}}
+	}
+	text := genai.NewPartFromText
+	content := func(role string, parts ...*genai.Part) *genai.Content {
+		return &genai.Content{Role: role, Parts: parts}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		events []*session.Event
+		want   []*genai.Content
+	}{
+		{
+			name: "last event",
+			events: []*session.Event{
+				event("agent", "model", call("c1")),
+				event("agent", "model", call("c2")),
+				event("user", "user", result("c1", "done"), result("c2", "done")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1")),
+				content("user", result("c1", "done")),
+				content("model", call("c2")),
+				content("user", result("c2", "done")),
+			},
+		},
+		{
+			name: "text goes with the last call",
+			events: []*session.Event{
+				event("agent", "model", call("c1")),
+				event("agent", "model", call("c2")),
+				event("user", "user", text("here you go"), result("c1", "done"), result("c2", "done")),
+				event("agent", "model", text("thanks")),
+				event("user", "user", text("next")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1")),
+				content("user", result("c1", "done")),
+				content("model", call("c2")),
+				content("user", text("here you go"), result("c2", "done")),
+				content("model", text("thanks")),
+				content("user", text("next")),
+			},
+		},
+		{
+			name: "merged with an earlier response event",
+			events: []*session.Event{
+				event("agent", "model", call("c1"), call("c2")),
+				event("user", "user", result("c1", "pending"), result("c2", "done")),
+				event("agent", "model", call("c3")),
+				event("user", "user", result("c1", "done"), result("c3", "done")),
+				event("agent", "model", text("thanks")),
+				event("user", "user", text("next")),
+			},
+			want: []*genai.Content{
+				content("model", call("c1"), call("c2")),
+				content("user", result("c1", "done"), result("c2", "done")),
+				content("model", call("c3")),
+				content("user", result("c3", "done")),
+				content("model", text("thanks")),
+				content("user", text("next")),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := make([]int, len(tc.events))
+			for i, ev := range tc.events {
+				before[i] = len(ev.Content.Parts)
+			}
+
+			got, err := buildContentsDefault("agent", "", "", tc.events, false, nil)
+			if err != nil {
+				t.Fatalf("buildContentsDefault() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("contents mismatch (-want +got):\n%s", diff)
+			}
+			for i, ev := range tc.events {
+				if len(ev.Content.Parts) != before[i] {
+					t.Errorf("event %d has %d parts after the call, want %d", i, len(ev.Content.Parts), before[i])
+				}
+			}
+		})
+	}
+}

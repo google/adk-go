@@ -72,6 +72,7 @@
       "component": "plugin/agentanalytics",
       "include-component-in-tag": true,
       "tag-separator": "/",
+      "make-latest": false,
       "changelog-sections": [
         {
           "type": "feat",

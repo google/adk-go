@@ -22,6 +22,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"google.golang.org/adk/v2/server/agentengine/internal/helper"
 	"google.golang.org/adk/v2/server/agentengine/internal/models"
 	"google.golang.org/adk/v2/session"
 )
@@ -82,7 +83,7 @@ func (c *createSessionHandler) Handle(ctx context.Context, rw http.ResponseWrite
 
 	err := json.Unmarshal(payload, &req)
 	if err != nil {
-		return fmt.Errorf("json.Unmarshal() failed: %w", err)
+		return fmt.Errorf("%w: json.Unmarshal() failed: %w", helper.ErrInvalidRequest, err)
 	}
 	if err := requireUserID(req.Input.UserID); err != nil {
 		return err

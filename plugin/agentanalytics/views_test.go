@@ -3703,8 +3703,8 @@ func TestEvalViewDefinitions_ColumnsAndSQLStructure(t *testing.T) {
 		}
 	}
 
-	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 24885, "1bee1c7607c5b085630f5b0a2006ff35a9583f9851620bcb9875d4502bc7e209")
-	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23449, "b8db94bbf3611fa3cd044f49da0f7832dc4c793f6248e85b5592eaf721d21d95")
+	assertQuerySHA256(t, "v_eval_session", sessionDef.Query, 25339, "2d2df4d833ce0fa53b77dc563267c36c9868958abf8119fb736ce12dabc9a2f8")
+	assertQuerySHA256(t, "v_eval_turn", turnDef.Query, 23903, "15e87ab0db18c20e1f0a0a647c7d6622342576fc2feebd6fe14c84c729ad680b")
 
 	if !strings.Contains(sessionDef.Query, "session_rollup AS (") {
 		t.Error("v_eval_session missing session_rollup CTE")
@@ -3838,43 +3838,43 @@ func TestEvalViewDefinitions_PayloadColumnDenylistProjection(t *testing.T) {
 	}{
 		{
 			name:              "default",
-			wantSessionLen:    24885,
-			wantSessionSHA256: "1bee1c7607c5b085630f5b0a2006ff35a9583f9851620bcb9875d4502bc7e209",
-			wantTurnLen:       23449,
-			wantTurnSHA256:    "b8db94bbf3611fa3cd044f49da0f7832dc4c793f6248e85b5592eaf721d21d95",
+			wantSessionLen:    25339,
+			wantSessionSHA256: "2d2df4d833ce0fa53b77dc563267c36c9868958abf8119fb736ce12dabc9a2f8",
+			wantTurnLen:       23903,
+			wantTurnSHA256:    "15e87ab0db18c20e1f0a0a647c7d6622342576fc2feebd6fe14c84c729ad680b",
 		},
 		{
 			name:              "deny content_parts",
 			denylist:          []string{columnContentParts},
-			wantSessionLen:    24998,
-			wantSessionSHA256: "7145f6ec4f95ec3b3868bec8b583422f28f63e7052855422abe23a71910917e8",
-			wantTurnLen:       23562,
-			wantTurnSHA256:    "5e1073e9e015a68040eeed2e1c13350c9c7f922a315e7a832929743aa1c6cf81",
+			wantSessionLen:    25452,
+			wantSessionSHA256: "8a450c685be07e24e964f3cdbdc79e04636f4448cd9291211df918c1033b318e",
+			wantTurnLen:       24016,
+			wantTurnSHA256:    "203af8c41cb74f7b6c088964c04ccd0b1bcac6042a44295c8ff262867407c873",
 		},
 		{
 			name:              "deny attributes",
 			denylist:          []string{columnAttributes},
-			wantSessionLen:    24907,
-			wantSessionSHA256: "6243cb71585d1da6f49f95ab239284a4dcf4d27f90241d233347f3db52eddcba",
-			wantTurnLen:       23471,
-			wantTurnSHA256:    "bb4cf5bbaf26545b7b932a89c46fb293d668b5cc564d21d345204807c83837c3",
+			wantSessionLen:    25361,
+			wantSessionSHA256: "e4bc6dfc3f5e859c7721fed3eae0f102faf2b2f1fc87201daf2ce71ab09364d5",
+			wantTurnLen:       23925,
+			wantTurnSHA256:    "92aceca89cdb6e4dd50c5ac54f9bdbac12f22751a7f61b67271edb8d4de24af3",
 		},
 		{
 			name:              "deny latency_ms",
 			denylist:          []string{columnLatencyMS},
-			wantSessionLen:    24907,
-			wantSessionSHA256: "338e764dc6524e0a96c27f84c378178247f800d8cd5cb723e347f1553cb98e2e",
-			wantTurnLen:       23471,
-			wantTurnSHA256:    "228b1dfcc5c8ed4ccfec0dce1a308ff513c6ff01861ead9877fe02af0a350f47",
+			wantSessionLen:    25361,
+			wantSessionSHA256: "42ee109202ea16a6429726dbd966416f1ab655f53231d829e54d31e8a2f54cd4",
+			wantTurnLen:       23925,
+			wantTurnSHA256:    "441d298d7f4a578dc85975c93e4913db3416197a0abb542ecea120f8e9def23f",
 		},
 		{
 			name:              "deny all three with custom ViewPrefix",
 			viewPrefix:        "custom_p",
 			denylist:          []string{columnContentParts, columnAttributes, columnLatencyMS},
-			wantSessionLen:    25049,
-			wantSessionSHA256: "082baa8c9fe61ba4d612a0b9886dfa413e5ee92adf14f909755b9461b7a1446d",
-			wantTurnLen:       23613,
-			wantTurnSHA256:    "0aa73931d54c38d8ed2c51ffea87d094514083f8edb72cac88c6303dfe9471e7",
+			wantSessionLen:    25503,
+			wantSessionSHA256: "d9523b9a86c7385bcba890ff89e6531e0d6c5a0627cd0a7d2a9f17173358a57f",
+			wantTurnLen:       24067,
+			wantTurnSHA256:    "c9aab8cc51ea0ae4ae6fe3f7eab1e4952f538f8867e2a9f811524af8553812f4",
 		},
 	}
 
@@ -3958,19 +3958,19 @@ func TestViewAndEvalViewDefinitions_TableNameUnicodeAndControlChars(t *testing.T
 			name:              "ASCII space",
 			tableName:         "table 01",
 			wantEvalSHA:       true,
-			wantSessionLen:    24892,
-			wantSessionSHA256: "5f60654775c9b9660557126cdf61956d9222c1f80bd6b11276aa676d57793593",
-			wantTurnLen:       23456,
-			wantTurnSHA256:    "e5ffc23f281ac72e37370ebb76b997fd12cf58358fcdbb6e5360fab13ebeabe0",
+			wantSessionLen:    25346,
+			wantSessionSHA256: "513e956cb047c0b1dfffe96bf04fb0710b9d535f4f0410f067dff1ec9ce69016",
+			wantTurnLen:       23910,
+			wantTurnSHA256:    "6ce978d543598cb56d49d5fc56babbdbdff15daf2cef8c92b0bcf53069e976d2",
 		},
 		{
 			name:              "Unicode Zs NO-BREAK SPACE",
 			tableName:         "table\u00a001",
 			wantEvalSHA:       true,
-			wantSessionLen:    24893,
-			wantSessionSHA256: "b66f121148f1ac8216b10cd98d2a336415432507d82e30813a6c4055bab5d679",
-			wantTurnLen:       23457,
-			wantTurnSHA256:    "e92dab5601cf1ef41e544fb136364b19d9d45a5e2949856a8279c52c5216737e",
+			wantSessionLen:    25347,
+			wantSessionSHA256: "9a14989e047bfff92bcef58548f3f774a43762f729bdaa891cf9c94d3a962d84",
+			wantTurnLen:       23911,
+			wantTurnSHA256:    "06577bfae36d9dfc51d54ae5d5fbc067d1289a088f01567ac41be01fca6c9dba",
 		},
 		{
 			name:      "Unicode Zs EM SPACE",
@@ -4167,6 +4167,13 @@ func TestCreateEvalViews_ConfigValidation(t *testing.T) {
 			EventToolStarting,
 			EventUserMessageReceived,
 		}
+		// TOOL_ERROR is logged directly, so the legacy EVENT alias does not cover it.
+		cfg.EventAllowlist = umbrellaAllowlist
+		if _, err := validateConfig(cfg); err == nil || !strings.Contains(err.Error(), "missing: [TOOL_ERROR]") {
+			t.Errorf("umbrella EventAllowlist error = %v, want missing TOOL_ERROR", err)
+		}
+		umbrellaAllowlist = append(umbrellaAllowlist, EventToolError)
+
 		// Without FinalResponseToolNames, "EVENT" covers AGENT_RESPONSE (only emitted via logSessionEvent).
 		pUmbrella, umbrellaReqs, umbrellaCtx := setupTestPluginWithConfig(t, func(c *Config) {
 			c.DisableCreateViews = true
@@ -6487,6 +6494,35 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 		if diff := cmp.Diff(wantTurnIdx, gotTurnIdx); diff != "" {
 			t.Errorf("v_eval_turn turn_index mismatch (-want +got):\n%s", diff)
 		}
+
+		// Neither half of a pause is ready on its own. A complete session
+		// needs the trace from both the request and its continuation.
+		for _, tc := range []struct {
+			event     string
+			wantReady bool
+		}{
+			{EventToolStarting, false},  // Request.
+			{EventAgentResponse, false}, // Continuation.
+			{EventLLMRequest, true},     // History only.
+		} {
+			t.Run(tc.event, func(t *testing.T) {
+				var rows []map[string]any
+				for _, r := range slices.Concat(aliceTurn0, aliceTurn1) {
+					row := cloneEventRow(r)
+					row["is_truncated"] = row["event_type"] == tc.event
+					rows = append(rows, row)
+				}
+				got := executeEvalViewSQL(t, sessionSQL, rows)
+				if len(got) != 1 {
+					t.Fatalf("got %d paused sessions, want 1", len(got))
+				}
+				wantTruncated := !tc.wantReady
+				if got[0].EvalReady != tc.wantReady || got[0].HasTruncatedContent != wantTruncated {
+					t.Errorf("paused session (has_truncated_content, eval_ready) = (%t, %t), want (%t, %t)",
+						got[0].HasTruncatedContent, got[0].EvalReady, wantTruncated, tc.wantReady)
+				}
+			})
+		}
 	})
 
 	t.Run("null_app_name_and_null_user_id_join_preserves_agent_configs", func(t *testing.T) {
@@ -6600,6 +6636,11 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 				truncCopy["is_truncated"] = true
 				withRetries = append(withRetries, truncCopy, cloneEventRow(r), cloneEventRow(r))
 			case EventAgentResponse:
+				// A later truncated retry must not replace a complete trace event.
+				truncCopy := cloneEventRow(r)
+				truncCopy["is_truncated"] = true
+				truncCopy["timestamp"] = r["timestamp"].(time.Time).Add(time.Second)
+				withRetries = append(withRetries, truncCopy)
 				failedUploadCopy := cloneEventRow(r)
 				failedUploadCopy[columnContentParts] = []map[string]any{{
 					"part_index":   int64(0),
@@ -6686,6 +6727,222 @@ func TestEvalViews_SemanticExecution(t *testing.T) {
 			t.Errorf("empty-event_id turn = (tool_call_count=%d, has_tool_loop=%v), want (3, false)",
 				emptyTurn.ToolCallCount, emptyTurn.HasToolLoop)
 		}
+	})
+
+	t.Run("tool_errors_in_trajectory", func(t *testing.T) {
+		row := func(second int64, id, kind, content string) map[string]any {
+			return map[string]any{
+				"session_id": "s", "invocation_id": "i", "user_id": "u", "agent": "helper",
+				"timestamp": time.Unix(second, 0), "event_id": id, "event_type": kind, "content": content,
+			}
+		}
+		content := func(role, kind string, value any) any {
+			return map[string]any{"role": role, "parts": []any{map[string]any{kind: value}}}
+		}
+		for _, tc := range []struct {
+			name    string
+			message any
+			want    string
+			retry   bool
+		}{
+			{"retry", "timeout", "timeout", true},
+			{"empty", "", "Tool execution failed", false},
+			{"null", nil, "Tool execution failed", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// For ties the IDs sort in reverse, so only event_seq can order the call, error and reply.
+				first, reply := int64(2), int64(2)
+				if tc.retry {
+					first, reply = 1, 5
+				}
+				const args = `{"tool":"lookup","args":{"item":"book"}}`
+				failed := row(2, "z-error", EventToolError, args)
+				failed["agent"] = "worker"
+				failed["error_message"] = tc.message
+				rows := []map[string]any{
+					row(0, "question", EventUserMessageReceived, `{"text_summary":"Price?"}`),
+					row(first, "zz-first", EventToolStarting, args),
+					failed,
+					row(reply, "a-answer", EventAgentResponse, `{"response":"Done."}`),
+					row(6, "end", EventInvocationCompleted, `{}`),
+				}
+				call := content("model", "function_call", map[string]any{
+					"name": "lookup", "args": map[string]any{"item": "book"},
+				})
+				want := []any{
+					content("user", "text", "Price?"), call,
+					content("user", "function_response", map[string]any{
+						"name": "lookup", "response": map[string]any{"error": tc.want},
+					}),
+				}
+				wantCalls := int64(1)
+				if tc.retry {
+					rows = append(rows,
+						row(3, "second", EventToolStarting, args),
+						row(4, "result", EventToolCompleted, `{"tool":"lookup","result":{"price":"$5"}}`),
+					)
+					want = append(want, call, content("user", "function_response", map[string]any{
+						"name": "lookup", "response": map[string]any{"price": "$5"},
+					}))
+					wantCalls++
+				}
+				want = append(want, content("model", "text", "Done."))
+
+				// Ignored errors still count, but their truncation must not disqualify the trace.
+				ignored := []string{
+					`{}`, `{"tool":""}`, `{"tool":"transfer_to_agent"}`, `{"tool":"adk_request_input"}`,
+					`{"tool":"adk_request_confirmation"}`, `{"tool":"adk_request_credential"}`,
+				}
+				for i, payload := range ignored {
+					r := row(2, fmt.Sprintf("ignored-%d", i), EventToolError, payload)
+					r["is_truncated"] = true
+					rows = append(rows, r)
+				}
+				for _, def := range defaultDefs {
+					got := executeEvalViewSQL(t, def.Query, rows)
+					if len(got) != 1 {
+						t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
+					}
+					if got[0].ToolCallCount != wantCalls || got[0].ToolErrorCount != int64(1+len(ignored)) {
+						t.Errorf("%s: got %d calls and %d errors, want %d and %d",
+							def.Name, got[0].ToolCallCount, got[0].ToolErrorCount, wantCalls, 1+len(ignored))
+					}
+					turns, _ := got[0].Trace["turns"].([]any)
+					if len(turns) != 1 {
+						t.Fatalf("%s: got %d turns, want 1", def.Name, len(turns))
+					}
+					turn, _ := turns[0].(map[string]any)
+					events, _ := turn["events"].([]any)
+					if len(events) != len(want) {
+						t.Errorf("%s tool error trajectory mismatch: got %d events, want %d", def.Name, len(events), len(want))
+						continue
+					}
+					for i, e := range events {
+						event, _ := e.(map[string]any)
+						if !cmp.Equal(want[i], event["content"]) {
+							t.Errorf("%s tool error trajectory mismatch at event %d", def.Name, i)
+						}
+					}
+					failure, _ := events[2].(map[string]any)
+					if failure["author"] != failed["agent"] {
+						t.Errorf("%s: failed response lost its author", def.Name)
+					}
+					if got[0].HasTruncatedContent || !got[0].EvalReady {
+						t.Errorf("%s: truncated helper error disqualified a complete trace", def.Name)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("truncation_only_counts_events_in_the_trace", func(t *testing.T) {
+		lookup := &declaredTool{
+			fakeTool: fakeTool{name: "lookup"},
+			decl:     &genai.FunctionDeclaration{Name: "lookup"},
+		}
+		spec := syntheticTurnSpec{
+			appName:        "shop",
+			userID:         "alice",
+			sessionID:      "s1",
+			invocationID:   "i1",
+			agentName:      "helper",
+			userMsg:        &genai.Content{Role: "user", Parts: []*genai.Part{{Text: "Price?"}}},
+			toolDecl:       lookup,
+			toolCallArgs:   map[string]any{"item": "book"},
+			toolCallResult: map[string]any{"price": 5},
+			responseParts:  []*genai.Part{{Text: "Five dollars."}},
+		}
+		baseRows := emitCallbackTurnRows(t, spec)
+		for _, tc := range []struct {
+			event         string
+			wantTruncated bool
+		}{
+			{EventUserMessageReceived, true},
+			{EventToolStarting, true},
+			{EventToolCompleted, true},
+			{EventToolError, true},
+			{EventAgentTransfer, true},
+			{EventAgentResponse, true},
+			{EventLLMRequest, false},
+			{EventLLMResponse, false},
+			{EventAgentStarting, false},
+			{"framework_tool", false},
+			{"null_flags", false},
+		} {
+			t.Run(tc.event, func(t *testing.T) {
+				var rows []map[string]any
+				found := false
+				for _, row := range baseRows {
+					r := cloneEventRow(row)
+					r["is_truncated"] = nil
+					if r["event_type"] == EventToolCompleted && tc.event == EventToolError {
+						r["event_type"] = EventToolError
+						r[columnContent] = `{"tool":"lookup"}`
+					}
+					if r["event_type"] == EventToolStarting && tc.event == EventAgentTransfer {
+						r["event_type"] = EventAgentTransfer
+						r[columnContent] = `{"from_agent":"helper","to_agent":"sales"}`
+					}
+					framework := tc.event == "framework_tool" && r["event_type"] == EventToolStarting
+					if framework {
+						r[columnContent] = `{"tool":"adk_request_confirmation","args":{}}`
+					}
+					if framework || r["event_type"] == tc.event {
+						r["is_truncated"] = true
+						found = true
+					}
+					rows = append(rows, r)
+				}
+				if !found && tc.event != "null_flags" {
+					t.Fatalf("missing %s event", tc.event)
+				}
+				for _, def := range defaultDefs {
+					got := executeEvalViewSQL(t, def.Query, rows)
+					if len(got) != 1 {
+						t.Fatalf("%s returned %d rows, want 1", def.Name, len(got))
+					}
+					wantReady := !tc.wantTruncated
+					if got[0].HasTruncatedContent != tc.wantTruncated || got[0].EvalReady != wantReady {
+						t.Errorf("%s (has_truncated_content, eval_ready) = (%t, %t), want (%t, %t)",
+							def.Name, got[0].HasTruncatedContent, got[0].EvalReady, tc.wantTruncated, wantReady)
+					}
+				}
+			})
+		}
+
+		t.Run("later_request_history", func(t *testing.T) {
+			// A large first message is truncated in the trace and again in
+			// subsequent request history. Only the first turn loses readiness.
+			var rows []map[string]any
+			for _, id := range []string{"i1", "i2", "i3"} {
+				spec.invocationID = id
+				for _, r := range emitCallbackTurnRows(t, spec) {
+					r["is_truncated"] = r["event_type"] == EventLLMRequest ||
+						(id == "i1" && r["event_type"] == EventUserMessageReceived)
+					rows = append(rows, r)
+				}
+			}
+			turns := executeEvalViewSQL(t, turnSQL, rows)
+			if len(turns) != 3 {
+				t.Fatalf("got %d turns, want 3", len(turns))
+			}
+			for _, turn := range turns {
+				wantTruncated := turn.InvocationID == "i1"
+				wantReady := !wantTruncated
+				if turn.EvalReady != wantReady || turn.HasTruncatedContent != wantTruncated {
+					t.Errorf("%s (has_truncated_content, eval_ready) = (%t, %t), want (%t, %t)",
+						turn.InvocationID, turn.HasTruncatedContent, turn.EvalReady, wantTruncated, wantReady)
+				}
+			}
+			got := executeEvalViewSQL(t, sessionSQL, rows)
+			if len(got) != 1 {
+				t.Fatalf("got %d sessions, want 1", len(got))
+			}
+			if got[0].EvalReady || !got[0].HasTruncatedContent {
+				t.Errorf("session (has_truncated_content, eval_ready) = (%t, %t), want (true, false)",
+					got[0].HasTruncatedContent, got[0].EvalReady)
+			}
+		})
 	})
 
 	t.Run("agent_response_reconstructs_from_content_parts_and_preserves_fallbacks", func(t *testing.T) {

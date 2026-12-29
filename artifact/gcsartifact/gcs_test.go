@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -63,6 +64,15 @@ func TestGCSArtifactService(t *testing.T) {
 		return newGCSArtifactServiceForTesting("new")
 	}
 	tests.TestArtifactService(t, "GCS", factory)
+}
+
+// TestGCSArtifactServiceLegacyRead runs the shared suite against the layout
+// existing NewService callers get on upgrade.
+func TestGCSArtifactServiceLegacyRead(t *testing.T) {
+	factory := func(t *testing.T) (artifact.Service, error) {
+		return newLayoutServiceForTesting(layoutLegacyRead), nil
+	}
+	tests.TestArtifactService(t, "GCS NewService", factory)
 }
 
 func TestDeleteMissingVersion(t *testing.T) {
@@ -320,10 +330,15 @@ func TestSaveExhaustsRetriesOnPersistentConflict(t *testing.T) {
 	fb.closeErr = &googleapi.Error{Code: http.StatusPreconditionFailed}
 	wantMetadata := map[string]string{"key": "value"}
 	req := saveReq()
+	req.FileName = "distinctive-name.txt"
 	req.CustomMetadata = map[string]any{"key": "value"}
 
-	if _, err := svc.Save(t.Context(), req); !errors.Is(err, ErrVersionConflict) {
+	_, err := svc.Save(t.Context(), req)
+	if !errors.Is(err, ErrVersionConflict) {
 		t.Fatalf("Save() err = %v, want ErrVersionConflict", err)
+	}
+	if strings.Contains(err.Error(), req.FileName) {
+		t.Errorf("Save() err = %q, contains the filename", err)
 	}
 	if got := fb.closeCalls; got != maxSaveAttempts {
 		t.Errorf("write attempts = %d, want %d", got, maxSaveAttempts)
@@ -335,6 +350,28 @@ func TestSaveExhaustsRetriesOnPersistentConflict(t *testing.T) {
 		if diff := cmp.Diff(wantMetadata, got); diff != "" {
 			t.Errorf("SetMetadata call %d mismatch (-want +got):\n%s", i, diff)
 		}
+	}
+}
+
+// TestSaveCanceledDuringBackoff checks that Save returns the context error
+// when the context ends while it waits to retry, without naming the file.
+func TestSaveCanceledDuringBackoff(t *testing.T) {
+	svc := newGCSServiceForTesting("errtest")
+	fb := svc.bucket.(*fakeBucket)
+	fb.closeErr = &googleapi.Error{Code: http.StatusPreconditionFailed}
+	svc.sleep = func(context.Context, time.Duration) error { return context.Canceled }
+	req := saveReq()
+	req.FileName = "distinctive-name.txt"
+
+	_, err := svc.Save(t.Context(), req)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Save() err = %v, want %v", err, context.Canceled)
+	}
+	if strings.Contains(err.Error(), req.FileName) {
+		t.Errorf("Save() err = %q, contains the filename", err)
+	}
+	if got := fb.closeCalls; got != 1 {
+		t.Errorf("write attempts = %d, want 1", got)
 	}
 }
 
@@ -380,6 +417,49 @@ func TestSaveZeroByteArtifact(t *testing.T) {
 	}
 	if got := loaded.Part.InlineData.Data; len(got) != 0 {
 		t.Errorf("Load() data = %q, want empty", got)
+	}
+}
+
+func TestDisplayNameRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		displayName string
+		custom      map[string]any
+		wantCustom  map[string]any
+	}{
+		{"no custom metadata", "Q3 report.pdf", nil, map[string]any{}},
+		{"with custom metadata", "Q3 report.pdf", map[string]any{"k": "v"}, map[string]any{"k": "v"}},
+		{"reserved key is ignored", "", map[string]any{"adkDisplayName": "x"}, map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newGCSServiceForTesting("display-name")
+			req := saveReq()
+			req.Part.InlineData.DisplayName = tc.displayName
+			req.CustomMetadata = tc.custom
+			if _, err := svc.Save(t.Context(), req); err != nil {
+				t.Fatalf("Save() error = %v", err)
+			}
+
+			loaded, err := svc.Load(t.Context(), &artifact.LoadRequest{
+				AppName: "app", UserID: "user", SessionID: "session", FileName: "file",
+			})
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if diff := cmp.Diff(req.Part, loaded.Part); diff != "" {
+				t.Errorf("Load() part mismatch (-want +got):\n%s", diff)
+			}
+
+			version, err := svc.GetArtifactVersion(t.Context(), &artifact.GetArtifactVersionRequest{
+				AppName: "app", UserID: "user", SessionID: "session", FileName: "file",
+			})
+			if err != nil {
+				t.Fatalf("GetArtifactVersion() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantCustom, version.ArtifactVersion.CustomMetadata); diff != "" {
+				t.Errorf("custom metadata mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
@@ -654,6 +734,47 @@ func TestSleepContext(t *testing.T) {
 	}
 }
 
+func TestFakeBucketListAttrSelection(t *testing.T) {
+	svc := newGCSServiceForTesting("bucket")
+	if _, err := svc.Save(t.Context(), &artifact.SaveRequest{
+		AppName: "app", UserID: "user", SessionID: "session", FileName: "file",
+		Part:           genai.NewPartFromBytes([]byte("data"), "text/plain"),
+		CustomMetadata: map[string]any{"k": "v"},
+	}); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+
+	listOne := func(t *testing.T, q *storage.Query) *storage.ObjectAttrs {
+		t.Helper()
+		it := svc.bucket.objects(t.Context(), q)
+		attrs, err := it.next()
+		if err != nil {
+			t.Fatalf("next() failed: %v", err)
+		}
+		if _, err := it.next(); err != iterator.Done {
+			t.Fatalf("second next() = %v, want iterator.Done", err)
+		}
+		return attrs
+	}
+
+	nameOnly := &storage.Query{Prefix: "app/"}
+	if err := nameOnly.SetAttrSelection([]string{"Name"}); err != nil {
+		t.Fatalf("SetAttrSelection() failed: %v", err)
+	}
+	got := listOne(t, nameOnly)
+	if got.Name != "app/user/session/file/0" {
+		t.Errorf("Name = %q, want %q", got.Name, "app/user/session/file/0")
+	}
+	if got.Generation != 0 || got.ContentType != "" || got.Metadata != nil || !got.Created.IsZero() {
+		t.Errorf("Name-only selection populated extra fields: %+v", got)
+	}
+
+	full := listOne(t, &storage.Query{Prefix: "app/"})
+	if full.Name != "app/user/session/file/0" || full.Generation <= 0 || full.ContentType != "text/plain" || full.Metadata["k"] != "v" || full.Created.IsZero() {
+		t.Errorf("unselected listing missing fields: %+v", full)
+	}
+}
+
 // saveReq returns a minimal valid SaveRequest for the fixed test artifact.
 func saveReq() *artifact.SaveRequest {
 	return &artifact.SaveRequest{
@@ -684,9 +805,10 @@ func (c *fakeClient) bucket(name string) gcsBucket {
 
 // fakeBucket implements the gcsBucket interface for testing.
 type fakeBucket struct {
-	mu    sync.Mutex
-	blobs map[string]*fakeBlob
-	now   func() time.Time
+	mu      sync.Mutex
+	blobs   map[string]*fakeBlob
+	now     func() time.Time
+	nextGen int64
 
 	// Test hooks (guarded by mu): closeErr, when set, makes every writer Close
 	// return it (a simulated write failure); closeCalls counts Close calls.
@@ -700,8 +822,20 @@ type fakeBucket struct {
 	// client library's wrapped storage.ErrObjectNotExist (see
 	// TestNotFoundIsWrappedSentinel).
 	attrsErr error
+	// attrsErrs, when it holds an object's name, makes that object's attrs()
+	// call return the error.
+	attrsErrs map[string]error
+	// afterAttrs, when set, runs after a successful attrs() call releases locks.
+	afterAttrs func(name string)
 
 	deleteErr error
+	// deleteErrs, when it holds an object's name, makes deleting that object
+	// return the error.
+	deleteErrs map[string]error
+	// readerErr, when set, is returned by every object's newReaderAt() call.
+	readerErr error
+	// listCalls counts calls to objects.
+	listCalls int
 }
 
 func (f *fakeBucket) setNow(now func() time.Time) {
@@ -723,23 +857,87 @@ func (f *fakeBucket) object(name string) gcsObject {
 	return &fakeObject{blob: b, bucket: f}
 }
 
+// queryAttrSelection reads storage.Query's unexported attrSelection slice set
+// by SetAttrSelection so fakeBucket mirrors Cloud Storage partial responses.
+func queryAttrSelection(q *storage.Query) []string {
+	if q == nil {
+		return nil
+	}
+	v := reflect.ValueOf(q).Elem().FieldByName("attrSelection")
+	if !v.IsValid() || v.Kind() != reflect.Slice || v.Len() == 0 {
+		return nil
+	}
+	out := make([]string, v.Len())
+	for i := range v.Len() {
+		out[i] = v.Index(i).String()
+	}
+	return out
+}
+
 // objects iterates the existing (written, not deleted) blobs matching the
-// prefix, snapshotting attributes at call time like a real GCS listing so a
-// later delete can't retroactively change what this iterator returns.
+// prefix, honoring the query's delimiter and attribute selection, snapshotting
+// attributes at call time like a real GCS listing so a later delete can't
+// retroactively change what this iterator returns.
 func (f *fakeBucket) objects(ctx context.Context, q *storage.Query) gcsObjectIterator {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 
+	selection := queryAttrSelection(q)
 	var attrs []*storage.ObjectAttrs
+	seenPrefixes := map[string]bool{}
 	for name, b := range f.blobs {
 		if q != nil && q.Prefix != "" && !strings.HasPrefix(name, q.Prefix) {
 			continue
 		}
 		b.mu.Lock()
-		if b.exists {
-			attrs = append(attrs, &storage.ObjectAttrs{Name: b.name, ContentType: b.contentType})
-		}
+		exists := b.exists
+		contentType := b.contentType
+		generation := b.generation
+		created := b.created
+		metadata := maps.Clone(b.metadata)
 		b.mu.Unlock()
+		if !exists {
+			continue
+		}
+		// Like GCS, a delimiter folds every object nested below the prefix
+		// into one synthetic entry carrying only Prefix.
+		if q != nil && q.Delimiter != "" {
+			if i := strings.Index(name[len(q.Prefix):], q.Delimiter); i >= 0 {
+				p := name[:len(q.Prefix)+i+len(q.Delimiter)]
+				if !seenPrefixes[p] {
+					seenPrefixes[p] = true
+					attrs = append(attrs, &storage.ObjectAttrs{Prefix: p})
+				}
+				continue
+			}
+		}
+		if len(selection) == 0 {
+			attrs = append(attrs, &storage.ObjectAttrs{
+				Name:        name,
+				Generation:  generation,
+				ContentType: contentType,
+				Created:     created,
+				Metadata:    metadata,
+			})
+			continue
+		}
+		item := &storage.ObjectAttrs{}
+		for _, field := range selection {
+			switch field {
+			case "Name":
+				item.Name = name
+			case "Generation":
+				item.Generation = generation
+			case "ContentType":
+				item.ContentType = contentType
+			case "Created":
+				item.Created = created
+			case "Metadata":
+				item.Metadata = metadata
+			}
+		}
+		attrs = append(attrs, item)
 	}
 	return &fakeObjectIterator{attrs: attrs}
 }
@@ -757,6 +955,7 @@ type fakeBlob struct {
 	contentType string
 	metadata    map[string]string
 	created     time.Time
+	generation  int64
 }
 
 // fakeObject is a handle to a fakeBlob, optionally carrying a does-not-exist
@@ -778,9 +977,14 @@ func (o *fakeObject) ifNotExist() gcsObject {
 
 // attrs returns fake attributes for the object.
 func (o *fakeObject) attrs(ctx context.Context) (*storage.ObjectAttrs, error) {
+	var afterAttrs func(string)
 	if o.bucket != nil {
 		o.bucket.mu.Lock()
 		forced := o.bucket.attrsErr
+		if err, ok := o.bucket.attrsErrs[o.blob.name]; ok {
+			forced = err
+		}
+		afterAttrs = o.bucket.afterAttrs
 		o.bucket.mu.Unlock()
 		if forced != nil {
 			return nil, forced
@@ -788,19 +992,26 @@ func (o *fakeObject) attrs(ctx context.Context) (*storage.ObjectAttrs, error) {
 	}
 	b := o.blob
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !b.exists {
+		b.mu.Unlock()
 		return nil, storage.ErrObjectNotExist
 	}
 	// MediaLink is populated on every object real GCS returns. The fake left it
 	// empty, which hid that CanonicalURI preferred it over the gs:// form.
-	return &storage.ObjectAttrs{
+	res := &storage.ObjectAttrs{
 		Name:        b.name,
+		Generation:  b.generation,
 		Created:     b.created,
 		ContentType: b.contentType,
 		Metadata:    maps.Clone(b.metadata),
 		MediaLink:   "https://storage.googleapis.com/download/storage/v1/b/bucket/o/" + b.name + "?alt=media",
-	}, nil
+	}
+	name := b.name
+	b.mu.Unlock()
+	if afterAttrs != nil {
+		afterAttrs(name)
+	}
+	return res, nil
 }
 
 // delete removes the object from the in-memory store.
@@ -808,6 +1019,9 @@ func (o *fakeObject) delete(ctx context.Context) error {
 	if o.bucket != nil {
 		o.bucket.mu.Lock()
 		forced := o.bucket.deleteErr
+		if err, ok := o.bucket.deleteErrs[o.blob.name]; ok {
+			forced = err
+		}
 		o.bucket.mu.Unlock()
 		if forced != nil {
 			return forced
@@ -824,16 +1038,29 @@ func (o *fakeObject) delete(ctx context.Context) error {
 	b.contentType = ""
 	b.metadata = nil
 	b.created = time.Time{}
+	b.generation = 0
 	return nil
 }
 
-// newReader returns a reader for the in-memory data.
-func (o *fakeObject) newReader(ctx context.Context) (io.ReadCloser, error) {
+// newReaderAt returns a reader for the in-memory data if the object exists at
+// the requested positive generation.
+func (o *fakeObject) newReaderAt(ctx context.Context, generation int64) (io.ReadCloser, error) {
+	if generation <= 0 {
+		return nil, fmt.Errorf("object generation must be positive, got %d", generation)
+	}
+	if o.bucket != nil {
+		o.bucket.mu.Lock()
+		forced := o.bucket.readerErr
+		o.bucket.mu.Unlock()
+		if forced != nil {
+			return nil, forced
+		}
+	}
 	b := o.blob
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.exists {
-		return nil, fs.ErrNotExist
+	if !b.exists || b.generation != generation {
+		return nil, storage.ErrObjectNotExist
 	}
 	return io.NopCloser(bytes.NewReader(b.data)), nil
 }
@@ -856,12 +1083,17 @@ func (w *fakeWriter) Write(p []byte) (n int, err error) {
 // that loses the race sees the winner's data and returns HTTP 412 like GCS. A
 // bucket-level closeErr hook lets tests force a write failure.
 func (w *fakeWriter) Close() error {
+	var gen int64
 	now := time.Now
 	if bkt := w.obj.bucket; bkt != nil {
 		bkt.mu.Lock()
 		bkt.closeCalls++
 		forced := bkt.closeErr
 		now = bkt.now
+		if forced == nil {
+			bkt.nextGen++
+			gen = bkt.nextGen
+		}
 		bkt.mu.Unlock()
 		if forced != nil {
 			return forced
@@ -874,10 +1106,14 @@ func (w *fakeWriter) Close() error {
 	if w.obj.mustNotExist && b.exists {
 		return &googleapi.Error{Code: http.StatusPreconditionFailed, Message: "conditionNotMet"}
 	}
+	if gen == 0 {
+		gen = b.generation + 1
+	}
 	b.data = w.buffer.Bytes()
 	b.contentType = w.contentType
 	b.metadata = maps.Clone(w.metadata)
 	b.created = now()
+	b.generation = gen
 	b.exists = true
 	return nil
 }

@@ -413,7 +413,7 @@ func TestAddEventsToMemory_CustomMetadataIgnored(t *testing.T) {
 			CustomMetadata: map[string]any{"event_key": "event_val"},
 		},
 	}
-	if err := memory.AddEventsToMemory(t.Context(), svc, &memory.AddEventsRequest{
+	if err := svc.AddEventsToMemory(t.Context(), &memory.AddEventsRequest{
 		AppName:        "app",
 		UserID:         "user",
 		SessionID:      "s1",
@@ -627,7 +627,7 @@ func Test_inMemoryService_SearchMemory_ConcurrentAddEvents(t *testing.T) {
 			for j := range 5 {
 				for _, sid := range []string{"s" + strconv.Itoa(i), ""} {
 					id := sid + "-" + strconv.Itoa(i) + "-" + strconv.Itoa(j)
-					if err := memory.AddEventsToMemory(ctx, svc, &memory.AddEventsRequest{
+					if err := svc.AddEventsToMemory(ctx, &memory.AddEventsRequest{
 						AppName: "app", UserID: "user", SessionID: sid,
 						Events: []*session.Event{memoryTextEvent(id, "x w"+strconv.Itoa(i))},
 					}); err != nil {
@@ -681,99 +681,48 @@ func Test_inMemoryService_SearchMemory_ConcurrentAddEvents(t *testing.T) {
 	}
 }
 
-// eventlessService implements memory.Service but not memory.EventAdder.
-type eventlessService struct{}
-
-func (eventlessService) AddSessionToMemory(context.Context, session.Session) error { return nil }
-
-func (eventlessService) SearchMemory(context.Context, *memory.SearchRequest) (*memory.SearchResponse, error) {
-	return &memory.SearchResponse{}, nil
+func TestUnsupportedErrors(t *testing.T) {
+	for _, err := range []error{
+		memory.ErrAddEventsUnsupported, memory.ErrAddMemoryUnsupported, memory.ErrDeleteUnsupported,
+	} {
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Errorf("errors.Is(%v, errors.ErrUnsupported) = false, want true", err)
+		}
+	}
+	// The error must point a Go caller at the Go fallback method.
+	if msg := memory.ErrAddEventsUnsupported.Error(); !strings.Contains(msg, "AddSessionToMemory") {
+		t.Errorf("ErrAddEventsUnsupported = %q, want it to name AddSessionToMemory", msg)
+	}
 }
 
-// acceptingEventAdder implements memory.EventAdder and accepts any request,
-// nil included.
-type acceptingEventAdder struct{ eventlessService }
-
-func (acceptingEventAdder) AddEventsToMemory(context.Context, *memory.AddEventsRequest) error {
-	return nil
-}
-
-func TestAddEventsToMemory_UnsupportedService(t *testing.T) {
-	err := memory.AddEventsToMemory(t.Context(), eventlessService{}, &memory.AddEventsRequest{
-		AppName:   "app",
-		UserID:    "user",
-		SessionID: "s1",
-		Events:    []*session.Event{memoryTextEvent("e1", "hello")},
+func TestInMemoryService_AddMemoryUnsupported(t *testing.T) {
+	err := memory.InMemoryService().AddMemory(t.Context(), &memory.AddMemoryRequest{
+		AppName: "app", UserID: "user", Memories: []memory.Entry{{ID: "m1"}},
 	})
-
-	if !errors.Is(err, memory.ErrAddEventsUnsupported) {
-		t.Errorf("AddEventsToMemory() error = %v, want errors.Is(err, memory.ErrAddEventsUnsupported)", err)
-	}
-	if !errors.Is(err, errors.ErrUnsupported) {
-		t.Errorf("AddEventsToMemory() error = %v, want errors.Is(err, errors.ErrUnsupported)", err)
+	if !errors.Is(err, memory.ErrAddMemoryUnsupported) {
+		t.Errorf("AddMemory() error = %v, want ErrAddMemoryUnsupported", err)
 	}
 }
 
-// The unsupported error must point a Go caller at the Go fallback method, in
-// the package's error style, and not at adk-python's add_session_to_memory.
-func TestAddEventsToMemory_UnsupportedServiceNamesGoFallback(t *testing.T) {
-	err := memory.AddEventsToMemory(t.Context(), eventlessService{}, &memory.AddEventsRequest{
-		AppName: "app",
-		UserID:  "user",
-		Events:  []*session.Event{memoryTextEvent("e1", "hello")},
-	})
-	if err == nil {
-		t.Fatal("AddEventsToMemory() error = nil, want an unsupported error")
-	}
-
-	msg := err.Error()
-	if !strings.HasPrefix(msg, "memory: ") {
-		t.Errorf("AddEventsToMemory() error = %q, want prefix %q", msg, "memory: ")
-	}
-	if !strings.Contains(msg, "AddSessionToMemory") {
-		t.Errorf("AddEventsToMemory() error = %q, want it to name %q", msg, "AddSessionToMemory")
-	}
-	if strings.Contains(msg, "add_session_to_memory") {
-		t.Errorf("AddEventsToMemory() error = %q, want no Python name %q", msg, "add_session_to_memory")
-	}
-	if strings.HasSuffix(msg, ".") {
-		t.Errorf("AddEventsToMemory() error = %q, want no trailing full stop", msg)
-	}
-}
-
-func TestAddEventsToMemory_NilRequests(t *testing.T) {
+func TestInMemoryService_NilRequests(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		call    func(ctx context.Context) error
 		wantErr string
 	}{
 		{
-			name: "AddEventsToMemory nil service",
-			call: func(ctx context.Context) error {
-				return memory.AddEventsToMemory(ctx, nil, &memory.AddEventsRequest{})
-			},
-			wantErr: "memory: service must not be nil",
-		},
-		{
 			name: "AddEventsToMemory nil request",
 			call: func(ctx context.Context) error {
-				return memory.AddEventsToMemory(ctx, memory.InMemoryService(), nil)
+				return memory.InMemoryService().AddEventsToMemory(ctx, nil)
 			},
 			wantErr: "memory: AddEventsRequest must not be nil",
 		},
 		{
-			name: "AddEventsToMemory nil request to an EventAdder that accepts it",
+			name: "DeleteMemory nil request",
 			call: func(ctx context.Context) error {
-				return memory.AddEventsToMemory(ctx, acceptingEventAdder{}, nil)
+				return memory.InMemoryService().DeleteMemory(ctx, nil)
 			},
-			wantErr: "memory: AddEventsRequest must not be nil",
-		},
-		{
-			name: "EventAdder nil request",
-			call: func(ctx context.Context) error {
-				return memory.InMemoryService().(memory.EventAdder).AddEventsToMemory(ctx, nil)
-			},
-			wantErr: "memory: AddEventsRequest must not be nil",
+			wantErr: "memory: DeleteRequest must not be nil",
 		},
 		{
 			name: "AddSessionToMemory nil session",
@@ -806,7 +755,7 @@ func TestAddEventsToMemory_NilRequests(t *testing.T) {
 // addEvents adds events to the bucket sessionID of ("app", "user").
 func addEvents(t *testing.T, svc memory.Service, sessionID string, events ...*session.Event) {
 	t.Helper()
-	if err := memory.AddEventsToMemory(t.Context(), svc, &memory.AddEventsRequest{
+	if err := svc.AddEventsToMemory(t.Context(), &memory.AddEventsRequest{
 		AppName:   "app",
 		UserID:    "user",
 		SessionID: sessionID,

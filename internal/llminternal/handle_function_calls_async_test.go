@@ -619,8 +619,8 @@ func TestHandleFunctionCalls_SetModelResponseWithoutArgs(t *testing.T) {
 			if lastText != "{}" {
 				t.Errorf("structured output = %q, want %q", lastText, "{}")
 			}
-			if gotOut != "{}" {
-				t.Errorf("state[out] = %v, want %q", gotOut, "{}")
+			if diff := cmp.Diff(map[string]any{}, gotOut); diff != "" {
+				t.Errorf("state[out] mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

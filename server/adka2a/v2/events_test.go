@@ -295,6 +295,65 @@ func TestToSessionEvent(t *testing.T) {
 			want: nil,
 		},
 		{
+			name: "artifact update with nil artifact is skipped",
+			input: &a2a.TaskArtifactUpdateEvent{
+				TaskID:    taskID,
+				ContextID: contextID,
+				Artifact:  nil,
+			},
+			want: nil,
+		},
+		{
+			name: "task with nil artifact skips nil entry",
+			input: &a2a.Task{
+				ID:        taskID,
+				ContextID: contextID,
+				Artifacts: []*a2a.Artifact{
+					nil,
+					{
+						ID:    a2a.NewArtifactID(),
+						Parts: a2a.ContentParts{a2a.NewTextPart("ok")},
+					},
+				},
+			},
+			want: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromParts([]*genai.Part{genai.NewPartFromText("ok")}, genai.RoleModel),
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:    string(taskID),
+						customMetaContextIDKey: contextID,
+					},
+				},
+				Author: agentName,
+				Branch: branch,
+			},
+		},
+		{
+			name: "artifact update restores actions from artifact metadata",
+			input: &a2a.TaskArtifactUpdateEvent{
+				TaskID:    taskID,
+				ContextID: contextID,
+				Artifact: &a2a.Artifact{
+					ID:       a2a.NewArtifactID(),
+					Metadata: map[string]any{metadataEscalateKey: true},
+					Parts:    a2a.ContentParts{a2a.NewTextPart("done")},
+				},
+			},
+			want: &session.Event{
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromParts([]*genai.Part{genai.NewPartFromText("done")}, genai.RoleModel),
+					CustomMetadata: map[string]any{
+						customMetaTaskIDKey:    string(taskID),
+						customMetaContextIDKey: contextID,
+					},
+					Partial: true,
+				},
+				Actions: session.EventActions{Escalate: true},
+				Author:  agentName,
+				Branch:  branch,
+			},
+		},
+		{
 			name: "artifact update with long running tool call",
 			input: &a2a.TaskArtifactUpdateEvent{
 				TaskID:    taskID,
@@ -884,5 +943,28 @@ func TestToSessionEvent_finalResponseByTaskState(t *testing.T) {
 				t.Errorf("IsFinalResponse() = %v, want %v (SkipSummarization = %v)", final, tc.wantFinal, got.Actions.SkipSummarization)
 			}
 		})
+	}
+}
+
+func TestArtifactUpdateEventToEvent_NilArtifact(t *testing.T) {
+	t.Parallel()
+	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
+	if err != nil {
+		t.Fatalf("failed to create an agent: %v", err)
+	}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
+	got, err := artifactUpdateEventToEvent(ctx, &a2a.TaskArtifactUpdateEvent{Artifact: nil}, nil)
+	if err != nil || got != nil {
+		t.Fatalf("artifactUpdateEventToEvent(nil Artifact) = (%v, %v), want (nil, nil)", got, err)
+	}
+}
+
+func TestWithoutPartialArtifacts_SkipsNilAndPartial(t *testing.T) {
+	t.Parallel()
+	keep := &a2a.Artifact{ID: "keep"}
+	partial := &a2a.Artifact{ID: "partial", Metadata: map[string]any{metadataPartialKey: true}}
+	got := WithoutPartialArtifacts([]*a2a.Artifact{nil, partial, keep})
+	if len(got) != 1 || got[0] != keep {
+		t.Fatalf("WithoutPartialArtifacts() = %v, want [%v]", got, keep)
 	}
 }

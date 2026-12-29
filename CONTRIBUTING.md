@@ -95,12 +95,21 @@ file's import block out of sync between the two branches.
 
 A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
-parsed out of a title — or while a backport pull request for it is open. Close
-that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A
-`backport/v1/pr-<n>` branch with no open pull request — its pull request was
-closed, a run died before opening one, or someone finishing a conflict by hand
-has not opened it yet — is skipped with a warning rather than failing the run.
+parsed out of a title — or while a backport pull request for it is open.
+
+-   **Decline a backport:** Close the backport PR without merging and leave its
+    branch in place. The next `--pr` run removes `v1-needed` from the original
+    PR, deletes the branch if its tip still matches the closed PR, and comments
+    on the original. If branch deletion fails, check the remaining branch
+    before deleting it. Re-add `v1-needed` once the branch is gone if the
+    backport is needed again.
+-   **Regenerate a backport:** Delete its `backport/v1/pr-<n>` branch without
+    removing `v1-needed`. GitHub closes the backport PR when its branch is
+    deleted, and the next `--pr` run replays the original PR.
+
+A leftover branch whose tip does not match a closed, unmerged backport PR is
+still skipped with a warning rather than failing the run. This can happen when
+a run died before opening a PR or someone is finishing a conflict by hand.
 Open its pull request if the branch holds a finished backport, delete the
 branch to have the PR replayed, or drop `v1-needed` from the original if it
 does not need a backport after all.
@@ -441,6 +450,24 @@ otherwise read the relevant `SKILL.md` before starting that kind of work.
 -   **`adk-sample-creator`** — authoring or reworking a runnable example under
     `examples/`: directory layout, `main.go` anatomy, the README template with
     its diagram and transcript, and the checks to run before opening the PR.
+
+One skill is for applications built on ADK Go rather than for this repo:
+
+-   **`adk-go-agent-builder`** — writing code that imports
+    `google.golang.org/adk/v2`: which callback or plugin hook to use, what each
+    one's return value does, what gets stored in the session, and the traps that
+    compile and pass tests but misbehave at runtime. It ships in the module, but
+    no agent loads skills from the module cache, so a project that depends on
+    ADK Go has to copy it into its own skills directory:
+
+    ```bash
+    mkdir -p .agents/skills
+    cp -r "$(go list -m -f '{{.Dir}}' google.golang.org/adk/v2)/.agents/skills/adk-go-agent-builder" .agents/skills/
+    chmod -R u+w .agents/skills/adk-go-agent-builder
+    ```
+
+    The module cache is read-only, and `cp` keeps those permissions, so the
+    `chmod` is what lets a later copy replace this one after an upgrade.
 
 `AGENTS.md` carries the rest of the project context an agent needs.
 

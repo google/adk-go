@@ -548,10 +548,13 @@ func TestValidateAnswer(t *testing.T) {
 				Probabilities: map[int]float64{0: 1.0},
 			},
 		},
+		{name: "refusal_valid", ans: classifier.RefusalAnswer{}},
+		{name: "refusal_pointer_valid", ans: &classifier.RefusalAnswer{}},
 		{name: "nil_answer", ans: nil, wantErr: true},
 		{name: "typed_nil_binary", ans: (*classifier.BinaryAnswer)(nil), wantErr: true},
 		{name: "typed_nil_choice", ans: (*classifier.ChoiceAnswer)(nil), wantErr: true},
 		{name: "typed_nil_score", ans: (*classifier.ScoreAnswer)(nil), wantErr: true},
+		{name: "typed_nil_refusal", ans: (*classifier.RefusalAnswer)(nil), wantErr: true},
 		{name: "binary_prob_negative", ans: classifier.BinaryAnswer{Probability: -0.1}, wantErr: true},
 		{name: "binary_prob_above_one", ans: classifier.BinaryAnswer{Probability: 1.5}, wantErr: true},
 		{name: "binary_prob_nan", ans: classifier.BinaryAnswer{Probability: nan}, wantErr: true},
@@ -604,6 +607,7 @@ func TestResponseAndAnswerJSONRoundTrip(t *testing.T) {
 				Probabilities: map[int]float64{0: 0.25, 1: 0.75},
 				Confidence:    new(0.5),
 			},
+			"blocked": classifier.RefusalAnswer{},
 		},
 	}
 
@@ -646,6 +650,39 @@ func TestResponseAndAnswerJSONRoundTrip(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"type":"binary","probability":0.5}`), &wrongChoice); !errors.Is(err, classifier.ErrInvalidAnswer) {
 		t.Errorf("ChoiceAnswer.UnmarshalJSON(binary) error = %v, want ErrInvalidAnswer", err)
 	}
+	if err := json.Unmarshal([]byte(`{"type":"refusal"}`), &wrongChoice); !errors.Is(err, classifier.ErrInvalidAnswer) {
+		t.Errorf("ChoiceAnswer.UnmarshalJSON(refusal) error = %v, want ErrInvalidAnswer", err)
+	}
+
+	// RefusalAnswer standalone value and pointer marshal/unmarshal.
+	for _, val := range []classifier.Answer{classifier.RefusalAnswer{}, &classifier.RefusalAnswer{}} {
+		b, err := json.Marshal(val)
+		if err != nil {
+			t.Fatalf("json.Marshal(%T) error: %v", val, err)
+		}
+		if string(b) != `{"type":"refusal"}` {
+			t.Errorf("json.Marshal(%T) = %s, want %s", val, b, `{"type":"refusal"}`)
+		}
+	}
+	ptrRespBytes, err := json.Marshal(classifier.Response{
+		Answers: map[string]classifier.Answer{"blocked": &classifier.RefusalAnswer{}},
+	})
+	if err != nil {
+		t.Fatalf("json.Marshal(Response with *RefusalAnswer) error: %v", err)
+	}
+	var ptrRestored classifier.Response
+	if err := json.Unmarshal(ptrRespBytes, &ptrRestored); err != nil {
+		t.Fatalf("json.Unmarshal(Response with *RefusalAnswer) error: %v", err)
+	}
+	if diff := cmp.Diff(map[string]classifier.Answer{"blocked": classifier.RefusalAnswer{}}, ptrRestored.Answers); diff != "" {
+		t.Errorf("*RefusalAnswer Response round-trip mismatch (-want +got):\n%s", diff)
+	}
+	for _, raw := range []string{`{"type":"refusal"}`, `{}`} {
+		var ra classifier.RefusalAnswer
+		if err := json.Unmarshal([]byte(raw), &ra); err != nil {
+			t.Errorf("RefusalAnswer.UnmarshalJSON(%s) unexpected error: %v", raw, err)
+		}
+	}
 }
 
 func TestResponseUnmarshalRejectsInvalidJSON(t *testing.T) {
@@ -658,6 +695,7 @@ func TestResponseUnmarshalRejectsInvalidJSON(t *testing.T) {
 		{name: "extra_field_on_binary", raw: `{"answers": {"q": {"type": "binary", "probability": 0.5, "extra": 1}}}`},
 		{name: "extra_field_on_choice", raw: `{"answers": {"q": {"type": "choice", "choice": "a", "probabilities": {"a": 1.0}, "extra": 1}}}`},
 		{name: "extra_field_on_score", raw: `{"answers": {"q": {"type": "score", "score": 0, "probabilities": {"0": 1.0}, "extra": 1}}}`},
+		{name: "extra_field_on_refusal", raw: `{"answers": {"q": {"type": "refusal", "extra": 1}}}`},
 		{name: "missing_binary_probability", raw: `{"answers": {"q": {"type": "binary"}}}`},
 		{name: "missing_choice_field", raw: `{"answers": {"q": {"type": "choice", "probabilities": {"a": 1.0}}}}`},
 		{name: "missing_score_field", raw: `{"answers": {"q": {"type": "score", "probabilities": {"0": 1.0}}}}`},
@@ -711,6 +749,12 @@ func TestResponseUnmarshalRejectsInvalidJSON(t *testing.T) {
 		if err := ba.UnmarshalJSON([]byte(`null`)); !errors.Is(err, classifier.ErrInvalidAnswer) {
 			t.Errorf("BinaryAnswer.UnmarshalJSON(null) error = %v, want ErrInvalidAnswer", err)
 		}
+		for _, raw := range []string{`{"type":"refusal","extra":1}`, `{"type":"binary"}`, `{"type":null}`, `null`, `{"type":"refusal"}{}`} {
+			var ra classifier.RefusalAnswer
+			if err := ra.UnmarshalJSON([]byte(raw)); !errors.Is(err, classifier.ErrInvalidAnswer) {
+				t.Errorf("RefusalAnswer.UnmarshalJSON(%s) error = %v, want ErrInvalidAnswer", raw, err)
+			}
+		}
 	})
 }
 
@@ -722,6 +766,7 @@ func TestResponseMarshalRejectsInvalidValues(t *testing.T) {
 		{name: "nil_answers_map", resp: classifier.Response{}},
 		{name: "nil_answer_entry", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": nil}}},
 		{name: "typed_nil_choice_ptr", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": (*classifier.ChoiceAnswer)(nil)}}},
+		{name: "typed_nil_refusal_ptr", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": (*classifier.RefusalAnswer)(nil)}}},
 		{name: "invalid_binary_prob", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": classifier.BinaryAnswer{Probability: 1.5}}}},
 		{name: "invalid_choice_prob", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": &classifier.ChoiceAnswer{Choice: "a", Probabilities: map[string]float64{"a": -0.1}}}}},
 		{name: "invalid_score_prob", resp: classifier.Response{Answers: map[string]classifier.Answer{"q": &classifier.ScoreAnswer{Score: 0, Probabilities: map[int]float64{0: 1.5}}}}},

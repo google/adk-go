@@ -20,6 +20,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"iter"
 	"math"
 	"net"
@@ -35,6 +37,8 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/websocket"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -42,6 +46,7 @@ import (
 	"google.golang.org/adk/v2/internal/agent/runconfig"
 	artifactinternal "google.golang.org/adk/v2/internal/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -153,7 +158,7 @@ func blockUntilClientCloses(conn *websocket.Conn) {
 }
 
 // runLiveStacks returns the goroutine stacks still parked inside RunLive's
-// producer/consumer closures, and their count.
+// run/connection loops, and their count.
 func runLiveStacks() (int, string) {
 	// runtime.Stack silently truncates when the dump outgrows buf, which would
 	// hide leaked goroutines and turn this helper into a false pass. Grow until
@@ -169,7 +174,9 @@ func runLiveStacks() (int, string) {
 	}
 	var leaked []string
 	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
-		if strings.Contains(g, "llminternal.(*Flow).RunLive") {
+		if strings.Contains(g, "llminternal.(*Flow).RunLive") ||
+			strings.Contains(g, "llminternal.(*liveRun).") ||
+			strings.Contains(g, "llminternal.(*liveConnLoop).") {
 			leaked = append(leaked, g)
 		}
 	}
@@ -313,7 +320,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 		{
 			// Same connection-loss shape as the case above, but the queued
 			// request carries RealtimeInput rather than Content, so the sender
-			// fails inside SendRealtime — the third errChan send site. Without
+			// fails inside SendRealtime — the third errCh send site. Without
 			// its guard the sender strands just as it does for SendContent.
 			name: "realtime sender error after connection loss does not leak",
 			serveConn: func(connNum int, conn *websocket.Conn) {
@@ -404,7 +411,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 			// A close frame with a non-resumable code must surface as an error
 			// to the caller and terminate the flow after a single connection.
 			//
-			// This case passes with or without the errChan guards: the sender
+			// This case passes with or without the errCh guards: the sender
 			// exits through the existing connCtx.Done() arm, so nothing is
 			// stranded. It pins the terminal-path behavior; it is not a
 			// regression guard for the leak.
@@ -1586,16 +1593,8 @@ func TestRunLive_SaveLiveBlobFlushOrder(t *testing.T) {
 				return false
 			})
 
-			if !tc.saveLiveBlob {
-				impl := sess.(*liveSessionImpl)
-				impl.audioMgr.mu.Lock()
-				inLen := len(impl.audioMgr.inputCache)
-				outLen := len(impl.audioMgr.outputCache)
-				impl.audioMgr.mu.Unlock()
-				if inLen != 0 || outLen != 0 {
-					t.Errorf("with SaveLiveBlob=false, audio caches = (in=%d, out=%d), want (0, 0)", inLen, outLen)
-				}
-			}
+			// When SaveLiveBlob is false, RunLive leaves audioCache nil so any
+			// accidental caching or flushing call panics immediately.
 
 			_ = sess.Close()
 			for {
@@ -2238,7 +2237,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 			defer cancel()
 
 			sess := newLiveSessionImpl()
-			sess.audioMgr.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
+			audioCache := NewAudioCacheManager()
+			audioCache.CacheOutput(t.Context(), []byte("pending"), "audio/pcm")
 
 			if tc.cancelCtx {
 				cancel()
@@ -2247,13 +2247,8 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 				_ = sess.Close()
 			}
 
-			cleanedUp := false
-			ok := flushLiveAudio(ctx, sess, false, func() { cleanedUp = true })
-			if ok {
+			if flushLiveAudio(ctx, sess, audioCache, false) {
 				t.Error("flushLiveAudio() = true, want false on pre-torn-down state")
-			}
-			if !cleanedUp {
-				t.Error("cleanup was not called")
 			}
 			if art.saveCalls != 0 {
 				t.Errorf("saveCalls = %d, want 0 (must not call Save when already torn down)", art.saveCalls)
@@ -2267,5 +2262,566 @@ func TestFlushLiveAudio_PreTeardown(t *testing.T) {
 				t.Errorf("finalErr = %v, want %v", finalErr, tc.wantFinalErr)
 			}
 		})
+	}
+}
+
+func TestRunLiveSendDoesNotDeadlockOnTerminalErrors(t *testing.T) {
+	sendUntilEOF := func(t *testing.T, sess agent.LiveSession) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			req := agent.LiveRequest{Content: genai.NewContentFromText("hi", "user")}
+			for {
+				if err := sess.Send(req); err != nil {
+					done <- err
+					return
+				}
+			}
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, io.EOF) {
+				t.Fatalf("Send() = %v, want io.EOF", err)
+			}
+		case <-time.After(5 * time.Second):
+			_ = sess.Close()
+			t.Fatal("Send deadlocked on terminal error while iterator was not yet drained")
+		}
+	}
+
+	t.Run("preprocess_error", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			blockUntilClientCloses(conn)
+		})
+		wantErr := errors.New("preprocess boom")
+		f := &Flow{
+			Model: &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+				func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						yield(nil, wantErr)
+					}
+				},
+			},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		sendUntilEOF(t, sess)
+
+		_, gotErr := drainLive(t, seq)
+		if !errors.Is(gotErr, wantErr) {
+			t.Errorf("iterator err = %v, want %v", gotErr, wantErr)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("first_connect_dial_error", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _, stopServer := startClosableLiveServer(t, func(_ int, conn *websocket.Conn) {
+			blockUntilClientCloses(conn)
+		})
+		stopServer()
+
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		sendUntilEOF(t, sess)
+
+		_, gotErr := drainLive(t, seq)
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "failed to connect live session") {
+			t.Errorf("iterator err = %v, want failed to connect live session", gotErr)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("send_history_error", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			blockUntilClientCloses(conn)
+		})
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveHistoryProcessor},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		sendUntilEOF(t, sess)
+
+		_, gotErr := drainLive(t, seq)
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "history") {
+			t.Errorf("iterator err = %v, want history send error", gotErr)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("reconnect_exhausted", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		var stopServer func()
+		client, _, stop := startClosableLiveServer(t, func(connNum int, _ *websocket.Conn) {
+			if connNum == 1 {
+				stopServer()
+			}
+		})
+		stopServer = stop
+
+		f := newReconnectFlow(client, testLiveReconnectPolicy(1, 1))
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		sendUntilEOF(t, sess)
+
+		_, gotErr := drainLive(t, seq)
+		if !errors.Is(gotErr, errLiveReconnectExhausted) {
+			t.Errorf("iterator err = %v, want %v", gotErr, errLiveReconnectExhausted)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("ctx_cancel", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, connCount := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			blockUntilClientCloses(conn)
+		})
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		waitForConns(t, connCount, 1)
+		cancel()
+		sendUntilEOF(t, sess)
+
+		_, gotErr := drainLive(t, seq)
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Errorf("iterator err = %v, want %v", gotErr, context.Canceled)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+
+	t.Run("ctx_cancel_while_event_pending", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		serverSawClose := make(chan struct{})
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(serverContentPong))
+			blockUntilClientCloses(conn)
+			close(serverSawClose)
+		})
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+
+		// Wait until liveRun is parked inside pushEvent waiting on unbuffered outputCh.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, stacks := runLiveStacks()
+			if strings.Contains(stacks, "(*liveSessionImpl).pushEvent") {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("liveRun never parked in pushEvent; stacks:\n%s", stacks)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		cancel()
+		sendUntilEOF(t, sess)
+
+		select {
+		case <-serverSawClose:
+		case <-time.After(5 * time.Second):
+			t.Error("server never observed socket close after ctx cancel during pushEvent")
+		}
+		_, gotErr := drainLive(t, seq)
+		if !errors.Is(gotErr, context.Canceled) {
+			t.Errorf("iterator err = %v, want %v", gotErr, context.Canceled)
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+}
+
+func TestLiveConnLoopDialAndServeJoinsPumpsBeforeReturn(t *testing.T) {
+	baseline, _ := runLiveStacks()
+	sendClose := make(chan struct{})
+	serverSawTCPClose := make(chan struct{})
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		<-sendClose
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "transient"),
+			time.Now().Add(time.Second),
+		)
+		// Drain until the client closes the underlying TCP socket in dialAndServe's defer.
+		buf := make([]byte, 64)
+		for {
+			if _, err := conn.UnderlyingConn().Read(buf); err != nil {
+				close(serverSawTCPClose)
+				return
+			}
+		}
+	})
+
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	audioCache := NewAudioCacheManager()
+	sess := newLiveSessionImpl()
+	defer func() { _ = sess.Close() }()
+	r := &liveRun{
+		flow:       &Flow{Model: &fakeLiveModel{client: client}},
+		sess:       sess,
+		streams:    newToolStreams(sess.Send),
+		audioCache: audioCache,
+	}
+
+	dialDone := make(chan liveConnResult, 1)
+	go func() {
+		dialDone <- r.newConnLoop().dialAndServe(ctx, client, &genai.LiveConnectConfig{}, nil)
+	}()
+
+	// Hold audioCache.mu so sendToServer blocks inside CacheInput after
+	// receiving our request from unbuffered sess.inputCh.
+	audioCache.mu.Lock()
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			audioCache.mu.Unlock()
+		}
+	}()
+
+	if err := sess.Send(agent.LiveRequest{
+		RealtimeInput: &genai.Blob{Data: []byte{1, 2, 3}, MIMEType: "audio/pcm"},
+	}); err != nil {
+		t.Fatalf("Send failed: %v", err)
+	}
+
+	// Trigger a resumable close and wait until dialAndServe's defer has
+	// closed the client socket (meaning it is now at wg.Wait()).
+	close(sendClose)
+	select {
+	case <-serverSawTCPClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server never observed client socket close")
+	}
+
+	select {
+	case res := <-dialDone:
+		t.Fatalf("dialAndServe returned (%+v) while sendToServer was still running", res)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	audioCache.mu.Unlock()
+	unlocked = true
+
+	select {
+	case res := <-dialDone:
+		if res.resumableErr == nil {
+			t.Errorf("res.resumableErr = nil, want non-nil resumable error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("dialAndServe did not return after sendToServer was unblocked")
+	}
+	assertNoRunLiveLeak(t, baseline)
+}
+
+func TestRunLiveRecvErrorWaitsForTeardown(t *testing.T) {
+	t.Run("recvIter_waits_for_close_before_delivering_finalErr", func(t *testing.T) {
+		sess := newLiveSessionImpl()
+		wantErr := errors.New("terminal failure")
+		sess.setFinalError(wantErr)
+
+		yielded := make(chan error, 1)
+		go func() {
+			var got error
+			for _, err := range sess.recvIter() {
+				if err != nil {
+					got = err
+				}
+			}
+			yielded <- got
+		}()
+
+		select {
+		case err := <-yielded:
+			t.Fatalf("recvIter yielded %v before sess.Close() closed done", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		_ = sess.Close()
+		select {
+		case got := <-yielded:
+			if !errors.Is(got, wantErr) {
+				t.Errorf("recvIter yielded %v, want %v", got, wantErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("recvIter did not exit after sess.Close()")
+		}
+	})
+
+	t.Run("runLive_closes_session_before_yielding_terminal_error", func(t *testing.T) {
+		baseline, _ := runLiveStacks()
+		client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseUnsupportedData, "unsupported"),
+				time.Now().Add(time.Second),
+			)
+			blockUntilClientCloses(conn)
+		})
+		f := &Flow{
+			Model:             &fakeLiveModel{client: client},
+			RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		}
+		ctx, cancel := newLiveInvocationContext(t)
+		defer cancel()
+
+		sess, seq, err := f.RunLive(ctx)
+		if err != nil {
+			t.Fatalf("RunLive failed: %v", err)
+		}
+		impl := sess.(*liveSessionImpl)
+
+		var gotErr error
+		for _, err := range seq {
+			if err != nil {
+				gotErr = err
+				select {
+				case <-impl.done:
+				default:
+					t.Error("sess.done was still open when terminal error was yielded")
+				}
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("expected terminal error from non-resumable close")
+		}
+		assertNoRunLiveLeak(t, baseline)
+	})
+}
+
+// TestRunLivePanicDetailOnSpanOnly checks that a panic before the model is
+// dialed ends the live run with an error that does not carry the panic value,
+// which reaches a span only when content capture on spans is enabled.
+func TestRunLivePanicDetailOnSpanOnly(t *testing.T) {
+	const secret, stackMarker = "secret-user-data-123", "\nstack: goroutine "
+	for _, tc := range []struct {
+		capture    string
+		wantDetail bool
+	}{
+		{capture: "", wantDetail: false},
+		{capture: "SPAN_ONLY", wantDetail: true},
+	} {
+		t.Run(fmt.Sprintf("capture=%q", tc.capture), func(t *testing.T) {
+			// Registered before Setenv so, with last-in-first-out cleanups, the
+			// environment is restored before the capture mode is re-read.
+			t.Cleanup(telemetry.ApplyEnv)
+			t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", tc.capture)
+			telemetry.ApplyEnv()
+			exp := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp)))
+
+			f := &Flow{
+				Model: &fakeLiveModel{},
+				RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{
+					func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+						panic(secret)
+					},
+				},
+			}
+			ctx, cancel := newLiveInvocationContext(t)
+			defer cancel()
+			spanCtx, span := telemetry.StartTrace(ctx, "live run")
+
+			_, seq, err := f.RunLive(ctx.WithContext(spanCtx))
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+			_, err = drainLive(t, seq)
+			span.End()
+			if want := `agent "test-live-agent" panicked`; err == nil || err.Error() != want {
+				t.Errorf("RunLive yielded error %.300v, want %q", err, want)
+			}
+
+			var valueOn, stackOn []string
+			for _, s := range exp.GetSpans() {
+				if strings.Contains(s.Status.Description, secret) || strings.Contains(s.Status.Description, stackMarker) {
+					t.Errorf("span %q status description = %.200q, want it without the panic detail", s.Name, s.Status.Description)
+				}
+				for _, ev := range s.Events {
+					for _, a := range ev.Attributes {
+						if strings.Contains(a.Value.Emit(), secret) {
+							valueOn = append(valueOn, s.Name+": "+ev.Name)
+							if want := `agent "test-live-agent" panicked: ` + secret; !strings.HasPrefix(a.Value.Emit(), want) {
+								t.Errorf("%s %s = %.100q, want it to start with %q", s.Name, a.Key, a.Value.Emit(), want)
+							}
+						}
+						if strings.Contains(a.Value.Emit(), stackMarker) {
+							stackOn = append(stackOn, s.Name+": "+ev.Name)
+						}
+					}
+				}
+			}
+			var want []string
+			if tc.wantDetail {
+				want = []string{"live run: exception"}
+			}
+			if !slices.Equal(valueOn, want) || !slices.Equal(stackOn, want) {
+				t.Errorf("panic value on %q, stack on %q, want both on %q", valueOn, stackOn, want)
+			}
+		})
+	}
+}
+
+type panickingLongRunningTool struct{ mockFunctionTool }
+
+func (*panickingLongRunningTool) IsLongRunning() bool { panic("boom") }
+
+// TestRunLivePanicMidSessionClosesConnection checks that a panic while the
+// session is serving a tool call ends the live run with an error, and leaves
+// neither the connection to the model nor a RunLive goroutine behind.
+func TestRunLivePanicMidSessionClosesConnection(t *testing.T) {
+	baseline, _ := runLiveStacks()
+
+	const toolCall = `{"toolCall":{"functionCalls":[{"id":"t1","name":"long_job","args":{}}]}}`
+	connClosed := make(chan struct{})
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		defer close(connClosed)
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+			t.Errorf("writing toolCall failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		Tools:             []tool.Tool{&panickingLongRunningTool{mockFunctionTool{name: "long_job"}}},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	_, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	_, err = drainLive(t, seq)
+	if want := `agent "test-live-agent" panicked`; err == nil || err.Error() != want {
+		t.Errorf("RunLive yielded error %.300v, want %q", err, want)
+	}
+	select {
+	case <-connClosed:
+	case <-time.After(10 * time.Second):
+		t.Error("the connection to the model was not closed")
+	}
+	assertNoRunLiveLeak(t, baseline)
+}
+
+// TestRunLiveTaskCompletedYieldsNoError checks that a live run ended by a
+// task_completed call yields no error. SequentialAgent goes on to its next
+// sub-agent only then.
+func TestRunLiveTaskCompletedYieldsNoError(t *testing.T) {
+	const toolCall = `{"toolCall":{"functionCalls":[{"id":"t1","name":"task_completed","args":{}}]}}`
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(toolCall)); err != nil {
+			t.Errorf("writing toolCall failed: %v", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+
+	f := &Flow{
+		Model:             &fakeLiveModel{client: client},
+		RequestProcessors: []func(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error]{liveConfigProcessor},
+		Tools:             []tool.Tool{okTool("task_completed")},
+	}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	_, seq, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatalf("RunLive failed: %v", err)
+	}
+	if _, err := drainLive(t, seq); err != nil {
+		t.Errorf("RunLive yielded error %v, want none", err)
+	}
+}
+
+func TestLiveConnLoopSendToServerSkipsCacheWhenCanceled(t *testing.T) {
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+
+	audioCache := NewAudioCacheManager()
+	sess := newLiveSessionImpl()
+	defer func() { _ = sess.Close() }()
+
+	connCtx, cancelConn := context.WithCancel(ctx)
+	cancelConn()
+
+	loop := &liveConnLoop{
+		run: &liveRun{
+			sess:       sess,
+			audioCache: audioCache,
+		},
+		// conn intentionally nil: reaching SendRealtime would panic.
+	}
+
+	req := agent.LiveRequest{
+		RealtimeInput: &genai.Blob{Data: []byte{1, 2, 3}, MIMEType: "audio/pcm"},
+	}
+	for range 100 {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			loop.sendToServer(ctx, connCtx)
+		}()
+		select {
+		case sess.inputCh <- req:
+		case <-done:
+		}
+		<-done
+	}
+
+	audioCache.mu.Lock()
+	cached := len(audioCache.inputCache)
+	audioCache.mu.Unlock()
+	if cached != 0 {
+		t.Errorf("audioCache.inputCache len = %d after canceled sendToServer, want 0", cached)
 	}
 }

@@ -486,7 +486,7 @@ func TestCallTool(t *testing.T) {
 				OnToolErrorCallbacks: tc.onToolErrorCallbacks,
 			}
 			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{})
-			got := f.callTool(agent.NewToolContext(ctx, "", nil, nil), tc.tool, tc.args)
+			got, _ := f.callTool(agent.NewToolContext(ctx, "", nil, nil), tc.tool, tc.args)
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("callTool() mismatch (-want +got):\n%s", diff)
 			}
@@ -610,7 +610,7 @@ func TestHandleFunctionCalls_CallbackArgEditsDoNotReachTheCallEvent(t *testing.T
 				Agent:        &mockAgent{name: "agent_1"},
 			})
 
-			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
 			}
@@ -850,7 +850,7 @@ func TestCallToolPanics(t *testing.T) {
 			}
 			ctx := icontext.NewInvocationContext(context.WithValue(spanCtx, plugincontext.PluginManagerCtxKey, plugins), icontext.InvocationContextParams{})
 
-			got := f.callTool(agent.NewToolContext(ctx, "", nil, nil), testTool, args)
+			got, _ := f.callTool(agent.NewToolContext(ctx, "", nil, nil), testTool, args)
 			span.End()
 
 			want := map[string]any{"error": "Invoking `testTool()` failed with an internal error."}
@@ -973,7 +973,7 @@ func TestHandleFunctionCallsPanicFailsOnlyItsCall(t *testing.T) {
 		Agent:        &mockAgent{name: "agent_1"},
 	})
 
-	mergedEvent, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+	mergedEvent, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2341,7 +2341,7 @@ func TestHandleFunctionCallsUnknownTool(t *testing.T) {
 				FunctionCall: &genai.FunctionCall{ID: "call_1", Name: "ghost", Args: map[string]any{}},
 			}}}}
 
-			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil, nil)
+			ev, err := f.handleFunctionCalls(invCtx, toolsDict, resp, nil)
 			if err != nil {
 				t.Fatalf("handleFunctionCalls() error = %v", err)
 			}
@@ -2462,4 +2462,151 @@ func TestCallLLM_AgentNameLabelStampingAndPreservation(t *testing.T) {
 			t.Errorf("model called %d times, want 1", res.modelCalls)
 		}
 	})
+}
+
+func TestCallLLMEventIDFollowsAfterModelReplacement(t *testing.T) {
+	t.Parallel()
+
+	text := func(s string) *genai.Content {
+		return genai.NewContentFromText(s, genai.RoleModel)
+	}
+	boom := errors.New("boom")
+
+	type yielded struct {
+		resp *model.LLMResponse
+		err  error
+	}
+
+	for _, tc := range []struct {
+		name            string
+		responses       []yielded
+		onErrorCallback OnModelErrorCallback
+		callback        AfterModelCallback
+		wantIDs         []string
+		wantDraws       int
+	}{
+		{
+			name: "replacement_completes_partial_chunk",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("chunk"), Partial: true}},
+				{resp: &model.LLMResponse{Content: text("final")}},
+			},
+			callback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+				if resp.Partial {
+					return &model.LLMResponse{Content: text("redacted")}, nil
+				}
+				return nil, nil
+			},
+			wantIDs:   []string{"id-1", "id-2"},
+			wantDraws: 2,
+		},
+		{
+			name: "replacement_marks_complete_response_partial",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("first")}},
+				{resp: &model.LLMResponse{Content: text("second")}},
+			},
+			callback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+				if resp.Content.Parts[0].Text == "first" {
+					return &model.LLMResponse{Content: text("first"), Partial: true}, nil
+				}
+				return nil, nil
+			},
+			wantIDs:   []string{"id-1", "id-1"},
+			wantDraws: 1,
+		},
+		{
+			name: "replacement_keeps_chunk_partial",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("chunk"), Partial: true}},
+				{resp: &model.LLMResponse{Content: text("final")}},
+			},
+			callback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+				if resp.Partial {
+					return &model.LLMResponse{Content: text("redacted"), Partial: true}, nil
+				}
+				return nil, nil
+			},
+			wantIDs:   []string{"id-1", "id-1"},
+			wantDraws: 1,
+		},
+		{
+			name: "on_model_error_recovery_into_partial_keeps_event_id_open",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("chunk"), Partial: true}},
+				{err: boom},
+				{resp: &model.LLMResponse{Content: text("final")}},
+			},
+			onErrorCallback: func(_ agent.Context, _ *model.LLMRequest, _ error) (*model.LLMResponse, error) {
+				return &model.LLMResponse{Content: text("recovered"), Partial: true}, nil
+			},
+			wantIDs:   []string{"id-1", "id-1", "id-1"},
+			wantDraws: 1,
+		},
+		{
+			name: "on_model_error_recovery_into_complete_response_ends_event_id",
+			responses: []yielded{
+				{resp: &model.LLMResponse{Content: text("chunk"), Partial: true}},
+				{err: boom},
+				{resp: &model.LLMResponse{Content: text("final")}},
+			},
+			onErrorCallback: func(_ agent.Context, _ *model.LLMRequest, _ error) (*model.LLMResponse, error) {
+				return &model.LLMResponse{Content: text("recovered")}, nil
+			},
+			wantIDs:   []string{"id-1", "id-1", "id-2"},
+			wantDraws: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			draws := 0
+			ctx := platform.WithUUIDProvider(t.Context(), func() string {
+				draws++
+				return fmt.Sprintf("id-%d", draws)
+			})
+			invCtx := icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{
+				InvocationID: "inv-1",
+				Agent:        &mockAgent{name: "agent-1"},
+				RunConfig:    &agent.RunConfig{StreamingMode: agent.StreamingModeSSE},
+			})
+			var afterCallbacks []AfterModelCallback
+			if tc.callback != nil {
+				afterCallbacks = []AfterModelCallback{tc.callback}
+			}
+			var onErrorCallbacks []OnModelErrorCallback
+			if tc.onErrorCallback != nil {
+				onErrorCallbacks = []OnModelErrorCallback{tc.onErrorCallback}
+			}
+			f := &Flow{
+				Model: &mockModelForTest{
+					name: "test-model",
+					generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+						return func(yield func(*model.LLMResponse, error) bool) {
+							for _, r := range tc.responses {
+								if !yield(r.resp, r.err) {
+									return
+								}
+							}
+						}
+					},
+				},
+				AfterModelCallbacks:   afterCallbacks,
+				OnModelErrorCallbacks: onErrorCallbacks,
+			}
+
+			var gotIDs []string
+			for resp, err := range f.callLLM(invCtx, &model.LLMRequest{}, map[string]any{}, map[string]int64{}) {
+				if err != nil {
+					t.Fatalf("callLLM() error = %v", err)
+				}
+				gotIDs = append(gotIDs, resp.eventID)
+			}
+
+			if diff := cmp.Diff(tc.wantIDs, gotIDs); diff != "" {
+				t.Errorf("event ids mismatch (-want +got):\n%s", diff)
+			}
+			if draws != tc.wantDraws {
+				t.Errorf("drew %d ids from the provider, want %d", draws, tc.wantDraws)
+			}
+		})
+	}
 }

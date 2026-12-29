@@ -100,7 +100,12 @@ func callAndResponseEvent(id, invocationID string, ts int, callID string) *sessi
 }
 
 func confirmationEvent(id, invocationID string, ts int, callID string) *session.Event {
-	ev := newEvent(id, invocationID, ts, "model")
+	return withConfirmationRequest(newEvent(id, invocationID, ts, "model"), callID)
+}
+
+// withConfirmationRequest attaches a confirmation request for callID to ev.
+// A tool puts the request on its own response for that call.
+func withConfirmationRequest(ev *session.Event, callID string) *session.Event {
 	ev.Actions.RequestedToolConfirmations = map[string]toolconfirmation.ToolConfirmation{
 		callID: {Hint: "approve?"},
 	}

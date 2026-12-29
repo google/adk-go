@@ -345,7 +345,10 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 			telemetry.ApplyEnv()
 
 			exporter := tracetest.NewInMemoryExporter()
-			telemetry.OverrideTracerForTesting(t, trace.NewTracerProvider(trace.WithSyncer(exporter)))
+			telemetry.OverrideTracerForTesting(t, trace.NewTracerProvider(
+				trace.WithSampler(trace.AlwaysSample()),
+				trace.WithSyncer(exporter),
+			))
 
 			runErr := errors.New("run failed")
 			var firstCalled bool
@@ -420,7 +423,7 @@ func TestAgentRunOnAgentErrorCallbackRecoversPanic(t *testing.T) {
 				}
 			}
 
-			const wantRedacted = `plugin "panicking" OnAgentErrorCallback panicked`
+			const wantRedacted = `plugin "panicking" panicked in OnAgentErrorCallback`
 			var hasRedacted, hasDetail bool
 			for _, msg := range messages {
 				if msg == wantRedacted {

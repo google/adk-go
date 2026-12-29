@@ -86,6 +86,6 @@ The [`a2a`](./a2a) sample walks the whole loop with a working card, and its note
 - **Client** — `agentregistry.New(ctx, Config{ProjectID, Location})`; pass `Config.HTTPClient` to supply your own (pre-authenticated) transport instead of ADC.
 - **Discovery** — each collection has three methods: `List*` (one page), `Get*` (one resource by full name), and `All*` (an `iter.Seq2` that pages on demand and yields a single `(nil, err)` if a page fetch fails).
 - **List options** — `WithFilter`, `WithPageSize`, `WithPageToken`; `All*` manages the page token itself.
-- **Factory helpers** — `Client.RemoteAgent` resolves an agent record (embedded A2A card, else synthesized from its protocols) into an `agent.Agent`; `Client.MCPToolset` resolves an MCP server record into a `tool.Toolset`.
-- **Egress auth is separate from registry auth.** `MCPToolset` reuses the registry's ADC client for `*.googleapis.com` endpoints; `RemoteAgent` never authenticates for you — pass `WithA2AHTTPClient` / `WithA2AHeaders` (or `WithMCPHTTPClient` / `WithMCPHeaders`) for anything else.
+- **Factory helpers** — `Client.RemoteAgent` resolves an agent record (embedded A2A card, else synthesized from its protocols) into an `agent.Agent`; `Client.MCPToolset` resolves an MCP server record into a `tool.Toolset` that also implements `io.Closer` — close it when you are done with it.
+- **Egress auth is separate from registry auth.** `MCPToolset` reuses the registry's ADC client for `https://*.googleapis.com` endpoints; `RemoteAgent` never authenticates for you — pass `WithA2AHTTPClient` / `WithA2AHeaders` (or `WithMCPHTTPClient` / `WithMCPHeaders`) for anything else.
 - **Errors** — a non-2xx response comes back as `*agentregistry.APIError` with `StatusCode` and `Body`.
