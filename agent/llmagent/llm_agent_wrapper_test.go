@@ -17,10 +17,12 @@ package llmagent_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2487,5 +2489,156 @@ func TestTaskAgent_NullableResultClosesDelegation(t *testing.T) {
 	}
 	if taskLLM.callIdx != 2 {
 		t.Errorf("task model called %d times, want 2: the null result should be rejected and retried", taskLLM.callIdx)
+	}
+}
+
+// failingLLM yields its scripted turns, then fails every later call.
+type failingLLM struct {
+	scriptedLLM
+	err error
+}
+
+func (f *failingLLM) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	if f.callIdx < len(f.turns) {
+		return f.scriptedLLM.GenerateContent(ctx, req, stream)
+	}
+	f.callIdx++
+	return func(yield func(*model.LLMResponse, error) bool) { yield(nil, f.err) }
+}
+
+// promptRecorder keeps the contents of each request.
+type promptRecorder struct {
+	scriptedLLM
+	requests [][]*genai.Content
+}
+
+func (r *promptRecorder) GenerateContent(ctx context.Context, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	r.requests = append(r.requests, slices.Clone(req.Contents))
+	return r.scriptedLLM.GenerateContent(ctx, req, stream)
+}
+
+func TestChatCoordinator_FailedTask(t *testing.T) {
+	t.Parallel()
+	const fcID = "fc-task"
+	errModel := errors.New("model down")
+	lookup, err := functiontool.New(functiontool.Config{Name: "lookup", Description: "d"},
+		func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"ok": true}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve, err := functiontool.New(functiontool.Config{Name: "approve", Description: "d", IsLongRunning: true},
+		func(agent.Context, struct{}) (map[string]any, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name      string
+		taskTurns []*model.LLMResponse
+		configure func(c *llmagent.Config, cancel context.CancelFunc)
+		wantErr   error
+	}{
+		{name: "first model call fails"},
+		{
+			name:      "fails after a tool call",
+			taskTurns: []*model.LLMResponse{{Content: fcContent("fc-lookup", "lookup", map[string]any{})}},
+		},
+		{
+			name: "canceled run",
+			configure: func(c *llmagent.Config, cancel context.CancelFunc) {
+				c.BeforeModelCallbacks = []llmagent.BeforeModelCallback{
+					func(agent.Context, *model.LLMRequest) (*model.LLMResponse, error) {
+						cancel()
+						return nil, context.Canceled
+					},
+				}
+			},
+			wantErr: context.Canceled,
+		},
+		{
+			name:      "fails with a long-running call open",
+			taskTurns: []*model.LLMResponse{{Content: fcContent("fc-approve", "approve", map[string]any{})}},
+			configure: func(c *llmagent.Config, _ context.CancelFunc) {
+				c.AfterAgentCallbacks = []agent.AfterAgentCallback{
+					func(agent.Context) (*genai.Content, error) { return nil, errModel },
+				}
+			},
+			wantErr: errModel,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			taskLLM := &failingLLM{scriptedLLM: scriptedLLM{turns: tt.taskTurns}, err: errModel}
+			task := makeLLMAgent(t, "doer", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+				c.Model = taskLLM
+				c.Tools = []tool.Tool{lookup, approve}
+				if tt.configure != nil {
+					tt.configure(c, cancel)
+				}
+			})
+			coordLLM := &promptRecorder{scriptedLLM: scriptedLLM{turns: []*model.LLMResponse{
+				{Content: fcContent(fcID, "doer", map[string]any{"request": "x"})},
+			}}}
+			coord := makeLLMAgent(t, "coord", func(c *llmagent.Config) {
+				c.Model = coordLLM
+				c.SubAgents = []agent.Agent{task}
+			})
+			r, err := runner.New(runner.Config{Agent: coord, SessionService: session.InMemoryService(), AppName: "app", AutoCreateSession: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := func(msg string) (answers []map[string]any, runErr error) {
+				for ev, err := range r.Run(ctx, "u", "s", genai.NewContentFromText(msg, genai.RoleUser), agent.RunConfig{}) {
+					if err != nil {
+						runErr = err
+						continue
+					}
+					if ev.Content == nil {
+						continue
+					}
+					for _, p := range ev.Content.Parts {
+						if p.FunctionResponse != nil && p.FunctionResponse.ID == fcID {
+							answers = append(answers, p.FunctionResponse.Response)
+						}
+					}
+				}
+				return answers, runErr
+			}
+
+			answers, err := run("go")
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Errorf("Run() error = %v, want %v", err, tt.wantErr)
+				}
+				if len(answers) != 0 {
+					t.Errorf("got %d answers to the delegation, want none", len(answers))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if len(answers) != 1 {
+				t.Fatalf("got %d answers to the delegation, want 1", len(answers))
+			}
+			if text, _ := answers[0]["error"].(string); !strings.Contains(text, errModel.Error()) {
+				t.Errorf("answer = %v, want an error mentioning %q", answers[0], errModel)
+			}
+
+			taskCalls := taskLLM.callIdx
+			if _, err := run("never mind"); err != nil {
+				t.Fatalf("second Run() error = %v", err)
+			}
+			if taskLLM.callIdx != taskCalls {
+				t.Errorf("the failed task ran again on the next turn")
+			}
+			last := coordLLM.requests[len(coordLLM.requests)-1]
+			if got := last[len(last)-1].Parts[0].Text; got != "never mind" {
+				t.Errorf("last content of the coordinator's request = %q, want the new user message", got)
+			}
+		})
 	}
 }

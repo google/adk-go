@@ -1415,7 +1415,8 @@ func asUserContent(msg *genai.Content) *genai.Content {
 }
 
 // findActiveTaskIsolationScope returns the most recent isolation_scope that has
-// not yet been closed by a successful finish_task FunctionResponse.
+// not yet been closed, either by a successful finish_task FunctionResponse or by
+// the answer to the call that delegated the task, which a failed task gets too.
 func findActiveTaskIsolationScope(sess session.Session) string {
 	if sess == nil {
 		return ""
@@ -1424,10 +1425,21 @@ func findActiveTaskIsolationScope(sess session.Session) string {
 	finished := map[string]struct{}{}
 	for i := events.Len() - 1; i >= 0; i-- {
 		ev := events.At(i)
-		if ev == nil || ev.IsolationScope == "" {
+		if ev == nil {
 			continue
 		}
 		scope := ev.IsolationScope
+		if ev.Author == "user" {
+			for _, fr := range utils.FunctionResponses(ev.Content) {
+				// A delegated task's scope is the ID of the call that started it.
+				if fr != nil && fr.ID != scope {
+					finished[fr.ID] = struct{}{}
+				}
+			}
+		}
+		if scope == "" {
+			continue
+		}
 		for _, fr := range utils.FunctionResponses(ev.Content) {
 			if fr == nil || fr.Name != workflowinternal.FinishTaskToolName {
 				continue
