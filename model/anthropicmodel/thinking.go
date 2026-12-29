@@ -45,13 +45,21 @@ func isThinkingEnabled(tc *genai.ThinkingConfig) bool {
 	return tc != nil && tc.ThinkingBudget != nil && *tc.ThinkingBudget != 0
 }
 
-func buildThinkingParam(cfg *genai.GenerateContentConfig) anthropic.ThinkingConfigParamUnion {
+func buildThinkingParam(modelID string, cfg *genai.GenerateContentConfig) anthropic.ThinkingConfigParamUnion {
 	if cfg == nil || cfg.ThinkingConfig == nil || cfg.ThinkingConfig.ThinkingBudget == nil {
 		return anthropic.ThinkingConfigParamUnion{}
 	}
 	budget := *cfg.ThinkingConfig.ThinkingBudget
 	switch {
 	case budget == 0:
+		// Sonnet 5.5 is the only model that rejects disabled but accepts
+		// between_tools. The prefix also matches versioned IDs such as
+		// claude-sonnet-5-5@20260928. adk-python sends disabled for every
+		// model, so this differs on purpose.
+		if strings.HasPrefix(modelID, "claude-sonnet-5-5") {
+			betweenTools := anthropic.NewThinkingConfigBetweenToolsParam()
+			return anthropic.ThinkingConfigParamUnion{OfBetweenTools: &betweenTools}
+		}
 		disabled := anthropic.NewThinkingConfigDisabledParam()
 		return anthropic.ThinkingConfigParamUnion{OfDisabled: &disabled}
 	case budget < 0:
