@@ -25,6 +25,7 @@
 package traced
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -53,8 +54,12 @@ import (
 func GenerateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	served := genaiprovider.Innermost(m)
 	backend := googlellm.GetGoogleLLMVariant(served)
+	modelName := m.Name()
+	if req != nil { // The model answers a nil request, usually with an error.
+		modelName = cmp.Or(req.Model, modelName)
+	}
 	params := telemetry.GenerateContentParams{
-		ModelName:    m.Name(),
+		ModelName:    modelName,
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
 		Backend:      backend,
