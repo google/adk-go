@@ -141,12 +141,12 @@ func buildSystemBlocks(cfg *genai.GenerateContentConfig) []anthropic.TextBlockPa
 			texts = append(texts, part.Text)
 		}
 	}
-	if len(texts) == 0 {
+	text := strings.Join(texts, "\n\n")
+	if strings.TrimSpace(text) == "" {
+		// Claude rejects a system text block that is empty or only whitespace.
 		return nil
 	}
-	return []anthropic.TextBlockParam{
-		{Text: strings.Join(texts, "\n\n")},
-	}
+	return []anthropic.TextBlockParam{{Text: text}}
 }
 
 func toClaudeRole(role string) anthropic.MessageParamRole {
@@ -182,6 +182,15 @@ func (m *anthropicModel) buildMessages(
 		}
 		role := toClaudeRole(content.Role)
 		blocks, droppedReasons, hadEmptyText := m.convertContentParts(ctx, modelID, role, content.Parts, sanitizer)
+
+		if onlyBlankText(blocks) {
+			if role == anthropic.MessageParamRoleAssistant && len(droppedReasons) == 0 {
+				// Not an error even for the newest turn, or a LoopAgent
+				// would fail on the iteration after a blank reply.
+				continue
+			}
+			blocks, hadEmptyText = nil, true
+		}
 
 		if len(blocks) == 0 && hadEmptyText && len(droppedReasons) == 0 && role == anthropic.MessageParamRoleUser {
 			blocks = append(blocks, anthropic.NewTextBlock("."))
@@ -228,6 +237,19 @@ func (m *anthropicModel) buildMessages(
 	}
 
 	return messages, nil
+}
+
+// onlyBlankText reports whether blocks holds text and nothing else, all of it
+// whitespace. Claude rejects a message like that, and one in the history fails
+// every later request. It accepts whitespace beside other blocks, so that is
+// sent unchanged. adk-python (models/anthropic_llm.py) handles only empty text.
+func onlyBlankText(blocks []anthropic.ContentBlockParamUnion) bool {
+	for _, b := range blocks {
+		if b.OfText == nil || strings.TrimSpace(b.OfText.Text) != "" {
+			return false
+		}
+	}
+	return len(blocks) > 0
 }
 
 func isThinkingBlock(b anthropic.ContentBlockParamUnion) bool {

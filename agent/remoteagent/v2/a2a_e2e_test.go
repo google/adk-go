@@ -1445,8 +1445,14 @@ func TestA2AMultiHopInputRequiredCancellation(t *testing.T) {
 		t.Fatalf("task1.Status.State = %q, want %q", task1.Status.State, a2a.TaskStateInputRequired)
 	}
 
-	// Cancel the task on Server A
+	// Cancel the task on Server A.
 	_, err := clientA.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task1.ID})
+	// TODO(wolo): remove this temporary retry once a2a-go fixes the race
+	// between input-required delivery and unregistering the execution
+	// (https://github.com/a2aproject/a2a-go/pull/588).
+	if errors.Is(err, a2a.ErrTaskNotCancelable) {
+		_, err = clientA.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task1.ID})
+	}
 	if err != nil {
 		t.Fatalf("client.CancelTask() error = %v", err)
 	}

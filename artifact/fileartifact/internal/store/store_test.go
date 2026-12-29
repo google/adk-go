@@ -148,8 +148,8 @@ func TestSavePreservesRawCustomMetadataJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VersionInfo() failed: %v", err)
 	}
-	if _, ok := gotInfo.CustomMetadata["big"].(float64); !ok {
-		t.Errorf("VersionInfo() CustomMetadata[big] type = %T, want float64", gotInfo.CustomMetadata["big"])
+	if got, ok := gotInfo.CustomMetadata["big"].(json.Number); !ok || got != "9007199254740993" {
+		t.Errorf("VersionInfo() CustomMetadata[big] type = %T (exact match: %v), want json.Number", gotInfo.CustomMetadata["big"], ok && got == "9007199254740993")
 	}
 	if gotInfo.CustomMetadata["flag"] != true {
 		t.Errorf("VersionInfo() CustomMetadata[flag] = %v, want true", gotInfo.CustomMetadata["flag"])
@@ -412,7 +412,7 @@ func TestStoreSaveLoadVersionsVersionInfoDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VersionInfo(latest) failed: %v", err)
 	}
-	if info.Version != 10 || info.CorruptMetadata || info.CustomMetadata["step"] != float64(10) {
+	if info.Version != 10 || info.CorruptMetadata || info.CustomMetadata["step"] != json.Number("10") {
 		t.Errorf("VersionInfo(latest) = %+v", info)
 	}
 	if info.Metadata.FileName != "" || info.Metadata.Version != 0 || info.Metadata.CanonicalURI != "" {

@@ -186,6 +186,11 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// Claude rejects a message that holds nothing but whitespace text. A user turn
+// like that is sent as the placeholder ".", as one with only empty text is, and
+// an assistant turn is left out. A system instruction that is only whitespace
+// is left out too.
+//
 // A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
 // set when the response is the agent flow's report of a failed tool call,
 // `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
