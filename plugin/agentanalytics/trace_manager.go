@@ -4764,9 +4764,8 @@ func (inv *invocationTrace) launcherLockedCounted(act any, excluded []bool) (int
 //     segment can also have launched id, even on an ancestor branch. Other
 //     spans at selected.path must be on or below selected's branch unless
 //     id and selected share an inherited path (see spanQualifiesForOwner).
-//     Above selected.path only the directly enclosing workflow qualifies,
-//     with at most one node segment below it. A FunctionNode running
-//     selected must do so directly, without an intervening agent.
+//     Above selected.path, match the nearest enclosing workflow even
+//     through agent wrappers or multiple dynamic node segments.
 //   - When selected is a workflow activation (at empty or non-empty caller path
 //     selected.path) and insideWorkflowNode(id.path, selected) matches an exact
 //     "<selected.name>@1" path segment right below selected.path, only spans
@@ -4921,11 +4920,15 @@ func directlyEnclosesSelected(rec, selected *spanRecord, path string) bool {
 		node := path[len(selected.path)+1:]
 		return !strings.Contains(node, "/") && node != selected.name+"@1"
 	}
-	// A FunctionNode adds one segment before running selected directly.
-	// This case does not cover wrappers or multi-segment dynamic children.
-	parent := selected.parent
-	return path == selected.path && parent != nil && parent.isWorkflow && parent.name == rec.name && parent.path == rec.path &&
-		!strings.Contains(rest[len(rec.name)+len("@1/"):], "/")
+	// A detached child can outlive its AgentNode or run deeper inside a
+	// dynamic node. Only the nearest enclosing workflow can distinguish
+	// competing runs from outer callers. Skip intervening agent wrappers.
+	for anc := selected.parent; anc != nil && anc.kind == spanKindAgent; anc = anc.parent {
+		if insideWorkflowNode(selected.path, anc) {
+			return anc.name == rec.name && anc.path == rec.path
+		}
+	}
+	return false
 }
 
 func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity, selected *spanRecord, requireSelected, requireWorkflowNode bool) bool {
