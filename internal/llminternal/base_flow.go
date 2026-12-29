@@ -133,6 +133,12 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 	return func(yield func(*session.Event, error) bool) {
 		thoughtOnlyTurns := 0
 		for {
+			// A processor that ran in an earlier step can end the invocation, as
+			// authPreprocessor does when it asks for a credential; the next step must
+			// not start on an invocation that already ended.
+			if ctx.Ended() {
+				return
+			}
 			var lastEvent *session.Event
 			for ev, err := range f.runOneStep(ctx) {
 				if err != nil {
@@ -364,6 +370,12 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			if ev.Actions.TransferToAgent == "" {
 				return
 			}
+			// yieldWithAuthRequest ends the invocation when a tool in the same batch asks
+			// for a credential. The transfer target must not run then: the turn is paused,
+			// not handed over.
+			if ctx.Ended() {
+				return
+			}
 			nextAgent := f.agentToRun(ctx, ev.Actions.TransferToAgent)
 			if nextAgent == nil {
 				yield(nil, fmt.Errorf("failed to find agent: %s", ev.Actions.TransferToAgent))
@@ -389,6 +401,12 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 
 func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
+		// A processor such as authPreprocessor can end the invocation, and the caller can
+		// hand in an invocation that already ended. Either way nothing after it belongs to
+		// this turn, so stop instead of running the remaining processors and tools.
+		if ctx.Ended() {
+			return
+		}
 		// apply request processor functions to the request in the configured order.
 		for _, processor := range f.RequestProcessors {
 			for ev, err := range processor(ctx, req, f) {
@@ -400,8 +418,13 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 					return
 				}
 			}
+			if ctx.Ended() {
+				return
+			}
 		}
-
+		if ctx.Ended() {
+			return
+		}
 		if err := toolPreprocess(ctx, req, f.Tools); err != nil {
 			yield(nil, err)
 			return

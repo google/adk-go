@@ -211,6 +211,12 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 		}
 	}
 
+	// preprocess can end the invocation, as authPreprocessor does when it asks for a
+	// credential. Dialing the live model then would start a turn that is already paused.
+	if ctx.Ended() {
+		return
+	}
+
 	// Snapshot tools after preprocess (toolProcessor populates r.flow.Tools).
 	r.tools = make(map[string]tool.Tool, len(r.flow.Tools))
 	for _, t := range r.flow.Tools {

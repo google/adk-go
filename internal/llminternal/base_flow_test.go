@@ -22,6 +22,7 @@ import (
 	"iter"
 	"log"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2608,5 +2609,84 @@ func TestCallLLMEventIDFollowsAfterModelReplacement(t *testing.T) {
 				t.Errorf("drew %d ids from the provider, want %d", draws, tc.wantDraws)
 			}
 		})
+	}
+}
+
+// TestPreprocessStopsWhenTheInvocationEnded covers issue #3290: a request
+// processor such as authPreprocessor ends the invocation when the tool it runs
+// asks for a credential, and the processors after it, toolPreprocess and
+// toolsetPreprocess used to run anyway, on a turn that is already paused.
+func TestPreprocessStopsWhenTheInvocationEnded(t *testing.T) {
+	var ran []string
+	recorder := func(name string) func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+		return func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				ran = append(ran, name)
+				yield(session.NewEvent(t.Context(), "inv"), nil)
+			}
+		}
+	}
+	endInvocation := func(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+		return func(yield func(*session.Event, error) bool) {
+			ran = append(ran, "auth")
+			ctx.EndInvocation()
+			yield(session.NewEvent(t.Context(), "inv"), nil)
+		}
+	}
+
+	t.Run("a processor ends the invocation", func(t *testing.T) {
+		ran = nil
+		f := &Flow{RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+			endInvocation, recorder("after"),
+		}}
+		ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: &mockLLMAgent{s: &State{}}})
+
+		for _, err := range f.preprocess(ctx, &model.LLMRequest{}) {
+			if err != nil {
+				t.Fatalf("preprocess() error = %v, want none", err)
+			}
+		}
+
+		if want := []string{"auth"}; !slices.Equal(ran, want) {
+			t.Errorf("processors that ran = %v, want %v: nothing may run after the invocation ended", ran, want)
+		}
+	})
+
+	t.Run("the invocation ended before preprocess", func(t *testing.T) {
+		ran = nil
+		f := &Flow{RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+			recorder("first"),
+		}}
+		ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+			Agent:         &mockLLMAgent{s: &State{}},
+			EndInvocation: true,
+		})
+
+		for _, err := range f.preprocess(ctx, &model.LLMRequest{}) {
+			if err != nil {
+				t.Fatalf("preprocess() error = %v, want none", err)
+			}
+		}
+
+		if len(ran) != 0 {
+			t.Errorf("processors that ran = %v, want none: the invocation had already ended", ran)
+		}
+	})
+}
+
+// TestRunDoesNotStartAStepOnAnEndedInvocation covers issue #3290: Run used to
+// enter runOneStep on an invocation that had already ended, which fails with
+// ErrModelNotConfigured when the Flow has no model, as a paused agent does not.
+func TestRunDoesNotStartAStepOnAnEndedInvocation(t *testing.T) {
+	f := &Flow{}
+	ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent:         &mockLLMAgent{s: &State{}},
+		EndInvocation: true,
+	})
+
+	for _, err := range f.Run(ctx) {
+		if err != nil {
+			t.Fatalf("Run() error = %v, want none: a step must not start on an ended invocation", err)
+		}
 	}
 }
