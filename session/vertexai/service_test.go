@@ -52,7 +52,6 @@ const (
 	UserID    = "test-user"
 )
 
-
 // recordedClockService pins the clock that AppendEvent stamps a timestamp-less
 // event with to the zero time, the value the suite's replays were recorded
 // with. They predate the stamping, so every event the suite appends without a
