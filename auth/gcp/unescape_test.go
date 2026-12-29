@@ -606,3 +606,103 @@ func TestSecretSpanningOurOwnMarkerIsNotShown(t *testing.T) {
 		})
 	}
 }
+
+// TestEscapedSecretSplitByAnotherSecret pins the per-secret check in showable
+// across containment, escape collisions, case-folding length changes,
+// multi-pass escapes, unrelated escapes, and truncation boundaries.
+func TestEscapedSecretSplitByAnotherSecret(t *testing.T) {
+	t.Parallel()
+	const uri = "https://my-app.test/oauth/callback"
+	for _, tc := range []struct {
+		name    string
+		body    string
+		secrets []string
+		want    string
+	}{{
+		name:    "escaped URI split by UserID is decoded and scrubbed",
+		body:    `error at https:\/\/my-app.test\/oauth\/callback`,
+		secrets: []string{"app", uri},
+		want:    "error at " + redactedMarker,
+	}, {
+		name:    "escaped and plain copies of URI are both scrubbed",
+		body:    `error at https:\/\/my-app.test\/oauth\/callback and ` + uri,
+		secrets: []string{"app", uri},
+		want:    "error at " + redactedMarker + " and " + redactedMarker,
+	}, {
+		name:    "doubly escaped URI split by UserID is withheld",
+		body:    `error at https:\\\/\\\/my-app.test\\\/oauth\\\/callback`,
+		secrets: []string{"app", uri},
+		want:    withheldText,
+	}, {
+		name:    "one-pass decode still split by another secret is withheld",
+		body:    `prior\u002dtok https:\\\/\\\/my-\u005cu006\u0031pp.test\\\/oauth\\\/callback`,
+		secrets: []string{"pp", uri, "prior-tok"},
+		want:    withheldText,
+	}, {
+		name:    "unrelated unicode escape with UserID only stays scrubbed",
+		body:    `permission denied for alice on \u0027projects/p\u0027`,
+		secrets: []string{"alice", "https://cb.test/u/alice/done"},
+		want:    `permission denied for ` + redactedMarker + ` on \u0027projects/p\u0027`,
+	}, {
+		name:    "unrelated slash escape in JSON with UserID only stays scrubbed",
+		body:    `{"error":"denied for alice; see https:\/\/cloud.google.com\/docs"}`,
+		secrets: []string{"alice", "https://cb.test/u/alice/done"},
+		want:    `{"error":"denied for ` + redactedMarker + `; see https:\/\/cloud.google.com\/docs"}`,
+	}, {
+		name:    "non-decoded JSON escapes with UserID only stay scrubbed",
+		body:    `{"error":"denied for \"alice\"\ntry later"}`,
+		secrets: []string{"alice", "https://cb.test/u/alice/done"},
+		want:    `{"error":"denied for \"` + redactedMarker + `\"\ntry later"}`,
+	}, {
+		name:    "non-contained secret matching escape digits does not split URI",
+		body:    `error at https:\u002f\u002fmy-app.test\u002foauth\u002fcallback`,
+		secrets: []string{"002f", uri},
+		want:    "error at " + redactedMarker,
+	}, {
+		name:    "overlapping non-contained secret does not leave escaped URI visible",
+		body:    `error at https:\/\/my-app.test\/oauth\/callback#1`,
+		secrets: []string{"callback#1", uri},
+		want:    "error at " + redactedMarker,
+	}, {
+		name:    "case-folding length change does not skip per-secret check",
+		body:    `error at https:\/\/a.co\/` + strings.Repeat("i", 14),
+		secrets: []string{strings.Repeat("\u0130", 14), "https://a.co/" + strings.Repeat("i", 14)},
+		want:    "error at " + redactedMarker,
+	}, {
+		name:    "escaped UserID inside escaped URI is withheld",
+		body:    `error at https:\/\/cb.test\/u\/alice\/bob\/done`,
+		secrets: []string{`alice\/bob`, "https://cb.test/u/alice/bob/done"},
+		want:    withheldText,
+	}, {
+		name:    "empty secret alongside split URI still decodes and scrubs",
+		body:    `error at https:\/\/my-app.test\/oauth\/callback`,
+		secrets: []string{"", "app", uri},
+		want:    "error at " + redactedMarker,
+	}, {
+		name:    "body case-folding below cap still catches split escaped URI",
+		body:    strings.Repeat("\u0130", 505) + `https:\/\/my-app.test\/oauth\/callback`,
+		secrets: []string{"app", uri},
+		want:    strings.Repeat("i", 505) + redactedMarker,
+	}, {
+		name:    "single-secret marker expansion past cap still catches escaped secret",
+		body:    strings.Repeat("xbx ", 110) + `xb\u0078`,
+		secrets: []string{"b", "xbx", "xbx "},
+		want:    redactedMarker,
+	}, {
+		name:    "straddling escaped URI split by UserID is decoded and scrubbed",
+		body:    strings.Repeat("x", 1014) + `https:\/\/my-app.test\/oauth\/callback`,
+		secrets: []string{"app", uri},
+		want:    strings.Repeat("x", 1014) + redactedMarker + "...",
+	}, {
+		name:    "ellipsis completing a secret broken by another secret is withheld",
+		body:    strings.Repeat("x", 1019) + "alicey",
+		secrets: []string{"i", "alice..."},
+		want:    withheldText,
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := redactedForError(tc.body, tc.secrets...); got != tc.want {
+				t.Errorf("redactedForError() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

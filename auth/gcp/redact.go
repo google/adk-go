@@ -87,12 +87,11 @@ const maxScrubbableSecret = 4096
 // decoded is examined in full and can still be shown. 120,000 bytes of \u0041
 // decode to 20,000 and come back scrubbed rather than withheld.
 //
-// The ContinueURI is covered less thoroughly than the UserID in one shape. Where
-// the UserID is a substring of the URI and the service escapes the URI so the
-// scrub cannot match it, the UserID's marker lands inside the URI and the rest of
-// the URI stays visible around it. The contract holds as stated, since this
-// package's decoder does not reconstruct the URI from what is returned, but a
-// reader sees most of it: https://github.com/google/adk-go/issues/1539.
+// Checking each candidate with every secret scrubbed alone as well prevents one
+// secret's marker from breaking an occurrence of another — for example, a
+// UserID inside an escaped ContinueURI — so failing it rejects candidate 1
+// (falling through to candidate 2, decoded one pass, when u != s) and
+// withholds candidate 2.
 //
 // Two things here look like they could be simpler and cannot be.
 //
@@ -170,8 +169,15 @@ func showable(s string, secrets []string) (string, bool) {
 	// Past the window there is no answer to give, only a guess, so the response is
 	// withheld unexamined — see [maxStraddleWindow]. The redact below therefore
 	// runs only on text already known to be within that bound.
-	if truncated && (!fitsStraddleWindow(s) || recoverable(redact(s, secrets...), secrets)) {
-		return "", false
+	var full string
+	if truncated {
+		if !fitsStraddleWindow(s) {
+			return "", false
+		}
+		full = redact(s, secrets...)
+		if recoverable(full, secrets) {
+			return "", false
+		}
 	}
 	// Checked AFTER the cap, so what is examined is exactly what is returned. The
 	// cap is not neutral: its ellipsis is appended text, and appended text can
@@ -179,6 +185,38 @@ func showable(s string, secrets []string) (string, bool) {
 	// in a dot is completed by the first character of "...".
 	if recoverable(out, secrets) {
 		return "", false
+	}
+	// Scrubbing all secrets together can hide one secret from recoverable by
+	// placing another secret's marker inside it (for example, a UserID inside
+	// an escaped ContinueURI, or breaking a secret completed by truncation's
+	// ellipsis). Check each secret scrubbed alone, using that single-secret
+	// call's own truncation flag because case-folding shrinkage or marker
+	// expansion can truncate it even when the combined result was not.
+	var nonEmpty int
+	for _, v := range secrets {
+		if v != "" {
+			nonEmpty++
+		}
+	}
+	if nonEmpty > 1 {
+		for _, v := range secrets {
+			if v == "" {
+				continue
+			}
+			single := []string{v}
+			outV, truncV := redactWithinLimit(s, v)
+			if outV != out && recoverable(outV, single) {
+				return "", false
+			}
+			if truncV {
+				// Any s past maxStraddleWindow already set truncated above (even
+				// under Unicode's 3:1 lowercase shrinkage, U+212A -> "k") and
+				// returned at the fitsStraddleWindow check, so s fits here.
+				if fullV := redact(s, v); (!truncated || fullV != full) && recoverable(fullV, single) {
+					return "", false
+				}
+			}
+		}
 	}
 	return out, true
 }
