@@ -994,6 +994,72 @@ func TestHandleFunctionCalls_ExecuteToolSpanTelemetry(t *testing.T) {
 	}
 }
 
+// The span of a call whose response comes later still says which call it was.
+func TestHandleFunctionCalls_SpanOfACallWithoutAResponse(t *testing.T) {
+	longRunning, err := functiontool.New(functiontool.Config{Name: "ask_manager", Description: "asks", IsLongRunning: true},
+		func(agent.Context, struct{}) (map[string]any, error) { return nil, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := agent.New(agent.Config{Name: "tool_agent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tl := range []tool.Tool{longRunning, deferringTool{}} {
+		for _, tc := range []struct {
+			schema    string
+			resultKey attribute.Key
+			// wantResult is what the schema records for a call without a
+			// response. The default one leaves the attribute out.
+			wantResult string
+		}{
+			{schema: "otel_semconv_1_44", resultKey: "gen_ai.tool.call.result"},
+			{schema: "otel_semconv_1_36", resultKey: "gcp.vertex.agent.tool_response", wantResult: "<not specified>"},
+		} {
+			t.Run(tl.Name()+"_"+tc.schema, func(t *testing.T) {
+				t.Cleanup(telemetry.ApplyEnv)
+				t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", tc.schema)
+				t.Setenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY")
+				telemetry.ApplyEnv()
+				spans := tracetest.NewInMemoryExporter()
+				telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+
+				ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: ag})
+				resp := &model.LLMResponse{Content: &genai.Content{
+					Role:  genai.RoleModel,
+					Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: tl.Name()}}},
+				}}
+				ev, err := (&Flow{}).handleFunctionCalls(ctx, map[string]tool.Tool{tl.Name(): tl}, resp, nil)
+				if err != nil {
+					t.Fatalf("handleFunctionCalls() error = %v", err)
+				}
+				if ev != nil {
+					t.Fatalf("handleFunctionCalls() = %+v, want no response event", ev)
+				}
+
+				gotSpans := spans.GetSpans()
+				if len(gotSpans) != 1 {
+					t.Fatalf("got %d spans, want 1", len(gotSpans))
+				}
+				if got := gotSpans[0].Status.Code; got != codes.Unset {
+					t.Errorf("span status = %v, want %v", got, codes.Unset)
+				}
+				attrs := attribute.NewSet(gotSpans[0].Attributes...)
+				for key, want := range map[attribute.Key]string{
+					semconv.GenAIToolCallIDKey:      "call-1",
+					semconv.GenAIToolDescriptionKey: tl.Description(),
+					tc.resultKey:                    tc.wantResult,
+				} {
+					if got, _ := attrs.Value(key); got.AsString() != want {
+						t.Errorf("span %s = %q, want %q", key, got.AsString(), want)
+					}
+				}
+			})
+		}
+	}
+}
+
 type panickingMetadataTool struct{}
 
 func (panickingMetadataTool) Name() string        { return "panicking_meta" }
