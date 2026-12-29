@@ -41136,9 +41136,9 @@ func TestParentForRunLocked_NonemptyCallerPathWorkflowEvidence(t *testing.T) {
 			if tc.innerSelected {
 				selected.path = "fn@1/source_wf@1"
 				selected.branch, leaf.branch = "", ""
-				if spanQualifiesForOwner(outer, nil, leaf, selected, true, false) {
-					t.Fatal("outer workflow qualified above the enclosing node")
-				}
+			}
+			if spanQualifiesForOwner(outer, nil, leaf, selected, true, false) {
+				t.Fatal("outer workflow qualified above the enclosing node")
 			}
 			if tc.deeper {
 				// The workflow wrapper is gone, but its child is still open.
@@ -41330,5 +41330,31 @@ func testDetachedLeaf(t *testing.T, innerSelected bool) {
 	selectedID := onlyAgentRow(t, rows, EventAgentStarting, "selected_agent")["span_id"]
 	if got := onlyAgentRow(t, rows, EventAgentStarting, "leaf")["parent_span_id"]; got != rootID {
 		t.Errorf("leaf parent_span_id = %v, want root %v (selected_agent %v)", got, rootID, selectedID)
+	}
+}
+
+func TestParentForRunLocked_ConcurrentWorkflowWithOneActiveNode(t *testing.T) {
+	for _, tc := range []struct {
+		name, caller, selectedPath, leafPath string
+	}{
+		{"deeper workflow", "", "fn@1", "fn@1/source_wf@1/inner_node@1"},
+		{"agent node", "", "fn@1", "fn@1/X@1"},
+		{"nested agent node", "outer@1", "outer@1/fn@1", "outer@1/fn@1/X@1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := newInvocationTraceWithSpan(trace.SpanContext{}, "trace", time.Now())
+			root := &spanRecord{spanID: "root", kind: spanKindAgent, name: "root", parent: inv.agentStack[0], goroutineID: 100}
+			idle := &spanRecord{spanID: "idle", kind: spanKindAgent, name: "fn", path: tc.caller, isWorkflow: true, nonLLM: true, parent: root, goroutineID: 101}
+			active := &spanRecord{spanID: "active", kind: spanKindAgent, name: "fn", path: tc.caller, isWorkflow: true, nonLLM: true, parent: root, goroutineID: 102}
+			selected := &spanRecord{spanID: "selected", kind: spanKindAgent, name: "X", path: tc.selectedPath, parent: active, goroutineID: 103}
+			inv.agentStack = append(inv.agentStack, root, idle, active, selected)
+			leaf := identity{agentName: "leaf", path: tc.leafPath}
+			if got := inv.parentFor(leaf); got != selected {
+				t.Fatalf("parentFor precondition = %s, want %s", got.spanID, selected.spanID)
+			}
+			if got := inv.parentForRunLocked(leaf, nil, 500, goroutineOrigin{parent: 499}, nil); got != selected {
+				t.Errorf("detached leaf parent = %s, want %s", got.spanID, selected.spanID)
+			}
+		})
 	}
 }

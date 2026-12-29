@@ -4764,7 +4764,9 @@ func (inv *invocationTrace) launcherLockedCounted(act any, excluded []bool) (int
 //     segment can also have launched id, even on an ancestor branch. Other
 //     spans at selected.path must be on or below selected's branch unless
 //     id and selected share an inherited path (see spanQualifiesForOwner).
-//     Above selected.path only the directly enclosing workflow qualifies.
+//     Above selected.path only the directly enclosing workflow qualifies,
+//     with at most one node segment below it. A FunctionNode running
+//     selected must do so directly, without an intervening agent.
 //   - When selected is a workflow activation (at empty or non-empty caller path
 //     selected.path) and insideWorkflowNode(id.path, selected) matches an exact
 //     "<selected.name>@1" path segment right below selected.path, only spans
@@ -4900,7 +4902,7 @@ func isPeerLookalikeGroup(recs []*spanRecord, id identity) bool {
 // A concurrent run of the enclosing workflow may still be executing a
 // function node without an open child agent. Do not count outer workflows
 // that merely match an earlier segment of the same path.
-func directlyEnclosesSelected(rec, selected *spanRecord) bool {
+func directlyEnclosesSelected(rec, selected *spanRecord, path string) bool {
 	if !insideWorkflowNode(selected.path, rec) {
 		return false
 	}
@@ -4909,11 +4911,20 @@ func directlyEnclosesSelected(rec, selected *spanRecord) bool {
 		rest = rest[len(rec.path)+1:]
 	}
 	if len(rest) == len(rec.name)+len("@1") {
-		return true
+		if path == selected.path {
+			return true
+		}
+		if !hasPathSegmentPrefix(path, selected.path) {
+			return false
+		}
+		// A deeper workflow or selected's own agent node rules out an idle run.
+		node := path[len(selected.path)+1:]
+		return !strings.Contains(node, "/") && node != selected.name+"@1"
 	}
-	// A FunctionNode adds its own segment before running the agent.
+	// A FunctionNode adds one segment before running selected directly.
+	// This case does not cover wrappers or multi-segment dynamic children.
 	parent := selected.parent
-	return parent != nil && parent.isWorkflow && parent.name == rec.name && parent.path == rec.path &&
+	return path == selected.path && parent != nil && parent.isWorkflow && parent.name == rec.name && parent.path == rec.path &&
 		!strings.Contains(rest[len(rec.name)+len("@1/"):], "/")
 }
 
@@ -4934,7 +4945,7 @@ func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity
 			if !atOrBelowPath(id.path, rec.path) {
 				return false
 			}
-			return atOrBelowPath(rec.path, selected.path) || directlyEnclosesSelected(rec, selected)
+			return atOrBelowPath(rec.path, selected.path) || directlyEnclosesSelected(rec, selected, id.path)
 		}
 		// A matching workflow or a deeper enclosing span is evidence that
 		// this worker entered the node. An idle peer at the caller is not.
