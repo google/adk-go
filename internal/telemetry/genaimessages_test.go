@@ -846,11 +846,11 @@ func TestTruthyValueDoesNotPutContentOnSpans(t *testing.T) {
 		Response: &model.LLMResponse{Content: &genai.Content{Parts: []*genai.Part{{Text: "canary"}}}},
 	})
 	span.End()
-	_, span = StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "t", Args: map[string]any{"a": "canary"}})
-	TraceToolResult(span, TraceToolResultParams{ResponseEvent: &session.Event{LLMResponse: model.LLMResponse{
+	_, toolSpan := StartExecuteToolSpan(t.Context(), StartExecuteToolSpanParams{ToolName: "t", Args: map[string]any{"a": "canary"}})
+	TraceToolResult(toolSpan, TraceToolResultParams{ResponseEvent: &session.Event{LLMResponse: model.LLMResponse{
 		Content: &genai.Content{Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{Response: map[string]any{"r": "canary"}}}}},
 	}}})
-	span.End()
+	toolSpan.End()
 
 	for _, s := range exporter.GetSpans() {
 		for _, attr := range s.Attributes {

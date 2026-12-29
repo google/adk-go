@@ -13,6 +13,14 @@
 // limitations under the License.
 
 // Package parallelagent provides an agent that runs its sub-agents in parallel.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// fan-out [google.golang.org/adk/v2/workflow] edges instead (for example, wrap
+// each agent with [google.golang.org/adk/v2/workflow.NewAgentNode], fan out
+// from [google.golang.org/adk/v2/workflow.Start] with
+// [google.golang.org/adk/v2/workflow.EdgeBuilder.AddFanOut], and optionally
+// join results with [google.golang.org/adk/v2/workflow.NewJoinNode] and
+// [google.golang.org/adk/v2/workflow.EdgeBuilder.AddFanIn]).
 package parallelagent
 
 import (
@@ -20,18 +28,23 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime/debug"
 	"sync/atomic"
 
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"google.golang.org/adk/v2/agent"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
 
 // Config defines the configuration for a ParallelAgent.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.Config] instead.
 type Config struct {
 	// Basic agent setup.
 	AgentConfig agent.Config
@@ -68,6 +81,14 @@ type Config struct {
 // inside them, counts. Neither does the context error a branch ends with when
 // it is canceled while handing over an event. Escalations from deeper agents
 // are passed through and do not stop this agent.
+//
+// A panic in a sub-agent's Run fails its branch with an error, which counts
+// once the branch has recovered the panic. The error does not carry the panic
+// value.
+//
+// Deprecated: Use [google.golang.org/adk/v2/agent/workflowagent.New] with
+// fan-out [google.golang.org/adk/v2/workflow] edges and
+// [google.golang.org/adk/v2/workflow.JoinNode] instead.
 func New(cfg Config) (agent.Agent, error) {
 	if cfg.AgentConfig.Run != nil {
 		return nil, fmt.Errorf("ParallelAgent doesn't allow custom Run implementations")
@@ -103,9 +124,10 @@ func run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 		errGroup, errGroupCtx = errgroup.WithContext(subAgentsCtx)
 		doneChan              = make(chan bool)
 		resultsChan           = make(chan result)
-		// The first error to count: one a sub-agent yielded, or one a
-		// ParallelAgent below reported through the relay. It is recorded
-		// before that sub-agent's Run unwinds. The escalation path
+		// The first error to count: one a sub-agent yielded, one a
+		// ParallelAgent below reported through the relay, or one for a
+		// recovered panic. The first two are recorded before that
+		// sub-agent's Run unwinds, the last one after. The escalation path
 		// seals it with errSealed, so errors from the branches it cancels are
 		// neither recorded nor reported.
 		firstErr atomic.Pointer[error]
@@ -126,7 +148,7 @@ func run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 		if ctx.Branch() != "" {
 			branch = fmt.Sprintf("%s.%s", ctx.Branch(), branch)
 		}
-		errGroup.Go(func() error {
+		errGroup.Go(func() (err error) {
 			wrap := func(err error) error {
 				return fmt.Errorf("failed to run sub-agent %q: %w", subAgent.Name(), err)
 			}
@@ -142,6 +164,20 @@ func run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
 					utils.ReportErr(ctx, err)
 				}
 			}
+			// A panic that reaches this goroutine would end the process, so
+			// the branch fails with an error instead. The panic value can
+			// carry anything the sub-agent held, and the run error can reach
+			// REST clients and models: the error is a generic one, and the
+			// value and the stack go to telemetry.RecordPanic, which records
+			// them on the span only when content capture allows it.
+			defer func() {
+				if r := recover(); r != nil {
+					panicErr := errors.New("panicked")
+					telemetry.RecordPanic(trace.SpanFromContext(ctx), wrap(fmt.Errorf("panicked: %v\nstack: %s", r, debug.Stack())))
+					onErr(panicErr)
+					err = wrap(panicErr)
+				}
+			}()
 			// A ParallelAgent below subAgent reports its error here as soon as
 			// it records it, if every agent in between passed the relay on.
 			relayCtx := utils.WithErrRelay(errGroupCtx, ctx.InvocationID(), subAgent, onErr)

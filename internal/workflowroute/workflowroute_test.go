@@ -49,3 +49,22 @@ func TestRegisterAndValidate(t *testing.T) {
 		t.Fatalf("Validate(targetNode) error = %v, want %v", err, sentinel)
 	}
 }
+
+func TestKindsAreDistinct(t *testing.T) {
+	kinds := []workflowroute.Kind{
+		workflowroute.KindString,
+		workflowroute.KindBool,
+		workflowroute.KindInt,
+		workflowroute.KindOther,
+	}
+	seen := make(map[workflowroute.Kind]struct{}, len(kinds))
+	for _, k := range kinds {
+		if k == 0 {
+			t.Fatalf("expected non-zero Kind, got %v", k)
+		}
+		if _, dup := seen[k]; dup {
+			t.Fatalf("duplicate Kind value %v", k)
+		}
+		seen[k] = struct{}{}
+	}
+}

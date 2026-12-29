@@ -17,7 +17,6 @@ package llminternal
 import (
 	"context"
 	"iter"
-	"maps"
 	"reflect"
 	"strings"
 
@@ -191,6 +190,13 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 		part.FunctionCall.ID = s.currentFunctionID
 	}
 	for _, arg := range part.FunctionCall.PartialArgs {
+		if arg == nil {
+			continue
+		}
+		if path, container := closedContainer(arg); container != nil {
+			s.setEmptyContainer(path, container)
+			continue
+		}
 		segments, ok := parseJSONPath(arg.JsonPath)
 		if !ok {
 			continue
@@ -208,6 +214,37 @@ func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *gen
 	s.flushFunctionCallToSequence()
 }
 
+// closedContainer reports the path and empty value of the array or object that
+// arg closes. Gemini ends a container with a valueless argument whose path has
+// a "[]" or "{}" suffix. The container is nil for any other argument.
+func closedContainer(arg *genai.PartialArg) (path string, container any) {
+	if arg.StringValue != "" || arg.NumberValue != nil || arg.BoolValue != nil || arg.NULLValue != "" {
+		return "", nil
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "[]"); ok {
+		return path, []any{}
+	}
+	if path, ok := strings.CutSuffix(arg.JsonPath, "{}"); ok {
+		return path, map[string]any{}
+	}
+	return "", nil
+}
+
+// setEmptyContainer writes container at path unless the call already has a
+// value there, which means elements were streamed before the closing argument.
+func (s *streamingResponseAggregator) setEmptyContainer(path string, container any) {
+	segments, ok := parseJSONPath(path)
+	if !ok {
+		return
+	}
+	existing, found := valueByPath(s.currentFunctionArgs, segments)
+	// A nil array element is the gap setInto leaves before a later index.
+	isGap := existing == nil && segments[len(segments)-1].isIndex
+	if !found || isGap {
+		s.setValueByPath(segments, container)
+	}
+}
+
 func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.PartialArg, segments []pathSegment) (any, bool) {
 	var value any
 	var hasValue bool
@@ -220,12 +257,18 @@ func (s *streamingResponseAggregator) getValueFromPartialArg(partialArg *genai.P
 		// append this one to whatever of it has already been assembled.
 		existingValue, _ := valueByPath(s.currentFunctionArgs, segments)
 
-		// Append to existing string or set new value
-		if str, ok := existingValue.(string); ok {
-			value = str + stringChunk
-		} else {
-			value = stringChunk
+		// Append to the existing builder, or start a new one. Concatenating a
+		// string per chunk recopies the whole argument each time and makes a
+		// long streamed argument quadratic in the number of chunks.
+		b, ok := existingValue.(*strings.Builder)
+		if !ok {
+			b = &strings.Builder{}
+			if str, ok := existingValue.(string); ok {
+				b.WriteString(str)
+			}
 		}
+		b.WriteString(stringChunk)
+		value = b
 	} else if partialArg.NumberValue != nil {
 		value = *partialArg.NumberValue
 		hasValue = true
@@ -454,11 +497,33 @@ func (s *streamingResponseAggregator) flushTextBufferToSequence() {
 	}
 }
 
+// materializeFunctionArgs replaces the *strings.Builder placeholders in a
+// function call's assembled arguments with their completed strings.
+func materializeFunctionArgs(args any) any {
+	switch v := args.(type) {
+	case *strings.Builder:
+		return v.String()
+	case map[string]any:
+		for key, value := range v {
+			v[key] = materializeFunctionArgs(value)
+		}
+	case []any:
+		for i, value := range v {
+			v[i] = materializeFunctionArgs(value)
+		}
+	}
+	return args
+}
+
 func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 	if s.currentFunctionName != "" {
+		var args map[string]any
+		if s.currentFunctionArgs != nil {
+			args, _ = materializeFunctionArgs(s.currentFunctionArgs).(map[string]any)
+		}
 		fc := &genai.FunctionCall{
 			Name: s.currentFunctionName,
-			Args: maps.Clone(s.currentFunctionArgs),
+			Args: args,
 			ID:   s.currentFunctionID,
 		}
 

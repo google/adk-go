@@ -19,10 +19,16 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
+
+	"google.golang.org/adk/v2/agent"
 )
 
 const (
@@ -834,6 +840,7 @@ func TestExecuteSQL_WriteModeDescription(t *testing.T) {
 		{mode: "", want: executeSQLDescription},
 		{mode: WriteModeBlocked, want: executeSQLDescription},
 		{mode: WriteModeAllowed, want: executeSQLWriteModeDescription},
+		{mode: WriteModeProtected, want: executeSQLProtectedWriteModeDescription},
 	}
 	for _, tc := range tests {
 		f := newFakeBigQuery(t, nil)
@@ -845,6 +852,9 @@ func TestExecuteSQL_WriteModeDescription(t *testing.T) {
 	}
 	if !strings.Contains(executeSQLWriteModeDescription, "CREATE TABLE") || strings.Contains(executeSQLDescription, "CREATE TABLE") {
 		t.Errorf("only the write mode description should show a CREATE TABLE example")
+	}
+	if !strings.Contains(executeSQLProtectedWriteModeDescription, "CREATE TEMP TABLE") {
+		t.Errorf("the protected write mode description should show a CREATE TEMP TABLE example")
 	}
 }
 
@@ -874,7 +884,7 @@ func TestNew_RejectsInvalidQueryConfig(t *testing.T) {
 		{name: "label key too long", cfg: Config{JobLabels: map[string]string{"k" + strings.Repeat("a", 63): "v"}}, wantErr: "at most 63"},
 		{name: "invalid label value", cfg: Config{JobLabels: map[string]string{"team": "Data/Eng"}}, wantErr: `value "Data/Eng"`},
 		{name: "label value too long", cfg: Config{JobLabels: map[string]string{"team": strings.Repeat("a", 64)}}, wantErr: "at most 63"},
-		{name: "unknown write mode", cfg: Config{WriteMode: "protected"}, wantErr: "WriteMode"},
+		{name: "unknown write mode", cfg: Config{WriteMode: "readonly"}, wantErr: "WriteMode"},
 		{name: "uppercase write mode", cfg: Config{WriteMode: "ALLOWED"}, wantErr: "WriteMode"},
 		{name: "kms key without the key", cfg: Config{KMSKeyName: "projects/p/locations/us/keyRings/r"}, wantErr: "KMSKeyName"},
 		{name: "kms key with an empty segment", cfg: Config{KMSKeyName: "projects//locations/us/keyRings/r/cryptoKeys/k"}, wantErr: "KMSKeyName"},
@@ -913,4 +923,506 @@ func TestNew_AcceptsQueryConfigLimits(t *testing.T) {
 		WriteMode:          WriteModeAllowed,
 		KMSKeyName:         testKMSKey,
 	})
+}
+
+const (
+	testSessionID      = "sess1"
+	testSessionDataset = "_anon"
+)
+
+// createdSession is the dry run that creates the BigQuery session id, whose
+// temporary tables have ids starting with "_" + id + "_".
+func createdSession(id string) string {
+	return `{"configuration":{"query":{"destinationTable":{"projectId":"p","datasetId":"` + testSessionDataset + `","tableId":"_` + id + `_` + sessionTable + `"}}},"statistics":{"query":{"statementType":"CREATE_TABLE"},"sessionInfo":{"sessionId":"` + id + `"}}}`
+}
+
+// sessionDryRuns answers the dry run that creates a BigQuery session with
+// testSessionID, and every other dry run with queryDryRun.
+func sessionDryRuns(queryDryRun string) fakeResponse {
+	return fakeResponse{bodyFor: func(body string) string {
+		if strings.Contains(body, `"createSession":true`) {
+			return createdSession(testSessionID)
+		}
+		return queryDryRun
+	}}
+}
+
+// writeDryRun is the dry run of an INSERT into a table in project and dataset
+// whose id has the prefix of testSessionID's temporary tables.
+func writeDryRun(project, dataset string) string {
+	return `{"configuration":{"query":{"destinationTable":{"projectId":"` + project + `","datasetId":"` + dataset + `","tableId":"_` + testSessionID + `_t"}}},"statistics":{"query":{"statementType":"INSERT"}}}`
+}
+
+// TestExecuteSQL_WriteModeProtectedSelect checks that a SELECT creates a
+// BigQuery session, and that the dry run and the query run in it.
+func TestExecuteSQL_WriteModeProtectedSelect(t *testing.T) {
+	f, got := runSQL(t, Config{WriteMode: WriteModeProtected}, map[string]fakeResponse{
+		dryRunPath: sessionDryRuns(selectDryRun),
+		queryPath:  {body: page(oneColumn("1"), "")},
+	}, map[string]any{"project_id": "p", "query": "SELECT 1 AS n"})
+
+	want := map[string]any{"status": "SUCCESS", "rows": []any{map[string]any{"n": float64(1)}}}
+	if diff := cmp.Diff(want, roundTrip(t, got)); diff != "" {
+		t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{dryRunPath, dryRunPath, queryPath}, requestKeys(f)); diff != "" {
+		t.Fatalf("requests mismatch (-want +got):\n%s", diff)
+	}
+	bodies := f.requestBodies()
+	for i := range 2 {
+		popJobID(t, bodies[i])
+	}
+	labels := `{"adk-bigquery-tool": "execute_sql"}`
+	inSession := `[{"key": "session_id", "value": "sess1"}]`
+	wantBodies := []any{
+		decodeJSON(t, `{
+			"jobReference": {"projectId": "p"},
+			"configuration": {"dryRun": true, "labels": `+labels+`, "query": {"query": "CREATE TEMP TABLE adk_session (x INT64)", "useLegacySql": false, "createSession": true}}
+		}`),
+		decodeJSON(t, `{
+			"jobReference": {"projectId": "p"},
+			"configuration": {"dryRun": true, "labels": `+labels+`, "query": {"query": "SELECT 1 AS n", "useLegacySql": false, "connectionProperties": `+inSession+`}}
+		}`),
+		decodeJSON(t, `{
+			"query": "SELECT 1 AS n", "useLegacySql": false, "formatOptions": {"useInt64Timestamp": true},
+			"maxResults": 50, "labels": `+labels+`, "connectionProperties": `+inSession+`
+		}`),
+	}
+	if diff := cmp.Diff(wantBodies, bodies); diff != "" {
+		t.Errorf("request bodies mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedWrites checks that a statement other than
+// a SELECT runs only when its type is allowed and it writes to a temporary
+// table of the session, and that a refused one is refused in a dry run too.
+func TestExecuteSQL_WriteModeProtectedWrites(t *testing.T) {
+	const refused = "Protected write mode only supports SELECT statements, or write operations in the anonymous dataset of a BigQuery session."
+	inSession := writeDryRun("p", testSessionDataset)
+	type testCase struct {
+		name    string
+		dryRun  string
+		wantRun bool
+	}
+	tests := []testCase{
+		{name: "other dataset", dryRun: writeDryRun("p", "d")},
+		{name: "session dataset id in another project", dryRun: writeDryRun("other", testSessionDataset)},
+		{name: "temp table of another session", dryRun: strings.Replace(inSession, "_sess1_t", "_sess2_t", 1)},
+		{name: "table that is not temporary in the session dataset", dryRun: strings.Replace(inSession, "_sess1_t", "t", 1)},
+		{name: "script without destination", dryRun: `{"statistics":{"query":{"statementType":"SCRIPT"}}}`},
+		{name: "empty dry run", dryRun: `{}`},
+		{name: "missing statement type", dryRun: strings.Replace(inSession, `"statementType":"INSERT"`, "", 1)},
+	}
+	for _, typ := range []string{
+		"ALTER_MODEL", "ALTER_TABLE", "CREATE_MODEL", "CREATE_TABLE", "CREATE_TABLE_AS_SELECT", "DELETE",
+		"DROP_MODEL", "DROP_TABLE", "INSERT", "MERGE", "TRUNCATE_TABLE", "UPDATE",
+	} {
+		tests = append(tests, testCase{name: typ, dryRun: strings.Replace(inSession, "INSERT", typ, 1), wantRun: true})
+	}
+	for _, typ := range []string{
+		"CALL", "CREATE_EXTERNAL_TABLE", "CREATE_MATERIALIZED_VIEW", "CREATE_SNAPSHOT_TABLE", "EXPORT_DATA",
+		"EXPORT_METADATA", "EXPORT_MODEL", "LOAD_DATA", "SCRIPT",
+	} {
+		tests = append(tests, testCase{name: typ, dryRun: strings.Replace(inSession, "INSERT", typ, 1)})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, got := runSQL(t, Config{WriteMode: WriteModeProtected}, map[string]fakeResponse{
+				dryRunPath: sessionDryRuns(tc.dryRun),
+				queryPath:  {body: ddlResult},
+			}, map[string]any{"project_id": "p", "query": "q"})
+
+			want := map[string]any{"status": "ERROR", "error_details": refused}
+			wantRequests := []string{dryRunPath, dryRunPath}
+			if tc.wantRun {
+				want = map[string]any{"status": "SUCCESS", "rows": []any{}}
+				wantRequests = append(wantRequests, queryPath)
+			}
+			if diff := cmp.Diff(want, roundTrip(t, got)); diff != "" {
+				t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+			}
+			if diff := cmp.Diff(wantRequests, requestKeys(f)); diff != "" {
+				t.Errorf("requests mismatch (-want +got):\n%s", diff)
+			}
+			if tc.wantRun {
+				return
+			}
+			_, got = runSQL(t, Config{WriteMode: WriteModeProtected}, map[string]fakeResponse{
+				dryRunPath: sessionDryRuns(tc.dryRun),
+			}, map[string]any{"project_id": "p", "query": "q", "dry_run": true})
+			if diff := cmp.Diff(want, roundTrip(t, got)); diff != "" {
+				t.Errorf("Run() with dry_run mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedDryRun checks that a dry run returns the
+// dry run job made in the session and runs nothing.
+func TestExecuteSQL_WriteModeProtectedDryRun(t *testing.T) {
+	dryRun := writeDryRun("p", testSessionDataset)
+	f, got := runSQL(t, Config{WriteMode: WriteModeProtected}, map[string]fakeResponse{
+		dryRunPath: sessionDryRuns(dryRun),
+	}, map[string]any{"project_id": "p", "query": "q", "dry_run": true})
+
+	want := map[string]any{"status": "SUCCESS", "dry_run_info": decodeJSON(t, dryRun)}
+	if diff := cmp.Diff(want, roundTrip(t, got)); diff != "" {
+		t.Errorf("Run() mismatch (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff([]string{dryRunPath, dryRunPath}, requestKeys(f)); diff != "" {
+		t.Errorf("requests mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedReusesSession checks that the calls of
+// one ADK session in one project share a BigQuery session, and that another
+// ADK session, user, app or project gets its own.
+func TestExecuteSQL_WriteModeProtectedReusesSession(t *testing.T) {
+	created := 0
+	dryRuns := fakeResponse{bodyFor: func(body string) string {
+		if strings.Contains(body, `"createSession":true`) {
+			created++
+			return createdSession("sess" + strconv.Itoa(created))
+		}
+		return selectDryRun
+	}}
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath:                             dryRuns,
+		"POST /bigquery/v2/projects/q/jobs":    dryRuns,
+		queryPath:                              {body: ddlResult},
+		"POST /bigquery/v2/projects/q/queries": {body: ddlResult},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+	first := newSessionToolContext(t, "app", "user", "s1")
+	calls := []struct {
+		ctx       agent.Context
+		project   string
+		wantInSes string
+	}{
+		{ctx: first, project: "p", wantInSes: "sess1"},
+		{ctx: first, project: "p", wantInSes: "sess1"},
+		{ctx: newSessionToolContext(t, "app", "user", "s2"), project: "p", wantInSes: "sess2"},
+		{ctx: first, project: "q", wantInSes: "sess3"},
+		{ctx: newSessionToolContext(t, "app", "other", "s1"), project: "p", wantInSes: "sess4"},
+		{ctx: newSessionToolContext(t, "other", "user", "s1"), project: "p", wantInSes: "sess5"},
+		{ctx: first, project: "p", wantInSes: "sess1"},
+	}
+	for i, c := range calls {
+		got, err := tl.Run(c.ctx, map[string]any{"project_id": c.project, "query": "SELECT 1"})
+		if err != nil || got["status"] != "SUCCESS" {
+			t.Fatalf("call %d: Run() = %v, %v, want SUCCESS", i, got, err)
+		}
+		bodies := f.requestBodies()
+		props := bodies[len(bodies)-1].(map[string]any)["connectionProperties"]
+		want := []any{map[string]any{"key": "session_id", "value": c.wantInSes}}
+		if diff := cmp.Diff(want, props); diff != "" {
+			t.Errorf("call %d: query connectionProperties mismatch (-want +got):\n%s", i, diff)
+		}
+	}
+	if created != 5 {
+		t.Errorf("created %d BigQuery sessions, want 5", created)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedConcurrentCalls checks that concurrent
+// first calls of one ADK session all run in the same BigQuery session, one at
+// a time, since BigQuery rejects concurrent queries in a session.
+func TestExecuteSQL_WriteModeProtectedConcurrentCalls(t *testing.T) {
+	var created, running atomic.Int32
+	f := newFakeBigQuery(t, map[string]fakeResponse{
+		dryRunPath: {bodyFor: func(body string) string {
+			if strings.Contains(body, `"createSession":true`) {
+				return createdSession("sess" + strconv.Itoa(int(created.Add(1))))
+			}
+			return selectDryRun
+		}},
+		queryPath: {bodyFor: func(string) string {
+			if n := running.Add(1); n != 1 {
+				t.Errorf("%d queries run in the session at once, want 1", n)
+			}
+			// Long enough for the other calls to overlap if nothing stops them.
+			time.Sleep(10 * time.Millisecond)
+			running.Add(-1)
+			return ddlResult
+		}},
+	})
+	tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+	ctx := newToolContext(t, t.Context(), nil)
+	const calls = 8
+	var wg sync.WaitGroup
+	for range calls {
+		wg.Go(func() {
+			if got, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"}); err != nil || got["status"] != "SUCCESS" {
+				t.Errorf("Run() = %v, %v, want SUCCESS", got, err)
+			}
+		})
+	}
+	wg.Wait()
+	inSession := 0
+	sessions := map[any]bool{}
+	for _, b := range f.requestBodies() {
+		if props, ok := b.(map[string]any)["connectionProperties"]; ok {
+			inSession++
+			sessions[props.([]any)[0].(map[string]any)["value"]] = true
+		}
+	}
+	if len(sessions) != 1 {
+		t.Errorf("queries ran in BigQuery sessions %v, want one", sessions)
+	}
+	if inSession != calls {
+		t.Errorf("%d queries ran in a session, want %d", inSession, calls)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedSessionErrors checks that a failure to
+// create the session is returned to the model, runs nothing else, and is not
+// remembered.
+func TestExecuteSQL_WriteModeProtectedSessionErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		resp    fakeResponse
+		wantErr string
+	}{
+		{name: "api error", resp: fakeResponse{status: http.StatusForbidden, body: `{"error":{"code":403,"message":"Access Denied"}}`}, wantErr: "Access Denied"},
+		{name: "no session id", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"sessionId":"sess1"`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no project", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"projectId":"p",`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no dataset", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), `"datasetId":"_anon",`, "", 1)}, wantErr: "did not return the session"},
+		{name: "no table prefix", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), "_sess1_", "", 1)}, wantErr: "did not return the session"},
+		{name: "another table", resp: fakeResponse{body: strings.Replace(createdSession("sess1"), sessionTable, "anon1", 1)}, wantErr: "did not return the session"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeBigQuery(t, map[string]fakeResponse{dryRunPath: tc.resp})
+			tl := toolByName(t, newTestToolset(t, Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}), "execute_sql")
+			ctx := newToolContext(t, t.Context(), nil)
+			for range 2 {
+				got, err := tl.Run(ctx, map[string]any{"project_id": "p", "query": "SELECT 1"})
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+				details, _ := got["error_details"].(string)
+				if got["status"] != "ERROR" || !strings.Contains(details, tc.wantErr) {
+					t.Errorf("Run() = %v, want an ERROR result containing %q", got, tc.wantErr)
+				}
+			}
+			if diff := cmp.Diff([]string{dryRunPath, dryRunPath}, requestKeys(f)); diff != "" {
+				t.Errorf("requests mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedComputeProjectID checks that a query in
+// a project the tool may not use creates no session.
+func TestExecuteSQL_WriteModeProtectedComputeProjectID(t *testing.T) {
+	f, got := runSQL(t, Config{WriteMode: WriteModeProtected, ComputeProjectID: "compute"}, nil, map[string]any{"project_id": "p", "query": "SELECT 1"})
+
+	if got["status"] != "ERROR" {
+		t.Errorf("Run() = %v, want an ERROR result", got)
+	}
+	if keys := requestKeys(f); len(keys) != 0 {
+		t.Errorf("requests = %v, want none", keys)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedKMSKeyName checks that the key encrypts
+// the results of a SELECT in the session, and not a write.
+func TestExecuteSQL_WriteModeProtectedKMSKeyName(t *testing.T) {
+	tests := []struct {
+		name    string
+		dryRun  string
+		wantKey any
+	}{
+		{name: "select", dryRun: selectDryRun, wantKey: map[string]any{"kmsKeyName": testKMSKey}},
+		{name: "write", dryRun: writeDryRun("p", testSessionDataset)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f, got := runSQL(t, Config{WriteMode: WriteModeProtected, KMSKeyName: testKMSKey}, map[string]fakeResponse{
+				dryRunPath: sessionDryRuns(tc.dryRun),
+				queryPath:  {body: ddlResult},
+			}, map[string]any{"project_id": "p", "query": "q"})
+
+			if got["status"] != "SUCCESS" {
+				t.Fatalf("Run() = %v, want SUCCESS", got)
+			}
+			bodies := f.requestBodies()
+			for i, b := range bodies[:2] {
+				if _, ok := b.(map[string]any)["configuration"].(map[string]any)["query"].(map[string]any)["destinationEncryptionConfiguration"]; ok {
+					t.Errorf("dry run %d sets destinationEncryptionConfiguration", i)
+				}
+			}
+			gotKey := bodies[2].(map[string]any)["destinationEncryptionConfiguration"]
+			if diff := cmp.Diff(tc.wantKey, gotKey); diff != "" {
+				t.Errorf("query destinationEncryptionConfiguration mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestSessionCache checks that the oldest session is forgotten past
+// maxRememberedSessions, and that a session added second for a key loses to
+// the first.
+func TestSessionCache(t *testing.T) {
+	var c sessionCache
+	key := func(i int) sessionKey {
+		return sessionKey{app: "app", user: "user", session: strconv.Itoa(i), project: "p"}
+	}
+	first := &bqSession{id: "first"}
+	if got := c.add(key(0), first); got != first {
+		t.Errorf("add() = %v, want the session added", got)
+	}
+	if got := c.add(key(0), &bqSession{id: "second"}); got != first {
+		t.Errorf("add() of a known key = %v, want the first session", got)
+	}
+	for i := 1; i <= maxRememberedSessions; i++ {
+		c.add(key(i), &bqSession{id: strconv.Itoa(i)})
+	}
+	if got := c.get(key(0)); got != nil {
+		t.Errorf("get() of the oldest key = %v, want nil after %d newer sessions", got, maxRememberedSessions)
+	}
+	for _, i := range []int{1, maxRememberedSessions} {
+		if got := c.get(key(i)); got == nil || got.id != strconv.Itoa(i) {
+			t.Errorf("get(key(%d)) = %v, want session %d", i, got, i)
+		}
+	}
+	if len(c.sessions) != maxRememberedSessions || len(c.order) != maxRememberedSessions {
+		t.Errorf("cache holds %d sessions and %d keys, want %d", len(c.sessions), len(c.order), maxRememberedSessions)
+	}
+}
+
+// TestSessionCacheRecency checks that using a session keeps it from being
+// evicted first.
+func TestSessionCacheRecency(t *testing.T) {
+	var c sessionCache
+	key := func(i int) sessionKey {
+		return sessionKey{app: "app", user: "user", session: strconv.Itoa(i), project: "p"}
+	}
+	for i := range maxRememberedSessions {
+		c.add(key(i), &bqSession{id: strconv.Itoa(i)})
+	}
+	c.get(key(0))
+	c.add(key(maxRememberedSessions), &bqSession{})
+	if c.get(key(0)) == nil {
+		t.Error("get() of a recently used key = nil, want its session")
+	}
+	if got := c.get(key(1)); got != nil {
+		t.Errorf("get() of the least recently used key = %v, want nil", got)
+	}
+}
+
+// TestSessionCacheExpiry checks that a session is forgotten before BigQuery
+// ends it for being idle or old, and that only a query run in it, not a
+// lookup, resets the idle time.
+func TestSessionCacheExpiry(t *testing.T) {
+	k := sessionKey{app: "app", user: "user", session: "s", project: "p"}
+	tests := []struct {
+		name  string
+		steps []time.Duration
+		// lookupOnly skips the touch after each lookup, as when the query
+		// fails.
+		lookupOnly bool
+		want       bool
+	}{
+		{name: "used within idle limit", steps: []time.Duration{sessionIdleLimit - time.Minute}, want: true},
+		{name: "idle too long", steps: []time.Duration{sessionIdleLimit}},
+		{name: "each query resets idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, sessionIdleLimit - time.Minute}, want: true},
+		{name: "lookups do not reset idle time", steps: []time.Duration{sessionIdleLimit - time.Minute, time.Minute}, lookupOnly: true},
+		{name: "too old despite use", steps: slices.Repeat([]time.Duration{20 * time.Hour}, 9)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			c := sessionCache{now: func() time.Time { return now }}
+			c.add(k, &bqSession{id: "s"})
+			var got *bqSession
+			for _, d := range tc.steps {
+				now = now.Add(d)
+				got = c.get(k)
+				if got != nil && !tc.lookupOnly {
+					c.touch(k, got)
+				}
+			}
+			if (got != nil) != tc.want {
+				t.Errorf("get() = %v, want a session: %t", got, tc.want)
+			}
+			if !tc.want && (len(c.sessions) != 0 || len(c.order) != 0) {
+				t.Errorf("cache holds %d sessions and %d keys after expiry, want none", len(c.sessions), len(c.order))
+			}
+		})
+	}
+}
+
+// TestSessionCacheTouchReplaced checks that a query that ran in a session
+// since replaced for its key does not reset the idle time of the new one.
+func TestSessionCacheTouchReplaced(t *testing.T) {
+	k := sessionKey{app: "app", user: "user", session: "s", project: "p"}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := sessionCache{now: func() time.Time { return now }}
+	old := c.add(k, &bqSession{id: "old"})
+	now = now.Add(sessionIdleLimit)
+	c.get(k)
+	c.add(k, &bqSession{id: "new"})
+	now = now.Add(sessionIdleLimit - time.Minute)
+	c.touch(k, old)
+	now = now.Add(time.Minute)
+	if got := c.get(k); got != nil {
+		t.Errorf("get() = %v, want nil: touching the replaced session reset the new one", got)
+	}
+}
+
+// TestExecuteSQL_WriteModeProtectedFailedQueryIdle checks that only a
+// successful query keeps a BigQuery session from going idle, so one that
+// BigQuery ended early is replaced after the idle limit.
+func TestExecuteSQL_WriteModeProtectedFailedQueryIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		query       string
+		wantCreated int
+	}{
+		{name: "successful query", query: "SELECT 1", wantCreated: 1},
+		{name: "failed query", query: "SELECT fail", wantCreated: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			created := 0
+			dryRuns := fakeResponse{bodyFor: func(body string) string {
+				if strings.Contains(body, `"createSession":true`) {
+					created++
+					return createdSession("sess" + strconv.Itoa(created))
+				}
+				return selectDryRun
+			}}
+			queries := fakeResponse{bodyFor: func(body string) string {
+				if strings.Contains(body, "fail") {
+					return `{"jobComplete":false}`
+				}
+				return ddlResult
+			}}
+			f := newFakeBigQuery(t, map[string]fakeResponse{dryRunPath: dryRuns, queryPath: queries})
+			cfg := Config{ClientOptions: f.clientOptions(), WriteMode: WriteModeProtected}
+			c, err := newClient(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("newClient() error = %v", err)
+			}
+			now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			b := &bigQuery{client: c, maxRows: defaultMaxQueryResultRows, writeMode: WriteModeProtected, sessions: sessionCache{now: func() time.Time { return now }}}
+			ctx := newToolContext(t, t.Context(), nil)
+
+			if _, err := b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: "SELECT 1"}); err != nil {
+				t.Fatalf("first executeSQL() error = %v", err)
+			}
+			now = now.Add(sessionIdleLimit - time.Minute)
+			_, err = b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: tc.query})
+			if (err != nil) != (tc.query != "SELECT 1") {
+				t.Fatalf("second executeSQL() error = %v", err)
+			}
+			now = now.Add(time.Minute)
+			if _, err := b.executeSQL(ctx, executeSQLArgs{ProjectID: "p", Query: "SELECT 1"}); err != nil {
+				t.Fatalf("third executeSQL() error = %v", err)
+			}
+			if created != tc.wantCreated {
+				t.Errorf("created %d BigQuery sessions, want %d", created, tc.wantCreated)
+			}
+		})
+	}
 }

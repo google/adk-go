@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"google.golang.org/genai"
@@ -50,6 +51,9 @@ type Event struct {
 	LongRunningToolIDs  []string                                    `json:"longRunningToolIds,omitempty"`
 	Content             *genai.Content                              `json:"content"`
 	GroundingMetadata   *genai.GroundingMetadata                    `json:"groundingMetadata"`
+	CitationMetadata    *genai.CitationMetadata                     `json:"citationMetadata,omitempty"`
+	CacheMetadata       *model.CacheMetadata                        `json:"cacheMetadata,omitempty"`
+	CustomMetadata      map[string]any                              `json:"customMetadata,omitempty"`
 	UsageMetadata       *genai.GenerateContentResponseUsageMetadata `json:"usageMetadata"`
 	TurnComplete        bool                                        `json:"turnComplete,omitempty"`
 	Interrupted         bool                                        `json:"interrupted,omitempty"`
@@ -60,6 +64,7 @@ type Event struct {
 	ModelVersion        string                                      `json:"modelVersion,omitempty"`
 	InputTranscription  *genai.Transcription                        `json:"inputTranscription,omitempty"`
 	OutputTranscription *genai.Transcription                        `json:"outputTranscription,omitempty"`
+	LiveSessionID       string                                      `json:"liveSessionId,omitempty"`
 	Actions             EventActions                                `json:"actions"`
 	Output              any                                         `json:"output,omitempty"`
 	NodeInfo            *session.NodeInfo                           `json:"nodeInfo,omitempty"`
@@ -131,6 +136,7 @@ func ToSessionEvent(event Event) (*session.Event, error) {
 			ModelVersion:        event.ModelVersion,
 			InputTranscription:  event.InputTranscription,
 			OutputTranscription: event.OutputTranscription,
+			LiveSessionID:       event.LiveSessionID,
 		},
 		Actions: session.EventActions{
 			StateDelta:                 event.Actions.StateDelta,
@@ -176,6 +182,9 @@ func FromSessionEvent(event session.Event) Event {
 		AvgLogprobs:         event.LLMResponse.AvgLogprobs,
 		Content:             event.LLMResponse.Content,
 		GroundingMetadata:   event.LLMResponse.GroundingMetadata,
+		CitationMetadata:    event.LLMResponse.CitationMetadata,
+		CacheMetadata:       event.LLMResponse.CacheMetadata,
+		CustomMetadata:      publicCustomMetadata(event.LLMResponse.CustomMetadata),
 		UsageMetadata:       event.LLMResponse.UsageMetadata,
 		TurnComplete:        event.LLMResponse.TurnComplete,
 		Interrupted:         event.LLMResponse.Interrupted,
@@ -185,6 +194,7 @@ func FromSessionEvent(event session.Event) Event {
 		ModelVersion:        event.LLMResponse.ModelVersion,
 		InputTranscription:  event.LLMResponse.InputTranscription,
 		OutputTranscription: event.LLMResponse.OutputTranscription,
+		LiveSessionID:       event.LLMResponse.LiveSessionID,
 		Actions: EventActions{
 			StateDelta:                 event.Actions.StateDelta,
 			ArtifactDelta:              event.Actions.ArtifactDelta,
@@ -196,6 +206,20 @@ func FromSessionEvent(event session.Event) Event {
 			Compaction:                 event.Actions.Compaction,
 		},
 	}
+}
+
+func publicCustomMetadata(metadata map[string]any) map[string]any {
+	var result map[string]any
+	for key, value := range metadata {
+		if strings.HasPrefix(key, "__adk_internal_") {
+			continue
+		}
+		if result == nil {
+			result = make(map[string]any, len(metadata))
+		}
+		result[key] = value
+	}
+	return result
 }
 
 func (e Event) MarshalJSON() ([]byte, error) {

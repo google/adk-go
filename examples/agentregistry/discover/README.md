@@ -84,7 +84,7 @@ Model endpoints:
 
 Nothing above was registered by hand: the MCP servers appeared because the matching Google Cloud APIs are enabled, and `Workspace Agent` is Google-managed. An empty collection prints `(none)`, which is a healthy response rather than an error.
 
-A failure is a typed `*agentregistry.APIError`; `explain` unwraps it so a denial reads as one actionable line instead of the API's JSON envelope — see [If you get 403](../README.md#if-you-get-403-permission_denied).
+A failure is a typed `*agentregistry.APIError`, whose message names only the HTTP status; `explain` unwraps it and reads the reason from the API's JSON envelope in `Body`, so a denial reads as one actionable line — see [If you get 403](../README.md#if-you-get-403-permission_denied).
 
 ## Notes
 

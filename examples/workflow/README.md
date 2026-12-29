@@ -10,17 +10,24 @@ Every example has its own README with a Mermaid diagram, a goal, run instruction
 go run ./examples/workflow/<name>/ console
 ```
 
-Samples marked **LLM? Yes** call Gemini and need credentials — either a Gemini API key or Vertex AI Application Default Credentials:
+Samples marked **LLM? Yes** call Gemini and need credentials. Set
+`GOOGLE_API_KEY` for [`complex`](./complex), [`routing/llm`](./routing/llm),
+[`routing/classifier`](./routing/classifier), [`dynamic/llm`](./dynamic/llm),
+and [`dynamic/use_as_output`](./dynamic/use_as_output).
 
 ```bash
-# Gemini API key
+unset GOOGLE_GENAI_USE_VERTEXAI GOOGLE_GENAI_USE_ENTERPRISE
 export GOOGLE_API_KEY=...
+```
 
-# or Vertex AI via gcloud ADC
+For `routing/classifier` and `dynamic/use_as_output`, you can use Vertex AI Application Default Credentials instead.
+
+```bash
+unset GOOGLE_API_KEY GEMINI_API_KEY GOOGLE_GENAI_USE_ENTERPRISE
 gcloud auth application-default login
 export GOOGLE_GENAI_USE_VERTEXAI=true
 export GOOGLE_CLOUD_PROJECT=your-project
-export GOOGLE_CLOUD_LOCATION=your-region
+export GOOGLE_CLOUD_LOCATION=global
 ```
 
 ## Examples
@@ -32,6 +39,7 @@ export GOOGLE_CLOUD_LOCATION=your-region
 | [`routing/string`](./routing/string) | Routing | Branch on a string value with `StringRoute` (punctuation classifier) | No |
 | [`routing/int`](./routing/int) | Routing | Branch on a number with `IntRoute` / `MultiRoute[int]` | No |
 | [`routing/llm`](./routing/llm) | Routing | LLM classifies, the engine routes via `StringRoute` | Yes |
+| [`routing/classifier`](./routing/classifier) | Routing | Multi-question routing in one Gemini Decisions API pass (`geminidecisions` + `classifier.NewNode`) | Yes |
 | [`hitl_simple`](./hitl_simple) | Human-in-the-loop | Minimal two-node pause/resume with `RequestInput` | No |
 | [`hitl_rerun`](./hitl_rerun) | Human-in-the-loop | Single-node re-entry HITL with `ResumeOrRequestInput` | No |
 | [`dynamic/basic`](./dynamic/basic) | Dynamic | Orchestrate children imperatively in Go via `NewDynamicNode` + `RunNode` | No |

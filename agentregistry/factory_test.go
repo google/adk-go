@@ -31,6 +31,7 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 )
 
 func TestIsGoogleAPI(t *testing.T) {
@@ -419,6 +420,248 @@ func TestAgentCard_EmbeddedEmptyName(t *testing.T) {
 	}
 }
 
+// card03 builds an embedded card body in the A2A 0.3 shape: the payload of
+// adk-python's test_get_remote_a2a_agent_with_card (test_agent_registry.py),
+// minus its url, plus extra, a comma-led run of further members.
+func card03(extra string) json.RawMessage {
+	return json.RawMessage(`{
+		"name": "CardName", "description": "CardDesc", "version": "2.0",
+		"skills": [{"id": "s1", "name": "S1", "description": "D1", "tags": ["t1"]}],
+		"capabilities": {"streaming": true, "polling": false},
+		"defaultInputModes": ["text"], "defaultOutputModes": ["text"]` + extra + `}`)
+}
+
+func cardInfo(content json.RawMessage) *Agent {
+	return &Agent{Card: &Card{Type: cardTypeA2AAgentCard, Content: content}}
+}
+
+func TestAgentCard_Embedded03Shape(t *testing.T) {
+	type iface struct {
+		url     string
+		binding a2a.TransportProtocol
+		version a2a.ProtocolVersion
+	}
+	const bearer = `"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}`
+	tests := []struct {
+		name  string
+		extra string
+		want  []iface
+	}{
+		{
+			// The adk-python test payload: no preferredTransport, which the
+			// 0.3 schema defaults to JSONRPC, and no protocolVersion.
+			name:  "url only",
+			extra: `, "url": "https://card-url.com"`,
+			want:  []iface{{"https://card-url.com", a2a.TransportProtocolJSONRPC, a2av0.Version}},
+		},
+		{
+			name:  "url with empty preferredTransport",
+			extra: `, "url": "https://card-url.com", "preferredTransport": ""`,
+			want:  []iface{{"https://card-url.com", a2a.TransportProtocolJSONRPC, a2av0.Version}},
+		},
+		{
+			name:  "url with preferredTransport and protocolVersion",
+			extra: `, "url": "https://card-url.com", "preferredTransport": "HTTP+JSON", "protocolVersion": "0.3.0"`,
+			want:  []iface{{"https://card-url.com", a2a.TransportProtocolHTTPJSON, "0.3.0"}},
+		},
+		{
+			name: "additionalInterfaces repeating the url are skipped",
+			extra: `, "url": "https://a.example/rpc", "preferredTransport": "JSONRPC", "additionalInterfaces": [
+				{"url": "https://a.example/rpc", "transport": "JSONRPC"},
+				{"url": "https://a.example/rest", "transport": "HTTP+JSON"}]`,
+			want: []iface{
+				{"https://a.example/rpc", a2a.TransportProtocolJSONRPC, a2av0.Version},
+				{"https://a.example/rest", a2a.TransportProtocolHTTPJSON, a2av0.Version},
+			},
+		},
+		{
+			// The JSONRPC default must not drop the url when other
+			// interfaces are listed.
+			name: "url without preferredTransport plus additionalInterfaces",
+			extra: `, "url": "https://a.example/rpc", "additionalInterfaces": [
+				{"url": "https://a.example/rest", "transport": "HTTP+JSON"}]`,
+			want: []iface{
+				{"https://a.example/rpc", a2a.TransportProtocolJSONRPC, a2av0.Version},
+				{"https://a.example/rest", a2a.TransportProtocolHTTPJSON, a2av0.Version},
+			},
+		},
+		{
+			name: "additionalInterfaces only",
+			extra: `, "additionalInterfaces": [
+				{"url": "https://a.example/rpc", "transport": "JSONRPC"},
+				{"url": "https://a.example/rest", "transport": "HTTP+JSON"}]`,
+			want: []iface{
+				{"https://a.example/rpc", a2a.TransportProtocolJSONRPC, a2av0.Version},
+				{"https://a.example/rest", a2a.TransportProtocolHTTPJSON, a2av0.Version},
+			},
+		},
+		{
+			// A 0.3 securitySchemes member makes the 1.0 decode fail, so the
+			// card reaches the 0.3 reading through the error, not through
+			// an empty interface list.
+			name:  "url with securitySchemes",
+			extra: `, "url": "https://card-url.com", ` + bearer,
+			want:  []iface{{"https://card-url.com", a2a.TransportProtocolJSONRPC, a2av0.Version}},
+		},
+		{
+			name: "supportedInterfaces with 0.3 securitySchemes",
+			extra: `, "supportedInterfaces": [{"url": "https://v1.example", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+				` + bearer,
+			want: []iface{{"https://v1.example", a2a.TransportProtocolJSONRPC, a2a.Version}},
+		},
+		{
+			// A card that declares supportedInterfaces is read as 1.0, and
+			// its url is ignored.
+			name: "supportedInterfaces win over url",
+			extra: `, "url": "https://ignored.example",
+				"supportedInterfaces": [{"url": "https://v1.example", "protocolBinding": "HTTP+JSON", "protocolVersion": "1.0"}]`,
+			want: []iface{{"https://v1.example", a2a.TransportProtocolHTTPJSON, a2a.Version}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			card, name, err := agentCard(cardInfo(card03(tc.extra)), "projects/p/locations/l/agents/a")
+			if err != nil {
+				t.Fatalf("agentCard() error = %v", err)
+			}
+			if name != "CardName" || card.Description != "CardDesc" || card.Version != "2.0" {
+				t.Errorf("name/description/version = %q/%q/%q, want CardName/CardDesc/2.0", name, card.Description, card.Version)
+			}
+			if !card.Capabilities.Streaming || len(card.Skills) != 1 || card.Skills[0].Name != "S1" {
+				t.Errorf("capabilities/skills not carried: streaming=%t skills=%+v", card.Capabilities.Streaming, card.Skills)
+			}
+			var got []iface
+			for _, i := range card.SupportedInterfaces {
+				got = append(got, iface{i.URL, i.ProtocolBinding, i.ProtocolVersion})
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("interfaces = %+v, want %+v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("interface %d = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestAgentCard_Embedded03Security(t *testing.T) {
+	// The 0.3 security fields carry over to their 1.0 counterparts instead of
+	// being dropped.
+	content := card03(`, "url": "https://card-url.com",
+		"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}},
+		"security": [{"bearer": []}],
+		"supportsAuthenticatedExtendedCard": true`)
+
+	card, _, err := agentCard(cardInfo(content), "projects/p/locations/l/agents/a")
+	if err != nil {
+		t.Fatalf("agentCard() error = %v", err)
+	}
+	scheme, ok := card.SecuritySchemes["bearer"].(a2a.HTTPAuthSecurityScheme)
+	if !ok || scheme.Scheme != "bearer" {
+		t.Errorf("SecuritySchemes[bearer] = %#v, want an HTTP auth scheme \"bearer\"", card.SecuritySchemes["bearer"])
+	}
+	if len(card.SecurityRequirements) != 1 {
+		t.Fatalf("SecurityRequirements = %v, want one requirement", card.SecurityRequirements)
+	}
+	if _, ok := card.SecurityRequirements[0]["bearer"]; !ok {
+		t.Errorf("SecurityRequirements[0] = %v, want it to name bearer", card.SecurityRequirements[0])
+	}
+	if !card.Capabilities.ExtendedAgentCard {
+		t.Error("Capabilities.ExtendedAgentCard = false, want true from supportsAuthenticatedExtendedCard")
+	}
+}
+
+// Each case breaks if one check on the fallback path is dropped.
+func TestAgentCard_EmbeddedFallbackGuards(t *testing.T) {
+	const resource = "projects/p/locations/l/agents/a"
+	t.Run("1.0 decode error is not used half-decoded", func(t *testing.T) {
+		// The 1.0 decoder stops at the 0.3-form scheme, after supportedInterfaces.
+		card, _, err := agentCard(cardInfo(card03(`, "supportedInterfaces": [{"url": "https://v1.example", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}],
+			"securitySchemes": {"bearer": {"type": "http", "scheme": "bearer"}}`)), resource)
+		if err != nil {
+			t.Fatalf("agentCard() error = %v", err)
+		}
+		if _, ok := card.SecuritySchemes["bearer"]; !ok {
+			t.Errorf("SecuritySchemes has %d entries and no bearer scheme, want the bearer scheme kept", len(card.SecuritySchemes))
+		}
+	})
+	t.Run("clean 1.0 card skips the 0.3 parser", func(t *testing.T) {
+		// The 0.3 parser maps this 0.3-only field onto ExtendedAgentCard.
+		card, _, err := agentCard(cardInfo(card03(`, "supportsAuthenticatedExtendedCard": true,
+			"supportedInterfaces": [{"url": "https://v1.example", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}]`)), resource)
+		if err != nil {
+			t.Fatalf("agentCard() error = %v", err)
+		}
+		if card.Capabilities.ExtendedAgentCard {
+			t.Error("Capabilities.ExtendedAgentCard = true, want the 1.0 card used as decoded")
+		}
+	})
+	t.Run("preferredTransport of the wrong type is not defaulted", func(t *testing.T) {
+		if _, _, err := agentCard(cardInfo(card03(`, "url": "https://card-url.com", "preferredTransport": 5`)), resource); err == nil {
+			t.Error("agentCard() error = nil, want a non-string preferredTransport rejected")
+		}
+	})
+}
+
+func TestAgentCard_EmbeddedErrors(t *testing.T) {
+	const resource = "projects/p/locations/l/agents/a"
+	// The a2av0 parser echoes a security scheme it cannot read, whole, into its
+	// error. The sentinel stands for card content that must not reach ours.
+	const sentinel = "SENTINEL-CARD-CONTENT"
+
+	tests := []struct {
+		name    string
+		content json.RawMessage
+		want    string // substring of the error
+	}{
+		{
+			name:    "malformed JSON",
+			content: json.RawMessage(`{not json`),
+			want:    "decoding embedded agent card",
+		},
+		{
+			name:    "0.3 card with neither url nor interfaces",
+			content: card03(``),
+			want:    "has no supported interfaces",
+		},
+		{
+			name:    "JSON null",
+			content: json.RawMessage(`null`),
+			want:    "has no supported interfaces",
+		},
+		{
+			name:    "url of the wrong type",
+			content: card03(`, "url": 42`),
+			want:    "has no supported interfaces",
+		},
+		{
+			name:    "unreadable securitySchemes",
+			content: card03(`, "url": "https://card-url.com", "securitySchemes": {"x": {"description": "` + sentinel + `"}}`),
+			want:    "decoding embedded agent card",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := agentCard(cardInfo(tc.content), resource)
+			if err == nil {
+				t.Fatal("agentCard() error = nil, want an error")
+			}
+			msg := err.Error()
+			if !strings.Contains(msg, tc.want) {
+				t.Errorf("agentCard() error = %q, want it to contain %q", msg, tc.want)
+			}
+			if !strings.Contains(msg, resource) {
+				t.Errorf("agentCard() error = %q, want it to name the resource %q", msg, resource)
+			}
+			if strings.Contains(msg, sentinel) {
+				t.Errorf("agentCard() error echoes card content: %q", msg)
+			}
+		})
+	}
+}
+
 func TestAgentCard_Synthesized(t *testing.T) {
 	info := &Agent{
 		DisplayName: "Cool Agent",
@@ -605,6 +848,15 @@ func TestMCPEndpointURI(t *testing.T) {
 		{
 			name: "falls back to http_json",
 			server: &MCPServer{Interfaces: []Interface{
+				{URL: "https://s/http", ProtocolBinding: "HTTP_JSON"},
+			}},
+			wantURI: "https://s/http",
+			wantOK:  true,
+		},
+		{
+			name: "jsonrpc interface without url falls back to http_json",
+			server: &MCPServer{Interfaces: []Interface{
+				{ProtocolBinding: "JSONRPC"},
 				{URL: "https://s/http", ProtocolBinding: "HTTP_JSON"},
 			}},
 			wantURI: "https://s/http",

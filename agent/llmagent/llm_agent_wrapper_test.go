@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/gorilla/websocket"
@@ -1970,6 +1971,93 @@ func (m *liveTestModel) GenerateContent(context.Context, *model.LLMRequest, bool
 }
 
 func (m *liveTestModel) Client() *genai.Client { return m.client }
+
+func TestRunLiveWithOutputSchemaKeepsRawOutputKey(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const reply = "A plain-text live reply."
+	var upgrader websocket.Upgrader
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
+			return
+		}
+		for _, text := range []string{reply, " "} {
+			if err := conn.WriteJSON(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{
+				ModelTurn:    genai.NewContentFromText(text, genai.RoleModel),
+				TurnComplete: true,
+			}}); err != nil {
+				return
+			}
+		}
+		// Keep the fake backend connected until the runner consumes the turn.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	client, err := genai.NewClient(ctx, &genai.ClientConfig{
+		Backend:     genai.BackendGeminiAPI,
+		APIKey:      "test-api-key",
+		HTTPOptions: genai.HTTPOptions{BaseURL: strings.Replace(ts.URL, "http", "ws", 1)},
+	})
+	if err != nil {
+		t.Fatalf("genai.NewClient: %v", err)
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:         "writer",
+		Model:        &liveTestModel{client: client},
+		OutputSchema: &genai.Schema{Type: genai.TypeObject},
+		OutputKey:    "out",
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	svc := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:           "app",
+		Agent:             a,
+		SessionService:    svc,
+		AutoCreateSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	live, events, err := r.RunLive(ctx, "u", "s", agent.LiveRunConfig{})
+	if err != nil {
+		t.Fatalf("RunLive: %v", err)
+	}
+	defer func() { _ = live.Close() }()
+	completedTurns := 0
+	for ev, err := range events {
+		if err != nil {
+			t.Fatalf("live event: %v", err)
+		}
+		if ev != nil && ev.TurnComplete {
+			completedTurns++
+			if completedTurns == 2 {
+				break
+			}
+		}
+	}
+	if completedTurns != 2 {
+		t.Fatalf("RunLive completed %d turns, want 2", completedTurns)
+	}
+	if got, ok := outputState(t, svc, "s", "out"); !ok || got != reply {
+		t.Errorf("state[out] has type %T, present = %v; want the original live reply", got, ok)
+	}
+}
 
 func TestLlmAgent_OutputArtifact_RunLiveRejected(t *testing.T) {
 	t.Parallel()

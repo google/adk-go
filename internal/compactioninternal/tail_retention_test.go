@@ -785,6 +785,40 @@ func TestSelectTailRetentionWindowStepsPastABlockedHead(t *testing.T) {
 	}
 }
 
+// TestSelectTailRetentionWindowSkipsShortRunBetweenBlockedHeads reproduces an
+// unanswered confirmation request whose rerun asks for confirmation again with
+// no ask emitted for it. The short confirmation exchange between the two
+// blocked heads must not be chosen over the long balanced run after them.
+func TestSelectTailRetentionWindowSkipsShortRunBetweenBlockedHeads(t *testing.T) {
+	t.Parallel()
+
+	events := []*session.Event{
+		// A tool call C, its placeholder response asking for confirmation, the
+		// adk_request_confirmation ask, and the user's answer.
+		callEvent("call", "inv1", 1, "C"),
+		withConfirmationRequest(responseEvent("resp", "inv1", 2, "C"), "C"),
+		callEvent("ask", "inv1", 3, "A1"),
+		responseEvent("answer", "inv1", 4, "A1"),
+		// The resumed tool asks for a second confirmation, and no ask is ever
+		// emitted for it, so C stays open.
+		withConfirmationRequest(responseEvent("rerun", "inv1", 5, "C"), "C"),
+		// A long balanced run that is compactable.
+		callEvent("call1", "inv2", 6, "C1"),
+		responseEvent("resp1", "inv2", 7, "C1"),
+		callEvent("call2", "inv2", 8, "C2"),
+		responseEvent("resp2", "inv2", 9, "C2"),
+		// Retained tail.
+		callEvent("call3", "inv3", 10, "C3"),
+		responseEvent("resp3", "inv3", 11, "C3"),
+	}
+
+	got := ids(selectTailRetentionWindow(events, 2, TurnScope{}))
+	want := []string{"call1", "resp1", "call2", "resp2"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("selectTailRetentionWindow() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 // TestSkipBlockedHeadKeepsACallWithItsResponse pins that stepping past a
 // blocked head never summarizes a response whose call stays raw.
 //

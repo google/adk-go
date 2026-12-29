@@ -38,19 +38,8 @@ import (
 )
 
 func TestClosePreventsRetry(t *testing.T) {
-	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "1"}, nil)
 	connects := 0
-	transport := connectFunc(func(ctx context.Context) (mcp.Connection, error) {
-		connects++
-		ct, st := mcp.NewInMemoryTransports()
-		session, err := server.Connect(ctx, st, nil)
-		if err != nil {
-			return nil, err
-		}
-		t.Cleanup(func() { _ = session.Close() })
-		return ct.Connect(ctx)
-	})
-	client := newConnectionRefresher(nil, transport)
+	client := newConnectionRefresher(nil, countingInMemoryTransport(t, &connects))
 	t.Cleanup(func() { _ = client.Close() })
 	calls := 0
 	_, _, err := withRetry(t.Context(), client, func(*mcp.ClientSession) (*mcp.CallToolResult, error) {
@@ -67,6 +56,139 @@ func TestClosePreventsRetry(t *testing.T) {
 	if calls != 1 || connects != 1 {
 		t.Errorf("after Close(): %d calls and %d connections, want 1 each", calls, connects)
 	}
+}
+
+// TestRefreshKeepsReplacementSession covers two calls that failed on the same
+// session: the first to refresh replaces it, and the second must be handed
+// that replacement rather than close it and connect again.
+func TestRefreshKeepsReplacementSession(t *testing.T) {
+	connects := 0
+	client := newConnectionRefresher(nil, countingInMemoryTransport(t, &connects))
+	t.Cleanup(func() { _ = client.Close() })
+	failed, err := client.getSession(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.refreshConnection(t.Context(), failed)
+	if err != nil {
+		t.Fatalf("first refreshConnection() error = %v", err)
+	}
+	if first == failed {
+		t.Fatal("first refreshConnection() kept the failed session")
+	}
+	second, err := client.refreshConnection(t.Context(), failed)
+	if err != nil {
+		t.Fatalf("second refreshConnection() error = %v", err)
+	}
+	if second != first {
+		t.Error("second refreshConnection() replaced the session the first one opened")
+	}
+	if connects != 2 {
+		t.Errorf("connections = %d, want 2", connects)
+	}
+	// The in-memory transport negotiates protocol version 2026-07-28, which
+	// has no ping, so the session is checked with a call it supports.
+	if _, err := first.ListTools(t.Context(), nil); err != nil {
+		t.Errorf("ListTools() on the replacement session error = %v", err)
+	}
+}
+
+// TestRefreshReplacesDeadReplacementSession covers a replacement that ends
+// before another failure from the original session asks for a refresh.
+func TestRefreshReplacesDeadReplacementSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	connects := 0
+	client := newConnectionRefresher(nil, countingInMemoryTransport(t, &connects))
+	t.Cleanup(func() { _ = client.Close() })
+	failed, err := client.getSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := client.refreshConnection(ctx, failed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := client.sessionDone
+	if err := replacement.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("replacement session watcher did not finish")
+	}
+	fresh, err := client.refreshConnection(ctx, failed)
+	if err != nil {
+		t.Fatalf("refreshConnection() error = %v", err)
+	}
+	if fresh == replacement {
+		t.Fatal("refreshConnection() kept the dead replacement")
+	}
+	if connects != 3 {
+		t.Errorf("connections = %d, want 3", connects)
+	}
+	if _, err := fresh.ListTools(ctx, nil); err != nil {
+		t.Errorf("ListTools() on the fresh session error = %v", err)
+	}
+}
+
+// TestCallToolInitialRedirectError exercises CallTool before a session exists.
+// The unauthenticated toolset has no credential pool, so idle-pool eviction
+// cannot reach this path for both configurations.
+func TestCallToolInitialRedirectError(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider auth.CredentialProvider
+		refusal  string
+	}{
+		{name: "Auth", provider: auth.StaticToken("user-tok"), refusal: "refusing redirect"},
+		{name: "no Auth", refusal: "redirect not followed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var targetHits atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				targetHits.Add(1)
+			}))
+			defer target.Close()
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, target.URL+"/sso?code=SECRET-CODE&state=xyz", http.StatusTemporaryRedirect)
+			}))
+			defer endpoint.Close()
+			transport, err := buildTransport(Config{Endpoint: endpoint.URL + "/mcp", Auth: tc.provider})
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := newConnectionRefresher(nil, transport)
+			t.Cleanup(func() { _ = client.Close() })
+			_, err = client.CallTool(t.Context(), &mcp.CallToolParams{Name: "ping"})
+			if err == nil || !strings.Contains(err.Error(), "failed to init MCP session") || !strings.Contains(err.Error(), tc.refusal) {
+				t.Error("CallTool must report the redirect refusal during session initialization")
+			}
+			if err != nil && strings.Contains(err.Error(), "SECRET-CODE") {
+				t.Error("CallTool error carries the redirect target's query string")
+			}
+			if got := targetHits.Load(); got != 0 {
+				t.Errorf("redirect target received %d requests, want none", got)
+			}
+		})
+	}
+}
+
+// countingInMemoryTransport connects each session to a new in-memory server
+// session, counting connections in connects.
+func countingInMemoryTransport(t *testing.T, connects *int) mcp.Transport {
+	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "1"}, nil)
+	return connectFunc(func(ctx context.Context) (mcp.Connection, error) {
+		*connects++
+		ct, st := mcp.NewInMemoryTransports()
+		session, err := server.Connect(ctx, st, nil)
+		if err != nil {
+			return nil, err
+		}
+		t.Cleanup(func() { _ = session.Close() })
+		return ct.Connect(ctx)
+	})
 }
 
 type connectFunc func(context.Context) (mcp.Connection, error)
@@ -290,8 +412,14 @@ func TestSessionRetirementCancelsElicitation(t *testing.T) {
 				}
 			})
 			server.AddTool(&mcp.Tool{Name: "ask", InputSchema: json.RawMessage(`{"type":"object"}`)},
-				func(ctx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					_, err := request.Session.Elicit(ctx, &mcp.ElicitParams{
+				func(handlerCtx context.Context, request *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					// If the client's cancellation notification is lost, this
+					// handler waits in Elicit forever and httpServer.Close waits
+					// for it. End the handler with the test.
+					handlerCtx, cancelHandler := context.WithCancel(handlerCtx)
+					defer cancelHandler()
+					defer context.AfterFunc(ctx, cancelHandler)()
+					_, err := request.Session.Elicit(handlerCtx, &mcp.ElicitParams{
 						Mode: "url", Message: "Please respond", URL: "https://example.com/consent", ElicitationID: "consent-1",
 					})
 					return &mcp.CallToolResult{}, err
@@ -363,7 +491,10 @@ func TestSessionRetirementCancelsElicitation(t *testing.T) {
 					_, err := pool.ListTools(context.WithValue(ctx, testUserKey{}, "second-user"))
 					retired <- err
 				} else {
-					_, err := conn.refreshConnection(ctx)
+					current, err := conn.getSession(ctx)
+					if err == nil {
+						_, err = conn.refreshConnection(ctx, current)
+					}
 					retired <- err
 				}
 			}()
@@ -443,7 +574,11 @@ func TestReconnectionCancelsMultiRoundTripElicitation(t *testing.T) {
 			callDone <- err
 		}()
 		<-entered
-		if _, err := connection.refreshConnection(t.Context()); err != nil {
+		current, err := connection.getSession(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := connection.refreshConnection(t.Context(), current); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
@@ -532,7 +667,9 @@ func TestDeadSessionRetirementCancelsElicitation(t *testing.T) {
 		default:
 			t.Fatal("ending the connection did not cancel the dead session's elicitation callback")
 		}
-		<-callDone
+		if err := <-callDone; err == nil {
+			t.Error("tool call on the disconnected session unexpectedly succeeded")
+		}
 
 		second, err := connection.getSession(t.Context())
 		if err != nil {
@@ -559,6 +696,7 @@ func TestElicitationAfterSessionRetirement(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
 func TestWithRetryDoesNotRefreshNonRefreshableError(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "1"}, nil)
 	connects := 0
