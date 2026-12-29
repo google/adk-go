@@ -145,10 +145,12 @@ type APIError struct {
 	// it. A service can put such a marker in its own body and be excused the same
 	// way, since there is no telling its markers from ours.
 	//
-	// A value can also be partly legible. Where the UserID is a substring of the
-	// ContinueURI and the service spells the URI with escapes the scrub cannot
-	// match, the UserID's marker lands inside the URI and the rest of the URI
-	// reads plainly around it, as "my-[redacted].test/oauth/callback".
+	// A value can still be partly legible if the service mangles it into a form
+	// this package's decoder does not decode (such as a literal \n, %40, or
+	// \U0040). Where one secret's marker would hide another secret from the
+	// recoverability check (for example, a UserID inside an escaped
+	// ContinueURI), the raw candidate is decoded a pass and re-scrubbed, and if
+	// that still fails Body is withheld.
 	//
 	// It can also be none of the response. Where the identifiers could not be
 	// shown to be gone, Body is a fixed sentence saying so and bears no relation

@@ -313,9 +313,12 @@ func TestGenerateContent(t *testing.T) {
 }
 
 func TestTraceGenerateContentResult_MapsFinishReason(t *testing.T) {
+	toolCall := &genai.Content{Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{Name: "lookup"}}}}
 	tests := []struct {
-		name        string
-		response    *model.LLMResponse
+		name     string
+		response *model.LLMResponse
+		// earlier are the responses streamed before response.
+		earlier     []*model.LLMResponse
 		err         error
 		want        string
 		wantMissing bool
@@ -332,6 +335,28 @@ func TestTraceGenerateContentResult_MapsFinishReason(t *testing.T) {
 				FinishReason: genai.FinishReasonStop,
 			},
 			want: "tool_call",
+		},
+		{
+			name: "tool call streamed before stop",
+			earlier: []*model.LLMResponse{
+				{Content: genai.NewContentFromText("looking", genai.RoleModel)},
+				{Content: toolCall},
+				{Content: genai.NewContentFromText("it up", genai.RoleModel)},
+			},
+			response: &model.LLMResponse{FinishReason: genai.FinishReasonStop},
+			want:     "tool_call",
+		},
+		{
+			name:     "text streamed before stop",
+			earlier:  []*model.LLMResponse{{Content: genai.NewContentFromText("hi", genai.RoleModel)}},
+			response: &model.LLMResponse{FinishReason: genai.FinishReasonStop},
+			want:     "stop",
+		},
+		{
+			name:     "tool call streamed before length",
+			earlier:  []*model.LLMResponse{{Content: toolCall}},
+			response: &model.LLMResponse{FinishReason: genai.FinishReasonMaxTokens},
+			want:     "length",
 		},
 		{
 			name:     "length",
@@ -377,7 +402,11 @@ func TestTraceGenerateContentResult_MapsFinishReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			exporter := setupTestTracer(t)
 			_, span := startGenerateContentSpan(t.Context(), GenerateContentParams{ModelName: "test-model"})
-			traceGenerateContentResult(span, generateContentResult{Response: tc.response, Error: tc.err})
+			result := generateContentResult{Response: tc.response, Error: tc.err}
+			if tc.earlier != nil {
+				result.Responses = append(tc.earlier, tc.response)
+			}
+			traceGenerateContentResult(span, result)
 			span.End()
 
 			spans := exporter.GetSpans()

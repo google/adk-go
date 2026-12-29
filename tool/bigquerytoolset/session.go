@@ -91,6 +91,9 @@ type sessionCache struct {
 	sessions map[sessionKey]*cachedSession
 	// order holds the keys least recently used first, for eviction.
 	order []sessionKey
+	// creating holds the creations in flight, so concurrent first calls of one
+	// ADK session share one BigQuery session.
+	creating map[sessionKey]*creation
 	// now is time.Now, or a fake clock in tests.
 	now func() time.Time
 }
@@ -113,6 +116,10 @@ func (c *sessionCache) clock() time.Time {
 func (c *sessionCache) get(k sessionKey) *bqSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.getLocked(k)
+}
+
+func (c *sessionCache) getLocked(k sessionKey) *bqSession {
 	e, ok := c.sessions[k]
 	if !ok {
 		return nil
@@ -157,13 +164,90 @@ func (c *sessionCache) add(k sessionKey, s *bqSession) *bqSession {
 	return s
 }
 
+// creation is one BigQuery session being created. The fields other than done
+// are written before done is closed and read only after.
+type creation struct {
+	done chan struct{}
+	s    *bqSession
+	err  error
+	// retry means the leader was canceled or panicked, so its outcome says
+	// nothing about the callers waiting for it.
+	retry bool
+}
+
+// join returns the cached session of k, or else the creation in flight for it.
+// leader is true when the caller started that creation and must finish it.
+func (c *sessionCache) join(k sessionKey) (s *bqSession, cr *creation, leader bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if cached := c.getLocked(k); cached != nil {
+		return cached, nil, false
+	}
+	if cr := c.creating[k]; cr != nil {
+		return nil, cr, false
+	}
+	if c.creating == nil {
+		c.creating = map[sessionKey]*creation{}
+	}
+	cr = &creation{done: make(chan struct{}), retry: true}
+	c.creating[k] = cr
+	return nil, cr, true
+}
+
+// finish ends the creation of k and wakes its waiters.
+func (c *sessionCache) finish(k sessionKey, cr *creation) {
+	c.mu.Lock()
+	delete(c.creating, k)
+	c.mu.Unlock()
+	close(cr.done)
+}
+
 // session returns the BigQuery session of the call's ADK session in project
-// projectID, creating it with a dry run on first use.
+// projectID, creating it with a dry run on first use. Concurrent first calls
+// of the same ADK session wait for the one creation in flight, so they share
+// one BigQuery session instead of creating one per caller. A waiter tries
+// again when the leader was canceled or panicked.
 func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
 	key := sessionKeyOf(ctx, projectID)
-	if bs := b.sessions.get(key); bs != nil {
-		return bs, nil
+	for {
+		bs, cr, leader := b.sessions.join(key)
+		if bs != nil {
+			return bs, nil
+		}
+		if leader {
+			return b.lead(ctx, key, cr, project, projectID, labels)
+		}
+		select {
+		case <-cr.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if !cr.retry {
+			return cr.s, cr.err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
+}
+
+// lead creates the session on the caller's goroutine and context, so a panic
+// reaches the tool's recover and session state is not read after the call ends.
+func (b *bigQuery) lead(ctx agent.Context, key sessionKey, cr *creation, project, projectID string, labels map[string]string) (*bqSession, error) {
+	defer b.sessions.finish(key, cr)
+	s, err := b.createSession(ctx, project, projectID, labels)
+	if err != nil {
+		if ctx.Err() == nil {
+			cr.err, cr.retry = err, false
+		}
+		return nil, err
+	}
+	cr.s, cr.retry = b.sessions.add(key, s), false
+	return cr.s, nil
+}
+
+// createSession creates a BigQuery session with a dry run.
+func (b *bigQuery) createSession(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
 	job, err := b.dryRun(ctx, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", labels, map[string]any{"createSession": true})
 	if err != nil {
 		return nil, err
@@ -177,7 +261,7 @@ func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels 
 		return nil, errors.New("BigQuery did not return the session it was asked to create, or where its temporary tables are")
 	}
 	temp.TableID = prefix
-	return b.sessions.add(key, &bqSession{id: id, tempTables: temp}), nil
+	return &bqSession{id: id, tempTables: temp}, nil
 }
 
 // destinationTable returns configuration.query.destinationTable of a job
