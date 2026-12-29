@@ -2282,3 +2282,59 @@ func TestStreamedPartialArgsSkipNilEntry(t *testing.T) {
 		t.Fatalf("aggregated calls = %+v, want one call with no arguments", got)
 	}
 }
+
+func TestStreamingResponseAggregator_PreservesErrorAcrossTrailingUsageChunk(t *testing.T) {
+	agg := llminternal.NewStreamingResponseAggregator()
+	ctx := t.Context()
+
+	chunks := []*genai.GenerateContentResponse{
+		{
+			Candidates: []*genai.Candidate{
+				{
+					Content: &genai.Content{
+						Role:  genai.RoleModel,
+						Parts: []*genai.Part{{Text: "Checking now."}},
+					},
+				},
+			},
+		},
+		{
+			Candidates: []*genai.Candidate{
+				{
+					FinishReason:  genai.FinishReasonMalformedFunctionCall,
+					FinishMessage: "Failed to read arguments",
+				},
+			},
+		},
+		{
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				TotalTokenCount: 19,
+			},
+		},
+	}
+
+	for _, chunk := range chunks {
+		for _, err := range agg.ProcessResponse(ctx, chunk) {
+			if err != nil {
+				t.Fatalf("ProcessResponse() error = %v", err)
+			}
+		}
+	}
+
+	final := agg.Close()
+	if final == nil {
+		t.Fatal("Close() returned nil, want final aggregated response")
+	}
+	if final.FinishReason != genai.FinishReasonMalformedFunctionCall {
+		t.Errorf("FinishReason = %q, want %q", final.FinishReason, genai.FinishReasonMalformedFunctionCall)
+	}
+	if final.ErrorCode != "MALFORMED_FUNCTION_CALL" {
+		t.Errorf("ErrorCode = %q, want %q", final.ErrorCode, "MALFORMED_FUNCTION_CALL")
+	}
+	if final.ErrorMessage != "Failed to read arguments" {
+		t.Errorf("ErrorMessage = %q, want %q", final.ErrorMessage, "Failed to read arguments")
+	}
+	if final.UsageMetadata == nil || final.UsageMetadata.TotalTokenCount != 19 {
+		t.Errorf("UsageMetadata.TotalTokenCount = %+v, want 19", final.UsageMetadata)
+	}
+}
