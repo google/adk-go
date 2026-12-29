@@ -111,15 +111,19 @@ func DropNullableRefSiblings(schema map[string]any) {
 // also accept null, and only keywords that would still reject it move into an
 // anyOf with a null branch, so that a $ref into properties, items or $defs
 // keeps resolving. Type names must be lowercase already. Where the root has to
-// be an object, the caller removes its nullable first.
-func NullableToJSONSchema(schema map[string]any) {
+// be an object, the caller removes its nullable first. It reports whether it
+// removed a nullable keyword.
+func NullableToJSONSchema(schema map[string]any) bool {
+	changed := false
 	Walk(schema, func(node map[string]any) {
-		nullable, _ := node["nullable"].(bool)
+		nullable, ok := node["nullable"]
+		changed = changed || ok
 		delete(node, "nullable")
-		if nullable {
+		if nullable == true {
 			acceptNull(node)
 		}
 	})
+	return changed
 }
 
 func acceptNull(node map[string]any) {

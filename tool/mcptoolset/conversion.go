@@ -15,6 +15,7 @@
 package mcptoolset
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -103,33 +104,35 @@ func ToMCPTool(t tool.Tool) (*mcp.Tool, error) {
 	}, nil
 }
 
-// objectInputSchema returns schema in a form that [mcp.Server.AddTool] accepts:
-// a value that marshals to a JSON object whose "type" is "object". A schema
-// that already satisfies this is returned unchanged. A schema that omits the
-// top-level type, or lists "object" among several types, is returned as a copy
-// with type "object". Any other schema is an error. The caller's schema is
-// never modified.
+// objectInputSchema converts nullable fields on a copy and restricts the root
+// to an object as required by MCP.
 func objectInputSchema(schema any) (any, error) {
-	if s, ok := schema.(*jsonschema.Schema); ok && s != nil && s.Type == "object" {
-		return s, nil
-	}
 	data, err := json.Marshal(schema)
 	if err != nil {
 		return nil, fmt.Errorf("marshal schema: %w", err)
 	}
 	var m map[string]any
-	if err := json.Unmarshal(data, &m); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&m); err != nil {
 		return nil, fmt.Errorf("schema is not a JSON object: %w", err)
 	}
-	if _, isJSONSchema := schema.(*jsonschema.Schema); !isJSONSchema && m["type"] == "object" {
-		return schema, nil
-	}
+	// A nullable root must still be an object, even when it has a $ref.
+	_, nullableRoot := m["nullable"]
+	delete(m, "nullable")
+	changed := schemautil.NullableToJSONSchema(m)
 	switch typ := m["type"].(type) {
 	case nil:
 		// No top-level type constraint: arguments are an object anyway.
 	case string:
 		if typ != "object" {
 			return nil, fmt.Errorf("schema type %q is not \"object\"", typ)
+		}
+		if !nullableRoot && !changed {
+			// AddTool checks the Type field directly for a *jsonschema.Schema.
+			if s, ok := schema.(*jsonschema.Schema); !ok || s.Type == "object" {
+				return schema, nil
+			}
 		}
 	case []any:
 		if !slices.Contains(typ, any("object")) {

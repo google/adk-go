@@ -172,11 +172,13 @@ func TestToMCPTool(t *testing.T) {
 					Name:        "get_weather",
 					Description: "Gets weather information",
 					Parameters: &genai.Schema{
-						Type: genai.TypeObject,
+						Type:     genai.TypeObject,
+						Nullable: new(true),
 						Properties: map[string]*genai.Schema{
 							"location": {
 								Type:        genai.TypeString,
 								Description: "The location to get weather for",
+								Nullable:    new(true),
 							},
 							"units": {
 								Type:        genai.TypeString,
@@ -195,7 +197,7 @@ func TestToMCPTool(t *testing.T) {
 					"type": "object",
 					"properties": map[string]any{
 						"location": map[string]any{
-							"type":        "string",
+							"type":        []any{"string", "null"},
 							"description": "The location to get weather for",
 						},
 						"units": map[string]any{
@@ -208,7 +210,7 @@ func TestToMCPTool(t *testing.T) {
 			},
 		},
 		{
-			name: "tool with ParametersJsonSchema uses it directly",
+			name: "tool with a nullable JSON schema parameter",
 			tool: &stubToolWithDecl{
 				name:        "search",
 				description: "Searches a database",
@@ -221,6 +223,7 @@ func TestToMCPTool(t *testing.T) {
 							"query": map[string]any{
 								"type":        "string",
 								"description": "The search query",
+								"nullable":    true,
 							},
 							"limit": map[string]any{
 								"type":        "integer",
@@ -238,7 +241,7 @@ func TestToMCPTool(t *testing.T) {
 					"type": "object",
 					"properties": map[string]any{
 						"query": map[string]any{
-							"type":        "string",
+							"type":        []any{"string", "null"},
 							"description": "The search query",
 						},
 						"limit": map[string]any{
@@ -264,10 +267,10 @@ func TestToMCPTool(t *testing.T) {
 							"schema_param": {Type: genai.TypeString},
 						},
 					},
-					ParametersJsonSchema: map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"json_param": map[string]any{"type": "string"},
+					ParametersJsonSchema: &jsonschema.Schema{
+						Type: "object",
+						Properties: map[string]*jsonschema.Schema{
+							"json_param": {Type: "string", Extra: map[string]any{"nullable": true}},
 						},
 					},
 				},
@@ -278,7 +281,7 @@ func TestToMCPTool(t *testing.T) {
 				InputSchema: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"json_param": map[string]any{"type": "string"},
+						"json_param": map[string]any{"type": []any{"string", "null"}},
 					},
 				},
 			},
