@@ -84,20 +84,19 @@ func createFinalModelResponseEvent(invocationContext agent.InvocationContext, re
 	return finalEvent
 }
 
-// retrieveStructuredModelResponse checks if function response contains set_model_response tool and extract JSON.
-// A call that did not give the final answer is skipped, so that its error goes
-// back to the model like that of any other tool. tools are the tools the calls
-// were made with.
+// retrieveStructuredModelResponse returns the JSON of the answer that ADK's own
+// set_model_response tool in tools, the tools the calls were made with, gave in
+// ev, or "" without one. Any other response of that name goes back to the model
+// like that of any other tool: the error of a rejected call, or of a call the
+// model made without being offered the tool.
 func retrieveStructuredModelResponse(ev *session.Event, tools map[string]tool.Tool) (string, error) {
-	if ev == nil || ev.LLMResponse.Content == nil {
+	t, ok := tools["set_model_response"].(*setModelResponseTool)
+	if !ok || ev == nil || ev.LLMResponse.Content == nil {
 		return "", nil
 	}
 
 	for _, part := range ev.LLMResponse.Content.Parts {
-		if part.FunctionResponse != nil && part.FunctionResponse.Name == "set_model_response" {
-			if t, ok := tools[part.FunctionResponse.Name].(*setModelResponseTool); ok && !t.answered(part.FunctionResponse.ID) {
-				continue
-			}
+		if part.FunctionResponse != nil && part.FunctionResponse.Name == "set_model_response" && t.answered(part.FunctionResponse.ID) {
 			bytes, err := json.Marshal(part.FunctionResponse.Response)
 			if err != nil {
 				return "", fmt.Errorf("failed to marshal set_model_response: %w", err)
@@ -140,7 +139,8 @@ type setModelResponseTool struct {
 
 // settle records the outcome of a call after its callbacks have run. A failed
 // call gives no answer. An on-tool-error or before-tool callback can still
-// give one, with a response that fits the schema.
+// give one, with a response that fits the schema. adk-python takes only the
+// tool's own answer; here a callback could always give it, so that is kept.
 func (t *setModelResponseTool) settle(callID string, response map[string]any, err error) {
 	switch {
 	case err != nil:

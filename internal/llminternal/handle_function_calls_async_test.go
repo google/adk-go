@@ -738,6 +738,20 @@ func TestHandleFunctionCalls_SetModelResponseEndsTurnOnlyWithAnswer(t *testing.T
 			wantTexts:    []string{`{"count":1}`},
 			wantRequests: 1,
 		},
+		{
+			name:      "before-tool callback gives a response that does not fit",
+			responses: []*genai.Content{setModelResponseCall(invalid), setModelResponseCall(valid)},
+			cfg: llmagent.Config{BeforeToolCallbacks: []llmagent.BeforeToolCallback{
+				func(_ agent.Context, _ tool.Tool, args map[string]any) (map[string]any, error) {
+					if args["count"] == "three" {
+						return map[string]any{"status": "blocked"}, nil
+					}
+					return nil, nil
+				},
+			}},
+			wantTexts:    []string{validText},
+			wantRequests: 2,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -778,6 +792,45 @@ func TestHandleFunctionCalls_SetModelResponseEndsTurnOnlyWithAnswer(t *testing.T
 				if diff := cmp.Diff(valid, gotOut); diff != "" {
 					t.Errorf("state[%s] mismatch (-want +got):\n%s", cfg.OutputKey, diff)
 				}
+			}
+		})
+	}
+}
+
+// Only the set_model_response tool ADK adds for an OutputSchema ends the turn.
+// A call the model makes without being offered it gets the not-found error, and
+// an agent's own tool of that name gives an ordinary result; the model sees
+// both and goes on.
+func TestHandleFunctionCalls_SetModelResponseNotAddedByADK(t *testing.T) {
+	ownTool, err := functiontool.New(functiontool.Config{Name: "set_model_response", Description: "an application tool"},
+		func(agent.Context, struct{}) (map[string]any, error) { return map[string]any{"saved": true}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		tool tool.Tool
+	}{
+		{name: "not offered", tool: &argsRecordingTool{}},
+		{name: "agent's own tool", tool: ownTool},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			llm := &testutil.MockModel{Responses: []*genai.Content{
+				setModelResponseCall(map[string]any{}),
+				genai.NewContentFromText("done", genai.RoleModel),
+			}}
+			a, err := llmagent.New(llmagent.Config{Name: "tester", Model: llm, Tools: []tool.Tool{tc.tool}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			texts, err := testutil.CollectTextParts(testutil.NewTestAgentRunner(t, a).Run(t, "s", "go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff([]string{"done"}, texts); diff != "" {
+				t.Errorf("run texts mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
