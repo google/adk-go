@@ -133,6 +133,9 @@ func (f *Flow) Run(ctx agent.InvocationContext) iter.Seq2[*session.Event, error]
 	return func(yield func(*session.Event, error) bool) {
 		thoughtOnlyTurns := 0
 		for {
+			if ctx.Ended() {
+				return
+			}
 			var lastEvent *session.Event
 			for ev, err := range f.runOneStep(ctx) {
 				if err != nil {
@@ -360,8 +363,11 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			// We are following python's execution flow which is
 			//   BaseLlmFlow._postprocess_async
 			//    -> _postprocess_handle_function_calls_async
+			// Deliberately diverge from adk-python's core/_function_call_postprocessor.py
+			// (which omits end_invocation here): do not transfer once the invocation has
+			// ended (e.g., after yieldWithAuthRequest asked the user to sign in).
 			// TODO(hakim): figure out why this isn't handled by the runner.
-			if ev.Actions.TransferToAgent == "" {
+			if ctx.Ended() || ev.Actions.TransferToAgent == "" {
 				return
 			}
 			nextAgent := f.agentToRun(ctx, ev.Actions.TransferToAgent)
@@ -389,6 +395,9 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 
 func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
+		if ctx.Ended() {
+			return
+		}
 		// apply request processor functions to the request in the configured order.
 		for _, processor := range f.RequestProcessors {
 			for ev, err := range processor(ctx, req, f) {
@@ -399,6 +408,13 @@ func (f *Flow) preprocess(ctx agent.InvocationContext, req *model.LLMRequest) it
 				if ev != nil && !yield(ev, nil) {
 					return
 				}
+			}
+			// A processor (such as authPreprocessor) may call EndInvocation when it
+			// emits an event that pauses the turn before the model is called; stop
+			// running remaining processors, tools, and toolsets when that happens
+			// (matching adk-python's BaseLlmFlow._preprocess_async).
+			if ctx.Ended() {
+				return
 			}
 		}
 

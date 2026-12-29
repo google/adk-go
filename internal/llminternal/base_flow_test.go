@@ -45,8 +45,9 @@ import (
 )
 
 type mockFunctionTool struct {
-	name    string
-	runFunc func(agent.Context, map[string]any) (map[string]any, error)
+	name        string
+	runFunc     func(agent.Context, map[string]any) (map[string]any, error)
+	processFunc func(agent.Context, *model.LLMRequest) error
 }
 
 func (m *mockFunctionTool) Name() string {
@@ -70,6 +71,9 @@ func (m *mockFunctionTool) IsLongRunning() bool {
 }
 
 func (m *mockFunctionTool) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if m.processFunc != nil {
+		return m.processFunc(ctx, req)
+	}
 	return nil
 }
 
@@ -2606,6 +2610,163 @@ func TestCallLLMEventIDFollowsAfterModelReplacement(t *testing.T) {
 			}
 			if draws != tc.wantDraws {
 				t.Errorf("drew %d ids from the provider, want %d", draws, tc.wantDraws)
+			}
+		})
+	}
+}
+
+func TestFlowPreprocess_StopsOnEndInvocation(t *testing.T) {
+	tests := []struct {
+		name           string
+		endBeforeStart bool
+		wantTexts      []string
+		wantFirstCalls int
+	}{
+		{name: "processor ends invocation mid-pipeline", wantTexts: []string{"first", "second"}, wantFirstCalls: 1},
+		{name: "already ended before preprocess", endBeforeStart: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			toolCalls, toolsetCalls, firstCalls, secondCalls := 0, 0, 0, 0
+			recTool := &mockFunctionTool{
+				name:        "rec_tool",
+				processFunc: func(agent.Context, *model.LLMRequest) error { toolCalls++; return nil },
+			}
+			recToolset := &mockRequestProcessorToolset{
+				name:    "rec_toolset",
+				process: func(agent.Context, *model.LLMRequest) error { toolsetCalls++; return nil },
+			}
+			f := &Flow{
+				Model: &mockModelForTest{name: "unused"},
+				Tools: []tool.Tool{recTool},
+				RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+					func(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							firstCalls++
+							// Mirror yieldWithAuthRequest: yield tool response, end invocation, then yield auth request.
+							ev1 := session.NewEvent(ctx, ctx.InvocationID())
+							ev1.LLMResponse = model.LLMResponse{Content: genai.NewContentFromText("first", genai.RoleUser)}
+							if !yield(ev1, nil) {
+								return
+							}
+							ctx.EndInvocation()
+							ev2 := session.NewEvent(ctx, ctx.InvocationID())
+							ev2.LLMResponse = model.LLMResponse{Content: genai.NewContentFromText("second", genai.RoleUser)}
+							yield(ev2, nil)
+						}
+					},
+					func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							secondCalls++
+							yield(nil, errors.New("later request processor must not run after EndInvocation"))
+						}
+					},
+				},
+			}
+
+			baseAgent, err := agent.New(agent.Config{Name: "test_agent"})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+				Agent: &mockLLMAgent{Agent: baseAgent, s: &State{Toolsets: []tool.Toolset{recToolset}}},
+			})
+			if tc.endBeforeStart {
+				ctx.EndInvocation()
+			}
+
+			var gotTexts []string
+			for ev, err := range f.preprocess(ctx, &model.LLMRequest{Model: f.Model.Name()}) {
+				if err != nil {
+					t.Fatalf("preprocess returned unexpected error: %v", err)
+				}
+				if ev != nil && ev.Content != nil && len(ev.Content.Parts) > 0 {
+					gotTexts = append(gotTexts, ev.Content.Parts[0].Text)
+				}
+			}
+			if diff := cmp.Diff(tc.wantTexts, gotTexts); diff != "" {
+				t.Errorf("preprocess texts mismatch (-want +got):\n%s", diff)
+			}
+			if firstCalls != tc.wantFirstCalls || secondCalls != 0 || toolCalls != 0 || toolsetCalls != 0 {
+				t.Errorf("calls = (first:%d second:%d tool:%d toolset:%d), want (%d 0 0 0)",
+					firstCalls, secondCalls, toolCalls, toolsetCalls, tc.wantFirstCalls)
+			}
+		})
+	}
+}
+
+func TestFlowRun_StopsOnEndInvocation(t *testing.T) {
+	tests := []struct {
+		name               string
+		endBeforeRun       bool
+		nilModel           bool
+		wantEventCount     int
+		wantProcessorCalls int
+	}{
+		{name: "step ends invocation with non-final event", wantEventCount: 1, wantProcessorCalls: 1},
+		{name: "already ended before Run", endBeforeRun: true},
+		{name: "already ended before Run with nil model", endBeforeRun: true, nilModel: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			modelCalls, processorCalls := 0, 0
+			var llm model.LLM
+			if !tc.nilModel {
+				llm = &mockModelForTest{
+					name: "fail-if-called",
+					generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+						modelCalls++
+						return func(yield func(*model.LLMResponse, error) bool) {
+							yield(nil, errors.New("model should not be called after EndInvocation"))
+						}
+					},
+				}
+			}
+			f := &Flow{
+				Model: llm,
+				RequestProcessors: []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+					func(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+						return func(yield func(*session.Event, error) bool) {
+							processorCalls++
+							if processorCalls > 1 {
+								yield(nil, errors.New("Flow.Run started another step after EndInvocation"))
+								return
+							}
+							ev := session.NewEvent(ctx, ctx.InvocationID())
+							ev.LLMResponse = model.LLMResponse{
+								Content: &genai.Content{
+									Role:  genai.RoleUser,
+									Parts: []*genai.Part{{FunctionResponse: &genai.FunctionResponse{ID: "call_1", Name: "t"}}},
+								},
+							}
+							ctx.EndInvocation()
+							yield(ev, nil)
+						}
+					},
+				},
+			}
+
+			baseAgent, err := agent.New(agent.Config{Name: "test_agent"})
+			if err != nil {
+				t.Fatalf("agent.New failed: %v", err)
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: baseAgent})
+			if tc.endBeforeRun {
+				ctx.EndInvocation()
+			}
+
+			gotEvents := 0
+			for _, err := range f.Run(ctx) {
+				if err != nil {
+					t.Fatalf("Flow.Run returned unexpected error: %v", err)
+				}
+				gotEvents++
+			}
+			if gotEvents != tc.wantEventCount || processorCalls != tc.wantProcessorCalls || modelCalls != 0 {
+				t.Errorf("got (events:%d proc:%d model:%d), want (%d %d 0)",
+					gotEvents, processorCalls, modelCalls, tc.wantEventCount, tc.wantProcessorCalls)
 			}
 		})
 	}

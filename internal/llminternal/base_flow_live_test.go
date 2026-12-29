@@ -2825,3 +2825,71 @@ func TestLiveConnLoopSendToServerSkipsCacheWhenCanceled(t *testing.T) {
 		t.Errorf("audioCache.inputCache len = %d after canceled sendToServer, want 0", cached)
 	}
 }
+
+func TestFlowRunLive_StopsWhenPreprocessEndsInvocation(t *testing.T) {
+	tests := []struct {
+		name              string
+		endBeforeRun      bool
+		includeSecondProc bool
+		wantEvents        int
+		wantFirstCalls    int
+	}{
+		{name: "processor ends invocation and skips remaining processors", includeSecondProc: true, wantEvents: 1, wantFirstCalls: 1},
+		{name: "single processor ends invocation without dialing live model", wantEvents: 1, wantFirstCalls: 1},
+		{name: "already ended before RunLive", endBeforeRun: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := newLiveInvocationContext(t)
+			defer cancel()
+			if tc.endBeforeRun {
+				ctx.EndInvocation()
+			}
+
+			client, connCount := startFakeLiveServer(t, func(connNum int, _ *websocket.Conn) {
+				t.Errorf("live server received unexpected connection %d after EndInvocation", connNum)
+				cancel()
+			})
+
+			firstCalls, secondCalls := 0, 0
+			processors := []func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error]{
+				func(ctx agent.InvocationContext, _ *model.LLMRequest, _ *Flow) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						firstCalls++
+						ctx.EndInvocation()
+						ev := session.NewEvent(ctx, ctx.InvocationID())
+						ev.LLMResponse = model.LLMResponse{Content: genai.NewContentFromText("paused", genai.RoleUser)}
+						yield(ev, nil)
+					}
+				},
+			}
+			if tc.includeSecondProc {
+				processors = append(processors, func(agent.InvocationContext, *model.LLMRequest, *Flow) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						secondCalls++
+						yield(nil, errors.New("later request processor must not run after EndInvocation"))
+					}
+				})
+			}
+
+			f := &Flow{Model: &fakeLiveModel{client: client}, RequestProcessors: processors}
+			_, seq, err := f.RunLive(ctx)
+			if err != nil {
+				t.Fatalf("RunLive failed: %v", err)
+			}
+
+			gotEvents := 0
+			for _, err := range seq {
+				if err != nil {
+					t.Fatalf("RunLive stream returned unexpected error: %v", err)
+				}
+				gotEvents++
+			}
+			if gotEvents != tc.wantEvents || firstCalls != tc.wantFirstCalls || secondCalls != 0 || connCount.Load() != 0 {
+				t.Errorf("got (events:%d first:%d second:%d conns:%d), want (%d %d 0 0)",
+					gotEvents, firstCalls, secondCalls, connCount.Load(), tc.wantEvents, tc.wantFirstCalls)
+			}
+		})
+	}
+}
