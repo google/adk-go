@@ -32,15 +32,19 @@ func isUnion(schema *genai.Schema) bool {
 	return (t == "" || t == genai.TypeUnspecified) && len(schema.AnyOf) > 0
 }
 
-// isNumeric reports whether value is a Go numeric value (any integer or float
-// type, or json.Number). If integral is true, the value must also have no
-// fractional part. NaN and infinities are never integral.
+// isNumeric reports whether value is a finite Go numeric value (any integer or
+// float type, or json.Number). NaN and infinities are rejected for both number
+// and integer schemas because they are not valid JSON numbers. If integral is
+// true, the value must also have no fractional part.
 func isNumeric(value any, integral bool) bool {
 	isFloat := func(f float64) bool {
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
 		if !integral {
 			return true
 		}
-		return !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f)
+		return f == math.Trunc(f)
 	}
 	switch v := value.(type) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
