@@ -255,6 +255,27 @@ func TestClientListSkills_SkipsNilSkill(t *testing.T) {
 	}
 }
 
+func TestClientFindFrontmatters_SkipsNilSkill(t *testing.T) {
+	list := map[string]any{
+		"skills": []any{
+			nil,
+			skillJSON("projects/p/locations/l/skills/alpha", "r1", "STATE_ACTIVE"),
+		},
+	}
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(list)
+	}
+	c := newHTTPClient(t, Config{ProjectID: "p", Location: "l"}, handler)
+
+	fms, err := c.FindFrontmatters("alpha")
+	if err != nil {
+		t.Fatalf("FindFrontmatters() error = %v", err)
+	}
+	if len(fms) != 1 || fms[0] == nil || fms[0].Description != "desc of projects/p/locations/l/skills/alpha" {
+		t.Errorf("FindFrontmatters() = %+v, want single alpha frontmatter", fms)
+	}
+}
+
 // zipBytes builds a zip archive in memory for the given entries, preserving
 // their order.
 func zipBytes(t *testing.T, entries []zipEntry) []byte {
