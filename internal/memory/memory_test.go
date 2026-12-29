@@ -117,14 +117,14 @@ func TestMemory_AddAndSearch(t *testing.T) {
 			name:  "match both entries (any word)",
 			query: "quick dog",
 			want: &memory.SearchResponse{
-				Memories: []memory.Entry{entry1, entry2},
+				Memories: []memory.Entry{entry2, entry1},
 			},
 		},
 		{
 			name:  "match word in both",
 			query: "the",
 			want: &memory.SearchResponse{
-				Memories: []memory.Entry{entry1, entry2},
+				Memories: []memory.Entry{entry2, entry1},
 			},
 		},
 		{
