@@ -18,11 +18,13 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -34,6 +36,7 @@ import (
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/session/database"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/workflow"
@@ -1223,6 +1226,119 @@ func TestRunner_PluginReplacementKeepsPartial(t *testing.T) {
 				t.Errorf("stored = %v, want %v", stored, tt.wantStored)
 			}
 		})
+	}
+}
+
+// TestRunner_PluginFinalizesChunk checks that a plugin can replace a streamed
+// chunk with a final event by copying it, and that the reply sharing the
+// chunk's ID is still stored.
+func TestRunner_PluginFinalizesChunk(t *testing.T) {
+	const streamID = "stream-1"
+	custom, err := agent.New(agent.Config{
+		Name: "custom",
+		Run: func(agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, chunk := range []struct {
+					text    string
+					partial bool
+				}{{"my ", true}, {"secret", true}, {" key", true}, {"my secret key", false}} {
+					ev := &session.Event{
+						ID:          streamID,
+						Author:      "custom",
+						LLMResponse: model.LLMResponse{Content: genai.NewContentFromText(chunk.text, genai.RoleModel), Partial: chunk.partial},
+					}
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	root, err := sequentialagent.New(sequentialagent.Config{
+		AgentConfig: agent.Config{Name: "seq_root", SubAgents: []agent.Agent{custom}},
+	})
+	if err != nil {
+		t.Fatalf("sequentialagent.New() error = %v", err)
+	}
+
+	blocked := false
+	guard, err := plugin.New(plugin.Config{
+		Name: "guard",
+		OnEventCallback: func(_ agent.InvocationContext, ev *session.Event) (*session.Event, error) {
+			if ev.Author != "custom" {
+				return nil, nil
+			}
+			out := *ev
+			switch {
+			case blocked:
+				out.Content = genai.NewContentFromText("", genai.RoleModel)
+			case strings.Contains(ev.Content.Parts[0].Text, "secret"):
+				blocked = true
+				out.Content = genai.NewContentFromText("blocked", genai.RoleModel)
+				out.Partial = false
+			}
+			return &out, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v", err)
+	}
+
+	ctx := t.Context()
+	// The database service rejects a second event with the same ID.
+	svc, err := database.NewSessionService(sqlite.Open(filepath.Join(t.TempDir(), "session.db")))
+	if err != nil {
+		t.Fatalf("NewSessionService() error = %v", err)
+	}
+	if err := database.AutoMigrate(svc); err != nil {
+		t.Fatalf("AutoMigrate() error = %v", err)
+	}
+	newNodeTestSession(t, ctx, svc)
+	r, err := runner.New(runner.Config{
+		AppName:        nodeTestApp,
+		Agent:          root,
+		SessionService: svc,
+		PluginConfig:   runner.PluginConfig{Plugins: []*plugin.Plugin{guard}},
+	})
+	if err != nil {
+		t.Fatalf("runner.New() error = %v", err)
+	}
+
+	type chunk struct {
+		Text    string
+		Partial bool
+	}
+	var streamed, stored []chunk
+	for ev, err := range r.Run(ctx, nodeTestUser, nodeTestSession, userText("go"), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+		if ev.Author == "custom" {
+			streamed = append(streamed, chunk{ev.Content.Parts[0].Text, ev.Partial})
+		}
+	}
+	got, err := svc.Get(ctx, &session.GetRequest{AppName: nodeTestApp, UserID: nodeTestUser, SessionID: nodeTestSession})
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	for ev := range got.Session.Events().All() {
+		if ev.Author != "custom" {
+			continue
+		}
+		text := ev.Content.Parts[0].Text
+		stored = append(stored, chunk{text, ev.Partial})
+		if text == "blocked" && (ev.ID == "" || ev.ID == streamID) {
+			t.Errorf("finalized chunk ID = %q, want a new one", ev.ID)
+		}
+	}
+	if want := []chunk{{"my ", true}, {"blocked", false}, {"", true}, {"", false}}; !slices.Equal(want, streamed) {
+		t.Errorf("streamed = %v, want %v", streamed, want)
+	}
+	if want := []chunk{{"blocked", false}, {"", false}}; !slices.Equal(want, stored) {
+		t.Errorf("stored = %v, want %v", stored, want)
 	}
 }
 

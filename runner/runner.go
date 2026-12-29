@@ -511,14 +511,16 @@ func (r *Runner) compactAfterInvocation(ctx context.Context, storedSession sessi
 // as adk-python's Runner._get_output_event does. adk-python keeps every other
 // field the replacement did not set too; a Go struct cannot tell an unset field
 // from a zero one, so here the replacement's other fields win as given. Partial
-// is the exception: a replacement for a partial event is always partial.
+// is the exception: a replacement for a partial event stays partial unless it
+// carries the original's ID. Such a replacement was copied from the original,
+// so its Partial is deliberate.
 //
 // The replacement itself is not written to: the result is a copy, so a plugin
 // that returns one shared event for several originals leaves it as it built it.
 //
 // The post-invocation summary path does not use this. A plugin is invited to
 // rewrite a summary there, and SanitizeSummary re-checks the result.
-func fromPlugin(original, modified *session.Event, record *session.EventCompaction) *session.Event {
+func fromPlugin(ctx context.Context, original, modified *session.Event, record *session.EventCompaction) *session.Event {
 	// The record is restored on whatever comes back, including the original,
 	// before any early return.
 	//
@@ -540,9 +542,16 @@ func fromPlugin(original, modified *session.Event, record *session.EventCompacti
 	if out.Author == "" {
 		out.Author = original.Author
 	}
-	// The full reply follows a streamed chunk, so storing the chunk would
-	// repeat its text in the session.
-	out.Partial = original.Partial || modified.Partial
+	if original.Partial && !modified.Partial {
+		if modified.ID != "" && modified.ID == original.ID {
+			// The full reply that follows has the chunk's ID, and a session
+			// cannot store two events with one ID.
+			out.ID = platform.NewUUID(ctx)
+		} else {
+			// Storing the chunk would repeat the text of the full reply.
+			out.Partial = true
+		}
+	}
 	return &out
 }
 
@@ -937,7 +946,7 @@ func (r *Runner) run(ctx context.Context, userID, sessionID string, msg *genai.C
 					}
 					continue
 				}
-				event = fromPlugin(event, modifiedEvent, record)
+				event = fromPlugin(ctx, event, modifiedEvent, record)
 				stampTimestamp(ctx, event) // a plugin may have rewritten the event in place
 			}
 
@@ -987,7 +996,7 @@ func (r *Runner) runBeforeRunCallback(ctx agent.InvocationContext) (*session.Eve
 	}
 	// Stamp after OnEvent so a replacement keeps its BeforeRun origin, without
 	// changing plugin-owned metadata.
-	event = fromPlugin(event, modifiedEvent, record)
+	event = fromPlugin(ctx, event, modifiedEvent, record)
 	reply := *event
 	reply.CustomMetadata = make(map[string]any, len(event.CustomMetadata)+1)
 	maps.Copy(reply.CustomMetadata, event.CustomMetadata)
@@ -1238,7 +1247,7 @@ func (r *Runner) RunLive(ctx context.Context, userID, sessionID string, cfg agen
 					}
 					continue
 				}
-				event = fromPlugin(event, modifiedEvent, record)
+				event = fromPlugin(iCtx, event, modifiedEvent, record)
 				stampTimestamp(iCtx, event) // a plugin may have rewritten the event in place
 			}
 
