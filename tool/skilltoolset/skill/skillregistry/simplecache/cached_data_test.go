@@ -133,6 +133,24 @@ func TestNewDataCache(t *testing.T) {
 			t.Error("nameToSkill is nil, want an empty map")
 		}
 	})
+
+	t.Run("skips nil skills", func(t *testing.T) {
+		alpha := &agentregistry.Skill{Name: "projects/p/locations/global/skills/alpha", DefaultRevision: "rev-a"}
+		dc := newDataCache(c, []*agentregistry.Skill{nil, alpha, nil})
+
+		if len(dc.skills) != 1 {
+			t.Fatalf("len(skills) = %d, want 1", len(dc.skills))
+		}
+		if len(dc.nameToSkill) != 1 {
+			t.Errorf("len(nameToSkill) = %d, want 1", len(dc.nameToSkill))
+		}
+		if dc.skills[0].origSkill.Name != alpha.Name {
+			t.Errorf("skills[0].origSkill.Name = %q, want %q", dc.skills[0].origSkill.Name, alpha.Name)
+		}
+		if got := dc.nameToSkill[alpha.Name]; got != dc.skills[0] {
+			t.Errorf("nameToSkill[%q] is not skills[0]", alpha.Name)
+		}
+	})
 }
 
 func TestLoadSkills(t *testing.T) {

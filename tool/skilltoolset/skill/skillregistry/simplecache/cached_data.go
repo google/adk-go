@@ -43,6 +43,9 @@ func newDataCache(client skillregistry.Client, skills []*agentregistry.Skill) *d
 
 	// add all skills to the internal structures
 	for _, sk := range skills {
+		if sk == nil {
+			continue
+		}
 		cs := newCachedSkill(client, sk)
 
 		dc.skills = append(dc.skills, cs)

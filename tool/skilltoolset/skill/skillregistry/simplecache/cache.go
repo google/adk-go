@@ -70,6 +70,9 @@ type cache struct {
 // starts a goroutine that refreshes the cache every CacheConfig.UpdateInterval.
 // Call StopAutorefresh on the returned cache to release that goroutine.
 func NewCache(cfg CacheConfig) (skillregistry.Cache, error) {
+	if cfg.Client == nil {
+		return nil, fmt.Errorf("client cannot be nil")
+	}
 	c := &cache{
 		mu:                      sync.RWMutex{},
 		client:                  cfg.Client,
