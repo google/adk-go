@@ -41099,11 +41099,15 @@ func TestParentForRunLocked_NonemptyCallerPathWorkflowEvidence(t *testing.T) {
 	// Two workers share mid. An idle third worker outside mid must not
 	// pull the leaf up to outer when only the first two could have launched it.
 	for _, tc := range []struct {
-		name                 string
-		idle, deeper, canary bool
+		name                                 string
+		idle, deeper, canary                 bool
+		idleWorkflow, sibling, innerSelected bool
 	}{
 		{name: "matching workflow"},
 		{name: "matching workflow with idle worker", idle: true},
+		{name: "nonmatching idle workflow", idleWorkflow: true},
+		{name: "matching workflow on sibling branch", sibling: true},
+		{name: "selected agent inside matching workflow", innerSelected: true},
 		{name: "deeper agent", deeper: true},
 		{name: "deeper agent with idle worker", deeper: true, idle: true},
 		{name: "sub_wf cannot claim sub_wf@canary", canary: true},
@@ -41112,8 +41116,16 @@ func TestParentForRunLocked_NonemptyCallerPathWorkflowEvidence(t *testing.T) {
 			inv := newInvocationTraceWithSpan(trace.SpanContext{}, "trace-nonempty", time.Unix(1_700_000_000, 0))
 			outer := &spanRecord{spanID: "outer", kind: spanKindAgent, name: "fn", isWorkflow: true, nonLLM: true, parent: inv.agentStack[0], goroutineID: 100}
 			inv.agentStack = append(inv.agentStack, outer)
-			if tc.idle {
+			if tc.idle || tc.idleWorkflow || tc.sibling {
 				inv.agentStack = append(inv.agentStack, &spanRecord{spanID: "idle", kind: spanKindAgent, name: "worker", path: "fn@1", parent: outer, goroutineID: 104})
+				idle := inv.agentStack[len(inv.agentStack)-1]
+				if tc.idleWorkflow || tc.sibling {
+					name, branch := "other_wf", ""
+					if tc.sibling {
+						name, branch = "source_wf", "sibling"
+					}
+					inv.agentStack = append(inv.agentStack, &spanRecord{spanID: "idle-wf", kind: spanKindAgent, name: name, branch: branch, path: "fn@1", isWorkflow: true, nonLLM: true, parent: idle, goroutineID: 104})
+				}
 			}
 			mid := &spanRecord{spanID: "mid", kind: spanKindAgent, name: "mid", path: "fn@1", parent: outer, goroutineID: 100}
 			w1 := &spanRecord{spanID: "worker-1", kind: spanKindAgent, name: "worker", path: "fn@1", parent: mid, goroutineID: 101}
@@ -41121,6 +41133,13 @@ func TestParentForRunLocked_NonemptyCallerPathWorkflowEvidence(t *testing.T) {
 			source := &spanRecord{spanID: "source", kind: spanKindAgent, name: "source_wf", path: "fn@1", isWorkflow: true, nonLLM: true, parent: w1, goroutineID: 101}
 			selected := &spanRecord{spanID: "selected", kind: spanKindAgent, name: "selected_agent", branch: "selected", path: "fn@1", parent: w2, goroutineID: 103}
 			leaf := identity{agentName: "leaf", branch: "selected", path: "fn@1/source_wf@1/inner_node@1"}
+			if tc.innerSelected {
+				selected.path = "fn@1/source_wf@1"
+				selected.branch, leaf.branch = "", ""
+				if spanQualifiesForOwner(outer, nil, leaf, selected, true, false) {
+					t.Fatal("outer workflow qualified above the enclosing node")
+				}
+			}
 			if tc.deeper {
 				// The workflow wrapper is gone, but its child is still open.
 				source = &spanRecord{spanID: "inner", kind: spanKindAgent, name: "inner", path: "fn@1/source_wf@1", parent: w1, goroutineID: 101}
@@ -41144,6 +41163,30 @@ func TestParentForRunLocked_NonemptyCallerPathWorkflowEvidence(t *testing.T) {
 				t.Errorf("parent after excluding source = %s, want %s", got.spanID, selected.spanID)
 			}
 		})
+	}
+}
+
+func TestParentForRunLocked_PeerThenNonPeer(t *testing.T) {
+	inv := newInvocationTraceWithSpan(trace.SpanContext{}, "trace-mixed", time.Unix(1_700_000_000, 0))
+	add := func(name string, parent *spanRecord, gid uint64) *spanRecord {
+		rec := &spanRecord{spanID: fmt.Sprint(gid), kind: spanKindAgent, name: name, parent: parent, goroutineID: gid}
+		inv.agentStack = append(inv.agentStack, rec)
+		return rec
+	}
+	root := add("root", inv.agentStack[0], 1)
+	add("worker", root, 2)
+	worker := add("worker", root, 3)
+	add("leaf", worker, 4)
+	peer := add("leaf", worker, 5)
+	selected := add("selected", peer, 6)
+	id := identity{agentName: "leaf"}
+	if got := inv.parentFor(id); got != selected {
+		t.Fatalf("initial parent = %v, want selected", got)
+	}
+	// The two leaf peers alone would stop at worker. The outer workers
+	// need the qualifying index to move the parent up to root.
+	if got := inv.parentForRunLocked(id, nil, 500, goroutineOrigin{parent: 499}, nil); got != root {
+		t.Fatalf("mixed walk parent = %v, want root", got)
 	}
 }
 
@@ -41181,6 +41224,11 @@ func TestParentForRunLocked_PeerOnlyLookupSkipsQualifyingIndex(t *testing.T) {
 // then the second opens an agent on the branch used by the detached leaf.
 // With neither context nor goroutine lineage, only their shared parent is safe.
 func TestRunner_ConcurrentLookalike_NonemptyCallerPathDetachedLeaf(t *testing.T) {
+	t.Run("selected at caller", func(t *testing.T) { testDetachedLeaf(t, false) })
+	t.Run("selected inside workflow", func(t *testing.T) { testDetachedLeaf(t, true) })
+}
+
+func testDetachedLeaf(t *testing.T, innerSelected bool) {
 	p, requests, _ := setupTestPlugin(t)
 	leaf := newOneEventAgent(t, "leaf", nil)
 	sourceReady, selectedReady, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -41194,15 +41242,31 @@ func TestRunner_ConcurrentLookalike_NonemptyCallerPathDetachedLeaf(t *testing.T)
 		}
 	})
 
+	var innerCalls atomic.Int32
 	branch := "selected"
 	inner := workflow.NewEmittingFunctionNode[any, any]("inner_node", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+		if innerSelected && innerCalls.Add(1) == 2 {
+			defer startLeaf()
+			for ev, err := range selected.Run(ctx) {
+				if err != nil {
+					return nil, err
+				}
+				if err := emit(ev); err != nil {
+					return nil, err
+				}
+			}
+			return nil, nil
+		}
 		startSecond()
 		select {
 		case <-selectedReady:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		detached := ctx.WithICDelta(&agent.InvocationContextDelta{Branch: &branch}).WithContext(context.WithoutCancel(ctx))
+		detached := ctx.WithContext(context.WithoutCancel(ctx))
+		if !innerSelected {
+			detached = detached.WithICDelta(&agent.InvocationContextDelta{Branch: &branch})
+		}
 		// Launch on a helper whose creator isn't running an agent.
 		var events []*session.Event
 		var runErr error
@@ -41237,6 +41301,9 @@ func TestRunner_ConcurrentLookalike_NonemptyCallerPathDetachedLeaf(t *testing.T)
 		if calls.Add(1) == 1 {
 			defer startSecond()
 			defer close(release)
+			run = source.Run(ctx)
+		} else if innerSelected {
+			defer startLeaf()
 			run = source.Run(ctx)
 		} else {
 			defer startLeaf()

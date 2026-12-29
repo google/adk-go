@@ -4764,6 +4764,7 @@ func (inv *invocationTrace) launcherLockedCounted(act any, excluded []bool) (int
 //     segment can also have launched id, even on an ancestor branch. Other
 //     spans at selected.path must be on or below selected's branch unless
 //     id and selected share an inherited path (see spanQualifiesForOwner).
+//     Above selected.path only the directly enclosing workflow qualifies.
 //   - When selected is a workflow activation (at empty or non-empty caller path
 //     selected.path) and insideWorkflowNode(id.path, selected) matches an exact
 //     "<selected.name>@1" path segment right below selected.path, only spans
@@ -4896,6 +4897,26 @@ func isPeerLookalikeGroup(recs []*spanRecord, id identity) bool {
 	return r0.name == id.agentName && r0.branch == id.branch && r0.path == id.path
 }
 
+// A concurrent run of the enclosing workflow may still be executing a
+// function node without an open child agent. Do not count outer workflows
+// that merely match an earlier segment of the same path.
+func directlyEnclosesSelected(rec, selected *spanRecord) bool {
+	if !insideWorkflowNode(selected.path, rec) {
+		return false
+	}
+	rest := selected.path
+	if rec.path != "" {
+		rest = rest[len(rec.path)+1:]
+	}
+	if len(rest) == len(rec.name)+len("@1") {
+		return true
+	}
+	// A FunctionNode adds its own segment before running the agent.
+	parent := selected.parent
+	return parent != nil && parent.isWorkflow && parent.name == rec.name && parent.path == rec.path &&
+		!strings.Contains(rest[len(rec.name)+len("@1/"):], "/")
+}
+
 func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity, selected *spanRecord, requireSelected, requireWorkflowNode bool) bool {
 	if exclude[rec.spanID] ||
 		!withinBranch(id.branch, rec.branch) || !withinPath(id.path, rec.path, rec.name == id.agentName) {
@@ -4909,12 +4930,15 @@ func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity
 	inheritedPath := selected != nil && id.path == selected.path && (!selected.isWorkflow ||
 		(selected.parent != nil && selected.parent.kind == spanKindAgent && selected.parent.path == selected.path))
 	if requireSelected {
-		if !atOrBelowPath(rec.path, selected.path) {
-			return false
+		if rec.path != selected.path {
+			if !atOrBelowPath(id.path, rec.path) {
+				return false
+			}
+			return atOrBelowPath(rec.path, selected.path) || directlyEnclosesSelected(rec, selected)
 		}
 		// A matching workflow or a deeper enclosing span is evidence that
 		// this worker entered the node. An idle peer at the caller is not.
-		if rec.path == selected.path && !inheritedPath &&
+		if !inheritedPath &&
 			!withinBranch(rec.branch, selected.branch) && !insideWorkflowNode(id.path, rec) {
 			return false
 		}
