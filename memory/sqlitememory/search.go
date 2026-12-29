@@ -28,6 +28,7 @@ import (
 
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/genaijson"
 	"google.golang.org/adk/v2/memory"
 )
@@ -115,7 +116,33 @@ func decodeStoredContent(data []byte, content *genai.Content) error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(normalized, content)
+	dec = json.NewDecoder(bytes.NewReader(normalized))
+	dec.UseNumber()
+	if err := dec.Decode(content); err != nil {
+		return err
+	}
+	for _, part := range content.Parts {
+		if part == nil {
+			continue
+		}
+		fields := []any{part.PartMetadata}
+		if part.FunctionCall != nil {
+			fields = append(fields, part.FunctionCall.Args)
+		}
+		if part.FunctionResponse != nil {
+			fields = append(fields, part.FunctionResponse.Response)
+		}
+		if part.ToolCall != nil {
+			fields = append(fields, part.ToolCall.Args)
+		}
+		if part.ToolResponse != nil {
+			fields = append(fields, part.ToolResponse.Response)
+		}
+		if _, err := converters.NarrowNumbers(fields); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)

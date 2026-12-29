@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -79,6 +80,43 @@ func TestSearchMemoryContentEncoding(t *testing.T) {
 			for i, name := range []string{"text", "inline data and signature", "function call", "function response"} {
 				if !cmp.Equal(got.Parts[i], wantParts[i]) {
 					t.Errorf("search did not preserve the %s part", name)
+				}
+			}
+		})
+	}
+}
+
+func TestSearchMemoryPreservesLargeToolIDs(test *testing.T) {
+	for _, mode := range []string{"on", "off"} {
+		test.Run(mode, func(test *testing.T) {
+			service := newTestStore(test, Config{DB: openDB(test, filepath.Join(test.TempDir(), "memory.db")), FTS: mode})
+			event := textEvent("first", "invoice")
+			values := map[string]any{"invoice_id": int64(9007199254740993), "count": 2, "amount": 1.5}
+			event.Content.Parts[0].PartMetadata = values
+			event.Content.Parts = append(event.Content.Parts, nil,
+				&genai.Part{FunctionCall: &genai.FunctionCall{Name: "lookup", Args: values}},
+				&genai.Part{FunctionResponse: &genai.FunctionResponse{Name: "lookup", Response: values}},
+				&genai.Part{ToolCall: &genai.ToolCall{Args: values}},
+				&genai.Part{ToolResponse: &genai.ToolResponse{Response: values}},
+			)
+			addEvents(test, service, &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: []*session.Event{event}})
+			entries := searchEntries(test, service, "invoice")
+			if len(entries) != 1 || len(entries[0].Content.Parts) != 5 {
+				test.Fatal("search did not return the expected parts")
+			}
+			parts := entries[0].Content.Parts
+			for name, fields := range map[string]map[string]any{
+				"part metadata":     parts[0].PartMetadata,
+				"function call":     parts[1].FunctionCall.Args,
+				"function response": parts[2].FunctionResponse.Response,
+				"tool call":         parts[3].ToolCall.Args,
+				"tool response":     parts[4].ToolResponse.Response,
+			} {
+				if encoded, err := json.Marshal(fields["invoice_id"]); err != nil || string(encoded) != "9007199254740993" {
+					test.Errorf("search rounded the integer ID in %s", name)
+				}
+				if fields["count"] != float64(2) || fields["amount"] != 1.5 {
+					test.Errorf("search changed the type of ordinary numbers in %s", name)
 				}
 			}
 		})
@@ -255,7 +293,7 @@ func TestSearchMemoryEmptyAndErrors(t *testing.T) {
 		AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "oolong")},
 	})
 	request := &memory.SearchRequest{AppName: "app", UserID: "user", Query: "oolong"}
-	for _, malformed := range []string{`{`, `{} {}`, `{"parts":[{"inlineData":{"data":"!"}}]}`} {
+	for _, malformed := range []string{`{`, `{} {}`, `{"parts":[{"inlineData":{"data":"!"}}]}`, `{"parts":[{"partMetadata":{"value":1e400}}]}`} {
 		if _, err := db.ExecContext(t.Context(), `UPDATE memory_events SET content_json = ?`, malformed); err != nil {
 			t.Fatalf("write malformed event content: %v", err)
 		}
