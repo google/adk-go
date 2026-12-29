@@ -277,6 +277,16 @@ func TestNewFunctionNodeFromState(t *testing.T) {
 		OtherVal          int    `state:"other_val"`
 	}
 
+	type TaggedParams struct {
+		Count  int    `json:"count"`
+		Secret int    `json:"-"`
+		Input  string `json:"in" state:"node_input"`
+	}
+
+	type QuotedParams struct {
+		Count int `json:"count,string"`
+	}
+
 	type OutputStruct struct {
 		Message string
 		Code    int
@@ -365,6 +375,56 @@ func TestNewFunctionNodeFromState(t *testing.T) {
 			wantErr:             true,
 			errSubstr:           "invalid input type for node_input",
 			wantStateFieldNames: []string{"other_val"},
+		},
+		{
+			name: "Tagged_type_mismatch",
+			setupFn: func() (*FunctionNode, error) {
+				return NewFunctionNodeFromState("tagged", func(ctx agent.InvocationContext, p TaggedParams) (string, error) {
+					return "", nil
+				}, defaultNodeConfig)
+			},
+			stateData:           map[string]any{"Count": "not-an-int", "Secret": 1},
+			input:               "in",
+			wantErr:             true,
+			errSubstr:           `failed to convert state value to field "count"`,
+			wantStateFieldNames: []string{"Count", "Secret"},
+		},
+		{
+			name: "Hidden_type_mismatch",
+			setupFn: func() (*FunctionNode, error) {
+				return NewFunctionNodeFromState("hidden", func(ctx agent.InvocationContext, p TaggedParams) (string, error) {
+					return "", nil
+				}, defaultNodeConfig)
+			},
+			stateData:           map[string]any{"Count": 1, "Secret": "not-an-int"},
+			input:               "in",
+			wantErr:             true,
+			errSubstr:           `failed to convert state value to field "Secret"`,
+			wantStateFieldNames: []string{"Count", "Secret"},
+		},
+		{
+			name: "Tagged_node_input_type_mismatch",
+			setupFn: func() (*FunctionNode, error) {
+				return NewFunctionNodeFromState("tagged_input", func(ctx agent.InvocationContext, p TaggedParams) (string, error) {
+					return "", nil
+				}, defaultNodeConfig)
+			},
+			stateData:           map[string]any{"Count": 1, "Secret": 1},
+			input:               123, // should be string
+			wantErr:             true,
+			errSubstr:           "invalid input type for node_input",
+			wantStateFieldNames: []string{"Count", "Secret"},
+		},
+		{
+			name: "JSON_string_option",
+			setupFn: func() (*FunctionNode, error) {
+				return NewFunctionNodeFromState("string_option", func(ctx agent.InvocationContext, p QuotedParams) (int, error) {
+					return p.Count, nil
+				}, defaultNodeConfig)
+			},
+			stateData:           map[string]any{"Count": "3"},
+			wantOutput:          3,
+			wantStateFieldNames: []string{"Count"},
 		},
 		{
 			name: "Struct_output_success",
