@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/sessiontestsuite"
 
@@ -51,6 +52,22 @@ const (
 	UserID    = "test-user"
 )
 
+
+// recordedClockService pins the clock that AppendEvent stamps a timestamp-less
+// event with to the zero time, the value the suite's replays were recorded
+// with. They predate the stamping, so every event the suite appends without a
+// timestamp reached Agent Engine as year 1, and rpcreplay matches a request
+// only if its bytes are identical. Remove this once the replays are
+// re-recorded with UPDATE_REPLAYS=true.
+type recordedClockService struct {
+	session.Service
+}
+
+func (s recordedClockService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Time{} })
+	return s.Service.AppendEvent(ctx, sess, event)
+}
+
 func Test_vertexaiService(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true,
@@ -64,7 +81,7 @@ func Test_vertexaiService(t *testing.T) {
 			t.Skipf("no recorded Agent Engine traffic for %s; see casesWithoutReplay", name)
 		}
 		s, _ := emptyService(t, name, false)
-		return s
+		return recordedClockService{s}
 	})
 }
 
@@ -98,24 +115,6 @@ var casesWithoutReplay = map[string]string{
 	// ListEvents RPC is sent, by TestGet_excludeEvents_skipsListEvents in
 	// notfound_test.go.
 	"Test_vertexaiService_Get_exclude_events": "notfound_test.go",
-	// Stamping zero-Timestamp events before the AppendEvent RPC (#3086)
-	// changes the outbound body: recorded replays are keyed on the
-	// zero-time payload (Unix -62135596800) and no longer match. The
-	// stamping itself is pinned offline by
-	// TestAppendEvent_zeroTimestampIsStamped and
-	// TestAppendEvent_explicitTimestampPreserved in
-	// append_event_timestamp_test.go, until a maintainer re-records with
-	// UPDATE_REPLAYS=true against a live Agent Engine.
-	"Test_vertexaiService_AppendEvent_a_hole_still_names_its_event_after_a_round_trip": "append_event_timestamp_test.go",
-	"Test_vertexaiService_AppendEvent_a_missing_event_id_is_assigned":                  "append_event_timestamp_test.go",
-	"Test_vertexaiService_AppendEvent_compaction_record_round_trips":                   "append_event_timestamp_test.go",
-	"Test_vertexaiService_AppendEvent_ok":                                              "append_event_timestamp_test.go",
-	"Test_vertexaiService_AppendEvent_with_all_fields":                                 "append_event_timestamp_test.go",
-	"Test_vertexaiService_AppendEvent_with_bytes_content":                              "append_event_timestamp_test.go",
-	"Test_vertexaiService_Get_get_session_respects_user_id":                            "append_event_timestamp_test.go",
-	"Test_vertexaiService_StateManagement_app_state_is_shared":                         "append_event_timestamp_test.go",
-	"Test_vertexaiService_StateManagement_session_state_is_not_shared":                 "append_event_timestamp_test.go",
-	"Test_vertexaiService_StateManagement_user_state_is_user_specific":                 "append_event_timestamp_test.go",
 }
 
 func Test_vertexaiService_AppendEvent_StructuralValidation(t *testing.T) {
