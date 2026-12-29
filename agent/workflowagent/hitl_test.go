@@ -465,6 +465,24 @@ func TestWorkflowAgent_Resume_SchemaDefaults(t *testing.T) {
 			reply:   map[string]any{"approved": true},
 			wantErr: workflow.ErrInvalidResumeResponse,
 		},
+		{
+			name: "default of the wrong type",
+			schema: &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"limit": {Type: "integer", Default: json.RawMessage(`"ten"`)}},
+			},
+			reply:   map[string]any{"approved": true},
+			wantErr: workflow.ErrInvalidResumeResponse,
+		},
+		{
+			name: "answered field ignores a default of the wrong type",
+			schema: &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"limit": {Type: "integer", Default: json.RawMessage(`"ten"`)}},
+			},
+			reply: map[string]any{"limit": 5},
+			want:  map[string]any{"limit": float64(5)},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var handlerInput atomic.Value

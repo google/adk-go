@@ -318,6 +318,9 @@ func validateResumeResponse(resp any, schema *jsonschema.Schema) (any, error) {
 		if err := fillDefaults(answer, schema); err != nil {
 			return nil, err
 		}
+		if err := resolved.Validate(answer); err != nil {
+			return nil, fmt.Errorf("answer with defaults: %w", err)
+		}
 	}
 	return valid, nil
 }
