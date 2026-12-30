@@ -42,8 +42,8 @@ func newInputRequiredProcessor(reqCtx *a2asrv.ExecutorContext, partConverter Gen
 }
 
 // process handles long-running function tool calls by accumulating them for the final task status update.
-// If a part was incorporated into the final task status update the original event is modified to not include it,
-// so that parts are not duplicated in the response.
+// If it filters any parts, it returns a shallow copy of the event with only the remaining parts.
+// The original event and its content are unchanged.
 func (p *inputRequiredProcessor) process(ctx context.Context, event *session.Event) (*session.Event, error) {
 	resp := event.LLMResponse
 	if resp.Content == nil {
