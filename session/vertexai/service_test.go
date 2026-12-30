@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 
+	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/sessiontestsuite"
 
@@ -51,6 +52,24 @@ const (
 	UserID    = "test-user"
 )
 
+// recordedClockService pins the clock that AppendEvent stamps a timestamp-less
+// event with to the zero time, the value the suite's replays were recorded
+// with. They predate the stamping, so every event the suite appends without a
+// timestamp reached Agent Engine as year 1, and rpcreplay matches a request
+// only if its bytes are identical. The suite needs a pinned clock permanently:
+// platform.Now changes every run, so re-recording with UPDATE_REPLAYS=true and
+// then removing this wrapper would break replay matching on the next run. If
+// the replays are ever re-recorded, pin the clock to that recording's fixed
+// time instead of the zero time.
+type recordedClockService struct {
+	session.Service
+}
+
+func (s recordedClockService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
+	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Time{} })
+	return s.Service.AppendEvent(ctx, sess, event)
+}
+
 func Test_vertexaiService(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true,
@@ -64,7 +83,7 @@ func Test_vertexaiService(t *testing.T) {
 			t.Skipf("no recorded Agent Engine traffic for %s; see casesWithoutReplay", name)
 		}
 		s, _ := emptyService(t, name, false)
-		return s
+		return recordedClockService{s}
 	})
 }
 

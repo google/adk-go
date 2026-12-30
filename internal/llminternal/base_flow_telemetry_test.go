@@ -470,6 +470,95 @@ func TestInferenceEventDescribesTheRequestTheSpanDoes(t *testing.T) {
 	}
 }
 
+// A before-model callback can send a call to another model than the agent's.
+// Span and metrics name the model that was asked.
+func TestFlowTelemetryNamesTheRequestedModel(t *testing.T) {
+	t.Cleanup(telemetry.ApplyEnv)
+	t.Setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "otel_semconv_1_44")
+	telemetry.ApplyEnv()
+
+	for _, tc := range []struct {
+		name      string
+		requested string
+		want      string
+	}{
+		{name: "callback names another model", requested: "larger-model", want: "larger-model"},
+		{name: "callback clears the model", requested: "", want: "agent-model"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spans := tracetest.NewInMemoryExporter()
+			telemetry.OverrideTracerForTesting(t, sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans)))
+			reader := sdkmetric.NewManualReader()
+			telemetry.OverrideMeterForTesting(t, sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+
+			ag, err := agent.New(agent.Config{Name: "agent"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			flow := &Flow{
+				Model: &mockModelForTest{
+					name: "agent-model",
+					generateContent: func(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+						return func(yield func(*model.LLMResponse, error) bool) {
+							yield(&model.LLMResponse{Content: genai.NewContentFromText("hi", genai.RoleModel)}, nil)
+						}
+					},
+				},
+				BeforeModelCallbacks: []BeforeModelCallback{
+					func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
+						req.Model = tc.requested
+						return nil, nil
+					},
+				},
+			}
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: ag})
+			for _, err := range flow.Run(ctx) {
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+			}
+
+			gotSpans := spans.GetSpans()
+			if len(gotSpans) != 1 {
+				t.Fatalf("got %d spans, want 1", len(gotSpans))
+			}
+			if want := "generate_content " + tc.want; gotSpans[0].Name != want {
+				t.Errorf("span name = %q, want %q", gotSpans[0].Name, want)
+			}
+			attrs := attribute.NewSet(gotSpans[0].Attributes...)
+			// The model reports no version, so the response model is the
+			// requested one too.
+			for _, key := range []attribute.Key{semconv.GenAIRequestModelKey, semconv.GenAIResponseModelKey} {
+				if got, _ := attrs.Value(key); got.AsString() != tc.want {
+					t.Errorf("span %s = %q, want %q", key, got.AsString(), tc.want)
+				}
+			}
+
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(t.Context(), &rm); err != nil {
+				t.Fatal(err)
+			}
+			var points int
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if m.Name != "gen_ai.client.inference.duration" {
+						continue
+					}
+					for _, p := range m.Data.(metricdata.Histogram[float64]).DataPoints {
+						points++
+						if got, _ := p.Attributes.Value(semconv.GenAIRequestModelKey); got.AsString() != tc.want {
+							t.Errorf("metric %s = %q, want %q", semconv.GenAIRequestModelKey, got.AsString(), tc.want)
+						}
+					}
+				}
+			}
+			if points != 1 {
+				t.Errorf("got %d gen_ai.client.inference.duration points, want 1", points)
+			}
+		})
+	}
+}
+
 type staticToken struct{}
 
 func (staticToken) Token() (*oauth2.Token, error) { return &oauth2.Token{AccessToken: "t"}, nil }

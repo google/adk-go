@@ -17,6 +17,7 @@ package adka2a
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -42,6 +43,13 @@ const (
 	a2aDataPartTypeCodeExecResult     = "code_execution_result"
 	a2aDataPartTypeCodeExecutableCode = "executable_code"
 )
+
+func init() {
+	// [converters.ToMapStructure] leaves an integer a float64 would round in a
+	// data part as a json.Number. The A2A server copies tasks with gob, which
+	// fails on a value in an interface whose type is not registered.
+	gob.Register(json.Number(""))
+}
 
 // IsPartial takes metadata of an A2A object (eg. a2a.Part, a2a.Artifact) and returns true if
 // it was marked as partial based on the ADK partial flag set on the original ADK object.

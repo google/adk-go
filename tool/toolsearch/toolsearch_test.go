@@ -30,6 +30,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"gorm.io/gorm"
 
 	"google.golang.org/genai"
 
@@ -1238,9 +1239,24 @@ func TestSearch_DiscoveriesSurviveReload(t *testing.T) {
 	services := map[string]func(t *testing.T) session.Service{
 		"inmemory": func(*testing.T) session.Service { return session.InMemoryService() },
 		"database": func(t *testing.T) session.Service {
-			svc, err := database.NewSessionService(sqlite.Open(filepath.Join(t.TempDir(), "sessions.db")))
+			db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "sessions.db")))
 			if err != nil {
-				t.Fatalf("database.NewSessionService() error = %v", err)
+				t.Fatalf("gorm.Open() error = %v", err)
+			}
+			// Close the database before TempDir cleanup: Windows cannot remove an open file.
+			t.Cleanup(func() {
+				sqlDB, err := db.DB()
+				if err != nil {
+					t.Errorf("db.DB() error = %v", err)
+					return
+				}
+				if err := sqlDB.Close(); err != nil {
+					t.Errorf("sqlDB.Close() error = %v", err)
+				}
+			})
+			svc, err := database.NewSessionServiceFromDB(db)
+			if err != nil {
+				t.Fatalf("database.NewSessionServiceFromDB() error = %v", err)
 			}
 			if err := database.AutoMigrate(svc); err != nil {
 				t.Fatalf("database.AutoMigrate() error = %v", err)

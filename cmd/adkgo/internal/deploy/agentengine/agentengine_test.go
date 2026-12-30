@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
+	"github.com/google/go-cmp/cmp"
 )
 
 func TestGoVersionFromModFile(t *testing.T) {
@@ -429,6 +430,42 @@ func TestMemoryBankContextSpec_GenerationModel(t *testing.T) {
 				t.Errorf("TtlConfig.DefaultTtl = %v, want %v", got, 24*time.Hour)
 			}
 		})
+	}
+}
+
+// TestUpdateAgentEngine_MemoryBank covers --mem_deploy with --agent_engine_id.
+// Agent Engine rejects an update whose mask names a field that ReasoningEngine
+// does not have, and then the new source code is not deployed either.
+func TestUpdateAgentEngine_MemoryBank(t *testing.T) {
+	resetFlags(t, "main.go")
+	flags.gcloud.projectName = "my-project"
+	flags.gcloud.region = "us-central1"
+	flags.agentEngine.agentEngineID = "my-engine"
+	flags.agentEngine.memoryBank.deploy = true
+	flags.agentEngine.memoryBank.ttl = 24 * time.Hour
+	if err := flags.computeFlags(); err != nil {
+		t.Fatalf("computeFlags() = %v, want no error", err)
+	}
+	if err := os.WriteFile(flags.build.archivePath, []byte("test archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	server := &environmentDeploymentServer{updated: make(chan *aiplatformpb.UpdateReasoningEngineRequest, 1)}
+	if err := flags.gcloudUpdateAgentEngine(environmentClientOptions(t, server)...); err != nil {
+		t.Fatalf("gcloudUpdateAgentEngine() = %v, want no error", err)
+	}
+	req := <-server.updated
+
+	wantMask := []string{"spec.source_code_spec", "spec.class_methods", "context_spec"}
+	if diff := cmp.Diff(wantMask, req.GetUpdateMask().GetPaths()); diff != "" {
+		t.Errorf("update mask mismatch (-want +got):\n%s", diff)
+	}
+	if !req.GetUpdateMask().IsValid(req.GetReasoningEngine()) {
+		t.Errorf("update mask %v names a field that ReasoningEngine does not have", req.GetUpdateMask().GetPaths())
+	}
+	ttl := req.GetReasoningEngine().GetContextSpec().GetMemoryBankConfig().GetTtlConfig().GetDefaultTtl().AsDuration()
+	if ttl != 24*time.Hour {
+		t.Errorf("Memory Bank TTL = %v, want %v", ttl, 24*time.Hour)
 	}
 }
 
