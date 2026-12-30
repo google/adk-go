@@ -184,6 +184,9 @@ func (c *client) FindFrontmatters(query string) ([]*agentregistry.Frontmatter, e
 		}
 		pageToken = resp.NextPageToken
 		for _, sk := range resp.Skills {
+			if sk == nil {
+				continue
+			}
 			fm := sk.Frontmatter
 			if fm == nil {
 				f, err := c.GetSkill(sk.Name)
