@@ -989,9 +989,6 @@ func TestReadLatestVersionConcurrentDeleteRelist(t *testing.T) {
 }
 
 func TestClaimVersionRetriesOnPruneRace(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("removing an open directory handle is not supported on Windows")
-	}
 	root := t.TempDir()
 	st, err := New(root)
 	if err != nil {
@@ -1066,5 +1063,86 @@ func TestSaveReturnsPermissionErrorWithoutRetrying(t *testing.T) {
 	// More calls would mean claimVersion retried instead of failing immediately.
 	if calls != 2 {
 		t.Errorf("Save(read-only scope) ctx.Err() calls = %d, want 2 (no retries)", calls)
+	}
+}
+
+// openPayload saves version 0 of loc and holds its payload file open, as a
+// concurrent Load does. On Windows this blocks renaming the version directory.
+func openPayload(t *testing.T, st *Store, loc layout.Location) *os.File {
+	t.Helper()
+	if _, err := st.Save(t.Context(), loc, []byte("x"), Metadata{}); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+	file, err := os.Open(filepath.Join(st.fs.rootDir, filepath.FromSlash(loc.PayloadPath(0))))
+	if err != nil {
+		t.Fatalf("Open(payload) failed: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	return file
+}
+
+func TestDeleteWaitsForOpenPayload(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	file := openPayload(t, st, loc)
+	time.AfterFunc(50*time.Millisecond, func() { _ = file.Close() })
+
+	if err := st.Delete(t.Context(), loc, nil); err != nil {
+		t.Errorf("Delete() while the payload is briefly open failed: %v", err)
+	}
+	if _, err := st.Versions(t.Context(), loc); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Versions() after Delete() err = %v, want fs.ErrNotExist", err)
+	}
+}
+
+func TestDeleteStopsWaitingWhenContextEnds(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("an open payload blocks Delete only on Windows")
+	}
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	openPayload(t, st, loc)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	if err := st.Delete(ctx, loc, nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Delete() err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestLoadReturnsPermissionErrorWithoutRelisting(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("chmod 0600 does not block reading a directory's files on Windows or as root")
+	}
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	loc, err := layout.ResolveLocation("app", "alice", "s1", "file.txt")
+	if err != nil {
+		t.Fatalf("ResolveLocation() failed: %v", err)
+	}
+	if _, err := st.Save(t.Context(), loc, []byte("x"), Metadata{}); err != nil {
+		t.Fatalf("Save() failed: %v", err)
+	}
+	dir := filepath.Join(st.fs.rootDir, filepath.FromSlash(loc.VersionsPath()), "0")
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatalf("Chmod() failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, _, err := st.Load(t.Context(), loc, nil); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("Load() err = %v, want fs.ErrPermission", err)
 	}
 }
