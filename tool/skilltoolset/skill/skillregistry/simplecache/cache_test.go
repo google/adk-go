@@ -683,3 +683,25 @@ func TestCacheRefesh(t *testing.T) {
 		}
 	})
 }
+
+func TestNewCache_NilClient(t *testing.T) {
+	tests := []struct {
+		name       string
+		skipWarmUp bool
+	}{
+		{name: "with warm-up", skipWarmUp: false},
+		{name: "with SkipWarmUp", skipWarmUp: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ca, err := NewCache(CacheConfig{SkipWarmUp: tc.skipWarmUp})
+			if err == nil {
+				t.Fatal("NewCache() error = nil, want non-nil error for nil client")
+			}
+			if ca != nil {
+				t.Errorf("NewCache() cache = %v, want nil", ca)
+			}
+		})
+	}
+}
