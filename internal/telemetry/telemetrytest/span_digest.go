@@ -120,10 +120,10 @@ func BuildDigest(spans tracetest.SpanStubs, logs []sdklog.Record, metrics metric
 }
 
 // linkAndSort links each span to its parent, orders siblings by start time
-// (name as tiebreaker), and returns the spans whose parent was not collected.
+// (preserving export order on ties), and returns the spans whose parent was not collected.
 func linkAndSort(ordered []*spanWithMeta, bySpanID map[trace.SpanID]*spanWithMeta) []*SpanDigest {
 	slices.SortStableFunc(ordered, func(a, b *spanWithMeta) int {
-		return cmp.Or(cmp.Compare(a.startTime, b.startTime), cmp.Compare(a.digest.Name, b.digest.Name))
+		return cmp.Compare(a.startTime, b.startTime)
 	})
 	var roots []*SpanDigest
 	for _, s := range ordered {
