@@ -15,6 +15,7 @@
 package workflow
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -246,6 +247,72 @@ func TestDefaultValidateOutput_PassthroughTypes(t *testing.T) {
 			}
 			if got != tc.in {
 				t.Errorf("expected identity passthrough, got different value")
+			}
+		})
+	}
+}
+
+// TestDefaultValidateOutput_Structs checks that a Go struct, which
+// jsonschema cannot validate directly, is validated by its JSON form and
+// returned unchanged, wherever it sits in the output.
+func TestDefaultValidateOutput_Structs(t *testing.T) {
+	type city struct {
+		Name    string    `json:"name"`
+		Founded time.Time `json:"founded"`
+	}
+	paris := city{Name: "Paris", Founded: time.Date(508, 1, 1, 0, 0, 0, 0, time.UTC)}
+
+	tests := []struct {
+		name    string
+		schema  *jsonschema.Resolved
+		out     any
+		wantErr string
+	}{
+		{name: "struct", schema: resolveTestSchema[city](t), out: paris},
+		{name: "pointer", schema: resolveTestSchema[*city](t), out: &paris},
+		{name: "slice", schema: resolveTestSchema[[]city](t), out: []city{paris}},
+		{name: "map", schema: resolveTestSchema[map[string]city](t), out: map[string]city{"fr": paris}},
+		{name: "struct with a string form", schema: resolveTestSchema[time.Time](t), out: paris.Founded},
+		{name: "schema for any", schema: resolveTestSchema[any](t), out: paris},
+		{
+			name:    "struct that does not fit",
+			schema:  resolveTestSchema[city](t),
+			out:     struct{ Mayor string }{"x"},
+			wantErr: `unexpected additional properties ["Mayor"]`,
+		},
+		{
+			name:    "nil slice is not an object",
+			schema:  resolveTestSchema[map[string]any](t),
+			out:     []string(nil),
+			wantErr: `want "object"`,
+		},
+		{
+			name:    "text that does not fit is not checked as a struct",
+			schema:  resolveTestSchema[map[string]any](t),
+			out:     genai.NewContentFromText("not json", genai.RoleModel),
+			wantErr: "cannot validate against a struct",
+		},
+		{
+			name:    "struct without a JSON form",
+			schema:  resolveTestSchema[any](t),
+			out:     struct{ F func() }{},
+			wantErr: "unsupported type",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := defaultValidateOutput(tc.out, tc.schema)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("defaultValidateOutput error = %v, want one containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("defaultValidateOutput failed: %v", err)
+			}
+			if diff := cmp.Diff(tc.out, got); diff != "" {
+				t.Errorf("output mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}

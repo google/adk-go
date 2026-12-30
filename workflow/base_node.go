@@ -99,7 +99,8 @@ func (b BaseNode) ValidateOutput(out any) (any, error) {
 // When direct validation fails on model text (a string, or a
 // *genai.Content built by synthesizeAgentOutput), projectTextOntoSchema
 // retries via the schema; on total failure the original error wins so
-// downstream parse details don't mask the real mismatch. Mirrors
+// downstream parse details don't mask the real mismatch. When it fails
+// on any other value, the JSON form of the value decides. Mirrors
 // adk-python _validate_output_data.
 func defaultValidateOutput(out any, schema *jsonschema.Resolved) (any, error) {
 	if schema == nil || out == nil {
@@ -117,8 +118,24 @@ func defaultValidateOutput(out any, schema *jsonschema.Resolved) (any, error) {
 		if v, ok := projectTextOntoSchema(text, schema); ok {
 			return v, nil
 		}
+		return nil, err
 	}
-	return nil, err
+	// schema.Validate rejects every Go struct, also inside a slice or a map, so
+	// check the JSON form as the input side does. adk-python then hands on the
+	// dumped model (validate_node_data, utils/_schema_utils.py). Here the node
+	// hands on out itself: a typed successor or RunNode caller expects that type.
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, err
+	}
+	var form any
+	if err := json.Unmarshal(raw, &form); err != nil {
+		return nil, err
+	}
+	if err := schema.Validate(form); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // modelText returns the model text carried by an output value: the
