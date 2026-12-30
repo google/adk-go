@@ -181,6 +181,118 @@ func TestWebLauncher_ServesA2A(t *testing.T) {
 	})
 }
 
+// deadlineRecorder sends the write deadlines a handler sets to deadlines and
+// passes them on to the underlying connection.
+type deadlineRecorder struct {
+	http.ResponseWriter
+	deadlines chan<- time.Time
+}
+
+func (r deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	r.deadlines <- t
+	return http.NewResponseController(r.ResponseWriter).SetWriteDeadline(t)
+}
+
+// Flush is needed because a2a-go looks for an http.Flusher before it streams.
+func (r deadlineRecorder) Flush() { _ = http.NewResponseController(r.ResponseWriter).Flush() }
+
+// TestA2ALauncher_OutlastsServerWriteTimeout checks that both A2A endpoints
+// deliver the result of an agent that works for longer than the http.Server's
+// WriteTimeout. That deadline used to stay in force, so the client saw EOF, in
+// the middle of the stream for a streaming call.
+func TestA2ALauncher_OutlastsServerWriteTimeout(t *testing.T) {
+	const writeTimeout = 50 * time.Millisecond
+	agnt, err := agent.New(agent.Config{
+		Name: "slow",
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				time.Sleep(2 * writeTimeout)
+				event := session.NewEvent(ic, ic.InvocationID())
+				event.Content = genai.NewContentFromText("done", genai.RoleModel)
+				yield(event, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	router := mux.NewRouter()
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(agnt), SessionService: session.InMemoryService()}
+	if err := NewLauncher().SetupSubrouters(router, config); err != nil {
+		t.Fatalf("SetupSubrouters() error = %v", err)
+	}
+	deadlines := make(chan time.Time, 10)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(deadlineRecorder{w, deadlines}, r)
+	}))
+	server.Config.WriteTimeout = writeTimeout
+	server.Start()
+	t.Cleanup(server.Close)
+
+	// Built from the endpoints rather than the agent card, so that no request
+	// but the one under test races the short WriteTimeout.
+	client, err := a2aclient.NewFromEndpoints(t.Context(), []*a2acore.AgentInterface{{
+		URL: server.URL + apiPath, ProtocolBinding: a2acore.TransportProtocolJSONRPC, ProtocolVersion: a2acore.Version,
+	}})
+	if err != nil {
+		t.Fatalf("a2aclient.NewFromEndpoints() error = %v", err)
+	}
+	legacyClient, err := a2alegacyclient.NewFromEndpoints(t.Context(), []a2alegacy.AgentInterface{{
+		URL: server.URL + compatAPIPath, Transport: a2alegacy.TransportProtocolJSONRPC,
+	}})
+	if err != nil {
+		t.Fatalf("a2alegacyclient.NewFromEndpoints() error = %v", err)
+	}
+	request := &a2acore.SendMessageRequest{Message: a2acore.NewMessage(a2acore.MessageRoleUser, a2acore.NewTextPart("Hi!"))}
+	legacyRequest := &a2alegacy.MessageSendParams{Message: a2alegacy.NewMessage(a2alegacy.MessageRoleUser, a2alegacy.TextPart{Text: "Hi!"})}
+
+	checkNoDeadline := func(t *testing.T) {
+		t.Helper()
+		if d := <-deadlines; !d.IsZero() {
+			t.Errorf("write deadline = %v, want zero (no deadline)", d)
+		}
+	}
+
+	t.Run("send", func(t *testing.T) {
+		if _, err := client.SendMessage(t.Context(), request); err != nil {
+			t.Fatalf("SendMessage() error = %v", err)
+		}
+		checkNoDeadline(t)
+	})
+	t.Run("stream", func(t *testing.T) {
+		var last a2acore.Event
+		for event, err := range client.SendStreamingMessage(t.Context(), request) {
+			if err != nil {
+				t.Fatalf("SendStreamingMessage() error = %v", err)
+			}
+			last = event
+		}
+		if status, ok := last.(*a2acore.TaskStatusUpdateEvent); !ok || status.Status.State != a2acore.TaskStateCompleted {
+			t.Errorf("last event = %+v, want a completed task status", last)
+		}
+		checkNoDeadline(t)
+	})
+	t.Run("v0 send", func(t *testing.T) {
+		if _, err := legacyClient.SendMessage(t.Context(), legacyRequest); err != nil {
+			t.Fatalf("SendMessage() error = %v", err)
+		}
+		checkNoDeadline(t)
+	})
+	t.Run("v0 stream", func(t *testing.T) {
+		var last a2alegacy.Event
+		for event, err := range legacyClient.SendStreamingMessage(t.Context(), legacyRequest) {
+			if err != nil {
+				t.Fatalf("SendStreamingMessage() error = %v", err)
+			}
+			last = event
+		}
+		if status, ok := last.(*a2alegacy.TaskStatusUpdateEvent); !ok || status.Status.State != a2alegacy.TaskStateCompleted {
+			t.Errorf("last event = %+v, want a completed task status", last)
+		}
+		checkNoDeadline(t)
+	})
+}
+
 // routerCaptureSublauncher records the root router built by web.NewLauncher so
 // a test can send requests through the assembled middleware and sublaunchers.
 type routerCaptureSublauncher struct {

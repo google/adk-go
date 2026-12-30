@@ -18,8 +18,10 @@ package a2a
 import (
 	"flag"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	a2acore "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
@@ -167,10 +169,22 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 	})
 	reqHandler := a2asrv.NewHandler(executor, config.A2AOptions...)
 
-	router.Handle(apiPath, a2asrv.NewJSONRPCHandler(reqHandler))
-	router.Handle(compatAPIPath, a2av0.NewJSONRPCHandler(reqHandler))
+	router.Handle(apiPath, withoutWriteDeadline(a2asrv.NewJSONRPCHandler(reqHandler)))
+	router.Handle(compatAPIPath, withoutWriteDeadline(a2av0.NewJSONRPCHandler(reqHandler)))
 
 	return nil
+}
+
+// withoutWriteDeadline clears the http.Server's WriteTimeout for a request to
+// next. That timeout counts the agent's run too, so it would cut a stream off
+// while the agent is still working, or drop the finished result.
+func withoutWriteDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ignored because a writer that does not support deadlines can still
+		// carry the response.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		next.ServeHTTP(w, r)
+	})
 }
 
 // parseFileURIPrefixes turns the -a2a_file_uri_prefixes value into a policy,

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
@@ -82,8 +83,16 @@ func NewEventarcControllerWithConfig(cfg ControllerConfig) (*EventarcController,
 	}, nil
 }
 
-// EventarcTriggerHandler handles the Eventarc trigger endpoint.
+// EventarcTriggerHandler handles the Eventarc trigger endpoint. The response has
+// no write deadline, whatever the http.Server's WriteTimeout. A middleware that
+// wraps the ResponseWriter must implement Unwrap for this to take effect.
 func (c *EventarcController) EventarcTriggerHandler(w http.ResponseWriter, r *http.Request) {
+	// The server's WriteTimeout counts the agent's run too, and losing the
+	// acknowledgement of a finished run makes the sender deliver it again. The
+	// error is ignored because a writer that does not support deadlines can
+	// still carry the response.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 	var event models.EventarcTriggerRequest
 	contentType := r.Header.Get("Content-Type")
 	// The HTTP Content-Type header MUST be set to the media type of an event format for structured mode.

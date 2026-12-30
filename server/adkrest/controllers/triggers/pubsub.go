@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
@@ -80,8 +81,16 @@ func NewPubSubControllerWithConfig(cfg ControllerConfig) (*PubSubController, err
 	}, nil
 }
 
-// PubSubTriggerHandler handles the PubSub trigger endpoint.
+// PubSubTriggerHandler handles the PubSub trigger endpoint. The response has no
+// write deadline, whatever the http.Server's WriteTimeout. A middleware that
+// wraps the ResponseWriter must implement Unwrap for this to take effect.
 func (c *PubSubController) PubSubTriggerHandler(w http.ResponseWriter, r *http.Request) {
+	// The server's WriteTimeout counts the agent's run too, and losing the
+	// acknowledgement of a finished run makes the sender deliver it again. The
+	// error is ignored because a writer that does not support deadlines can
+	// still carry the response.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 	// Parse the request to the request model.
 	var req models.PubSubTriggerRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
