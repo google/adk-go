@@ -38,7 +38,8 @@ const maxSearchResults = 10
 
 // InMemoryService returns a new in-memory implementation of the memory service. Thread-safe.
 // Searches return at most ten entries, ranked by the number of distinct query
-// words they match. Ties follow session insertion order, then event order.
+// words they match. Ties go to the newest event; events with equal timestamps
+// follow session insertion order, then event order.
 //
 // AddEventsToMemory appends to the bucket of req.SessionID and keeps the first
 // stored event of each non-empty event ID in that bucket; AddSessionToMemory
@@ -361,8 +362,9 @@ func (s *inMemoryService) SearchMemory(ctx context.Context, req *SearchRequest) 
 
 	// Common words can match most of the store. Rank all matches before limiting
 	// results so that later, more relevant events can still reach the prompt.
+	// Ties go to the newest, or the ten oldest would hide every later match.
 	slices.SortStableFunc(scored, func(a, b scoredMemory) int {
-		return cmp.Compare(b.score, a.score)
+		return cmp.Or(cmp.Compare(b.score, a.score), b.entry.Timestamp.Compare(a.entry.Timestamp))
 	})
 	for _, match := range scored[:min(len(scored), maxSearchResults)] {
 		res.Memories = append(res.Memories, match.entry)

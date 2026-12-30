@@ -103,12 +103,12 @@ func Test_inMemoryService_SearchMemory_Ranking(t *testing.T) {
 
 func Test_inMemoryService_SearchMemory_LimitAndSessionOrder(t *testing.T) {
 	s := memory.InMemoryService()
-	// Session IDs and timestamps run backwards so neither can define tie order.
+	// Timestamps are equal, and session IDs run backwards so they cannot define tie order.
 	for i := range 12 {
 		var events []*session.Event
 		for j := range 2 {
 			e := memoryTextEvent(strconv.Itoa(2*i+j), "note about work")
-			e.Timestamp = time.Unix(int64(100-2*i-j), 0)
+			e.Timestamp = time.Unix(100, 0)
 			events = append(events, e)
 		}
 		if err := s.AddSessionToMemory(t.Context(), makeSession(t, "app", "user", strconv.Itoa(12-i), events)); err != nil {
@@ -134,6 +134,36 @@ func Test_inMemoryService_SearchMemory_LimitAndSessionOrder(t *testing.T) {
 		if diff := cmp.Diff(want, ids); diff != "" {
 			t.Fatalf("SearchMemory() iteration %d mismatch (-want +got):\n%s", i, diff)
 		}
+	}
+}
+
+func Test_inMemoryService_SearchMemory_TiesNewestFirst(t *testing.T) {
+	s := memory.InMemoryService()
+	// Events are stored out of time order, so insertion order cannot pass.
+	for _, day := range []int{3, 12, 1, 7, 10, 5, 2, 11, 9, 4, 8, 6} {
+		e := memoryTextEvent(strconv.Itoa(day), "my address")
+		e.Timestamp = time.Date(2026, 1, day, 0, 0, 0, 0, time.UTC)
+		if err := s.AddSessionToMemory(t.Context(), makeSession(t, "app", "user", strconv.Itoa(day), []*session.Event{e})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	best := memoryTextEvent("best", "my home address")
+	best.Timestamp = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := s.AddSessionToMemory(t.Context(), makeSession(t, "app", "user", "best", []*session.Event{best})); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.SearchMemory(t.Context(), &memory.SearchRequest{AppName: "app", UserID: "user", Query: "home address"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, entry := range got.Memories {
+		ids = append(ids, entry.ID)
+	}
+	want := []string{"best", "12", "11", "10", "9", "8", "7", "6", "5", "4"}
+	if diff := cmp.Diff(want, ids); diff != "" {
+		t.Errorf("SearchMemory() order mismatch (-want +got):\n%s", diff)
 	}
 }
 
