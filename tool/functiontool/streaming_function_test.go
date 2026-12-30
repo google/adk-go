@@ -315,6 +315,9 @@ func TestStreamingFunctionToolRecoversHandlerPanic(t *testing.T) {
 					if !strings.Contains(err.Error(), "panic in tool") {
 						t.Error("RunStream did not report the recovered handler panic")
 					}
+					if !errors.Is(err, tool.ErrPanicked) {
+						t.Error("errors.Is(err, tool.ErrPanicked) = false for a recovered streaming handler panic")
+					}
 				}
 			})
 			if got != nil {
