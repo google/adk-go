@@ -60,8 +60,12 @@ type RunConfig struct {
 	// limit. Here 0 is the default, because it is the zero value of the field,
 	// so code ported from Python that sets 0 to disable the limit must use -1.
 	//
-	// Only calls the agent flow makes to the model are counted. Calls made by
-	// the compaction summarizer (see package session/compaction) after the
+	// Calls the agent flow makes to the model are counted, as is each
+	// classifier-node invocation in a workflow: one unit per Classify
+	// call, charged before Classify runs and counted the same for every
+	// Classifier implementation (LLMClassifier makes one model request
+	// per Classify; typesafe may make several). Calls made by the
+	// compaction summarizer (see package session/compaction) after the
 	// invocation are not.
 	//
 	// The limit exists because whether a run terminates otherwise depends

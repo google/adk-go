@@ -30,6 +30,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/agent/runconfig"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/workflowroute"
 	"google.golang.org/adk/v2/session"
@@ -477,6 +478,18 @@ func (n *Node) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, error
 		names, normalizedQuestions, callQuestions, err := n.prepareQuestions(roCtx)
 		if err != nil {
 			yield(nil, err)
+			return
+		}
+
+		// A Classify invocation counts as one model call against the
+		// invocation's MaxLLMCalls budget, charged before Classify runs.
+		// The unit is per Classify call for every Classifier implementation:
+		// LLMClassifier makes exactly one model request per Classify, while
+		// typesafe may make up to its MaxAttempts and a custom Classifier
+		// may make none. Without this charge, a classifier that keeps
+		// routing back to itself would loop forever within one invocation.
+		if err := runconfig.FromContext(ctx).IncrementAndEnforceLLMCallsLimit(); err != nil {
+			yield(nil, fmt.Errorf("node %q: %w", n.Name(), err))
 			return
 		}
 

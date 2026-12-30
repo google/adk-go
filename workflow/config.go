@@ -17,6 +17,8 @@ package workflow
 import (
 	"errors"
 	"time"
+
+	"google.golang.org/adk/v2/agent"
 )
 
 // defaultRetryConfig is the default retry configuration for a node.
@@ -30,14 +32,21 @@ var defaultRetryConfig = RetryConfig{
 }
 
 func defaultShouldRetry(err error) bool {
-	return !errors.Is(err, ErrInputValidation)
+	// A retry cannot fix an exhausted model-call budget: within this run
+	// the counter only grows, so every retry would fail the same way.
+	// Nested agenttool runs carry their own budget and counter, so a
+	// retry inside such a run is governed by that run's budget.
+	return !errors.Is(err, ErrInputValidation) && !errors.Is(err, agent.ErrLLMCallsLimitExceeded)
 }
 
 // DefaultRetryConfig returns a copy of the default retry policy
 // (5 attempts, 1s initial delay, 60s cap, 2x backoff, full jitter).
 // Every error is retried except ErrInputValidation, which a retry
-// cannot fix because the input is deterministic. Override fields on
-// the returned value to customize:
+// cannot fix because the input is deterministic, and
+// agent.ErrLLMCallsLimitExceeded, which a retry cannot fix because
+// this run's model-call budget is already exhausted (nested agenttool
+// runs have their own budget). Override
+// fields on the returned value to customize:
 //
 //	rc := workflow.DefaultRetryConfig()
 //	rc.MaxAttempts = 10
