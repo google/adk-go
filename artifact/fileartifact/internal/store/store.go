@@ -27,6 +27,7 @@ import (
 	"io/fs"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -67,7 +68,12 @@ func (s *Store) Save(ctx context.Context, location layout.Location, data []byte,
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.claimVersion(ctx, location.VersionsPath())
+	var res *reservation
+	err = retryDenied(ctx, func() error {
+		var err error
+		res, err = s.claimVersion(ctx, location.VersionsPath())
+		return err
+	})
 	if err != nil {
 		// Cleanup must run even if ctx was canceled mid-Save so no empty dirs leak.
 		s.fs.pruneEmpty(context.WithoutCancel(ctx), location.ScopePath, location.ScopeRelativeSegments())
@@ -394,10 +400,18 @@ func reserveVersion(ctx context.Context, dir *os.Root) (int64, string, error) {
 	return 0, "", errors.New("artifact version limit reached")
 }
 
+// readVersion calls read with the directory of version, or of the latest
+// version when version is nil. It may call read more than once.
 func (s *Store) readVersion(ctx context.Context, location layout.Location, version *int64, read func(dir *os.Root, version int64) error) error {
 	if version != nil && *version < 0 {
 		return errNotFound
 	}
+	return retryDenied(ctx, func() error {
+		return s.tryReadVersion(ctx, location, version, read)
+	})
+}
+
+func (s *Store) tryReadVersion(ctx context.Context, location layout.Location, version *int64, read func(dir *os.Root, version int64) error) error {
 	versions, err := s.fs.openDir(ctx, location.VersionsPath())
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -458,10 +472,12 @@ func readLatestVersion(ctx context.Context, versions *os.Root, read func(dir *os
 			}
 			err = read(dir, v)
 			// An open *os.Root fd survives a concurrent Delete's Rename+RemoveAll,
-			// causing read() to fail with fs.ErrNotExist. !sameDir separates that
+			// causing read() to fail with fs.ErrNotExist, or with
+			// fs.ErrPermission on Windows. !sameDir separates that
 			// concurrent delete (relist) from a live directory missing
 			// metadata.json (step back) or missing its payload (return error).
-			deleted := errors.Is(err, fs.ErrNotExist) && !sameDir(versions, name, dir)
+			gone := errors.Is(err, fs.ErrNotExist) || (runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission))
+			deleted := gone && !sameDir(versions, name, dir)
 			closeRoot(dir)
 			if deleted {
 				relist = true
@@ -550,12 +566,15 @@ func removeVersions(ctx context.Context, dir *os.Root, version *int64) error {
 		}
 		if v, ok := layout.ParseVersion(name); ok && (version == nil || v == *version) {
 			deleted := "." + name + "." + rand.Text() + deletedSuffix
-			if err := dir.Rename(name, deleted); errors.Is(err, fs.ErrNotExist) {
+			err := retryDeniedEntry(ctx, dir, name, func() error { return dir.Rename(name, deleted) })
+			if errors.Is(err, fs.ErrNotExist) {
 				continue // Another Delete got there first.
 			} else if err != nil {
 				return wrapError("delete artifact version", err)
 			}
-			if err := dir.RemoveAll(deleted); err != nil {
+			// Another Delete may be sweeping the same directory.
+			err = retryDeniedEntry(ctx, dir, deleted, func() error { return dir.RemoveAll(deleted) })
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return wrapError("delete artifact version", err)
 			}
 		} else if strings.HasPrefix(name, ".") && strings.HasSuffix(name, deletedSuffix) {
@@ -592,7 +611,15 @@ func walkScopeArtifacts(ctx context.Context, scopeDir *os.Root, scope layout.Sco
 		rel := queue[0]
 		queue = queue[1:]
 
-		found, children, err := visitScopeDir(ctx, scopeDir, rel, scope)
+		var (
+			found    bool
+			children []string
+		)
+		err := retryDenied(ctx, func() error {
+			var err error
+			found, children, err = visitScopeDir(ctx, scopeDir, rel, scope)
+			return err
+		})
 		if err != nil {
 			return nil, err
 		}

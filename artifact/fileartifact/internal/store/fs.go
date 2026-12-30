@@ -23,8 +23,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Permissions match adk-python's FileArtifactService (masked by process umask).
@@ -62,6 +64,17 @@ func newTree(rootDir string) (fsTree, error) {
 // openDir opens the existing directory at rel, a slash-separated path below
 // rootDir.
 func (t fsTree) openDir(ctx context.Context, rel string) (*os.Root, error) {
+	var dir *os.Root
+	err := retryDenied(ctx, func() error {
+		var err error
+		dir, err = t.tryOpenDir(ctx, rel)
+		return err
+	})
+	return dir, err
+}
+
+// tryOpenDir is openDir without retries.
+func (t fsTree) tryOpenDir(ctx context.Context, rel string) (*os.Root, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -131,7 +144,7 @@ func (t fsTree) fileURI(rel string) string {
 // scopePath (never removing scopePath itself or non-directory entries),
 // keeping open handles O(1).
 func (t fsTree) pruneEmpty(ctx context.Context, scopePath string, segments []string) {
-	scopeDir, err := t.openDir(ctx, scopePath)
+	scopeDir, err := t.tryOpenDir(ctx, scopePath)
 	if err != nil {
 		return
 	}
@@ -153,6 +166,49 @@ func (t fsTree) pruneEmpty(ctx context.Context, scopePath string, segments []str
 			return
 		}
 	}
+}
+
+// maxDeniedWait bounds how long retryDenied waits. cmd/go retries the same
+// Windows errors for as long.
+const maxDeniedWait = 2 * time.Second
+
+// retryDenied calls f, retrying on Windows while it reports access denied.
+// Windows returns that error for overlaps that Unix allows or reports as
+// fs.ErrNotExist: renaming a directory while a file inside it is open, and
+// using a directory that a concurrent Delete has just removed. A handle to a
+// removed directory never recovers, so f must reopen it or detect that.
+func retryDenied(ctx context.Context, f func() error) error {
+	start := time.Now()
+	err := f()
+	if runtime.GOOS != "windows" {
+		return err
+	}
+	for wait := time.Millisecond; errors.Is(err, fs.ErrPermission) && time.Since(start) < maxDeniedWait; wait = min(2*wait, 10*time.Millisecond) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		err = f()
+	}
+	return err
+}
+
+// retryDeniedEntry is [retryDenied] for an f that renames or removes name in
+// dir. It returns fs.ErrNotExist when access is denied because a concurrent
+// Delete removed name, or dir itself, which then lists as empty.
+func retryDeniedEntry(ctx context.Context, dir *os.Root, name string, f func() error) error {
+	return retryDenied(ctx, func() error {
+		err := f()
+		if runtime.GOOS != "windows" || !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		entries, listErr := fs.ReadDir(dir.FS(), ".")
+		if listErr == nil && !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name }) {
+			return fs.ErrNotExist
+		}
+		return err
+	})
 }
 
 // openSubdir opens directory rel inside parent, returning fs.ErrNotExist when
