@@ -3348,3 +3348,40 @@ func TestBuildParams_NullableRootRefOnTheWire(t *testing.T) {
 		t.Errorf("root type = %v, want object", got)
 	}
 }
+
+// TestBuildParams_ToolChoiceNeedsTools pins that tool_choice travels only
+// with tools: the Responses API rejects one sent without them, "none"
+// included, matching the Chat Completions path.
+func TestBuildParams_ToolChoiceNeedsTools(t *testing.T) {
+	for _, mode := range []genai.FunctionCallingConfigMode{
+		genai.FunctionCallingConfigModeNone,
+		genai.FunctionCallingConfigModeAuto,
+		genai.FunctionCallingConfigModeAny,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			req := &model.LLMRequest{
+				Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+				Config: &genai.GenerateContentConfig{
+					ToolConfig: &genai.ToolConfig{
+						FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: mode},
+					},
+				},
+			}
+			params, err := buildParams("fallback", req)
+			if err != nil {
+				t.Fatalf("buildParams() err = %v", err)
+			}
+			data, err := json.Marshal(params)
+			if err != nil {
+				t.Fatalf("json.Marshal() err = %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(data, &wire); err != nil {
+				t.Fatalf("json.Unmarshal() err = %v", err)
+			}
+			if got, ok := wire["tool_choice"]; ok {
+				t.Errorf("tool_choice = %v, want it absent without tools", got)
+			}
+		})
+	}
+}

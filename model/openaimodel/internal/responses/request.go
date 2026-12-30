@@ -87,7 +87,9 @@ func buildParams(modelName string, req *model.LLMRequest) (oairesponses.Response
 		if err != nil {
 			return oairesponses.ResponseNewParams{}, err
 		}
-		if choice != nil {
+		// Only alongside tools: the API rejects a tool_choice sent without
+		// them, "none" included, matching the Chat Completions path.
+		if choice != nil && len(tools) > 0 {
 			params.ToolChoice = *choice
 		}
 	}
