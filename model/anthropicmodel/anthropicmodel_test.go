@@ -2137,6 +2137,60 @@ func TestExtendedThinkingAndEffort(t *testing.T) {
 	})
 }
 
+func TestThinkingBudgetZeroByModel(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_tz","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"42"}],"usage":{"input_tokens":10,"output_tokens":2}}`)
+	}))
+	defer srv.Close()
+
+	tests := []struct {
+		name         string
+		model        string
+		requestModel string
+		want         string
+	}{
+		{name: "sonnet_5_5", model: "claude-sonnet-5-5", want: "between_tools"},
+		{name: "sonnet_5_5_versioned", model: "claude-sonnet-5-5@20260928", want: "between_tools"},
+		{name: "request_overrides_to_sonnet_5_5", model: "claude-haiku-5-5", requestModel: "claude-sonnet-5-5", want: "between_tools"},
+		{name: "request_overrides_from_sonnet_5_5", model: "claude-sonnet-5-5", requestModel: "claude-haiku-5-5", want: "disabled"},
+		{name: "opus_5_5", model: "claude-opus-5-5", want: "disabled"},
+		{name: "sonnet_5_6", model: "claude-sonnet-5-6", want: "disabled"},
+		{name: "sonnet_5", model: "claude-sonnet-5", want: "disabled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lastBody = nil
+			m, err := anthropicmodel.NewModel(t.Context(), tt.model, anthropicmodel.ClientConfig{
+				APIKey:  "test-key",
+				BaseURL: srv.URL,
+			})
+			if err != nil {
+				t.Fatalf("NewModel() error = %v", err)
+			}
+
+			zero := int32(0)
+			for _, err := range m.GenerateContent(t.Context(), &model.LLMRequest{
+				Model:    tt.requestModel,
+				Contents: genai.Text("q"),
+				Config:   &genai.GenerateContentConfig{ThinkingConfig: &genai.ThinkingConfig{ThinkingBudget: &zero}},
+			}, false) {
+				if err != nil {
+					t.Fatalf("GenerateContent() error = %v", err)
+				}
+			}
+			if diff := cmp.Diff(any(map[string]any{"type": tt.want}), lastBody["thinking"]); diff != "" {
+				t.Errorf("thinking mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestEmptyThinkingBlockRoundTrip covers issue #2463: a thinking block with
 // empty text and only a signature must replay as a thinking block, not as
 // redacted_thinking, while a genuine redacted_thinking block — and a signed
