@@ -86,7 +86,11 @@ func rankBM25(query string, docs [][]string) []scoredDoc {
 
 // tokenize lowercases s, splits on non-alphanumeric boundaries and camelCase
 // humps (so "list_books" and "getBook" both split into their words), and
-// applies a light plural stemmer so "books" and "book" collide.
+// applies a light plural stemmer so "books" and "book" collide. A run of
+// capitals ending before a lowercase letter splits before its last capital
+// ("getHTTPStatus" -> "get", "http", "status"), while a standalone acronym
+// stays one token and a plural acronym keeps its trailing "s"
+// ("listAPIs" -> "list", "api" after stemming).
 func tokenize(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -96,18 +100,29 @@ func tokenize(s string) []string {
 			cur.Reset()
 		}
 	}
-	var prev rune
-	for _, r := range s {
+	runes := []rune(s)
+	for i, r := range runes {
 		switch {
 		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			if unicode.IsUpper(r) && unicode.IsLower(prev) {
-				flush() // camelCase boundary
+			var prev rune
+			if i > 0 {
+				prev = runes[i-1]
+			}
+			// A plural acronym ("listAPIs", "listURLs") must not split
+		// before its last capital: the trailing lowercase "s" is the
+		// plural marker, so it stays with the acronym and the stemmer
+		// collapses it ("apis" -> "api"). A lowercase letter after
+		// the "s" means the "s" starts the next word instead.
+		pluralS := i+1 < len(runes) && runes[i+1] == 's' &&
+			(i+2 >= len(runes) || !unicode.IsLower(runes[i+2]))
+		acronymBoundary := unicode.IsUpper(prev) && i+1 < len(runes) && unicode.IsLower(runes[i+1]) && !pluralS
+			if unicode.IsUpper(r) && (unicode.IsLower(prev) || acronymBoundary) {
+				flush() // camelCase or acronym boundary
 			}
 			cur.WriteRune(r)
 		default:
 			flush()
 		}
-		prev = r
 	}
 	flush()
 	return tokens
