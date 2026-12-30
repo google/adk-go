@@ -15,6 +15,7 @@
 package authhandler
 
 import (
+	"context"
 	"errors"
 	"iter"
 	"net/http"
@@ -710,5 +711,26 @@ func TestGetAuthResponseDoesNotBlockOtherSessions(t *testing.T) {
 				t.Errorf("session B GetAuthResponse() = %v, %v; want access token %q", gotB, errB, tt.wantToken)
 			}
 		})
+	}
+}
+
+func TestLockExchangeCancelledWaitLeavesNoEntry(t *testing.T) {
+	o := &toolauth.OAuth2Auth{AuthCode: "4/0Ab"}
+	unlock, err := lockExchange(t.Context(), "k", o)
+	if err != nil {
+		t.Fatalf("lockExchange() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := lockExchange(ctx, "k", o); !errors.Is(err, context.Canceled) {
+		t.Errorf("lockExchange() with a cancelled context while the lock is held: error = %v, want context.Canceled", err)
+	}
+	unlock()
+
+	exchangeLocksMu.Lock()
+	left := len(exchangeLocks)
+	exchangeLocksMu.Unlock()
+	if left != 0 {
+		t.Errorf("len(exchangeLocks) = %d after the cancelled wait and unlock, want 0", left)
 	}
 }

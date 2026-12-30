@@ -136,6 +136,42 @@ func TestMTLSConnectionIsReused(t *testing.T) {
 	}
 }
 
+type closeCountingBase struct {
+	unusedTransport
+	closes atomic.Int32
+}
+
+func (b *closeCountingBase) CloseIdleConnections() { b.closes.Add(1) }
+
+// CloseIdleConnections drops the mTLS connections, so the next request runs a
+// new handshake, and leaves base's connections alone.
+func TestCloseIdleConnectionsClosesMTLSConnectionsOnly(t *testing.T) {
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "")
+	srv := googlemtlstest.NewServer(t)
+	handshakes := countingProvider(t, srv)
+	base := &closeCountingBase{unusedTransport: unusedTransport{t}}
+	client := &http.Client{Transport: googlemtls.NewTransport(base)}
+	for range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://aiplatform.googleapis.com/v1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("Do error = %v", err)
+		}
+		_ = resp.Body.Close()
+		<-srv.Requests
+		client.CloseIdleConnections()
+	}
+	if got := handshakes.Load(); got != 2 {
+		t.Errorf("two requests with CloseIdleConnections between them ran %d handshakes, want 2", got)
+	}
+	if got := base.closes.Load(); got != 0 {
+		t.Errorf("base.CloseIdleConnections called %d times, want 0", got)
+	}
+}
+
 // Concurrent first requests all present the certificate. Run with -race,
 // which is what reports an mTLS transport built without the lock.
 func TestConcurrentFirstRequestsPresentCertificate(t *testing.T) {

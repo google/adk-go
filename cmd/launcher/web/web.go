@@ -33,6 +33,7 @@ import (
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/cmd/launcher/internal/telemetry"
 	"google.golang.org/adk/v2/cmd/launcher/universal"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/cli/util"
 	"google.golang.org/adk/v2/internal/originguard"
 	"google.golang.org/adk/v2/memory"
@@ -176,9 +177,11 @@ func (w *webLauncher) Parse(args []string) ([]string, error) {
 // or memory service reaches the request path and panics, which drops the
 // connection without sending any HTTP response. The artifact handlers answer
 // 503 instead, so defaulting that one replaces a clear diagnostic with a server
-// that works until it restarts and then has lost everything. It is logged for
-// that reason: cmd/launcher/prod runs through this same path, so a deployment
-// that forgot to configure a service still says so on startup.
+// that works until it restarts and then has lost everything. Without a
+// credential service, a user's sign-in lasts only for the request that carried
+// it, so every later request asks for it again. Each default is logged:
+// cmd/launcher/prod runs through this same path, so a deployment that forgot
+// to configure a service still says so on startup.
 func applyServiceDefaults(config *launcher.Config) {
 	var defaulted []string
 	if config.SessionService == nil {
@@ -192,6 +195,10 @@ func applyServiceDefaults(config *launcher.Config) {
 	if config.MemoryService == nil {
 		config.MemoryService = memory.InMemoryService()
 		defaulted = append(defaulted, "memory")
+	}
+	if config.CredentialService == nil {
+		config.CredentialService = credentialservice.InMemoryService()
+		defaulted = append(defaulted, "credential")
 	}
 	for _, name := range defaulted {
 		log.Printf("No %s service configured. Using an in-memory one, so whatever it holds is lost when the process exits.", name)

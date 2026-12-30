@@ -29,7 +29,7 @@ import (
 )
 
 type exchangeLock struct {
-	mu   sync.Mutex
+	held chan struct{}
 	refs int
 }
 
@@ -38,20 +38,18 @@ var (
 	exchangeLocks   = map[[sha256.Size]byte]*exchangeLock{}
 )
 
-func lockExchange(key string, o *toolauth.OAuth2Auth) func() {
+func lockExchange(ctx context.Context, key string, o *toolauth.OAuth2Auth) (func(), error) {
 	k := sha256.Sum256([]byte(key + "\x00" + o.AuthResponseURI + "\x00" + o.AuthCode))
 	exchangeLocksMu.Lock()
 	l := exchangeLocks[k]
 	if l == nil {
-		l = &exchangeLock{}
+		l = &exchangeLock{held: make(chan struct{}, 1)}
 		exchangeLocks[k] = l
 	}
 	l.refs++
 	exchangeLocksMu.Unlock()
 
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
+	release := func() {
 		exchangeLocksMu.Lock()
 		l.refs--
 		if l.refs == 0 {
@@ -59,10 +57,25 @@ func lockExchange(key string, o *toolauth.OAuth2Auth) func() {
 		}
 		exchangeLocksMu.Unlock()
 	}
+	select {
+	case l.held <- struct{}{}:
+		return func() {
+			<-l.held
+			release()
+		}, nil
+	case <-ctx.Done():
+		release()
+		return nil, fmt.Errorf("authhandler: wait for token exchange: %w", ctx.Err())
+	}
 }
 
 // StoreAuthResponse stores the credential in resp, the client's answer to the
 // request ADK sent, under "temp:" plus that request's key, and returns the key.
+//
+// The stored credential carries the OAuth2 state ADK issued when ADK will
+// redeem a code from the answer (it holds no access token, and an
+// authorization code or a redirect URL), so that the redirect URL is checked
+// against that state. Any other answer keeps its own state.
 func StoreAuthResponse(state session.State, requested *toolauth.Config, resp map[string]any) (string, error) {
 	answer, err := parseAuthResponse(resp)
 	if err != nil {
@@ -186,7 +199,10 @@ func GetAuthResponse(ctx context.Context, state session.State, cfg *toolauth.Con
 	if !needsExchange(&cfg.AuthScheme, cred) {
 		return cred, err
 	}
-	unlock := lockExchange(key, cred.OAuth2)
+	unlock, err := lockExchange(ctx, key, cred.OAuth2)
+	if err != nil {
+		return nil, err
+	}
 	defer unlock()
 	stateKey, cred, err := readConfiguredCredential(state, cfg, key)
 	if !needsExchange(&cfg.AuthScheme, cred) {

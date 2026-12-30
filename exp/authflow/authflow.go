@@ -17,11 +17,16 @@
 // experimental: it may change or be removed in a later version.
 //
 // A tool calls [GetAuthResponse] first. When that returns nil, the tool calls
-// [RequestCredential] and returns a result saying it is waiting. ADK then
-// sends the client an adk_request_credential call carrying the sign-in link
-// and ends the invocation. The client signs the user in and answers that call
-// in a new message; ADK stores the answer and runs the tool call again, and
-// this time [GetAuthResponse] returns the credential:
+// [RequestCredential] and returns a result saying it is waiting. ADK sends the
+// client an adk_request_credential call carrying the sign-in link, then the
+// event with the tool's result, and ends the invocation. A client that stops
+// reading at the request leaves that result unstored; its answer still runs
+// the tool call again. When that run asks for another credential, ADK sends
+// the tool's result first and the new request after it, so a client that
+// stops at the request keeps the result and the state the tool wrote. The
+// client signs the user in and answers that call in a new message; ADK stores
+// the answer and runs the tool call again, and this time [GetAuthResponse]
+// returns the credential:
 //
 //	cred, err := authflow.GetAuthResponse(ctx, cfg)
 //	if err != nil {
@@ -58,16 +63,7 @@ func RequestCredential(ctx agent.Context, cfg *toolauth.Config) error {
 	if id == "" {
 		return errors.New("authflow: RequestCredential needs the context of a tool call")
 	}
-	req, err := authhandler.GenerateAuthRequest(cfg)
-	if err != nil {
-		return err
-	}
-	actions := ctx.Actions()
-	if actions.RequestedAuthConfigs == nil {
-		actions.RequestedAuthConfigs = map[string]toolauth.Config{}
-	}
-	actions.RequestedAuthConfigs[id] = *req
-	return nil
+	return authhandler.RecordAuthRequest(id, ctx.Actions(), cfg)
 }
 
 // GetAuthResponse returns the credential the user's answer to an earlier

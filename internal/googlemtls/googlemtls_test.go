@@ -410,6 +410,24 @@ func TestTwins(t *testing.T) {
 	}
 }
 
+func TestASCIIName(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want bool
+	}{
+		{"aiplatform.googleapis.com", true},
+		{"AIPlatform.MTLS.GoogleAPIs.com", true},
+		{"127.0.0.1", true},
+		{"aiplatform.googleap\u0130s.com", false},
+		{"aiplatform\u212a.googleapis.com", false},
+		{"2001:db8::1%a.mtls.googleapis.com", false},
+	} {
+		if got := ASCIIName(tc.host); got != tc.want {
+			t.Errorf("ASCIIName(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+}
+
 // plainHost undoes exactly what mtlsHost does: a name maps back to a host
 // only when the transport sends that host's requests to it. The hosts are
 // every sequence of up to three labels, out of the ones either function looks

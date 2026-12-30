@@ -309,18 +309,19 @@ func (a *apiLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 
 	// Create the ADK REST API handler
 	restServer, err := adkrest.NewServer(adkrest.ServerConfig{
-		SessionService:  config.SessionService,
-		MemoryService:   config.MemoryService,
-		AgentLoader:     config.AgentLoader,
-		ArtifactService: config.ArtifactService,
-		MaxPayloadSize:  config.MaxPayloadSize,
-		SSEWriteTimeout: a.config.sseWriteTimeout,
-		PluginConfig:    config.PluginConfig,
-		Authenticator:   config.Authenticator,
-		Authorizer:      config.Authorizer,
-		FileURIPolicy:   config.FileURIPolicy,
-		Compaction:      config.Compaction,
-		BindHost:        config.BindHost,
+		SessionService:    config.SessionService,
+		MemoryService:     config.MemoryService,
+		AgentLoader:       config.AgentLoader,
+		ArtifactService:   config.ArtifactService,
+		CredentialService: config.CredentialService,
+		MaxPayloadSize:    config.MaxPayloadSize,
+		SSEWriteTimeout:   a.config.sseWriteTimeout,
+		PluginConfig:      config.PluginConfig,
+		Authenticator:     config.Authenticator,
+		Authorizer:        config.Authorizer,
+		FileURIPolicy:     config.FileURIPolicy,
+		Compaction:        config.Compaction,
+		BindHost:          config.BindHost,
 		// Everything allowed so far: the web UI origin appended above, the
 		// operator's -allow_origins entries, and whatever the sublaunchers set
 		// up before this one added. An origin whose script may read our

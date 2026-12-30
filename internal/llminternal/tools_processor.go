@@ -31,21 +31,32 @@ import (
 // be rebuilt before each model call rather than being cached across steps.
 func toolProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
-		llmAgent, ok := ctx.Agent().(Agent)
-		if !ok {
-			yield(nil, fmt.Errorf("agent %v is not an LLMAgent", ctx.Agent().Name()))
-			return
+		if err := f.listTools(ctx, nil); err != nil {
+			yield(nil, err)
 		}
-		tools := slices.Clip(Reveal(llmAgent).Tools)
-		for _, toolSet := range Reveal(llmAgent).Toolsets {
-			tsTools, err := toolSet.Tools(icontext.NewReadonlyContext(ctx))
-			if err != nil {
-				yield(nil, fmt.Errorf("failed to extract tools from the tool set %q: %w", toolSet.Name(), err))
-				return
-			}
-
-			tools = append(tools, tsTools...)
-		}
-		f.Tools = tools
 	}
+}
+
+// listTools populates f.Tools for ctx, skipping any toolset index marked in
+// skipToolsets. toolProcessor calls it on every step, and listToolsForRerun
+// calls it before authPreprocessor or request confirmation reruns a tool call.
+// On error f.Tools is unchanged.
+func (f *Flow) listTools(ctx agent.InvocationContext, skipToolsets map[int]bool) error {
+	llmAgent, ok := ctx.Agent().(Agent)
+	if !ok {
+		return fmt.Errorf("agent %v is not an LLMAgent", ctx.Agent().Name())
+	}
+	tools := slices.Clip(Reveal(llmAgent).Tools)
+	for i, toolSet := range Reveal(llmAgent).Toolsets {
+		if skipToolsets[i] {
+			continue
+		}
+		tsTools, err := toolSet.Tools(icontext.NewReadonlyContext(ctx))
+		if err != nil {
+			return fmt.Errorf("failed to extract tools from the tool set %q: %w", toolSet.Name(), err)
+		}
+		tools = append(tools, tsTools...)
+	}
+	f.Tools = tools
+	return nil
 }

@@ -33,6 +33,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/fileuriinternal"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/memory"
@@ -54,6 +55,7 @@ type RuntimeAPIController struct {
 	sessionService    session.Service
 	memoryService     memory.Service
 	artifactService   artifact.Service
+	credentialService credentialservice.Service
 	agentLoader       agent.Loader
 	pluginConfig      runner.PluginConfig
 	autoCreateSession bool
@@ -97,6 +99,9 @@ type RuntimeAPIControllerConfig struct {
 	MemoryService   memory.Service
 	AgentLoader     agent.Loader
 	ArtifactService artifact.Service
+	// CredentialService is the credential service of the runners the
+	// controller builds; nil means they have none.
+	CredentialService credentialservice.Service
 	// SSETimeout is the write deadline for a /run_sse response, measured
 	// from when the request arrives. Zero means 120 seconds. Negative means
 	// no deadline, which also clears the http.Server's WriteTimeout.
@@ -245,6 +250,7 @@ func NewRuntimeAPIControllerWithConfig(cfg RuntimeAPIControllerConfig) *RuntimeA
 		memoryService:          cfg.MemoryService,
 		agentLoader:            cfg.AgentLoader,
 		artifactService:        cfg.ArtifactService,
+		credentialService:      cfg.CredentialService,
 		sseTimeout:             sseTimeout,
 		pluginConfig:           cfg.PluginConfig,
 		autoCreateSession:      cfg.AutoCreateSession,
@@ -539,6 +545,7 @@ func (c *RuntimeAPIController) getRunner(req models.RunAgentRequest) (*runner.Ru
 		SessionService:    c.sessionService,
 		MemoryService:     c.memoryService,
 		ArtifactService:   c.artifactService,
+		CredentialService: c.credentialService,
 		PluginConfig:      c.pluginConfig,
 		Compaction:        c.eventsCompactionConfig,
 		AutoCreateSession: c.autoCreateSession,

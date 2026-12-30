@@ -268,6 +268,7 @@ func (s *streamingAgentRunWithEventsHandler) run(ctx context.Context, req *model
 		Agent:             rootAgent,
 		SessionService:    config.SessionService,
 		ArtifactService:   config.ArtifactService,
+		CredentialService: config.CredentialService,
 		MemoryService:     config.MemoryService,
 		PluginConfig:      config.PluginConfig,
 		Compaction:        config.Compaction,

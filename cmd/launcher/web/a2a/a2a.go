@@ -155,13 +155,14 @@ func (a *a2aLauncher) SetupSubrouters(router *mux.Router, config *launcher.Confi
 	agent := config.AgentLoader.RootAgent()
 	executor := adka2a.NewExecutor(adka2a.ExecutorConfig{
 		RunnerConfig: runner.Config{
-			AppName:         agent.Name(),
-			Agent:           agent,
-			MemoryService:   config.MemoryService,
-			SessionService:  config.SessionService,
-			ArtifactService: config.ArtifactService,
-			PluginConfig:    config.PluginConfig,
-			Compaction:      config.Compaction,
+			AppName:           agent.Name(),
+			Agent:             agent,
+			MemoryService:     config.MemoryService,
+			SessionService:    config.SessionService,
+			ArtifactService:   config.ArtifactService,
+			CredentialService: config.CredentialService,
+			PluginConfig:      config.PluginConfig,
+			Compaction:        config.Compaction,
 		},
 		FileURIPolicy: fileURIPolicy,
 	})

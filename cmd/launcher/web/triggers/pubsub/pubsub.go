@@ -125,13 +125,14 @@ func (p *pubsubLauncher) SetupSubrouters(router *mux.Router, config *launcher.Co
 	}
 
 	controller, err := triggers.NewPubSubControllerWithConfig(triggers.ControllerConfig{
-		SessionService:  config.SessionService,
-		AgentLoader:     config.AgentLoader,
-		MemoryService:   config.MemoryService,
-		ArtifactService: config.ArtifactService,
-		PluginConfig:    config.PluginConfig,
-		TriggerConfig:   triggerConfig,
-		Compaction:      config.Compaction,
+		SessionService:    config.SessionService,
+		AgentLoader:       config.AgentLoader,
+		MemoryService:     config.MemoryService,
+		ArtifactService:   config.ArtifactService,
+		CredentialService: config.CredentialService,
+		PluginConfig:      config.PluginConfig,
+		TriggerConfig:     triggerConfig,
+		Compaction:        config.Compaction,
 	})
 	if err != nil {
 		return err

@@ -35,6 +35,7 @@ import (
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/cmd/launcher/internal/telemetry"
 	"google.golang.org/adk/v2/cmd/launcher/universal"
+	"google.golang.org/adk/v2/credentialservice"
 	"google.golang.org/adk/v2/internal/cli/util"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -91,6 +92,10 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 	if sessionService == nil {
 		sessionService = session.InMemoryService()
 	}
+	credentialService := config.CredentialService
+	if credentialService == nil {
+		credentialService = credentialservice.InMemoryService()
+	}
 
 	resp, err := sessionService.Create(ctx, &session.CreateRequest{
 		AppName: appName,
@@ -105,13 +110,14 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 	sess := resp.Session
 
 	r, err := runner.New(runner.Config{
-		AppName:         appName,
-		Agent:           rootAgent,
-		SessionService:  sessionService,
-		ArtifactService: config.ArtifactService,
-		PluginConfig:    config.PluginConfig,
-		Compaction:      config.Compaction,
-		MemoryService:   config.MemoryService,
+		AppName:           appName,
+		Agent:             rootAgent,
+		SessionService:    sessionService,
+		ArtifactService:   config.ArtifactService,
+		CredentialService: credentialService,
+		PluginConfig:      config.PluginConfig,
+		Compaction:        config.Compaction,
+		MemoryService:     config.MemoryService,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to create runner: %v", err)
