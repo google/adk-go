@@ -1298,7 +1298,8 @@ SELECT
   JSON_OBJECT(
     'agents', COALESCE(m.agents, JSON_OBJECT()),
     'turns', TO_JSON(s.turn_traces)
-  ) AS trace
+  ) AS trace,
+  s.app_name AS app_name
 FROM
   session_rollup AS s
 LEFT JOIN
@@ -1341,7 +1342,8 @@ SELECT
         'events', t.events_json
       )
     )
-  ) AS trace
+  ) AS trace,
+  t.app_name AS app_name
 FROM
   turns AS t
 LEFT JOIN
@@ -1431,6 +1433,14 @@ func buildEvalTurnViewSQL(fullTableID, viewPrefix string, deniedColumns map[stri
 // "attributes" is in [Config.PayloadColumnDenylist], $.adk.app_name is
 // unavailable (projected as NULL) and session scoping falls back to
 // (user_id, session_id).
+//
+// Both views end with a nullable STRING app_name column. A missing or empty
+// app name can inherit the sole app for the same user, session, and
+// invocation. The column is NULL when "attributes" is in
+// [Config.PayloadColumnDenylist] or no unique app can be resolved.
+// Go and Python create these views with the same names by default. The last
+// SDK to create or replace them determines whether the column is present.
+// Set a separate [Config.ViewPrefix] in each SDK to avoid this.
 //
 // A caller without a full Config can set only the fields that name the views,
 // for example Config{ProjectID: p, DatasetID: d, TableName: t}.EvalViewDefinitions().
