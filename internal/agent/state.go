@@ -47,3 +47,10 @@ const (
 func (s *State) internal() *State { return s }
 
 func Reveal(a Agent) *State { return a.internal() }
+
+// StateOf returns the internal State of an agent.Agent value, including
+// wrappers that embed agent.Agent (whose promoted internal method reaches the
+// underlying *agent even though the wrapper does not implement this package's
+// Agent interface). Package agent installs the implementation in init so this
+// package stays a leaf without importing package agent.
+var StateOf func(any) *State
