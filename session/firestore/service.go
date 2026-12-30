@@ -673,6 +673,27 @@ func (s *firestoreService) List(ctx context.Context, req *session.ListRequest) (
 
 // Delete removes a session and all of its event documents from Firestore.
 // Deleting a session that does not exist is a no-op and returns nil.
+// GetUserState returns the user-scoped state for req.UserID in req.AppName,
+// without the "user:" prefix. It returns an empty map when no user state has
+// been stored.
+func (s *firestoreService) GetUserState(ctx context.Context, req *session.GetUserStateRequest) (*session.GetUserStateResponse, error) {
+	if req == nil {
+		return nil, errors.New("firestore: get user state request must not be nil")
+	}
+	if err := validateIdentityComponent("app_name", req.AppName); err != nil {
+		return nil, err
+	}
+	if err := validateIdentityComponent("user_id", req.UserID); err != nil {
+		return nil, err
+	}
+
+	snap, err := s.userStateDocRef(req.AppName, req.UserID).Get(ctx)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return nil, fmt.Errorf("firestore: fetching user state for %q: %w", req.UserID, err)
+	}
+	return &session.GetUserStateResponse{State: integersAsFloat64(snapshotMapOrEmpty(snap))}, nil
+}
+
 func (s *firestoreService) Delete(ctx context.Context, req *session.DeleteRequest) error {
 	if req == nil {
 		return errors.New("firestore: delete request must not be nil")
@@ -1713,3 +1734,5 @@ func dropNilParts(content any) {
 		cm["parts"] = slices.DeleteFunc(parts, func(p any) bool { return p == nil })
 	}
 }
+
+var _ session.UserStateGetter = (*firestoreService)(nil)

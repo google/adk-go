@@ -77,6 +77,7 @@ func TestFirestoreService_ConformanceSuite(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true,
 		ChecksRequestedAuthConfigs:    true,
+		SupportsGetUserState:          true,
 	}
 	sessiontestsuite.RunServiceTests(t, opts, func(t *testing.T) session.Service {
 		svc, _ := newTestService(t, Config{})
