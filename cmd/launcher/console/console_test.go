@@ -200,32 +200,59 @@ func TestConsoleSSEInterleavedStreams(t *testing.T) {
 	}
 }
 
-func TestConsoleFinalExtendsThought(t *testing.T) {
-	a, err := agent.New(agent.Config{
-		Name: "test",
-		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
-			return func(yield func(*session.Event, error) bool) {
-				partial := session.NewEvent(ctx, ctx.InvocationID())
-				partial.Partial = true
-				partial.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Think", Thought: true}}}
-				if !yield(partial, nil) {
-					return
-				}
-				final := session.NewEvent(ctx, ctx.InvocationID())
-				final.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
-					{Text: "Thi", Thought: true}, {Text: "nking.", Thought: true}, {Text: "Done."},
-				}}
-				yield(final, nil)
-			}
+func TestConsoleSSEFinalSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		partial []*genai.Part
+		final   []*genai.Part
+		want    string
+	}{
+		{
+			name:    "final extends and regroups thought",
+			partial: []*genai.Part{{Text: "Think", Thought: true}},
+			final: []*genai.Part{
+				{Text: "Thi", Thought: true}, {Text: "nking.", Thought: true}, {Text: "Done."},
+			},
+			want: "Thought: Thinking.\nAgent -> Done.",
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
-	out := runConsole(t, config, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
-	if !strings.Contains(out, "\nUser -> \nThought: Thinking.\nAgent -> Done.\nUser -> ") {
-		t.Error("final thought repeated a streamed prefix or omitted its suffix")
+		{
+			name:    "nil part in partial",
+			partial: []*genai.Part{nil, {Text: "A"}},
+			final:   []*genai.Part{{Text: "A"}},
+			want:    "Agent -> A",
+		},
+		{
+			name:    "final replaces partial",
+			partial: []*genai.Part{{Text: "Cat"}},
+			final:   []*genai.Part{{Text: "Dog"}},
+			want:    "Agent -> CatDog",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := agent.New(agent.Config{
+				Name: "test",
+				Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+					return func(yield func(*session.Event, error) bool) {
+						partial := session.NewEvent(ctx, ctx.InvocationID())
+						partial.Partial = true
+						partial.Content = &genai.Content{Role: genai.RoleModel, Parts: tc.partial}
+						if !yield(partial, nil) {
+							return
+						}
+						final := session.NewEvent(ctx, ctx.InvocationID())
+						final.Content = &genai.Content{Role: genai.RoleModel, Parts: tc.final}
+						yield(final, nil)
+					}
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := runConsole(t, &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
+			if !strings.Contains(out, "\nUser -> \n"+tc.want+"\nUser -> ") {
+				t.Error("console turn did not match the expected streamed and final text")
+			}
+		})
 	}
 }
 
