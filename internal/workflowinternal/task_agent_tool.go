@@ -50,12 +50,12 @@ func (t *TaskAgentTool) Declaration() *genai.FunctionDeclaration {
 
 func (t *TaskAgentTool) Run(toolCtx agent.Context, args any) (map[string]any, error) {
 	// Framework handles task delegation dispatch directly via the
-	// LlmAgent chat wrapper.
+	// LlmAgent node wrapper.
 	return nil, nil
 }
 
 // DefersResponse implements toolinternal.ResponseDeferrer: the
-// FunctionResponse for a task delegation is produced by the chat
+// FunctionResponse for a task delegation is produced by the node
 // wrapper (synthesizeTaskFREvent), not by the standard tool-execution
 // pipeline.
 func (t *TaskAgentTool) DefersResponse() bool {

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -58,6 +59,7 @@ import (
 //     FunctionResponse signals success, the wrapper promotes the FC
 //     args (or the wrapped value) as the terminal Output and returns.
 //     Non-success FRs let the LLM see the validation error and retry.
+//     The agent delegates to its own task sub-agents as in chat mode.
 //   - chat: nodeInput is ignored — runChat is driven from the session, so a
 //     caller whose nodeInput is not also in the session sees it dropped. The
 //     wrapper runs an outer dispatch loop. Before re-entering
@@ -184,10 +186,13 @@ func RunLLMAgentAsNode(a agent.Agent, ctx agent.Context, nodeInput any) iter.Seq
 				RunConfig:      ctx.RunConfig(),
 				InvocationID:   ctx.InvocationID(),
 			})
+			// Keep the scheduler of the node, which runs the agent's sub-agents.
+			subScheduler := ctx.SubScheduler()
+			agentCtx := agent.PromoteWithDelta(ic, &agent.CommonContextDelta{SubScheduler: &subScheduler})
 			if mode == llminternal.ModeSingleTurn {
-				runSingleTurn(a, ic, yield)
+				runSingleTurn(a, agentCtx, yield)
 			} else {
-				runTask(a, ic, yield)
+				runTask(a, agentCtx, yield)
 			}
 		}
 	}
@@ -399,8 +404,13 @@ func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool)
 // A chat coordinator's conversation persists across user turns; each turn
 // produces a fresh scope, so filtering by the current turn's scope would
 // hide the coordinator's own FC from a prior turn. Author + tool-name
-// filtering is sufficient.
-func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
+// filtering is sufficient, and scope is empty.
+//
+// A task agent keeps its scope across turns, and several delegations to it can
+// be open in one session. It passes its scope, if it was given one, to leave out
+// the FCs of the others. An FR counts wherever it is, as a client can answer an
+// FC itself.
+func findUnresolvedTaskDelegations(sess session.Session, owner, scope string, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
 	if sess == nil {
 		return nil
 	}
@@ -422,7 +432,8 @@ func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict
 			if p == nil {
 				continue
 			}
-			if fc := p.FunctionCall; fc != nil && fc.ID != "" && isTaskDelegationTool(toolsDict, fc.Name) {
+			inScope := scope == "" || ev.IsolationScope == scope
+			if fc := p.FunctionCall; inScope && fc != nil && fc.ID != "" && isTaskDelegationTool(toolsDict, fc.Name) {
 				if _, seen := fcOrder[fc.ID]; !seen {
 					fcOrder[fc.ID] = len(pendingFCs)
 					pendingFCs = append(pendingFCs, fc)
@@ -572,22 +583,33 @@ func runSingleTurn(a agent.Agent, ic agent.InvocationContext, yield func(*sessio
 	}
 }
 
-// runChat drives the outer dispatch loop for chat coordinators.
+// runChat drives a chat coordinator, which runs until its LLM finishes without
+// delegating.
+func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error) bool) {
+	runDelegating(a, ctx, nil, yield)
+}
+
+// runDelegating drives the outer dispatch loop for the agents that can delegate
+// to task sub-agents: chat coordinators and task agents. finish watches for the
+// end of a task agent's own task, and is nil for a coordinator.
 //
-// One coordinator invocation may contain multiple LLM rounds chained
+// One invocation of the agent may contain multiple LLM rounds chained
 // by task delegations. Sequential delegation example:
 //
 //  1. Pre-LLM scan: replay any unresolved task FCs from prior turns.
 //     Their dispatched sub-agents may complete or pause (HITL).
 //  2. Run Agent.Run; on every fresh task FC, dispatch via RunNode and
 //     synthesize an FR event so the LLM sees the result on the next
-//     round.
+//     round. When the same turn calls other tools too, Agent.Run answers
+//     those first.
 //  3. Re-enter Agent.Run after each dispatch round; the loop ends when
-//     the LLM finishes without delegating.
-func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error) bool) {
+//     the LLM finishes without delegating, or finishes the task.
+func runDelegating(a agent.Agent, ctx agent.Context, finish *taskFinish, yield func(*session.Event, error) bool) {
 	toolsDict := safeCanonicalToolsDict(a)
 
-	dispatchAndYield := func(fc *genai.FunctionCall) (ok bool) {
+	// endsTurn marks the response as final, so that an agent that transferred
+	// to this one does not go on either.
+	dispatchAndYield := func(fc *genai.FunctionCall, endsTurn bool) (ok bool) {
 		out, err := dispatchTaskFC(a, fc, ctx)
 		if err != nil {
 			if errors.Is(err, workflow.ErrNodeInterrupted) {
@@ -611,6 +633,12 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 				// drains cleanly; the console launcher then
 				// scans collected events for LongRunningToolIDs
 				// and renders the (single) interrupt prompt.
+				//
+				// A task agent passes the pause on, or whoever
+				// runs it takes it for finished without a result.
+				if finish != nil {
+					yield(nil, err)
+				}
 				return false
 			}
 			yield(nil, err)
@@ -637,15 +665,24 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			// findUnresolvedTaskDelegations will re-dispatch
 			// into the same scope so the task agent sees the
 			// reply in its conversation history.
+			if finish != nil {
+				yield(nil, workflow.ErrNodeWaitingForOutput)
+			}
 			return false
 		}
-		return yield(synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out), nil)
+		ev := synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out)
+		ev.Actions.SkipSummarization = endsTurn
+		return yield(ev, nil)
 	}
 
 	// Step 1: pre-LLM scan for unresolved task FCs from prior turns.
-	unresolved := findUnresolvedTaskDelegations(ctx.Session(), a.Name(), toolsDict)
+	scope := ""
+	if finish != nil {
+		scope = ctx.IsolationScope()
+	}
+	unresolved := findUnresolvedTaskDelegations(ctx.Session(), a.Name(), scope, toolsDict)
 	for _, fc := range unresolved {
-		if !dispatchAndYield(fc) {
+		if !dispatchAndYield(fc, false) {
 			return
 		}
 	}
@@ -654,12 +691,16 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 	// re-enter Agent.Run with the FR now in session.
 	for {
 		hadTaskFC := false
+		// pending holds the task FCs of a turn that also calls other tools,
+		// until Agent.Run has answered those.
+		var pending []*genai.FunctionCall
 		for ev, err := range a.Run(ctx) {
 			if err != nil {
 				yield(nil, err)
 				return
 			}
-			if !yield(ev, nil) {
+			finished := finish.observe(ev, len(pending) > 0)
+			if !yield(ev, nil) || finished {
 				return
 			}
 			// Only act on non-partial (finalized) events. Streaming
@@ -672,16 +713,45 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 				continue
 			}
 			taskFCs := extractTaskDelegationFCs(ev, toolsDict)
+			// Every other call counts, not only those in toolsDict: it lacks
+			// the tools of toolsets, and the flow answers an unknown name too.
+			if len(taskFCs) > 0 && len(utils.FunctionCalls(ev.Content)) > len(taskFCs) {
+				pending = append(pending, taskFCs...)
+				continue
+			}
+			if responses := utils.FunctionResponses(ev.Content); len(pending) > 0 && len(responses) > 0 {
+				// A task FC may have its answer already: from a tool callback,
+				// or from this agent after a transfer there and back.
+				pending = slices.DeleteFunc(pending, func(fc *genai.FunctionCall) bool {
+					return slices.ContainsFunc(responses, func(fr *genai.FunctionResponse) bool { return fr.ID == fc.ID })
+				})
+				if len(ev.Actions.RequestedToolConfirmations) > 0 || len(ev.Actions.RequestedAuthConfigs) > 0 || ev.Author != a.Name() {
+					// Agent.Run asks the user next, or runs the agent it
+					// transferred to. It does not call this agent's LLM again,
+					// so the tasks can wait until it is done.
+					continue
+				}
+				taskFCs, pending = pending, nil
+			}
 			for _, fc := range taskFCs {
-				if !dispatchAndYield(fc) {
+				if !dispatchAndYield(fc, false) {
 					return
 				}
 			}
-			if len(taskFCs) > 0 {
+			// After a transfer, Agent.Run goes on with the other agent.
+			if len(taskFCs) > 0 && ev.Actions.TransferToAgent == "" {
 				// Close this inner iteration; outer loop re-enters
 				// Agent.Run so the LLM sees the synthesized FR(s).
 				hadTaskFC = true
 				break
+			}
+		}
+		// A tool of this turn waits for the user or for a long-running result,
+		// so the turn ends after the tasks, as it does without them. adk-python
+		// calls the LLM again.
+		for _, fc := range pending {
+			if !dispatchAndYield(fc, !hadTaskFC) {
+				return
 			}
 		}
 		if !hadTaskFC {
@@ -690,59 +760,70 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 	}
 }
 
-// runTask drives a task-mode LlmAgent: it sniffs the finish_task FC,
-// waits for FinishTaskTool's success FR, then promotes the FC's args
-// as the task output and exits.
+// runTask drives a task-mode LlmAgent: like a chat coordinator, but it exits
+// with the task's output once the agent has finished its task.
+func runTask(a agent.Agent, ctx agent.Context, yield func(*session.Event, error) bool) {
+	runDelegating(a, ctx, &taskFinish{agent: a, tool: findFinishTaskTool(a)}, yield)
+}
+
+// taskFinish sniffs the finish_task FC of a task agent, waits for
+// FinishTaskTool's success FR, then promotes the FC's args as the task output.
 //
 // If validation fails (FR carries an "error" key), the LLM sees the
 // error and retries on the next round. The finish_task tool's
 // declaration mirrors the agent's OutputSchema: for wrapped primitives
 // the value lives at the wrapper key; for object schemas it's at the
 // top level of args.
-func runTask(a agent.Agent, ic agent.InvocationContext, yield func(*session.Event, error) bool) {
-	finishTool := findFinishTaskTool(a)
-	var pendingFCArgs map[string]any
-	for ev, err := range a.Run(ic) {
-		if err != nil {
-			yield(nil, err)
-			return
+type taskFinish struct {
+	agent agent.Agent
+	tool  *workflowinternal.FinishTaskTool
+	// args are those of the latest finish_task FC.
+	args map[string]any
+}
+
+// observe reports whether ev finishes the task, and sets the task output on it
+// if so. delegating means that the LLM has delegated a task in this turn: it goes
+// on with the result of that, so finish_task is answered with an error. A nil f,
+// for an agent without a task, never finishes.
+func (f *taskFinish) observe(ev *session.Event, delegating bool) bool {
+	if f == nil || ev == nil {
+		return false
+	}
+	if delegating {
+		rejectFinishTask(ev)
+	}
+	if fc := extractFinishTaskFC(ev); fc != nil {
+		// Remember the latest FC's args; wait for FinishTaskTool's
+		// FR before terminating. On validation failure the FR will
+		// NOT be the success message — the LLM sees the error and
+		// retries.
+		f.args = maps.Clone(fc.Args)
+		return false
+	}
+	if f.args == nil || !isFinishTaskSuccessFR(ev) {
+		return false
+	}
+	ev.Output = f.args
+	if f.tool != nil && f.tool.WrapperKey() != "" {
+		if v, ok := f.args[f.tool.WrapperKey()]; ok {
+			ev.Output = v
 		}
-		if fc := extractFinishTaskFC(ev); fc != nil {
-			// Remember the latest FC's args; wait for FinishTaskTool's
-			// FR before terminating. On validation failure the FR will
-			// NOT be the success message — the LLM sees the error and
-			// retries.
-			pendingFCArgs = maps.Clone(fc.Args)
-			if !yield(ev, nil) {
-				return
-			}
-			continue
+	}
+	if key := outputKeyOf(f.agent); key != "" && ev.Output != nil {
+		if ev.Actions.StateDelta == nil {
+			ev.Actions.StateDelta = map[string]any{}
 		}
-		if pendingFCArgs != nil && isFinishTaskSuccessFR(ev) {
-			wrapperKey := ""
-			if finishTool != nil {
-				wrapperKey = finishTool.WrapperKey()
-			}
-			if wrapperKey != "" {
-				if v, ok := pendingFCArgs[wrapperKey]; ok {
-					ev.Output = v
-				} else {
-					ev.Output = pendingFCArgs
-				}
-			} else {
-				ev.Output = pendingFCArgs
-			}
-			if key := outputKeyOf(a); key != "" && ev.Output != nil {
-				if ev.Actions.StateDelta == nil {
-					ev.Actions.StateDelta = map[string]any{}
-				}
-				ev.Actions.StateDelta[key] = ev.Output
-			}
-			yield(ev, nil)
-			return
-		}
-		if !yield(ev, nil) {
-			return
+		ev.Actions.StateDelta[key] = ev.Output
+	}
+	return true
+}
+
+// rejectFinishTask turns the finish_task FRs in ev into errors, so that the LLM
+// calls the tool again. Same text as adk-python.
+func rejectFinishTask(ev *session.Event) {
+	for _, fr := range utils.FunctionResponses(ev.Content) {
+		if fr.Name == workflowinternal.FinishTaskToolName {
+			fr.Response = map[string]any{"error": "finish_task was ignored because a task delegation was sent in the same turn. Call finish_task by itself once the delegated result is available."}
 		}
 	}
 }

@@ -520,6 +520,11 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		// The iterator must finish unwinding before its failure evidence is
 		// trusted: a cleanup panic supersedes the error it yielded earlier.
 		inventory = inventoryRecorder.snapshot()
+		if errors.Is(childFailure, ErrNodeInterrupted) {
+			// The child paused because a child of its own did, for example a
+			// task agent whose nested task waits for the user.
+			return nil, s.pause(name, childPath, runID, childFailure)
+		}
 		return nil, &NodeRunError{
 			ChildName: name, ChildPath: childPath, RunID: runID,
 			Cause: fmt.Errorf("%w: %w", ErrNodeFailed, childFailure),

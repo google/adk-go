@@ -189,6 +189,24 @@ func TestSubScheduler_RunNode_ErrorWinsOverInterrupt(t *testing.T) {
 	}
 }
 
+// A child that yields a pause sentinel, because a child of its own paused, has
+// not failed. The caller gets the sentinel that the child yielded.
+func TestSubScheduler_RunNode_ChildYieldsPause(t *testing.T) {
+	for _, pause := range []error{ErrNodeInterrupted, ErrNodeWaitingForOutput} {
+		t.Run(pause.Error(), func(t *testing.T) {
+			sub := newDynamicSubScheduler(newTopLevelCtx(t), "wf", noopEmit)
+
+			_, err := sub.RunNode(newErrYieldNode("child", pause), nil, runNodeOptions{})
+			if !errors.Is(err, pause) {
+				t.Errorf("err = %v, want %v", err, pause)
+			}
+			if errors.Is(err, ErrNodeFailed) {
+				t.Errorf("err = %v; a pause must not be reported as ErrNodeFailed", err)
+			}
+		})
+	}
+}
+
 // TestSubScheduler_RehydrateCache_InvocationScope verifies that
 // rehydrateCache serves a child's output from cache only when the
 // terminal event belongs to the current invocation. Auto-counter

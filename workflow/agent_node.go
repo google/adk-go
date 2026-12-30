@@ -17,6 +17,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 
@@ -180,6 +181,23 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 		}
 		agentCtx := internalcontext.NewInvocationContext(bound, params)
 		exCtx := agent.NewContext(agentCtx)
+		// The agent delegates to its own sub-agents with RunNode. They run as
+		// children of this node, so that the results of another run of the same
+		// agent are not taken for theirs. As in dynamicNode.Run, a child that
+		// is still running when the agent returns is detached, or canceled if
+		// the agent failed.
+		failed := true
+		if parent, ok := ctx.SubScheduler().(*dynamicSubScheduler); ok {
+			activationCtx, cancel := ctx.WithAgentCancel()
+			subScheduler := newDynamicSubScheduler(activationCtx, ctx.Path(), parent.forward)
+			defer func() {
+				if failed {
+					cancel()
+				}
+				subScheduler.(*dynamicSubScheduler).bodyReturned(failed)
+			}()
+			exCtx = exCtx.WithDelta(&agent.CommonContextDelta{SubScheduler: &subScheduler})
+		}
 
 		type NodeRunner interface {
 			RunNode(ctx agent.Context, nodeInput any) iter.Seq2[*session.Event, error]
@@ -200,6 +218,7 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 
 		for event, err := range events {
 			if err != nil {
+				failed = !errors.Is(err, ErrNodeInterrupted)
 				yield(nil, err)
 				return
 			}
@@ -225,6 +244,7 @@ func (n *AgentNode) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, 
 				return
 			}
 		}
+		failed = false
 	}
 }
 
