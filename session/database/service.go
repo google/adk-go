@@ -77,6 +77,9 @@ import (
 // databaseService is an database implementation of sessionService.Service.
 type databaseService struct {
 	db *gorm.DB
+	// sessionLocks serializes appends to one session, matching adk-python.
+	// See [databaseService.AppendEvent].
+	sessionLocks keyedMutex[sessionKey]
 }
 
 // NewSessionService creates a new [session.Service] implementation that uses a
@@ -415,6 +418,22 @@ func (s *databaseService) Delete(ctx context.Context, req *session.DeleteRequest
 	}
 
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock the session row before deleting its events, the same order
+		// AppendEvent uses (session row, then events). Without this lock Delete
+		// takes gap locks on the events index first and then waits for the
+		// session row an append holds, while that append's event insert waits
+		// on Delete's gap, which deadlocks on MySQL InnoDB.
+		//
+		// A missing session is not an error: Delete has always reported
+		// success for it, and the deletes below are no-ops.
+		var storageSess storageSession
+		err := tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where(&storageSession{AppName: appName, UserID: userID, ID: sessionID}).
+			First(&storageSess).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("database error locking session for deletion: %w", err)
+		}
+
 		// Delete the events explicitly instead of relying on the ON DELETE
 		// CASCADE foreign key: SQLite enforces foreign keys only when the
 		// connection enables them, and without it the session row goes and its
@@ -490,6 +509,26 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 	}
 	sess.mu.Unlock()
 
+	// sess.appendGate already serializes appends through one handle.
+	// sessionLocks covers appends through separate handles of the same
+	// session, keyed by app, user and session like adk-python's per-session
+	// lock, and held across the stale check, the commit and the update of the
+	// last update time. Without it two handles can both pass the stale check
+	// and race over the session row and state; on SQLite one of them is
+	// aborted with a lock error.
+	unlock, err := s.sessionLocks.lock(ctx, sessionKey{
+		appName:   sess.AppName(),
+		userID:    sess.UserID(),
+		sessionID: sess.ID(),
+	})
+	if err != nil {
+		// The request was canceled while it waited for an append it shared
+		// the session with. Only temporary state was applied, as it is even
+		// when persistence fails; the holder finishes on its own.
+		return err
+	}
+	defer unlock()
+
 	select {
 	case appendGate <- struct{}{}:
 		defer func() { <-appendGate }()
@@ -511,41 +550,24 @@ func (s *databaseService) AppendEvent(ctx context.Context, curSession session.Se
 func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, event *session.Event) error {
 	// Wrap database operations in a single transaction.
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		// Fetch the session object from storage.
-		var storageSess storageSession
-		err := tx.Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
-			First(&storageSess).Error
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("%w: %q, cannot apply event: %w", session.ErrNotFound, sess.ID(), err)
-			}
-			return fmt.Errorf("failed to get session: %w", err)
-		}
-
-		// Ensure the session object is not stale.
-		// We use UnixMicro() for microsecond-level precision, matching the Python code.
-		storageUpdateTime := storageSess.UpdateTime.UnixMicro()
-		sessionUpdateTime := sess.LastUpdateTime().UnixMicro()
-		if storageUpdateTime > sessionUpdateTime {
-			return fmt.Errorf(
-				"stale session error: last update time from request (%s) is older than in database (%s)",
-				time.UnixMicro(sessionUpdateTime).Format(time.RFC3339Nano),
-				time.UnixMicro(storageUpdateTime).Format(time.RFC3339Nano),
-			)
-		}
-
 		appDelta, userDelta, sessionDelta := extractStateDeltas(event.Actions.StateDelta)
+		var err error
 
 		// App and user state are shared with other sessions and written back
 		// whole, so lock their rows before reading them when this event changes
 		// them. Otherwise a concurrent append from another session reads the
-		// same row and the later write drops the earlier one's keys. This
-		// matches adk-python, which locks these rows FOR UPDATE.
+		// same row and the later write drops the earlier one's keys.
 		//
-		// Lock and read the app row before touching the user row. Create
-		// writes app then user, and inserting the user row first would hold
-		// it while waiting for an app row lock that Create holds, so the two
-		// could deadlock.
+		// The order of the row locks is app, user, session, in this path and in
+		// Create. This deliberately differs from adk-python, which locks
+		// session, app, user: Create writes app then user and inserts the
+		// session row last, so a duplicate Create waits on the existing session
+		// row while holding the app and user rows. Taking the session row first
+		// here would invert that order, and a concurrent duplicate Create could
+		// then deadlock this append; MySQL aborts one of the two transactions,
+		// and the append loses its event when it is the victim. SQLite has no
+		// row locks and its transactions start deferred, so concurrent writers
+		// there fail with a lock error rather than showing this row-lock cycle.
 		appTx := tx
 		if len(appDelta) > 0 {
 			if appTx, err = lockStateRow(tx, &storageAppState{AppName: sess.AppName(), State: map[string]any{}, UpdateTime: event.Timestamp}); err != nil {
@@ -566,6 +588,41 @@ func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, ev
 		storageUser, err := fetchStorageUserState(userTx, sess.AppName(), sess.UserID())
 		if err != nil {
 			return err
+		}
+
+		// Fetch the session object from storage, locking the row for the
+		// rest of the transaction. The session row is written back by this
+		// transaction, so without the lock an append from another process
+		// can write it in between this read and the commit. This matches
+		// adk-python, which locks the session row FOR UPDATE. SQLite has no
+		// row-level locks and ignores the clause; its transactions start
+		// deferred, so concurrent writers can fail with a lock error
+		// (SQLITE_BUSY, or "database table is locked" with cache=shared)
+		// instead of waiting for one another.
+		//
+		// The stale check runs under this lock, so no other process can move
+		// the session forward between the read and the commit.
+		var storageSess storageSession
+		err = tx.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
+			Where(&storageSession{AppName: sess.AppName(), UserID: sess.UserID(), ID: sess.ID()}).
+			First(&storageSess).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("%w: %q, cannot apply event: %w", session.ErrNotFound, sess.ID(), err)
+			}
+			return fmt.Errorf("failed to get session: %w", err)
+		}
+
+		// Ensure the session object is not stale.
+		// We use UnixMicro() for microsecond-level precision, matching the Python code.
+		storageUpdateTime := storageSess.UpdateTime.UnixMicro()
+		sessionUpdateTime := sess.LastUpdateTime().UnixMicro()
+		if storageUpdateTime > sessionUpdateTime {
+			return fmt.Errorf(
+				"stale session error: last update time from request (%s) is older than in database (%s)",
+				time.UnixMicro(sessionUpdateTime).Format(time.RFC3339Nano),
+				time.UnixMicro(storageUpdateTime).Format(time.RFC3339Nano),
+			)
 		}
 
 		// Merge state deltas and update the storage objects.
@@ -615,7 +672,8 @@ func (s *databaseService) applyEvent(ctx context.Context, sess *localSession, ev
 // lockStateRow makes sure the state row exists and returns tx set to read it
 // FOR UPDATE. A missing row is inserted empty first, since FOR UPDATE cannot
 // lock a row that does not exist yet, and a concurrent insert of the same row
-// is ignored. SQLite ignores the locking clause; it serializes writers anyway.
+// is ignored. SQLite ignores the locking clause; its transactions start
+// deferred, so concurrent writers can fail with SQLITE_BUSY.
 func lockStateRow(tx *gorm.DB, emptyRow any) (*gorm.DB, error) {
 	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(emptyRow).Error; err != nil {
 		return nil, err
