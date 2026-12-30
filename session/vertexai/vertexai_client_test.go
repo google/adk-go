@@ -18,6 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/session"
 )
 
@@ -57,5 +60,43 @@ func TestVertexAiClientLiveSessionIDRoundTrip(t *testing.T) {
 				t.Errorf("LiveSessionID = %q, want %q", got[0].LiveSessionID, tc.liveSessionID)
 			}
 		})
+	}
+}
+
+func TestGroundingMetadataReviewSnippetTitleRoundTrip(t *testing.T) {
+	want := &genai.GroundingMetadata{
+		GroundingChunks: []*genai.GroundingChunk{
+			{
+				Maps: &genai.GroundingChunkMaps{
+					URI:     "https://maps.example.com/place",
+					Title:   "Cafe",
+					Text:    "Coffee shop",
+					PlaceID: "place-1",
+					PlaceAnswerSources: &genai.GroundingChunkMapsPlaceAnswerSources{
+						ReviewSnippets: []*genai.GroundingChunkMapsPlaceAnswerSourcesReviewSnippet{
+							{
+								Review:        "rev-1",
+								GoogleMapsURI: "https://maps.example.com/review/1",
+								Title:         "Great spot",
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	ev := &session.Event{
+		LLMResponse: session.NewEvent(t.Context(), "inv").LLMResponse,
+	}
+	ev.GroundingMetadata = want
+
+	meta, err := createAiplatformpbMetadata(ev)
+	if err != nil {
+		t.Fatalf("createAiplatformpbMetadata() error = %v", err)
+	}
+	got := createGroundingMetadata(meta.GetGroundingMetadata())
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("round-tripped GroundingMetadata mismatch (-want +got):\n%s", diff)
 	}
 }
