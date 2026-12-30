@@ -409,7 +409,9 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 		// cleanly with no output".
 		pendingLongRunningIDs map[string]struct{}
 	)
-	for ev, evErr := range child.Run(childCtx, input) {
+	// Unlike adk-python's pre-replay validation, validate only on a cache
+	// miss. WithRunID promises a repeat gets the first call's result.
+	for ev, evErr := range runChild(childCtx, child, input) {
 		if evErr != nil {
 			// Child error wins over any prior interrupt.
 			rawErr = evErr

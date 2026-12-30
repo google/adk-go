@@ -270,7 +270,7 @@ func (n *ParallelWorker) runWrappedOnce(ctx agent.Context, item any) (outputs []
 		span.end()
 	}()
 
-	for ev, runErr := range n.wrapped.Run(ctx, item) {
+	for ev, runErr := range runChild(ctx, n.wrapped, item) {
 		if runErr != nil {
 			err = runErr
 			break
