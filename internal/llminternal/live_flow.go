@@ -201,7 +201,8 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 	// Scope live preprocessing to this Flow's preprocess call so nested
 	// non-live runs (e.g., tools invoked from handleFunctionCalls) keep
 	// their OutputSchema handling.
-	for ev, err := range r.flow.preprocess(withLivePreprocess(ctx, r.flow), req) {
+	preprocessCtx := withLivePreprocess(ctx, r.flow)
+	for ev, err := range r.flow.preprocess(preprocessCtx, req) {
 		if err != nil {
 			r.sess.setFinalError(err)
 			return
@@ -209,6 +210,13 @@ func (r *liveRun) run(ctx agent.InvocationContext, client *genai.Client, liveRun
 		if ev != nil && !r.sess.pushEvent(ctx, ev) {
 			return
 		}
+	}
+	// Check preprocessCtx rather than ctx: withLivePreprocess derives a shallow
+	// copy via ctx.WithContext, so EndInvocation called during preprocess flips
+	// preprocessCtx.Ended() without mutating ctx (matching adk-python's
+	// live/_live_llm_flow.py).
+	if preprocessCtx.Ended() {
+		return
 	}
 
 	// Snapshot tools after preprocess (toolProcessor populates r.flow.Tools).
