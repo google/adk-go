@@ -118,9 +118,10 @@ func New(cfg Config) (*Plugin, error) {
 // The span's status is left alone, because the run has already delivered its
 // answer and the span may belong to an enclosing agenttool call.
 //
-// OnAgentErrorCallback is notification-only and also lets the remaining
-// plugins run; a panic there is recorded on the span with the panic value in
-// it, whatever the content-capture setting is.
+// OnAgentErrorCallback is notification-only. A panic leaves the original
+// error intact and the remaining plugins still run. As for AfterRunCallback,
+// the span always records the redacted message and includes the panic value
+// and stack only when span content capture is enabled.
 type Plugin struct {
 	name string
 

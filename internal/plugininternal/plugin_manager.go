@@ -299,7 +299,10 @@ func (pm *PluginManager) RunOnAgentErrorCallback(cctx agent.Context, a agent.Age
 			// original error; adk-python isolates each plugin the same way.
 			defer func() {
 				if r := recover(); r != nil {
-					trace.SpanFromContext(cctx).RecordError(fmt.Errorf("plugin %q OnAgentErrorCallback panicked: %v", plugin.Name(), r))
+					fullErr := toolinternal.NewPluginPanicError(plugin.Name(), "OnAgentErrorCallback", r, debug.Stack())
+					span := trace.SpanFromContext(cctx)
+					span.RecordError(fullErr.Redacted())
+					telemetry.RecordPanic(span, fullErr)
 				}
 			}()
 			callback(cctx, a, err)
