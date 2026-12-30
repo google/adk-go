@@ -345,14 +345,9 @@ func (c *vertexAiClient) appendEvent(ctx context.Context, appName, sessionID str
 		return fmt.Errorf("error creating metadata: %w", err)
 	}
 
-	// The legacy column-backed fields are still written below as a fallback
-	// for readers that ignore raw_event.
-	var rawEvent *structpb.Struct
-	if eventNeedsRawEvent(event) {
-		rawEvent, err = eventToRawEvent(event)
-		if err != nil {
-			return fmt.Errorf("error creating raw event: %w", err)
-		}
+	rawEvent, err := rawEventForAppend(event, eventActions)
+	if err != nil {
+		return fmt.Errorf("error creating raw event: %w", err)
 	}
 
 	_, err = c.rpcClient.AppendEvent(ctx, &aiplatformpb.AppendEventRequest{
@@ -386,11 +381,49 @@ func (c *vertexAiClient) appendEvent(ctx context.Context, appName, sessionID str
 	return nil
 }
 
-// eventNeedsRawEvent reports whether the event carries state that would be
-// lost without raw_event, because no SessionEvent column holds it or ADK does
-// not read back the one that does.
-// Gating raw_event on this keeps plain events on their legacy wire format,
-// so the recorded replay fixtures stay valid.
+// Vertex AI assigns the resource name. Only raw_event can carry the client
+// ID, and readers expect a complete event there.
+func rawEventForAppend(event *session.Event, actions *aiplatformpb.EventActions) (*structpb.Struct, error) {
+	if eventNeedsRawEvent(event) {
+		return eventToRawEvent(event)
+	}
+	if event.ID == "" {
+		return nil, nil
+	}
+
+	// Preserve how the structured columns returned maps for these events.
+	normalized := *event
+	normalized.Actions.StateDelta = filterNilValues(actions.GetStateDelta().AsMap())
+	if len(normalized.Actions.ArtifactDelta) == 0 {
+		normalized.Actions.ArtifactDelta = nil
+	}
+	raw, err := eventToRawEvent(&normalized)
+	if err != nil {
+		return nil, err
+	}
+
+	// omitempty drops empty objects, so restore them after marshaling.
+	// The structured columns materialize even nil tool arguments and
+	// responses as {}, but distinguish absent metadata from an empty map.
+	ensureObject := func(parent *structpb.Struct, key string) {
+		if parent != nil && parent.Fields[key] == nil {
+			parent.Fields[key] = structpb.NewStructValue(&structpb.Struct{})
+		}
+	}
+	if event.CustomMetadata != nil {
+		ensureObject(raw, "customMetadata")
+	}
+	content := raw.Fields["content"].GetStructValue()
+	for _, part := range content.GetFields()["parts"].GetListValue().GetValues() {
+		fields := part.GetStructValue().GetFields()
+		ensureObject(fields["functionCall"].GetStructValue(), "args")
+		ensureObject(fields["functionResponse"].GetStructValue(), "response")
+	}
+	return raw, nil
+}
+
+// eventNeedsRawEvent identifies payloads that already used raw_event before
+// a client ID alone triggered it. They keep their existing encoding.
 func eventNeedsRawEvent(event *session.Event) bool {
 	return event.Output != nil ||
 		event.NodeInfo != nil ||
@@ -484,9 +517,8 @@ func eventToRawEvent(event *session.Event) (*structpb.Struct, error) {
 }
 
 // eventFromRawEvent reconstructs a session.Event from a raw_event struct
-// written by eventToRawEvent. Identity fields (ID, Timestamp,
-// InvocationID, Author) are authoritative on the SessionEvent envelope,
-// so callers overwrite them after this returns.
+// written by eventToRawEvent. The envelope supplies the timestamp, invocation
+// and author. Its resource name supplies the ID only for events without one.
 func eventFromRawEvent(raw *structpb.Struct) (*session.Event, error) {
 	b, err := json.Marshal(raw.AsMap())
 	if err != nil {
@@ -533,8 +565,8 @@ func (c *vertexAiClient) listSessionEvents(ctx context.Context, appName, session
 			if err != nil {
 				return nil, fmt.Errorf("error fetching session events: %w", err)
 			}
-			// Identity fields are authoritative on the envelope.
-			event.ID = id
+			// Like adk-python, keep the ID a caller saw during the run.
+			event.ID = cmp.Or(event.ID, id)
 			event.Timestamp = rpcResp.Timestamp.AsTime()
 			event.InvocationID = rpcResp.InvocationId
 			event.Author = rpcResp.Author

@@ -67,16 +67,24 @@ type recordedClockService struct {
 
 func (s recordedClockService) AppendEvent(ctx context.Context, sess session.Session, event *session.Event) error {
 	ctx = platform.WithTimeProvider(ctx, func() time.Time { return time.Time{} })
+	// Until these recordings are refreshed, supply no client ID for events
+	// recorded without raw_event. TestAppendEventPreservesClientID exercises
+	// the new wire format against an in-process server.
+	if event != nil && !eventNeedsRawEvent(event) {
+		legacy := *event
+		legacy.ID = ""
+		event = &legacy
+	}
 	return s.Service.AppendEvent(ctx, sess, event)
 }
 
 func Test_vertexaiService(t *testing.T) {
 	opts := sessiontestsuite.SuiteOptions{
 		SupportsUserProvidedSessionID: true,
-		ProvidesServerAssignedEventID: true,
+		ProvidesServerAssignedEventID: true, // Events recorded without a client ID.
 		ChecksRequestedAuthConfigs:    true,
 		AppName:                       EngineID,
-	} // VertexAI forbids custom IDs
+	}
 	sessiontestsuite.RunServiceTests(t, opts, func(t *testing.T) session.Service {
 		name := strings.ReplaceAll(t.Name(), "/", "_")
 		if _, ok := casesWithoutReplay[name]; ok {

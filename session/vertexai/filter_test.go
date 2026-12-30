@@ -110,13 +110,13 @@ func TestListSessionEvents_AfterSubSecondPrecision(t *testing.T) {
 			name:       "zero after omits filter",
 			after:      time.Time{},
 			wantFilter: "",
-			wantIDs:    []string{"event-1", "event-2"},
+			wantIDs:    []string{"ev-1", "ev-2"},
 		},
 		{
 			name:       "subsecond after preserves fractional seconds",
 			after:      t2,
 			wantFilter: `timestamp>="2026-01-01T12:00:00.5+00:00"`,
-			wantIDs:    []string{"event-2"},
+			wantIDs:    []string{"ev-2"},
 		},
 	}
 
