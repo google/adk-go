@@ -38,6 +38,7 @@ import (
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/server/adkrest"
 	"google.golang.org/adk/v2/session"
+	adktelemetry "google.golang.org/adk/v2/telemetry"
 )
 
 const (
@@ -203,22 +204,30 @@ func applyServiceDefaults(config *launcher.Config) {
 func (w *webLauncher) Run(ctx context.Context, config *launcher.Config) error {
 	applyServiceDefaults(config)
 
+	var telemetryService *adktelemetry.Providers
+	defer func() {
+		if err := config.PluginConfig.Close(context.WithoutCancel(ctx)); err != nil {
+			log.Printf("plugin shutdown failed: %v", err)
+		}
+		if telemetryService != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), w.config.shutdownTimeout)
+			defer cancel()
+			if err := telemetryService.Shutdown(shutdownCtx); err != nil {
+				log.Printf("telemetry shutdown failed: %v", err)
+			}
+		}
+	}()
+
 	router, err := w.buildRouter(config)
 	if err != nil {
 		return err
 	}
 
-	telemetryService, err := telemetry.InitAndSetGlobalOtelProviders(ctx, config, w.config.otelToCloud)
+	ts, err := telemetry.InitAndSetGlobalOtelProviders(ctx, config, w.config.otelToCloud)
 	if err != nil {
 		return fmt.Errorf("telemetry initialization failed: %v", err)
 	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), w.config.shutdownTimeout)
-		defer cancel()
-		if err := telemetryService.Shutdown(shutdownCtx); err != nil {
-			log.Printf("telemetry shutdown failed: %v", err)
-		}
-	}()
+	telemetryService = ts
 
 	log.Printf(logStartingWebServer, w.config)
 	log.Println()

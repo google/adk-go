@@ -16,6 +16,7 @@ package plugininternal
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -36,6 +37,13 @@ import (
 
 // BeforeRunReplyKey identifies persisted replies that bypassed agent execution.
 const BeforeRunReplyKey = "adk:before_run_reply"
+
+// defaultCloseTimeout bounds each plugin's Close call when CloseTimeout <= 0.
+// Set to 30s so plugins with multi-step shutdown drains (such as
+// agentanalytics, which can take ~2.5 * its 10s default ShutdownTimeout) are
+// not cut short by default. A var so tests can shorten it instead of waiting
+// thirty seconds.
+var defaultCloseTimeout = 30 * time.Second
 
 type PluginConfig struct {
 	Plugins      []*plugin.Plugin
@@ -415,18 +423,73 @@ func (pm *PluginManager) RunOnModelErrorCallback(cctx agent.Context, llmRequest 
 	return nil, nil
 }
 
-// Close calls the CloseFunc on all registered plugins.
-func (pm *PluginManager) Close() error {
-	var errors []error
-	for _, plugin := range pm.plugins {
-		if err := plugin.Close(); err != nil {
-			errors = append(errors, fmt.Errorf("error closing plugin '%s': %w", plugin.Name(), err))
+// Close calls the CloseFunc on all registered plugins, honoring the manager's
+// configured CloseTimeout and ctx. It is safe to call on a nil PluginManager.
+func (pm *PluginManager) Close(ctx context.Context) error {
+	if pm == nil {
+		return nil
+	}
+	return ClosePlugins(ctx, pm.plugins, pm.closeTimeout)
+}
+
+// ClosePlugins calls Close once on every unique, non-nil plugin in
+// registration order, waiting up to closeTimeout (or 30s when non-positive)
+// per plugin while respecting ctx. An error or timeout on one plugin is
+// recorded and closing continues for the rest; all errors are joined via
+// errors.Join.
+func ClosePlugins(ctx context.Context, plugins []*plugin.Plugin, closeTimeout time.Duration) error {
+	if ctx == nil {
+		return errors.New("cannot close plugins: nil context")
+	}
+	timeout := closeTimeout
+	if timeout <= 0 {
+		timeout = defaultCloseTimeout
+	}
+
+	seen := make(map[*plugin.Plugin]struct{}, len(plugins))
+	var errs []error
+	for _, p := range plugins {
+		if p == nil {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("error closing plugin '%s': %w", p.Name(), err))
+			break
+		}
+		if err := closePlugin(ctx, p, timeout); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	if len(errors) > 0 {
-		return fmt.Errorf("failed to close plugins: %v", errors)
+	return errors.Join(errs...)
+}
+
+func closePlugin(ctx context.Context, p *plugin.Plugin, timeout time.Duration) error {
+	pluginCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("panic of type %T", r)
+			}
+		}()
+		done <- p.Close()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("error closing plugin '%s': %w", p.Name(), err)
+		}
+		return nil
+	case <-pluginCtx.Done():
+		return fmt.Errorf("error closing plugin '%s': %w", p.Name(), pluginCtx.Err())
 	}
-	return nil
 }
 
 func ToContext(ctx context.Context, cfg *PluginManager) context.Context {
