@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"google.golang.org/adk/v2/internal/genaijson"
 	"google.golang.org/adk/v2/internal/sessionutils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
@@ -448,15 +449,19 @@ func contentHasPartMetadata(content *genai.Content) bool {
 
 // eventToRawEvent serializes a session.Event into a structpb.Struct for
 // the SessionEvent.raw_event field. session.Event is tagged camelCase, so the
-// keys match adk-python's dump; the timestamp is the remaining difference,
-// written here as an RFC 3339 string where adk-python writes epoch seconds.
+// keys match adk-python's dump. Times and bytes differ: the timestamp and a
+// compaction's range are RFC 3339 strings here and epoch seconds in
+// adk-python, and bytes are standard base64 here and URL-safe base64 there.
+// normalizePythonValues reads adk-python's form of the range and the bytes.
 // Readers of raw_event take the timestamp from the SessionEvent envelope
-// rather than the blob, so that difference does not normally reach them. Note
+// rather than the blob, so its form does not normally reach them. Note
 // the dependency is not unconditional on the adk-python side: it overrides
 // only `if timestamp_obj` (vertex_ai_session_service.py), so a raw_event whose
 // envelope carries no timestamp leaves the RFC 3339 string in place against a
 // float field and fails validation for the whole event. The service populates
 // the envelope, so this is a guard on an invariant rather than a live risk.
+// The envelope has no field for a compaction's range, so adk-python does
+// reject an event with a compaction written here.
 //
 // Integers in the any-typed Output and StateDelta come back as float64
 // (structpb numbers and json.Unmarshal into any are both float64). This
@@ -484,11 +489,13 @@ func eventToRawEvent(event *session.Event) (*structpb.Struct, error) {
 }
 
 // eventFromRawEvent reconstructs a session.Event from a raw_event struct
-// written by eventToRawEvent. Identity fields (ID, Timestamp,
+// written by eventToRawEvent or by adk-python. Identity fields (ID, Timestamp,
 // InvocationID, Author) are authoritative on the SessionEvent envelope,
 // so callers overwrite them after this returns.
 func eventFromRawEvent(raw *structpb.Struct) (*session.Event, error) {
-	b, err := json.Marshal(raw.AsMap())
+	m := raw.AsMap()
+	normalizePythonValues(m)
+	b, err := json.Marshal(m)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling raw event map: %w", err)
 	}
@@ -497,6 +504,34 @@ func eventFromRawEvent(raw *structpb.Struct) (*session.Event, error) {
 		return nil, fmt.Errorf("unmarshaling raw event: %w", err)
 	}
 	return event, nil
+}
+
+// normalizePythonValues rewrites in place the values adk-python writes in a
+// form encoding/json does not decode: content bytes as URL-safe base64, and a
+// compaction's range as float epoch seconds, read at the microsecond Python's
+// datetime.fromtimestamp picks so that it still covers the adk-python events
+// it was copied from. Values ADK Go writes stay as they are.
+func normalizePythonValues(event map[string]any) {
+	if content, ok := event["content"]; ok {
+		event["content"] = genaijson.NormalizeContent(content)
+	}
+	// The only bytes field of an event outside its content.
+	grounding, _ := event["groundingMetadata"].(map[string]any)
+	entryPoint, _ := grounding["searchEntryPoint"].(map[string]any)
+	if blob, ok := entryPoint["sdkBlob"].(string); ok {
+		entryPoint["sdkBlob"] = genaijson.StdBase64(blob)
+	}
+	actions, _ := event["actions"].(map[string]any)
+	compaction, _ := actions["compaction"].(map[string]any)
+	if content, ok := compaction["compactedContent"]; ok {
+		compaction["compactedContent"] = genaijson.NormalizeContent(content)
+	}
+	for _, k := range []string{"startTimestamp", "endTimestamp"} {
+		if secs, ok := compaction[k].(float64); ok {
+			sec, frac := math.Modf(secs)
+			compaction[k] = time.Unix(int64(sec), int64(math.RoundToEven(frac*1e6))*1e3).UTC().Format(time.RFC3339Nano)
+		}
+	}
 }
 
 func (c *vertexAiClient) listSessionEvents(ctx context.Context, appName, sessionID string, after time.Time, numRecentEvents int) ([]*session.Event, error) {
