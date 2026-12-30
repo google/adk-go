@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -579,7 +580,9 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 	served := genaiprovider.Innermost(m)
 	backend := googlellm.GetGoogleLLMVariant(served)
 	params := telemetry.GenerateContentParams{
-		ModelName:    m.Name(),
+		// A before-model callback or a request processor may have picked another
+		// model for this call.
+		ModelName:    cmp.Or(req.Model, m.Name()),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
 		Backend:      backend,
@@ -699,8 +702,11 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 	ev.Author = ctx.Agent().Name()
 	ev.Branch = ctx.Branch()
 	ev.LLMResponse = *resp.LLMResponse
-	ev.Actions.StateDelta = stateDelta
-	ev.Actions.ArtifactDelta = artifactDelta
+	// The model call goes on writing to these maps while the caller reads the
+	// events it already has, so each event gets a shallow copy. In adk-python,
+	// where one thread does both, the events of a call share one actions object.
+	ev.Actions.StateDelta = maps.Clone(stateDelta)
+	ev.Actions.ArtifactDelta = maps.Clone(artifactDelta)
 
 	// Populate ev.LongRunningToolIDs
 	ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(resp.Content, tools)
