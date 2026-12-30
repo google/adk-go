@@ -150,15 +150,33 @@ any of them. `forbidigo` enforces this in `golangci-lint`. Code under `cmd/` and
 `examples/`, tests, and `plugin/loggingplugin` are exempt, because each of them
 owns the terminal it writes to.
 
-ADK has no logger for library code to write through yet, so return the error to
-the caller instead. When that is impossible and a maintainer agrees the call
-site in review, mark the line
-`//nolint:forbidigo // <why the error cannot be returned>`. Call sites that
-predate the rule carry `//nolint:forbidigo // pre-slog call site`; do not copy
-that marker onto new code.
+Return the error to the caller when you can. When you cannot, write the
+diagnostic through the `adklog` package, passing the caller's context:
+`adklog.Warn(ctx, "function call from an unknown agent", "author", ev.Author, "event_id", ev.ID)`.
+A record goes to the logger the context carries, else to the ADK-wide default
+the application set with `adklog.SetDefault`, else to `slog.Default()`.
 
-Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
-`slog.LevelDebug - 4`, for traffic that would drown out `DEBUG`:
+- Never call `slog.SetDefault` or `adklog.SetDefault`, build a handler, or
+  inspect where records go. Those belong to the application. Only a launcher,
+  which owns the process, may build a handler for its flags.
+- Do not keep a `*slog.Logger` in a struct or pass one around; `adklog` hands
+  none out. A stored logger loses the caller's context, so the record is not
+  correlated with the active span, and it stamps later records with one
+  invocation's attributes.
+- Only ADK itself puts a logger into a context: `Run` and `RunLive` when an
+  invocation starts, the invocation context when the agent changes, and the
+  servers per request. `adklog.With` adds attributes for the rest of a
+  context's records.
+- Work that outlives an invocation uses `context.WithoutCancel(ctx)`, which
+  keeps the logger and drops the cancellation, not `context.Background()`.
+
+Call sites that predate `adklog` carry
+`//nolint:forbidigo // pre-slog call site` and are being migrated (#2921); do
+not copy that marker onto new code.
+
+Every diagnostic ADK emits uses the levels below. `TRACE` is
+`adklog.LevelTrace` (`slog.LevelDebug - 4`), for traffic that would drown out
+`DEBUG`:
 
 | Level   | Use it for |
 | ------- | ---------- |
@@ -178,15 +196,25 @@ Every diagnostic ADK emits through `log/slog` uses the levels below. `TRACE` is
   swallows in background goroutines and at transport boundaries. A failed
   cleanup is `WARN`, even when ADK swallows its error.
 - Messages are constant strings. Put every variable value in an attribute, so a
-  backend can group records by message:
-  `logger.WarnContext(ctx, "function call from an unknown agent", "author", ev.Author, "event_id", ev.ID)`.
-- Use the standard attribute keys `tool`, `model`, `error`, `event_id`, `author`
-  and `function_call_id`. Attach an error as `"error", err` rather than
+  backend can group records by message.
+- Per-record keys are plain snake_case: `tool`, `model`, `error`, `event_id`,
+  `author`, `function_call_id`. Attach an error as `"error", err` rather than
   formatting it into the message, and add a stable `kind` attribute when the
   error text carries generated IDs.
-- Guard expensive arguments. Check `logger.Enabled(ctx, level)` before
+- Do not add the invocation's attributes at the call site. Inside an invocation
+  every record already carries `adk_app_name`, `adk_invocation_id`,
+  `gen_ai.conversation.id`, `gen_ai.agent.name` and, when there is one,
+  `adk_branch`, and every record carries `adk_logger`, the package that wrote
+  it. Agent and session use the keys ADK's spans use, so logs and spans join
+  on them; the others carry the `adk_` prefix so they cannot collide with the
+  application's attributes. Record no trace IDs, which a handler reads from the
+  context, and no `user_id`, which is often an email address.
+- Guard expensive arguments. Check `adklog.Enabled(ctx, level)` before
   assembling them, or implement `slog.LogValuer` when the cost is rendering one
   value.
+- `sloglint` enforces the context and the constant message on direct `log/slog`
+  calls, and rejects the span keys that carry prompts, model output or tool
+  payloads.
 
 ## Comments
 

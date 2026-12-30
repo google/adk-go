@@ -26,6 +26,7 @@ import (
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/adkcontext"
 	agentinternal "google.golang.org/adk/v2/internal/agent"
+	"google.golang.org/adk/v2/internal/logctx"
 	"google.golang.org/adk/v2/internal/plugininternal/plugincontext"
 	"google.golang.org/adk/v2/internal/telemetry"
 	"google.golang.org/adk/v2/memory"
@@ -437,6 +438,9 @@ type invocationContext struct {
 	userContent    *genai.Content
 	runConfig      *RunConfig
 	endInvocation  bool
+	// logState is the logger state this invocation answers logctx's key with,
+	// or nil to look it up in the embedded context.
+	logState any
 }
 
 // WithICDelta implements [InvocationContext].
@@ -459,8 +463,22 @@ func (c *invocationContext) WithICDelta(d *InvocationContextDelta) InvocationCon
 	}
 	if d.Context != nil {
 		res.Context = *d.Context
+		res.logState = logctx.Rebase(res.logState, res.Context)
+	}
+	if d.Agent != nil || d.Branch != nil {
+		res.logState = logctx.AgentState(&res, nameOf(res.agent), res.branch)
 	}
 	return &res
+}
+
+// nameOf returns a's name, or "" for a nil a or one whose Name panics, as
+// some test doubles do.
+func nameOf(a Agent) string {
+	if a == nil {
+		return ""
+	}
+	name, _ := adkcontext.Recovered(a.Name)
+	return name
 }
 
 func (c *invocationContext) Agent() Agent {
@@ -486,6 +504,9 @@ func (c *invocationContext) Session() session.Session {
 func (c *invocationContext) Value(key any) any {
 	if c == nil {
 		return nil
+	}
+	if c.logState != nil && logctx.IsKey(key) {
+		return c.logState
 	}
 	if key == adkcontext.IdentityKey {
 		if id, ok := identityOf(func() session.Session { return c.session }); ok {
@@ -530,6 +551,7 @@ func (c *invocationContext) Ended() bool {
 func (c *invocationContext) WithContext(ctx context.Context) InvocationContext {
 	newCtx := *c
 	newCtx.Context = ctx
+	newCtx.logState = logctx.Rebase(newCtx.logState, ctx)
 	return &newCtx
 }
 

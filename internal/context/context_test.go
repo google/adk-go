@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/logctx"
 	"google.golang.org/adk/v2/platform"
 )
 
@@ -62,8 +63,12 @@ func TestWithContext(t *testing.T) {
 	if got.Value(key) != val {
 		t.Errorf("WithContext() did not update context")
 	}
-	if diff := cmp.Diff(inv, got, cmp.AllowUnexported(InvocationContext{}), cmpopts.IgnoreFields(InvocationContext{}, "Context")); diff != "" {
+	if diff := cmp.Diff(inv, got, cmp.AllowUnexported(InvocationContext{}), cmpopts.IgnoreFields(InvocationContext{}, "Context", "logState")); diff != "" {
 		t.Errorf("WithContext() mismatch (-want +got):\n%s", diff)
+	}
+	// ctx was built outside the invocation, so the invocation keeps its logger.
+	if logctx.Logger(got) != logctx.Logger(inv) {
+		t.Error("WithICDelta() with a context from outside the invocation replaced the invocation's logger")
 	}
 }
 

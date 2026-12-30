@@ -25,6 +25,7 @@ import (
 
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/internal/adkcontext"
+	"google.golang.org/adk/v2/internal/logctx"
 	"google.golang.org/adk/v2/memory"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -582,6 +583,12 @@ func (c *commonContext) Value(key any) any {
 	}
 	if key == adkcontext.IdentityKey {
 		return c.identity()
+	}
+	// The logger is the invocation's, like the identity: the invocation
+	// re-derives it when the agent changes, and this context's embedded one
+	// may still be the previous agent's.
+	if c.invocationContext != nil && logctx.IsKey(key) {
+		return c.invocationContext.Value(key)
 	}
 	if c.Context == nil {
 		return nil
