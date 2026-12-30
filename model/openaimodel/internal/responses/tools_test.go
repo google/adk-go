@@ -24,6 +24,8 @@ import (
 	oairesponses "github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared/constant"
 	"google.golang.org/genai"
+
+	"google.golang.org/adk/v2/model"
 )
 
 func TestConvertTools(t *testing.T) {
@@ -448,4 +450,106 @@ func TestConvertToolChoice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBuildParams_ToolChoiceNeedsTools pins that tool_choice travels only
+// alongside tools: the Responses API rejects tool_choice when no tools are
+// declared (e.g. an empty dynamic toolset), matching the Chat Completions path.
+func TestBuildParams_ToolChoiceNeedsTools(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *genai.FunctionCallingConfig
+	}{
+		{
+			name: "mode none",
+			cfg:  &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone},
+		},
+		{
+			name: "mode any",
+			cfg:  &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny},
+		},
+		{
+			name: "mode any with allowed names",
+			cfg: &genai.FunctionCallingConfig{
+				Mode:                 genai.FunctionCallingConfigModeAny,
+				AllowedFunctionNames: []string{"get_weather"},
+			},
+		},
+		{
+			name: "mode auto with allowed names",
+			cfg: &genai.FunctionCallingConfig{
+				Mode:                 genai.FunctionCallingConfigModeAuto,
+				AllowedFunctionNames: []string{"get_weather"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &model.LLMRequest{
+				Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+				Config: &genai.GenerateContentConfig{
+					ToolConfig: &genai.ToolConfig{FunctionCallingConfig: tc.cfg},
+				},
+			}
+			params, err := buildParams("gpt-4o-mini", req)
+			if err != nil {
+				t.Fatalf("buildParams() error = %v", err)
+			}
+			raw, err := json.Marshal(params)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatalf("json.Unmarshal() error = %v", err)
+			}
+			if got, ok := wire["tool_choice"]; ok {
+				t.Errorf("tool_choice = %v, want it absent without tools", got)
+			}
+		})
+	}
+
+	t.Run("unsupported mode still rejected without tools", func(t *testing.T) {
+		req := &model.LLMRequest{
+			Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			Config: &genai.GenerateContentConfig{
+				ToolConfig: &genai.ToolConfig{
+					FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: "INVALID"},
+				},
+			},
+		}
+		if _, err := buildParams("gpt-4o-mini", req); err == nil {
+			t.Fatal("buildParams() error = nil, want error for unsupported tool calling mode")
+		}
+	})
+
+	t.Run("sent when tools are declared", func(t *testing.T) {
+		req := &model.LLMRequest{
+			Contents: []*genai.Content{genai.NewContentFromText("hi", genai.RoleUser)},
+			Config: &genai.GenerateContentConfig{
+				Tools: []*genai.Tool{{
+					FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "get_weather"}},
+				}},
+				ToolConfig: &genai.ToolConfig{
+					FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny},
+				},
+			},
+		}
+		params, err := buildParams("gpt-4o-mini", req)
+		if err != nil {
+			t.Fatalf("buildParams() error = %v", err)
+		}
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatalf("json.Marshal() error = %v", err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+		if got := wire["tool_choice"]; got != "required" {
+			t.Errorf("tool_choice = %v, want %q", got, "required")
+		}
+	})
 }
