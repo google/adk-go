@@ -177,6 +177,9 @@ func redactErrorMessage(msg string) string {
 		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 			if decoded, sawDup, exceeded, err := unmarshalJSONStrictWithBudget(trimmed, budget); err == nil && !exceeded {
 				redacted, valChanged, valLost := redactJSONValue(decoded, 1, laterPass, true, budget)
+				if !jsonObjectKeysSettled(redacted, 1) {
+					return redactedSensitiveTextPlaceholder, true, true
+				}
 				scrubbed, strChanged := scrubErrorJSONStrings(redacted, 1)
 				if valChanged || sawDup || valLost || strChanged {
 					b, err := json.Marshal(scrubbed)
@@ -755,6 +758,40 @@ func scrubErrorJSONStrings(v any, depth int) (any, bool) {
 	}
 }
 
+// jsonObjectKeysSettled rejects a decoded JSON tree whose object keys are
+// unresolved encoded credential names. Values are checked separately.
+func jsonObjectKeysSettled(v any, depth int) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		if depth >= maxSanitizeDepth {
+			return false
+		}
+		for key, val := range x {
+			if !jsonKeySettled(key) {
+				return false
+			}
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	case []any:
+		if depth >= maxSanitizeDepth {
+			return false
+		}
+		for _, val := range x {
+			if !jsonObjectKeysSettled(val, depth+1) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func jsonKeySettled(key string) bool {
+	canonical := canonicalizeCredentialMarker(key)
+	return canonical == key || !isSensitiveKey(canonical)
+}
+
 func hasCrossFieldRunOnValue(str string) bool {
 	if !mayMatchTextPatterns(str) {
 		return false
@@ -1182,6 +1219,7 @@ func prevKeyRuneSize(s string, pos, floor int) int {
 // returned spans with sensitiveKeyStart.
 func textKeyPrefixSpans(s string) []textKeyMatch {
 	var out []textKeyMatch
+	keepUntil := 0
 	for from, floor := 0, 0; from < len(s); {
 		rel := strings.IndexAny(s[from:], "=:")
 		if rel < 0 {
@@ -1213,8 +1251,9 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 			continue
 		}
 		if s[delim] == ':' && quoteEnd == delim && keyEnd == delim && keyEnd-start >= 4 &&
-			hasFoldPrefix(s[keyEnd-4:keyEnd], "temp") && (keyEnd-start == 4 || s[keyEnd-5] == '.' || s[keyEnd-5] == '-') {
+			hasFoldPrefix(s[keyEnd-4:keyEnd], "temp") && (keyEnd-start == 4 || !isWordByte(s[keyEnd-5])) {
 			tempStart := keyEnd - 4
+			keepUntil = max(keepUntil, delim+maxNestedKeyLen)
 			kEnd := delim + 1
 			for kEnd < len(s) && strings.IndexByte("=:\"' \t\r\n\f,}", s[kEnd]) < 0 {
 				kEnd++
@@ -1235,7 +1274,12 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 				}
 			}
 		}
-		out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		// Inside the bounded window after a temp: prefix, retain non-sensitive
+		// continuation spans (for example after '/', '@', '+', or a space):
+		// nested-key classification needs them to extend the earlier temp key.
+		if sensitiveKeyStart(s, start, keyEnd) >= 0 || start < keepUntil {
+			out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
+		}
 		from = delim + 1
 		floor = delim + 1
 	}
@@ -1367,8 +1411,17 @@ func redactTextPatternPairs(s string) string {
 			coveredEnd = end
 			continue
 		}
+		outQuote := quote
+		if quote == "'" && strings.Contains(inner, `\'`) && strings.ContainsAny(inner, regexpSpace+",;&") &&
+			(end == len(s) || strings.IndexByte(regexpSpace+",;&:)", s[end]) >= 0) {
+			// A libpq single-quoted value with an escaped apostrophe reads as
+			// punctuation after the order check unescapes it. Drop the quotes
+			// on the rewritten value so that check keeps the surrounding DSN
+			// fields without a quote-boundary exception.
+			outQuote = ""
+		}
 		b.WriteString(s[last:keyStart])
-		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + quote + redactedValue + quote)
+		b.WriteString(s[keyStart:loc.quoteEnd] + s[loc.end-1:loc.end] + outQuote + redactedValue + outQuote)
 		last = end
 		coveredEnd = end
 	}
