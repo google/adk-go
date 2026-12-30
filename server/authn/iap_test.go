@@ -78,6 +78,24 @@ func TestIdentityAwareProxyStripsPrefix(t *testing.T) {
 			name:    "both headers missing is unauthenticated",
 			wantErr: true,
 		},
+		{
+			name:    "prefix-only id is rejected",
+			id:      prefix,
+			email:   prefix + "alice@example.com",
+			wantErr: true,
+		},
+		{
+			name:    "prefix-only email is rejected",
+			id:      prefix + "108100000000000000000",
+			email:   prefix,
+			wantErr: true,
+		},
+		{
+			name:    "both prefix-only headers are rejected",
+			id:      prefix,
+			email:   prefix,
+			wantErr: true,
+		},
 	}
 
 	iap := &identityAwareProxy{}
@@ -109,6 +127,48 @@ func TestIdentityAwareProxyStripsPrefix(t *testing.T) {
 			}
 			if got := id.Claims["email"]; got != tt.wantEmail {
 				t.Errorf("Claims[email] = %v, want %q", got, tt.wantEmail)
+			}
+		})
+	}
+}
+
+func TestIdentityAwareProxyRejectsDuplicateHeaders(t *testing.T) {
+	const prefix = "accounts.google.com:"
+
+	tests := []struct {
+		name   string
+		ids    []string
+		emails []string
+	}{
+		{
+			name:   "duplicate id headers",
+			ids:    []string{prefix + "108", prefix + "209"},
+			emails: []string{prefix + "alice@example.com"},
+		},
+		{
+			name:   "duplicate email headers",
+			ids:    []string{prefix + "108"},
+			emails: []string{prefix + "alice@example.com", prefix + "bob@example.com"},
+		},
+	}
+
+	iap := NewIdentityAwareProxy()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			for _, id := range tt.ids {
+				r.Header.Add(UserIDHeader, id)
+			}
+			for _, email := range tt.emails {
+				r.Header.Add(UserEMailHeader, email)
+			}
+
+			got, err := iap.Authenticate(r)
+			if !errors.Is(err, ErrUnauthenticated) {
+				t.Fatalf("Authenticate() error = %v, want it to wrap ErrUnauthenticated", err)
+			}
+			if got != nil {
+				t.Errorf("Authenticate() identity = %+v, want nil on error", got)
 			}
 		})
 	}
