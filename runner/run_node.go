@@ -138,6 +138,11 @@ func (r *Runner) runNode(
 		return
 	}
 
+	// Snapshot open long-running calls before appendMessageToSession records
+	// msg in storedSession; otherwise msg's own function responses would mark
+	// those calls answered before buildResumeResponses inspects them.
+	openCalls := openLongRunningCallIDs(storedSession)
+
 	// UserContent is read by Workflow.Run as the workflow's seed input.
 	ictx := r.newNodeInvocationContext(ctx, storedSession, agentToRun, msg, cfg)
 	invocationCtx = ictx
@@ -176,7 +181,7 @@ func (r *Runner) runNode(
 	}
 
 	var events iter.Seq2[*session.Event, error]
-	responses := buildResumeResponses(msg, state, storedSession)
+	responses := buildResumeResponses(msg, state, openCalls)
 	if len(responses) > 0 {
 		events = wf.Resume(ictx, state, responses)
 	} else {
@@ -323,7 +328,7 @@ func (r *Runner) newNodeInvocationContext(
 // emitted several long-running calls: RunState records only one as
 // waiting, but the human may answer the others; matching open history
 // calls lets each answer drive a resume until all are resolved.
-func buildResumeResponses(msg *genai.Content, state *workflow.RunState, sess session.Session) map[string]any {
+func buildResumeResponses(msg *genai.Content, state *workflow.RunState, openCalls map[string]struct{}) map[string]any {
 	if msg == nil {
 		return nil
 	}
@@ -333,7 +338,7 @@ func buildResumeResponses(msg *genai.Content, state *workflow.RunState, sess ses
 			pending[id] = struct{}{}
 		}
 	}
-	for id := range openLongRunningCallIDs(sess) {
+	for id := range openCalls {
 		pending[id] = struct{}{}
 	}
 	if len(pending) == 0 {
