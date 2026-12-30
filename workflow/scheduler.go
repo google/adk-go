@@ -140,6 +140,7 @@ type pendingActivation struct {
 	triggeredBy  string
 	branch       string
 	resumeInputs map[string]any // nil for non-resume schedules
+	persisted    bool           // true once recorded in session history as a held trigger
 }
 
 // nodeRun accumulates mid-flight state for a running node goroutine.
@@ -166,6 +167,11 @@ type nodeRun struct {
 	// responses from a resume. completionEvent records that completion
 	// so rehydration stops offering the responses to later visits.
 	usedResponses bool
+
+	// fromDeferred is true when this activation was dispatched from a
+	// persisted held trigger. Cleared once the activation's first yielded
+	// event (or completionEvent) stamps workflowDeferredConsumedPrefix.
+	fromDeferred bool
 
 	// end is the node's state as this activation left it, saved before
 	// its successors are scheduled. A successor can be the node itself:
@@ -351,7 +357,7 @@ func (s *scheduler) tryDispatchPending() {
 	for len(s.pendingQueue) > 0 && !s.atConcurrencyLimit() {
 		next := s.pendingQueue[0]
 		s.pendingQueue = s.pendingQueue[1:]
-		s.startNode(next.node, next.input, next.triggeredBy, next.branch, next.resumeInputs)
+		s.startNode(next.node, next.input, next.triggeredBy, next.branch, next.resumeInputs, next.persisted)
 	}
 }
 
@@ -403,21 +409,28 @@ func (s *scheduler) dispatch(act pendingActivation) {
 		s.pendingQueue = append(s.pendingQueue, act)
 		return
 	}
-	s.startNode(act.node, act.input, act.triggeredBy, act.branch, act.resumeInputs)
+	s.startNode(act.node, act.input, act.triggeredBy, act.branch, act.resumeInputs, act.persisted)
+}
+
+// isWaitingOnInterrupt reports whether the named node is currently parked
+// in NodeWaiting on at least one open interrupt (as opposed to a
+// WaitForOutput park such as JoinNode, which has no interrupts).
+func (s *scheduler) isWaitingOnInterrupt(name string) bool {
+	ns := s.state.Nodes[name]
+	return ns != nil && ns.Status == NodeWaiting && len(ns.Interrupts) > 0
 }
 
 // isBusy reports whether an activation of the named node is in
-// flight: running, waiting for a retry, or queued behind the
-// concurrency cap. Mirrors the RUNNING check in adk-python's
-// Workflow._schedule_ready_nodes, which retries inside the node
-// runner, so a node waiting for a retry there is still RUNNING.
+// flight: running, waiting for a retry, queued behind the
+// concurrency cap, or paused on an interrupt. Mirrors the RUNNING and
+// WAITING-with-interrupts checks in adk-python's
+// Workflow._schedule_ready_nodes, adk-js's scheduleReadyNodes, and
+// adk-java's Scheduler.scheduleReady.
 //
-// adk-python also holds back a node that is WAITING on an interrupt,
-// and gets the held trigger back on resume, when it replays the
-// workflow from the start. Go resumes from RunState without replay,
-// so a held activation would be lost; a paused node takes its next
-// activation instead, and that activation's own interrupt reaches
-// RunState.
+// Triggers held while a node is paused on an interrupt are recorded in
+// session history (see flushHeldTriggerEvents) so ReconstructRunState
+// restores them and Resume dispatches them in arrival order once the
+// paused activation finishes.
 func (s *scheduler) isBusy(name string) bool {
 	if _, ok := s.runsByName[name]; ok {
 		return true
@@ -425,9 +438,12 @@ func (s *scheduler) isBusy(name string) bool {
 	if _, ok := s.retryTimers[name]; ok {
 		return true
 	}
-	return slices.ContainsFunc(s.pendingQueue, func(a pendingActivation) bool {
+	if slices.ContainsFunc(s.pendingQueue, func(a pendingActivation) bool {
 		return a.node.Name() == name
-	})
+	}) {
+		return true
+	}
+	return s.isWaitingOnInterrupt(name)
 }
 
 // releaseDeferred dispatches the oldest activation deferred for the
@@ -442,7 +458,83 @@ func (s *scheduler) releaseDeferred(name string) {
 	} else {
 		s.deferred[name] = queue[1:]
 	}
+	s.syncDeferredTriggers(name)
 	s.dispatch(queue[0])
+}
+
+// syncDeferredTriggers mirrors s.deferred[name] onto NodeState.deferredTriggers
+// so callers passing an in-memory RunState directly to Resume observe the same
+// held triggers as ReconstructRunState.
+func (s *scheduler) syncDeferredTriggers(name string) {
+	ns := s.state.Nodes[name]
+	if ns == nil {
+		return
+	}
+	queue := s.deferred[name]
+	if len(queue) == 0 {
+		ns.deferredTriggers = nil
+		return
+	}
+	triggers := make([]deferredTrigger, len(queue))
+	for i, act := range queue {
+		triggers[i] = deferredTrigger{
+			input:       act.input,
+			triggeredBy: act.triggeredBy,
+			branch:      act.branch,
+		}
+	}
+	ns.deferredTriggers = triggers
+}
+
+// heldTriggerEvent builds the history bookkeeping event that records a
+// trigger held while the target node is paused on an interrupt. Only the
+// triggering node's name is written to CustomMetadata; the input is
+// reconstructed from session history on resume.
+func (s *scheduler) heldTriggerEvent(name string, act pendingActivation) *session.Event {
+	if name == Start.Name() || s.graph.isRootWrapper {
+		return nil
+	}
+	ev := session.NewEvent(s.parentCtx, s.parentCtx.InvocationID())
+	ev.Branch = act.branch
+	nodePath := name + "@1"
+	if p := s.parentCtx.Path(); p != "" {
+		nodePath = p + "/" + name + "@1"
+	}
+	ev.NodeInfo = &session.NodeInfo{Path: nodePath}
+	ev.CustomMetadata = map[string]any{
+		workflowBasePathPrefix + s.workflowName:        s.parentCtx.Path(),
+		workflowDeferredTriggerPrefix + s.workflowName: act.triggeredBy,
+	}
+	return ev
+}
+
+// flushHeldTriggerEvents yields a bookkeeping event for every newly held
+// activation queued behind a node paused on an interrupt. Returns false if
+// yield asked to stop iteration.
+func (s *scheduler) flushHeldTriggerEvents(yield func(*session.Event, error) bool) bool {
+	if len(s.deferred) == 0 {
+		return true
+	}
+	names := slices.Sorted(maps.Keys(s.deferred))
+	for _, name := range names {
+		if !s.isWaitingOnInterrupt(name) {
+			continue
+		}
+		queue := s.deferred[name]
+		s.syncDeferredTriggers(name)
+		for i := range queue {
+			if queue[i].persisted {
+				continue
+			}
+			queue[i].persisted = true
+			if ev := s.heldTriggerEvent(name, queue[i]); ev != nil {
+				if !yield(ev, nil) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // startNode is the unguarded core of scheduleResumedNode: it
@@ -450,7 +542,7 @@ func (s *scheduler) releaseDeferred(name string) {
 // launches the runner goroutine. Always honors the call; the
 // busy and concurrency-cap checks are done by scheduleResumedNode
 // and dispatch before reaching here.
-func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any) {
+func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, resumeInputs map[string]any, fromDeferred bool) {
 	name := n.Name()
 
 	// Per-node context: WithTimeout when Config().Timeout > 0,
@@ -497,7 +589,7 @@ func (s *scheduler) startNode(n Node, input any, triggeredBy, branch string, res
 	ns.Input = input
 	ns.TriggeredBy = triggeredBy
 	ns.Branch = branch
-	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath}
+	s.runsByName[name] = &nodeRun{branch: branch, nodePath: nodePath, fromDeferred: fromDeferred}
 
 	s.runCancels[name] = cancel
 	s.wg.Add(1)
@@ -752,6 +844,11 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 			if !draining {
 				s.tryDispatchPending()
 				s.releaseDeferred(it.nodeName)
+				if !consumerGone && !s.flushHeldTriggerEvents(yield) {
+					consumerGone = true
+					draining = true
+					s.cancelAll()
+				}
 			}
 		case retryItem:
 			delete(s.retryTimers, it.node.Name())
@@ -814,6 +911,9 @@ func (s *scheduler) run(yield func(*session.Event, error) bool, draining bool) {
 	// Skip finalize when draining (canceled, consumer gone, or a node
 	// errored): the run did not complete normally.
 	if !draining {
+		if !consumerGone && !s.flushHeldTriggerEvents(yield) {
+			return
+		}
 		if err := s.finalize(); err != nil {
 			yield(nil, err)
 		}
@@ -840,19 +940,23 @@ func (s *scheduler) completionEvent(name string, nr *nodeRun, inventory failureI
 	}
 	var outcome string
 	completedKey := workflowNodeCompletedKey
+	emitCompletion := false
 	switch ns.Status {
 	case NodeFailed, NodePending:
 		outcome = workflowNodeFailureOutcome
+		emitCompletion = true
 	case NodeCancelled:
 		outcome = workflowNodeCancelledOutcome
+		emitCompletion = true
 	case NodeCompleted:
-		if ns.Output != nil {
-			if !nr.usedResponses {
-				return nil
-			}
+		if ns.Output == nil {
+			emitCompletion = true
+		} else if nr.usedResponses {
 			completedKey = workflowNodeResumeCompletedKey
+			emitCompletion = true
 		}
-	default:
+	}
+	if !emitCompletion && !nr.fromDeferred {
 		return nil
 	}
 	ev := session.NewEvent(s.parentCtx, s.parentCtx.InvocationID())
@@ -863,13 +967,17 @@ func (s *scheduler) completionEvent(name string, nr *nodeRun, inventory failureI
 	}
 	ev.NodeInfo = &session.NodeInfo{Path: path}
 	ev.CustomMetadata = map[string]any{workflowBasePathPrefix + s.workflowName: s.parentCtx.Path()}
+	if nr.fromDeferred {
+		ev.CustomMetadata[workflowDeferredConsumedPrefix+s.workflowName] = true
+		nr.fromDeferred = false
+	}
 	if outcome != "" {
 		// A failed attempt can still recover through retries or a parent
 		// fallback. ErrorCode would terminate AgentTool/A2A consumers.
 		ev.CustomMetadata[workflowNodeOutcomeKey] = outcome
 		s.recordTrigger(ev.CustomMetadata, name)
 		recordFailedChildPaths(ev.CustomMetadata, inventory)
-	} else {
+	} else if emitCompletion {
 		ev.CustomMetadata[completedKey] = true
 	}
 	return ev
@@ -965,6 +1073,10 @@ func (s *scheduler) handleEvent(it eventItem) {
 	s.stampEvent(it.ev, nr.branch)
 	// A dynamic child's pause pauses the node too, so it gets the
 	// node's record as well. stampEvent has already cloned the metadata.
+	if !s.graph.isRootWrapper && nr.fromDeferred {
+		it.ev.CustomMetadata[workflowDeferredConsumedPrefix+s.workflowName] = true
+		nr.fromDeferred = false
+	}
 	if !s.graph.isRootWrapper && raisesInterrupt(it.ev) {
 		s.recordTrigger(it.ev.CustomMetadata, it.nodeName)
 	}
@@ -1172,6 +1284,7 @@ func (s *scheduler) handleCompletion(it completionItem, scheduleNewWork bool) er
 
 	ns.Status = NodeCompleted
 	ns.Attempt = 0
+	ns.Interrupts = nil
 	if nr != nil && nr.hasOutput {
 		ns.Output = nr.output
 	}

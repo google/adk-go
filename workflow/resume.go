@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -111,8 +112,10 @@ func (w *Workflow) Resume(
 		// before it is evaluated. Re-entry-mode askers are
 		// unaffected — they re-run rather than complete here.
 		type deferredHandoff struct {
-			node Node
-			resp any
+			node       Node
+			resp       any
+			resolvedAt int
+			fresh      bool
 		}
 		var deferredHandoffs []deferredHandoff
 		scheduled := 0
@@ -203,8 +206,16 @@ func (w *Workflow) Resume(
 				ns.Status = NodeCompleted
 				ns.Output = out
 				ns.Interrupts = nil
+				resolvedAt := ns.resolvedAt
+				if len(freshMatched) > 0 {
+					resolvedAt = state.eventCount
+				}
+				fresh := ns.answeredThisTurn || len(freshMatched) > 0
 				deferredHandoffs = append(deferredHandoffs, deferredHandoff{
-					node: node, resp: out,
+					node:       node,
+					resp:       out,
+					resolvedAt: resolvedAt,
+					fresh:      fresh,
 				})
 				// A matched asker is itself an effective resume even
 				// when terminal (no successors to count in Pass 2):
@@ -214,7 +225,7 @@ func (w *Workflow) Resume(
 				// from resolvedCount), so a duplicate resume stays a
 				// no-op. freshMatched covers the runner-direct path
 				// where the response is not yet in history.
-				if ns.answeredThisTurn || len(freshMatched) > 0 {
+				if fresh {
 					scheduled++
 				}
 			}
@@ -241,11 +252,17 @@ func (w *Workflow) Resume(
 				parentBranch = ns.Branch
 			}
 			for _, succ := range findSuccessors(s.graph, s.state, h.node, h.resp, nil, parentBranch) {
-				// Skip a successor that already produced output on a
-				// prior turn: re-triggering it would re-run completed
-				// work (a duplicate resume). Keeps Resume idempotent.
+				// Skip a successor that already produced output for
+				// this resume answer on a prior turn: re-triggering it
+				// would re-run completed work (a duplicate resume).
+				// When the asker was re-activated by a held trigger and
+				// answered again on a later turn, a prior turn's
+				// successor output precedes h.resolvedAt and must not
+				// suppress the new handoff.
 				if state.completed[succ.node.Name()] {
-					continue
+					if state.completedAt == nil || state.completedAt[succ.node.Name()] > h.resolvedAt {
+						continue
+					}
 				}
 				if join, ok := succ.node.(*JoinNode); ok {
 					if scheduledJoins[join] {
@@ -261,6 +278,39 @@ func (w *Workflow) Resume(
 		if scheduled == 0 {
 			yield(nil, ErrNothingToResume)
 			return
+		}
+		// Restore triggers held for nodes paused on an interrupt in
+		// prior turns, placing them ahead of any triggers newly
+		// deferred in Pass 2 so arrival order is preserved. Re-entry
+		// nodes scheduled above are already busy, so their held
+		// triggers wait until the resumed activation finishes; handoff
+		// nodes that completed above release their oldest held trigger
+		// now.
+		for _, name := range slices.Sorted(maps.Keys(state.Nodes)) {
+			ns := state.Nodes[name]
+			if ns == nil || len(ns.deferredTriggers) == 0 {
+				continue
+			}
+			node := s.nodesByName[name]
+			if node == nil {
+				continue
+			}
+			restored := make([]pendingActivation, 0, len(ns.deferredTriggers))
+			for _, t := range ns.deferredTriggers {
+				restored = append(restored, pendingActivation{
+					node:        node,
+					input:       t.input,
+					triggeredBy: t.triggeredBy,
+					branch:      t.branch,
+					persisted:   true,
+				})
+			}
+			s.deferred[name] = append(restored, s.deferred[name]...)
+		}
+		for _, h := range deferredHandoffs {
+			if h.fresh {
+				s.releaseDeferred(h.node.Name())
+			}
 		}
 		// A valid resume also retries siblings whose latest attempt
 		// failed. They cannot satisfy a join with their discarded partial

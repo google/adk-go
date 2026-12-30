@@ -63,12 +63,31 @@ const workflowFailedChildPathsKey = "adk.workflow.failed_child_paths"
 // resolveTriggerInputs).
 const workflowNodeTriggerPrefix = "adk.workflow.trigger."
 
+// The scheduler of workflow W records a trigger held for a node paused on
+// an interrupt under workflowDeferredTriggerPrefix+W (storing only the
+// triggering node's name, never its input, for the same A2A privacy reason
+// as workflowNodeTriggerPrefix). Once that held activation is released and
+// emits its first event on a resume turn, that event carries
+// workflowDeferredConsumedPrefix+W = true so later resumes pop the consumed
+// entry instead of running it again.
+const (
+	workflowDeferredTriggerPrefix  = "adk.workflow.deferred_trigger."
+	workflowDeferredConsumedPrefix = "adk.workflow.deferred_consumed."
+)
+
+func deferredTriggerFrom(ev *session.Event, workflowName string) (string, bool) {
+	from, ok := ev.CustomMetadata[workflowDeferredTriggerPrefix+workflowName].(string)
+	return from, ok
+}
+
 // nodeTrigger is a trigger record read back from history: the recorded
-// node, the position of the event that carried the record, and the input
-// rebuilt for it.
+// node, the position of the event that carried the record, the branch
+// assigned to the activation (for held triggers), and the input rebuilt
+// for it.
 type nodeTrigger struct {
 	from     string
 	at       int
+	branch   string
 	input    any
 	hasInput bool
 }
@@ -96,13 +115,18 @@ func (e eventsBefore) All() iter.Seq[*session.Event] {
 // output the scheduler passed on. A node triggered over START gets the
 // workflow input later, in predecessorInput.
 func (w *Workflow) resolveTriggerInputs(scans map[string]*nodeScanState, events session.Events, nodesByName map[string]Node, invocationID string) {
-	for _, scan := range scans {
-		t := scan.trigger
+	resolve := func(t *nodeTrigger) {
 		if t == nil || t.hasInput || t.from == Start.Name() {
-			continue
+			return
 		}
 		outputs, _ := collectNodeOutputs(eventsBefore{events, t.at}, nodesByName, invocationID, w.name)
 		t.input, t.hasInput = outputs[t.from]
+	}
+	for _, scan := range scans {
+		resolve(scan.trigger)
+		for _, t := range scan.deferred {
+			resolve(t)
+		}
 	}
 }
 
@@ -197,6 +221,12 @@ type nodeScanState struct {
 	// pause, failure or cancellation, nil if that event has none, as in
 	// history written before the scheduler recorded triggers.
 	trigger *nodeTrigger
+	// deferred is the FIFO queue of triggers held while the node was
+	// paused on an interrupt and not yet consumed by a subsequent resume.
+	deferred []*nodeTrigger
+	// resolvedAt is the index of the latest user FunctionResponse event
+	// that resolved an interrupt belonging to this node.
+	resolvedAt int
 }
 
 // consumeResolved marks every answered interrupt as consumed. Called
@@ -270,7 +300,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 	// Stage 2: gather the inputs inferNodeState needs to rebuild a
 	// re-entry node's input: every node's cached output, the set of
 	// nodes that ran, and the workflow's seed input.
-	nodeOutputs, completed := collectNodeOutputs(events, nodesByName, invocationID, w.name)
+	nodeOutputs, completed, completedAt := collectNodeOutputsWithPositions(events, nodesByName, invocationID, w.name)
 	workflowInput := firstUserInput(events, invocationID)
 
 	// Stage 3: turn each interrupted node's scan into a NodeState.
@@ -300,9 +330,12 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 	for name, ns := range state.Nodes {
 		if ns.Status != NodeCompleted {
 			delete(completed, name)
+			delete(completedAt, name)
 		}
 	}
 	state.completed = completed
+	state.completedAt = completedAt
+	state.eventCount = events.Len()
 	return state, nil
 }
 
@@ -330,12 +363,8 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 
 	// A handoff forwards a reply without emitting an output event. Capture
 	// it before a later visit or another reply changes the predecessor.
-	recordedTrigger := func(ev *session.Event, at int) *nodeTrigger {
-		from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+w.name].(string)
-		if !ok {
-			return nil
-		}
-		t := &nodeTrigger{from: from, at: at}
+	recordedTriggerFrom := func(from string, at int, branch string) *nodeTrigger {
+		t := &nodeTrigger{from: from, at: at, branch: branch}
 		if prior := scans[from]; prior != nil {
 			ns, err := w.inferNodeState(nodesByName[from], prior, nil, nil)
 			if err == nil && ns.Status == NodeCompleted && len(ns.ResumedInputs) > 0 {
@@ -343,6 +372,13 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 			}
 		}
 		return t
+	}
+	recordedTrigger := func(ev *session.Event, at int) *nodeTrigger {
+		from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+w.name].(string)
+		if !ok {
+			return nil
+		}
+		return recordedTriggerFrom(from, at, ev.Branch)
 	}
 
 	for i := range events.Len() {
@@ -378,6 +414,7 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 				// its first answer. A first answer invalidates pre-resume output.
 				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
 					sf.finished = false
+					sf.resolvedAt = i
 				}
 				sf.resolved[fr.ID] = fr.Response
 				sf.resolvedCount[fr.ID]++
@@ -392,8 +429,23 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 		if _, ok := nodesByName[owner]; !ok {
 			continue
 		}
+		// A held-trigger bookkeeping record enqueues onto the node's
+		// deferred trigger FIFO without altering its current status.
+		if from, ok := deferredTriggerFrom(ev, w.name); ok {
+			s := scanFor(owner)
+			s.deferred = append(s.deferred, recordedTriggerFrom(from, i, ev.Branch))
+			continue
+		}
 		trigger := recordedTrigger(ev, i)
 		s := scanFor(owner)
+		if ev.CustomMetadata[workflowDeferredConsumedPrefix+w.name] == true && len(s.deferred) > 0 {
+			s.deferred = s.deferred[1:]
+			// A deferred activation starts only after the previous
+			// activation has completed, so any earlier resolved
+			// interrupts (including handoffs without a completion record)
+			// are consumed and must not bleed into this activation.
+			s.consumeResolved()
+		}
 		for _, name := range eventOutputOwners(ev, nodesByName) {
 			sf := scanFor(name)
 			sf.branch = ev.Branch
@@ -448,8 +500,14 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 // invocationID is non-empty, events from other invocations are skipped
 // so a prior run's completed nodes do not suppress the current run.
 func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invocationID, workflowName string) (outputs map[string]any, completed map[string]bool) {
+	outputs, completed, _ = collectNodeOutputsWithPositions(events, nodesByName, invocationID, workflowName)
+	return outputs, completed
+}
+
+func collectNodeOutputsWithPositions(events session.Events, nodesByName map[string]Node, invocationID, workflowName string) (outputs map[string]any, completed map[string]bool, completedAt map[string]int) {
 	outputs = map[string]any{}
 	completed = map[string]bool{}
+	completedAt = map[string]int{}
 	interruptOwner := map[string]string{}
 	resolved := map[string]bool{}
 	for i := range events.Len() {
@@ -470,10 +528,15 @@ func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invo
 					if owner, ok := interruptOwner[fr.ID]; ok && !resolved[fr.ID] {
 						delete(outputs, owner)
 						delete(completed, owner)
+						delete(completedAt, owner)
 						resolved[fr.ID] = true
 					}
 				}
 			}
+			continue
+		}
+		// Held-trigger records do not indicate that the target node ran or completed.
+		if _, ok := deferredTriggerFrom(ev, workflowName); ok {
 			continue
 		}
 		name := eventNodeName(ev, nodesByName)
@@ -481,6 +544,7 @@ func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invo
 			continue
 		}
 		completed[name] = true
+		completedAt[name] = i
 		for _, id := range ev.LongRunningToolIDs {
 			if id != "" {
 				interruptOwner[id] = name
@@ -501,6 +565,7 @@ func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invo
 			} else if _, hasOutput := childEventOutput(ev); !hasOutput && workflowNodeOutcome(ev) != "" {
 				delete(outputs, own)
 				delete(completed, own)
+				delete(completedAt, own)
 			}
 		}
 		// Prefer an explicit Output; otherwise derive it from the
@@ -516,7 +581,7 @@ func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invo
 			outputs[owner] = out
 		}
 	}
-	return outputs, completed
+	return outputs, completed, completedAt
 }
 
 // Workflows and graph nodes may share a name. Record the actual graph
@@ -550,7 +615,7 @@ func graphHistoryEvent(ev *session.Event, workflowName string) *session.Event {
 func (w *Workflow) buildRunState(scans map[string]*nodeScanState, nodesByName map[string]Node, nodeOutputs map[string]any, workflowInput any) (*RunState, error) {
 	var state *RunState
 	for nodeName, scan := range scans {
-		if len(scan.interrupts) == 0 && !scan.failed {
+		if len(scan.interrupts) == 0 && !scan.failed && len(scan.deferred) == 0 {
 			continue
 		}
 		ns, err := w.inferNodeState(nodesByName[nodeName], scan, nodeOutputs, workflowInput)
@@ -632,7 +697,12 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		return nil, err
 	}
 
-	ns := &NodeState{Branch: scan.branch, interruptSchemas: scan.schemas}
+	ns := &NodeState{
+		Branch:           scan.branch,
+		interruptSchemas: scan.schemas,
+		resolvedAt:       scan.resolvedAt,
+		deferredTriggers: buildDeferredTriggers(scan.deferred, nodeOutputs, workflowInput),
+	}
 
 	switch {
 	case len(unresolved) > 0 && reenter && len(resumed) > 0:
@@ -687,6 +757,33 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		}
 	}
 	return ns, nil
+}
+
+func buildDeferredTriggers(triggers []*nodeTrigger, nodeOutputs map[string]any, workflowInput any) []deferredTrigger {
+	if len(triggers) == 0 {
+		return nil
+	}
+	out := make([]deferredTrigger, 0, len(triggers))
+	for _, t := range triggers {
+		if t == nil {
+			continue
+		}
+		var input any
+		switch {
+		case t.from == Start.Name():
+			input = workflowInput
+		case t.hasInput:
+			input = t.input
+		default:
+			input = nodeOutputs[t.from]
+		}
+		out = append(out, deferredTrigger{
+			input:       input,
+			triggeredBy: t.from,
+			branch:      t.branch,
+		})
+	}
+	return out
 }
 
 // predecessorInput returns the input and TriggeredBy for a node that
