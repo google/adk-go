@@ -788,9 +788,6 @@ func jsonObjectKeysSettled(v any, depth int) bool {
 }
 
 func jsonKeySettled(key string) bool {
-	if key == redactedSensitiveTextPlaceholder {
-		return false
-	}
 	canonical := canonicalizeCredentialMarker(key)
 	return canonical == key || !isSensitiveKey(canonical)
 }
@@ -1222,6 +1219,7 @@ func prevKeyRuneSize(s string, pos, floor int) int {
 // returned spans with sensitiveKeyStart.
 func textKeyPrefixSpans(s string) []textKeyMatch {
 	var out []textKeyMatch
+	keepUntil := 0
 	for from, floor := 0, 0; from < len(s); {
 		rel := strings.IndexAny(s[from:], "=:")
 		if rel < 0 {
@@ -1253,8 +1251,9 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 			continue
 		}
 		if s[delim] == ':' && quoteEnd == delim && keyEnd == delim && keyEnd-start >= 4 &&
-			hasFoldPrefix(s[keyEnd-4:keyEnd], "temp") && (keyEnd-start == 4 || s[keyEnd-5] == '.' || s[keyEnd-5] == '-') {
+			hasFoldPrefix(s[keyEnd-4:keyEnd], "temp") && (keyEnd-start == 4 || !isWordByte(s[keyEnd-5])) {
 			tempStart := keyEnd - 4
+			keepUntil = max(keepUntil, delim+maxNestedKeyLen)
 			kEnd := delim + 1
 			for kEnd < len(s) && strings.IndexByte("=:\"' \t\r\n\f,}", s[kEnd]) < 0 {
 				kEnd++
@@ -1268,18 +1267,17 @@ func textKeyPrefixSpans(s string) []textKeyMatch {
 				}
 				d := skipSpace(s, qEnd, delimSpace)
 				if d < len(s) && (s[d] == '=' || s[d] == ':') {
-					if sensitiveKeyStart(s, tempStart, kEnd) >= 0 {
-						out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
-					}
+					out = append(out, textKeyMatch{tempStart, kEnd, qEnd, d + 1})
 					from = d + 1
 					floor = d + 1
 					continue
 				}
 			}
 		}
-		// Keep a colon-preceded continuation span (temp:a:b): nested-key
-		// classification still needs it to extend an earlier temp: segment.
-		if sensitiveKeyStart(s, start, keyEnd) >= 0 || (start > 0 && s[start-1] == ':') {
+		// Inside the bounded window after a temp: prefix, retain non-sensitive
+		// continuation spans (for example after '/', '@', '+', or a space):
+		// nested-key classification needs them to extend the earlier temp key.
+		if sensitiveKeyStart(s, start, keyEnd) >= 0 || start < keepUntil {
 			out = append(out, textKeyMatch{start, keyEnd, quoteEnd, delim + 1})
 		}
 		from = delim + 1
@@ -1414,7 +1412,8 @@ func redactTextPatternPairs(s string) string {
 			continue
 		}
 		outQuote := quote
-		if quote == "'" && strings.Contains(inner, `\'`) && strings.ContainsAny(inner, delimSpace+",;") {
+		if quote == "'" && strings.Contains(inner, `\'`) && strings.ContainsAny(inner, regexpSpace+",;&") &&
+			(end == len(s) || strings.IndexByte(regexpSpace+",;&:)", s[end]) >= 0) {
 			// A libpq single-quoted value with an escaped apostrophe reads as
 			// punctuation after the order check unescapes it. Drop the quotes
 			// on the rewritten value so that check keeps the surrounding DSN

@@ -419,8 +419,7 @@ func isBareSensitiveKeyName(name string) bool {
 	if prevSep {
 		return false
 	}
-	ok := isSensitiveKeyName(name)
-	return ok
+	return isSensitiveKeyName(name)
 }
 
 // sensitiveKeyStart returns the starting offset of the sensitive key within
