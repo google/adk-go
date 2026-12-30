@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
@@ -192,6 +194,99 @@ func TestWorkflowAgent_ReEntry_AccumulatesResumeInputs(t *testing.T) {
 		if !reflect.DeepEqual(act.resumed, want) {
 			t.Errorf("activation %d resumed = %v, want %v", i, act.resumed, want)
 		}
+	}
+}
+
+func TestWorkflowAgent_ResumeLongRunningTool(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool string
+		approved   bool
+	}{
+		{"approve", "adk_request_confirmation", true},
+		{"deny", "adk_request_confirmation", false},
+		{"custom", "ask_editor", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstream, executions, decisions atomic.Int32
+			first := newCountingHandlerNode("prepare", &upstream)
+			gate := newReentryNode("gate", func(ctx agent.Context, _ any) iter.Seq2[*session.Event, error] {
+				return func(yield func(*session.Event, error) bool) {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					if v, ok := ctx.ResumedInput("decision"); ok {
+						decisions.Add(1)
+						response, _ := v.(map[string]any)
+						if response["confirmed"] == true {
+							executions.Add(1)
+						}
+						ev.Output = "done"
+					} else {
+						ev.LongRunningToolIDs = []string{"decision"}
+						ev.Content = &genai.Content{Role: "model", Parts: []*genai.Part{
+							{FunctionCall: &genai.FunctionCall{ID: "decision", Name: tc.tool}},
+						}}
+					}
+					yield(ev, nil)
+				}
+			})
+			a := makeAgent(t, workflow.Chain(workflow.Start, first, gate))
+			sess := newFakeSession()
+			runFreshTurn(t, sess, a, "draft")
+			reply := resumeMessage("decision", nil)
+			fr := reply.Parts[0].FunctionResponse
+			fr.Name = tc.tool
+			fr.Response = map[string]any{"confirmed": tc.approved, "payload": "draft"}
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+			drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), workflow.ErrNothingToResume)
+			if got := upstream.Load(); got != 1 {
+				t.Errorf("upstream ran %d times, want 1", got)
+			}
+			if got := decisions.Load(); got != 1 {
+				t.Errorf("processed %d decisions, want 1", got)
+			}
+			var want int32
+			if tc.approved {
+				want = 1
+			}
+			if got := executions.Load(); got != want {
+				t.Errorf("approval branch ran %d times, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestWorkflowAgent_UnrelatedToolResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		id                string
+		invocation, graph string
+		partial           bool
+	}{
+		{"different call", "elsewhere", "test-invocation-id", "test_workflow", false},
+		{"different invocation", "decision", "another-invocation", "test_workflow", false},
+		{"partial event", "decision", "test-invocation-id", "test_workflow", true},
+		{"sibling workflow", "decision", "test-invocation-id", "other", false},
+		{"empty ID", "", "test-invocation-id", "test_workflow", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newFakeSession()
+			a := makeAgent(t, workflow.Chain(workflow.Start, newAskerNode("pending", "?", nil)))
+			runFreshTurn(t, sess, a, "draft")
+			ev := session.NewEvent(t.Context(), tc.invocation)
+			ev.Partial = tc.partial
+			ev.CustomMetadata = map[string]any{"adk.workflow.base_path." + tc.graph: ""}
+			ev.LongRunningToolIDs = []string{tc.id}
+			sess.appendEvent(ev)
+			reply := resumeMessage("decision", "result")
+			fr := reply.Parts[0].FunctionResponse
+			fr.Name = "regular_tool"
+			if tc.id == "" {
+				fr.ID = ""
+			}
+			turn := drainAgent(t, sess, a.Run(newMockCtx(sess, a, reply)), nil)
+			if findRequest(turn) != "pending" {
+				t.Error("unrelated response did not start a fresh turn")
+			}
+		})
 	}
 }
 
