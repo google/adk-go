@@ -200,8 +200,8 @@ func replaceMatch(ctx context.Context, src templateSource, match string) (string
 }
 
 // artifactText renders a loaded artifact for an instruction. A text artifact
-// can come back as inline data rather than as Text: gcsartifact stores a text
-// Part as a text/plain object and loads it back as bytes. Inline data goes
+// can come back as inline data rather than as Text: gcsartifact loads one as
+// text/plain bytes if a version without its text mark saved it. Inline data goes
 // through the checks of adk-python's as_safe_part_for_llm
 // (load_artifacts_tool.py), which its _artifact_to_text calls, in the same
 // order:

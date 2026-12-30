@@ -663,6 +663,17 @@ const (
 // name. adk-python uses the same key and also keeps it out of custom metadata.
 const displayNameKey = "adkDisplayName"
 
+// isTextKey is the object metadata key that marks an artifact saved as text,
+// so that Load returns it as text rather than as inline data. adk-python uses
+// the same key and also keeps it out of custom metadata.
+const isTextKey = "adkIsText"
+
+// isInternalKey reports whether the object metadata key is one this package
+// sets itself, so callers can neither set nor see it as custom metadata.
+func isInternalKey(key string) bool {
+	return key == displayNameKey || key == isTextKey
+}
+
 // ErrVersionConflict is returned by Save when it cannot claim a new version
 // within its retry budget because concurrent writers keep taking the version it
 // picks. It is always wrapped, so test for it with [errors.Is]; a caller seeing
@@ -693,20 +704,16 @@ func (s *gcsService) Save(ctx context.Context, req *artifact.SaveRequest) (*arti
 			return nil, fmt.Errorf("request validation failed: %w", err)
 		}
 	}
-	var metadata map[string]string
-	if req.CustomMetadata != nil {
-		metadata = make(map[string]string, len(req.CustomMetadata))
-		for key, value := range req.CustomMetadata {
-			if key != displayNameKey {
-				metadata[key] = fmt.Sprint(value)
-			}
+	metadata := make(map[string]string, len(req.CustomMetadata)+1)
+	for key, value := range req.CustomMetadata {
+		if !isInternalKey(key) {
+			metadata[key] = fmt.Sprint(value)
 		}
 	}
-	if req.Part.InlineData != nil && req.Part.InlineData.DisplayName != "" {
-		if metadata == nil {
-			metadata = make(map[string]string, 1)
-		}
-		metadata[displayNameKey] = req.Part.InlineData.DisplayName
+	if blob := req.Part.InlineData; blob == nil {
+		metadata[isTextKey] = "true"
+	} else if blob.DisplayName != "" {
+		metadata[displayNameKey] = blob.DisplayName
 	}
 
 	var lastErr error
@@ -936,6 +943,9 @@ func (s *gcsService) Load(ctx context.Context, req *artifact.LoadRequest) (_ *ar
 	}
 
 	// Create the genai.Part and return the response.
+	if attrs.Metadata[isTextKey] == "true" {
+		return &artifact.LoadResponse{Part: genai.NewPartFromText(string(data))}, nil
+	}
 	part := genai.NewPartFromBytes(data, attrs.ContentType)
 	part.InlineData.DisplayName = attrs.Metadata[displayNameKey]
 
@@ -1216,7 +1226,7 @@ func (s *gcsService) GetArtifactVersion(ctx context.Context, req *artifact.GetAr
 	customMeta := make(map[string]any)
 	if attrs.Metadata != nil {
 		for k, v := range attrs.Metadata {
-			if k != displayNameKey {
+			if !isInternalKey(k) {
 				customMeta[k] = v
 			}
 		}

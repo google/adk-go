@@ -184,6 +184,15 @@ func testArtifactService(ctx context.Context, t *testing.T, srv artifact.Service
 		}
 	})
 
+	t.Run(fmt.Sprintf("LoadText_%s", testSuffix), func(t *testing.T) {
+		got, err := srv.Load(ctx, &artifact.LoadRequest{
+			AppName: appName, UserID: userID, SessionID: sessionID, FileName: "file3",
+		})
+		if want := genai.NewPartFromText("file v1"); err != nil || !cmp.Equal(got.Part, want) {
+			t.Errorf("Load('file3') = (%v, %v), want (%v, nil)", got, err, want)
+		}
+	})
+
 	t.Run(fmt.Sprintf("LoadNonexistentVersion_%s", testSuffix), func(t *testing.T) {
 		for _, ver := range []int64{-1, 3, 99} {
 			got, err := srv.Load(ctx, &artifact.LoadRequest{

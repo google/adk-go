@@ -130,8 +130,8 @@ func TestInjectSessionState(t *testing.T) {
 			want:     "Say Foo",
 		},
 		// A text artifact can come back as inline data rather than Text:
-		// gcsartifact stores a text Part as a text/plain object and loads it
-		// back as bytes. adk-python injects the decoded text
+		// gcsartifact loads one as text/plain bytes if a version without its
+		// text mark saved it. adk-python injects the decoded text
 		// (_instructions_utils.py, _artifact_to_text).
 		{
 			name:     "text artifact loaded as inline data",
