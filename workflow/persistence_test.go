@@ -1471,3 +1471,56 @@ func TestReconstructRunState_CompletedJoinPredecessors(t *testing.T) {
 		})
 	}
 }
+
+func TestReconstructRunState_ReopenClearsSchema(t *testing.T) {
+	ask := newDummyNode("ask")
+	wf, err := New("root", []Edge{{From: Start, To: ask}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstAsk := &session.Event{
+		Author:             "ask",
+		InvocationID:       "inv-1",
+		LongRunningToolIDs: []string{"q"},
+		RequestedInput: &session.RequestInput{
+			InterruptID:    "q",
+			ResponseSchema: &jsonschema.Schema{Type: "integer"},
+		},
+	}
+	firstReply := &session.Event{
+		Author:       "user",
+		InvocationID: "inv-1",
+	}
+	firstReply.Content = genai.NewContentFromParts([]*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "q", Name: WorkflowInputFunctionCallName, Response: map[string]any{"value": 2}}},
+	}, genai.RoleUser)
+	reopenAsk := &session.Event{
+		Author:             "ask",
+		InvocationID:       "inv-1",
+		LongRunningToolIDs: []string{"q"},
+		RequestedInput: &session.RequestInput{
+			InterruptID: "q",
+		},
+	}
+	secondReply := &session.Event{
+		Author:       "user",
+		InvocationID: "inv-1",
+	}
+	secondReply.Content = genai.NewContentFromParts([]*genai.Part{
+		{FunctionResponse: &genai.FunctionResponse{ID: "q", Name: WorkflowInputFunctionCallName, Response: map[string]any{"value": "done"}}},
+	}, genai.RoleUser)
+
+	state, err := wf.ReconstructRunState(fakeSession{events: sliceEvents{firstAsk, firstReply, reopenAsk, secondReply}}, "inv-1")
+	if err != nil {
+		t.Fatalf("ReconstructRunState() error = %v", err)
+	}
+	ns := nodeState(t, state, "ask")
+	if got := ns.ResumedInputs["q"]; !reflect.DeepEqual(got, map[string]any{"value": "done"}) {
+		t.Fatalf("ResumedInputs[q] = %#v, want map[string]any{\"value\": \"done\"}", got)
+	}
+	if ns.interruptSchemas["q"] != nil {
+		t.Fatalf("interruptSchemas[q] = %v, want nil", ns.interruptSchemas["q"])
+	}
+}
+
