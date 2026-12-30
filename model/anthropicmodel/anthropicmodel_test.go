@@ -5548,3 +5548,198 @@ func TestLoopAgent_SecondIterationEndsOnUserTurn(t *testing.T) {
 		t.Errorf("message roles per request (-want +got):\n%s", diff)
 	}
 }
+
+func TestModelCapabilitiesSamplingAndToolChoiceAny(t *testing.T) {
+	var lastBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := io.ReadAll(r.Body)
+		lastBody = nil
+		_ = json.Unmarshal(data, &lastBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_cap","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":1}}`)
+	}))
+	defer srv.Close()
+
+	t.Run("sampling_params", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			model        string
+			requestModel string
+			temp         *float32
+			topP         *float32
+			topK         *float32
+			wantOmitted  bool
+		}{
+			{
+				name:        "claude_4_6_sends_temperature",
+				model:       "claude-sonnet-4-6",
+				temp:        genai.Ptr[float32](0.2),
+				topK:        genai.Ptr[float32](10),
+				wantOmitted: false,
+			},
+			{
+				name:        "claude_4_0_dated_sends_temperature",
+				model:       "claude-opus-4-20250514",
+				temp:        genai.Ptr[float32](0.2),
+				wantOmitted: false,
+			},
+			{
+				name:        "claude_3_7_sends_temperature",
+				model:       "claude-3-7-sonnet-20250219",
+				temp:        genai.Ptr[float32](0.2),
+				wantOmitted: false,
+			},
+			{
+				name:        "claude_4_7_omits_sampling",
+				model:       "claude-opus-4-7",
+				temp:        genai.Ptr[float32](0.2),
+				topK:        genai.Ptr[float32](10),
+				wantOmitted: true,
+			},
+			{
+				name:        "claude_opus_5_5_dated_omits_sampling",
+				model:       "claude-opus-5-5-20261001",
+				temp:        genai.Ptr[float32](0.2),
+				wantOmitted: true,
+			},
+			{
+				name:        "claude_sonnet_5_5_omits_sampling",
+				model:       "claude-sonnet-5-5",
+				temp:        genai.Ptr[float32](0.2),
+				topP:        genai.Ptr[float32](0.9),
+				topK:        genai.Ptr[float32](10),
+				wantOmitted: true,
+			},
+			{
+				name:        "claude_sonnet_5_5_versioned_omits_sampling",
+				model:       "claude-sonnet-5-5@20260928",
+				topP:        genai.Ptr[float32](0.9),
+				wantOmitted: true,
+			},
+			{
+				name:         "request_model_overrides_to_5_5",
+				model:        "claude-sonnet-4-6",
+				requestModel: "claude-sonnet-5-5",
+				temp:         genai.Ptr[float32](0.2),
+				wantOmitted:  true,
+			},
+			{
+				name:         "request_model_overrides_from_5_5",
+				model:        "claude-sonnet-5-5",
+				requestModel: "claude-sonnet-4-6",
+				temp:         genai.Ptr[float32](0.2),
+				wantOmitted:  false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				logHandler := &slogCaptureHandler{}
+				m, err := anthropicmodel.NewModel(t.Context(), tc.model, anthropicmodel.ClientConfig{
+					APIKey:  "test-key",
+					BaseURL: srv.URL,
+					Logger:  slog.New(logHandler),
+				})
+				if err != nil {
+					t.Fatalf("NewModel() error = %v", err)
+				}
+				req := &model.LLMRequest{
+					Model:    tc.requestModel,
+					Contents: genai.Text("hi"),
+					Config: &genai.GenerateContentConfig{
+						Temperature: tc.temp,
+						TopP:        tc.topP,
+						TopK:        tc.topK,
+					},
+				}
+				for _, err := range m.GenerateContent(t.Context(), req, false) {
+					if err != nil {
+						t.Fatalf("GenerateContent() error = %v", err)
+					}
+				}
+				for _, field := range []string{"temperature", "top_p", "top_k"} {
+					_, present := lastBody[field]
+					if tc.wantOmitted && present {
+						t.Errorf("%s was sent in body (%v), want omitted", field, lastBody[field])
+					}
+				}
+				if !tc.wantOmitted && tc.temp != nil && lastBody["temperature"] == nil {
+					t.Errorf("temperature was omitted, want sent")
+				}
+				hasWarn := false
+				for _, rec := range logHandler.records {
+					if rec.Level == slog.LevelWarn {
+						hasWarn = true
+						break
+					}
+				}
+				if tc.wantOmitted && !hasWarn {
+					t.Errorf("expected warning log when omitting sampling parameters")
+				}
+				if !tc.wantOmitted && hasWarn {
+					t.Errorf("unexpected warning log for model %s", tc.model)
+				}
+			})
+		}
+	})
+
+	t.Run("tool_mode_any", func(t *testing.T) {
+		tools := []*genai.Tool{{
+			FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "get_weather"}},
+		}}
+		cases := []struct {
+			name         string
+			model        string
+			requestModel string
+			allowed      []string
+			wantErr      bool
+		}{
+			{name: "claude_sonnet_4_6_allows_any", model: "claude-sonnet-4-6", wantErr: false},
+			{name: "claude_opus_4_7_allows_any", model: "claude-opus-4-7", wantErr: false},
+			{name: "claude_haiku_5_5_allows_any", model: "claude-haiku-5-5", wantErr: false},
+			{name: "claude_sonnet_5_5_rejects_any", model: "claude-sonnet-5-5", wantErr: true},
+			{name: "claude_sonnet_5_5_versioned_rejects_any", model: "claude-sonnet-5-5@20260928", wantErr: true},
+			{name: "claude_opus_5_5_rejects_any", model: "claude-opus-5-5", wantErr: true},
+			{name: "claude_sonnet_5_6_rejects_any", model: "claude-sonnet-5-6", wantErr: true},
+			{name: "claude_opus_5_6_rejects_any", model: "claude-opus-5-6", wantErr: true},
+			{name: "claude_sonnet_5_5_rejects_forced_tool", model: "claude-sonnet-5-5", allowed: []string{"get_weather"}, wantErr: true},
+			{name: "request_model_overrides_to_5_5", model: "claude-sonnet-4-6", requestModel: "claude-sonnet-5-5", wantErr: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m, err := anthropicmodel.NewModel(t.Context(), tc.model, anthropicmodel.ClientConfig{
+					APIKey:  "test-key",
+					BaseURL: srv.URL,
+				})
+				if err != nil {
+					t.Fatalf("NewModel() error = %v", err)
+				}
+				req := &model.LLMRequest{
+					Model:    tc.requestModel,
+					Contents: genai.Text("hi"),
+					Config: &genai.GenerateContentConfig{
+						Tools: tools,
+						ToolConfig: &genai.ToolConfig{
+							FunctionCallingConfig: &genai.FunctionCallingConfig{
+								Mode:                 genai.FunctionCallingConfigModeAny,
+								AllowedFunctionNames: tc.allowed,
+							},
+						},
+					},
+				}
+				var gotErr error
+				for _, err := range m.GenerateContent(t.Context(), req, false) {
+					gotErr = err
+				}
+				if tc.wantErr {
+					if !errors.Is(gotErr, anthropicmodel.ErrInvalidConfig) {
+						t.Errorf("error = %v, want ErrInvalidConfig", gotErr)
+					}
+				} else if gotErr != nil {
+					t.Errorf("unexpected error: %v", gotErr)
+				}
+			})
+		}
+	})
+}

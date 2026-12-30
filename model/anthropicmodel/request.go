@@ -42,7 +42,7 @@ func (m *anthropicModel) buildMessageParams(
 		return anthropic.MessageNewParams{}, nil, false, err
 	}
 
-	if err := validateGenerateContentConfig(req.Config, req.Tools, m.effort); err != nil {
+	if err := validateGenerateContentConfig(modelID, req.Config, req.Tools, m.effort); err != nil {
 		return anthropic.MessageNewParams{}, nil, false, err
 	}
 
@@ -86,9 +86,14 @@ func (m *anthropicModel) buildMessageParams(
 	}
 
 	if req.Config != nil {
-		if isThinkingEnabled(req.Config.ThinkingConfig) || m.effort != "" {
+		thinkingOrEffort := isThinkingEnabled(req.Config.ThinkingConfig) || m.effort != ""
+		if thinkingOrEffort || rejectsSamplingParams(modelID) {
 			if req.Config.Temperature != nil || req.Config.TopP != nil || req.Config.TopK != nil {
-				m.logger().WarnContext(ctx, "omitting sampling parameters when thinking or effort is active",
+				reason := "when thinking or effort is active"
+				if !thinkingOrEffort {
+					reason = "for model that does not support sampling parameters"
+				}
+				m.logger().WarnContext(ctx, "omitting sampling parameters "+reason,
 					"backend", string(m.backend),
 					"model", modelID,
 				)
