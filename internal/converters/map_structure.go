@@ -66,16 +66,16 @@ func decodeKeepingLargeIntegers(raw []byte) (any, error) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
-	return narrowNumbers(v)
+	return NarrowNumbers(v)
 }
 
-// narrowNumbers replaces each [json.Number] in v, in place, with what
-// narrowNumber gives for it.
-func narrowNumbers(v any) (any, error) {
+// NarrowNumbers converts [json.Number] values in JSON maps and slices in place
+// to float64, except for integers that would not round-trip digit for digit.
+func NarrowNumbers(v any) (any, error) {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, member := range t {
-			narrowed, err := narrowNumbers(member)
+			narrowed, err := NarrowNumbers(member)
 			if err != nil {
 				return nil, err
 			}
@@ -84,7 +84,7 @@ func narrowNumbers(v any) (any, error) {
 		return t, nil
 	case []any:
 		for i, member := range t {
-			narrowed, err := narrowNumbers(member)
+			narrowed, err := NarrowNumbers(member)
 			if err != nil {
 				return nil, err
 			}
