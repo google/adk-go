@@ -125,6 +125,11 @@ var casesWithoutReplay = map[string]string{
 	// ListEvents RPC is sent, by TestGet_excludeEvents_skipsListEvents in
 	// notfound_test.go.
 	"Test_vertexaiService_Get_exclude_events": "notfound_test.go",
+	// UsageMetadata and CitationMetadata now travel in raw_event, so the
+	// request no longer matches the recording. Pinned offline by
+	// TestModelResponseMetadataRoundTrip until a maintainer re-records with
+	// UPDATE_REPLAYS=true.
+	"Test_vertexaiService_AppendEvent_with_all_fields": "vertexai_test.go",
 }
 
 func Test_vertexaiService_AppendEvent_StructuralValidation(t *testing.T) {

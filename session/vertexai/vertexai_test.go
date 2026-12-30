@@ -1669,3 +1669,77 @@ func TestEventActionsRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+// What a model reports about its reply has no SessionEvent column that ADK
+// writes, so it must survive the round trip through raw_event.
+func TestModelResponseMetadataRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		resp model.LLMResponse
+	}{
+		{
+			name: "usage metadata",
+			resp: model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: 100, CandidatesTokenCount: 5, TotalTokenCount: 105,
+			}},
+		},
+		{
+			name: "citation metadata",
+			resp: model.LLMResponse{CitationMetadata: &genai.CitationMetadata{
+				Citations: []*genai.Citation{{Title: "test", URI: "https://example.com"}},
+			}},
+		},
+		{
+			name: "logprobs result",
+			resp: model.LLMResponse{LogprobsResult: &genai.LogprobsResult{
+				ChosenCandidates: []*genai.LogprobsResultCandidate{{Token: "hi", LogProbability: -0.5}},
+			}},
+		},
+		{name: "average logprobs", resp: model.LLMResponse{AvgLogprobs: -0.5}},
+		{name: "finish reason", resp: model.LLMResponse{FinishReason: genai.FinishReasonMaxTokens}},
+		{name: "model version", resp: model.LLMResponse{ModelVersion: "gemini-2.5-flash-001"}},
+		{name: "session resumption handle", resp: model.LLMResponse{SessionResumptionHandle: "handle-1"}},
+		{
+			// The response of the shared suite's with_all_fields case, which
+			// has no matching replay.
+			name: "with column-backed fields",
+			resp: model.LLMResponse{
+				TurnComplete:      true,
+				Interrupted:       true,
+				ErrorCode:         "error_code",
+				ErrorMessage:      "error_message",
+				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"query1"}},
+				UsageMetadata:     &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 1, CandidatesTokenCount: 1, TotalTokenCount: 2},
+				CitationMetadata:  &genai.CitationMetadata{Citations: []*genai.Citation{{Title: "test", URI: "google.com"}}},
+				CustomMetadata:    map[string]any{"custom_key": "custom_value"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := &vertexAiService{client: newFakeVertexAiClient(t, &fakeVertexAiSessionService{})}
+			sess := &localSession{appName: "123", userID: "user1", sessionID: "s1", state: map[string]any{}}
+			want := tc.resp
+			want.Content = genai.NewContentFromText("hi", genai.RoleModel)
+			ev := &session.Event{ID: "evt-1", Author: "agent", InvocationID: "inv-1", LLMResponse: want}
+			if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
+				t.Fatalf("AppendEvent() error = %v", err)
+			}
+
+			got, err := svc.Get(t.Context(), &session.GetRequest{AppName: "123", UserID: "user1", SessionID: "s1"})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if n := got.Session.Events().Len(); n != 1 {
+				t.Fatalf("Events().Len() = %d, want 1", n)
+			}
+			if diff := cmp.Diff(want, got.Session.Events().At(0).LLMResponse); diff != "" {
+				t.Errorf("LLMResponse mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
