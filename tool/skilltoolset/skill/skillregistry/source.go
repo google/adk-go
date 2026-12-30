@@ -216,7 +216,14 @@ func (s *SkillRegistrySource) LoadInstructions(ctx context.Context, name string)
 	}
 	// find SKILL.md
 	for _, f := range r.File {
-		if f.Name == "SKILL.md" {
+		if strings.HasSuffix(f.Name, "/") {
+			continue // directory entry
+		}
+		clean, err := safeResourcePath(f.Name)
+		if err != nil {
+			continue
+		}
+		if clean == "SKILL.md" {
 			b, err := f.Open()
 			if err != nil {
 				return "", fmt.Errorf("cannot open SKILL.md: %w", err)

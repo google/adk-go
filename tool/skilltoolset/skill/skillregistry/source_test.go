@@ -247,6 +247,25 @@ func TestSkillRegistrySource_LoadInstructions(t *testing.T) {
 		}
 	})
 
+	t.Run("./SKILL.md is found after path normalization", func(t *testing.T) {
+		c := newCymbalClient(t)
+		c.zips[revCymbal] = []zipEntry{
+			{name: "SKILL.md/", content: nil},
+			{
+				name:    "./SKILL.md",
+				content: []byte("---\nname: cymbal\ndescription: Cymbal.\n---\n# Cymbal\n\nNormalized.\n"),
+			},
+		}
+		src := newSource(t, c)
+		got, err := src.LoadInstructions(t.Context(), nameCymbal)
+		if err != nil {
+			t.Fatalf("LoadInstructions() error = %v", err)
+		}
+		if want := "# Cymbal\n\nNormalized.\n"; got != want {
+			t.Errorf("LoadInstructions() = %q, want %q", got, want)
+		}
+	})
+
 	t.Run("no SKILL.md returns ErrResourceNotFound", func(t *testing.T) {
 		c := newCymbalClient(t)
 		c.zips[revCymbal] = []zipEntry{{name: "assets/logo.svg", content: []byte("<svg/>")}}
