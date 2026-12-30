@@ -304,6 +304,9 @@ func TestDotsAndSpacesWindowsRule(t *testing.T) {
 		{"trailing space user ID", "alice ", "notes"},
 		{"invalid char filename", "alice", "a?b.txt"},
 		{"control char filename", "alice", "a\x1fb.txt"},
+		{"invalid char user ID", "a?b", "note.txt"},
+		{"star char user ID", "a*b", "note.txt"},
+		{"control char user ID", "a\x1fb", "note.txt"},
 	}
 
 	isWindows = false

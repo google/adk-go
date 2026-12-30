@@ -46,7 +46,8 @@
 // reserved layout segments ("apps", "users", "sessions", "artifacts",
 // "versions") in multi-segment IDs, bare "user:", backslashes or outer
 // whitespace in filenames, reserved "versions" or leaf "metadata.json" in
-// filenames, or (on Windows) segments made only of ASCII spaces and dots. On
+// filenames, or (on Windows) segments ending in a space or dot or
+// containing characters that are invalid in Windows filenames. On
 // case-insensitive filesystems, names that fold to the same path share storage;
 // on Windows, "\" and "/" in IDs also map to the same directory.
 //
