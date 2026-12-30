@@ -28,6 +28,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 )
 
 // A goroutine an earlier test left running can start spans, emit logs, record
@@ -60,6 +61,20 @@ func TestOverrideConcurrentWithUse(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func TestTracerProviderDisabledByEnvironment(t *testing.T) {
+	t.Setenv(telemetryenv.TracingDisabled, "true")
+	provider := sdktrace.NewTracerProvider()
+	OverrideTracerForTesting(t, provider)
+	if got := tracerProvider(); got == provider {
+		t.Fatal("tracerProvider() returned the configured provider while tracing was disabled")
+	}
+	_, span := tracer().Start(context.Background(), "disabled")
+	if span.IsRecording() {
+		t.Fatal("disabled tracer created a recording span")
+	}
+	span.End()
 }
 
 // Each override is undone when its test ends, restoring the provider before

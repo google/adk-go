@@ -22,6 +22,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -32,12 +33,14 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"go.opentelemetry.io/otel/trace"
+	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/modelmetadata"
 	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
 	"google.golang.org/adk/v2/internal/telemetry/skilltelemetry"
+	"google.golang.org/adk/v2/internal/telemetry/telemetryenv"
 	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/internal/telemetry/tooltype"
 	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
@@ -80,6 +83,9 @@ var defaultTracerProvider = otel.GetTracerProvider()
 var tracerOverride atomic.Pointer[trace.TracerProvider]
 
 func tracerProvider() trace.TracerProvider {
+	if evalsToTrue(os.Getenv(telemetryenv.TracingDisabled)) {
+		return tracenoop.NewTracerProvider()
+	}
 	if tp := tracerOverride.Load(); tp != nil {
 		return *tp
 	}
