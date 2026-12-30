@@ -110,6 +110,9 @@ func (p *legacyArtifactMaker) makeFinalUpdate() *a2a.TaskArtifactUpdateEvent {
 		return nil
 	}
 	ev := newLegacyPartialArtifactUpdate(p.reqCtx, p.partialResponseID, []*a2a.Part{a2a.NewDataPart(map[string]any{})})
+	// An agent can publish the same empty data part as a draft, so a reader of the
+	// stored task needs more than the content to recognize the reset.
+	ev.Artifact.Metadata[metadataPartialResetKey] = true
 	ev.LastChunk = true
 	return ev
 }

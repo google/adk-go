@@ -59,6 +59,7 @@ var (
 	metadataUsageKey           = ToA2AMetaKey("usage_metadata")
 	metadataCustomMetaKey      = ToA2AMetaKey("custom_metadata")
 	metadataPartialKey         = ToA2AMetaKey("partial")
+	metadataPartialResetKey    = ToA2AMetaKey("partial_reset")
 	metadataIsErrMessageKey    = ToA2AMetaKey("is_error_message")
 )
 

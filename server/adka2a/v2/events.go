@@ -252,6 +252,11 @@ func taskToEvent(ctx agent.InvocationContext, task *a2a.Task, partConverter A2AP
 		if artifact == nil {
 			continue
 		}
+		if reset, _ := artifact.Metadata[metadataPartialResetKey].(bool); reset {
+			// A2A cannot delete an artifact, so an ADK executor leaves this one in
+			// place of its drafts when a run ends.
+			continue
+		}
 		allParts, err := convertParts(ctx, task, artifact.Parts, partConverter)
 		if err != nil {
 			return nil, fmt.Errorf("failed to convert artifact parts: %w", err)

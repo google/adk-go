@@ -30,6 +30,7 @@ import (
 	v2a2a "github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2acompat/a2av0"
 	v2asrv "github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
@@ -899,5 +900,42 @@ func TestCompat_DisallowEscalate(t *testing.T) {
 				t.Errorf("Actions.Escalate = %v, want %v", gotEscalate, tc.wantEscalate)
 			}
 		})
+	}
+}
+
+func TestCompat_NonStreamingCallerOfStreamingAgent(t *testing.T) {
+	streaming := utils.Must(agent.New(agent.Config{
+		Name: "streaming",
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, resp := range []model.LLMResponse{
+					{Content: genai.NewContentFromText("Hel", genai.RoleModel), Partial: true},
+					{Content: genai.NewContentFromText("Hello", genai.RoleModel)},
+				} {
+					event := session.NewEvent(ic, ic.InvocationID())
+					event.LLMResponse = resp
+					if !yield(event, nil) {
+						return
+					}
+				}
+			}
+		},
+	}))
+	server := startLegacyA2AServer(t, adka2a.NewExecutor(adka2a.ExecutorConfig{
+		RunnerConfig: runner.Config{AppName: "streaming", SessionService: session.InMemoryService(), Agent: streaming},
+	}))
+	defer server.Close()
+
+	ictx := newInvocationContext(t, []*session.Event{newUserHello()})
+	ictx.RunConfig().StreamingMode = agent.StreamingModeNone
+	events, err := runAndCollect(ictx, newA2ARemoteAgent(t, "remote", server))
+	if err != nil {
+		t.Fatalf("agent.Run() error = %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("agent.Run() returned %d events, want 1", len(events))
+	}
+	if diff := cmp.Diff(genai.NewContentFromText("Hello", genai.RoleModel), events[0].Content); diff != "" {
+		t.Errorf("agent.Run() wrong content (+got,-want):\n%s", diff)
 	}
 }
