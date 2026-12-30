@@ -17,6 +17,7 @@ package adka2a
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -1368,6 +1369,79 @@ func TestExecutor_ExposeErrorDetails(t *testing.T) {
 						t.Errorf("metadata[%q] still contains %q: %v", metadataCustomMetaKey, customMetaResponseKey, cm)
 					}
 				}
+			}
+		})
+	}
+}
+
+type getErrorSessionService struct {
+	session.Service
+	getErr      error
+	createCalls int
+}
+
+func (s *getErrorSessionService) Get(context.Context, *session.GetRequest) (*session.GetResponse, error) {
+	return nil, s.getErr
+}
+
+func (s *getErrorSessionService) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {
+	s.createCalls++
+	return s.Service.Create(ctx, req)
+}
+
+func TestExecutor_PrepareSession_GetError(t *testing.T) {
+	backendErr := errors.New("backend unavailable")
+
+	tests := []struct {
+		name            string
+		getErr          error
+		wantErr         error
+		wantCreateCalls int
+	}{
+		{
+			name:            "wrapped ErrNotFound creates a session",
+			getErr:          fmt.Errorf("missing: %w", session.ErrNotFound),
+			wantCreateCalls: 1,
+		},
+		{
+			name:            "backend error is returned without creating a session",
+			getErr:          backendErr,
+			wantErr:         backendErr,
+			wantCreateCalls: 0,
+		},
+		{
+			name:            "context canceled error is returned without creating a session",
+			getErr:          context.Canceled,
+			wantErr:         context.Canceled,
+			wantCreateCalls: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &getErrorSessionService{
+				Service: session.InMemoryService(),
+				getErr:  tc.getErr,
+			}
+			exec := NewExecutor(ExecutorConfig{
+				RunnerConfig: runner.Config{
+					AppName:        "test-app",
+					SessionService: svc,
+				},
+			})
+			cfg := toInternalRunnerConfig(exec.config.RunnerConfig)
+			err := exec.prepareSession(t.Context(), cfg, invocationMeta{userID: "user-1", sessionID: "sess-1"})
+
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("prepareSession() error = %v, want wrapping %v", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("prepareSession() error = %v, want nil", err)
+			}
+
+			if svc.createCalls != tc.wantCreateCalls {
+				t.Errorf("Create() called %d times, want %d", svc.createCalls, tc.wantCreateCalls)
 			}
 		})
 	}

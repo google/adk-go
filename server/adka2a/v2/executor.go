@@ -533,6 +533,9 @@ func (e *Executor) prepareSession(ctx context.Context, cfg RunnerConfig, meta in
 	if err == nil {
 		return nil
 	}
+	if !errors.Is(err, session.ErrNotFound) {
+		return fmt.Errorf("failed to get session: %w", err)
+	}
 
 	_, err = service.Create(ctx, &session.CreateRequest{
 		AppName:   cfg.AppName,
