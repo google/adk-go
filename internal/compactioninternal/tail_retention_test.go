@@ -1232,3 +1232,83 @@ func TestTailRetentionWindowStaysInsideTheTurnsScope(t *testing.T) {
 		t.Errorf("window (-want +got):\n%s", diff)
 	}
 }
+
+// TestTailRetentionIgnoresOtherIsolationScopes pins that the events and
+// summaries of other isolation scopes do not disturb tail retention, neither of
+// an agent that runs in a scope of its own nor of the main conversation.
+//
+// Summaries of other scopes span the events of this one without naming them,
+// and hide none of them. Only its own summary does: s0 covers a1, s1 covers q1
+// and q2. The question that opened the turn is outside the agent's scope, and
+// none of the agent's events is held back in its place. The new record names
+// only the holes within its scope.
+func TestTailRetentionIgnoresOtherIsolationScopes(t *testing.T) {
+	t.Parallel()
+
+	scoped := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "node"
+		return ev
+	}
+	sibling := scoped(modelTextEvent("sibling", "inv2", 5, "another branch"))
+	sibling.Branch = "root.B"
+	other := compactionEvent("s2", 6, 1, 5, "another task")
+	other.IsolationScope = "other"
+	events := []*session.Event{
+		textEvent("q1", "inv1", 1, "q1"),
+		scoped(modelTextEvent("a1", "inv1", 2, "a1")),
+		scoped(compactionEvent("s0", 3, 2, 2, "a1")),
+		scoped(modelTextEvent("b1", "inv1", 3, "b1")),
+		textEvent("q2", "inv2", 3, "q2"),
+		scoped(modelTextEvent("a2", "inv2", 4, "a2")),
+		modelTextEvent("r1", "inv2", 4, "r1"),
+		sibling,
+		modelTextEvent("r2", "inv2", 5, "r2"),
+		compactionEvent("s1", 6, 1, 3, "q1 and q2"),
+		other,
+		textEvent("q3", "inv3", 7, "q3"),
+		scoped(callEvent("call", "inv3", 8, "c1")),
+		scoped(responseEvent("response", "inv3", 9, "c1")),
+		scoped(modelTextEvent("a3", "inv3", 10, "a3")),
+	}
+
+	tests := []struct {
+		name         string
+		scope        TurnScope
+		wantWindow   []string
+		wantExcluded []session.EventRef
+	}{
+		{
+			name:         "agent in a scope of its own",
+			scope:        TurnScope{InvocationID: "inv3", Branch: "root.A", IsolationScope: "node"},
+			wantWindow:   []string{"b1", "a2", "call", "response"},
+			wantExcluded: []session.EventRef{excl("inv2", 5)},
+		},
+		{
+			name:       "main conversation",
+			scope:      TurnScope{InvocationID: "inv3"},
+			wantWindow: []string{"s1", "r1"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			summarizer := &fakeSummarizer{summary: "sum"}
+			cfg := &compaction.Config{TokenThreshold: 1, EventRetentionSize: 1, Summarizer: summarizer}
+			estimate := func([]*session.Event) int { return 100 }
+			summary, err := tailRetentionStored(t.Context(), cfg, &staticSession{events: events}, tc.scope, estimate, nil)
+			if err != nil || summary == nil {
+				t.Fatalf("tailRetentionStored() = %v, %v, want a summary", summary, err)
+			}
+			if diff := cmp.Diff([][]string{tc.wantWindow}, summarizer.windows); diff != "" {
+				t.Errorf("summarizer windows mismatch (-want +got):\n%s", diff)
+			}
+			if summary.IsolationScope != tc.scope.IsolationScope {
+				t.Errorf("summary escaped its scope: %q", summary.IsolationScope)
+			}
+			if diff := cmp.Diff(tc.wantExcluded, summary.Actions.Compaction.ExcludedEvents); diff != "" {
+				t.Errorf("ExcludedEvents mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

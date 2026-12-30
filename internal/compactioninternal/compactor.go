@@ -71,7 +71,14 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, nil
 	}
 
-	events := collect(sess)
+	// Only the main conversation, whose events carry no isolation scope. Between
+	// a delegation to a task agent and its response sit the task's own events,
+	// and a window cut there holds an unanswered call, so it never advances.
+	// Leaving them out hides nothing, because the prompt builder never applies a
+	// summary outside its own scope.
+	events := slices.DeleteFunc(collect(sess), func(ev *session.Event) bool {
+		return ev.IsolationScope != ""
+	})
 	window := selectSlidingWindow(events, cfg.CompactionInterval, cfg.OverlapSize)
 	if len(window) == 0 {
 		return nil, noop, nil

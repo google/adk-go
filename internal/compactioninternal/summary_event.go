@@ -132,9 +132,14 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	branch, scope := events[0].Branch, events[0].IsolationScope
 
 	// The holes: events inside the range that this summary does not stand in
-	// for, because window selection filtered them out. Everything else in the
-	// range is covered, so the common case, a window with no holes in it,
-	// records nothing here at all.
+	// for, because window selection filtered them out. Everything else of this
+	// scope in the range is covered, so the common case, a window with no holes
+	// in it, records nothing here at all.
+	//
+	// An event of another isolation scope is not a hole, because the prompt
+	// builder never applies this summary to it. Naming it could exclude an event
+	// of this scope as well: a task's last event and the response to its
+	// delegation belong to one invocation and can share a timestamp.
 	//
 	// Referred to by invocation and timestamp, which survive every backend,
 	// rather than by event ID, which the Vertex AI service replaces on read.
@@ -187,7 +192,7 @@ func newSummaryEvent(events, all []*session.Event, summary *genai.Content, usage
 	var excluded []session.EventRef
 	seen := make(map[string]struct{})
 	for _, ev := range all {
-		if ev == nil || hasCompaction(ev) {
+		if ev == nil || hasCompaction(ev) || ev.IsolationScope != scope {
 			continue
 		}
 		if ev.Timestamp.Before(start) || ev.Timestamp.After(end) {
