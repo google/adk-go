@@ -74,6 +74,20 @@ func TestFindActiveTaskIsolationScope(t *testing.T) {
 		return userEventWithFR(scope, workflowinternal.FinishTaskToolName, id,
 			map[string]any{"error": "validation failed: ..."})
 	}
+	userMessage := func(scope string) *session.Event {
+		return &session.Event{
+			Author:         "user",
+			IsolationScope: scope,
+			LLMResponse:    model.LLMResponse{Content: genai.NewContentFromText("hi", genai.RoleUser)},
+		}
+	}
+	// A plugin can change the author of a summary, so this one has none.
+	summary := func(scope string) *session.Event {
+		return &session.Event{
+			IsolationScope: scope,
+			Actions:        session.EventActions{Compaction: &session.EventCompaction{}},
+		}
+	}
 
 	tests := []struct {
 		name   string
@@ -111,6 +125,39 @@ func TestFindActiveTaskIsolationScope(t *testing.T) {
 				finishSuccessFR(scopeA, "ft-A"),
 			},
 			want: "",
+		},
+		{
+			// A user message and a summary that are stored after
+			// the finish_task FR do not reopen a closed scope.
+			name: "message_and_summary_after_closed_scope",
+			events: []*session.Event{
+				modelEventWithFC(scopeA, "finish_task", "ft-A"),
+				summary(scopeA),
+				finishSuccessFR(scopeA, "ft-A"),
+				userMessage(scopeA),
+				summary(scopeA),
+				{Author: "coordinator"},
+			},
+			want: "",
+		},
+		{
+			// They do not hide an open scope either.
+			name: "message_and_summary_after_open_scope",
+			events: []*session.Event{
+				modelEventWithFC(scopeA, "confirmation", "fc-A"),
+				userMessage(scopeA),
+				summary(scopeA),
+			},
+			want: scopeA,
+		},
+		{
+			// An agent that yields user-role content authors the
+			// event as "user".
+			name: "agent_event_with_user_role",
+			events: []*session.Event{
+				{Author: "user", IsolationScope: scopeA, NodeInfo: &session.NodeInfo{Path: "agent@1"}},
+			},
+			want: scopeA,
 		},
 		{
 			// Error FR does NOT close the scope (task retries).
