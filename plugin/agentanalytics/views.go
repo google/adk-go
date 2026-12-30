@@ -605,6 +605,18 @@ const evalViewCTEsTemplate = `WITH
         agent, JSON_VALUE(attributes, '$.root_agent_name'), 'root_agent'
       ) AS author,
       JSON_VALUE(content, '$.tool') AS tool_name,
+      -- Transfers and requests for human input have their own trace events.
+      COALESCE(JSON_VALUE(content, '$.tool'), '') IN (
+        'transfer_to_agent',
+        'adk_request_credential',
+        'adk_request_confirmation',
+        'adk_request_input'
+      ) AS is_framework_tool,
+      event_type IN (
+        'HITL_CREDENTIAL_REQUEST',
+        'HITL_CONFIRMATION_REQUEST',
+        'HITL_INPUT_REQUEST'
+      ) AS is_hitl_request,
       TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
       CASE
         WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
@@ -702,10 +714,15 @@ const evalViewCTEsTemplate = `WITH
   response_events AS (
     SELECT
       *,
-      (
-        event_type = 'TOOL_STARTING'
-        AND COALESCE(tool_name, '') != 'transfer_to_agent'
-      ) AS is_tool_call,
+      -- Unlike ADK Python, Go still counts starts with a missing tool name.
+      (event_type = 'TOOL_STARTING' AND NOT is_framework_tool) AS is_tool_call,
+      -- A resumed turn keeps its invocation ID. Split runs at the actual
+      -- request, since the helper can start several times before a pause.
+      COUNTIF(is_hitl_request) OVER (
+        PARTITION BY session_id, user_id, app_name, invocation_id
+        ORDER BY timestamp, event_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS hitl_request_count,
       CASE
         WHEN event_type != 'AGENT_RESPONSE' THEN NULL
         WHEN COALESCE(ARRAY_LENGTH(content_parts), 0) > 0 THEN (
@@ -769,7 +786,8 @@ const evalViewCTEsTemplate = `WITH
           invocation_id,
           is_tool_call,
           tool_name,
-          tool_args_json
+          tool_args_json,
+          hitl_request_count
         ORDER BY timestamp, event_id
       ) AS tool_call_island
     FROM
@@ -792,6 +810,8 @@ const evalViewCTEsTemplate = `WITH
       message_text,
       response_text,
       is_function_response,
+      is_framework_tool,
+      is_hitl_request,
       is_tool_call,
       IF(is_tool_call, NULLIF(tool_name, ''), NULL) AS invoked_tool_name,
       IF(
@@ -819,14 +839,7 @@ const evalViewCTEsTemplate = `WITH
       total_ms,
       CASE
         WHEN event_type = 'USER_MESSAGE_RECEIVED' THEN 1
-        WHEN
-          event_type IN (
-            'TOOL_STARTING',
-            'HITL_CREDENTIAL_REQUEST',
-            'HITL_CONFIRMATION_REQUEST',
-            'HITL_INPUT_REQUEST'
-          )
-          THEN 2
+        WHEN event_type = 'TOOL_STARTING' OR is_hitl_request THEN 2
         WHEN event_type = 'AGENT_TRANSFER' THEN 3
         WHEN
           event_type IN (
@@ -851,20 +864,7 @@ const evalViewCTEsTemplate = `WITH
             'role', 'user',
             'parts', JSON_ARRAY(JSON_OBJECT('text', message_text))
           )
-        WHEN
-          (
-            is_tool_call
-            AND COALESCE(tool_name, '') NOT IN (
-              'adk_request_credential',
-              'adk_request_confirmation',
-              'adk_request_input'
-            )
-          )
-          OR event_type IN (
-            'HITL_CREDENTIAL_REQUEST',
-            'HITL_CONFIRMATION_REQUEST',
-            'HITL_INPUT_REQUEST'
-          )
+        WHEN is_tool_call OR is_hitl_request
           THEN JSON_OBJECT(
             'role', 'model',
             'parts', JSON_ARRAY(
@@ -901,12 +901,7 @@ const evalViewCTEsTemplate = `WITH
               event_type = 'TOOL_COMPLETED'
               OR (event_type = 'TOOL_ERROR' AND NULLIF(tool_name, '') IS NOT NULL)
             )
-            AND COALESCE(tool_name, '') NOT IN (
-              'transfer_to_agent',
-              'adk_request_credential',
-              'adk_request_confirmation',
-              'adk_request_input'
-            )
+            AND NOT is_framework_tool
           )
           OR event_type IN (
             'HITL_CREDENTIAL_REQUEST_COMPLETED',
@@ -955,7 +950,8 @@ const evalViewCTEsTemplate = `WITH
       MIN(timestamp) AS turn_start_timestamp,
       MAX(timestamp) AS turn_end_timestamp,
       COUNTIF(is_tool_call) AS tool_call_count,
-      COUNTIF(event_type = 'TOOL_ERROR') AS tool_error_count,
+      COUNTIF(event_type = 'TOOL_ERROR' AND NOT is_framework_tool)
+        AS tool_error_count,
       COUNTIF(event_type = 'LLM_ERROR') AS llm_error_count,
       COUNTIF(event_type = 'AGENT_ERROR') AS agent_error_count,
       COALESCE(
@@ -991,14 +987,7 @@ const evalViewCTEsTemplate = `WITH
         AND COUNTIF(
           event_type = 'AGENT_RESPONSE' AND response_text IS NOT NULL
         ) = 0
-        AND COUNTIF(
-          event_type IN (
-            'TOOL_PAUSED',
-            'HITL_CREDENTIAL_REQUEST',
-            'HITL_CONFIRMATION_REQUEST',
-            'HITL_INPUT_REQUEST'
-          )
-        ) > 0
+        AND COUNTIF(event_type = 'TOOL_PAUSED' OR is_hitl_request) > 0
       ) AS is_paused,
       (
         COUNTIF(event_type = 'INVOCATION_COMPLETED') > 0
