@@ -1439,7 +1439,13 @@ func findActiveTaskIsolationScope(sess session.Session) string {
 			}
 			break
 		}
-		if _, done := finished[scope]; done {
+		// Neither a compaction summary nor a user message shows that the task is
+		// still open. A summary is stored after the events it covers. adk-python
+		// skips only summaries, but earlier adk-go versions also stored user
+		// messages under finished tasks, and those sessions have to recover.
+		// An agent's event can also have the author "user", but it has a NodeInfo.
+		userMessage := ev.Author == "user" && ev.NodeInfo == nil
+		if _, done := finished[scope]; done || ev.Actions.Compaction != nil || userMessage {
 			continue
 		}
 		return scope
