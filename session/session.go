@@ -104,7 +104,9 @@ type Events interface {
 type Event struct {
 	model.LLMResponse
 
-	// Set by storage
+	// ID identifies the event within its session. Vertex AI returns the
+	// server-assigned ID when the stored event has no client ID, including
+	// older records that did not retain it.
 	ID        string    `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
 
@@ -478,9 +480,8 @@ type EventCompaction struct {
 	// empty where a membership list would carry one entry per event of the
 	// conversation, for ever, recopied onto every rolling summary.
 	//
-	// It is keyed on the invocation and timestamp rather than the event ID
-	// because event IDs do not survive every storage backend: the Vertex AI
-	// service replaces them with a server resource name on read.
+	// It is keyed on the invocation and timestamp because older Vertex AI
+	// records may have lost the original event ID.
 	//
 	// Imprecision here is not symmetric. A key matching too much leaves an
 	// extra event raw beside a summary of it, which is visible and recoverable.
@@ -527,10 +528,9 @@ func (c *EventCompaction) clone() *EventCompaction {
 // EventRef identifies a stored event by fields that survive a storage round
 // trip, for a record that has to refer to an event it does not contain.
 //
-// Not the event ID, which one backend reassigns on read. The pair is not
-// guaranteed unique: two events of one invocation can share a timestamp, and a
-// reference then names both. Callers must therefore only use this where naming
-// one event too many is the harmless direction.
+// Two events of one invocation can share a timestamp, and a reference then
+// names both. Callers must therefore only use this where naming one event
+// too many is the harmless direction.
 type EventRef struct {
 	InvocationID string    `json:"invocationId"`
 	Timestamp    time.Time `json:"timestamp"`

@@ -401,10 +401,7 @@ func TestCacheMetadataRoundTripsThroughRawEvent(t *testing.T) {
 	}
 }
 
-// TestEventNeedsRawEvent guards the invariant that plain events keep
-// their legacy wire format (no raw_event) while events carrying state
-// that only raw_event preserves opt into raw_event. Changing
-// this for plain events would invalidate the recorded replay fixtures.
+// Check the existing payload rules independently of the client ID.
 func TestEventNeedsRawEvent(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -965,30 +962,85 @@ func TestVertexAiClientEventActionsRoundTrip(t *testing.T) {
 	}
 
 	for _, tc := range tests {
+		for _, mode := range []struct{ name, id string }{
+			{"with client ID", "client-id"},
+			{"without client ID", ""},
+		} {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				event := &session.Event{ID: mode.id, Author: "agent", InvocationID: "invocation-1", Actions: tc.in}
+				if !cmp.Equal(tc.want, roundTripEvent(t, event).Actions) {
+					t.Error("actions changed on reload")
+				}
+			})
+		}
+	}
+}
+
+func TestVertexAiClientEventMapsRoundTrip(t *testing.T) {
+	empty := map[string]any{}
+	for _, tc := range []struct {
+		name, id, scope              string
+		input                        map[string]any
+		wantMetadata, wantToolObject string
+	}{
+		{name: "empty", id: "client-id", input: empty, wantMetadata: "{}", wantToolObject: "{}"},
+		{name: "nil", id: "client-id", wantMetadata: "null", wantToolObject: "{}"},
+		{
+			name: "populated", id: "client-id", input: map[string]any{"count": 1},
+			wantMetadata: `{"count":1}`, wantToolObject: `{"count":1}`,
+		},
+		{name: "server ID", input: empty, wantMetadata: "{}", wantToolObject: "{}"},
+		// IsolationScope already required raw_event, where empty maps were omitted.
+		{name: "existing raw event", id: "client-id", scope: "scope", input: empty, wantMetadata: "null", wantToolObject: "null"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			service := &fakeVertexAiSessionService{}
-			client := newFakeVertexAiClient(t, service)
-
-			event := session.NewEvent(ctx, "invocation-1")
-			event.Author = "agent"
-			event.Actions = tc.in
-
-			if err := client.appendEvent(ctx, "test-app", "session-1", event); err != nil {
-				t.Fatalf("appendEvent() failed: %v", err)
+			event := &session.Event{ID: tc.id, Author: "agent", InvocationID: "invocation-1", IsolationScope: tc.scope}
+			event.CustomMetadata = tc.input
+			event.Content = &genai.Content{Parts: []*genai.Part{
+				genai.NewPartFromFunctionCall("tool", tc.input),
+				genai.NewPartFromFunctionResponse("tool", tc.input),
+			}}
+			got := roundTripEvent(t, event)
+			if got.Content == nil || len(got.Content.Parts) != 2 {
+				t.Fatal("expected a function call and response on reload")
 			}
-			got, err := client.listSessionEvents(ctx, "test-app", "session-1", time.Time{}, 0)
-			if err != nil {
-				t.Fatalf("listSessionEvents() failed: %v", err)
+			call, response := got.Content.Parts[0].FunctionCall, got.Content.Parts[1].FunctionResponse
+			if call == nil || response == nil {
+				t.Fatal("missing function call or response on reload")
 			}
-			if gotLen := len(got); gotLen != 1 {
-				t.Fatalf("len(got) = %d, want 1", gotLen)
+			// Model adapters marshal the response map as a separate payload.
+			check := func(name string, value map[string]any, want string) {
+				t.Helper()
+				b, err := json.Marshal(value)
+				if err != nil || string(b) != want {
+					t.Errorf("unexpected %s JSON on reload", name)
+				}
 			}
-			if diff := cmp.Diff(tc.want, got[0].Actions); diff != "" {
-				t.Errorf("Actions mismatch (-want +got):\n%s", diff)
-			}
+			check("metadata", got.CustomMetadata, tc.wantMetadata)
+			check("function arguments", call.Args, tc.wantToolObject)
+			check("function response", response.Response, tc.wantToolObject)
 		})
 	}
+}
+
+func roundTripEvent(t *testing.T, event *session.Event) *session.Event {
+	t.Helper()
+	ctx := t.Context()
+	client := newFakeVertexAiClient(t, &fakeVertexAiSessionService{})
+	if err := client.appendEvent(ctx, "test-app", "session-1", event); err != nil {
+		t.Fatalf("appendEvent() failed: %v", err)
+	}
+	got, err := client.listSessionEvents(ctx, "test-app", "session-1", time.Time{}, 0)
+	if err != nil {
+		t.Fatalf("listSessionEvents() failed: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if event.ID != "" && got[0].ID != event.ID {
+		t.Error("event lost its client ID on reload")
+	}
+	return got[0]
 }
 
 // testAuthConfig is a credential request as a tool records it. The token
@@ -1524,7 +1576,6 @@ func TestEventNeedsRawEventForEventActions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ev := &session.Event{
-				ID:           "evt-1",
 				Author:       "agent",
 				InvocationID: "inv-1",
 				Actions:      tc.actions,
@@ -1674,7 +1725,8 @@ func TestModelResponseMetadataRoundTrip(t *testing.T) {
 			sess := &localSession{appName: "123", userID: "user1", sessionID: "s1", state: map[string]any{}}
 			want := tc.resp
 			want.Content = genai.NewContentFromText("hi", genai.RoleModel)
-			ev := &session.Event{ID: "evt-1", Author: "agent", InvocationID: "inv-1", LLMResponse: want}
+			// A client ID would trigger raw_event even if the metadata were overlooked.
+			ev := &session.Event{Author: "agent", InvocationID: "inv-1", LLMResponse: want}
 			if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
 				t.Fatalf("AppendEvent() error = %v", err)
 			}

@@ -41,7 +41,6 @@ func TestEventNeedsRawEventForCompaction(t *testing.T) {
 
 	compactionEvent := func() *session.Event {
 		return &session.Event{
-			ID:           "summary",
 			Author:       "user",
 			InvocationID: "inv-compaction",
 			Actions: session.EventActions{
@@ -58,9 +57,8 @@ func TestEventNeedsRawEventForCompaction(t *testing.T) {
 		t.Error("eventNeedsRawEvent() = false for a compaction summary, so it would be written nowhere and lost on reload")
 	}
 
-	// An ordinary event must still stay on the legacy wire format, so existing
-	// replay recordings remain valid.
-	plain := &session.Event{ID: "plain", Author: "user", InvocationID: "inv1"}
+	// Without a client ID or compaction, the structured fields suffice.
+	plain := &session.Event{Author: "user", InvocationID: "inv1"}
 	if eventNeedsRawEvent(plain) {
 		t.Error("eventNeedsRawEvent() = true for a plain event, which would change the wire format for unrelated events")
 	}

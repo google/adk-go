@@ -50,7 +50,6 @@ func TestEventNeedsRawEventForPartMetadata(t *testing.T) {
 	}
 	eventWithPart := func(part *genai.Part) *session.Event {
 		return &session.Event{
-			ID:          "evt-1",
 			Author:      "model",
 			LLMResponse: model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}}},
 		}
@@ -60,8 +59,7 @@ func TestEventNeedsRawEventForPartMetadata(t *testing.T) {
 		t.Error("eventNeedsRawEvent() = false for a part carrying PartMetadata, so it would be written nowhere and lost on reload")
 	}
 
-	// A thought part without metadata keeps the legacy wire format, so
-	// existing replay recordings remain valid.
+	// Without a client ID or part metadata, the structured fields suffice.
 	bare := thoughtPart()
 	bare.PartMetadata = nil
 	if eventNeedsRawEvent(eventWithPart(bare)) {
