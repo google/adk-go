@@ -23,6 +23,9 @@ import (
 )
 
 func TestResolvePaths(t *testing.T) {
+	orig := isWindows
+	t.Cleanup(func() { isWindows = orig })
+	isWindows = false
 	location, err := ResolveLocation("app", "alice", "s1", "docs/report.txt")
 	if err != nil {
 		t.Fatalf("ResolveLocation(session) failed: %v", err)
@@ -207,6 +210,9 @@ func TestInvalidFileNames(t *testing.T) {
 }
 
 func TestResolveScopesAndScopeRules(t *testing.T) {
+	orig := isWindows
+	t.Cleanup(func() { isWindows = orig })
+	isWindows = false
 	scopes, err := ResolveScopes("app", "alice", "s1")
 	if err != nil {
 		t.Fatalf("ResolveScopes(with session) failed: %v", err)
@@ -291,6 +297,16 @@ func TestDotsAndSpacesWindowsRule(t *testing.T) {
 		{"blank leading segment user ID", "  /a", "note.txt"},
 		{"backslash dots user ID", `a\...`, "note.txt"},
 		{"backslash spaces user ID", `a\   `, "note.txt"},
+		{"trailing dot filename", "alice", "notes."},
+		{"trailing dot nested filename", "alice", "docs/notes."},
+		{"trailing dot user ID", "alice.", "notes"},
+		{"trailing space segment filename", "alice", "dir /a.txt"},
+		{"trailing space user ID", "alice ", "notes"},
+		{"invalid char filename", "alice", "a?b.txt"},
+		{"control char filename", "alice", "a\x1fb.txt"},
+		{"invalid char user ID", "a?b", "note.txt"},
+		{"star char user ID", "a*b", "note.txt"},
+		{"control char user ID", "a\x1fb", "note.txt"},
 	}
 
 	isWindows = false

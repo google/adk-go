@@ -59,8 +59,8 @@ func (l Location) ScopeRelativeSegments() []string {
 }
 
 // ResolveLocation validates inputs and maps an artifact to its on-disk
-// location. On Windows, segments consisting only of ASCII spaces and dots are
-// rejected because Win32 strips trailing spaces and dots.
+// location. On Windows, segments ending in a space or dot are rejected
+// because Win32 strips trailing spaces and dots.
 func ResolveLocation(app, user, session, fileName string) (Location, error) {
 	name, userScoped := strings.CutPrefix(fileName, UserPrefix)
 	if err := validateID("AppName", app); err != nil {
@@ -246,17 +246,30 @@ func validatePath(field, s string) error {
 		if segment == "" || segment == "." || segment == ".." {
 			return invalid(field + ` must not contain empty, ".", or ".." segments`)
 		}
-		if isWindows && isDotsOrSpaces(segment) {
-			return invalid(field + " must not contain segments made only of spaces and dots")
+		// On Windows, Win32 strips trailing ASCII spaces and dots from path
+		// segments, so "notes." and "notes" alias the same folder (and
+		// "alice." aliases user "alice"). Reject segments ending in a space
+		// or dot rather than silently sharing one artifact. This also
+		// covers segments made only of spaces and dots.
+		if isWindows && (strings.HasSuffix(segment, ".") || strings.HasSuffix(segment, " ")) {
+			return invalid(field + " must not contain segments ending in a space or dot")
+		}
+		if isWindows && containsWindowsInvalidChar(segment) {
+			return invalid(field + " must not contain characters that are invalid on Windows")
 		}
 	}
 	return nil
 }
 
-// Windows strips trailing ASCII spaces and dots, turning segments made only of
-// them into the empty name (aliasing the parent directory).
-func isDotsOrSpaces(segment string) bool {
-	return strings.Trim(segment, " .") == ""
+// Reports whether segment contains a character that cannot appear in a
+// Windows filename (a control character or one of <>"|?*).
+func containsWindowsInvalidChar(segment string) bool {
+	for _, r := range segment {
+		if r < 0x20 || strings.ContainsRune(`<>"|?*`, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Matches Python's str.isspace (used by adk-python's .strip() checks), which
