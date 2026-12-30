@@ -887,25 +887,25 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 	return nil
 }
 
-// validateStoredResponse distinguishes a result field from a FunctionResponse wrapper.
+// validateStoredResponse distinguishes a declared field from a FunctionResponse
+// wrapper. Go also uses "payload" and "response" where Python uses "result".
 func validateStoredResponse(data map[string]any, schema *jsonschema.Schema) (any, error) {
-	unwrapped := unwrapResponse(data)
-	result, ok := data["result"]
-	if schema == nil || len(data) != 1 || !ok || !declaresResponseField(schema, "result") {
+	unwrapped, key := unwrapResponse(data)
+	if schema == nil || key == "" || !declaresResponseField(schema, key) {
 		return validateResumeResponse(unwrapped, schema)
 	}
 
-	// Validating the unwrapped object first can silently drop an optional result.
+	// Validating the unwrapped object first can silently drop an optional field.
 	// Prefer a complete answer entered as JSON text as in adk-python, but
 	// keep the literal string if the decoded object fails validation.
 	first, fallback := any(data), unwrapped
-	if _, text := result.(string); text && isObjectAnswer(unwrapped, schema) {
+	if _, text := data[key].(string); text && isObjectAnswer(unwrapped, schema) {
 		first, fallback = unwrapped, data
 	}
 	if valid, err := validateResumeResponse(first, schema); err == nil {
 		return valid, nil
 	}
-	// Go clients can also wrap an entire object with its own result field.
+	// A client can also wrap an entire object with a field of the same name.
 	return validateResumeResponse(fallback, schema)
 }
 
@@ -937,15 +937,13 @@ func declaresResponseField(schema *jsonschema.Schema, key string) bool {
 	return def != nil && def.Properties[key] != nil
 }
 
-// unwrapResponse extracts the original value from a FunctionResponse
-// payload. A sole single-key wrapper — {"result": v} (adk-python),
-// {"response": v} or {"payload": v} (adk-go) — is unwrapped, with
-// string values JSON-parsed when possible; anything else passes
-// through. Mirrors adk-python _unwrap_response, extended with the
-// adk-go keys for cross-runtime sessions.
-func unwrapResponse(data map[string]any) any {
+// unwrapResponse returns the decoded value and its wrapper key, or the
+// original map and an empty key. Like adk-python's _unwrap_response, it
+// only unwraps a single key and parses JSON text when possible. Go accepts
+// "response" and "payload" in addition to Python's "result".
+func unwrapResponse(data map[string]any) (any, string) {
 	if len(data) != 1 {
-		return data
+		return data, ""
 	}
 	for _, key := range []string{"result", "response", "payload"} {
 		v, ok := data[key]
@@ -955,11 +953,10 @@ func unwrapResponse(data map[string]any) any {
 		if s, isStr := v.(string); isStr {
 			var parsed any
 			if err := json.Unmarshal([]byte(s), &parsed); err == nil {
-				return parsed
+				return parsed, key
 			}
-			return s
 		}
-		return v
+		return v, key
 	}
-	return data
+	return data, ""
 }
