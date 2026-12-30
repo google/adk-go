@@ -49,6 +49,9 @@ type dynamicSubScheduler struct {
 	// childPath ("<parentPath>/<name>@<runID>"). Failures and HITL
 	// interrupts are not cached.
 	resultByPath map[string]any
+	// replayedPaths holds the keys of resultByPath that rehydrateCache
+	// read from the session. Those children do not run again.
+	replayedPaths map[string]struct{}
 	// inflightByPath holds the run currently in progress for a
 	// childPath, so concurrent callers with the same WithRunID share its
 	// outcome instead of running the child again.
@@ -75,6 +78,8 @@ type dynamicSubScheduler struct {
 type runResult struct {
 	out any
 	err error
+	// replayed is set when out was read from the session.
+	replayed bool
 }
 
 // inflightRun is a childPath's run in progress. The leader stores res
@@ -187,6 +192,7 @@ func newDynamicSubScheduler(parent agent.Context, parentPath string, emitUp func
 		enclosing:          enclosing,
 		runCountByChild:    map[string]int{},
 		resultByPath:       map[string]any{},
+		replayedPaths:      map[string]struct{}{},
 		inflightByPath:     map[string]*inflightRun{},
 		failedPaths:        map[string]struct{}{},
 	}
@@ -259,6 +265,9 @@ func (s *dynamicSubScheduler) rehydrateCache() {
 		} else if workflowNodeOutcome(ev) != "" {
 			delete(s.resultByPath, ev.NodeInfo.Path)
 		}
+	}
+	for path := range s.resultByPath {
+		s.replayedPaths[path] = struct{}{}
 	}
 }
 
@@ -351,6 +360,9 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 			return nil, res.err
 		}
 		s.commitDelegation(childPath, res.out)
+		if opts.replayed != nil {
+			*opts.replayed = res.replayed
+		}
 		return res.out, nil
 	}
 	registered, err := s.startChild()
@@ -684,8 +696,9 @@ func waitsForOutput(node Node) bool {
 func (s *dynamicSubScheduler) awaitOrLead(childPath string) (runResult, bool) {
 	s.mu.Lock()
 	if out, ok := s.resultByPath[childPath]; ok {
+		_, replayed := s.replayedPaths[childPath]
 		s.mu.Unlock()
-		return runResult{out: out}, true
+		return runResult{out: out, replayed: replayed}, true
 	}
 	if leader, inflight := s.inflightByPath[childPath]; inflight {
 		s.mu.Unlock()

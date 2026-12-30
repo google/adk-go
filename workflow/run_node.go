@@ -15,9 +15,13 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
+	"math"
+	"slices"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/typeutil"
 )
 
 // RunNodeOption configures a single RunNode call.
@@ -31,6 +35,11 @@ type runNodeOptions struct {
 	overrideIsolationScope string
 	scopeFromNodePath      bool
 	raiseOnWait            bool
+
+	// replayed is set by the sub-scheduler, when not nil, to whether the
+	// output was read from the session. A session service that stores
+	// events as JSON gives a struct back as a map and an int as a float64.
+	replayed *bool
 }
 
 // WithRunID overrides the auto-generated counter with a stable
@@ -150,6 +159,9 @@ func RunNode[OUT any](ctx agent.Context, child Node, input any, opts ...RunNodeO
 		opt(&o)
 	}
 
+	var replayed bool
+	o.replayed = &replayed
+
 	rawOut, err := ss.RunNode(child, input, o)
 	if err != nil {
 		return zero, err
@@ -157,10 +169,46 @@ func RunNode[OUT any](ctx agent.Context, child Node, input any, opts ...RunNodeO
 	if rawOut == nil {
 		return zero, nil
 	}
-	typed, ok := rawOut.(OUT)
-	if !ok {
-		return zero, fmt.Errorf("workflow.RunNode: child %q output type %T does not satisfy expected %T",
-			child.Name(), rawOut, zero)
+	if typed, ok := rawOut.(OUT); ok {
+		return typed, nil
 	}
-	return typed, nil
+	if replayed {
+		typed, err := decodeReplayedOutput[OUT](rawOut)
+		if err != nil {
+			return zero, fmt.Errorf("workflow.RunNode: child %q output type %T, replayed from the session, does not satisfy expected %T: %w",
+				child.Name(), rawOut, zero, err)
+		}
+		return typed, nil
+	}
+	return zero, fmt.Errorf("workflow.RunNode: child %q output type %T does not satisfy expected %T",
+		child.Name(), rawOut, zero)
+}
+
+// decodeReplayedOutput converts an output that was stored as JSON back to the
+// type the child returned.
+func decodeReplayedOutput[OUT any](stored any) (OUT, error) {
+	if hasInexactInt(stored) {
+		var zero OUT
+		return zero, errors.New("it holds a number of 2^53 or more, which may have lost digits")
+	}
+	return typeutil.ConvertToWithJSONSchema[any, OUT](stored, nil)
+}
+
+// hasInexactInt reports whether decoded JSON holds a number from 2^53 up.
+// float64 cannot hold every integer there, so an id may have lost its last
+// digits, and an error is better than a wrong id.
+func hasInexactInt(v any) bool {
+	switch v := v.(type) {
+	case float64:
+		return math.Abs(v) >= 1<<53
+	case []any:
+		return slices.ContainsFunc(v, hasInexactInt)
+	case map[string]any:
+		for _, elem := range v {
+			if hasInexactInt(elem) {
+				return true
+			}
+		}
+	}
+	return false
 }
