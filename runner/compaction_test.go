@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2037,5 +2038,97 @@ func TestBeforeRunPluginCannotPlantACompactionRecord(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// delegatingModel calls the "reviewer" sub-agent once per turn and answers
+// after its response.
+type delegatingModel struct {
+	mu      sync.Mutex
+	prompts [][]*genai.Content
+}
+
+func (m *delegatingModel) Name() string { return "delegating" }
+
+func (*delegatingModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *delegatingModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
+	m.mu.Lock()
+	m.prompts = append(m.prompts, req.Contents)
+	n := len(m.prompts)
+	m.mu.Unlock()
+
+	last := req.Contents[len(req.Contents)-1]
+	content := genai.NewContentFromText("answer", genai.RoleModel)
+	if last.Parts[0].FunctionResponse == nil {
+		content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{
+			ID: fmt.Sprintf("call-%d", n), Name: "reviewer", Args: map[string]any{"request": "review"},
+		}}}}
+	}
+	return func(yield func(*model.LLMResponse, error) bool) {
+		yield(&model.LLMResponse{
+			Content:       content,
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 5000},
+		}, nil)
+	}
+}
+
+// A single_turn sub-agent publishes its events on a branch of its own, between
+// the call and the response on the root's. They must not stop compaction.
+func TestCompactionContinuesPastSingleTurnSubAgent(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  compaction.Config
+	}{
+		{name: "sliding window", cfg: compaction.Config{CompactionInterval: 1}},
+		{name: "tail retention", cfg: compaction.Config{TokenThreshold: 1000, EventRetentionSize: 1}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			reviewer, err := llmagent.New(llmagent.Config{
+				Name: "reviewer", Description: "Reviews.", Mode: llmagent.ModeSingleTurn,
+				Model: &scriptedModel{replyFmt: "review notes %d"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := &delegatingModel{}
+			root, err := llmagent.New(llmagent.Config{Name: "assistant", Model: m, SubAgents: []agent.Agent{reviewer}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			summarizer := &recordingSummarizer{summary: "SUMMARY"}
+			tt.cfg.Summarizer = summarizer
+			svc := session.InMemoryService()
+			r, err := New(Config{
+				AppName: "compaction_app", Agent: root, SessionService: svc, AutoCreateSession: true, Compaction: &tt.cfg,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range 4 {
+				drain(t, r.Run(t.Context(), "u", "s",
+					genai.NewContentFromText(fmt.Sprintf("question-%d", i), genai.RoleUser), agent.RunConfig{}))
+			}
+
+			prompt := promptText(m.prompts[len(m.prompts)-1])
+			for i := range 3 {
+				if q := fmt.Sprintf("question-%d", i); strings.Contains(prompt, q) {
+					t.Errorf("last prompt still holds %q, want it compacted:\n%s", q, prompt)
+				}
+			}
+			if !strings.Contains(prompt, "question-3") {
+				t.Errorf("last prompt lost the current question:\n%s", prompt)
+			}
+			for _, authors := range summarizer.windows {
+				if slices.Contains(authors, "reviewer") {
+					t.Errorf("summarizer was given the sub-agent's events: %v", authors)
+				}
+			}
+		})
 	}
 }

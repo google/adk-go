@@ -118,7 +118,7 @@ func buildContentsDefault(agentName, invocationBranch, isolationScope string, ev
 func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationScope string, events, allEvents []*session.Event, isSingleTurn bool, userContent *genai.Content) ([]*genai.Content, error) {
 	// parse the events, leaving the contents and the function calls and responses from the current agent.
 	var filtered []*session.Event
-	callIDs := functionCallIDs(allEvents)
+	callIDs := utils.FunctionCallIDs(allEvents)
 	// visible reports whether the agent sees ev at all: it has content (or a
 	// transcription or compaction summary), and it is on the agent's branch,
 	// not on a tool sub-branch below it, in its isolation scope, and not
@@ -138,7 +138,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 		}
 		// TODO: can we use a richer type for branch (e.g. []string) instead of using string prefix test?
 		return eventBelongsToBranch(invocationBranch, ev) &&
-			!isToolSubBranchEvent(invocationBranch, ev, agentName, callIDs) &&
+			!utils.IsToolSubBranchEvent(invocationBranch, ev, agentName, callIDs) &&
 			// Unlike branch (where empty is universally visible), isolation
 			// scope is an exact match: a scoped agent sees only its own scope,
 			// an unscoped agent sees only unscoped events.
@@ -862,7 +862,7 @@ func buildContentsCurrentTurnContextOnly(agentName, branch, isolationScope strin
 		// A tool's sub-branch event is skipped in the contents, so it
 		// cannot start the turn either: it would cut off the call and
 		// the response that came before it.
-		if isToolSubBranchEvent(branch, event, agentName, callIDs) {
+		if utils.IsToolSubBranchEvent(branch, event, agentName, callIDs) {
 			continue
 		}
 		// An out-of-scope event cannot start this agent's turn: it is

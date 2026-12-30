@@ -48,6 +48,8 @@ type TurnScope struct {
 	// InvocationID is the turn in flight, whose opening question must not be
 	// summarized out of the prompt that answers it.
 	InvocationID string
+	// AgentName is the agent whose prompt is being compacted.
+	AgentName string
 	// Branch and IsolationScope are the visibility the turn runs under.
 	Branch         string
 	IsolationScope string
@@ -105,7 +107,7 @@ func TailRetention(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, nil
 	}
 
-	events := collect(sess)
+	events := withoutToolSubBranchEvents(collect(sess), scope.Branch, scope.AgentName)
 	tokens, ok := promptTokenCount(events, scope, estimate)
 	if !ok {
 		return nil, noop, nil

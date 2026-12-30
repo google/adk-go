@@ -12,21 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package llminternal
+package utils
 
 import (
 	"slices"
 	"strings"
 
-	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
 )
 
-// functionCallIDs returns the ids of the function calls in events.
-func functionCallIDs(events []*session.Event) map[string]struct{} {
+// FunctionCallIDs returns the ids of the function calls in events.
+func FunctionCallIDs(events []*session.Event) map[string]struct{} {
 	ids := make(map[string]struct{})
 	for _, ev := range events {
-		for _, call := range utils.FunctionCalls(utils.Content(ev)) {
+		for _, call := range FunctionCalls(Content(ev)) {
 			if call.ID != "" {
 				ids[call.ID] = struct{}{}
 			}
@@ -35,7 +34,7 @@ func functionCallIDs(events []*session.Event) map[string]struct{} {
 	return ids
 }
 
-// isToolSubBranchEvent reports whether ev was published by a tool on a
+// IsToolSubBranchEvent reports whether ev was published by a tool on a
 // sub-branch below agentBranch, such as a single_turn sub-agent run on
 // "<agent>@<function_call_id>". The calling agent gets the tool's function
 // response, so these events are not part of its context.
@@ -54,7 +53,7 @@ func functionCallIDs(events []*session.Event) map[string]struct{} {
 //
 // Mirrors _is_tool_sub_branch_event in adk-python's
 // flows/llm_flows/context/_contents.py, which has the same counter caveat.
-func isToolSubBranchEvent(agentBranch string, ev *session.Event, agentName string, callIDs map[string]struct{}) bool {
+func IsToolSubBranchEvent(agentBranch string, ev *session.Event, agentName string, callIDs map[string]struct{}) bool {
 	if ev.Branch == "" {
 		return false
 	}

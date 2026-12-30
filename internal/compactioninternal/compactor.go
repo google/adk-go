@@ -24,6 +24,7 @@ import (
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/internal/telemetry"
+	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/session/compaction"
@@ -71,7 +72,7 @@ func SlidingWindow(ctx context.Context, cfg *compaction.Config, sess session.Ses
 		return nil, noop, nil
 	}
 
-	events := collect(sess)
+	events := withoutToolSubBranchEvents(collect(sess), "", "")
 	window := selectSlidingWindow(events, cfg.CompactionInterval, cfg.OverlapSize)
 	if len(window) == 0 {
 		return nil, noop, nil
@@ -254,6 +255,17 @@ func collect(sess session.Session) []*session.Event {
 		events = append(events, ev)
 	}
 	return events
+}
+
+// withoutToolSubBranchEvents drops the events that tools published on
+// sub-branches below branch, which agentName's prompt never shows. Left in, they
+// separate a call from its response, and a window cut at the branch change never
+// becomes self-contained.
+func withoutToolSubBranchEvents(events []*session.Event, branch, agentName string) []*session.Event {
+	callIDs := utils.FunctionCallIDs(events)
+	return slices.DeleteFunc(events, func(ev *session.Event) bool {
+		return ev != nil && utils.IsToolSubBranchEvent(branch, ev, agentName, callIDs)
+	})
 }
 
 // snapshotForSummarizer returns copies of the events to hand to third-party
