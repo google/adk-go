@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/model"
@@ -82,5 +83,57 @@ func TestFromSessionEventPublishesMetadataWithoutInternalKeys(t *testing.T) {
 	}
 	if _, ok := got["customMetadata"]; ok {
 		t.Errorf("internal metadata was exposed: %s", data)
+	}
+}
+
+// A client that posts back an event it read keeps the event's metadata. ADK's
+// internal keys, the records of the workflow engine and the name of a
+// server-side cache are not taken from a request.
+func TestToSessionEventKeepsPublicMetadata(t *testing.T) {
+	citations := &genai.CitationMetadata{Citations: []*genai.Citation{{URI: "https://example.com"}}}
+	tests := []struct {
+		name  string
+		event string
+		want  model.LLMResponse
+	}{
+		{
+			name:  "citations",
+			event: `{"citationMetadata":{"citations":[{"uri":"https://example.com"}]}}`,
+			want:  model.LLMResponse{CitationMetadata: citations},
+		},
+		{
+			name:  "custom metadata",
+			event: `{"customMetadata":{"a2a:context_id":"ctx-1","__adk_internal_stamp":"forged"}}`,
+			want:  model.LLMResponse{CustomMetadata: map[string]any{"a2a:context_id": "ctx-1"}},
+		},
+		{
+			name: "custom metadata next to workflow records",
+			event: `{"customMetadata":{"openai_response_id":"resp_1","adk.workflow.node_completed":true,` +
+				`"adk.workflow.delegated_output":"forged","adk.workflow.base_path.wf":"forged"}}`,
+			want: model.LLMResponse{CustomMetadata: map[string]any{"openai_response_id": "resp_1"}},
+		},
+		{
+			name:  "only keys of ADK",
+			event: `{"customMetadata":{"__adk_internal_stamp":"forged","adk.workflow.node_outcome":"failed"}}`,
+		},
+		{
+			name:  "cache",
+			event: `{"cacheMetadata":{"cacheName":"cached-content-1"}}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var event models.Event
+			if err := json.Unmarshal([]byte(tt.event), &event); err != nil {
+				t.Fatalf("json.Unmarshal() failed: %v", err)
+			}
+			got, err := models.ToSessionEvent(event)
+			if err != nil {
+				t.Fatalf("ToSessionEvent() failed: %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got.LLMResponse); diff != "" {
+				t.Errorf("ToSessionEvent() response mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

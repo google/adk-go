@@ -17,6 +17,7 @@ package models
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -123,9 +124,14 @@ func ToSessionEvent(event Event) (*session.Event, error) {
 		Routes:             event.Routes,
 		RequestedInput:     event.RequestedInput,
 		LLMResponse: model.LLMResponse{
-			AvgLogprobs:         event.AvgLogprobs,
-			Content:             event.Content,
-			GroundingMetadata:   event.GroundingMetadata,
+			AvgLogprobs:       event.AvgLogprobs,
+			Content:           event.Content,
+			GroundingMetadata: event.GroundingMetadata,
+			CitationMetadata:  event.CitationMetadata,
+			CustomMetadata:    importedCustomMetadata(event.CustomMetadata),
+			// CacheMetadata is deliberately not mapped inbound. It names a
+			// server-side cache that later turns reuse and delete, and a
+			// session without one creates its own.
 			UsageMetadata:       event.UsageMetadata,
 			Partial:             event.Partial,
 			TurnComplete:        event.TurnComplete,
@@ -208,6 +214,23 @@ func FromSessionEvent(event session.Event) Event {
 	}
 }
 
+// importedCustomMetadata returns the custom metadata that an event sent by a
+// client keeps, or nil if no key is left. Like adk-python's mark_restored, it
+// leaves out ADK's internal keys. It also leaves out the records of the workflow
+// engine (workflow/persistence.go), which tell a run what an earlier one did.
+func importedCustomMetadata(metadata map[string]any) map[string]any {
+	result := publicCustomMetadata(metadata)
+	maps.DeleteFunc(result, func(key string, _ any) bool {
+		return strings.HasPrefix(key, "adk.workflow.")
+	})
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
+// publicCustomMetadata returns a copy of metadata without ADK's internal keys,
+// or nil if no key is left.
 func publicCustomMetadata(metadata map[string]any) map[string]any {
 	var result map[string]any
 	for key, value := range metadata {
