@@ -16,6 +16,7 @@ package mcptoolset
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -99,7 +100,7 @@ func TestToMCPTool(t *testing.T) {
 				"type": "object",
 				"properties": map[string]any{
 					"email": map[string]any{"type": "string"},
-					"age":   map[string]any{"type": "integer"},
+					"age":   map[string]any{"type": "integer", "x-mcp-header": "Age", "default": 18},
 					"tags": map[string]any{
 						"type":  "array",
 						"items": map[string]any{"type": "string"},
@@ -210,7 +211,7 @@ func TestToMCPTool(t *testing.T) {
 			},
 		},
 		{
-			name: "tool with a nullable JSON schema parameter",
+			name: "rewriting a nullable JSON schema preserves a large integer default",
 			tool: &stubToolWithDecl{
 				name:        "search",
 				description: "Searches a database",
@@ -228,6 +229,7 @@ func TestToMCPTool(t *testing.T) {
 							"limit": map[string]any{
 								"type":        "integer",
 								"description": "Maximum number of results",
+								"default":     int64(9007199254740993),
 							},
 						},
 						"required": []any{"query"},
@@ -247,6 +249,7 @@ func TestToMCPTool(t *testing.T) {
 						"limit": map[string]any{
 							"type":        "integer",
 							"description": "Maximum number of results",
+							"default":     json.Number("9007199254740993"),
 						},
 					},
 					"required": []any{"query"},
@@ -287,7 +290,7 @@ func TestToMCPTool(t *testing.T) {
 			},
 		},
 		{
-			name: "tool with complex nested schema",
+			name: "nested schema with a header and no nullable keywords is returned unchanged",
 			tool: &stubToolWithDecl{
 				name:        "create_user",
 				description: "Creates a new user",
@@ -365,6 +368,37 @@ func TestToMCPTool(t *testing.T) {
 				Name:        "empty_map",
 				Description: "Empty schema",
 				InputSchema: map[string]any{"type": "object"},
+			},
+		},
+		{
+			name: "nullable root stays an object",
+			tool: &stubToolWithDecl{
+				name: "root",
+				decl: &genai.FunctionDeclaration{
+					ParametersJsonSchema: map[string]any{"type": "object", "nullable": true},
+				},
+			},
+			want: &mcp.Tool{Name: "root", InputSchema: map[string]any{"type": "object"}},
+		},
+		{
+			name: "nullable root keeps its reference",
+			tool: &stubToolWithDecl{
+				name: "root_ref",
+				decl: &genai.FunctionDeclaration{
+					ParametersJsonSchema: map[string]any{
+						"nullable": true,
+						"$ref":     "#/$defs/input",
+						"$defs":    map[string]any{"input": map[string]any{"type": "object"}},
+					},
+				},
+			},
+			want: &mcp.Tool{
+				Name: "root_ref",
+				InputSchema: map[string]any{
+					"type":  "object",
+					"$ref":  "#/$defs/input",
+					"$defs": map[string]any{"input": map[string]any{"type": "object"}},
+				},
 			},
 		},
 		{
@@ -579,8 +613,20 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 		},
 	}
 
+	headerTool := &stubToolWithDecl{
+		name: "route",
+		decl: &genai.FunctionDeclaration{
+			ParametersJsonSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"region": map[string]any{"type": "string", "x-mcp-header": "Region", "nullable": true},
+				},
+			},
+		},
+	}
+
 	// server.AddTool panics on a schema it rejects, failing the test.
-	for _, adkTool := range []tool.Tool{fnTool, paramTool, noDeclTool, ptrTool, typedNilTool, typelessTool} {
+	for _, adkTool := range []tool.Tool{fnTool, paramTool, noDeclTool, ptrTool, typedNilTool, typelessTool, headerTool} {
 		mcpTool, err := ToMCPTool(adkTool)
 		if err != nil {
 			t.Fatalf("ToMCPTool(%q) error = %v", adkTool.Name(), err)
@@ -612,8 +658,8 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 		gotByName[tool.Name] = tool
 	}
 
-	if len(gotByName) != 6 {
-		t.Fatalf("ListTools() returned %d tools, want 6", len(gotByName))
+	if len(gotByName) != 7 {
+		t.Fatalf("ListTools() returned %d tools, want 7", len(gotByName))
 	}
 
 	wantWeatherSchema := map[string]any{
@@ -668,6 +714,16 @@ func TestToMCPToolServerRegistration(t *testing.T) {
 
 	if diff := cmp.Diff(map[string]any{"type": "object"}, gotByName["typed_nil"].InputSchema); diff != "" {
 		t.Errorf("typed_nil InputSchema mismatch (-want +got):\n%s", diff)
+	}
+
+	wantHeaderSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"region": map[string]any{"type": "string", "x-mcp-header": "Region"},
+		},
+	}
+	if !cmp.Equal(wantHeaderSchema, gotByName["route"].InputSchema) {
+		t.Error("ListTools() did not preserve the scalar header parameter")
 	}
 
 	wantTypelessSchema := map[string]any{

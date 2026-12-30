@@ -20,10 +20,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
 )
 
@@ -140,7 +140,7 @@ func acceptNull(node map[string]any) {
 	enum, hasEnum := node["enum"].([]any)
 	if value, ok := node["const"]; ok {
 		delete(node, "const")
-		matches := !hasEnum || slices.ContainsFunc(enum, func(v any) bool { return reflect.DeepEqual(v, value) })
+		matches := !hasEnum || slices.ContainsFunc(enum, func(v any) bool { return jsonschema.Equal(v, value) })
 		enum, hasEnum = nil, true
 		if matches {
 			enum = []any{value}

@@ -43,8 +43,9 @@ import (
 // or a typed-nil one) or allows it among other types (for example
 // ["null", "object"], which functiontool infers for a pointer argument). It
 // returns an error when the schema is not a JSON object or its top-level type
-// excludes "object", so a returned tool is always accepted by
-// [mcp.Server.AddTool].
+// excludes "object". Nullable parameters accept null, except that properties
+// bound to headers (x-mcp-header) keep the scalar type [mcp.Server.AddTool]
+// requires.
 //
 // ToMCPTool builds only the tool definition. The caller supplies the
 // [mcp.ToolHandler] that runs the tool's logic when the server receives a
@@ -120,6 +121,14 @@ func objectInputSchema(schema any) (any, error) {
 	// A nullable root must still be an object, even when it has a $ref.
 	_, nullableRoot := m["nullable"]
 	delete(m, "nullable")
+	// adk-python widens nullable header types. The Go MCP SDK requires them
+	// to stay scalar. Marking them non-nullable lets the converter below
+	// report the removal of the keyword.
+	schemautil.Walk(m, func(node map[string]any) {
+		if _, header := node["x-mcp-header"]; header && node["nullable"] == true {
+			node["nullable"] = false
+		}
+	})
 	changed := schemautil.NullableToJSONSchema(m)
 	switch typ := m["type"].(type) {
 	case nil:
