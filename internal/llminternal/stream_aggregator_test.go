@@ -2338,3 +2338,101 @@ func TestStreamingResponseAggregator_PreservesErrorAcrossTrailingUsageChunk(t *t
 		t.Errorf("UsageMetadata.TotalTokenCount = %+v, want 19", final.UsageMetadata)
 	}
 }
+
+func TestStreamingResponseAggregator_ErrorFieldResetSemantics(t *testing.T) {
+	tests := []struct {
+		name             string
+		chunks           []*genai.GenerateContentResponse
+		wantFinishReason genai.FinishReason
+		wantErrorCode    string
+		wantErrorMessage string
+	}{
+		{
+			name: "later_error_without_message_clears_earlier_message",
+			chunks: []*genai.GenerateContentResponse{
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason:  genai.FinishReasonMalformedFunctionCall,
+						FinishMessage: "msg A",
+					}},
+				},
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonUnexpectedToolCall,
+					}},
+				},
+			},
+			wantFinishReason: genai.FinishReasonUnexpectedToolCall,
+			wantErrorCode:    "UNEXPECTED_TOOL_CALL",
+			wantErrorMessage: "",
+		},
+		{
+			name: "error_followed_by_text_with_max_tokens_clears_error_fields",
+			chunks: []*genai.GenerateContentResponse{
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason:  genai.FinishReasonMalformedFunctionCall,
+						FinishMessage: "msg A",
+					}},
+				},
+				{
+					Candidates: []*genai.Candidate{{
+						Content: &genai.Content{
+							Role:  genai.RoleModel,
+							Parts: []*genai.Part{{Text: "partial text"}},
+						},
+						FinishReason: genai.FinishReasonMaxTokens,
+					}},
+				},
+			},
+			wantFinishReason: genai.FinishReasonMaxTokens,
+			wantErrorCode:    "",
+			wantErrorMessage: "",
+		},
+		{
+			name: "trailing_stop_clears_earlier_error_fields",
+			chunks: []*genai.GenerateContentResponse{
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason:  genai.FinishReasonMalformedFunctionCall,
+						FinishMessage: "msg A",
+					}},
+				},
+				{
+					Candidates: []*genai.Candidate{{
+						FinishReason: genai.FinishReasonStop,
+					}},
+				},
+			},
+			wantFinishReason: genai.FinishReasonStop,
+			wantErrorCode:    "",
+			wantErrorMessage: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agg := llminternal.NewStreamingResponseAggregator()
+			for _, chunk := range tt.chunks {
+				for _, err := range agg.ProcessResponse(t.Context(), chunk) {
+					if err != nil {
+						t.Fatalf("ProcessResponse() error = %v", err)
+					}
+				}
+			}
+			final := agg.Close()
+			if final == nil {
+				t.Fatal("Close() returned nil, want final aggregated response")
+			}
+			if final.FinishReason != tt.wantFinishReason {
+				t.Errorf("FinishReason = %q, want %q", final.FinishReason, tt.wantFinishReason)
+			}
+			if final.ErrorCode != tt.wantErrorCode {
+				t.Errorf("ErrorCode = %q, want %q", final.ErrorCode, tt.wantErrorCode)
+			}
+			if final.ErrorMessage != tt.wantErrorMessage {
+				t.Errorf("ErrorMessage = %q, want %q", final.ErrorMessage, tt.wantErrorMessage)
+			}
+		})
+	}
+}

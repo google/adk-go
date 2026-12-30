@@ -98,10 +98,8 @@ func (s *streamingResponseAggregator) aggregateResponse(llmResponse *model.LLMRe
 	if llmResponse.FinishReason != "" {
 		s.finishReason = llmResponse.FinishReason
 	}
-	if llmResponse.ErrorCode != "" {
+	if llmResponse.FinishReason != "" || llmResponse.ErrorCode != "" || llmResponse.ErrorMessage != "" {
 		s.errorCode = llmResponse.ErrorCode
-	}
-	if llmResponse.ErrorMessage != "" {
 		s.errorMessage = llmResponse.ErrorMessage
 	}
 	llmResponse.Partial = true
