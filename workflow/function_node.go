@@ -19,8 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
@@ -133,7 +136,8 @@ func NewEmittingFunctionNodeWithSchema[IN, OUT any](name string, fn EmittingFunc
 // receives a struct-of-parameters loaded from ctx.state. Field names
 // default to the Go field name; override with a struct tag
 // `state:"my_key"`. A field tagged `state:"node_input"` (or named
-// "NodeInput") receives the raw predecessor output instead.
+// "NodeInput") receives the raw predecessor output instead. A json tag
+// does not change which value a field receives.
 //
 // Params must be a struct type.
 func NewFunctionNodeFromState[Params, OUT any](
@@ -151,8 +155,8 @@ func NewFunctionNodeFromState[Params, OUT any](
 	var stateFieldNames []string
 
 	type fieldBinding struct {
-		fieldName string
-		stateKey  string
+		field    reflect.StructField
+		stateKey string
 	}
 	var bindings []fieldBinding
 
@@ -182,8 +186,8 @@ func NewFunctionNodeFromState[Params, OUT any](
 			nodeInputField = field
 		} else {
 			bindings = append(bindings, fieldBinding{
-				fieldName: field.Name,
-				stateKey:  stateKey,
+				field:    field,
+				stateKey: stateKey,
 			})
 			stateFieldNames = append(stateFieldNames, stateKey)
 		}
@@ -212,18 +216,27 @@ func NewFunctionNodeFromState[Params, OUT any](
 
 	wrappedFn := func(ctx agent.Context, input any) (any, error) {
 		sessionState := ctx.Session().State()
-		stateMap := make(map[string]any)
+		// Params is decoded from stateMap, so its keys are the fields' JSON names.
+		// A field tagged `json:"-"` has none and is set on its own from hidden.
+		stateMap, hidden := make(map[string]any), make(map[string]any)
+		bind := func(f reflect.StructField, val any) {
+			if f.Tag.Get("json") == "-" {
+				hidden[f.Name] = val
+			} else {
+				stateMap[jsonFieldName(f)] = val
+			}
+		}
 
 		for _, b := range bindings {
 			val, err := sessionState.Get(b.stateKey)
 			if err != nil {
-				return nil, fmt.Errorf("missing state value for required field %q (state key %q): %w", b.fieldName, b.stateKey, err)
+				return nil, fmt.Errorf("missing state value for required field %q (state key %q): %w", b.field.Name, b.stateKey, err)
 			}
-			stateMap[b.fieldName] = val
+			bind(b.field, val)
 		}
 
 		if hasNodeInput {
-			stateMap[nodeInputField.Name] = input
+			bind(nodeInputField, input)
 		}
 
 		p, err := typeutil.ConvertToWithJSONSchema[any, Params](stateMap, nil)
@@ -231,12 +244,17 @@ func NewFunctionNodeFromState[Params, OUT any](
 			if typeErr, ok := errors.AsType[*json.UnmarshalTypeError](err); ok {
 				parts := strings.Split(typeErr.Field, ".")
 				fieldName := parts[len(parts)-1]
-				if hasNodeInput && fieldName == nodeInputField.Name {
+				if hasNodeInput && fieldName == jsonFieldName(nodeInputField) {
 					return nil, fmt.Errorf("new function node from state: invalid input type for node_input: %w", err)
 				}
 				return nil, fmt.Errorf("failed to convert state value to field %q: %w", fieldName, err)
 			}
 			return nil, fmt.Errorf("failed to convert state to Params: %w", err)
+		}
+		for _, name := range slices.Sorted(maps.Keys(hidden)) {
+			if err := decodeField(&p, name, hidden[name]); err != nil {
+				return nil, fmt.Errorf("failed to convert state value to field %q: %w", name, err)
+			}
 		}
 
 		output, err := fn(ctx, p)
@@ -251,6 +269,30 @@ func NewFunctionNodeFromState[Params, OUT any](
 		fn:              wrappedFn,
 		stateFieldNames: stateFieldNames,
 	}, nil
+}
+
+// jsonFieldName returns the name under which encoding/json decodes f, a field
+// that is not tagged `json:"-"`.
+func jsonFieldName(f reflect.StructField) string {
+	name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+	// encoding/json ignores a name with any other character (isValidTag).
+	invalid := func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", r)
+	}
+	if name == "" || strings.ContainsFunc(name, invalid) {
+		return f.Name
+	}
+	return name
+}
+
+// decodeField sets the named field of the struct p points to from v, through
+// JSON. It is for fields that encoding/json skips when it decodes the struct.
+func decodeField(p any, name string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, reflect.ValueOf(p).Elem().FieldByName(name).Addr().Interface())
 }
 
 // newFunctionNodeWithResolvedSchemas is an internal constructor that consumes already resolved schemas.
