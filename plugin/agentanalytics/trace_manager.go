@@ -4759,20 +4759,19 @@ func (inv *invocationTrace) launcherLockedCounted(act any, excluded []bool) (int
 //     root -> worker-outer -> mid -> {worker-a -> sel-a, worker-b -> sel-b}),
 //     the returned witnesses are [worker-a, worker-b] and tree.enclosing stops
 //     at mid rather than demoting above worker-outer to root.
-//   - When selected has a non-empty node path containing id.path, only spans
-//     at or below selected's branch and path qualify, except that when id.path
-//     equals selected.path and selected inherited selected.path rather than
-//     opening a branch-scoped node there (either not a workflow agent, or its
-//     parent agent shares selected.path), branch-compatible peers on the exact
-//     same selected.path remain eligible. Once id enters a deeper node path
-//     below selected.path, peers left at selected.path on another branch no
-//     longer qualify.
+//   - When selected has a non-empty node path enclosing id.path, a compatible
+//     span deeper than selected.path or a workflow matching the next path
+//     segment can also have launched id, even on an ancestor branch. Other
+//     spans at selected.path must be on or below selected's branch unless
+//     id and selected share an inherited path (see spanQualifiesForOwner).
+//     Above selected.path, match the nearest enclosing workflow even
+//     through agent wrappers or multiple dynamic node segments.
 //   - When selected is a workflow activation (at empty or non-empty caller path
 //     selected.path) and insideWorkflowNode(id.path, selected) matches an exact
 //     "<selected.name>@1" path segment right below selected.path, only spans
 //     at or below selected.path that either satisfy insideWorkflowNode(id.path,
-//     rec) (such as competing activations of the same workflow on any branch,
-//     including default) or sit on a strictly deeper enclosing path
+//     rec) (such as competing activations of the same workflow on branches
+//     containing id.branch) or sit on a strictly deeper enclosing path
 //     (rec.path != selected.path && atOrBelowPath(id.path, rec.path)) qualify,
 //     keeping competing workflow activations eligible while excluding
 //     unrelated peers on selected.path (including default-branch peers).
@@ -4861,7 +4860,9 @@ func (inv *invocationTrace) parentForRunLocked(id identity, exclude map[string]b
 					seenAmbiguous = make(map[*spanRecord]bool)
 				}
 				seenAmbiguous[recs[0]] = true
-				if !hasQual {
+				// Exact peers use only the group members, even when a
+				// later group on this walk needs the full index.
+				if !hasQual && !isPeerLookalikeGroup(recs, id) {
 					qual = inv.buildQualifyingIndexLocked(tree, exclude, id, selected)
 					inv.lastLookalikeInspections += qual.inspections
 					hasQual = true
@@ -4897,6 +4898,39 @@ func isPeerLookalikeGroup(recs []*spanRecord, id identity) bool {
 	return r0.name == id.agentName && r0.branch == id.branch && r0.path == id.path
 }
 
+// A concurrent run of the enclosing workflow may still be executing a
+// function node without an open child agent. Do not count outer workflows
+// that merely match an earlier segment of the same path.
+func directlyEnclosesSelected(rec, selected *spanRecord, path string) bool {
+	if !insideWorkflowNode(selected.path, rec) {
+		return false
+	}
+	rest := selected.path
+	if rec.path != "" {
+		rest = rest[len(rec.path)+1:]
+	}
+	if len(rest) == len(rec.name)+len("@1") {
+		if path == selected.path {
+			return true
+		}
+		if !hasPathSegmentPrefix(path, selected.path) {
+			return false
+		}
+		// A deeper workflow or selected's own agent node rules out an idle run.
+		node := path[len(selected.path)+1:]
+		return !strings.Contains(node, "/") && node != selected.name+"@1"
+	}
+	// A detached child can outlive its AgentNode or run deeper inside a
+	// dynamic node. Only the nearest enclosing workflow can distinguish
+	// competing runs from outer callers. Skip intervening agent wrappers.
+	for anc := selected.parent; anc != nil && anc.kind == spanKindAgent; anc = anc.parent {
+		if insideWorkflowNode(selected.path, anc) {
+			return anc.name == rec.name && anc.path == rec.path
+		}
+	}
+	return false
+}
+
 func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity, selected *spanRecord, requireSelected, requireWorkflowNode bool) bool {
 	if exclude[rec.spanID] ||
 		!withinBranch(id.branch, rec.branch) || !withinPath(id.path, rec.path, rec.name == id.agentName) {
@@ -4909,9 +4943,19 @@ func spanQualifiesForOwner(rec *spanRecord, exclude map[string]bool, id identity
 	// branch stay eligible.
 	inheritedPath := selected != nil && id.path == selected.path && (!selected.isWorkflow ||
 		(selected.parent != nil && selected.parent.kind == spanKindAgent && selected.parent.path == selected.path))
-	if requireSelected && (!atOrBelowPath(rec.path, selected.path) ||
-		(!withinBranch(rec.branch, selected.branch) && !(inheritedPath && rec.path == selected.path))) {
-		return false
+	if requireSelected {
+		if rec.path != selected.path {
+			if !atOrBelowPath(id.path, rec.path) {
+				return false
+			}
+			return atOrBelowPath(rec.path, selected.path) || directlyEnclosesSelected(rec, selected, id.path)
+		}
+		// A matching workflow or a deeper enclosing span is evidence that
+		// this worker entered the node. An idle peer at the caller is not.
+		if !inheritedPath &&
+			!withinBranch(rec.branch, selected.branch) && !insideWorkflowNode(id.path, rec) {
+			return false
+		}
 	}
 	if requireWorkflowNode {
 		selectedPath := ""
@@ -5118,7 +5162,8 @@ func checkQualifyingGap(tree *openSpanTree, stack []*spanRecord, qual *qualifyin
 // witnesses to dst together with the exact number of visited positions/member
 // steps only when at least two members match on their own (or when recs shares
 // id's own (agentName, branch, path), in which case all non-excluded members
-// are appended as peers). For each matched member k, when another member
+// are appended as peers and qual may be a zero value). For each matched
+// member k, when another member
 // follows inside k's subtree (tree.tin[mIdxs[k+1]] <= tree.tout[mIdx]), k
 // appends first[k] and last[k] (omitting last[k] if equal) so tree.enclosing
 // stops at their nearest common ancestor inside k when possible, or above k
@@ -5127,7 +5172,6 @@ func checkQualifyingGap(tree *openSpanTree, stack []*spanRecord, qual *qualifyin
 // prebuilt openSpanTree, qualifyingIndex, and sufficient dst capacity.
 // inv.mu must be held.
 func (inv *invocationTrace) appendPossibleOwnersWithIndexLocked(dst []*spanRecord, tree *openSpanTree, exclude map[string]bool, qual *qualifyingIndex, recs []*spanRecord, id identity) ([]*spanRecord, int) {
-	beforeQualInsp := qual.inspections
 	var mIdxBuf [16]int
 	mIdxs, steps := collectSortedGroupMemberIdxs(mIdxBuf[:0], tree, recs)
 	if len(mIdxs) < 2 {
@@ -5146,6 +5190,7 @@ func (inv *invocationTrace) appendPossibleOwnersWithIndexLocked(dst []*spanRecor
 		}
 		return dst, steps
 	}
+	beforeQualInsp := qual.inspections
 	var firstBuf, lastBuf [16]*spanRecord
 	var first, last []*spanRecord
 	if len(mIdxs) <= len(firstBuf) {

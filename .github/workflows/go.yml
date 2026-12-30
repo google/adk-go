@@ -68,6 +68,25 @@ jobs:
     - name: Test
       working-directory: ${{ matrix.module }}
       run: go test -race -mod=readonly -v -count=1 -shuffle=on ./...
+
+    - name: Allocation Budget Tests
+      if: matrix.module == './plugin/agentanalytics'
+      working-directory: ${{ matrix.module }}
+      shell: bash
+      run: |
+        tests=(
+          TestParentForRunLocked_NestedLookalikeNearestOwner/appendPossibleOwnersWithIndexLocked_allocates_nothing_for_up_to_16_nested_lookalikes
+          TestParentForRunLocked_DistinctOpenSpansAllocateNothing
+          TestParentForRunLocked_EmptyCallerPathWorkflowDescendant/insideWorkflowNode_edges_and_zero_allocs
+          TestForceEndInvocation_EvictedRunNeedsNoUUIDAndDeletesEvicted
+          TestRetireLateSettledLocked_FastSkipWith2048LiveActivations
+        )
+        # Run each enclosing test and fail if a guard was renamed or skipped.
+        pattern=$(IFS='|'; echo "${tests[*]%%/*}")
+        go test -mod=readonly -count=1 -v -run "^($pattern)$" . | tee "$RUNNER_TEMP/allocations.log"
+        for test in "${tests[@]}"; do
+          grep -F -- "--- PASS: $test " "$RUNNER_TEMP/allocations.log"
+        done
   
   lint:
     needs: discover
