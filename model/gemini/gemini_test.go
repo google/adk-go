@@ -1926,3 +1926,92 @@ func TestNewModel_GeminiAPIVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateContentMixedToolInvocations(t *testing.T) {
+	function := &genai.Tool{FunctionDeclarations: []*genai.FunctionDeclaration{{Name: "lookup"}}}
+	search := &genai.Tool{GoogleSearch: &genai.GoogleSearch{}}
+	mixed := []*genai.Tool{search, function}
+	on, off := new(true), new(false)
+	calling := &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeValidated}}
+	const current = "gemini-3-flash-preview"
+
+	for _, tt := range []struct {
+		name, model string
+		tools       []*genai.Tool
+		config      *genai.ToolConfig
+		wantFlag    *bool
+		vertex      bool
+	}{
+		{name: "search", model: current, tools: mixed, wantFlag: on},
+		{name: "maps", model: "models/gemini-3.1-pro-preview", tools: []*genai.Tool{function, nil, {GoogleMaps: &genai.GoogleMaps{}}}, wantFlag: on},
+		{name: "url context", model: "gemini-4-neon", tools: []*genai.Tool{function, {URLContext: &genai.URLContext{}}}, wantFlag: on},
+		{name: "file search", model: "gemini-flash-latest", tools: []*genai.Tool{function, {FileSearch: &genai.FileSearch{}}}, wantFlag: on},
+		{name: "code execution", model: "gemini-neon", tools: []*genai.Tool{function, {CodeExecution: &genai.ToolCodeExecution{}}}, wantFlag: on},
+		{name: "non-Gemini name", model: "gemma-4-31b-it", tools: mixed, wantFlag: on},
+		{name: "preserve function calling mode", model: current, tools: mixed, config: calling, wantFlag: on},
+		{name: "disabled", model: current, tools: mixed, config: &genai.ToolConfig{IncludeServerSideToolInvocations: off}, wantFlag: off},
+		{name: "already enabled", model: current, tools: mixed, config: &genai.ToolConfig{IncludeServerSideToolInvocations: on}, wantFlag: on},
+		{name: "old numbered model", model: "models/gemini-2.0rc1-flash", tools: mixed},
+		{name: "old version with v prefix", model: "gemini-v2.5-flash", tools: mixed},
+		{name: "release candidate", model: "gemini-3.1rc1-flash", tools: mixed, wantFlag: on},
+		{name: "development version", model: "gemini-3.0.dev1-flash", tools: mixed, wantFlag: on},
+		{name: "old alias", model: "gemini-live-2.5-flash-native-audio", tools: mixed},
+		{name: "invalid version", model: "gemini-3oops", tools: mixed},
+		{name: "search alone", model: current, tools: []*genai.Tool{search}},
+		{name: "empty declarations", model: current, tools: []*genai.Tool{{GoogleSearch: search.GoogleSearch, FunctionDeclarations: []*genai.FunctionDeclaration{}}}},
+		{name: "function alone", model: current, tools: []*genai.Tool{function}},
+		{name: "other native tool", model: current, tools: []*genai.Tool{function, {ComputerUse: &genai.ComputerUse{}}}},
+		{name: "Vertex AI", model: current, tools: mixed, vertex: true},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tt.name, stream), func(t *testing.T) {
+				transport := &fakeTransport{bodies: [][]byte{geminiText}}
+				backend := genai.BackendGeminiAPI
+				if tt.vertex {
+					backend = genai.BackendVertexAI
+				}
+				llm := newFakeModelOn(t, backend, transport)
+				cfg := &genai.GenerateContentConfig{Tools: tt.tools, ToolConfig: tt.config}
+				original := llminternal.CloneGenerateContentConfig(cfg)
+				req := &model.LLMRequest{Model: tt.model, Contents: genai.Text("hello"), Config: cfg}
+				for _, err := range llm.GenerateContent(t.Context(), req, stream) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if req.Config != cfg || cfg.ToolConfig != tt.config || !cmp.Equal(original.ToolConfig, cfg.ToolConfig) {
+					t.Error("GenerateContent changed the caller's tool configuration")
+				}
+				if len(transport.requests) != 1 {
+					t.Fatalf("sent %d requests, want 1", len(transport.requests))
+				}
+				var sent struct {
+					Tools      []*genai.Tool
+					ToolConfig *genai.ToolConfig
+				}
+				if err := json.Unmarshal(transport.requests[0], &sent); err != nil {
+					t.Fatal(err)
+				}
+				// The SDK serializes nil entries in the tools slice as empty objects.
+				for i, tool := range original.Tools {
+					if tool == nil {
+						original.Tools[i] = &genai.Tool{}
+					}
+				}
+				if !cmp.Equal(original.Tools, sent.Tools, cmpopts.EquateEmpty()) {
+					t.Error("outgoing request changed the tool declarations")
+				}
+				want := original.ToolConfig
+				if tt.wantFlag != nil {
+					if want == nil {
+						want = &genai.ToolConfig{}
+					}
+					want.IncludeServerSideToolInvocations = tt.wantFlag
+				}
+				if diff := cmp.Diff(want, sent.ToolConfig); diff != "" {
+					t.Errorf("outgoing toolConfig mismatch (-want +got):\n%s", diff)
+				}
+			})
+		}
+	}
+}
