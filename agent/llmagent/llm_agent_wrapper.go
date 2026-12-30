@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -64,7 +65,7 @@ import (
 //     Agent.Run on each iteration it scans the session for unresolved
 //     task delegations (task FCs from this coordinator without a
 //     matching FR), dispatches each via workflow.RunNode under a
-//     stable WithRunID(fc.ID), and synthesizes a user-role FR event so
+//     stable run ID per call, and synthesizes a user-role FR event so
 //     the LLM sees the task result on the next round. The loop ends
 //     when the LLM finishes without delegating. transfer_to_agent is
 //     handled in-process by llmagent.Run (forwarded through the same
@@ -372,84 +373,85 @@ func isFinishTaskSuccessFR(ev *session.Event) bool {
 	return false
 }
 
-// extractTaskDelegationFCs returns task-delegation FCs in this event.
-// A task-delegation FC is one whose tool is a TaskAgentTool.
-func extractTaskDelegationFCs(ev *session.Event, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
-	if ev == nil {
-		return nil
-	}
-	var out []*genai.FunctionCall
-	for _, fc := range utils.FunctionCalls(ev.Content) {
-		if fc == nil || fc.ID == "" {
-			continue
-		}
-		if isTaskDelegationTool(toolsDict, fc.Name) {
-			out = append(out, fc)
-		}
-	}
-	return out
+type taskDelegation struct {
+	call        *genai.FunctionCall
+	runID       string
+	parentScope string
 }
 
-// findUnresolvedTaskDelegations walks session events and returns task FCs
-// from owner without a matching FR.
-//
-// Sequential dispatch means at most one unresolved task delegation at a
-// time, but we return a slice so the caller can iterate uniformly.
-//
-// A chat coordinator's conversation persists across user turns; each turn
-// produces a fresh scope, so filtering by the current turn's scope would
-// hide the coordinator's own FC from a prior turn. Author + tool-name
-// filtering is sufficient.
-func findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict map[string]tool.Tool) []*genai.FunctionCall {
+type taskKey struct{ name, id string }
+
+// The scheduler caches by child name and run ID. Unlike adk-python, give
+// repeated calls distinct IDs to avoid returning an earlier task's output.
+// Count per child so removing a sibling cannot renumber a paused task.
+type taskRunIDs map[taskKey]int
+
+func (ids taskRunIDs) assign(fc *genai.FunctionCall) taskDelegation {
+	key := taskKey{fc.Name, fc.ID}
+	run := key
+	for ids[run] != 0 {
+		ids[key]++
+		run.id = fmt.Sprintf("%s:%d", fc.ID, ids[key])
+	}
+	// The model can also supply a generated ID literally.
+	ids[run] = 1
+	return taskDelegation{call: fc, runID: run.id}
+}
+
+// findUnresolvedTaskDelegations replays the coordinator's calls across user
+// turns. Each response closes only the first outstanding call it answers,
+// in dispatch order, even when several calls share an ID.
+func (ids taskRunIDs) findUnresolvedTaskDelegations(sess session.Session, owner string, toolsDict map[string]tool.Tool) []taskDelegation {
 	if sess == nil {
 		return nil
 	}
-	// pendingFCs preserves discovery order (the order the LLM emitted
-	// the FCs); fcOrder maps FC id → its index in pendingFCs so we can
-	// drop entries when we later see a matching FR.
-	var pendingFCs []*genai.FunctionCall
-	fcOrder := map[string]int{}
-	resolvedIDs := map[string]struct{}{}
-
+	var tasks []taskDelegation
+	pending := make(map[taskKey][]int)
 	for ev := range sess.Events().All() {
-		if ev == nil || ev.Content == nil {
+		if ev == nil || ev.Partial {
 			continue
 		}
 		if ev.Author != owner && ev.Author != "user" {
+			// Older coordinators always ran the child under its literal call
+			// ID. A child event in that scope after a still-pending call
+			// pins its original run path, even if the ID now needs a suffix.
+			if q := pending[taskKey{ev.Author, ev.IsolationScope}]; len(q) > 0 {
+				tasks[q[0]].runID = ev.IsolationScope
+			}
 			continue
 		}
-		for _, p := range ev.Content.Parts {
-			if p == nil {
+		if ev.Content == nil {
+			continue
+		}
+		for _, part := range ev.Content.Parts {
+			if part == nil {
 				continue
 			}
-			if fc := p.FunctionCall; fc != nil && fc.ID != "" && isTaskDelegationTool(toolsDict, fc.Name) {
-				if _, seen := fcOrder[fc.ID]; !seen {
-					fcOrder[fc.ID] = len(pendingFCs)
-					pendingFCs = append(pendingFCs, fc)
+			if fc := part.FunctionCall; ev.Author == owner && isTaskDelegation(fc, toolsDict) {
+				key := taskKey{fc.Name, fc.ID}
+				pending[key] = append(pending[key], len(tasks))
+				task := ids.assign(fc)
+				task.parentScope = ev.IsolationScope
+				tasks = append(tasks, task)
+			}
+			if fr := part.FunctionResponse; fr != nil {
+				// A user may be answering a tool inside the delegated task.
+				key := taskKey{fr.Name, fr.ID}
+				if q := pending[key]; len(q) > 0 && tasks[q[0]].parentScope == ev.IsolationScope {
+					tasks[q[0]].call = nil
+					pending[key] = q[1:]
 				}
 			}
-			if fr := p.FunctionResponse; fr != nil && fr.ID != "" {
-				resolvedIDs[fr.ID] = struct{}{}
-			}
 		}
 	}
-
-	out := make([]*genai.FunctionCall, 0, len(pendingFCs))
-	for _, fc := range pendingFCs {
-		if _, done := resolvedIDs[fc.ID]; done {
-			continue
-		}
-		out = append(out, fc)
-	}
-	return out
+	return slices.DeleteFunc(tasks, func(task taskDelegation) bool { return task.call == nil })
 }
 
-func isTaskDelegationTool(toolsDict map[string]tool.Tool, name string) bool {
-	t, ok := toolsDict[name]
-	if !ok {
+func isTaskDelegation(fc *genai.FunctionCall, toolsDict map[string]tool.Tool) bool {
+	if fc == nil || fc.ID == "" {
 		return false
 	}
-	_, ok = t.(*workflowinternal.TaskAgentTool)
+	_, ok := toolsDict[fc.Name].(*workflowinternal.TaskAgentTool)
 	return ok
 }
 
@@ -484,7 +486,8 @@ func safeCanonicalToolsDict(a agent.Agent) map[string]tool.Tool {
 	return out
 }
 
-func dispatchTaskFC(parentAgent agent.Agent, fc *genai.FunctionCall, ctx agent.Context) (any, error) {
+func dispatchTaskFC(parentAgent agent.Agent, task taskDelegation, ctx agent.Context) (any, error) {
+	fc := task.call
 	if fc == nil {
 		return nil, fmt.Errorf("dispatchTaskFC: nil function call")
 	}
@@ -496,15 +499,18 @@ func dispatchTaskFC(parentAgent agent.Agent, fc *genai.FunctionCall, ctx agent.C
 	if err != nil {
 		return nil, fmt.Errorf("dispatchTaskFC: build node for %q: %w", fc.Name, err)
 	}
-	out, err := workflow.RunNode[any](ctx, node, fc.Args,
-		workflow.WithRunID(fc.ID),
-		workflow.WithIsolationScope(fc.ID),
+	scope := fc.ID
+	if task.runID != fc.ID {
+		// A transfer can reach this coordinator through a different node on
+		// resume. Its name stays stable, and WithRunID rejects '/' and '@'
+		// in literal IDs, keeping generated scopes distinct.
+		scope = parentAgent.Name() + "/" + fc.Name + "@" + task.runID
+	}
+	return workflow.RunNode[any](ctx, node, fc.Args,
+		workflow.WithRunID(task.runID),
+		workflow.WithIsolationScope(scope),
 		workflow.WithRaiseOnWait(),
 	)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // synthesizeTaskFREvent builds the synthesized FR event for a completed
@@ -587,8 +593,8 @@ func runSingleTurn(a agent.Agent, ic agent.InvocationContext, yield func(*sessio
 func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error) bool) {
 	toolsDict := safeCanonicalToolsDict(a)
 
-	dispatchAndYield := func(fc *genai.FunctionCall) (ok bool) {
-		out, err := dispatchTaskFC(a, fc, ctx)
+	dispatchAndYield := func(task taskDelegation) (ok bool) {
+		out, err := dispatchTaskFC(a, task, ctx)
 		if err != nil {
 			if errors.Is(err, workflow.ErrNodeInterrupted) {
 				// Task sub-agent paused on a long-running tool
@@ -639,13 +645,14 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			// reply in its conversation history.
 			return false
 		}
-		return yield(synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out), nil)
+		return yield(synthesizeTaskFREvent(ctx, ctx.InvocationID(), task.call, out), nil)
 	}
 
 	// Step 1: pre-LLM scan for unresolved task FCs from prior turns.
-	unresolved := findUnresolvedTaskDelegations(ctx.Session(), a.Name(), toolsDict)
-	for _, fc := range unresolved {
-		if !dispatchAndYield(fc) {
+	ids := make(taskRunIDs)
+	unresolved := ids.findUnresolvedTaskDelegations(ctx.Session(), a.Name(), toolsDict)
+	for _, task := range unresolved {
+		if !dispatchAndYield(task) {
 			return
 		}
 	}
@@ -671,16 +678,18 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			if ev == nil || ev.LLMResponse.Partial {
 				continue
 			}
-			taskFCs := extractTaskDelegationFCs(ev, toolsDict)
-			for _, fc := range taskFCs {
-				if !dispatchAndYield(fc) {
+			for fc := range ev.FunctionCalls() {
+				if !isTaskDelegation(fc, toolsDict) {
+					continue
+				}
+				if !dispatchAndYield(ids.assign(fc)) {
 					return
 				}
+				hadTaskFC = true
 			}
-			if len(taskFCs) > 0 {
+			if hadTaskFC {
 				// Close this inner iteration; outer loop re-enters
 				// Agent.Run so the LLM sees the synthesized FR(s).
-				hadTaskFC = true
 				break
 			}
 		}

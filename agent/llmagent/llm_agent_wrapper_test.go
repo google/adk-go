@@ -35,6 +35,7 @@ import (
 	"google.golang.org/adk/v2/artifact"
 	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/llminternal"
+	"google.golang.org/adk/v2/internal/testutil"
 	"google.golang.org/adk/v2/internal/workflowinternal"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/runner"
@@ -169,6 +170,264 @@ func TestDispatchTaskFC_IsolationScope(t *testing.T) {
 			"observed task-event scopes: %v",
 			taskName, fcID, taskEventScopes)
 	}
+}
+
+func newTaskCoordinator(t *testing.T, parent, child *testutil.MockModel, siblings ...agent.Agent) agent.Agent {
+	t.Helper()
+	translator := makeLLMAgent(t, "translator", withMode(llmagent.ModeTask),
+		func(c *llmagent.Config) { c.Model = child })
+	return makeLLMAgent(t, "coordinator", withMode(llmagent.ModeChat), func(c *llmagent.Config) {
+		c.Model = parent
+		c.SubAgents = append(siblings, translator)
+	})
+}
+
+func newTaskRunner(t *testing.T, parent, child *testutil.MockModel, siblings ...agent.Agent) *delegationRunner {
+	t.Helper()
+	r := newDelegationRunner(t, newTaskCoordinator(t, parent, child, siblings...))
+	r.SkipDump()
+	return r
+}
+
+func checkResumedTranslation(t *testing.T, r *delegationRunner, parent, child *testutil.MockModel, wantCalls int) {
+	t.Helper()
+	if got := len(child.Requests); got != wantCalls {
+		t.Fatalf("task model calls = %d, want %d", got, wantCalls)
+	}
+	c := child.Requests[wantCalls-1].Contents
+	if len(c) != 3 || !strings.Contains(textOf(c[0]), "French") || textOf(c[1]) != "Formal?" || textOf(c[2]) != "informal" {
+		t.Error("resume lost the question or reply, or included another task's history")
+	}
+	r.turn("thanks")
+	if !strings.Contains(promptTextOf(parent.Requests[len(parent.Requests)-1].Contents), "thanks") {
+		t.Error("next user turn did not return to the coordinator")
+	}
+}
+
+func TestChatCoordinator_ReusedTaskCallID(t *testing.T) {
+	t.Parallel()
+	// The model can use a generated ID literally, before or after we try
+	// to allocate it. Even identical calls need independent executions.
+	calls := []struct{ id, request, result string }{
+		{"call_0", "Spanish", "hola"},
+		{"call_0", "French", "bonjour"},
+		{"call_0:2", "German", "hallo"},
+		{"call_0:3", "Danish", "hej"},
+		{"call_0", "Spanish", "buenas"},
+	}
+	parent, child := &testutil.MockModel{}, &testutil.MockModel{}
+	for _, call := range calls {
+		parent.Responses = append(parent.Responses, fcContent(call.id, "translator", map[string]any{"request": call.request}))
+		child.Responses = append(child.Responses, fcContent("finish", "finish_task", map[string]any{"result": call.result}))
+	}
+	parent.Responses = append(parent.Responses, genai.NewContentFromText("done", genai.RoleModel))
+	r := newTaskRunner(t, parent, child)
+	r.turn("translate")
+	if got := len(child.Requests); got != len(calls) {
+		t.Fatalf("task runs = %d, want %d", got, len(calls))
+	}
+	for i, req := range child.Requests {
+		if len(req.Contents) != 1 || !strings.Contains(textOf(req.Contents[0]), calls[i].request) {
+			t.Errorf("task %d did not receive just its own input", i)
+		}
+	}
+	// Check the history the coordinator actually sees on the final round.
+	var requests, replies int
+	for _, c := range parent.Requests[len(parent.Requests)-1].Contents {
+		for _, p := range c.Parts {
+			if fc := p.FunctionCall; fc != nil {
+				if requests >= len(calls) || fc.ID != calls[requests].id {
+					t.Errorf("call %d changed ID", requests)
+				}
+				requests++
+			}
+			if fr := p.FunctionResponse; fr != nil {
+				if replies >= len(calls) || fr.ID != calls[replies].id || fr.Response["result"] != calls[replies].result {
+					t.Errorf("reply %d did not preserve the call ID and task result", replies)
+				}
+				replies++
+			}
+		}
+	}
+	if requests != len(calls) || replies != len(calls) {
+		t.Errorf("coordinator history has %d calls, %d replies, want %d each", requests, replies, len(calls))
+	}
+}
+
+func TestChatCoordinator_ResumeReusedTaskCallID(t *testing.T) {
+	t.Parallel()
+	// The second turn issues two calls together. The first reuses the
+	// previous delegation's ID and pauses. Its sibling must wait.
+	pair := fcContent("call_0", "translator", map[string]any{"request": "French"})
+	sibling := fcContent("finish", "translator", map[string]any{"request": "Italian"})
+	pair.Parts = append(pair.Parts, sibling.Parts...)
+	parent := &testutil.MockModel{Responses: []*genai.Content{
+		fcContent("call_0", "translator", map[string]any{"request": "Spanish"}),
+		genai.NewContentFromText("done", genai.RoleModel),
+		pair,
+		genai.NewContentFromText("done", genai.RoleModel),
+		genai.NewContentFromText("no more tasks", genai.RoleModel),
+	}}
+	child := &testutil.MockModel{Responses: []*genai.Content{
+		fcContent("finish", "finish_task", map[string]any{"result": "hola"}),
+		genai.NewContentFromText("Formal or informal?", genai.RoleModel),
+		fcContent("finish", "finish_task", map[string]any{"result": "salut"}),
+		fcContent("finish", "finish_task", map[string]any{"result": "ciao"}),
+	}}
+	r := newTaskRunner(t, parent, child)
+	for i, turn := range []struct {
+		msg       string
+		taskCalls int
+	}{
+		{"first", 1},
+		{"second", 2},
+		{"informal please", 4},
+		{"thanks", 4},
+	} {
+		for _, ev := range r.turn(turn.msg) {
+			if i == 1 && ev.Author == "translator" &&
+				(ev.IsolationScope == "call_0" || ev.NodeInfo == nil || ev.IsolationScope != ev.NodeInfo.Path) {
+				t.Error("repeated task did not pause in its own node scope")
+			}
+		}
+		if got := len(child.Requests); got != turn.taskCalls {
+			t.Fatalf("after turn %d, task model calls = %d, want %d", i+1, got, turn.taskCalls)
+		}
+	}
+	contents := child.Requests[2].Contents
+	if len(contents) != 3 || !strings.Contains(textOf(contents[0]), "French") ||
+		textOf(contents[1]) != "Formal or informal?" || textOf(contents[2]) != "informal please" {
+		t.Error("resumed task did not see just the second request, question and user reply")
+	}
+	// The sibling shares its ID with a previous finish_task call.
+	if got := child.Requests[3].Contents; len(got) != 1 || !strings.Contains(textOf(got[0]), "Italian") {
+		t.Error("sibling did not receive just its own input")
+	}
+}
+
+func TestChatCoordinator_TransferReusedTaskCallID(t *testing.T) {
+	t.Parallel()
+	parent := &testutil.MockModel{Responses: []*genai.Content{
+		fcContent("call_0", "translator", map[string]any{"request": "Spanish"}),
+		fcContent("call_0", "translator", map[string]any{"request": "French"}),
+		genai.NewContentFromText("done", genai.RoleModel),
+		genai.NewContentFromText("welcome", genai.RoleModel),
+	}}
+	child := &testutil.MockModel{Responses: []*genai.Content{
+		fcContent("finish", "finish_task", map[string]any{"result": "hola"}),
+		genai.NewContentFromText("Formal?", genai.RoleModel),
+		fcContent("finish", "finish_task", map[string]any{"result": "salut"}),
+	}}
+	// The same coordinator is reached first through boss, then through other.
+	transfer := func(id, target string) *genai.Content {
+		return fcContent(id, "transfer_to_agent", map[string]any{"agent_name": target})
+	}
+	other := makeLLMAgent(t, "other", withMode(llmagent.ModeChat), func(c *llmagent.Config) {
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			genai.NewContentFromText("answer?", genai.RoleModel), transfer("z", "coordinator"),
+			genai.NewContentFromText("end", genai.RoleModel),
+		}}
+	})
+	boss := makeLLMAgent(t, "boss", withMode(llmagent.ModeChat), func(c *llmagent.Config) {
+		c.SubAgents = []agent.Agent{newTaskCoordinator(t, parent, child), other}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			transfer("x", "coordinator"), transfer("y", "other"),
+			genai.NewContentFromText("end", genai.RoleModel), genai.NewContentFromText("end again", genai.RoleModel),
+		}}
+	})
+	r := newDelegationRunner(t, boss)
+	r.SkipDump()
+	r.turn("translate")
+	r.turn("informal")
+	checkResumedTranslation(t, r, parent, child, 3)
+}
+
+func TestChatCoordinator_ResumeLegacyTaskCallID(t *testing.T) {
+	t.Parallel()
+	for _, id := range []string{"call_0", "call_0:2"} {
+		t.Run(id, func(t *testing.T) {
+			parent := &testutil.MockModel{Responses: []*genai.Content{
+				fcContent("call_0", "translator", map[string]any{"request": "Spanish"}),
+				genai.NewContentFromText("done", genai.RoleModel),
+				genai.NewContentFromText("done", genai.RoleModel),
+				genai.NewContentFromText("welcome", genai.RoleModel),
+			}}
+			child := &testutil.MockModel{Responses: []*genai.Content{
+				fcContent("finish", "finish_task", map[string]any{"result": "hola"}),
+				fcContent("finish", "finish_task", map[string]any{"result": "salut"}),
+			}}
+			r := newTaskRunner(t, parent, child)
+			r.turn("translate")
+			// Older coordinators used the literal ID as both run ID and scope.
+			// A duplicate could hit the cache without emitting any child events.
+			record := func(author, scope, path string, content *genai.Content) {
+				t.Helper()
+				ev := session.NewEvent(t.Context(), "earlier")
+				ev.Author, ev.IsolationScope, ev.Content = author, scope, content
+				ev.NodeInfo = &session.NodeInfo{Path: path}
+				if err := r.svc.AppendEvent(t.Context(), r.sess, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if id == "call_0:2" {
+				record("coordinator", "", "coordinator", fcContent("call_0", "translator", map[string]any{"request": "German"}))
+				record("user", "", "coordinator", &genai.Content{Role: genai.RoleUser, Parts: []*genai.Part{{
+					FunctionResponse: &genai.FunctionResponse{ID: "call_0", Name: "translator", Response: map[string]any{"result": "hola"}},
+				}}})
+			}
+			path := "coordinator/translator@" + id
+			record("coordinator", "", "coordinator", fcContent(id, "translator", map[string]any{"request": "French"}))
+			record("translator", id, path, genai.NewContentFromText("Formal?", genai.RoleModel))
+			for _, ev := range r.turn("informal") {
+				if ev.Author == "translator" && (ev.IsolationScope != id || ev.NodeInfo == nil || ev.NodeInfo.Path != path) {
+					t.Error("resume changed the stored task scope or path")
+				}
+			}
+			checkResumedTranslation(t, r, parent, child, 2)
+		})
+	}
+}
+
+func TestChatCoordinator_SiblingToolUsesTaskCallID(t *testing.T) {
+	t.Parallel()
+	type input struct {
+		Request string `json:"request"`
+	}
+	translate, err := functiontool.New(functiontool.Config{Name: "translator"}, func(agent.Context, input) (map[string]any, error) {
+		return map[string]any{"result": "hola"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	researcher := makeLLMAgent(t, "researcher", withMode(llmagent.ModeTask), func(c *llmagent.Config) {
+		c.Tools = []tool.Tool{translate}
+		c.Model = &testutil.MockModel{Responses: []*genai.Content{
+			fcContent("call_0", "translator", map[string]any{"request": "Spanish"}),
+			fcContent("done", "finish_task", map[string]any{"result": "done"}),
+		}}
+	})
+	parent := &testutil.MockModel{Responses: []*genai.Content{
+		fcContent("call_0", "researcher", map[string]any{"request": "look up"}),
+		fcContent("call_0", "translator", map[string]any{"request": "French"}),
+		genai.NewContentFromText("done", genai.RoleModel),
+		genai.NewContentFromText("welcome", genai.RoleModel),
+	}}
+	child := &testutil.MockModel{Responses: []*genai.Content{
+		genai.NewContentFromText("Formal?", genai.RoleModel),
+		fcContent("finish", "finish_task", map[string]any{"result": "bonjour"}),
+	}}
+	r := newTaskRunner(t, parent, child, researcher)
+	r.turn("translate")
+	if len(child.Requests) != 1 || len(child.Requests[0].Contents) != 1 || !strings.Contains(textOf(child.Requests[0].Contents[0]), "French") {
+		t.Error("task did not receive its own input independently of the sibling's tool")
+	}
+	// Removing the completed sibling must not change the paused task's scope.
+	r.r, err = runner.New(runner.Config{AppName: r.app, SessionService: r.svc, Agent: newTaskCoordinator(t, parent, child)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.turn("informal")
+	checkResumedTranslation(t, r, parent, child, 2)
 }
 
 // scriptedLLM is a model.LLM that yields a fixed sequence of

@@ -29,6 +29,51 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+func TestBuildContents_CurrentTaskDelegation(t *testing.T) {
+	t.Parallel()
+	call := func(author, name, id, scope string, partial bool) *session.Event {
+		c := genai.NewContentFromFunctionCall(name, map[string]any{"request": author}, genai.RoleModel)
+		c.Parts[0].FunctionCall.ID = id
+		return &session.Event{Author: author, IsolationScope: scope, LLMResponse: model.LLMResponse{
+			Content: c, Partial: partial,
+		}}
+	}
+	question := genai.NewContentFromText("Formal?", genai.RoleModel)
+	current := call("coordinator", "translator", "id", "", false)
+	events := []*session.Event{
+		call("earlier", "translator", "id", "", false),
+		{Author: "translator", IsolationScope: "id", LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel)}},
+		current,
+		{Author: "translator", IsolationScope: "id", LLMResponse: model.LLMResponse{Content: question}},
+		call("coordinator", "other", "id", "", false),
+		call("coordinator", "translator", "other", "", false),
+		call("researcher", "translator", "id", "sibling", false),
+		call("user", "translator", "id", "", false),
+		call("coordinator", "translator", "id", "", true),
+	}
+	nodeInput := genai.NewContentFromText("explicit input", genai.RoleUser)
+	for _, tc := range []struct {
+		name    string
+		request any
+		input   *genai.Content
+		want    string
+	}{
+		{"no input", "current", nil, `{"request":"current"}`},
+		{"empty input", "current", &genai.Content{}, `{"request":"current"}`},
+		{"non-JSON arguments", complex(1, 2), nil, "map[request:(1+2i)]"},
+		{"explicit input", "current", nodeInput, "explicit input"},
+	} {
+		current.Content.Parts[0].FunctionCall.Args["request"] = tc.request
+		got, err := buildContentsDefault("translator", "", "id", events, false, tc.input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !cmp.Equal(got, []*genai.Content{genai.NewContentFromText(tc.want, genai.RoleUser), question}) {
+			t.Errorf("%s: incorrect task input or history", tc.name)
+		}
+	}
+}
+
 func TestDropOrphanedFunctionResponses_LogAndClone(t *testing.T) {
 	event := &session.Event{LLMResponse: model.LLMResponse{
 		ModelVersion: "model-version", FinishReason: genai.FinishReasonStop, TurnComplete: true,
