@@ -27,12 +27,9 @@ import (
 var (
 	geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
 
-	// adk-python parses the component before the first hyphen as a PEP 440
-	// version. Only the release's major number determines mixed-tool support.
-	mixedToolVersionRegex = regexp.MustCompile(`^gemini-v?(?:\d+!)?(\d+)(?:\.\d+)*` +
-		`(?:[._]?(?:alpha|beta|preview|pre|rc|a|b|c)[._]?\d*)?` +
-		`(?:[._]?(?:post|rev|r)[._]?\d*)?(?:[._]?dev[._]?\d*)?` +
-		`(?:\+[a-z0-9]+(?:[._][a-z0-9]+)*)?(?:-|$)`)
+	// Mixed tools use dotted model releases, as in ADK JS. The last group
+	// catches extra text in the version token (e.g. "3oops").
+	mixedToolRelease = regexp.MustCompile(`^gemini-v?(\d+)(?:\.\d+)*([^-]*)`)
 
 	// unnumberedGeminiRegex matches a Gemini model name with a word rather than
 	// a version number after "gemini-", such as gemini-flash-latest.
@@ -113,10 +110,10 @@ func IsGemini2OrAbove(model string) bool {
 // function tools for model on the Gemini Developer API.
 func SupportsMixedTools(model string) bool {
 	name := extractModelName(model)
-	if match := mixedToolVersionRegex.FindStringSubmatch(name); match != nil {
-		// An overflowing digit string saturates above the minimum version.
+	if match := mixedToolRelease.FindStringSubmatch(name); match != nil {
+		// The capture contains only digits. ParseUint saturates above the threshold.
 		major, _ := strconv.ParseUint(match[1], 10, 64)
-		return major >= 3
+		return major >= 3 && match[2] == ""
 	}
 	return !strings.HasPrefix(name, "gemini-") || isCurrentUnnumberedGemini(name)
 }

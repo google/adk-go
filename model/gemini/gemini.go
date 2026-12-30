@@ -347,7 +347,7 @@ func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 // tool calls and results when the model can use them alongside local functions.
 func (m *geminiModel) withMixedToolConfig(req *model.LLMRequest) *model.LLMRequest {
 	cfg := req.Config
-	if len(cfg.Tools) == 0 || m.GetGoogleLLMVariant() != genai.BackendGeminiAPI ||
+	if m.GetGoogleLLMVariant() != genai.BackendGeminiAPI ||
 		(cfg.ToolConfig != nil && cfg.ToolConfig.IncludeServerSideToolInvocations != nil) {
 		return req
 	}
