@@ -84,8 +84,11 @@ func TestAppendEventCannotEncodeClientEvent(t *testing.T) {
 	fake := &fakeVertexAiSessionService{}
 	client := newFakeVertexAiClient(t, fake)
 	event := &session.Event{ID: "client-uuid", Author: "agent", InvocationID: "inv1"}
-	// The structured fields omit this value, but raw_event cannot encode it.
-	event.AvgLogprobs = math.NaN()
+	// Protobuf can carry a NaN retrieval score. Only the client ID
+	// requires this event to be encoded as JSON in raw_event.
+	event.GroundingMetadata = &genai.GroundingMetadata{
+		RetrievalMetadata: &genai.RetrievalMetadata{GoogleSearchDynamicRetrievalScore: float32(math.NaN())},
+	}
 
 	err := client.appendEvent(t.Context(), "test-app", "session-1", event)
 	if _, ok := errors.AsType[*json.UnsupportedValueError](err); !ok {
@@ -93,6 +96,18 @@ func TestAppendEventCannotEncodeClientEvent(t *testing.T) {
 	}
 	if len(fake.events) != 0 {
 		t.Error("appendEvent persisted an event without its client ID")
+	}
+
+	event.ID = ""
+	if err := client.appendEvent(t.Context(), "test-app", "session-1", event); err != nil {
+		t.Fatalf("appendEvent() without a client ID failed: %v", err)
+	}
+	if len(fake.events) != 1 || fake.events[0].RawEvent != nil {
+		t.Fatal("expected one event stored in the structured fields alone")
+	}
+	retrieval := fake.events[0].GetEventMetadata().GetGroundingMetadata().GetRetrievalMetadata()
+	if !math.IsNaN(float64(retrieval.GetGoogleSearchDynamicRetrievalScore())) {
+		t.Error("the structured event lost its NaN retrieval score")
 	}
 }
 
