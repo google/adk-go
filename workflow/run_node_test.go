@@ -378,6 +378,34 @@ func TestRunNode_WithUseAsOutput_SecondDelegationReturnsError(t *testing.T) {
 	}
 }
 
+func TestWrappedChildKeepsTypedInput(t *testing.T) {
+	// A JSON round trip through any would round this ID down by one.
+	const id int64 = 1<<53 + 1
+	fn, err := NewFunctionNodeWithSchema("fn", func(_ agent.Context, v int64) (int64, error) {
+		return v, nil
+	}, mustSchema[int64](t), nil, NodeConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, child := range []Node{struct{ *FunctionNode }{fn}, struct{ Node }{fn}} {
+		got := runInOrchestrator(t, func(ctx agent.Context) (int64, error) {
+			return RunNode[int64](ctx, child, id)
+		})
+		if got != id {
+			t.Errorf("RunNode changed the ID for %T", child)
+		}
+
+		worker, err := NewParallelWorker("each", child, 1, NodeConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		events := drain(t, worker.Run(newTopLevelCtx(t), []int64{id}))
+		if len(events) != 1 || !reflect.DeepEqual(events[0].Output, []any{id}) {
+			t.Errorf("ParallelWorker changed the ID for %T", child)
+		}
+	}
+}
+
 func TestRunNode_WithRunID_IdempotentReplay(t *testing.T) {
 	child := newCountingStubNode("c", "the_value")
 	got1, got2 := "", ""

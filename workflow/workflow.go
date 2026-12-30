@@ -50,7 +50,9 @@ type Node interface {
 	OutputSchema() *jsonschema.Resolved
 	// ValidateInput validates and optionally coerces/transforms the input before the node runs.
 	// It returns the validated input (which might be coerced/parsed/transformed) or an error.
-	// It will be called by the scheduler before Run on every activation.
+	// The static scheduler calls it before each activation. [RunNode] and
+	// [ParallelWorker] pass input directly to Run unless the child explicitly
+	// requests schema validation by the scheduler.
 	ValidateInput(input any) (any, error)
 	// ValidateOutput validates and optionally coerces/transforms an output emitted by the node.
 	// It returns the validated output (which might be coerced/parsed/transformed) or an error.

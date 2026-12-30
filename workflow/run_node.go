@@ -16,8 +16,11 @@ package workflow
 
 import (
 	"fmt"
+	"iter"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/workflowinput"
+	"google.golang.org/adk/v2/session"
 )
 
 // RunNodeOption configures a single RunNode call.
@@ -133,6 +136,7 @@ func WithRaiseOnWait() RunNodeOption {
 //
 // On failure:
 //   - errors.Is(err, ErrNodeInterrupted): child paused for HITL.
+//   - errors.Is(err, ErrInputValidation): child input validation failed.
 //   - errors.Is(err, ErrNodeFailed): child errored after retries;
 //     errors.As recovers *NodeRunError with diagnostics.
 //   - ErrInvalidRunNodeContext, ErrInvalidRunID: misuse.
@@ -164,3 +168,33 @@ func RunNode[OUT any](ctx agent.Context, child Node, input any, opts ...RunNodeO
 	}
 	return typed, nil
 }
+
+// runChild validates input for nodes that rely on the scheduler to do so.
+func runChild(ctx agent.Context, child Node, input any) iter.Seq2[*session.Event, error] {
+	// Other children handle their own inputs. An extra schema conversion
+	// can round typed integers or decode a JSON string twice.
+	if _, ok := child.(workflowinput.RequiresValidation); !ok || child.InputSchema() == nil {
+		return child.Run(ctx, input)
+	}
+
+	validated, err := child.ValidateInput(input)
+	if err != nil {
+		return func(yield func(*session.Event, error) bool) {
+			yield(nil, &childInputError{name: child.Name(), cause: err})
+		}
+	}
+	return child.Run(ctx, validated)
+}
+
+// A validator may quote the rejected input. Keep its error available to
+// errors.Is and errors.As without copying that text into the run error.
+type childInputError struct {
+	name  string
+	cause error
+}
+
+func (e *childInputError) Error() string {
+	return fmt.Sprintf("%s for node %q", ErrInputValidation, e.name)
+}
+
+func (e *childInputError) Unwrap() []error { return []error{ErrInputValidation, e.cause} }

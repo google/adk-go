@@ -31,6 +31,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	icontext "google.golang.org/adk/v2/internal/context"
+	"google.golang.org/adk/v2/internal/workflowinput"
 	"google.golang.org/adk/v2/internal/workflowroute"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/workflow"
@@ -120,6 +121,8 @@ type NodeConfig struct {
 	Routes []workflow.Route
 }
 
+type schedulerInput = workflowinput.ByScheduler
+
 // Node is a [workflow.Node] that runs a [Classifier] over a single question or
 // a named set of questions (static or returned by [QuestionsProvider]) in one
 // call, optionally routing the workflow and saving answers to session state.
@@ -133,6 +136,10 @@ type NodeConfig struct {
 // RouteFunc is set on a multi-question node, no route is emitted. The node
 // always forwards the input it received as Event.Output so downstream nodes
 // receive what the classifier evaluated.
+//
+// [workflow.RunNode] and [workflow.ParallelWorker] apply InputSchema to
+// each new execution of a Node. A wrapper embedding only [workflow.Node]
+// hides this behavior. Embed *Node to preserve it.
 //
 // When the node has routed outgoing edges, [workflow.New] validates those edges
 // against the node's known or declared routes using kind-aware matching. Routes
@@ -149,6 +156,7 @@ type NodeConfig struct {
 // constructed with [NewNode] is safe for concurrent use across workflow runs.
 type Node struct {
 	workflow.BaseNode
+	schedulerInput
 	classifier        Classifier
 	singleQuestion    bool
 	question          Question            // normalized non-pointer Choice (with cloned Criteria) or Binary
@@ -334,6 +342,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 
 	return &Node{
 		BaseNode:          workflow.NewBaseNodeWithSchemas(cfg.Name, cfg.Description, cfg.NodeConfig, inputResolved, outputResolved),
+		schedulerInput:    schedulerInput{},
 		classifier:        cfg.Classifier,
 		singleQuestion:    cfg.Question != nil,
 		question:          singleNormalized,

@@ -1473,6 +1473,102 @@ func TestInputSchemaDoesNotLaunderGenaiValues(t *testing.T) {
 	})
 }
 
+// The default validator would return the same image without a schema.
+// Fail on an extra call so the pass-through check can detect it.
+type noSchemaChild struct{ *classifier.Node }
+
+func (noSchemaChild) ValidateInput(any) (any, error) {
+	return nil, errors.New("unexpected input validation without a schema")
+}
+
+func TestNodeInputSchemaAsChild(t *testing.T) {
+	type key string
+	object := &jsonschema.Schema{
+		Type:       "object",
+		Properties: map[string]*jsonschema.Schema{"ticket": {Type: "string"}},
+		Required:   []string{"ticket"},
+	}
+	content := &genai.Content{Parts: []*genai.Part{{Thought: true, Text: "hidden"}, {Text: `{"ticket":"billing"}`}}}
+	image := &genai.Content{Parts: []*genai.Part{genai.NewPartFromBytes([]byte("png"), "image/png")}}
+	stringOrNumber := &jsonschema.Schema{AnyOf: []*jsonschema.Schema{{Type: "string"}, {Type: "number"}}}
+
+	for _, mode := range []string{"parallel", "dynamic"} {
+		for _, tc := range []struct {
+			name    string
+			schema  *jsonschema.Schema
+			input   any
+			want    any
+			wantErr error
+		}{
+			{"malformed", object, "not json", nil, workflow.ErrInputValidation},
+			{"non_text_part", object, image, nil, classifier.ErrInvalidInput},
+			{"visible_text", object, content, map[string]any{"ticket": "billing"}, nil},
+			{"named_key", object, map[key]any{"ticket": "billing"}, map[string]any{"ticket": "billing"}, nil},
+			{"decode_once", stringOrNumber, `"42"`, "42", nil},
+			{"no_schema", nil, image, image, nil},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				fc := &fixedClassifier{answer: choiceAnswer("billing")}
+				node, err := classifier.NewNode(classifier.NodeConfig{
+					Name: "triage", Classifier: fc, Question: triageQuestion, InputSchema: tc.schema,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var child workflow.Node = node
+				if tc.schema == nil {
+					child = noSchemaChild{node}
+				}
+				var target workflow.Node
+				input, want := tc.input, tc.want
+				if mode == "parallel" {
+					target, err = workflow.NewParallelWorker("each", child, 1, workflow.NodeConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					input, want = []any{input}, []any{want}
+				} else {
+					target = workflow.NewDynamicNode("route", func(ctx agent.Context, in any, _ func(*session.Event) error) (any, error) {
+						return workflow.RunNode[any](ctx, child, in)
+					}, workflow.NodeConfig{})
+				}
+				src := workflow.NewFunctionNode("src", func(ctx agent.Context, _ any) (*session.Event, error) {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Output = input
+					return ev, nil
+				}, workflow.NodeConfig{})
+				sinkNode, sink := newCapturingNode("sink", "")
+				edges := workflow.Chain(workflow.Start, src, target, sinkNode)
+				_, _, err = runWorkflowViaRunner(t, edges, genai.NewContentFromText("seed", genai.RoleUser))
+				if tc.wantErr != nil {
+					if !errors.Is(err, workflow.ErrInputValidation) || !errors.Is(err, tc.wantErr) {
+						t.Errorf("run error = %T, want input validation failure with its cause", err)
+					}
+					if err != nil && strings.Contains(err.Error(), "not json") {
+						t.Error("validation error contains the rejected item")
+					}
+					if mode == "dynamic" && !errors.Is(err, workflow.ErrNodeFailed) {
+						t.Error("validation failure lost ErrNodeFailed")
+					}
+					if len(fc.calls) != 0 || len(sink.inputs) != 0 {
+						t.Errorf("classifier calls = %d, sink calls = %d, want neither to run", len(fc.calls), len(sink.inputs))
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("run failed with %T", err)
+				}
+				if len(fc.calls) != 1 || !cmp.Equal(fc.calls[0].Input, tc.want) {
+					t.Error("classifier did not receive the normalized item once")
+				}
+				if !cmp.Equal(sink.inputs, []any{want}) {
+					t.Error("sink did not receive the normalized output")
+				}
+			})
+		}
+	}
+}
+
 type funcClassifier struct {
 	mu    sync.Mutex
 	calls []recordedCall
