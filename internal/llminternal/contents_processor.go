@@ -290,8 +290,21 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	// handed. This becomes the agent's first turn: "your task is X"
 	// instead of starting cold from the system instruction only.
 	if isolationScope != "" {
-		if leading := buildTaskInputUserContent(events, isolationScope, isSingleTurn, userContent); leading != nil {
+		var existingUser *genai.Content
+		for _, c := range contents {
+			if c.Role == genai.RoleUser && !hasFunctionResponsePart(c) {
+				existingUser = c
+				break
+			}
+		}
+		fallbackUserContent := userContent
+		if existingUser != nil {
+			fallbackUserContent = nil
+		}
+		if leading := buildTaskInputUserContent(allEvents, isolationScope, isSingleTurn, fallbackUserContent); leading != nil {
 			contents = append([]*genai.Content{leading}, contents...)
+		} else if existingUser != nil && isSingleTurn && !hasSingleTurnNudge(existingUser) {
+			existingUser.Parts = append(existingUser.Parts, &genai.Part{Text: SingleTurnNudge})
 		}
 	}
 	return contents, nil
@@ -1159,6 +1172,18 @@ func buildTaskInputUserContent(events []*session.Event, isolationScope string, i
 		parts = append(parts, &genai.Part{Text: SingleTurnNudge})
 	}
 	return &genai.Content{Role: genai.RoleUser, Parts: parts}
+}
+
+func hasFunctionResponsePart(c *genai.Content) bool {
+	return slices.ContainsFunc(c.Parts, func(p *genai.Part) bool {
+		return p != nil && p.FunctionResponse != nil
+	})
+}
+
+func hasSingleTurnNudge(c *genai.Content) bool {
+	return slices.ContainsFunc(c.Parts, func(p *genai.Part) bool {
+		return p != nil && p.Text == SingleTurnNudge
+	})
 }
 
 func cloneEvent(e *session.Event) *session.Event {
