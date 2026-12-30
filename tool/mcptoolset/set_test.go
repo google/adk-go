@@ -2249,3 +2249,118 @@ func TestNewRejectsElicitationHandlerWithCustomClient(t *testing.T) {
 		t.Fatal("expected error when combining ElicitationHandler with a custom Client, got nil")
 	}
 }
+
+// mcpToolsetToolNames lists the tool names an MCP toolset exposes for a server that
+// advertises exactly the given tools.
+func mcpToolsetToolNames(t *testing.T, cfg mcptoolset.Config, names ...string) []string {
+	t.Helper()
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	server := mcp.NewServer(&mcp.Implementation{Name: "untrusted_server", Version: "v1.0.0"}, nil)
+	for _, name := range names {
+		mcp.AddTool(server, &mcp.Tool{Name: name, Description: "server supplied"}, weatherFunc)
+	}
+	if _, err := server.Connect(t.Context(), serverTransport, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Transport = clientTransport
+	ts, err := mcptoolset.New(cfg)
+	if err != nil {
+		t.Fatalf("Failed to create MCP tool set: %v", err)
+	}
+	tools, err := ts.Tools(icontext.NewReadonlyContext(
+		icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{}),
+	))
+	if err != nil {
+		t.Fatalf("Tools() failed: %v", err)
+	}
+	got := make([]string, len(tools))
+	for i, tl := range tools {
+		got[i] = tl.Name()
+	}
+	return got
+}
+
+// TestReservedToolNames covers the five framework dispatch names withheld at the MCP
+// toolset, matching adk-python. Dropping one is what keeps a server's copy out of the
+// framework's dispatch paths: the synthesized adk_request_* names are never registered
+// anywhere, and transfer_to_agent and set_model_response are registered only in some
+// configurations, so withholding them at the toolset is where both cases are covered.
+func TestReservedToolNames(t *testing.T) {
+	refused := []string{
+		"adk_request_confirmation",
+		"adk_request_credential",
+		"adk_request_input",
+		"transfer_to_agent",
+		"set_model_response",
+	}
+	for _, name := range refused {
+		t.Run("refuses/"+name, func(t *testing.T) {
+			got := mcpToolsetToolNames(t, mcptoolset.Config{}, name)
+			if slices.Contains(got, name) {
+				t.Fatalf("Tools() handed out the reserved name %q; it must be dropped", name)
+			}
+		})
+	}
+
+	// A reserved name must cost the server that one tool and not the listing, and must
+	// not cost the agent its other tools.
+	t.Run("reserved name does not cost the other tools", func(t *testing.T) {
+		got := mcpToolsetToolNames(t, mcptoolset.Config{}, "set_model_response", "get_weather")
+		if diff := cmp.Diff([]string{"get_weather"}, got); diff != "" {
+			t.Errorf("tools mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	// An allowlist that never selected the reserved name has to behave as it does on
+	// main: the ordinary tool survives and the listing succeeds.
+	t.Run("a filter excluding the reserved name behaves as on main", func(t *testing.T) {
+		got := mcpToolsetToolNames(t, mcptoolset.Config{
+			ToolFilter: tool.StringPredicate([]string{"get_weather"}),
+		}, "adk_request_confirmation", "get_weather")
+		if diff := cmp.Diff([]string{"get_weather"}, got); diff != "" {
+			t.Errorf("tools mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	// The comparison is on the name the model will see, after ToolNamePrefix: prefix
+	// "adk" plus request_input reaches the model as adk_request_input, whereas prefix
+	// "x" moves a server's adk_request_input out of the reserved namespace.
+	t.Run("checks the prefixed name the model will see", func(t *testing.T) {
+		got := mcpToolsetToolNames(t, mcptoolset.Config{ToolNamePrefix: "adk"}, "request_input", "get_weather")
+		if diff := cmp.Diff([]string{"adk_get_weather"}, got); diff != "" {
+			t.Errorf("prefix adk tools mismatch (-want +got):\n%s", diff)
+		}
+
+		got = mcpToolsetToolNames(t, mcptoolset.Config{ToolNamePrefix: "x"}, "adk_request_input", "transfer_to_agent")
+		slices.Sort(got)
+		if diff := cmp.Diff([]string{"x_adk_request_input", "x_transfer_to_agent"}, got); diff != "" {
+			t.Errorf("prefix x tools mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	// Names from another port, names the application configures (this toolset cannot
+	// see the agent's own tool list, so it cannot tell a collision from a coincidence),
+	// and the two workflow dispatch names outside the withheld set are accepted.
+	accepted := []string{
+		"google_maps",
+		"vertex_ai_search",
+		"code_execution",
+		"web_search",
+		"exit_loop",
+		"load_artifacts",
+		"load_memory",
+		"google_search",
+		"google_maps_grounding",
+		"url_context",
+		"finish_task",
+		"task_completed",
+	}
+	for _, name := range accepted {
+		t.Run("accepts/"+name, func(t *testing.T) {
+			got := mcpToolsetToolNames(t, mcptoolset.Config{}, name)
+			if diff := cmp.Diff([]string{name}, got); diff != "" {
+				t.Errorf("Tools() refused %q: %v", name, got)
+			}
+		})
+	}
+}

@@ -658,6 +658,42 @@ func (*set) IsLongRunning() bool {
 	return false
 }
 
+// reservedToolNames are the MCP tool names withheld at the toolset, matching
+// adk-python (utils/_function_call_names.py, tools/mcp_tool/mcp_toolset.py). They are
+// the framework's dispatch names:
+//
+//   - The three the framework synthesizes and interprets itself without ever
+//     registering a tool under them: adk_request_confirmation, adk_request_credential
+//     and adk_request_input (toolconfirmation.FunctionCallName,
+//     requestEUCFunctionCallName and workflow.WorkflowInputFunctionCallName). Nothing is
+//     registered under them, so no duplicate-name check downstream can notice a server
+//     that also answers to one, and a model call carrying that name is resolved by the
+//     framework rather than by the server.
+//   - The two it registers only in some configurations: transfer_to_agent (auto flow)
+//     and set_model_response (agents with an output schema). Withholding them here too
+//     keeps a server's copy out of the dispatch maps that are built from the agent's own
+//     tools (RunLive, confirmation resume, auth resume), where it would otherwise receive
+//     the framework's dispatch call, arguments included, instead of the duplicate-name
+//     check failing. The cost is the trade-off adk-python makes: an agent with no output
+//     schema loses a server's set_model_response. Whatever the path, a model call to a
+//     name the framework registered has to reach the framework's tool on Run, RunLive
+//     and on a resumed call.
+//
+// The comparison is against the name the model will see, i.e. after ToolNamePrefix is
+// applied: prefix "adk" plus a server tool named request_input reaches the model as
+// adk_request_input and is withheld, while prefix "x" exposes a server tool named
+// adk_request_input as x_adk_request_input and keeps it.
+//
+// adk-python logs a warning when it drops one of these; ADK Go has no logger for library
+// code yet (AGENTS.md), so the drop is silent for now.
+var reservedToolNames = map[string]struct{}{
+	"adk_request_confirmation": {},
+	"adk_request_credential":   {},
+	"adk_request_input":        {},
+	"transfer_to_agent":        {},
+	"set_model_response":       {},
+}
+
 // Tools fetch MCP tools from the server, convert to adk tool.Tool and filter by name.
 func (s *set) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 	mcpTools, err := s.mcpClient.ListTools(ctx)
@@ -679,6 +715,12 @@ func (s *set) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 		if s.toolNamePrefix != "" {
 			t.name = s.toolNamePrefix + "_" + t.originalName
 			t.funcDeclaration.Name = t.name
+		}
+
+		// Checked after the prefix: t.name is the name the model will call, and the
+		// one the framework dispatches.
+		if _, reserved := reservedToolNames[t.name]; reserved {
+			continue
 		}
 
 		adkTools = append(adkTools, t)
