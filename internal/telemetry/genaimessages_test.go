@@ -396,29 +396,149 @@ func TestResponseContentAttributes_LegacySkipsStreamingChunks(t *testing.T) {
 	}
 }
 
-// TestResponseContentAttributes_OneMessagePerResponse checks that a streamed
-// turn is every chunk, each finish_reason as the model reported it.
-func TestResponseContentAttributes_OneMessagePerResponse(t *testing.T) {
+// TestResponseContentAttributes_StreamedTurnAggregated checks that streamed
+// chunks are combined into one assistant output message per candidate with
+// adjacent text/reasoning parts joined and one finish reason for the call.
+func TestResponseContentAttributes_StreamedTurnAggregated(t *testing.T) {
 	captureContent(t)
 
-	partial := &model.LLMResponse{
-		Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "It is "}}},
-		Partial: true,
+	tests := []struct {
+		name               string
+		result             generateContentResult
+		want               string
+		expectFinishReason bool
+	}{
+		{
+			name: "joins_text_chunks_and_reports_finish_reason",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "RE"}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "JECT"}}}, Partial: true}
+				c3 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ED"}}}, FinishReason: genai.FinishReasonStop, Partial: true}
+				return generateContentResult{Response: c3, Responses: []*model.LLMResponse{c1, c2, c3}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"REJECTED"}],"finish_reason":"stop"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "joins_reasoning_and_text_separately",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "step ", Thought: true}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "1", Thought: true}}}, Partial: true}
+				c3 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ans"}}}, Partial: true}
+				c4 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "wer"}}}, FinishReason: genai.FinishReasonStop, Partial: true}
+				return generateContentResult{Response: c4, Responses: []*model.LLMResponse{c1, c2, c3, c4}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"reasoning","content":"step 1"},{"type":"text","content":"answer"}],"finish_reason":"stop"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "tool_call_before_stop_chunk_reports_tool_call_finish_reason",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Checking "}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "get_weather"}}}}, Partial: true}
+				c3 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "now"}}}, Partial: true}
+				c4 := &model.LLMResponse{FinishReason: genai.FinishReasonStop, Partial: true}
+				return generateContentResult{Response: c4, Responses: []*model.LLMResponse{c1, c2, c3, c4}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"Checking "},{"type":"tool_call","id":"call-1","name":"get_weather","arguments":null},{"type":"text","content":"now"}],"finish_reason":"tool_call"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "tool_call_with_max_tokens_preserves_length_finish_reason",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "get_weather"}}}}, Partial: true}
+				c2 := &model.LLMResponse{FinishReason: genai.FinishReasonMaxTokens, Partial: true}
+				return generateContentResult{Response: c2, Responses: []*model.LLMResponse{c1, c2}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"tool_call","id":"call-1","name":"get_weather","arguments":null}],"finish_reason":"length"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "uses_last_reported_finish_reason_before_trailing_usage_chunk",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "done"}}}, FinishReason: genai.FinishReasonStop, Partial: true}
+				c2 := &model.LLMResponse{Partial: true}
+				return generateContentResult{Response: c2, Responses: []*model.LLMResponse{c1, c2}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"done"}],"finish_reason":"stop"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "mid_stream_error_reports_error_finish_reason",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "RE"}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "JE"}}}, Partial: true}
+				return generateContentResult{Response: c2, Responses: []*model.LLMResponse{c1, c2}, Error: errTest}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"REJE"}],"finish_reason":"error"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "joins_text_chunks_when_final_delta_is_non_partial",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "RE"}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "JECT"}}}, Partial: true}
+				c3 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "ED"}}}, FinishReason: genai.FinishReasonStop, Partial: false}
+				return generateContentResult{Response: c3, Responses: []*model.LLMResponse{c1, c2, c3}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"REJECTED"}],"finish_reason":"stop"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "settled_final_response_after_partial_deltas_is_not_duplicated",
+			result: func() generateContentResult {
+				c1 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Hello "}}}, Partial: true}
+				c2 := &model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "world"}}}, Partial: true}
+				settled := &model.LLMResponse{
+					Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+						{Text: "Hello world"},
+						{FunctionCall: &genai.FunctionCall{ID: "call-1", Name: "lookup"}},
+					}},
+					FinishReason: genai.FinishReasonStop,
+					Partial:      false,
+				}
+				return generateContentResult{Response: settled, Responses: []*model.LLMResponse{c1, c2, settled}}
+			}(),
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"Hello world"},{"type":"tool_call","id":"call-1","name":"lookup","arguments":null}],"finish_reason":"tool_call"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "single_response_preserves_distinct_text_parts",
+			result: generateContentResult{
+				Response: &model.LLMResponse{
+					Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "first"}, {Text: "second"}}},
+					FinishReason: genai.FinishReasonStop,
+				},
+			},
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"first"},{"type":"text","content":"second"}],"finish_reason":"stop"}]`,
+			expectFinishReason: true,
+		},
+		{
+			name: "single_response_with_error_reports_error_finish_reason",
+			result: generateContentResult{
+				Response: &model.LLMResponse{
+					Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "partial"}}},
+				},
+				Error: errTest,
+			},
+			want:               `[{"role":"assistant","parts":[{"type":"text","content":"partial"}],"finish_reason":"error"}]`,
+			expectFinishReason: true,
+		},
 	}
-	last := &model.LLMResponse{
-		Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "rainy."}}},
-		FinishReason: genai.FinishReasonStop,
-		Partial:      true,
-	}
-	result := generateContentResult{Response: last, Responses: []*model.LLMResponse{partial, last}}
-	got, ok := attrJSON(spanContentAttributes(responseContent(result)), genAIOutputMessages)
-	if !ok {
-		t.Fatal("gen_ai.output.messages was not set")
-	}
-	want := `[{"role":"assistant","parts":[{"type":"text","content":"It is "}],"finish_reason":""},` +
-		`{"role":"assistant","parts":[{"type":"text","content":"rainy."}],"finish_reason":"stop"}]`
-	if diff := jsonDiff(t, want, got); diff != "" {
-		t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := attrJSON(spanContentAttributes(responseContent(tc.result)), genAIOutputMessages)
+			if !ok {
+				t.Fatal("gen_ai.output.messages was not set")
+			}
+			if tc.expectFinishReason {
+				validateMessages(t, got, true)
+			}
+			if diff := jsonDiff(t, tc.want, got); diff != "" {
+				t.Errorf("gen_ai.output.messages mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 
