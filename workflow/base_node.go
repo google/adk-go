@@ -181,7 +181,8 @@ func rootSchemaIsString(schema *jsonschema.Resolved) bool {
 
 // validateAndStampOutput runs n.ValidateOutput on out and, on success,
 // stamps the validated value back onto ev.Output when it rode there
-// (MessageAsOutput-derived values stay off the event). Errors wrap
+// (MessageAsOutput-derived values stay off the event). It clears
+// MessageAsOutput when the schema parsed the reply text. Errors wrap
 // both ErrNodeFailed and the underlying validation error so callers
 // can match either sentinel via errors.Is/errors.As.
 func validateAndStampOutput(n Node, out any, ev *session.Event) (any, error) {
@@ -191,6 +192,15 @@ func validateAndStampOutput(n Node, out any, ev *session.Event) (any, error) {
 	}
 	if ev.Output != nil {
 		ev.Output = validated
+		// The runner drops Output from events flagged MessageAsOutput, so a
+		// resumed run would get the text instead of the parsed value. A null
+		// keeps the flag, because session backends store it as no output.
+		// ProcessLLMAgentOutput does the same for the agent's OutputSchema.
+		_, wasText := out.(string)
+		_, isText := validated.(string)
+		if wasText && !isText && validated != nil && ev.NodeInfo != nil {
+			ev.NodeInfo.MessageAsOutput = false
+		}
 	}
 	return validated, nil
 }
