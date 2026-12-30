@@ -101,10 +101,7 @@ func (c *PubSubController) PubSubTriggerHandler(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	userID := req.Subscription
-	if userID == "" {
-		userID = pubSubDefaultUserID
-	}
+	userID := triggerUserID(req.Subscription, pubSubDefaultUserID)
 
 	// Semaphore limits concurrent agent calls based on the TriggerConfig.
 	if c.semaphore != nil {
