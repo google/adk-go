@@ -16,6 +16,7 @@ package llminternal
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -345,7 +346,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 
 			// If the model response is structured, yield it as a final model response event.
-			outputSchemaResponse, err := retrieveStructuredModelResponse(ev)
+			outputSchemaResponse, err := retrieveStructuredModelResponse(ev, tools)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -579,7 +580,9 @@ func generateContent(ctx agent.InvocationContext, m model.LLM, req *model.LLMReq
 	served := genaiprovider.Innermost(m)
 	backend := googlellm.GetGoogleLLMVariant(served)
 	params := telemetry.GenerateContentParams{
-		ModelName:    m.Name(),
+		// A before-model callback or a request processor may have picked another
+		// model for this call.
+		ModelName:    cmp.Or(req.Model, m.Name()),
 		InvocationID: ctx.InvocationID(),
 		Request:      req,
 		Backend:      backend,
@@ -699,8 +702,11 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 	ev.Author = ctx.Agent().Name()
 	ev.Branch = ctx.Branch()
 	ev.LLMResponse = *resp.LLMResponse
-	ev.Actions.StateDelta = stateDelta
-	ev.Actions.ArtifactDelta = artifactDelta
+	// The model call goes on writing to these maps while the caller reads the
+	// events it already has, so each event gets a shallow copy. In adk-python,
+	// where one thread does both, the events of a call share one actions object.
+	ev.Actions.StateDelta = maps.Clone(stateDelta)
+	ev.Actions.ArtifactDelta = maps.Clone(artifactDelta)
 
 	// Populate ev.LongRunningToolIDs
 	ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(resp.Content, tools)
@@ -951,14 +957,23 @@ func (f *Flow) executeFunctionCall(
 			}
 		} else {
 			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+			if t, ok := funcTool.(*setModelResponseTool); ok {
+				t.settle(fnCall.ID, result, toolRunErr)
+			}
 		}
 	}
 
 	if result == nil {
-		if d, ok := curTool.(toolinternal.ResponseDeferrer); ok && d.DefersResponse() {
-			return nil
-		}
-		if curTool != nil && curTool.IsLongRunning() {
+		d, ok := curTool.(toolinternal.ResponseDeferrer)
+		if (ok && d.DefersResponse()) || (curTool != nil && curTool.IsLongRunning()) {
+			// The response comes later, from outside this call. The span ends
+			// now, so it records which call it was without one.
+			content := genai.NewContentFromFunctionResponse(fnCall.Name, nil, genai.RoleUser)
+			content.Parts[0].FunctionResponse.ID = fnCall.ID
+			telemetry.TraceToolResult(span, telemetry.TraceToolResultParams{
+				Description:   curTool.Description(),
+				ResponseEvent: &session.Event{LLMResponse: model.LLMResponse{Content: content}},
+			})
 			return nil
 		}
 		result = map[string]any{"result": nil}
