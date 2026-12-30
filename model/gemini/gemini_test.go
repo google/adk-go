@@ -1926,3 +1926,26 @@ func TestNewModel_GeminiAPIVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestModel_GenerateContent_NilRequest(t *testing.T) {
+	m := &geminiModel{name: "gemini-2.5-flash"}
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			var count int
+			var gotErr error
+			for resp, err := range m.GenerateContent(t.Context(), nil, stream) {
+				count++
+				if resp != nil {
+					t.Errorf("GenerateContent(nil) resp = %v, want nil", resp)
+				}
+				gotErr = err
+			}
+			if count != 1 {
+				t.Errorf("GenerateContent(nil) yielded %d items, want 1", count)
+			}
+			if gotErr == nil {
+				t.Fatal("GenerateContent(nil) error = nil, want non-nil")
+			}
+		})
+	}
+}
