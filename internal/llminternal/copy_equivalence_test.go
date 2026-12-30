@@ -821,3 +821,17 @@ func TestCloneMatchesReferenceOnOtherKinds(t *testing.T) {
 		src.Keys = srcKeys
 	}
 }
+
+// Prompt assembly copies every call and response of the history on each model
+// call, so the usual one, without partial arguments or response parts, must
+// allocate only the Part and the struct it holds.
+func TestCopyPartAllocations(t *testing.T) {
+	for name, part := range map[string]*genai.Part{
+		"function call":     {FunctionCall: &genai.FunctionCall{ID: "id", Name: "f"}},
+		"function response": {FunctionResponse: &genai.FunctionResponse{ID: "id", Name: "f"}},
+	} {
+		if got := testing.AllocsPerRun(100, func() { copyPart(part) }); got != 2 {
+			t.Errorf("copyPart(%s) allocated %v times, want 2", name, got)
+		}
+	}
+}
