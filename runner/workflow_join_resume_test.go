@@ -230,6 +230,75 @@ func runFailedSiblingRetry(t *testing.T, child bool) {
 	}
 }
 
+// An asker that fails before it manages to ask is run again. The answer to
+// the question it then asks goes to its successor, as if it had not failed.
+func TestRunner_WorkflowHITL_AskerPausesAfterFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry *workflow.RetryConfig
+	}{
+		{name: "retried_by_policy", retry: &workflow.RetryConfig{MaxAttempts: 2}},
+		{name: "retried_by_later_resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paused := make(chan struct{})
+			failure := errors.New("scripted node failure")
+			var attempts atomic.Int32
+			ask := workflow.NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+				if attempts.Add(1) == 1 {
+					select {
+					case <-paused:
+						return nil, failure
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				if err := emit(workflow.NewRequestInputEvent(ctx, session.RequestInput{InterruptID: "ask", Message: "approve"})); err != nil {
+					return nil, err
+				}
+				return nil, workflow.ErrNodeInterrupted
+			}, workflow.NodeConfig{RetryConfig: tc.retry})
+			var answers []any
+			next := workflow.NewFunctionNode("next", func(_ agent.Context, answer any) (any, error) {
+				answers = append(answers, answer)
+				return nil, nil
+			}, workflow.NodeConfig{})
+			sibling := joinResumeAgent(t, "sibling", "", true)
+			r := newJoinResumeRunner(t, []workflow.Edge{
+				{From: workflow.Start, To: joinResumeAgentNode(t, sibling)},
+				{From: workflow.Start, To: ask},
+				{From: ask, To: next},
+			}, sibling)
+
+			for ev, err := range r.Run(t.Context(), "u", "s", genai.NewContentFromText("start", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					if tc.retry == nil && errors.Is(err, failure) {
+						continue
+					}
+					t.Fatal(err)
+				}
+				if ev.RequestedInput != nil && ev.RequestedInput.InterruptID == "sibling" {
+					close(paused)
+				}
+			}
+			for _, id := range []string{"sibling", "ask"} {
+				msg := resumeContent(id, workflow.WorkflowInputFunctionCallName, "answer to "+id)
+				for _, err := range r.Run(t.Context(), "u", "s", msg, agent.RunConfig{}) {
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if want := []any{"answer to ask"}; !reflect.DeepEqual(answers, want) {
+				t.Errorf("answers handed to next = %v, want %v", answers, want)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Errorf("ask ran %d times, want 2", got)
+			}
+		})
+	}
+}
+
 func TestRunner_WorkflowHITL_PreviouslyResumedSibling(t *testing.T) {
 	b, d := joinResumeAgent(t, "b", "B", true), joinResumeAgent(t, "d", "D", false)
 	bn, dn := joinResumeAgentNode(t, b), joinResumeAgentNode(t, d)

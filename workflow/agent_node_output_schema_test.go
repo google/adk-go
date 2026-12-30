@@ -661,8 +661,7 @@ func nodeContextFrom(t *testing.T, base context.Context, a agent.Agent) agent.Co
 
 // A hand-written object schema that allows extra keys is not sent: the model's
 // answer with an extra key reaches the node as it does on an untyped node,
-// rather than set_model_response rejecting it and the error becoming the
-// output.
+// rather than set_model_response rejecting it.
 func TestAgentNode_OpenObjectSchemaKeepsModelAnswer(t *testing.T) {
 	answer := map[string]any{"city": "Paris", "country": "FR"}
 	llm := &requestRecorder{
