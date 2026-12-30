@@ -17,6 +17,7 @@ package controllers_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -962,6 +963,54 @@ func TestEventGraphHandlerEdgeDirection(t *testing.T) {
 			}
 			if gotBack := strings.Contains(edge, "dir=back"); gotBack != tc.wantBack {
 				t.Errorf("edge %q: dir=back is %v, want %v", strings.TrimSpace(edge), gotBack, tc.wantBack)
+			}
+		})
+	}
+}
+
+type failingGetSessionService struct {
+	session.Service
+	err error
+}
+
+func (s failingGetSessionService) Get(context.Context, *session.GetRequest) (*session.GetResponse, error) {
+	return nil, s.err
+}
+
+func TestEventGraphHandler_SessionServiceErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		svc        session.Service
+		wantStatus int
+	}{
+		{
+			name:       "session not found returns 404",
+			svc:        &fakes.FakeSessionService{Sessions: map[fakes.SessionKey]fakes.TestSession{}},
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "internal service error returns 500",
+			svc:        failingGetSessionService{err: errors.New("backend unavailable")},
+			wantStatus: http.StatusInternalServerError,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apiController := controllers.NewDebugAPIController(tc.svc, nil, nil)
+			req := httptest.NewRequest(http.MethodGet, "/events/ev-1/graph", nil)
+			req = mux.SetURLVars(req, map[string]string{
+				"app_name":   "app",
+				"user_id":    "user",
+				"session_id": "missing",
+				"event_id":   "ev-1",
+			})
+			rr := httptest.NewRecorder()
+
+			apiController.EventGraphHandler(rr, req)
+
+			if rr.Code != tc.wantStatus {
+				t.Errorf("EventGraphHandler() status = %d, want %d (body %q)", rr.Code, tc.wantStatus, rr.Body.String())
 			}
 		})
 	}
