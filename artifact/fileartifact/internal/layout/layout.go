@@ -228,6 +228,9 @@ func validateArtifactPath(name string) error {
 		if sameName(segment, VersionsDir) {
 			return invalid(`FileName must not contain a reserved "versions" segment`)
 		}
+		if isWindows && containsWindowsInvalidChar(segment) {
+			return invalid("FileName must not contain characters that are invalid on Windows")
+		}
 	}
 	return nil
 }
@@ -249,8 +252,24 @@ func validatePath(field, s string) error {
 		if isWindows && isDotsOrSpaces(segment) {
 			return invalid(field + " must not contain segments made only of spaces and dots")
 		}
+		if isWindows && strings.HasSuffix(segment, ".") || isWindows && strings.HasSuffix(segment, " ") {
+			return invalid(field + " must not contain segments ending in a space or dot")
+		}
 	}
 	return nil
+}
+
+// On Windows, Win32 strips trailing ASCII spaces and dots from path
+// segments, so "notes." and "notes" alias the same folder (and "alice."
+// aliases user "alice"). Reject segments ending in a space or dot rather
+// than silently sharing one artifact.
+func containsWindowsInvalidChar(segment string) bool {
+	for _, r := range segment {
+		if r < 0x20 || strings.ContainsRune(`<>"|?*`, r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Windows strips trailing ASCII spaces and dots, turning segments made only of

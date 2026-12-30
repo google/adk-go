@@ -476,7 +476,7 @@ func TestStoreListScope(t *testing.T) {
 		"doc",
 		"doc/nested.txt",
 		"metadata.json/report.txt",
-		"dir /file.txt",
+		"my dir/file.txt",
 		"user:shared.txt",
 		"user:user:nested.txt",
 	} {
@@ -510,7 +510,7 @@ func TestStoreListScope(t *testing.T) {
 		t.Fatalf("ListScope(session) failed: %v", err)
 	}
 	slices.Sort(gotSess)
-	wantSess := []string{"a.txt", "dir /file.txt", "doc", "doc/nested.txt", "metadata.json/report.txt"}
+	wantSess := []string{"a.txt", "my dir/file.txt", "doc", "doc/nested.txt", "metadata.json/report.txt"}
 	if !slices.Equal(gotSess, wantSess) {
 		t.Errorf("ListScope(session) = %v, want %v", gotSess, wantSess)
 	}
