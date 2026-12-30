@@ -25,6 +25,7 @@ import (
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolutils"
 )
 
@@ -58,7 +59,7 @@ func outputSchemaRequestProcessor(ctx agent.InvocationContext, req *model.LLMReq
 		}
 
 		// Add the set_model_response tool to handle structured output
-		setResponseTool := &setModelResponseTool{schema: schema}
+		setResponseTool := newSetModelResponseTool(schema)
 		if err := toolutils.PackTool(req, setResponseTool); err != nil {
 			yield(nil, fmt.Errorf("failed to pack set_model_response tool: %w", err))
 			return
@@ -83,14 +84,22 @@ func createFinalModelResponseEvent(invocationContext agent.InvocationContext, re
 }
 
 // retrieveStructuredModelResponse checks if function response contains set_model_response tool and extract JSON.
-func retrieveStructuredModelResponse(ev *session.Event) (string, error) {
+// tools are the tools of the request; they tell whether the answer is wrapped.
+func retrieveStructuredModelResponse(ev *session.Event, tools map[string]tool.Tool) (string, error) {
 	if ev == nil || ev.LLMResponse.Content == nil {
 		return "", nil
 	}
 
 	for _, part := range ev.LLMResponse.Content.Parts {
 		if part.FunctionResponse != nil && part.FunctionResponse.Name == "set_model_response" {
-			bytes, err := json.Marshal(part.FunctionResponse.Response)
+			var answer any = part.FunctionResponse.Response
+			if t, ok := tools["set_model_response"].(*setModelResponseTool); ok && t.wrapped {
+				// An error response has no wrapper key and is passed on as is.
+				if v, ok := part.FunctionResponse.Response[responseWrapperKey]; ok {
+					answer = v
+				}
+			}
+			bytes, err := json.Marshal(answer)
 			if err != nil {
 				return "", fmt.Errorf("failed to marshal set_model_response: %w", err)
 			}
@@ -123,7 +132,30 @@ func needOutputSchemaProcessor(state *State) bool {
 
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
+	// schema is the schema of the tool's arguments, always an object.
 	schema *genai.Schema
+	// wrapped reports that the answer is the responseWrapperKey argument.
+	wrapped bool
+}
+
+// responseWrapperKey is the argument that holds an answer that is not an
+// object, as in the finish_task tool.
+const responseWrapperKey = "result"
+
+// newSetModelResponseTool returns the tool for an agent's output schema.
+// Function arguments must be an object, so any other schema is wrapped in one.
+func newSetModelResponseTool(schema *genai.Schema) *setModelResponseTool {
+	if utils.IsObjectSchema(schema) {
+		return &setModelResponseTool{schema: schema}
+	}
+	return &setModelResponseTool{
+		wrapped: true,
+		schema: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{responseWrapperKey: schema},
+			Required:   []string{responseWrapperKey},
+		},
+	}
 }
 
 func (t *setModelResponseTool) Name() string {

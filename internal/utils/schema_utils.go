@@ -246,13 +246,20 @@ func ValidateOutputSchema(output string, schema *genai.Schema) (map[string]any, 
 // those that set Properties but no Type, go through ValidateOutputSchema, so a
 // null reply they accept is returned as a nil map.
 func ValidateOutput(output string, schema *genai.Schema) (any, error) {
-	switch genai.Type(strings.ToUpper(string(schema.Type))) {
-	case "", genai.TypeUnspecified, genai.TypeObject:
-		if !isUnion(schema) || len(schema.Properties) > 0 {
-			return ValidateOutputSchema(output, schema)
-		}
+	if IsObjectSchema(schema) {
+		return ValidateOutputSchema(output, schema)
 	}
 	return ValidateOutputValue(output, schema)
+}
+
+// IsObjectSchema reports whether schema describes a JSON object: its Type is
+// OBJECT, or it sets no Type and is not a bare AnyOf union.
+func IsObjectSchema(schema *genai.Schema) bool {
+	switch genai.Type(strings.ToUpper(string(schema.Type))) {
+	case "", genai.TypeUnspecified, genai.TypeObject:
+		return !isUnion(schema) || len(schema.Properties) > 0
+	}
+	return false
 }
 
 // ValidateOutputValue parses an output JSON value and validates its shape
