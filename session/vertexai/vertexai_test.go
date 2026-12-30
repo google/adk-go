@@ -1725,7 +1725,8 @@ func TestModelResponseMetadataRoundTrip(t *testing.T) {
 			sess := &localSession{appName: "123", userID: "user1", sessionID: "s1", state: map[string]any{}}
 			want := tc.resp
 			want.Content = genai.NewContentFromText("hi", genai.RoleModel)
-			ev := &session.Event{ID: "evt-1", Author: "agent", InvocationID: "inv-1", LLMResponse: want}
+			// A client ID would trigger raw_event even if the metadata were overlooked.
+			ev := &session.Event{Author: "agent", InvocationID: "inv-1", LLMResponse: want}
 			if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
 				t.Fatalf("AppendEvent() error = %v", err)
 			}
