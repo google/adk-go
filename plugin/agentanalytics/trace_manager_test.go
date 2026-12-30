@@ -7114,6 +7114,25 @@ func TestRunner_ResumedTaskThenTransferBack_ClosesEverySpan(t *testing.T) {
 		return a
 	}
 
+	// newDelegator returns a chat agent whose task agent asks the user, and
+	// which transfers to the agent back when the task has finished.
+	newDelegator := func(name, back string) (agent.Agent, []*scriptedLLM) {
+		taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
+		task := newAgent(llmagent.Config{
+			Name: name + "_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
+		})
+		chatModel := &scriptedLLM{responses: []*model.LLMResponse{
+			call(name+"_task", map[string]any{"request": "pick a color"}),
+			call("transfer_to_agent", map[string]any{"agent_name": back}),
+		}}
+		chat := newAgent(llmagent.Config{Name: name, Description: "delegates", SubAgents: []agent.Agent{task}, Model: chatModel})
+		return chat, []*scriptedLLM{taskModel, chatModel}
+	}
+	newCoordTask := func() (agent.Agent, *scriptedLLM) {
+		m := &scriptedLLM{responses: []*model.LLMResponse{text("Ready?"), call("finish_task", map[string]any{"result": "yes"})}}
+		return newAgent(llmagent.Config{Name: "coord_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: m}), m
+	}
+
 	for _, tc := range []struct {
 		name      string
 		setupRoot func() (agent.Agent, []*scriptedLLM)
@@ -7121,59 +7140,35 @@ func TestRunner_ResumedTaskThenTransferBack_ClosesEverySpan(t *testing.T) {
 		{
 			name: "direct parent",
 			setupRoot: func() (agent.Agent, []*scriptedLLM) {
-				taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
-				helperTask := newAgent(llmagent.Config{
-					Name: "helper_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
-				})
-				helperModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("helper_task", map[string]any{"request": "pick a color"}),
-					call("transfer_to_agent", map[string]any{"agent_name": "coord"}),
-				}}
-				helper := newAgent(llmagent.Config{
-					Name: "helper", Description: "delegates", SubAgents: []agent.Agent{helperTask}, Model: helperModel,
-				})
-				// Having a task child makes the runner restart at coord on turn 2.
-				coordTask := newAgent(llmagent.Config{Name: "coord_task", Description: "unused", Mode: llmagent.ModeTask, Model: &scriptedLLM{}})
+				first, models := newDelegator("first", "coord")
+				coordTask, taskModel := newCoordTask()
 				coordModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("waiting for the user"),
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("all done"),
+					call("transfer_to_agent", map[string]any{"agent_name": "first"}),
+					call("coord_task", map[string]any{"request": "ready"}),
+					call("transfer_to_agent", map[string]any{"agent_name": "first"}), text("all done"),
 				}}
-				coord := newAgent(llmagent.Config{
-					Name: "coord", SubAgents: []agent.Agent{coordTask, helper}, Model: coordModel,
-				})
-				return coord, []*scriptedLLM{taskModel, helperModel, coordModel}
+				coord := newAgent(llmagent.Config{Name: "coord", SubAgents: []agent.Agent{coordTask, first}, Model: coordModel})
+				return coord, append(models, taskModel, coordModel)
 			},
 		},
 		{
 			name: "intermediate chat agent",
 			setupRoot: func() (agent.Agent, []*scriptedLLM) {
-				taskModel := &scriptedLLM{responses: []*model.LLMResponse{text("Which color?"), call("finish_task", map[string]any{"result": "blue"})}}
-				helperTask := newAgent(llmagent.Config{
-					Name: "helper_task", Description: "asks, then finishes", Mode: llmagent.ModeTask, Model: taskModel,
-				})
-				helperModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("helper_task", map[string]any{"request": "pick a color"}),
-					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
-				}}
-				helper := newAgent(llmagent.Config{
-					Name: "helper", Description: "delegates", SubAgents: []agent.Agent{helperTask}, Model: helperModel,
-				})
+				first, models := newDelegator("first", "mid")
 				midModel := &scriptedLLM{responses: []*model.LLMResponse{
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("mid waiting"),
-					call("transfer_to_agent", map[string]any{"agent_name": "helper"}), text("mid done"),
+					call("transfer_to_agent", map[string]any{"agent_name": "first"}),
+					call("transfer_to_agent", map[string]any{"agent_name": "coord"}),
+					call("transfer_to_agent", map[string]any{"agent_name": "first"}), text("mid done"),
 				}}
-				mid := newAgent(llmagent.Config{
-					Name: "mid", Description: "intermediate", SubAgents: []agent.Agent{helper}, Model: midModel,
-				})
-				coordTask := newAgent(llmagent.Config{Name: "coord_task", Description: "unused", Mode: llmagent.ModeTask, Model: &scriptedLLM{}})
+				mid := newAgent(llmagent.Config{Name: "mid", SubAgents: []agent.Agent{first}, Model: midModel})
+				coordTask, taskModel := newCoordTask()
 				coordModel := &scriptedLLM{responses: []*model.LLMResponse{
 					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
+					call("coord_task", map[string]any{"request": "ready"}),
 					call("transfer_to_agent", map[string]any{"agent_name": "mid"}),
 				}}
-				coord := newAgent(llmagent.Config{
-					Name: "coord", SubAgents: []agent.Agent{coordTask, mid}, Model: coordModel,
-				})
-				return coord, []*scriptedLLM{taskModel, helperModel, midModel, coordModel}
+				coord := newAgent(llmagent.Config{Name: "coord", SubAgents: []agent.Agent{coordTask, mid}, Model: coordModel})
+				return coord, append(models, midModel, taskModel, coordModel)
 			},
 		},
 	} {
@@ -7213,6 +7208,41 @@ func TestRunner_ResumedTaskThenTransferBack_ClosesEverySpan(t *testing.T) {
 				t.Fatal("resumed invocation did not complete successfully")
 			}
 			assertAgentSpansClosed(t, resumedRows)
+			invocation := rowsOfType(resumedRows, EventInvocationStarting)
+			if len(invocation) != 1 {
+				t.Fatalf("got %d invocation start rows, want 1", len(invocation))
+			}
+			var coord, mid map[string]any
+			for _, row := range rowsOfType(resumedRows, EventAgentStarting) {
+				if row["agent"] == "coord" && coord == nil {
+					coord = row
+				}
+				if row["agent"] == "mid" && mid == nil {
+					mid = row
+				}
+			}
+			if coord == nil {
+				t.Fatal("no coord span started during resumed invocation")
+			}
+			if coord["parent_span_id"] != invocation[0]["span_id"] {
+				t.Errorf("coord parent span = %v, want invocation %v", coord["parent_span_id"], invocation[0]["span_id"])
+			}
+			parent := coord
+			if tc.name == "intermediate chat agent" {
+				if mid == nil {
+					t.Fatal("no mid span started during resumed invocation")
+				}
+				if mid["parent_span_id"] != coord["span_id"] {
+					t.Errorf("mid parent span = %v, want coord %v", mid["parent_span_id"], coord["span_id"])
+				}
+				parent = mid
+			}
+			for _, name := range []string{"first_task", "first"} {
+				row := onlyAgentRow(t, resumedRows, EventAgentStarting, name)
+				if row["parent_span_id"] != parent["span_id"] {
+					t.Errorf("%s parent span = %v, want %v", name, row["parent_span_id"], parent["span_id"])
+				}
+			}
 		})
 	}
 }
