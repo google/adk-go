@@ -37,10 +37,14 @@ func isUnion(schema *genai.Schema) bool {
 // fractional part. NaN and infinities are never integral.
 func isNumeric(value any, integral bool) bool {
 	isFloat := func(f float64) bool {
+		// NaN and infinities are not JSON numbers (RFC 8259 §6).
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
 		if !integral {
 			return true
 		}
-		return !math.IsNaN(f) && !math.IsInf(f, 0) && f == math.Trunc(f)
+		return f == math.Trunc(f)
 	}
 	switch v := value.(type) {
 	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
