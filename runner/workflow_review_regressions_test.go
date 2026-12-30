@@ -29,6 +29,13 @@ import (
 )
 
 func TestRunner_WorkflowHITL_NormalizedReentryResponse(t *testing.T) {
+	requiredText := func(key string) *jsonschema.Schema {
+		return &jsonschema.Schema{
+			Type:       "object",
+			Properties: map[string]*jsonschema.Schema{key: {Type: "string"}},
+			Required:   []string{key},
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		response map[string]any
@@ -39,6 +46,39 @@ func TestRunner_WorkflowHITL_NormalizedReentryResponse(t *testing.T) {
 		{name: "result_with_schema", response: map[string]any{"result": "approved"}, schema: &jsonschema.Schema{Type: "string"}, want: "approved"},
 		{name: "json_payload", response: map[string]any{"payload": "42"}, want: float64(42)},
 		{name: "business_map", response: map[string]any{"result": "approved", "other": true}, want: map[string]any{"result": "approved", "other": true}},
+		{name: "declared_payload", response: map[string]any{"payload": "approved"}, schema: requiredText("payload"), want: map[string]any{"payload": "approved"}},
+		{name: "declared_response", response: map[string]any{"response": "approved"}, schema: requiredText("response"), want: map[string]any{"response": "approved"}},
+		{name: "single_business_field", response: map[string]any{"memo": "approved"}, schema: requiredText("memo"), want: map[string]any{"memo": "approved"}},
+		{
+			name:     "encoded_payload",
+			response: map[string]any{"payload": `{"payload":"approved"}`},
+			schema:   requiredText("payload"),
+			want:     map[string]any{"payload": "approved"},
+		},
+		{
+			name:     "wrapped_response",
+			response: map[string]any{"response": map[string]any{"response": "approved"}},
+			schema:   requiredText("response"),
+			want:     map[string]any{"response": "approved"},
+		},
+		{
+			name:     "optional_payload_object",
+			response: map[string]any{"payload": map[string]any{"approved": true}},
+			schema: &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"payload": {Type: "object"}},
+			},
+			want: map[string]any{"payload": map[string]any{"approved": true}},
+		},
+		{
+			name:     "optional_response_literal",
+			response: map[string]any{"response": "{}"},
+			schema: &jsonschema.Schema{
+				Type:       "object",
+				Properties: map[string]*jsonschema.Schema{"response": {Type: "string"}},
+			},
+			want: map[string]any{"response": "{}"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls atomic.Int32
