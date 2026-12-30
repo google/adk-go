@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -369,6 +370,228 @@ func TestStreamedOutputKeepsDeepValues(t *testing.T) {
 			}
 			if n < depth {
 				t.Errorf("streamed output has %d nested levels, want at least %d", n, depth)
+			}
+		})
+	}
+}
+
+type textValueJSONPtr struct{ v string }
+
+func (t textValueJSONPtr) MarshalText() ([]byte, error) { return []byte("text:" + t.v), nil }
+
+func (t *textValueJSONPtr) MarshalJSON() ([]byte, error) { return json.Marshal("json-ptr:" + t.v) }
+
+type ptrTextOnly struct{ v string }
+
+func (p *ptrTextOnly) MarshalText() ([]byte, error) { return []byte("ptr-text:" + p.v), nil }
+
+type panickingTextArray [4]byte
+
+func (panickingTextArray) MarshalText() ([]byte, error) { panic("boom text array") }
+
+type panickingJSONArray [4]byte
+
+func (panickingJSONArray) MarshalJSON() ([]byte, error) { panic("boom json array") }
+
+// TestConvertSnakeNoDataRaceOnOpaqueNonMarshalers verifies that opaque structs
+// and arrays without marshalers are never copied via reflect.Value.Interface(),
+// avoiding unsynchronized reads of unexported synchronization primitives.
+func TestConvertSnakeNoDataRaceOnOpaqueNonMarshalers(t *testing.T) {
+	type guarded struct {
+		mu    sync.Mutex
+		state int
+	}
+	g := &guarded{}
+	arr := &[4]struct {
+		n atomic.Int64
+	}{}
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				g.mu.Lock()
+				g.state++
+				g.mu.Unlock()
+				arr[0].n.Add(1)
+			}
+		}
+	}()
+
+	for range 200 {
+		if got, err := convertSnake("", g); err != nil {
+			t.Fatalf("convertSnake(guarded) failed: %v", err)
+		} else if diff := cmp.Diff(map[string]any{}, got); diff != "" {
+			t.Fatalf("convertSnake(guarded) mismatch (-want +got):\n%s", diff)
+		}
+		if got, err := convertSnake("", arr); err != nil {
+			t.Fatalf("convertSnake(arr) failed: %v", err)
+		} else if s, ok := got.([]any); !ok || len(s) != 4 {
+			t.Fatalf("convertSnake(arr) = %T (%v), want []any of len 4", got, got)
+		}
+	}
+	close(done)
+	wg.Wait()
+}
+
+// TestConvertSnakeMarshalerPrecedenceMatchesEncodingJSON checks that
+// pointer-receiver json.Marshaler takes precedence over value-receiver
+// encoding.TextMarshaler when addressable, matching encoding/json.
+func TestConvertSnakeMarshalerPrecedenceMatchesEncodingJSON(t *testing.T) {
+	addrVal := &struct {
+		V textValueJSONPtr `json:"v"`
+	}{V: textValueJSONPtr{v: "ok"}}
+	gotAddr, err := convertSnake("", addrVal)
+	if err != nil {
+		t.Fatalf("convertSnake(addressable) failed: %v", err)
+	}
+	gotAddrJSON, err := json.Marshal(gotAddr)
+	if err != nil {
+		t.Fatalf("json.Marshal(gotAddr) failed: %v", err)
+	}
+	wantAddrJSON, err := json.Marshal(addrVal)
+	if err != nil {
+		t.Fatalf("json.Marshal(addrVal) failed: %v", err)
+	}
+	if string(gotAddrJSON) != strings.ReplaceAll(string(wantAddrJSON), `"V"`, `"v"`) {
+		t.Errorf("addressable precedence mismatch: got %s, encoding/json got %s", gotAddrJSON, wantAddrJSON)
+	}
+	if diff := cmp.Diff(map[string]any{"v": json.RawMessage(`"json-ptr:ok"`)}, gotAddr); diff != "" {
+		t.Errorf("addressable value mismatch (-want +got):\n%s", diff)
+	}
+
+	unaddrVal := struct {
+		V textValueJSONPtr `json:"v"`
+	}{V: textValueJSONPtr{v: "ok"}}
+	gotUnaddr, err := convertSnake("", unaddrVal)
+	if err != nil {
+		t.Fatalf("convertSnake(unaddressable) failed: %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"v": "text:ok"}, gotUnaddr); diff != "" {
+		t.Errorf("unaddressable fallback mismatch (-want +got):\n%s", diff)
+	}
+
+	// Pointer-receiver TextMarshaler: used when addressable, skipped when unaddressable.
+	addrText := &struct {
+		V ptrTextOnly `json:"v"`
+	}{V: ptrTextOnly{v: "ok"}}
+	gotAddrText, err := convertSnake("", addrText)
+	if err != nil {
+		t.Fatalf("convertSnake(addrText) failed: %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"v": "ptr-text:ok"}, gotAddrText); diff != "" {
+		t.Errorf("addressable TextMarshaler mismatch (-want +got):\n%s", diff)
+	}
+
+	unaddrText := struct {
+		V ptrTextOnly `json:"v"`
+	}{V: ptrTextOnly{v: "ok"}}
+	gotUnaddrText, err := convertSnake("", unaddrText)
+	if err != nil {
+		t.Fatalf("convertSnake(unaddrText) failed: %v", err)
+	}
+	if diff := cmp.Diff(map[string]any{"v": map[string]any{}}, gotUnaddrText); diff != "" {
+		t.Errorf("unaddressable pointer-TextMarshaler mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestConvertSnakeArrayMarshalerPanicDoesNotLeakElements ensures that a
+// panicking marshaler on an array fails conversion rather than falling back to
+// walking raw array elements.
+func TestConvertSnakeArrayMarshalerPanicDoesNotLeakElements(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{
+			name:  "panicking_text_array",
+			value: struct{ K panickingTextArray }{K: panickingTextArray{10, 20, 30, 40}},
+		},
+		{
+			name:  "panicking_json_array",
+			value: struct{ K panickingJSONArray }{K: panickingJSONArray{10, 20, 30, 40}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := convertSnake("", tc.value); err == nil {
+				t.Fatalf("convertSnake() succeeded with %v, want error", got)
+			} else if !errors.Is(err, errOpaqueMarshaler) {
+				t.Fatalf("convertSnake() error = %v, want errOpaqueMarshaler", err)
+			}
+			rw := httptest.NewRecorder()
+			if err := EmitJSON(rw, tc.value); !errors.Is(err, ErrEventEncoding) {
+				t.Fatalf("EmitJSON() error = %v, want ErrEventEncoding", err)
+			}
+			ev := &session.Event{Output: tc.value}
+			if got := EventForStream(ev); got.Output != nil || ev.Output == nil {
+				t.Fatalf("EventForStream() should omit failed output without mutating input")
+			}
+		})
+	}
+}
+
+// TestEmitJSONAndEventForStreamSkipFallbackOnOpaqueErrorsAndPanics verifies
+// that EmitJSON and EventForStream do not invoke unguarded encoding/json on a
+// value whose opaque marshaler errored or panicked earlier in the walk.
+func TestEmitJSONAndEventForStreamSkipFallbackOnOpaqueErrorsAndPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		value    any
+		wantWrap error
+	}{
+		{
+			name: "recovered_nil_embed_panic_then_failing_json",
+			value: struct {
+				H nilEmbedText
+				F failingJSON
+			}{},
+			wantWrap: errRecoveredPanic,
+		},
+		{
+			name: "recovered_nil_embed_panic_then_unsupported_map_key",
+			value: struct {
+				H nilEmbedText
+				M map[netip.Addr]int
+			}{M: map[netip.Addr]int{netip.MustParseAddr("10.0.0.1"): 1}},
+			wantWrap: errRecoveredPanic,
+		},
+		{
+			name: "unsupported_map_key_before_nil_embed_panic",
+			value: struct {
+				M map[netip.Addr]int
+				H nilEmbedText
+			}{M: map[netip.Addr]int{netip.MustParseAddr("10.0.0.1"): 1}},
+			wantWrap: ErrEventEncoding,
+		},
+		{
+			name: "unsupported_map_key_before_panicking_text_array",
+			value: struct {
+				M map[netip.Addr]int
+				K panickingTextArray
+			}{M: map[netip.Addr]int{netip.MustParseAddr("10.0.0.1"): 1}},
+			wantWrap: ErrEventEncoding,
+		},
+		{
+			name:     "failing_json_marshaler",
+			value:    struct{ F failingJSON }{},
+			wantWrap: errOpaqueMarshaler,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rw := httptest.NewRecorder()
+			err := EmitJSON(rw, tc.value)
+			if !errors.Is(err, ErrEventEncoding) || !errors.Is(err, tc.wantWrap) {
+				t.Fatalf("EmitJSON() error = %v, want ErrEventEncoding wrapping %v", err, tc.wantWrap)
+			}
+			ev := &session.Event{Output: tc.value}
+			if got := EventForStream(ev); got.Output != nil || ev.Output == nil {
+				t.Fatalf("EventForStream() should omit output without mutating original event")
 			}
 		})
 	}

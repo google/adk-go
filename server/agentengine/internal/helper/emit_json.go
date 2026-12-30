@@ -64,7 +64,7 @@ func EventForStream(event *session.Event) *session.Event {
 		output = event.Output
 	}
 	if output != nil && notEmpty(output) {
-		if data, err := json.Marshal(output); err == nil {
+		if data, err := marshalJSONSafe(output); err == nil {
 			wireEvent.Output = json.RawMessage(data)
 		}
 	}
@@ -72,7 +72,10 @@ func EventForStream(event *session.Event) *session.Event {
 }
 
 func canFallback(err error, input any) bool {
-	return !errors.Is(err, errSnakeCycle) && !errors.Is(err, errSnakeDepth) &&
+	return !errors.Is(err, errSnakeCycle) &&
+		!errors.Is(err, errSnakeDepth) &&
+		!errors.Is(err, errOpaqueMarshaler) &&
+		!errors.Is(err, errRecoveredPanic) &&
 		withinJSONDepth(reflect.ValueOf(input), maxSnakeDepth)
 }
 
@@ -134,7 +137,7 @@ func EmitJSON(rw http.ResponseWriter, o any) error {
 		}
 		snake = o
 	}
-	data, err := json.Marshal(snake)
+	data, err := marshalJSONSafe(snake)
 	if err != nil {
 		return ErrEventEncoding
 	}
@@ -147,6 +150,18 @@ func EmitJSON(rw http.ResponseWriter, o any) error {
 	}
 
 	return nil
+}
+
+// marshalJSONSafe runs json.Marshal while recovering panics from broken
+// user-supplied MarshalJSON/MarshalText methods on HTTP handler goroutines.
+func marshalJSONSafe(v any) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data = nil
+			err = fmt.Errorf("%w: panic during json.Marshal: %v", errRecoveredPanic, r)
+		}
+	}()
+	return json.Marshal(v)
 }
 
 // EmitJSONError emits a line with json describing the error
