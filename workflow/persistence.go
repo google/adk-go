@@ -212,15 +212,17 @@ func (s *nodeScanState) consumeResolved() {
 	}
 }
 
-// reopen forgets the answer to an interrupt that the node raises again
-// under the same ID, so the new pause waits for its own answer. The
-// count goes too: the next answer is the first one for this pause.
+// reopen forgets the answer and schema of an interrupt that the node raises
+// again under the same ID, so the new pause waits for its own answer and
+// validates against its own schema (or none). The count goes too: the next
+// answer is the first one for this pause.
 // Mirrors adk-python _reconstruct_node_states, which drops the resolved
 // response whenever an interrupt ID shows up again.
 func (s *nodeScanState) reopen(id string) {
 	delete(s.consumed, id)
 	delete(s.resolved, id)
 	delete(s.resolvedCount, id)
+	delete(s.schemas, id)
 }
 
 func (s *nodeScanState) addInterrupt(id string) {
