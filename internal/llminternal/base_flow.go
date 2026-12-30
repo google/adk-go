@@ -346,7 +346,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 
 			// If the model response is structured, yield it as a final model response event.
-			outputSchemaResponse, err := retrieveStructuredModelResponse(ev)
+			outputSchemaResponse, err := retrieveStructuredModelResponse(ev, tools)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -702,8 +702,11 @@ func (f *Flow) finalizeModelResponseEvent(ctx agent.InvocationContext, resp *res
 	ev.Author = ctx.Agent().Name()
 	ev.Branch = ctx.Branch()
 	ev.LLMResponse = *resp.LLMResponse
-	ev.Actions.StateDelta = stateDelta
-	ev.Actions.ArtifactDelta = artifactDelta
+	// The model call goes on writing to these maps while the caller reads the
+	// events it already has, so each event gets a shallow copy. In adk-python,
+	// where one thread does both, the events of a call share one actions object.
+	ev.Actions.StateDelta = maps.Clone(stateDelta)
+	ev.Actions.ArtifactDelta = maps.Clone(artifactDelta)
 
 	// Populate ev.LongRunningToolIDs
 	ev.LongRunningToolIDs = findLongRunningFunctionCallIDs(resp.Content, tools)
@@ -954,6 +957,9 @@ func (f *Flow) executeFunctionCall(
 			}
 		} else {
 			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+			if t, ok := funcTool.(*setModelResponseTool); ok {
+				t.settle(fnCall.ID, result, toolRunErr)
+			}
 		}
 	}
 
