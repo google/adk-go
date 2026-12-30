@@ -69,6 +69,10 @@ func TestSlidingWindow(t *testing.T) {
 		textEvent("a", "inv1", 1, "q1"), modelTextEvent("b", "inv1", 2, "a1"),
 		textEvent("c", "inv2", 3, "q2"), modelTextEvent("d", "inv2", 4, "a2"),
 	}
+	scoped := []*session.Event{textEvent("a", "inv1", 1, "q1"), textEvent("b", "inv2", 2, "q2")}
+	for _, ev := range scoped {
+		ev.IsolationScope = "task-a"
+	}
 
 	tests := []struct {
 		name        string
@@ -104,6 +108,12 @@ func TestSlidingWindow(t *testing.T) {
 			summarizer:  &fakeSummarizer{summary: "sum"},
 			wantSummary: true,
 			wantWindow:  []string{"a", "b", "c", "d"},
+		},
+		{
+			name:       "events in an isolation scope are left alone",
+			cfg:        &compaction.Config{CompactionInterval: 2},
+			events:     scoped,
+			summarizer: &fakeSummarizer{summary: "sum"},
 		},
 		{
 			name:        "summarizer declines",
@@ -228,6 +238,82 @@ func TestSlidingWindowSucceedingCompactions(t *testing.T) {
 	}
 }
 
+// TestSlidingWindowAdvancesPastATaskDelegation pins that a session keeps
+// compacting after the root agent delegated a task.
+//
+// The task's events sit between the delegation and its response, in an isolation
+// scope of their own. The last of them shares a timestamp with the response, as
+// the two can when they are created back to back, so the task's summary spans
+// the response without covering it.
+func TestSlidingWindowAdvancesPastATaskDelegation(t *testing.T) {
+	t.Parallel()
+
+	inTask := func(ev *session.Event) *session.Event {
+		ev.IsolationScope = "c1"
+		return ev
+	}
+	turns := [][]*session.Event{
+		{textEvent("q1", "inv1", 1, "q1"), modelTextEvent("a1", "inv1", 2, "a1")},
+		{
+			textEvent("q2", "inv2", 3, "q2"), callEvent("call", "inv2", 4, "c1"),
+			inTask(callEvent("finish", "inv2", 5, "f1")), inTask(responseEvent("finished", "inv2", 6, "f1")),
+			responseEvent("response", "inv2", 6, "c1"), modelTextEvent("a2", "inv2", 7, "a2"),
+		},
+		{textEvent("q3", "inv3", 11, "q3"), modelTextEvent("a3", "inv3", 12, "a3")},
+		{textEvent("q4", "inv4", 21, "q4"), modelTextEvent("a4", "inv4", 22, "a4")},
+	}
+
+	tests := []struct {
+		name           string
+		overlap        int
+		taskSummarized bool
+		want           [][]string
+	}{
+		{
+			name: "no overlap",
+			want: [][]string{
+				{"q1", "a1", "q2", "call", "response", "a2"},
+				{"q3", "a3", "q4", "a4"},
+			},
+		},
+		{
+			name:           "overlap, task summarized in its own scope",
+			overlap:        1,
+			taskSummarized: true,
+			want: [][]string{
+				{"q1", "a1", "q2", "call", "response", "a2"},
+				{"q2", "call", "response", "a2", "q3", "a3", "q4", "a4"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			summarizer := &fakeSummarizer{summary: "sum"}
+			cfg := &compaction.Config{CompactionInterval: 2, OverlapSize: tc.overlap, Summarizer: summarizer}
+
+			var events []*session.Event
+			for i, turn := range turns {
+				events = append(events, turn...)
+				if i == 1 && tc.taskSummarized {
+					events = append(events, inTask(compactionEvent("summary", 8, 5, 6, "the task")))
+				}
+				summary, err := slidingWindowStored(t.Context(), cfg, &staticSession{events: events})
+				if err != nil {
+					t.Fatalf("turn %d: slidingWindowStored() error = %v", i+1, err)
+				}
+				if summary != nil {
+					events = append(events, summary)
+				}
+			}
+			if diff := cmp.Diff(tc.want, summarizer.windows); diff != "" {
+				t.Errorf("summarizer windows mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // vandalSummarizer rewrites everything it is handed, then returns innocent
 // prose. It stands in for third-party code that took the interface at less than
 // its word.
@@ -237,7 +323,7 @@ func (vandalSummarizer) SummarizeEvents(_ context.Context, events []*session.Eve
 	for _, ev := range events {
 		ev.Timestamp = at(9999)
 		ev.Branch = ""
-		ev.IsolationScope = ""
+		ev.IsolationScope = "elsewhere"
 		ev.Actions.Compaction = &session.EventCompaction{
 			CompactedContent: &genai.Content{Parts: []*genai.Part{{Text: "planted"}}},
 		}
@@ -268,7 +354,7 @@ func TestSummarizerCannotRewriteWhatItWasGiven(t *testing.T) {
 		modelTextEvent("d", "inv2", 4, "a2"),
 	}
 	for _, ev := range events {
-		ev.Branch, ev.IsolationScope = "parent", "task-a"
+		ev.Branch = "parent"
 	}
 	cfg := &compaction.Config{CompactionInterval: 2, Summarizer: vandalSummarizer{}}
 
@@ -292,8 +378,8 @@ func TestSummarizerCannotRewriteWhatItWasGiven(t *testing.T) {
 		if !ev.Timestamp.Equal(wantTimestamps[i]) {
 			t.Errorf("event %q timestamp was moved from %v to %v", ev.ID, wantTimestamps[i], ev.Timestamp)
 		}
-		if ev.Branch != "parent" || ev.IsolationScope != "task-a" {
-			t.Errorf("event %q scope was cleared: branch=%q scope=%q", ev.ID, ev.Branch, ev.IsolationScope)
+		if ev.Branch != "parent" || ev.IsolationScope != "" {
+			t.Errorf("event %q scope was rewritten: branch=%q scope=%q", ev.ID, ev.Branch, ev.IsolationScope)
 		}
 		if ev.Actions.Compaction != nil {
 			t.Errorf("event %q had a compaction record planted on it", ev.ID)
@@ -305,7 +391,7 @@ func TestSummarizerCannotRewriteWhatItWasGiven(t *testing.T) {
 	if !rec.StartTimestamp.Equal(at(1)) || !rec.EndTimestamp.Equal(at(4)) {
 		t.Errorf("range = [%v, %v], want the window's own [%v, %v]", rec.StartTimestamp, rec.EndTimestamp, at(1), at(4))
 	}
-	if summary.Branch != "parent" || summary.IsolationScope != "task-a" {
+	if summary.Branch != "parent" || summary.IsolationScope != "" {
 		t.Errorf("summary escaped its scope: branch=%q scope=%q", summary.Branch, summary.IsolationScope)
 	}
 }

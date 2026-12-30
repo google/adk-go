@@ -32,6 +32,10 @@
 // previous one, so history stays as a single rolling summary plus a raw tail.
 // An agent that needs a genuine ceiling on prompt size should enable it.
 //
+// The sliding window covers only the main conversation. Events with an
+// [session.Event.IsolationScope], such as the work of a delegated task or of a
+// workflow node run in a scope of its own, are compacted only by tail retention.
+//
 // # What bounding costs
 //
 // Bounding the prompt and remembering everything are not both available, and

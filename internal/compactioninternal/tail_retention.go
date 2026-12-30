@@ -387,6 +387,12 @@ func selectTailRetentionWindow(events []*session.Event, retentionSize int, scope
 		}
 	}
 
+	// A record of another isolation scope covers nothing in this one, and need
+	// not name the events here as holes.
+	events = slices.DeleteFunc(slices.Clone(events), func(ev *session.Event) bool {
+		return ev != nil && ev.IsolationScope != scope.IsolationScope
+	})
+
 	var candidates []*session.Event
 	cover := newCoverIndex(events)
 	for i, ev := range events {
