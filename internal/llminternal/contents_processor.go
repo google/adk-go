@@ -238,7 +238,7 @@ func buildContentsDefaultWithCallSource(agentName, invocationBranch, isolationSc
 	}
 	filtered = processedEvents
 
-	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, allEvents)
+	filtered, orphanRemnants := dropOrphanedFunctionResponses(filtered, callIDs)
 
 	//  src/google/adk/flows/llm_flows/contents.py
 	// 	 - _rearrange_events_for_async_function_response
@@ -303,16 +303,7 @@ func eventBelongsToBranch(invocationBranch string, event *session.Event) bool {
 
 // dropOrphanedFunctionResponses also identifies surviving events whose orphaned
 // responses were removed, so later rearrangement preserves their remaining content.
-func dropOrphanedFunctionResponses(events, allEvents []*session.Event) ([]*session.Event, map[*session.Event]bool) {
-	callIDs := make(map[string]struct{})
-	for _, event := range allEvents {
-		for _, call := range utils.FunctionCalls(utils.Content(event)) {
-			if call.ID != "" {
-				callIDs[call.ID] = struct{}{}
-			}
-		}
-	}
-
+func dropOrphanedFunctionResponses(events []*session.Event, callIDs map[string]struct{}) ([]*session.Event, map[*session.Event]bool) {
 	isOrphan := func(part *genai.Part) bool {
 		if part == nil || part.FunctionResponse == nil || part.FunctionResponse.ID == "" {
 			return false
