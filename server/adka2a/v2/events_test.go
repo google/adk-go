@@ -946,6 +946,90 @@ func TestToSessionEvent_finalResponseByTaskState(t *testing.T) {
 	}
 }
 
+// A2A has no way to delete an artifact, so an ADK executor overwrites its
+// partial artifact when a run ends and marks it as reset. Any other partial
+// artifact may hold the only copy of the agent's output.
+func TestToSessionEvent_partialArtifactInTask(t *testing.T) {
+	t.Parallel()
+	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})
+	if err != nil {
+		t.Fatalf("failed to create an agent: %v", err)
+	}
+	partial := func(part *a2a.Part) *a2a.Artifact {
+		return &a2a.Artifact{Metadata: map[string]any{metadataPartialKey: true}, Parts: a2a.ContentParts{part}}
+	}
+	emptyData := func() *a2a.Artifact { return partial(a2a.NewDataPart(map[string]any{})) }
+	reset := func() *a2a.Artifact {
+		artifact := emptyData()
+		artifact.Metadata[metadataPartialResetKey] = true
+		return artifact
+	}
+	answer := &a2a.Artifact{Parts: a2a.ContentParts{a2a.NewTextPart("Hello")}}
+	emptyFile := genai.NewPartFromBytes([]byte("<a2a_datapart_json>{}</a2a_datapart_json>"), "text/plain")
+
+	tests := []struct {
+		name      string
+		state     a2a.TaskState
+		artifacts []*a2a.Artifact
+		want      *genai.Content
+		wantNil   bool
+	}{
+		{
+			name:      "reset before the answer",
+			state:     a2a.TaskStateCompleted,
+			artifacts: []*a2a.Artifact{reset(), answer},
+			want:      genai.NewContentFromText("Hello", genai.RoleModel),
+		},
+		{
+			name:      "only a reset in a completed task",
+			state:     a2a.TaskStateCompleted,
+			artifacts: []*a2a.Artifact{reset()},
+		},
+		{
+			name:      "only a reset in a working task",
+			state:     a2a.TaskStateWorking,
+			artifacts: []*a2a.Artifact{reset()},
+			wantNil:   true,
+		},
+		{
+			name:      "empty data without the reset key",
+			state:     a2a.TaskStateCompleted,
+			artifacts: []*a2a.Artifact{emptyData(), answer},
+			want:      genai.NewContentFromParts([]*genai.Part{emptyFile, {Text: "Hello"}}, genai.RoleModel),
+		},
+		{
+			name:      "partial text in a canceled task",
+			state:     a2a.TaskStateCanceled,
+			artifacts: []*a2a.Artifact{partial(a2a.NewTextPart("Draft"))},
+			want:      genai.NewContentFromText("Draft", genai.RoleModel),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{Agent: a2aAgent})
+			got, err := ToSessionEvent(ctx, &a2a.Task{
+				ID:        a2a.NewTaskID(),
+				ContextID: a2a.NewContextID(),
+				Artifacts: tc.artifacts,
+				Status:    a2a.TaskStatus{State: tc.state},
+			})
+			if err != nil {
+				t.Fatalf("ToSessionEvent() error = %v", err)
+			}
+			if (got == nil) != tc.wantNil {
+				t.Fatalf("ToSessionEvent() = %v, want nil: %t", got, tc.wantNil)
+			}
+			if got == nil {
+				return
+			}
+			if diff := cmp.Diff(tc.want, got.Content); diff != "" {
+				t.Errorf("ToSessionEvent() wrong content (+got,-want):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestArtifactUpdateEventToEvent_NilArtifact(t *testing.T) {
 	t.Parallel()
 	a2aAgent, err := agent.New(agent.Config{Name: "a2a agent"})

@@ -42,6 +42,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/agent/workflowagents/sequentialagent"
+	icontext "google.golang.org/adk/v2/internal/context"
 	"google.golang.org/adk/v2/internal/converters"
 	"google.golang.org/adk/v2/internal/httprr"
 	"google.golang.org/adk/v2/internal/testutil"
@@ -906,6 +907,140 @@ func TestA2ASingleHopFinalResponse(t *testing.T) {
 				t.Fatalf("task wrong artifact parts (+got,-want) diff = %s", diff)
 			}
 		})
+	}
+}
+
+// newStreamedReply returns the events of an agent that streams "Hello".
+func newStreamedReply() []*session.Event {
+	return []*session.Event{
+		{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hel", genai.RoleModel), Partial: true}},
+		{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("lo", genai.RoleModel), Partial: true}},
+		{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("Hello", genai.RoleModel)}},
+	}
+}
+
+func TestA2ANonStreamingCallerOfStreamingAgent(t *testing.T) {
+	serverB := startA2AServer(newAgentExecutor(newADKEventReplay(t, "agent-b", newStreamedReply()), nil, adka2a.OutputArtifactPerRun, false))
+	defer serverB.Close()
+	serverA := startA2AServer(newAgentExecutor(newA2ARemoteAgent(t, "agent-b", serverB), nil, adka2a.OutputArtifactPerRun, false))
+	defer serverA.Close()
+
+	for _, tc := range []struct {
+		name   string
+		server *testA2AServer
+	}{
+		{name: "direct", server: serverB},
+		{name: "through a proxy agent", server: serverA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ictx := newInvocationContextWithStreamingMode(t, []*session.Event{newUserHello()}, agent.StreamingModeNone)
+			events, err := runAndCollect(ictx, newA2ARemoteAgent(t, "remote", tc.server))
+			if err != nil {
+				t.Fatalf("agent.Run() error = %v", err)
+			}
+			if len(events) != 1 {
+				t.Fatalf("agent.Run() returned %d events, want 1", len(events))
+			}
+			if diff := cmp.Diff(genai.NewContentFromText("Hello", genai.RoleModel), events[0].Content); diff != "" {
+				t.Errorf("agent.Run() wrong content (+got,-want):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestA2ANonStreamingCallerKeepsDraftOfCanceledTask(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		draft *genai.Part
+	}{
+		{name: "text", draft: genai.NewPartFromText("Draft")},
+		// The same content as the reset the executor writes when a run ends.
+		{name: "empty data", draft: genai.NewPartFromBytes([]byte("<a2a_datapart_json>{}</a2a_datapart_json>"), "text/plain")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testNonStreamingCallerKeepsDraft(t, tc.draft)
+		})
+	}
+}
+
+func testNonStreamingCallerKeepsDraft(t *testing.T, draft *genai.Part) {
+	taskIDs := make(chan a2a.TaskID, 1)
+	drafting := utils.Must(agent.New(agent.Config{
+		Name: "drafting",
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				event := session.NewEvent(ic, ic.InvocationID())
+				event.LLMResponse = model.LLMResponse{Content: genai.NewContentFromParts([]*genai.Part{draft}, genai.RoleModel), Partial: true}
+				if yield(event, nil) {
+					<-ic.Done()
+				}
+			}
+		},
+	}))
+	server := startA2AServer(adka2a.NewExecutor(adka2a.ExecutorConfig{
+		RunnerConfig: runner.Config{AppName: "drafting", SessionService: session.InMemoryService(), Agent: drafting},
+		BeforeExecuteCallback: func(ctx context.Context, execCtx *a2asrv.ExecutorContext) (context.Context, error) {
+			taskIDs <- execCtx.TaskID
+			return ctx, nil
+		},
+	}))
+	defer server.Close()
+
+	client := newA2AClient(t, server)
+	var canceled a2a.TaskID
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() {
+		select {
+		case canceled = <-taskIDs:
+		case <-t.Context().Done():
+			return
+		}
+		// Cancel once the task holds the draft.
+		for {
+			task, err := client.GetTask(t.Context(), &a2a.GetTaskRequest{ID: canceled})
+			if t.Context().Err() != nil {
+				return
+			}
+			if err == nil && len(task.Artifacts) > 0 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if _, err := client.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: canceled}); err != nil {
+			t.Errorf("client.CancelTask() error = %v", err)
+		}
+	})
+
+	want := genai.NewContentFromParts([]*genai.Part{draft}, genai.RoleModel)
+	ictx := newInvocationContextWithStreamingMode(t, []*session.Event{newUserHello()}, agent.StreamingModeNone)
+	events, err := runAndCollect(ictx, newA2ARemoteAgent(t, "remote", server))
+	if err != nil {
+		t.Fatalf("agent.Run() error = %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("agent.Run() returned %d events, want 1", len(events))
+	}
+	if diff := cmp.Diff(want, events[0].Content); diff != "" {
+		t.Errorf("agent.Run() wrong content (+got,-want):\n%s", diff)
+	}
+
+	wg.Wait()
+	task, err := client.GetTask(t.Context(), &a2a.GetTaskRequest{ID: canceled})
+	if err != nil {
+		t.Fatalf("client.GetTask() error = %v", err)
+	}
+	if task.Status.State != a2a.TaskStateCanceled {
+		t.Errorf("client.GetTask() state = %q, want %q", task.Status.State, a2a.TaskStateCanceled)
+	}
+	event, err := adka2a.ToSessionEvent(icontext.NewInvocationContext(t.Context(), icontext.InvocationContextParams{
+		Agent: newA2ARemoteAgent(t, "remote", server),
+	}), task)
+	if err != nil {
+		t.Fatalf("adka2a.ToSessionEvent() error = %v", err)
+	}
+	if diff := cmp.Diff(want, event.Content); diff != "" {
+		t.Errorf("adka2a.ToSessionEvent() wrong content (+got,-want):\n%s", diff)
 	}
 }
 

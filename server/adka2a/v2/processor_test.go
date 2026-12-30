@@ -59,6 +59,7 @@ func newNonPartialArtifactUpdateEvent(task *a2a.Task, parts ...*a2a.Part) *a2a.T
 
 func newDiscardPartialArtifactUpdate(task *a2a.Task) *a2a.TaskArtifactUpdateEvent {
 	ev := newLegacyPartialArtifactUpdate(task, "", []*a2a.Part{a2a.NewDataPart(map[string]any{})})
+	ev.Artifact.Metadata[metadataPartialResetKey] = true
 	ev.LastChunk = true
 	return ev
 }
@@ -560,7 +561,7 @@ func TestEventProcessor_PartialEventsAreDiscardedAsAnArtifact(t *testing.T) {
 				p.SetMeta(metadataPartialKey, true)
 				return p
 			}()},
-			Metadata: map[string]any{metadataPartialKey: true},
+			Metadata: map[string]any{metadataPartialKey: true, metadataPartialResetKey: true},
 		},
 		Metadata:  map[string]any{metadataPartialKey: true},
 		Append:    false,
