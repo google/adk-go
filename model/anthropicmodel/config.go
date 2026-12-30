@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -246,8 +247,37 @@ func validatePromptCacheConfig(cfg *PromptCacheConfig) error {
 	}
 }
 
+var claudeVersionPattern = regexp.MustCompile(`^claude-(opus|sonnet|haiku)-(\d{1,2})-(\d{1,2})(?:$|[-@])`)
+
+func parseClaudeVersion(modelID string) (family string, major, minor int, ok bool) {
+	m := claudeVersionPattern.FindStringSubmatch(strings.ToLower(strings.TrimSpace(modelID)))
+	if m == nil {
+		return "", 0, 0, false
+	}
+	maj, err1 := strconv.Atoi(m[2])
+	min, err2 := strconv.Atoi(m[3])
+	if err1 != nil || err2 != nil {
+		return "", 0, 0, false
+	}
+	return m[1], maj, min, true
+}
+
+// rejectsSamplingParams reports whether modelID rejects temperature, top_p,
+// and top_k (Claude 4.7 and later).
+func rejectsSamplingParams(modelID string) bool {
+	_, major, minor, ok := parseClaudeVersion(modelID)
+	return ok && (major > 4 || (major == 4 && minor >= 7))
+}
+
+// rejectsToolChoiceAny reports whether modelID rejects forced tool_choice
+// ("any" / "tool") for ToolConfig mode ANY (Opus 5.5/5.6 and Sonnet 5.5/5.6).
+func rejectsToolChoiceAny(modelID string) bool {
+	family, major, minor, ok := parseClaudeVersion(modelID)
+	return ok && (family == "opus" || family == "sonnet") && major == 5 && (minor == 5 || minor == 6)
+}
+
 // validateGenerateContentConfig validates every top-level field of genai.GenerateContentConfig.
-func validateGenerateContentConfig(cfg *genai.GenerateContentConfig, reqTools map[string]any, effort Effort) error {
+func validateGenerateContentConfig(modelID string, cfg *genai.GenerateContentConfig, reqTools map[string]any, effort Effort) error {
 	if cfg == nil {
 		return nil
 	}
@@ -266,7 +296,7 @@ func validateGenerateContentConfig(cfg *genai.GenerateContentConfig, reqTools ma
 		}
 	}
 
-	if !isThinkingEnabled(cfg.ThinkingConfig) && effort == "" && cfg.Temperature != nil && cfg.TopP != nil {
+	if !isThinkingEnabled(cfg.ThinkingConfig) && effort == "" && !rejectsSamplingParams(modelID) && cfg.Temperature != nil && cfg.TopP != nil {
 		return fmt.Errorf("%w: Temperature and TopP cannot both be set on Claude models", ErrInvalidConfig)
 	}
 	if cfg.TopK != nil && *cfg.TopK < 0 {
@@ -295,7 +325,7 @@ func validateGenerateContentConfig(cfg *genai.GenerateContentConfig, reqTools ma
 	}
 	hasAnyTools := hasDecls || len(reqTools) > 0
 
-	if err := validateToolConfig(cfg.ToolConfig, hasAnyTools, cfg.ThinkingConfig); err != nil {
+	if err := validateToolConfig(modelID, cfg.ToolConfig, hasAnyTools, cfg.ThinkingConfig); err != nil {
 		return err
 	}
 

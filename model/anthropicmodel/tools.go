@@ -154,7 +154,7 @@ func validateTools(tools []*genai.Tool) (bool, error) {
 	return hasDecls, nil
 }
 
-func validateToolConfig(tc *genai.ToolConfig, hasTools bool, thinkingCfg *genai.ThinkingConfig) error {
+func validateToolConfig(modelID string, tc *genai.ToolConfig, hasTools bool, thinkingCfg *genai.ThinkingConfig) error {
 	if tc == nil {
 		return nil
 	}
@@ -184,6 +184,9 @@ func validateToolConfig(tc *genai.ToolConfig, hasTools bool, thinkingCfg *genai.
 		}
 		if isThinkingEnabled(thinkingCfg) {
 			return fmt.Errorf("%w: ToolConfig.FunctionCallingConfig.Mode ANY cannot be combined with enabled ThinkingConfig on Claude", ErrInvalidConfig)
+		}
+		if rejectsToolChoiceAny(modelID) {
+			return fmt.Errorf("%w: ToolConfig.FunctionCallingConfig.Mode ANY is not supported on %s", ErrInvalidConfig, modelID)
 		}
 		if len(fcc.AllowedFunctionNames) > 1 {
 			return fmt.Errorf("%w: ToolConfig.FunctionCallingConfig.AllowedFunctionNames with multiple names is not supported by Claude", ErrInvalidConfig)
