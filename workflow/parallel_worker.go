@@ -73,6 +73,7 @@ func NewParallelWorker(name string, wrapped Node, maxConcurrency int, cfg NodeCo
 //
 // In case the wrapped node produces more then one output event, they will be
 // aggregated into a list, and the final result will be a multi dimensional list.
+// Outputs of nodes that the wrapped node ran with RunNode are not included.
 //
 // Intermediate non-output events emitted by the wrapped node are suppressed.
 func (n *ParallelWorker) Run(ctx agent.Context, input any) iter.Seq2[*session.Event, error] {
@@ -275,11 +276,31 @@ func (n *ParallelWorker) runWrappedOnce(ctx agent.Context, item any) (outputs []
 			err = runErr
 			break
 		}
-		if out, ok := extractOutput(ev); ok {
+		if out, ok := n.itemOutput(ctx, ev); ok {
 			outputs = append(outputs, out)
 		}
 	}
 	return outputs, err
+}
+
+// itemOutput returns the output that ev adds to the item's result, if any.
+//
+// As in the scheduler, the output of a node that the wrapped node ran with
+// RunNode does not count: it is that node's result. A wrapped node that hands
+// it on (WithUseAsOutput) says so on its own completion event.
+//
+// An AgentNode is different. It emits no output of its own for a workflow
+// agent, so the outputs of the agent's nodes are the item's result.
+func (n *ParallelWorker) itemOutput(ctx agent.Context, ev *session.Event) (any, bool) {
+	if _, isAgent := n.wrapped.(*AgentNode); !isAgent && ev != nil && ev.NodeInfo != nil {
+		if path := ev.NodeInfo.Path; path != "" && path != ctx.Path() && path != n.wrapped.Name() {
+			return nil, false
+		}
+		if out, delegated := completedDelegatedOutput(ev); delegated {
+			return out, out != nil
+		}
+	}
+	return extractOutput(ev)
 }
 
 func makeWorkerOutputEvent(outputs []any) *session.Event {

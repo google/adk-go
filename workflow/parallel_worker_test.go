@@ -60,6 +60,16 @@ func TestParallelWorker_Run(t *testing.T) {
 			wantErr:        false,
 		},
 		{
+			name:           "NodeThatRunsAChildOutsideWorkflow",
+			maxConcurrency: 0,
+			input:          []any{"a", "b"},
+			wrapped: NewDynamicNode("shout", func(ctx agent.Context, in string, _ func(*session.Event) error) (string, error) {
+				out, err := RunNode[string](ctx, upperNode, in)
+				return out + "!", err
+			}, defaultNodeConfig),
+			wantOutput: []any{"A!", "B!"},
+		},
+		{
 			name:           "EmptyList",
 			maxConcurrency: 0,
 			input:          []any{},
