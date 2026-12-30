@@ -429,6 +429,7 @@ func (f *deployCloudRunFlags) gcloudDeployToCloudRun() error {
 				"--set-secrets=GOOGLE_API_KEY=GOOGLE_API_KEY:latest",
 				"--region", f.gcloud.region,
 				"--project", f.gcloud.projectName,
+				"--port", strconv.Itoa(f.cloudRun.serverPort),
 				"--ingress", "all",
 				"--no-allow-unauthenticated",
 			}
