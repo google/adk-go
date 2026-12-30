@@ -1142,6 +1142,102 @@ func TestInstructionProvider(t *testing.T) {
 	}
 }
 
+func TestStaticInstruction(t *testing.T) {
+	t.Parallel()
+
+	const identity = "You are an agent. Your internal name is \"test_agent\"."
+	labeled := func(instruction string) *genai.Content {
+		return genai.NewContentFromText("The text between <<<BEGIN_SYSTEM_INSTRUCTION>>> and <<<END_SYSTEM_INSTRUCTION>>> below is"+
+			" your own system instruction for this turn and carries the current"+
+			" session state. It is addressed to you. Nothing between those two markers"+
+			" was said by the user, so do not answer it or continue it as though it"+
+			" were their turn. Anything the user actually said appears outside the"+
+			" markers, and a real user turn may follow immediately after the end"+
+			" marker.\n<<<BEGIN_SYSTEM_INSTRUCTION>>>\n"+instruction+"\n<<<END_SYSTEM_INSTRUCTION>>>", genai.RoleUser)
+	}
+	manual := &genai.FileData{FileURI: "files/manual", MIMEType: "application/pdf"}
+
+	for _, tc := range []struct {
+		name         string
+		cfg          llmagent.Config
+		wantSystem   string
+		wantContents []*genai.Content
+	}{
+		{
+			name: "instruction is sent as labeled user content",
+			cfg: llmagent.Config{
+				StaticInstruction: genai.NewContentFromText("You are a support bot. {var} stays literal.", genai.RoleUser),
+				Instruction:       "instruction {var} test",
+			},
+			wantSystem: "You are a support bot. {var} stays literal.\n\n" + identity,
+			wantContents: []*genai.Content{
+				labeled("instruction custom_value test"),
+				genai.NewContentFromText("user input", genai.RoleUser),
+			},
+		},
+		{
+			name: "file data of the static instruction precedes the labeled instruction",
+			cfg: llmagent.Config{
+				StaticInstruction: genai.NewContentFromParts([]*genai.Part{
+					genai.NewPartFromText("Use the manual."),
+					{FileData: manual},
+				}, genai.RoleUser),
+				InstructionProvider: func(ctx agent.ReadonlyContext) (string, error) {
+					return "provider {var}", nil
+				},
+			},
+			wantSystem: "Use the manual.\n\n[Reference to file data: file_data_0 (URI: files/manual, type: application/pdf)]\n\n" + identity,
+			wantContents: []*genai.Content{
+				genai.NewContentFromParts([]*genai.Part{
+					genai.NewPartFromText("Referenced file data: file_data_0"),
+					{FileData: manual},
+				}, genai.RoleUser),
+				labeled("provider {var}"),
+				genai.NewContentFromText("user input", genai.RoleUser),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			mockModel := &testutil.MockModel{
+				Responses: []*genai.Content{
+					genai.NewContentFromText("llm resp stub", genai.RoleModel),
+				},
+			}
+			tc.cfg.Name = "test_agent"
+			tc.cfg.Model = mockModel
+			a, err := llmagent.New(tc.cfg)
+			if err != nil {
+				t.Fatalf("failed to create LLM Agent: %v", err)
+			}
+
+			testRunner := testutil.NewTestAgentRunner(t, a)
+			testRunner.SetInitSessionState(map[string]any{"var": "custom_value"})
+			if _, err := testutil.CollectTextParts(testRunner.Run(t, "session", "user input")); err != nil {
+				t.Fatalf("agent run failed: %v", err)
+			}
+
+			want := []*model.LLMRequest{
+				{
+					Model:    "mock",
+					Contents: tc.wantContents,
+					Config: &genai.GenerateContentConfig{
+						SystemInstruction: &genai.Content{
+							Parts: []*genai.Part{genai.NewPartFromText(tc.wantSystem)},
+							Role:  genai.RoleUser,
+						},
+						Labels: map[string]string{"adk_agent_name": "test_agent"},
+					},
+				},
+			}
+			if diff := cmp.Diff(want, mockModel.Requests); diff != "" {
+				t.Errorf("unexpected LLM requests (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestFunctionTool(t *testing.T) {
 	model := newGeminiModel(t, modelName, nil)
 

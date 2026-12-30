@@ -96,6 +96,7 @@ func New(cfg Config) (agent.Agent, error) {
 			InstructionProvider:       llminternal.InstructionProvider(cfg.InstructionProvider),
 			GlobalInstruction:         cfg.GlobalInstruction,
 			GlobalInstructionProvider: llminternal.InstructionProvider(cfg.GlobalInstructionProvider),
+			StaticInstruction:         cfg.StaticInstruction,
 			OutputKey:                 cfg.OutputKey,
 			OutputArtifact:            cfg.OutputArtifact,
 		},
@@ -290,6 +291,9 @@ type Config struct {
 	//
 	// If templating logic for {} chars is not desired, then InstructionProvider
 	// should be used.
+	//
+	// When StaticInstruction is set, the resolved instruction is sent as user
+	// content rather than in the system instruction; see StaticInstruction.
 	Instruction string
 	// InstructionProvider allows to create instructions dynamically based on
 	// the agent context.
@@ -301,6 +305,28 @@ type Config struct {
 	// If you need to inject session state variables, use
 	// util/instructionutil.InjectSessionState helper.
 	InstructionProvider InstructionProvider
+	// StaticInstruction is instruction content that does not change between
+	// turns. Keeping it apart from Instruction keeps the system instruction
+	// identical across turns, so model providers can cache it.
+	//
+	// ADK does not substitute {placeholders} in it: text parts are appended
+	// to the system instruction as written. Inline data and file data parts
+	// cannot go into a system instruction. Each one is replaced there by a
+	// text reference, such as "[Reference to inline binary data:
+	// inline_data_0 (type: image/png)]", and sent as its own user content at
+	// the start of the request contents, ahead of the conversation history.
+	// Other kinds of parts are ignored.
+	//
+	// When StaticInstruction is set, Instruction or InstructionProvider is
+	// still resolved as described there, but the result is not added to the
+	// system instruction. It is sent as a user content that marks it as the
+	// agent's own instruction for the turn rather than something the user
+	// said, placed before the latest user turn. If the request contents start
+	// with data parts of StaticInstruction, it follows those instead.
+	//
+	// A nil content, or a content with no parts, means unset. The caller must
+	// not modify the content after passing it to New.
+	StaticInstruction *genai.Content
 
 	// GlobalInstruction is the instruction for all agents in the entire
 	// agent tree.

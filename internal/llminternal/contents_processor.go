@@ -27,6 +27,7 @@ import (
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/internal/agent/compactionctx"
 	"google.golang.org/adk/v2/internal/compactioninternal"
+	"google.golang.org/adk/v2/internal/llminternal/converters"
 	"google.golang.org/adk/v2/internal/llminternal/googlellm"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/model"
@@ -99,14 +100,71 @@ func ContentsRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest
 			yield(nil, err)
 			return
 		}
-		req.Contents = append(req.Contents, contents...)
-		// A request that ends on a model turn is sent as built. The Gemini
-		// model (and Apigee, which delegates to it) appends a user
-		// continuation turn itself (model/gemini, maybeAppendUserContent), as
-		// adk-python does only inside its own model classes
-		// (models/base_llm.py _maybe_append_user_content), so plugins and other
-		// models see the contents ADK built.
+		// Contents already on the request were added by the instructions
+		// processor: the data parts of a static instruction and the labeled
+		// dynamic instruction. They are moved into the history as adk-python's
+		// _contents.py does. adk-python records on the request whether a
+		// static prefix exists; that is derived from the agent here, because
+		// nothing else writes req.Contents before this processor.
+		instructionContents := req.Contents
+		req.Contents = insertInstructionContents(contents, instructionContents, staticInstructionHasData(state), isLivePreprocess(ctx, f))
+		// Apart from the continuation turn insertInstructionContents adds
+		// after instruction contents outside live mode, a request that ends on a model turn is
+		// sent as built. The Gemini model (and Apigee, which delegates to it)
+		// appends a user continuation turn itself (model/gemini,
+		// maybeAppendUserContent), as adk-python does only inside its own
+		// model classes (models/base_llm.py _maybe_append_user_content), so
+		// plugins and other models see the contents ADK built.
 	}
+}
+
+// insertInstructionContents returns history with inst inserted, as
+// adk-python's LlmRequest._insert_transient_user_content does.
+//
+// When staticPrefix is set, inst starts with the data parts of a static
+// instruction, which must stay a stable prefix of the request across turns
+// so model providers can cache it. Then inst goes before all of history.
+//
+// Otherwise inst goes before the last run of user contents, so it stays out
+// of the reusable history prefix. A function response ends that run: inst
+// goes after it, where the model continues a tool call. When history ends on
+// a model turn, inst goes at the end, followed by a user turn with
+// converters.ContinuationPrompt. Without it, the request would end on inst,
+// a user content whose preamble says nothing in it was said by the user, and
+// the model would no longer append its own continuation turn. adk-python
+// still appends that turn, because its _maybe_append_user_content skips
+// transient contents such as inst.
+//
+// When live is set, the contents are the initial history of a live session.
+// No continuation turn is added then, because adk-python adds it only when
+// it generates content, never on a live connection.
+func insertInstructionContents(history, inst []*genai.Content, staticPrefix, live bool) []*genai.Content {
+	if len(inst) == 0 {
+		return append(inst, history...)
+	}
+	if staticPrefix {
+		return slices.Concat(inst, history)
+	}
+	at := len(history)
+	for i, c := range slices.Backward(history) {
+		if c == nil || c.Role != genai.RoleUser || hasFunctionResponse(c) {
+			break
+		}
+		at = i
+	}
+	if !live && at == len(history) && at > 0 {
+		if last := history[at-1]; last != nil && last.Role != genai.RoleUser {
+			return slices.Concat(history, inst, []*genai.Content{genai.NewContentFromText(converters.ContinuationPrompt, genai.RoleUser)})
+		}
+	}
+	return slices.Concat(history[:at], inst, history[at:])
+}
+
+// hasFunctionResponse reports whether c has a function response part.
+func hasFunctionResponse(c *genai.Content) bool {
+	return slices.ContainsFunc(c.Parts, func(p *genai.Part) bool {
+		return p != nil && p.FunctionResponse != nil
+	})
 }
 
 // buildContentsDefault returns the contents for the LLM request by applying
