@@ -47,6 +47,8 @@ type streamingResponseAggregator struct {
 	// history needs on Vertex AI.
 	currentTextSignature []byte
 	finishReason         genai.FinishReason
+	errorCode            string
+	errorMessage         string
 
 	currentFunctionName             string
 	currentFunctionID               string
@@ -95,6 +97,10 @@ func (s *streamingResponseAggregator) aggregateResponse(llmResponse *model.LLMRe
 
 	if llmResponse.FinishReason != "" {
 		s.finishReason = llmResponse.FinishReason
+	}
+	if llmResponse.FinishReason != "" || llmResponse.ErrorCode != "" || llmResponse.ErrorMessage != "" {
+		s.errorCode = llmResponse.ErrorCode
+		s.errorMessage = llmResponse.ErrorMessage
 	}
 	llmResponse.Partial = true
 
@@ -553,8 +559,8 @@ func (s *streamingResponseAggregator) Close() *model.LLMResponse {
 		errorCode := ""
 		errorMessage := ""
 		if s.finishReason != genai.FinishReasonStop {
-			errorCode = s.response.ErrorCode
-			errorMessage = s.response.ErrorMessage
+			errorCode = s.errorCode
+			errorMessage = s.errorMessage
 		}
 
 		return &model.LLMResponse{
