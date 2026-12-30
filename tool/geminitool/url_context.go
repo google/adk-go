@@ -40,8 +40,11 @@ func (u UrlContext) Description() string {
 	return "Allows to access the content from web pages."
 }
 
-// ProcessRequest adds the GoogleSearch tool to the LLM request.
+// ProcessRequest adds the UrlContext tool to the LLM request.
 func (u UrlContext) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if req == nil {
+		return fmt.Errorf("llm request is nil")
+	}
 	if !googlellm.IsGeminiModel(req.Model) {
 		return fmt.Errorf("cannot process: Url context tool is not supported for model %v", req.Model)
 	}

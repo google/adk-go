@@ -42,11 +42,14 @@ func (s GoogleSearch) Description() string {
 
 // ProcessRequest adds the GoogleSearch tool to the LLM request.
 func (s GoogleSearch) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if req == nil {
+		return fmt.Errorf("llm request is nil")
+	}
 	if !googlellm.IsGeminiModel(req.Model) {
 		return fmt.Errorf("cannot process: Google search tool is not supported for model %v", req.Model)
 	}
 	if googlellm.IsGemini1Model(req.Model) {
-		if len(req.Tools) > 0 {
+		if (req.Config != nil && len(req.Config.Tools) > 0) || len(req.Tools) > 0 {
 			return fmt.Errorf("cannot process: Google search tool cannot be used with other tools in Gemini 1.x")
 		}
 	}

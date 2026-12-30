@@ -40,8 +40,11 @@ func (m GoogleMaps) Description() string {
 	return "Performs a Google map search to retrieve geographical information from the web."
 }
 
-// ProcessRequest adds the GoogleSearch tool to the LLM request.
+// ProcessRequest adds the GoogleMaps tool to the LLM request.
 func (m GoogleMaps) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
+	if req == nil {
+		return fmt.Errorf("llm request is nil")
+	}
 	if !googlellm.IsGeminiModel(req.Model) {
 		return fmt.Errorf("cannot process: Google maps tool is not supported for model %v", req.Model)
 	}

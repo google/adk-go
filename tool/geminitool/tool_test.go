@@ -91,3 +91,63 @@ func TestGeminiTool_ProcessRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestBuiltInTools_ProcessRequest_NilRequest(t *testing.T) {
+	tools := []struct {
+		name string
+		tool toolinternal.RequestProcessor
+	}{
+		{"GoogleSearch", geminitool.GoogleSearch{}},
+		{"GoogleMaps", geminitool.GoogleMaps{}},
+		{"UrlContext", geminitool.UrlContext{}},
+	}
+	for _, tt := range tools {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.tool.ProcessRequest(nil, nil); err == nil {
+				t.Fatalf("%s.ProcessRequest(nil, nil) = nil, want error", tt.name)
+			}
+		})
+	}
+}
+
+func TestGoogleSearch_ProcessRequest_Gemini1(t *testing.T) {
+	testCases := []struct {
+		name    string
+		req     *model.LLMRequest
+		wantErr bool
+	}{
+		{
+			name: "no existing tools succeeds",
+			req: &model.LLMRequest{
+				Model: "gemini-1.5-flash",
+			},
+			wantErr: false,
+		},
+		{
+			name: "existing Config.Tools fails",
+			req: &model.LLMRequest{
+				Model: "gemini-1.5-flash",
+				Config: &genai.GenerateContentConfig{
+					Tools: []*genai.Tool{{EnterpriseWebSearch: &genai.EnterpriseWebSearch{}}},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "existing req.Tools fails",
+			req: &model.LLMRequest{
+				Model: "gemini-1.5-flash",
+				Tools: map[string]any{"fn": struct{}{}},
+			},
+			wantErr: true,
+		},
+	}
+	for _, tt := range testCases {
+		t.Run(tt.name, func(t *testing.T) {
+			err := (geminitool.GoogleSearch{}).ProcessRequest(nil, tt.req)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("GoogleSearch.ProcessRequest() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
