@@ -143,7 +143,7 @@ func parseSpec(doc *openapi3.T, preserveNames bool, lim *specLimits) ([]*parsedO
 	// The first server's URL, as adk-python takes it.
 	var baseURL string
 	if len(doc.Servers) > 0 && doc.Servers[0] != nil {
-		baseURL = doc.Servers[0].URL
+		baseURL = serverURL(doc.Servers[0])
 	}
 	if doc.Paths == nil {
 		return nil, nil
@@ -169,6 +169,20 @@ func parseSpec(doc *openapi3.T, preserveNames bool, lim *specLimits) ([]*parsedO
 		}
 	}
 	return ops, nil
+}
+
+// serverURL returns the URL of s with each {name} placeholder replaced by the
+// default of the server variable of that name. A server URL such as
+// "https://{region}.example.com" is a template, and OpenAPI uses a variable's
+// default when no other value is supplied. A placeholder no variable defines
+// is left as it is. It is adk-python's _server_url.
+func serverURL(s *openapi3.Server) string {
+	return pathPlaceholder.ReplaceAllStringFunc(s.URL, func(match string) string {
+		if v := s.Variables[match[1:len(match)-1]]; v != nil {
+			return v.Default
+		}
+		return match
+	})
 }
 
 func parseSpecOperation(op *openapi3.Operation, pathItem *openapi3.PathItem, path, method, baseURL string, preserveNames bool, lim *specLimits) (*parsedOperation, error) {

@@ -21,11 +21,11 @@
 // This package is experimental; its API and behavior may change or be removed
 // in a later version without notice.
 //
-// Calling a tool sends the HTTP request to the spec's first server URL and
-// returns the decoded response. The toolset does not authenticate requests:
-// the spec's security requirements and schemes are ignored. A caller that
-// needs a credential adds it in [Config.HTTPClient]'s transport or through
-// [Config.HeaderProvider].
+// Calling a tool sends the HTTP request to the spec's first server URL, with
+// each server variable set to its default, and returns the decoded response.
+// The toolset does not authenticate requests: the spec's security
+// requirements and schemes are ignored. A caller that needs a credential adds
+// it in [Config.HTTPClient]'s transport or through [Config.HeaderProvider].
 //
 // A toolset is made from the spec text and given to an agent:
 //
