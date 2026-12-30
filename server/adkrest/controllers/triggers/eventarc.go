@@ -19,7 +19,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/artifact"
@@ -140,12 +143,12 @@ func (c *EventarcController) EventarcTriggerHandler(w http.ResponseWriter, r *ht
 	} else {
 		// Otherwise just marshal the whole event as an input data.
 		// E.g. as https://googleapis.github.io/google-cloudevents/examples/binary/storage/StorageObjectData-simple.json
-		messageBytes, err := json.Marshal(event)
+		var err error
+		messageContent, err = messageContentFromEvent(event, contentType)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to marshal agent message: %v", err))
 			return
 		}
-		messageContent = string(messageBytes)
 	}
 
 	appName, err := appName(r)
@@ -171,4 +174,57 @@ func (c *EventarcController) EventarcTriggerHandler(w http.ResponseWriter, r *ht
 	}
 
 	respondSuccess(w)
+}
+
+// nonJSONEvent is the agent message for an event whose data is not JSON. The
+// added fields are the ones the CloudEvents JSON format defines for such data.
+// https://github.com/cloudevents/spec/blob/main/cloudevents/formats/json-format.md#31-handling-of-data
+type nonJSONEvent struct {
+	models.EventarcTriggerRequest
+	DataContentType string `json:"datacontenttype,omitempty"`
+	DataBase64      []byte `json:"data_base64,omitempty"`
+}
+
+// messageContentFromEvent returns event as the JSON text given to the agent.
+// contentType is the media type of the event data in binary mode, where the
+// data need not be JSON. Text is then passed as a JSON string in data, and
+// anything else in data_base64. adk-python accepts only JSON bodies here, but
+// CloudEvents allows any media type in binary mode.
+func messageContentFromEvent(event models.EventarcTriggerRequest, contentType string) (string, error) {
+	var message any = event
+	if len(event.Data) > 0 && !json.Valid(event.Data) {
+		nonJSON := nonJSONEvent{EventarcTriggerRequest: event, DataContentType: contentType}
+		if isTextMediaType(contentType) && utf8.Valid(event.Data) {
+			text, err := json.Marshal(string(event.Data))
+			if err != nil {
+				return "", err
+			}
+			nonJSON.Data = text
+		} else {
+			nonJSON.Data = nil
+			nonJSON.DataBase64 = event.Data
+		}
+		message = nonJSON
+	}
+	messageBytes, err := json.Marshal(message)
+	if err != nil {
+		return "", err
+	}
+	return string(messageBytes), nil
+}
+
+// isTextMediaType reports whether contentType names a text format. A missing
+// content type counts as text. The bytes alone cannot decide this: a protobuf
+// message can happen to be valid UTF-8, and one event type would then reach
+// the agent in two encodings.
+func isTextMediaType(contentType string) bool {
+	if contentType == "" {
+		return true
+	}
+	// The media type is still returned with mime.ErrInvalidMediaParameter. On
+	// any other error it is empty, which counts as not text.
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	return strings.HasPrefix(mediaType, "text/") ||
+		mediaType == "application/json" || strings.HasSuffix(mediaType, "+json") ||
+		mediaType == "application/xml" || strings.HasSuffix(mediaType, "+xml")
 }
