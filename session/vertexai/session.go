@@ -52,9 +52,15 @@ func (s *localSession) UserID() string {
 }
 
 func (s *localSession) State() session.State {
+	s.mu.Lock()
+	if s.state == nil {
+		s.state = make(map[string]any)
+	}
+	st := s.state
+	s.mu.Unlock()
 	return &state{
 		mu:    &s.mu,
-		state: s.state,
+		state: st,
 	}
 }
 
