@@ -60,6 +60,9 @@ func TestUnresolvedTaskDelegations(t *testing.T) {
 	scopedCall := event("owner", false, call("earlier", "translator"))
 	scopedReply := event("user", false, reply("earlier", "translator"))
 	scopedCall.IsolationScope, scopedReply.IsolationScope = "workflow", "workflow"
+	// A partial child event cannot establish the legacy run path.
+	partialChild := event("translator", true)
+	partialChild.IsolationScope = "id"
 	history := delegationHistory{events: []*session.Event{
 		nil,
 		{Author: "owner"},
@@ -77,6 +80,7 @@ func TestUnresolvedTaskDelegations(t *testing.T) {
 		toolReply,
 		event("owner", false, reply("id", "translator")),
 		event("user", false, reply("id", "translator")),
+		partialChild,
 	}}
 	tools := map[string]tool.Tool{"translator": new(workflowinternal.TaskAgentTool)}
 	got := make(taskRunIDs).findUnresolvedTaskDelegations(history, "owner", tools)
