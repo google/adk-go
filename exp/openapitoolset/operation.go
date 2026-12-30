@@ -83,9 +83,13 @@ func newAPIParameter(originalName, location string, schema map[string]any, requi
 // requestBodyInfo describes how an operation's request body is sent: the media
 // type the body is encoded as, and whether its schema is an object (whose
 // properties are spread across several arguments) rather than a single value.
+// Only multipart/form-data bodies use the schema and the encoding, which tell
+// how to send each property.
 type requestBodyInfo struct {
 	mediaType string
 	object    bool
+	schema    map[string]any
+	encoding  map[string]*openapi3.Encoding
 }
 
 // parseOperation returns the arguments of an OpenAPI operation object: its
@@ -193,9 +197,10 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool, lim *spec
 		return nil, nil, fmt.Errorf("request body media type %q: %w", mediaType, err)
 	}
 
+	info := &requestBodyInfo{mediaType: mediaType, schema: schema, encoding: media.Encoding}
 	switch typ, _ := schema["type"].(string); typ {
 	case "object":
-		info := &requestBodyInfo{mediaType: mediaType, object: true}
+		info.object = true
 		props, _ := schema["properties"].(map[string]any)
 		if len(props) == 0 {
 			return nil, info, nil
@@ -237,7 +242,6 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool, lim *spec
 		}
 		return params, info, nil
 	case "array":
-		info := &requestBodyInfo{mediaType: mediaType, object: false}
 		return []*apiParameter{newAPIParameter("array", "body", schema, false, false)}, info, nil
 	}
 	// A body without a type, such as a oneOf, gets the name "body" rather
@@ -247,7 +251,6 @@ func requestBodyParameters(op *openapi3.Operation, preserveNames bool, lim *spec
 	if truthy(schema["oneOf"]) || truthy(schema["anyOf"]) || truthy(schema["allOf"]) || !truthy(schema["type"]) {
 		name = "body"
 	}
-	info := &requestBodyInfo{mediaType: mediaType, object: false}
 	return []*apiParameter{newAPIParameter(name, "body", schema, false, false)}, info, nil
 }
 

@@ -24,6 +24,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"regexp"
 	"slices"
@@ -310,7 +311,7 @@ func (t *RESTAPITool) buildBody(req *preparedRequest, args map[string]any) error
 		req.body = []byte(form.Encode())
 		req.contentType = mediaType
 	case base == "multipart/form-data":
-		body, contentType, err := multipartBody(bodyData)
+		body, contentType, err := t.multipartBody(bodyData)
 		if err != nil {
 			return err
 		}
@@ -623,8 +624,11 @@ func (t *RESTAPITool) formValues(bodyData any) (url.Values, error) {
 }
 
 // multipartBody writes an object body as multipart/form-data and returns the
-// body and its Content-Type (which carries the boundary).
-func multipartBody(bodyData any) ([]byte, string, error) {
+// body and its Content-Type (which carries the boundary). A file is sent as
+// one, an object as JSON, an array as one part per item, and anything else as
+// a plain field. An array or object whose encoding sets explode to false is
+// one plain field, joined with commas, unless it holds files.
+func (t *RESTAPITool) multipartBody(bodyData any) ([]byte, string, error) {
 	obj, ok := bodyData.(map[string]any)
 	if !ok {
 		return nil, "", fmt.Errorf("multipart body must be an object, got %T", bodyData)
@@ -632,14 +636,114 @@ func multipartBody(bodyData any) ([]byte, string, error) {
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
 	for _, k := range slices.Sorted(mapKeys(obj)) {
-		if err := w.WriteField(k, string(rawBody(obj[k]))); err != nil {
-			return nil, "", fmt.Errorf("write multipart field: %w", err)
+		file := t.isFileProperty(k)
+		encoding := t.body.encoding[k]
+		values := []any{obj[k]}
+		items, isArray := obj[k].([]any)
+		_, isObject := obj[k].(map[string]any)
+		switch {
+		case (isArray || isObject) && !file && encoding != nil && encoding.Explode != nil && !*encoding.Explode:
+			values[0] = paramString(obj[k])
+		case isArray:
+			values = nonNilSlice(items)
+		}
+		for _, v := range values {
+			if err := writePart(w, k, v, file && v != nil); err != nil {
+				return nil, "", fmt.Errorf("write multipart field: %w", err)
+			}
 		}
 	}
 	if err := w.Close(); err != nil {
 		return nil, "", fmt.Errorf("close multipart writer: %w", err)
 	}
 	return buf.Bytes(), w.FormDataContentType(), nil
+}
+
+// writePart writes one part of a multipart body. A file has the name "upload"
+// that adk-python's httpx gives it.
+func writePart(w *multipart.Writer, name string, v any, file bool) error {
+	content := rawBody(v)
+	var part io.Writer
+	var err error
+	switch v.(type) {
+	case map[string]any, []any:
+		if content, err = json.Marshal(v); err != nil {
+			return err
+		}
+		// FileContentDisposition escapes the name of the field.
+		disposition := strings.TrimSuffix(multipart.FileContentDisposition(name, ""), `; filename=""`)
+		part, err = w.CreatePart(textproto.MIMEHeader{
+			"Content-Disposition": {disposition},
+			"Content-Type":        {"application/json"},
+		})
+	default:
+		if file {
+			part, err = w.CreateFormFile(name, "upload")
+		} else {
+			part, err = w.CreateFormField(name)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(content)
+	return err
+}
+
+// isFileProperty reports whether the body property called name is a file or a
+// list of files.
+func (t *RESTAPITool) isFileProperty(name string) bool {
+	var declared []any
+	walkSchema(t.body.schema, func(s map[string]any) {
+		props, _ := s["properties"].(map[string]any)
+		declared = append(declared, props[name])
+	})
+	return isFile(map[string]any{"allOf": declared})
+}
+
+// isFile reports whether schema describes a file or a list of files. One that
+// also allows text or a number, such as a file or its URL, does not. A file
+// has the format binary or, in OpenAPI 3.1, a contentMediaType without a type,
+// format or contentEncoding. FastAPI 0.129.1 to 0.165.0 writes one as a string
+// with the contentMediaType application/octet-stream.
+func isFile(schema map[string]any) bool {
+	file, scalar := false, false
+	walkSchema(schema, func(s map[string]any) {
+		mediaType := s["contentMediaType"]
+		if s["format"] == "binary" || mediaType != nil && s["format"] == nil && s["contentEncoding"] == nil &&
+			(s["type"] == nil || mediaType == "application/octet-stream") {
+			file = true
+			return
+		}
+		types, ok := s["type"].([]any)
+		if !ok {
+			types = []any{s["type"]}
+		}
+		for _, typ := range types {
+			switch typ {
+			case "string", "integer", "number", "boolean":
+				scalar = true
+			}
+		}
+	})
+	return file && !scalar
+}
+
+// walkSchema calls visit for schema, for its items and for the schemas it is
+// composed of, at any depth.
+func walkSchema(schema map[string]any, visit func(map[string]any)) {
+	visit(schema)
+	for _, keyword := range []string{"items", "allOf", "anyOf", "oneOf"} {
+		members, ok := schema[keyword].([]any)
+		if !ok {
+			members = []any{schema[keyword]}
+		}
+		for _, m := range members {
+			if m, ok := m.(map[string]any); ok {
+				walkSchema(m, visit)
+			}
+		}
+	}
 }
 
 // parseMediaType returns the base type of a media type, lowercased and
