@@ -97,6 +97,19 @@ func retrieveStructuredModelResponse(ev *session.Event, tools map[string]tool.To
 
 	for _, part := range ev.LLMResponse.Content.Parts {
 		if part.FunctionResponse != nil && part.FunctionResponse.Name == "set_model_response" && t.answered(part.FunctionResponse.ID) {
+			// The stored ID alone does not prove this part is the validated
+			// answer: a callback may have altered the response after Run,
+			// or another call may reuse the call ID, so an error part can
+			// precede the real answer under the same ID. Only return the
+			// exact response settle recorded for that ID.
+			if stored, ok := t.answers.Load(part.FunctionResponse.ID); ok {
+				if want, ok := stored.(string); ok {
+					got, err := json.Marshal(part.FunctionResponse.Response)
+					if err != nil || string(got) != want {
+						continue
+					}
+				}
+			}
 			bytes, err := json.Marshal(part.FunctionResponse.Response)
 			if err != nil {
 				return "", fmt.Errorf("failed to marshal set_model_response: %w", err)
@@ -131,9 +144,11 @@ func needOutputSchemaProcessor(state *State) bool {
 // setModelResponseTool implements tool.Tool and toolinternal.FunctionTool.
 type setModelResponseTool struct {
 	schema *genai.Schema
-	// answers holds the IDs of the calls that gave the final answer. The
-	// function response alone does not tell an error from an answer, because
-	// the schema may have an "error" property of its own.
+	// answers holds, per call ID, the canonical JSON of the response that
+	// gave the final answer. The function response alone does not tell an
+	// error from an answer, because the schema may have an "error" property
+	// of its own, and a reused call ID can put an error part before the
+	// answer under the same ID.
 	answers sync.Map
 }
 
@@ -145,9 +160,39 @@ func (t *setModelResponseTool) settle(callID string, response map[string]any, er
 	switch {
 	case err != nil:
 		t.answers.Delete(callID)
-	case utils.ValidateMapOnSchema(response, t.schema, false) == nil:
-		t.answers.Store(callID, true)
+	case t.answerLike(response):
+		if encoded, merr := json.Marshal(response); merr == nil {
+			t.answers.Store(callID, string(encoded))
+		} else {
+			t.answers.Delete(callID)
+		}
+	default:
+		// Schema-invalid final response with no error (e.g. altered by an
+		// after-tool callback): Run may have pre-stored this ID, so clear
+		// it instead of leaving a stale answered entry.
+		t.answers.Delete(callID)
 	}
+}
+
+// answerLike reports whether response is a final answer: schema-valid, or
+// schema-valid once keys the schema lacks are dropped. The latter keeps the
+// established behaviour that an after-tool callback may add a key (e.g. a
+// source) to the answer, while a response missing a required key or with a
+// wrong-typed known key is not an answer.
+func (t *setModelResponseTool) answerLike(response map[string]any) bool {
+	if utils.ValidateMapOnSchema(response, t.schema, false) == nil {
+		return true
+	}
+	if t.schema == nil {
+		return false
+	}
+	filtered := make(map[string]any, len(response))
+	for key, value := range response {
+		if _, ok := t.schema.Properties[key]; ok {
+			filtered[key] = value
+		}
+	}
+	return len(filtered) > 0 && utils.ValidateMapOnSchema(filtered, t.schema, false) == nil
 }
 
 // answered reports whether the call gave the final answer.
@@ -184,6 +229,8 @@ func (t *setModelResponseTool) Run(ctx agent.Context, args any) (map[string]any,
 	if err := utils.ValidateMapOnSchema(m, t.schema, false); err != nil {
 		return nil, fmt.Errorf("invalid output schema: %w", err)
 	}
-	t.answers.Store(ctx.FunctionCallID(), true)
+	if encoded, err := json.Marshal(m); err == nil {
+		t.answers.Store(ctx.FunctionCallID(), string(encoded))
+	}
 	return m, nil
 }
