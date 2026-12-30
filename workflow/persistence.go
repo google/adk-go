@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -40,9 +41,9 @@ const workflowNodeCompletedKey = "adk.workflow.node_completed"
 // without output and set the node's output to nil.
 //
 // adk-python does not need it: it gives every run of a node its own run
-// ID (ask@1, ask@2, ...) and scans each run separately. Go stamps every
-// visit of a static node as @1, so this record stands in for per-visit
-// run IDs and can go once Go assigns them.
+// ID (ask@1, ask@2, ...) and scans each run separately. Go assigns such
+// run IDs too, but scanHistory still reads all visits of a node together,
+// and older history has every visit as @1.
 const workflowNodeResumeCompletedKey = "adk.workflow.node_resume_completed"
 
 const workflowBasePathPrefix = "adk.workflow.base_path."
@@ -64,10 +65,11 @@ const workflowFailedChildPathsKey = "adk.workflow.failed_child_paths"
 const workflowNodeTriggerPrefix = "adk.workflow.trigger."
 
 // nodeTrigger is a trigger record read back from history: the recorded
-// node, the position of the event that carried the record, and the input
-// rebuilt for it.
+// node, the run ID and position of the event that carried the record, and
+// the input rebuilt for it.
 type nodeTrigger struct {
 	from     string
+	run      int
 	at       int
 	input    any
 	hasInput bool
@@ -193,6 +195,8 @@ type nodeScanState struct {
 	branch   string
 	finished bool
 	failed   bool
+	// lastRun is the highest run ID that the node's events have.
+	lastRun int
 	// trigger is the trigger record on the event of the node's latest
 	// pause, failure or cancellation, nil if that event has none, as in
 	// history written before the scheduler recorded triggers.
@@ -289,6 +293,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 			ns := &NodeState{Status: NodeCompleted, Output: output}
 			if scan := scans[name]; scan != nil {
 				ns.Branch = scan.branch
+				ns.run, ns.lastRun = scan.lastRun, scan.lastRun
 			}
 			state.Nodes[name] = ns
 		}
@@ -335,7 +340,7 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 		if !ok {
 			return nil
 		}
-		t := &nodeTrigger{from: from, at: at}
+		t := &nodeTrigger{from: from, run: eventRun(ev, eventNodeName(ev, nodesByName)), at: at}
 		if prior := scans[from]; prior != nil {
 			ns, err := w.inferNodeState(nodesByName[from], prior, nil, nil)
 			if err == nil && ns.Status == NodeCompleted && len(ns.ResumedInputs) > 0 {
@@ -394,6 +399,7 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 		}
 		trigger := recordedTrigger(ev, i)
 		s := scanFor(owner)
+		s.lastRun = max(s.lastRun, eventRun(ev, owner))
 		for _, name := range eventOutputOwners(ev, nodesByName) {
 			sf := scanFor(name)
 			sf.branch = ev.Branch
@@ -632,7 +638,12 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		return nil, err
 	}
 
-	ns := &NodeState{Branch: scan.branch, interruptSchemas: scan.schemas}
+	ns := &NodeState{Branch: scan.branch, interruptSchemas: scan.schemas, run: scan.lastRun, lastRun: scan.lastRun}
+	if scan.trigger != nil {
+		// A paused node can be visited again, so the visit to continue is
+		// not always the latest one.
+		ns.run = scan.trigger.run
+	}
 
 	switch {
 	case len(unresolved) > 0 && reenter && len(resumed) > 0:
@@ -774,6 +785,20 @@ func firstUserInput(events session.Events, invocationID string) any {
 		}
 	}
 	return nil
+}
+
+// eventRun returns the run ID in the path segment of the static node name,
+// or 0 if ev has no such segment.
+func eventRun(ev *session.Event, name string) int {
+	if ev.NodeInfo != nil {
+		for seg := range strings.SplitSeq(ev.NodeInfo.Path, "/") {
+			if id, ok := strings.CutPrefix(seg, name+"@"); ok {
+				run, _ := strconv.Atoi(id)
+				return run
+			}
+		}
+	}
+	return 0
 }
 
 // eventNodeName returns the name of the static graph node that owns
