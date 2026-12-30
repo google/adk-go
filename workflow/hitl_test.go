@@ -22,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"google.golang.org/genai"
+
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -412,5 +414,142 @@ func TestScheduler_WaitForOutputPause_SuspendsWorkflow(t *testing.T) {
 
 	if downstreamRan.Load() {
 		t.Error("downstream ran; a WaitForOutput pause must suspend the workflow, not complete the parent")
+	}
+}
+
+func TestResume_PartialMultiInterruptHandoff(t *testing.T) {
+	asker := newHitlNode("asker", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+		yield(NewRequestInputEvent(ctx, session.RequestInput{
+			InterruptID: "req-1",
+			Message:     "First?",
+		}), nil)
+		yield(NewRequestInputEvent(ctx, session.RequestInput{
+			InterruptID: "req-2",
+			Message:     "Second?",
+		}), nil)
+	})
+
+	var downstreamInput any
+	var downstreamRan atomic.Bool
+	downstream := NewFunctionNode("downstream", func(_ agent.Context, input any) (any, error) {
+		downstreamRan.Store(true)
+		downstreamInput = input
+		return "done", nil
+	}, defaultNodeConfig)
+
+	w := mustNew(t, Chain(Start, asker, downstream))
+
+	state := &RunState{
+		Nodes: map[string]*NodeState{
+			"asker": {
+				Status:     NodeWaiting,
+				Interrupts: []string{"req-1", "req-2"},
+			},
+			"downstream": {Status: NodePending},
+		},
+	}
+
+	// Partial resume answering only req-1 must keep asker NodeWaiting on req-2
+	// and must not schedule downstream yet.
+	for _, err := range w.Resume(agent.NewContext(newSeededMockCtx(t)), state, map[string]any{"req-1": "val1"}) {
+		if err != nil {
+			t.Fatalf("partial Resume() error = %v", err)
+		}
+	}
+	if downstreamRan.Load() {
+		t.Fatal("downstream ran on partial resume; want asker to stay waiting on req-2")
+	}
+	if state.Nodes["asker"].Status != NodeWaiting {
+		t.Errorf("asker status = %v, want NodeWaiting", state.Nodes["asker"].Status)
+	}
+	if !slices.Equal(state.Nodes["asker"].Interrupts, []string{"req-2"}) {
+		t.Errorf("asker interrupts = %v, want [req-2]", state.Nodes["asker"].Interrupts)
+	}
+
+	// Completing the remaining interrupt req-2 must combine both answers and
+	// run downstream.
+	for _, err := range w.Resume(agent.NewContext(newSeededMockCtx(t)), state, map[string]any{"req-2": "val2"}) {
+		if err != nil {
+			t.Fatalf("final Resume() error = %v", err)
+		}
+	}
+	if !downstreamRan.Load() {
+		t.Fatal("downstream did not run after all interrupts were answered")
+	}
+	gotMap, ok := downstreamInput.(map[string]any)
+	if !ok || gotMap["req-1"] != "val1" || gotMap["req-2"] != "val2" {
+		t.Errorf("downstream input = %#v, want map[req-1:val1 req-2:val2]", downstreamInput)
+	}
+}
+
+func TestResume_ReconstructPartialMultiInterruptHandoff(t *testing.T) {
+	asker := newHitlNode("asker", func(ctx agent.Context, _ any, yield func(*session.Event, error) bool) {
+		yield(NewRequestInputEvent(ctx, session.RequestInput{
+			InterruptID: "req-1",
+			Message:     "First?",
+		}), nil)
+		yield(NewRequestInputEvent(ctx, session.RequestInput{
+			InterruptID: "req-2",
+			Message:     "Second?",
+		}), nil)
+	})
+
+	var downstreamInput any
+	var downstreamRan atomic.Bool
+	downstream := NewFunctionNode("downstream", func(_ agent.Context, input any) (any, error) {
+		downstreamRan.Store(true)
+		downstreamInput = input
+		return "done", nil
+	}, defaultNodeConfig)
+
+	w := mustNew(t, Chain(Start, asker, downstream))
+	mockCtx := newSeededMockCtx(t)
+
+	events := drain(t, w.Run(mockCtx))
+
+	replyEvent := func(id, val string) *session.Event {
+		ev := &session.Event{Author: "user"}
+		ev.Content = genai.NewContentFromFunctionResponse(WorkflowInputFunctionCallName, map[string]any{"response": val}, genai.RoleUser)
+		ev.Content.Parts[0].FunctionResponse.ID = id
+		return ev
+	}
+
+	// Turn 1: user answers only req-1; ReconstructRunState + Resume must accept
+	// the partial answer without ErrNothingToResume and keep asker waiting.
+	events = append(events, replyEvent("req-1", "val1"))
+	state, err := w.ReconstructRunState(fakeSession{events: sliceEvents(events)}, "")
+	if err != nil {
+		t.Fatalf("ReconstructRunState() turn 1 error = %v", err)
+	}
+	for _, err := range w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{"req-1": "val1"}) {
+		if err != nil {
+			t.Fatalf("partial Resume() error = %v", err)
+		}
+	}
+	if downstreamRan.Load() {
+		t.Fatal("downstream ran on partial resume; want asker to stay waiting on req-2")
+	}
+	if state.Nodes["asker"].Status != NodeWaiting || !slices.Equal(state.Nodes["asker"].Interrupts, []string{"req-2"}) {
+		t.Errorf("asker = (%v, %v), want (NodeWaiting, [req-2])", state.Nodes["asker"].Status, state.Nodes["asker"].Interrupts)
+	}
+
+	// Turn 2: user answers req-2; ReconstructRunState + Resume must forward
+	// both answers to downstream.
+	events = append(events, replyEvent("req-2", "val2"))
+	state, err = w.ReconstructRunState(fakeSession{events: sliceEvents(events)}, "")
+	if err != nil {
+		t.Fatalf("ReconstructRunState() turn 2 error = %v", err)
+	}
+	for _, err := range w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{"req-2": "val2"}) {
+		if err != nil {
+			t.Fatalf("final Resume() error = %v", err)
+		}
+	}
+	if !downstreamRan.Load() {
+		t.Fatal("downstream did not run after all interrupts were answered")
+	}
+	gotMap, ok := downstreamInput.(map[string]any)
+	if !ok || gotMap["req-1"] != "val1" || gotMap["req-2"] != "val2" {
+		t.Errorf("downstream input = %#v, want map[req-1:val1 req-2:val2]", downstreamInput)
 	}
 }

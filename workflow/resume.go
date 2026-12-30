@@ -194,11 +194,39 @@ func (w *Workflow) Resume(
 				s.scheduleResumedNode(node, ns.Input, ns.TriggeredBy, ns.Branch, ns.ResumedInputs)
 				scheduled++
 			} else {
-				// Handoff: the response is the asker's output for its
-				// successors; the asker does not re-run.
-				out := ns.Output
+				// Handoff: record any matched responses. If interrupts remain
+				// unanswered, keep the node waiting instead of completing it
+				// prematurely; otherwise forward the combined responses to
+				// successors without re-running the node.
+				var remaining []string
+				for _, id := range ns.Interrupts {
+					if _, ok := freshMatched[id]; !ok {
+						remaining = append(remaining, id)
+					}
+				}
+				if len(remaining) > 0 {
+					if ns.ResumedInputs == nil {
+						ns.ResumedInputs = map[string]any{}
+					}
+					maps.Copy(ns.ResumedInputs, freshMatched)
+					ns.Status = NodeWaiting
+					ns.Interrupts = remaining
+					if ns.answeredThisTurn || len(freshMatched) > 0 {
+						scheduled++
+					}
+					continue
+				}
+
+				combined := maps.Clone(ns.ResumedInputs)
 				if len(freshMatched) > 0 {
-					out = resumeOutput(freshMatched)
+					if combined == nil {
+						combined = map[string]any{}
+					}
+					maps.Copy(combined, freshMatched)
+				}
+				out := ns.Output
+				if len(combined) > 0 {
+					out = resumeOutput(combined)
 				}
 				ns.Status = NodeCompleted
 				ns.Output = out
