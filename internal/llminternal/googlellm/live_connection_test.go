@@ -630,19 +630,32 @@ func TestLiveConnectionRecvCarriesUsageMetadata(t *testing.T) {
 	}
 }
 
+func TestLiveConnectionCancellationAppliesToOneFrame(t *testing.T) {
+	conn := connectFakeLiveServing(t,
+		`{"toolCallCancellation":{"ids":["a"]}}`,
+		`{"toolCall":{"functionCalls":[{"id":"a","name":"reserve"}]}}`)
+	if _, err := conn.Recv(t.Context()); err != nil || len(conn.CanceledToolIDs) != 1 || conn.CanceledToolIDs[0] != "a" {
+		t.Fatalf("expected one canceled ID, error type = %T", err)
+	}
+	if _, err := conn.Recv(t.Context()); err != nil || len(conn.CanceledToolIDs) != 0 {
+		t.Fatalf("cancellation leaked to the next frame, error type = %T", err)
+	}
+}
+
 // When a turn ends with buffered transcriptions, the usage stays on the
-// turn-complete response, which Recv delivers after the transcriptions.
+// turn-complete response, which the loop delivers after the transcriptions.
 func TestLiveConnectionRecvKeepsUsageOnBufferedTurnComplete(t *testing.T) {
 	conn := connectFakeLiveServing(t,
 		`{"serverContent":{"outputTranscription":{"text":"hello"}}}`,
 		`{"serverContent":{"turnComplete":true},`+liveUsageJSON+`}`,
 	)
 	var got []*model.LLMResponse
-	for range 3 {
+	for range 2 {
 		resp, err := conn.Recv(t.Context())
 		if err != nil {
 			t.Fatalf("Recv failed: %v", err)
 		}
+		got = append(got, conn.TrackTranscriptions(resp)...)
 		got = append(got, resp)
 	}
 	want := []*model.LLMResponse{

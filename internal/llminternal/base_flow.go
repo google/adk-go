@@ -886,6 +886,12 @@ func (f *Flow) executeFunctionCalls(ctx agent.InvocationContext, toolsDict map[s
 
 var errToolCallPanicked = errors.New("tool call panicked")
 
+// canDeferToolResponse reports whether the caller can provide the result later.
+func canDeferToolResponse(t tool.Tool) bool {
+	d, ok := t.(toolinternal.ResponseDeferrer)
+	return (ok && d.DefersResponse()) || (t != nil && t.IsLongRunning())
+}
+
 func (f *Flow) executeFunctionCall(
 	toolCallCtx agent.InvocationContext,
 	span *telemetry.ExecuteToolSpan,
@@ -961,8 +967,9 @@ func (f *Flow) executeFunctionCall(
 	}
 
 	if result == nil {
-		d, ok := curTool.(toolinternal.ResponseDeferrer)
-		if (ok && d.DefersResponse()) || (curTool != nil && curTool.IsLongRunning()) {
+		// A live tool may request confirmation without a placeholder. Keep
+		// its actions so the caller gets the prompt before any later reply.
+		if canDeferToolResponse(curTool) && (streams == nil || len(toolCtx.Actions().RequestedToolConfirmations) == 0) {
 			// The response comes later, from outside this call. The span ends
 			// now, so it records which call it was without one.
 			content := genai.NewContentFromFunctionResponse(fnCall.Name, nil, genai.RoleUser)
