@@ -184,11 +184,12 @@ type nodeScanState struct {
 	// schemas maps an interrupt ID to its declared response schema,
 	// re-extracted from the pause FunctionCall args.
 	schemas map[string]*jsonschema.Schema
-	// consumed holds the answered interrupts of activations that have
-	// since completed. Their responses went to those activations and
-	// must not be handed to a later visit of the node (reached via
-	// loop-back routing), and a repeated answer to one of them resumes
-	// nothing.
+	// consumed holds interrupts of activations that have since completed,
+	// both answered and unanswered. Their responses went to those
+	// activations (or were abandoned when the activation finished) and
+	// must not keep the node waiting or be handed to a later visit of
+	// the node (reached via loop-back routing); a repeated or late
+	// answer to one of them resumes nothing.
 	consumed map[string]struct{}
 	branch   string
 	finished bool
@@ -199,15 +200,19 @@ type nodeScanState struct {
 	trigger *nodeTrigger
 }
 
-// consumeResolved marks every answered interrupt as consumed. Called
-// when history records that an activation of the node completed. Output
-// alone does not count: until the activation completes, a rerun after
-// its next pause or after a failure still needs the answers.
+// consumeResolved marks every interrupt of the node (answered and
+// unanswered) as consumed. Called when history records that an
+// activation of the node completed. Output alone does not count: until
+// the activation completes, a rerun after its next pause or after a
+// failure still needs the answers.
 func (s *nodeScanState) consumeResolved() {
+	if s.consumed == nil && (len(s.resolved) > 0 || len(s.interrupts) > 0) {
+		s.consumed = map[string]struct{}{}
+	}
 	for id := range s.resolved {
-		if s.consumed == nil {
-			s.consumed = map[string]struct{}{}
-		}
+		s.consumed[id] = struct{}{}
+	}
+	for _, id := range s.interrupts {
 		s.consumed[id] = struct{}{}
 	}
 }
@@ -374,9 +379,10 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 					continue
 				}
 				sf := scanFor(owner)
-				// A repeated answer must not reopen work that completed after
-				// its first answer. A first answer invalidates pre-resume output.
-				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
+				// A repeated or late answer to a consumed interrupt must not
+				// reopen work that completed. A first answer to an open
+				// interrupt invalidates pre-resume output.
+				if _, consumed := sf.consumed[fr.ID]; !consumed && (sf.resolvedCount[fr.ID] == 0 || sf.failed) {
 					sf.finished = false
 				}
 				sf.resolved[fr.ID] = fr.Response
@@ -490,6 +496,13 @@ func collectNodeOutputs(events session.Events, nodesByName map[string]Node, invo
 			}
 		}
 		if own := ownEventNodeName(ev, nodesByName); own != "" {
+			if completionRecorded(ev) {
+				for id, owner := range interruptOwner {
+					if owner == own {
+						resolved[id] = true
+					}
+				}
+			}
 			if ev.CustomMetadata[workflowNodeCompletedKey] == true {
 				if value, delegated := completedDelegatedOutput(ev); delegated {
 					if _, exists := outputs[own]; value != nil || !exists {
@@ -568,14 +581,19 @@ func (w *Workflow) buildRunState(scans map[string]*nodeScanState, nodesByName ma
 	return state, nil
 }
 
-// unresolvedInterrupts returns the interrupts the node raised that no
-// user response has resolved yet, preserving insertion order.
+// unresolvedInterrupts returns the interrupts the node raised that have
+// neither been resolved by a user response nor consumed by a completed
+// activation, preserving insertion order.
 func unresolvedInterrupts(scan *nodeScanState) []string {
 	unresolved := make([]string, 0, len(scan.interrupts))
 	for _, id := range scan.interrupts {
-		if _, done := scan.resolved[id]; !done {
-			unresolved = append(unresolved, id)
+		if _, done := scan.resolved[id]; done {
+			continue
 		}
+		if _, done := scan.consumed[id]; done {
+			continue
+		}
+		unresolved = append(unresolved, id)
 	}
 	return unresolved
 }

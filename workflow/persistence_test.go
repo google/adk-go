@@ -833,6 +833,7 @@ func TestReconstructRunState_AnswerConsumedByCompletedActivation(t *testing.T) {
 		// wantNoOutput checks that history keeps no output of ask, the
 		// output it emitted having been cleared by an answer.
 		wantNoOutput bool
+		wantOutput   any
 	}{
 		{
 			name:           "second_pause_under_a_new_id",
@@ -930,6 +931,30 @@ func TestReconstructRunState_AnswerConsumedByCompletedActivation(t *testing.T) {
 			wantResumed:  map[string]any{"ask": "stop"},
 			wantNoOutput: true,
 		},
+		{
+			name:       "partial_resume_completed_clears_unanswered_interrupt",
+			history:    sliceEvents{raised("ask-1"), raised("ask-2"), answered("ask-1", "again"), output(), completed()},
+			wantStatus: NodeCompleted,
+			wantOutput: "again",
+		},
+		{
+			name:       "partial_resume_completed_then_late_answer_ignored",
+			history:    sliceEvents{raised("ask-1"), raised("ask-2"), answered("ask-1", "again"), output(), completed(), answered("ask-2", "late")},
+			wantStatus: NodeCompleted,
+			wantOutput: "again",
+		},
+		{
+			name:           "partial_resume_completed_then_new_pause",
+			history:        sliceEvents{raised("ask-1"), raised("ask-2"), answered("ask-1", "again"), output(), completed(), raised("ask-3")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask-3"},
+		},
+		{
+			name:           "partial_resume_completed_then_same_abandoned_id_reopened",
+			history:        sliceEvents{raised("ask-1"), raised("ask-2"), answered("ask-1", "again"), output(), completed(), raised("ask-2")},
+			wantStatus:     NodeWaiting,
+			wantInterrupts: []string{"ask-2"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state, err := wf.ReconstructRunState(fakeSession{events: tc.history}, "")
@@ -940,6 +965,9 @@ func TestReconstructRunState_AnswerConsumedByCompletedActivation(t *testing.T) {
 			if ns.Status != tc.wantStatus || !reflect.DeepEqual(ns.Interrupts, tc.wantInterrupts) || !reflect.DeepEqual(ns.ResumedInputs, tc.wantResumed) {
 				t.Errorf("ask = status %v, interrupts %v, resumed inputs %v, want status %v, interrupts %v, resumed inputs %v",
 					ns.Status, ns.Interrupts, ns.ResumedInputs, tc.wantStatus, tc.wantInterrupts, tc.wantResumed)
+			}
+			if tc.wantOutput != nil && ns.Output != tc.wantOutput {
+				t.Errorf("ask output = %#v, want %#v", ns.Output, tc.wantOutput)
 			}
 			if tc.wantNoOutput {
 				outputs, _ := collectNodeOutputs(tc.history, buildNodesByName(wf.graph), "", wf.name)
