@@ -16,6 +16,7 @@ package telemetrytest
 
 import (
 	"testing"
+	"time"
 
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -76,5 +77,39 @@ func TestBuildDigest(t *testing.T) {
 				t.Errorf("BuildDigest() error = %v, want error: %t", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestBuildDigestEqualStartTimePreservesOrder(t *testing.T) {
+	traceID := trace.TraceID{1}
+	sameStart := time.Unix(1_700_000_000, 0)
+	mkSpan := func(name string, id, parent byte, start time.Time) tracetest.SpanStub {
+		s := tracetest.SpanStub{
+			Name:        name,
+			StartTime:   start,
+			SpanContext: trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: trace.SpanID{id}}),
+		}
+		if parent != 0 {
+			s.Parent = trace.NewSpanContext(trace.SpanContextConfig{TraceID: traceID, SpanID: trace.SpanID{parent}})
+		}
+		return s
+	}
+
+	// Sibling spans recorded sequentially within a single clock tick share StartTime.
+	// Export order must be preserved even when the later span sorts alphabetically earlier.
+	spans := tracetest.SpanStubs{
+		mkSpan("zebra_first", 2, 1, sameStart),
+		mkSpan("alpha_second", 3, 1, sameStart),
+		mkSpan("root", 1, 0, sameStart),
+	}
+	digest, err := BuildDigest(spans, nil, metricdata.ResourceMetrics{})
+	if err != nil {
+		t.Fatalf("BuildDigest() unexpected error = %v", err)
+	}
+	if len(digest.RootSpan.Children) != 2 {
+		t.Fatalf("len(Children) = %d, want 2", len(digest.RootSpan.Children))
+	}
+	if got0, got1 := digest.RootSpan.Children[0].Name, digest.RootSpan.Children[1].Name; got0 != "zebra_first" || got1 != "alpha_second" {
+		t.Errorf("Children order = [%q, %q], want [\"zebra_first\", \"alpha_second\"]", got0, got1)
 	}
 }
