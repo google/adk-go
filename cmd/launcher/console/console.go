@@ -45,6 +45,7 @@ import (
 type consoleConfig struct {
 	streamingMode       agent.StreamingMode
 	streamingModeString string // command-line param to be converted to agent.StreamingMode
+	showThoughts        bool
 	otelToCloud         bool
 	shutdownTimeout     time.Duration
 }
@@ -62,6 +63,7 @@ func NewLauncher() launcher.SubLauncher {
 	fs := flag.NewFlagSet("console", flag.ContinueOnError)
 	fs.StringVar(&config.streamingModeString, "streaming_mode", "",
 		fmt.Sprintf("defines streaming mode (%s|%s)", agent.StreamingModeNone, agent.StreamingModeSSE))
+	fs.BoolVar(&config.showThoughts, "show-thoughts", false, "Display reasoning summaries returned by the model.")
 	fs.DurationVar(&config.shutdownTimeout, "shutdown-timeout", 2*time.Second, "Console shutdown timeout (i.e. '10s', '2m' - see time.ParseDuration for details) - for waiting for active requests to finish during shutdown")
 	fs.BoolVar(&config.otelToCloud, "otel_to_cloud", false, "Enables OpenTelemetry export to GCP: telemetry.googleapis.com. When not set, a telemetry.WithOtelToCloud option in launcher.Config.TelemetryOptions decides. See adk-go/telemetry package for details about supported options, credentials and environment variables.")
 	return &consoleLauncher{config: config, flags: fs}
@@ -205,9 +207,11 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 				streamingMode = defaultStreamingMode
 			}
 
-			fmt.Print("\nAgent -> ")
-			prevText := ""
-			printedContent := false
+			var reply consoleReply
+			if !l.config.showThoughts {
+				reply.startLine(answerLabel)
+			}
+			var streamedAnswer, streamedThought strings.Builder
 			var finalOutput any
 			var collectedEvents []*session.Event
 			for event, err := range r.Run(ctx, userID, sess.ID(), userMsg, agent.RunConfig{
@@ -237,35 +241,27 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 						continue
 					}
 
-					// Keep the displayed answer consistent with the text llmagent saves to OutputKey.
-					var text strings.Builder
-					for _, p := range event.LLMResponse.Content.Parts {
-						if p != nil && !p.Thought {
-							text.WriteString(p.Text)
+					parts := event.Content.Parts
+					var skipAnswer, skipThought int
+					if streamingMode == agent.StreamingModeSSE {
+						skipAnswer = replayedBytes(&streamedAnswer, parts, false, event.Partial)
+						if l.config.showThoughts {
+							skipThought = replayedBytes(&streamedThought, parts, true, event.Partial)
 						}
 					}
-					if text.String() != "" {
-						printedContent = true
+					for _, p := range parts {
+						if p == nil {
+							continue
+						}
+						if !p.Thought {
+							reply.printText(answerLabel, p.Text, &skipAnswer)
+						} else if l.config.showThoughts {
+							reply.printText(thoughtLabel, p.Text, &skipThought)
+						}
 					}
-
-					if streamingMode != agent.StreamingModeSSE {
-						fmt.Print(text.String())
-						continue
+					if !event.Partial && reply.line == thoughtLabel {
+						reply.line = ""
 					}
-
-					// In SSE mode, always print partial responses and capture them.
-					if !event.IsFinalResponse() {
-						fmt.Print(text.String())
-						prevText += text.String()
-						continue
-					}
-
-					// Only print final response if it doesn't match previously captured text.
-					if text.String() != prevText {
-						fmt.Print(text.String())
-					}
-
-					prevText = ""
 				}
 			}
 
@@ -281,12 +277,67 @@ func (l *consoleLauncher) Run(ctx context.Context, config *launcher.Config) erro
 			// A workflow whose terminal node returns a value rather than
 			// model content streams no text; surface that result so the
 			// turn isn't silent.
-			if !printedContent && finalOutput != nil {
+			if !reply.printedAnswer && finalOutput != nil {
+				reply.startLine(answerLabel)
 				fmt.Print(renderOutput(finalOutput))
 			}
 			fmt.Print("\nUser -> ")
 		}
 	}
+}
+
+const (
+	answerLabel  = "Agent -> "
+	thoughtLabel = "Thought: "
+)
+
+type consoleReply struct {
+	line          string
+	printedAnswer bool
+}
+
+func (r *consoleReply) startLine(label string) {
+	if r.line != label {
+		fmt.Print("\n", label)
+		r.line = label
+	}
+}
+
+func (r *consoleReply) printText(label, text string, skip *int) {
+	n := min(*skip, len(text))
+	*skip -= n
+	if n == len(text) {
+		return
+	}
+	r.startLine(label)
+	fmt.Print(text[n:])
+	if label == answerLabel {
+		r.printedAnswer = true
+	}
+}
+
+// A final snapshot can regroup partials and append text. Match each kind's
+// raw prefix before printing so the part boundaries do not affect replay.
+func replayedBytes(streamed *strings.Builder, parts []*genai.Part, thought, partial bool) int {
+	var final strings.Builder
+	dst := &final
+	if partial {
+		dst = streamed
+	}
+	for _, p := range parts {
+		if p != nil && p.Thought == thought {
+			dst.WriteString(p.Text)
+		}
+	}
+	if partial {
+		return 0
+	}
+	prefix := streamed.String()
+	streamed.Reset()
+	if strings.HasPrefix(final.String(), prefix) {
+		return len(prefix)
+	}
+	return 0
 }
 
 // renderOutput formats a node's Output value for the console: strings

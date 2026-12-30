@@ -15,6 +15,7 @@
 package console
 
 import (
+	"iter"
 	"strings"
 	"testing"
 
@@ -24,20 +25,38 @@ import (
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/internal/testutil"
+	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
+	"google.golang.org/adk/v2/tool/functiontool"
 )
 
-func TestConsoleSkipsThoughtParts(t *testing.T) {
-	thought := &genai.Part{Text: "Thinking.", Thought: true}
-	answer := &genai.Part{Text: "Hello!"}
-	responses := map[string][]*genai.Content{
-		"none": {{Role: genai.RoleModel, Parts: []*genai.Part{thought, answer}}},
-		"sse": {
-			{Role: genai.RoleModel, Parts: []*genai.Part{thought}},
-			{Role: genai.RoleModel, Parts: []*genai.Part{answer}},
-		},
+func TestConsoleThoughtParts(t *testing.T) {
+	parts := []*genai.Part{
+		{Text: "Think", Thought: true},
+		{ThoughtSignature: []byte("signature")},
+		{Text: "ing.", Thought: true},
+		{Text: "Hel"},
+		{Text: "lo!"},
 	}
-	for mode, replies := range responses {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		showThoughts bool
+		want         string
+	}{
+		{"none/default", "none", false, "Agent -> Hello!"},
+		{"sse/default", "sse", false, "Agent -> Hello!"},
+		{"none/show", "none", true, "Thought: Thinking.\nAgent -> Hello!"},
+		{"sse/show", "sse", true, "Thought: Thinking.\nAgent -> Hello!"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := []*genai.Content{{Role: genai.RoleModel, Parts: parts}}
+			if tc.mode == "sse" {
+				replies = nil
+				for _, part := range parts {
+					replies = append(replies, &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{part}})
+				}
+			}
 			a, err := llmagent.New(llmagent.Config{
 				Name: "test",
 				Model: &testutil.MockModel{
@@ -49,11 +68,106 @@ func TestConsoleSkipsThoughtParts(t *testing.T) {
 				t.Fatalf("llmagent.New() error = %v", err)
 			}
 			config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
-			out := runConsole(t, config, "hi\n", "-streaming_mode", mode)
-			if !strings.Contains(out, "Agent -> Hello!\n") {
-				t.Error("expected the console to print only the answer")
+			args := []string{"-streaming_mode", tc.mode}
+			if tc.showThoughts {
+				args = append(args, "-show-thoughts")
+			}
+			out := runConsole(t, config, "hi\n", args...)
+			if !strings.Contains(out, "\nUser -> \n"+tc.want+"\nUser -> ") {
+				t.Error("console turn did not match the expected thought and answer output")
 			}
 		})
+	}
+}
+
+func TestConsoleShowsWorkflowOutputAfterThoughts(t *testing.T) {
+	a, err := agent.New(agent.Config{
+		Name: "test",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				for _, text := range []string{"First.", "Second."} {
+					thought := session.NewEvent(ctx, ctx.InvocationID())
+					thought.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: text, Thought: true}}}
+					if !yield(thought, nil) {
+						return
+					}
+				}
+				result := session.NewEvent(ctx, ctx.InvocationID())
+				result.Output = "Done."
+				yield(result, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New() error = %v", err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+	out := runConsole(t, config, "hi\n", "-show-thoughts")
+	if !strings.Contains(out, "\nUser -> \nThought: First.\nThought: Second.\nAgent -> Done.\nUser -> ") {
+		t.Error("console did not separate the summaries and workflow result")
+	}
+}
+
+func TestConsoleThoughtsAcrossToolCall(t *testing.T) {
+	lookup, err := functiontool.New(functiontool.Config{Name: "lookup"},
+		func(agent.Context, struct{}) (struct{}, error) { return struct{}{}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "test",
+		Tools: []tool.Tool{lookup},
+		Model: &testutil.MockModel{
+			StreamResponsesCount: 1,
+			Responses: []*genai.Content{
+				{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "Looking.", Thought: true},
+					{Text: "Checking."},
+					{FunctionCall: &genai.FunctionCall{Name: "lookup", ID: "call"}},
+				}},
+				{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "Done.", Thought: true},
+					{Text: "Ready."},
+				}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+	out := runConsole(t, config, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
+	if !strings.Contains(out, "\nUser -> \nThought: Looking.\nAgent -> Checking.\nThought: Done.\nAgent -> Ready.\nUser -> ") {
+		t.Error("console did not print each reasoning summary and answer exactly once across the tool call")
+	}
+}
+
+func TestConsoleFinalExtendsThought(t *testing.T) {
+	a, err := agent.New(agent.Config{
+		Name: "test",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				partial := session.NewEvent(ctx, ctx.InvocationID())
+				partial.Partial = true
+				partial.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "Think", Thought: true}}}
+				if !yield(partial, nil) {
+					return
+				}
+				final := session.NewEvent(ctx, ctx.InvocationID())
+				final.Content = &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "Thi", Thought: true}, {Text: "nking.", Thought: true}, {Text: "Done."},
+				}}
+				yield(final, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &launcher.Config{AgentLoader: agent.NewSingleLoader(a)}
+	out := runConsole(t, config, "hi\n", "-streaming_mode", "sse", "-show-thoughts")
+	if !strings.Contains(out, "\nUser -> \nThought: Thinking.\nAgent -> Done.\nUser -> ") {
+		t.Error("final thought repeated a streamed prefix or omitted its suffix")
 	}
 }
 
