@@ -1265,14 +1265,19 @@ func copyPart(p *genai.Part) *genai.Part {
 	if p.FunctionCall != nil {
 		fc := *p.FunctionCall
 		fc.Args = maps.Clone(fc.Args)
-		fc.PartialArgs = clone(fc.PartialArgs)
+		// clone allocates for a nil slice too, and these are usually nil.
+		if fc.PartialArgs != nil {
+			fc.PartialArgs = clone(fc.PartialArgs)
+		}
 		fc.WillContinue = clone(fc.WillContinue)
 		out.FunctionCall = &fc
 	}
 	if p.FunctionResponse != nil {
 		fr := *p.FunctionResponse
 		fr.Response = maps.Clone(fr.Response)
-		fr.Parts = clone(fr.Parts)
+		if fr.Parts != nil {
+			fr.Parts = clone(fr.Parts)
+		}
 		fr.WillContinue = clone(fr.WillContinue)
 		out.FunctionResponse = &fr
 	}
