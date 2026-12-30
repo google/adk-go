@@ -327,6 +327,8 @@ func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 		req.Config.HTTPOptions.Headers = make(http.Header)
 	}
 	m.addHeaders(req.Config.HTTPOptions)
+	// Cached requests store tools and their config with the cached prefix.
+	req = m.withMixedToolConfig(req)
 
 	if req.CacheConfig != nil {
 		return m.generateWithContextCache(ctx, req, stream)
@@ -339,6 +341,40 @@ func (m *geminiModel) GenerateContent(ctx context.Context, req *model.LLMRequest
 		resp, err := m.generate(ctx, req)
 		yield(resp, err)
 	}
+}
+
+// withMixedToolConfig asks the Gemini Developer API to return server-side
+// tool calls and results when the model can use them alongside local functions.
+func (m *geminiModel) withMixedToolConfig(req *model.LLMRequest) *model.LLMRequest {
+	cfg := req.Config
+	if m.GetGoogleLLMVariant() != genai.BackendGeminiAPI ||
+		(cfg.ToolConfig != nil && cfg.ToolConfig.IncludeServerSideToolInvocations != nil) {
+		return req
+	}
+
+	var hasFunctions, hasBuiltIn bool
+	for _, tool := range cfg.Tools {
+		if tool == nil {
+			continue
+		}
+		hasFunctions = hasFunctions || len(tool.FunctionDeclarations) > 0
+		hasBuiltIn = hasBuiltIn || tool.GoogleSearch != nil || tool.GoogleMaps != nil ||
+			tool.URLContext != nil || tool.FileSearch != nil || tool.CodeExecution != nil
+	}
+	if !hasFunctions || !hasBuiltIn || !googlellm.SupportsMixedTools(m.modelName(req)) {
+		return req
+	}
+
+	var toolConfig genai.ToolConfig
+	if cfg.ToolConfig != nil {
+		toolConfig = *cfg.ToolConfig
+	}
+	toolConfig.IncludeServerSideToolInvocations = new(true)
+	config := *cfg
+	config.ToolConfig = &toolConfig
+	out := *req
+	out.Config = &config
+	return &out
 }
 
 // generateWithContextCache calls the model through a context cache, creating

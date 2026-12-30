@@ -764,6 +764,44 @@ func TestGenerateContent_ContextCacheToolConfig(t *testing.T) {
 	}
 }
 
+func TestGenerateContent_MixedToolConfigWithContextCache(t *testing.T) {
+	ctx := cacheTestContext(t)
+	api := &fakeCacheAPI{gone: map[string]bool{"cachedContents/1": true}}
+	m := newCacheTestModel(t, api, "gemini-3-flash-preview")
+	req := cacheTestRequest(&model.ContextCacheConfig{})
+	req.Config.Tools = append(req.Config.Tools, &genai.Tool{GoogleSearch: &genai.GoogleSearch{}})
+
+	// The first turn records the prefix. On the next turn the API accepts
+	// the cache, then returns a 404 when the generation names it.
+	req.CacheMetadata = generateOnce(t, ctx, m, req).CacheMetadata
+	req.PreviousPromptTokenCount = 10000
+	for _, err := range m.GenerateContent(ctx, req, true) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if len(api.creates) != 1 || len(api.generates) != 3 {
+		t.Fatalf("got %d cache creations and %d generations, want 1 and 3", len(api.creates), len(api.generates))
+	}
+	cached := api.generates[1]
+	if cached["cachedContent"] != "cachedContents/1" {
+		t.Fatal("generation did not name the cache")
+	}
+	if _, ok := cached["toolConfig"]; ok {
+		t.Error("generation naming the cache also sent toolConfig")
+	}
+	if _, ok := api.generates[2]["cachedContent"]; ok {
+		t.Error("retry still names the missing cache")
+	}
+	for name, body := range map[string]map[string]any{"cache creation": api.creates[0], "uncached retry": api.generates[2]} {
+		cfg, _ := body["toolConfig"].(map[string]any)
+		if cfg["includeServerSideToolInvocations"] != true {
+			t.Errorf("%s did not send includeServerSideToolInvocations=true", name)
+		}
+	}
+}
+
 // TestGenerateContent_ContextCacheDefaults checks the TTL a zero config
 // creates a cache with, and the expiry recorded when the provider reports
 // none.

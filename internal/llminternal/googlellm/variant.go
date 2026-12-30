@@ -27,6 +27,10 @@ import (
 var (
 	geminiModelVersionRegex = regexp.MustCompile(`^gemini-(\d+(\.\d+)?)`)
 
+	// Mixed tools use dotted model releases, as in ADK JS. The last group
+	// catches extra text in the version token (e.g. "3oops").
+	mixedToolRelease = regexp.MustCompile(`^gemini-v?(\d+)(?:\.\d+)*([^-]*)`)
+
 	// unnumberedGeminiRegex matches a Gemini model name with a word rather than
 	// a version number after "gemini-", such as gemini-flash-latest.
 	unnumberedGeminiRegex = regexp.MustCompile(`^gemini-[a-z]`)
@@ -100,6 +104,18 @@ func IsGemini2OrAbove(model string) bool {
 		return version >= 2.0
 	}
 	return isCurrentUnnumberedGemini(extractModelName(model))
+}
+
+// SupportsMixedTools reports whether ADK should enable mixed built-in and
+// function tools for model on the Gemini Developer API.
+func SupportsMixedTools(model string) bool {
+	name := extractModelName(model)
+	if match := mixedToolRelease.FindStringSubmatch(name); match != nil {
+		// The capture contains only digits. ParseUint saturates above the threshold.
+		major, _ := strconv.ParseUint(match[1], 10, 64)
+		return major >= 3 && match[2] == ""
+	}
+	return !strings.HasPrefix(name, "gemini-") || isCurrentUnnumberedGemini(name)
 }
 
 // IsGeminiAPIVariant returns true if the model is a Gemini API model (not Vertex AI).
