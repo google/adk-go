@@ -196,6 +196,110 @@ func TestFileSystemSource_ListFrontmatters_OnListInvalidSkill(t *testing.T) {
 	})
 }
 
+func TestFileSystemSource_ListFrontmatters_Links(t *testing.T) {
+	mapFS := fstest.MapFS{}
+	putTestFile(mapFS, "file.txt", "not a directory")
+	putTestFile(mapFS, "not-skill/readme.txt", "a directory without SKILL.md")
+	putTestFile(mapFS, "plain/SKILL.md", "---\nname: plain\ndescription: test\n---\n")
+	putTestFile(mapFS, "not-skill/shared/linked/SKILL.md", "---\nname: linked\ndescription: test\n---\n")
+	putTestLink(mapFS, "linked", "not-skill/shared/linked")
+	putTestLink(mapFS, "dangling", "missing")
+	putTestLink(mapFS, "to-file", "file.txt")
+	putTestLink(mapFS, "to-not-skill", "not-skill")
+
+	t.Run("lists a link to a skill and ignores other links", func(t *testing.T) {
+		want := []*Frontmatter{{Name: "linked", Description: "test"}, {Name: "plain", Description: "test"}}
+		for _, filesystem := range []fs.FS{mapFS, plainFS{mapFS}} {
+			got, err := NewFileSystemSource(filesystem).ListFrontmatters(t.Context())
+			if err != nil {
+				t.Fatalf("ListFrontmatters() on %T error = %v", filesystem, err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("ListFrontmatters() on %T mismatch (-want +got):\n%s", filesystem, diff)
+			}
+		}
+	})
+
+	t.Run("treats a link named unlike its skill as an invalid skill", func(t *testing.T) {
+		mapFS := fstest.MapFS{}
+		putTestFile(mapFS, "foo/SKILL.md", "---\nname: foo\ndescription: test\n---\n")
+		putTestLink(mapFS, "latest", "foo")
+		if _, err := NewFileSystemSource(mapFS).ListFrontmatters(t.Context()); !errors.Is(err, ErrInvalidSkillName) {
+			t.Errorf("ListFrontmatters() error = %v, want %v", err, ErrInvalidSkillName)
+		}
+
+		var skipped []string
+		source, err := NewFileSystemSourceWithConfig(FileSystemSourceConfig{
+			FileSystem: mapFS,
+			OnListInvalidSkill: func(name string, err error) error {
+				skipped = append(skipped, name)
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewFileSystemSourceWithConfig() error = %v", err)
+		}
+		got, err := source.ListFrontmatters(t.Context())
+		if err != nil {
+			t.Fatalf("ListFrontmatters() error = %v", err)
+		}
+		if diff := cmp.Diff([]*Frontmatter{{Name: "foo", Description: "test"}}, got); diff != "" {
+			t.Errorf("ListFrontmatters() mismatch (-want +got):\n%s", diff)
+		}
+		if diff := cmp.Diff([]string{"latest"}, skipped); diff != "" {
+			t.Errorf("OnListInvalidSkill calls mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("returns a permission error", func(t *testing.T) {
+		source := NewFileSystemSource(deniedFS{FS: mapFS, denied: "linked"})
+		if _, err := source.ListFrontmatters(t.Context()); !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("ListFrontmatters() error = %v, want %v", err, fs.ErrPermission)
+		}
+	})
+}
+
+// A loop and, in an os.Root, a link out of the root are links the filesystem
+// refuses to follow. They must not fail the listing of the other skills, and
+// neither must a link to a file.
+func TestFileSystemSource_ListFrontmatters_IgnoresOtherLinks(t *testing.T) {
+	dir := t.TempDir()
+	skillsDir := filepath.Join(dir, "skills")
+	content := []byte("---\nname: test-skill\ndescription: test\n---\n")
+	for _, skillDir := range []string{filepath.Join(skillsDir, "test-skill"), filepath.Join(dir, "outside")} {
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{
+		"loop":    "loop",
+		"outside": filepath.Join("..", "outside"),
+		"to-file": filepath.Join("test-skill", "SKILL.md"),
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(skillsDir, name)); err != nil {
+			t.Skipf("symlinks not supported on this filesystem: %v", err)
+		}
+	}
+	root, err := os.OpenRoot(skillsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	got, err := NewFileSystemSource(root.FS()).ListFrontmatters(t.Context())
+	if err != nil {
+		t.Fatalf("ListFrontmatters() error = %v", err)
+	}
+	want := []*Frontmatter{{Name: "test-skill", Description: "test"}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("ListFrontmatters() mismatch (-want +got):\n%s", diff)
+	}
+}
+
 func TestNewFileSystemSourceWithConfig_RequiresFileSystem(t *testing.T) {
 	if _, err := NewFileSystemSourceWithConfig(FileSystemSourceConfig{}); err == nil {
 		t.Error("NewFileSystemSourceWithConfig() error = nil, want an error for a nil FileSystem")
@@ -1078,6 +1182,14 @@ func TestFileSystemSource_SymlinkedSkillDirectory(t *testing.T) {
 	}
 
 	source := NewFileSystemSource(os.DirFS(root))
+
+	frontmatters, err := source.ListFrontmatters(t.Context())
+	if err != nil {
+		t.Fatalf("ListFrontmatters() error = %v, want nil", err)
+	}
+	if diff := cmp.Diff([]*Frontmatter{{Name: "test-skill", Description: "test"}}, frontmatters); diff != "" {
+		t.Errorf("ListFrontmatters() mismatch (-want +got):\n%s", diff)
+	}
 
 	for _, resourcePath := range []string{"references/a.md", "assets/inskill.md"} {
 		resource, err := source.LoadResource(t.Context(), "test-skill", resourcePath)
