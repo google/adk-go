@@ -104,8 +104,7 @@ func (t *mcpTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	} else {
 		requireConfirmation := t.requireConfirmation
 
-		// Only run the potentially expensive provider if the static flag didn't already trigger it
-		// Provider takes precedence/overrides:
+		// The provider replaces the static flag when configured.
 		if t.requireConfirmationProvider != nil {
 			requireConfirmation = t.requireConfirmationProvider(t.Name(), args)
 		}

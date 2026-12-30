@@ -55,22 +55,18 @@ type Config struct {
 	// IsLongRunning makes a FunctionTool a long-running operation.
 	IsLongRunning bool
 
-	// RequireConfirmation flags whether this tool must always ask for user confirmation
-	// before execution. If set to true, the ADK framework will automatically initiate
-	// a Human-in-the-Loop (HITL) confirmation request when this tool is invoked.
+	// RequireConfirmation requires user confirmation before executing this tool
+	// if RequireConfirmationProvider is nil.
 	RequireConfirmation bool
 
-	// RequireConfirmationProvider allows for dynamic determination of whether
-	// user confirmation is needed. This field is a function called at runtime to decide if
-	// a confirmation request should be sent. The function takes the tool's input parameters as arguments.
-	// This provider offers more flexibility than the static RequireConfirmation flag,
-	// enabling conditional confirmation based on the invocation details.
-	// If set, this often takes precedence over the RequireConfirmation flag.
+	// RequireConfirmationProvider decides whether confirmation is required from
+	// the tool's input. When set, it replaces RequireConfirmation rather than
+	// adding to it: a true result requests confirmation, and a false result
+	// does not, regardless of the static flag. The provider is not called
+	// again when the tool receives an approval or rejection.
 	//
-	// Required signature for a provider function:
-	// func(toolInput ToolArgs) (bool)
-	// where ToolArgs is the input type of your go function
-	// Returning true means confirmation is required.
+	// Its signature must be func(TArgs) bool, where TArgs is the input type
+	// supplied to New or NewStreaming.
 	RequireConfirmationProvider any
 }
 
@@ -220,8 +216,7 @@ func (f *functionTool[TArgs, TResults]) Run(ctx agent.Context, args any) (result
 	} else {
 		requireConfirmation := f.requireConfirmation
 
-		// Only run the potentially expensive provider if the static flag didn't already trigger it
-		// Provider takes precedence/overrides:
+		// The provider replaces the static flag when configured.
 		if f.requireConfirmationProvider != nil {
 			requireConfirmation = f.requireConfirmationProvider(input)
 		}
