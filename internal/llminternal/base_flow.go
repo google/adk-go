@@ -346,7 +346,7 @@ func (f *Flow) runOneStep(ctx agent.InvocationContext) iter.Seq2[*session.Event,
 			}
 
 			// If the model response is structured, yield it as a final model response event.
-			outputSchemaResponse, err := retrieveStructuredModelResponse(ev)
+			outputSchemaResponse, err := retrieveStructuredModelResponse(ev, tools)
 			if err != nil {
 				yield(nil, err)
 				return
@@ -957,6 +957,9 @@ func (f *Flow) executeFunctionCall(
 			}
 		} else {
 			result, toolRunErr = f.callTool(toolCtx, funcTool, args)
+			if t, ok := funcTool.(*setModelResponseTool); ok {
+				t.settle(fnCall.ID, result, toolRunErr)
+			}
 		}
 	}
 
