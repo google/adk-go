@@ -207,7 +207,7 @@ func (c *sessionCache) finish(k sessionKey, cr *creation) {
 // of the same ADK session wait for the one creation in flight, so they share
 // one BigQuery session instead of creating one per caller. A waiter tries
 // again when the leader was canceled or panicked.
-func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
+func (b *bigQuery) session(ctx agent.Context, toolName, project, projectID string) (*bqSession, error) {
 	key := sessionKeyOf(ctx, projectID)
 	for {
 		bs, cr, leader := b.sessions.join(key)
@@ -215,7 +215,7 @@ func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels 
 			return bs, nil
 		}
 		if leader {
-			return b.lead(ctx, key, cr, project, projectID, labels)
+			return b.lead(ctx, key, cr, toolName, project, projectID)
 		}
 		select {
 		case <-cr.done:
@@ -233,9 +233,9 @@ func (b *bigQuery) session(ctx agent.Context, project, projectID string, labels 
 
 // lead creates the session on the caller's goroutine and context, so a panic
 // reaches the tool's recover and session state is not read after the call ends.
-func (b *bigQuery) lead(ctx agent.Context, key sessionKey, cr *creation, project, projectID string, labels map[string]string) (*bqSession, error) {
+func (b *bigQuery) lead(ctx agent.Context, key sessionKey, cr *creation, toolName, project, projectID string) (*bqSession, error) {
 	defer b.sessions.finish(key, cr)
-	s, err := b.createSession(ctx, project, projectID, labels)
+	s, err := b.createSession(ctx, toolName, project, projectID)
 	if err != nil {
 		if ctx.Err() == nil {
 			cr.err, cr.retry = err, false
@@ -247,8 +247,8 @@ func (b *bigQuery) lead(ctx agent.Context, key sessionKey, cr *creation, project
 }
 
 // createSession creates a BigQuery session with a dry run.
-func (b *bigQuery) createSession(ctx agent.Context, project, projectID string, labels map[string]string) (*bqSession, error) {
-	job, err := b.dryRun(ctx, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", labels, map[string]any{"createSession": true})
+func (b *bigQuery) createSession(ctx agent.Context, toolName, project, projectID string) (*bqSession, error) {
+	job, err := b.dryRun(ctx, toolName, project, projectID, "CREATE TEMP TABLE "+sessionTable+" (x INT64)", map[string]any{"createSession": true})
 	if err != nil {
 		return nil, err
 	}
