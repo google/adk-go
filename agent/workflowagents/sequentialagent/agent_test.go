@@ -398,6 +398,12 @@ func (m *mockInvocationContext) Done() <-chan struct{}       { return m.ctx.Done
 func (m *mockInvocationContext) Err() error                  { return m.ctx.Err() }
 func (m *mockInvocationContext) Value(key any) any           { return m.ctx.Value(key) }
 
+func (m *mockInvocationContext) WithContext(ctx context.Context) agent.InvocationContext {
+	cp := *m
+	cp.ctx = ctx
+	return &cp
+}
+
 func (m *mockInvocationContext) WithICDelta(d *agent.InvocationContextDelta) agent.InvocationContext {
 	cp := *m
 	if d != nil {
@@ -415,59 +421,83 @@ func TestSequentialAgent_RunLive_Injection(t *testing.T) {
 	subAgent1 := newCustomAgent(t, 1)
 	subAgent2 := newCustomAgent(t, 2)
 
-	sequentialAgent, err := sequentialagent.New(sequentialagent.Config{
+	var seenOverlay1, seenOverlay2 llminternal.LiveOverlay
+	var hasOverlay1, hasOverlay2 bool
+	wrapCapture := func(inner agent.Agent, dst *llminternal.LiveOverlay, has *bool) agent.Agent {
+		state := llminternal.Reveal(inner.(llminternal.Agent))
+		return &mockLiveAgent{
+			Agent: mustAgent(agent.New(agent.Config{Name: inner.Name() + "_wrap", SubAgents: []agent.Agent{inner}})),
+			runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+				*dst, *has = llminternal.LiveOverlayFor(ctx, state)
+				return &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}, func(func(*session.Event, error) bool) {}, nil
+			},
+		}
+	}
+
+	seqAgent, err := sequentialagent.New(sequentialagent.Config{
 		AgentConfig: agent.Config{
-			Name:      "seq_agent",
-			SubAgents: []agent.Agent{subAgent1, subAgent2},
+			Name: "seq_agent",
+			SubAgents: []agent.Agent{
+				wrapCapture(subAgent1, &seenOverlay1, &hasOverlay1),
+				wrapCapture(subAgent2, &seenOverlay2, &hasOverlay2),
+			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("failed to create sequential agent: %v", err)
 	}
 
-	// Before RunLive, sub-agents do not have the task_completed tool
-	if llmAgent1, ok := subAgent1.(llminternal.Agent); ok {
-		state := llminternal.Reveal(llmAgent1)
-		for _, tool := range state.Tools {
-			if tool.Name() == "task_completed" {
-				t.Errorf("sub-agent 1 already has task_completed tool before RunLive")
-			}
-		}
-	}
-
-	// Call RunLive (it will prepare/inject but will fail/return error when executing due to nil/mock context,
-	// which is perfectly fine since the injection happens beforehand).
-	// Let's pass a mock context that returns seqAgent as the Agent.
 	invCtx := &mockInvocationContext{
-		agent:        sequentialAgent,
+		agent:        seqAgent,
 		invocationID: "test_id",
 		ctx:          t.Context(),
 	}
 
-	liveAgent, ok := sequentialAgent.(interface {
+	liveAgent, ok := seqAgent.(interface {
 		RunLive(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error)
 	})
 	if !ok {
 		t.Fatalf("sequential agent does not implement RunLive")
 	}
 
-	_, _, _ = liveAgent.RunLive(invCtx)
+	_, seqIter, err := liveAgent.RunLive(invCtx)
+	if err != nil {
+		t.Fatalf("RunLive() error = %v", err)
+	}
+	for _, err := range seqIter {
+		if err != nil {
+			t.Fatalf("RunLive iter error = %v", err)
+		}
+	}
 
-	// After RunLive initiation, the sub-agents MUST have the task_completed tool injected!
-	if llmAgent1, ok := subAgent1.(llminternal.Agent); ok {
-		state := llminternal.Reveal(llmAgent1)
-		hasTaskCompleted := false
-		for _, tool := range state.Tools {
-			if tool.Name() == "task_completed" {
-				hasTaskCompleted = true
-				break
+	// Both sub-agents must receive the task_completed overlay on their invocation context.
+	for i, tc := range []struct {
+		has bool
+		ov  llminternal.LiveOverlay
+	}{
+		{has: hasOverlay1, ov: seenOverlay1},
+		{has: hasOverlay2, ov: seenOverlay2},
+	} {
+		if !tc.has {
+			t.Errorf("sub-agent %d did not receive a LiveOverlay", i+1)
+			continue
+		}
+		if len(tc.ov.Tools) != 1 || tc.ov.Tools[0].Name() != "task_completed" {
+			t.Errorf("sub-agent %d overlay tools = %v, want [task_completed]", i+1, tc.ov.Tools)
+		}
+		if !strings.Contains(tc.ov.InstructionSuffix, "task_completed") {
+			t.Errorf("sub-agent %d overlay InstructionSuffix = %q, want task_completed guidance", i+1, tc.ov.InstructionSuffix)
+		}
+	}
+
+	// Shared sub-agent State must NOT be mutated by RunLive.
+	for i, sub := range []agent.Agent{subAgent1, subAgent2} {
+		state := llminternal.Reveal(sub.(llminternal.Agent))
+		for _, tl := range state.Tools {
+			if tl.Name() == "task_completed" {
+				t.Errorf("sub-agent %d shared State.Tools was mutated with task_completed", i+1)
 			}
 		}
-		if !hasTaskCompleted {
-			t.Errorf("sub-agent 1 does not have task_completed tool injected after RunLive")
-		}
-	} else {
-		t.Fatalf("subAgent1 is not an llminternal.Agent")
 	}
 }
 
@@ -475,20 +505,38 @@ func TestSequentialAgent_RunLive_NestedSequentialInjection(t *testing.T) {
 	subAgentA := newCustomAgent(t, 1)
 	subAgentB := newCustomAgent(t, 2)
 
+	var seenOverlayB llminternal.LiveOverlay
+	var hasOverlayB bool
+	stateB := llminternal.Reveal(subAgentB.(llminternal.Agent))
+	wrappedB := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "wrap_b", SubAgents: []agent.Agent{subAgentB}})),
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			seenOverlayB, hasOverlayB = llminternal.LiveOverlayFor(ctx, stateB)
+			return &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}, func(func(*session.Event, error) bool) {}, nil
+		},
+	}
+
 	innerSeq, err := sequentialagent.New(sequentialagent.Config{
 		AgentConfig: agent.Config{
 			Name:      "inner_seq",
-			SubAgents: []agent.Agent{subAgentB},
+			SubAgents: []agent.Agent{wrappedB},
 		},
 	})
 	if err != nil {
 		t.Fatalf("failed to create inner sequential agent: %v", err)
 	}
 
+	wrappedA := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "wrap_a", SubAgents: []agent.Agent{subAgentA}})),
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			return &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}, func(func(*session.Event, error) bool) {}, nil
+		},
+	}
+
 	outerSeq, err := sequentialagent.New(sequentialagent.Config{
 		AgentConfig: agent.Config{
 			Name:      "outer_seq",
-			SubAgents: []agent.Agent{subAgentA, innerSeq},
+			SubAgents: []agent.Agent{wrappedA, innerSeq},
 		},
 	})
 	if err != nil {
@@ -508,23 +556,23 @@ func TestSequentialAgent_RunLive_NestedSequentialInjection(t *testing.T) {
 		t.Fatalf("sequential agent does not implement RunLive")
 	}
 
-	_, _, _ = liveAgent.RunLive(invCtx)
+	_, seqIter, err := liveAgent.RunLive(invCtx)
+	if err != nil {
+		t.Fatalf("RunLive() error = %v", err)
+	}
+	for _, err := range seqIter {
+		if err != nil {
+			t.Fatalf("RunLive iter error = %v", err)
+		}
+	}
 
-	// subAgentB inside innerSeq must have task_completed injected!
-	if llmAgentB, ok := subAgentB.(llminternal.Agent); ok {
-		state := llminternal.Reveal(llmAgentB)
-		hasTaskCompleted := false
-		for _, tool := range state.Tools {
-			if tool.Name() == "task_completed" {
-				hasTaskCompleted = true
-				break
-			}
+	if !hasOverlayB || len(seenOverlayB.Tools) != 1 || seenOverlayB.Tools[0].Name() != "task_completed" {
+		t.Errorf("nested sub-agent B overlay = (%v, %+v), want task_completed overlay", hasOverlayB, seenOverlayB)
+	}
+	for _, tl := range stateB.Tools {
+		if tl.Name() == "task_completed" {
+			t.Errorf("nested sub-agent B shared State.Tools was mutated with task_completed")
 		}
-		if !hasTaskCompleted {
-			t.Errorf("nested sub-agent B does not have task_completed tool injected after RunLive")
-		}
-	} else {
-		t.Fatalf("subAgentB is not an llminternal.Agent")
 	}
 }
 
@@ -541,10 +589,20 @@ func TestSequentialAgent_RunLive_NonLiveCompositeNotMutated(t *testing.T) {
 		t.Fatalf("failed to create non_live_composite agent: %v", err)
 	}
 
+	var hasOverlayB bool
+	stateB := llminternal.Reveal(subAgentB.(llminternal.Agent))
+	wrappedA := &mockLiveAgent{
+		Agent: mustAgent(agent.New(agent.Config{Name: "wrap_a", SubAgents: []agent.Agent{subAgentA}})),
+		runLiveFn: func(ctx agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
+			_, hasOverlayB = llminternal.LiveOverlayFor(ctx, stateB)
+			return &dummyLiveSession{sendChan: make(chan agent.LiveRequest, 1)}, func(func(*session.Event, error) bool) {}, nil
+		},
+	}
+
 	outerSeq, err := sequentialagent.New(sequentialagent.Config{
 		AgentConfig: agent.Config{
 			Name:      "outer_seq",
-			SubAgents: []agent.Agent{subAgentA, nonLiveComposite},
+			SubAgents: []agent.Agent{wrappedA, nonLiveComposite},
 		},
 	})
 	if err != nil {
@@ -564,18 +622,27 @@ func TestSequentialAgent_RunLive_NonLiveCompositeNotMutated(t *testing.T) {
 		t.Fatalf("sequential agent does not implement RunLive")
 	}
 
-	_, _, _ = liveAgent.RunLive(invCtx)
-
-	// subAgentB inside nonLiveComposite must NOT have task_completed injected!
-	if llmAgentB, ok := subAgentB.(llminternal.Agent); ok {
-		state := llminternal.Reveal(llmAgentB)
-		for _, tool := range state.Tools {
-			if tool.Name() == "task_completed" {
-				t.Errorf("nested sub-agent B inside non-live composite must not have task_completed tool injected")
-			}
+	_, seqIter, err := liveAgent.RunLive(invCtx)
+	if err != nil {
+		t.Fatalf("RunLive() error = %v", err)
+	}
+	var nonLiveErr error
+	for _, iterErr := range seqIter {
+		if iterErr != nil {
+			nonLiveErr = iterErr
 		}
-	} else {
-		t.Fatalf("subAgentB is not an llminternal.Agent")
+	}
+	if nonLiveErr == nil {
+		t.Error("RunLive() with non-live composite yielded no error, want error")
+	}
+
+	if hasOverlayB {
+		t.Errorf("nested sub-agent B inside non-live composite must not receive a LiveOverlay")
+	}
+	for _, tl := range stateB.Tools {
+		if tl.Name() == "task_completed" {
+			t.Errorf("nested sub-agent B inside non-live composite must not have task_completed tool injected")
+		}
 	}
 }
 

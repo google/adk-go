@@ -34,6 +34,7 @@ import (
 	"google.golang.org/adk/v2/internal/llminternal"
 	"google.golang.org/adk/v2/internal/utils"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 )
 
@@ -191,50 +192,40 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 		return nil, nil, fmt.Errorf("failed to create task_completed tool: %w", err)
 	}
 
+	const instructionSuffix = "\nIf you finished the user's request according to its description, call the task_completed function to exit so the next agents can take over. When calling this function, do not generate any text other than the function call."
+
 	visited := make(map[agent.Agent]bool)
-	var injectSubAgents func(agents []agent.Agent)
-	injectSubAgents = func(agents []agent.Agent) {
+	var targets []*llminternal.State
+	var collectSubAgents func(agents []agent.Agent)
+	collectSubAgents = func(agents []agent.Agent) {
 		for _, subAgent := range agents {
-			if llmAgent, ok := subAgent.(llminternal.Agent); ok && llminternal.Reveal(llmAgent).OutputArtifact != "" {
-				continue
-			}
 			if visited[subAgent] {
 				continue
 			}
 			visited[subAgent] = true
 			if llmAgent, ok := subAgent.(llminternal.Agent); ok {
 				state := llminternal.Reveal(llmAgent)
-				// Live callers must observe the completed injection before using
-				// the shared tool slice and instruction.
-				state.LiveModeInjection.Do(func() {
-					for _, t := range state.Tools {
-						if t.Name() == "task_completed" {
-							return
-						}
-					}
-					state.Tools = append(state.Tools, taskCompletedTool)
-					instructionSuffix := "\nIf you finished the user's request according to its description, call the task_completed function to exit so the next agents can take over. When calling this function, do not generate any text other than the function call."
-					// InstructionProvider takes over Instruction when both are set,
-					// so the suffix goes on whichever one the agent's requests use,
-					// as in adk-python's _append_instruction.
-					if provider := state.InstructionProvider; provider != nil {
-						state.InstructionProvider = func(ctx agent.ReadonlyContext) (string, error) {
-							instruction, err := provider(ctx)
-							if err != nil {
-								return instruction, err
-							}
-							return instruction + instructionSuffix, nil
-						}
-					} else {
-						state.Instruction += instructionSuffix
-					}
-				})
+				if state.OutputArtifact != "" {
+					continue
+				}
+				if hasCompletionTool(state.Tools) {
+					continue
+				}
+				targets = append(targets, state)
 			} else if _, live := subAgent.(liveRunner); live && len(subAgent.SubAgents()) > 0 {
-				injectSubAgents(subAgent.SubAgents())
+				collectSubAgents(subAgent.SubAgents())
 			}
 		}
 	}
-	injectSubAgents(subAgents)
+	collectSubAgents(subAgents)
+
+	if len(targets) > 0 {
+		overlayCtx := llminternal.WithLiveOverlay(ctx, targets, llminternal.LiveOverlay{
+			Tools:             []tool.Tool{taskCompletedTool},
+			InstructionSuffix: instructionSuffix,
+		})
+		ctx = ctx.WithICDelta(&agent.InvocationContextDelta{Context: &overlayCtx})
+	}
 
 	seqSess := &sequentialLiveSession{}
 
@@ -278,4 +269,13 @@ func (a *sequentialAgent) RunLive(ctx agent.InvocationContext) (agent.LiveSessio
 	}
 
 	return seqSess, wrappedIter, nil
+}
+
+func hasCompletionTool(tools []tool.Tool) bool {
+	for _, t := range tools {
+		if t.Name() == "task_completed" {
+			return true
+		}
+	}
+	return false
 }
