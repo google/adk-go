@@ -419,6 +419,8 @@ func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Nod
 		}
 		if raisesInterrupt(ev) {
 			s.trigger = trigger
+			// The attempt that asks supersedes one that failed before it.
+			s.failed = false
 		}
 		for _, id := range ev.LongRunningToolIDs {
 			if id == "" {

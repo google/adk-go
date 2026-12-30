@@ -186,6 +186,11 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// Claude rejects a message that holds nothing but whitespace text. A user turn
+// like that is sent as the placeholder ".", as one with only empty text is, and
+// an assistant turn is left out. A system instruction that is only whitespace
+// is left out too.
+//
 // A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
 // set when the response is the agent flow's report of a failed tool call,
 // `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
@@ -202,7 +207,7 @@
 //	|-------------------------------|---------------------------|
 //	| nil                           | Thinking parameter omitted |
 //	| ThinkingBudget == nil         | Rejected with ErrInvalidConfig naming ThinkingBudget |
-//	| *ThinkingBudget == 0          | Thinking disabled ({"type": "disabled"}) |
+//	| *ThinkingBudget == 0          | Thinking off ({"type": "disabled"}, or {"type": "between_tools"} on claude-sonnet-5-5) |
 //	| *ThinkingBudget > 0           | Manual thinking enabled ({"type": "enabled", "budget_tokens": N}); never clamped |
 //	| *ThinkingBudget < 0           | Adaptive thinking ({"type": "adaptive", "display": "summarized"}) |
 //	| ThinkingLevel != ""           | Rejected with ErrInvalidConfig naming ThinkingLevel |
@@ -213,8 +218,12 @@
 // three modes (`disabled`, `enabled`, and `adaptive`), whereas newer models
 // such as `claude-sonnet-5-5` and `claude-opus-5-5` accept `adaptive` thinking
 // (`*ThinkingBudget < 0`) or omitted `ThinkingConfig` (and may emit thought
-// parts by default when `ThinkingConfig` is nil), while rejecting `disabled`
-// and manual `enabled` budgets with HTTP 400.
+// parts by default when `ThinkingConfig` is nil), while rejecting manual
+// `enabled` budgets with HTTP 400. `ThinkingBudget` 0 works on
+// `claude-sonnet-5-5` with effort `high` or lower, where the model skips
+// up-front thinking but may still return thought parts between tool calls.
+// Models that always think, such as `claude-opus-5-5` and `claude-sonnet-5-6`,
+// reject 0 with a 400.
 //
 // Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) is configured via
 // [ClientConfig.Effort] (`output_config.effort`). Claude `thinking` blocks are
