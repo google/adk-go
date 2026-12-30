@@ -3624,6 +3624,11 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 		// Verify wrapped non-object root schema hoists $defs and definitions to the
 		// wrapper root and rewrites root-relative $ref pointers (# and #/...) while
 		// preserving #/$defs/... and #/definitions/... pointers.
+		defaultValue := map[string]any{
+			"type":    "object",
+			"$ref":    "#/items",
+			"channel": map[string]any{"type": "HTTP"},
+		}
 		defsReq := &model.LLMRequest{
 			Contents: genai.Text("List cities"),
 			Config: &genai.GenerateContentConfig{
@@ -3631,6 +3636,7 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 				ResponseJsonSchema: map[string]any{
 					"type": "array",
 					"items": map[string]any{
+						"default": defaultValue,
 						"anyOf": []any{
 							map[string]any{"type": "string"},
 							map[string]any{"$ref": "#/$defs/CityAlias"},
@@ -3671,6 +3677,9 @@ func TestOutputSchemaAndStructuredOutput(t *testing.T) {
 			t.Errorf("expected definitions removed from properties.result, got %+v", resultSchema)
 		}
 		itemsMap, _ := resultSchema["items"].(map[string]any)
+		if !cmp.Equal(itemsMap["default"], defaultValue) {
+			t.Error("wrapping the output schema changed the literal default")
+		}
 		anyOfSlice, _ := itemsMap["anyOf"].([]any)
 		if len(anyOfSlice) != 5 {
 			t.Fatalf("len(anyOf) = %d, want 5", len(anyOfSlice))
@@ -3819,7 +3828,7 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"type": "object",
 				"properties": {
 					"label": {"type": "string", "enum": ["spam", "ham"], "description": "{format: enum}"},
-					"note": {"type": "string", "description": "{nullable: true}"},
+					"note": {"type": ["string", "null"]},
 					"probability": {"type": "number", "description": "Confidence in the label.\n\n{maximum: 1, minimum: 0}"},
 					"tags": {
 						"type": "array",
@@ -3830,6 +3839,118 @@ func TestOutputSchemaUnsupportedKeywordsMovedToDescription(t *testing.T) {
 				"required": ["label", "probability"],
 				"additionalProperties": false,
 				"description": "{propertyOrdering: [\"label\",\"probability\"]}"
+			}`,
+		},
+		{
+			name: "nullable_properties",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"address": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{"city": map[string]any{"type": "string"}},
+							"nullable":   true,
+						},
+						"color": map[string]any{"type": "string", "enum": []any{"red"}, "nullable": true},
+						"id":    map[string]any{"oneOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "integer"}}, "nullable": true},
+						"name":  map[string]any{"type": "string", "not": map[string]any{"const": ""}, "nullable": true},
+						"owner": map[string]any{"$ref": "#/$defs/Owner", "nullable": true},
+						"tag":   map[string]any{"type": "string", "nullable": false},
+					},
+					"$defs": map[string]any{"Owner": map[string]any{"type": "string"}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"address": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false},
+					"color": {"type": ["string", "null"], "enum": ["red", null]},
+					"id": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]},
+					"name": {"type": ["string", "null"], "description": "{not: {\"const\":\"\"}}"},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"tag": {"type": "string"}
+				},
+				"additionalProperties": false,
+				"$defs": {"Owner": {"type": "string"}}
+			}`,
+		},
+		{
+			// Claude rejects anyOf beside type or properties.
+			name: "nullable_without_anyOf_beside_type",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"color": {"type": "string", "description": "d", "default": "red", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"fixed": {"type": "string", "const": "a", "enum": ["a", "b"], "nullable": true},
+						"owner": {"type": "object", "$ref": "#/$defs/Owner", "nullable": true},
+						"untyped": {"allOf": [{"$ref": "#/$defs/Color"}], "nullable": true},
+						"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": false},
+						"place": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}]},
+						"address": {"type": "object", "properties": {"city": {"type": "string"}}, "allOf": [{"$ref": "#/$defs/Owner"}], "nullable": true},
+						"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "nullable": true},
+						"city": {"$ref": "#/properties/address/properties/city"}
+					},
+					"$defs": {
+						"Color": {"type": "string"},
+						"Owner": {"type": "object", "properties": {"name": {"type": "string"}}},
+						"Tags": {"type": "array"}
+					}
+				}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"color": {"description": "d", "default": "red", "anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"fixed": {"type": ["string", "null"], "enum": ["a", null]},
+					"owner": {"anyOf": [{"$ref": "#/$defs/Owner"}, {"type": "null"}]},
+					"untyped": {"anyOf": [{"allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]},
+					"required": {"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]},
+					"place": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}]},
+					"address": {"type": "object", "properties": {"city": {"type": "string"}}, "additionalProperties": false, "allOf": [{"$ref": "#/$defs/Owner"}], "description": "{nullable: true}"},
+					"tags": {"type": "array", "items": {"type": "string"}, "allOf": [{"$ref": "#/$defs/Tags"}], "description": "{nullable: true}"},
+					"city": {"$ref": "#/properties/address/properties/city"}
+				},
+				"additionalProperties": false,
+				"$defs": {
+					"Color": {"type": "string"},
+					"Owner": {"type": "object", "properties": {"name": {"type": "string"}}, "additionalProperties": false},
+					"Tags": {"type": "array"}
+				}
+			}`,
+		},
+		{
+			name: "nullable_allOf_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseJsonSchema: json.RawMessage(`{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}], "nullable": true, "$defs": {"Color": {"type": "string"}}}`),
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"anyOf": [{"type": "string", "allOf": [{"$ref": "#/$defs/Color"}]}, {"type": "null"}]}
+				},
+				"required": ["result"],
+				"additionalProperties": false,
+				"$defs": {"Color": {"type": "string"}}
+			}`,
+		},
+		{
+			name: "nullable_root_wrapped",
+			cfg: &genai.GenerateContentConfig{
+				ResponseSchema: &genai.Schema{
+					Type:       genai.TypeObject,
+					Nullable:   new(true),
+					Properties: map[string]*genai.Schema{"city": {Type: genai.TypeString}},
+				},
+			},
+			want: `{
+				"type": "object",
+				"properties": {
+					"result": {"type": ["object", "null"], "properties": {"city": {"type": "string"}}, "additionalProperties": false}
+				},
+				"required": ["result"],
+				"additionalProperties": false
 			}`,
 		},
 		{

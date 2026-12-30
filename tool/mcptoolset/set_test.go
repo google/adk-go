@@ -376,6 +376,61 @@ func TestListToolsReconnection(t *testing.T) {
 	}
 }
 
+func TestToolsStopsOnBadPagination(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		next      func(page int) string
+		wantTools int
+	}{
+		{"last page", func(page int) string {
+			if page == 3 {
+				return ""
+			}
+			return strconv.Itoa(page)
+		}, 3},
+		{"same cursor every page", func(int) string { return "same" }, 1},
+		{"cursors in a cycle", func(page int) string { return strconv.Itoa(page % 3) }, 3},
+		{"new cursor every page", strconv.Itoa, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"}, nil)
+			mcp.AddTool(server, &mcp.Tool{Name: "get_weather"}, weatherFunc)
+			page := 0
+			server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					if method != "tools/list" {
+						return next(ctx, method, req)
+					}
+					page++
+					return &mcp.ListToolsResult{
+						Tools:      []*mcp.Tool{{Name: fmt.Sprintf("tool_%d", page), InputSchema: map[string]any{"type": "object"}}},
+						NextCursor: tc.next(page),
+					}, nil
+				}
+			})
+			clientTransport, serverTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				t.Fatalf("server.Connect() error = %v", err)
+			}
+			ts, err := mcptoolset.New(mcptoolset.Config{Transport: clientTransport})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			tools, err := ts.Tools(icontext.NewReadonlyContext(icontext.NewInvocationContext(ctx, icontext.InvocationContextParams{})))
+			if err != nil {
+				t.Fatalf("Tools() error = %v", err)
+			}
+			if len(tools) != tc.wantTools {
+				t.Errorf("Tools() returned %d tools, want %d", len(tools), tc.wantTools)
+			}
+		})
+	}
+}
+
 func TestCallToolReconnection(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "test_server", Version: "v1.0.0"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "get_weather", Description: "returns weather in the given city"}, weatherFunc)

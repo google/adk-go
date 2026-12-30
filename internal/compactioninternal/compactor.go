@@ -215,6 +215,8 @@ func summarizeTraced(ctx context.Context, cfg *compaction.Config, sess session.S
 		finish(nil, "")
 		return nil, func(error, string) {}, nil
 	}
+	// Count before caller race/plugin/append checks so discarded summaries still count.
+	telemetry.CountCompaction(ctx)
 	return summary, finish, nil
 }
 

@@ -29,6 +29,7 @@ import (
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool/toolauth"
+	"google.golang.org/adk/v2/tool/toolconfirmation"
 	"google.golang.org/adk/v2/util/vertexai"
 
 	"google.golang.org/api/option"
@@ -1469,5 +1470,225 @@ func TestAiplatformToGenaiContent_OtherParts(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("aiplatformToGenaiContent() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestEventNeedsRawEventForEventActions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		actions session.EventActions
+		want    bool
+	}{
+		{
+			name:    "plain event stays on legacy wire format",
+			actions: session.EventActions{},
+			want:    false,
+		},
+		{
+			name: "state and artifact deltas stay on legacy wire format",
+			actions: session.EventActions{
+				StateDelta:    map[string]any{"k": "v"},
+				ArtifactDelta: map[string]int64{"a.txt": 1},
+			},
+			want: false,
+		},
+		{
+			name:    "transfer to agent requires raw_event",
+			actions: session.EventActions{TransferToAgent: "sub_agent"},
+			want:    true,
+		},
+		{
+			name:    "escalate requires raw_event",
+			actions: session.EventActions{Escalate: true},
+			want:    true,
+		},
+		{
+			name:    "skip summarization requires raw_event",
+			actions: session.EventActions{SkipSummarization: true},
+			want:    true,
+		},
+		{
+			name: "requested tool confirmations requires raw_event",
+			actions: session.EventActions{
+				RequestedToolConfirmations: map[string]toolconfirmation.ToolConfirmation{
+					"call-1": {Hint: "confirm delete", Confirmed: false},
+				},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ev := &session.Event{
+				ID:           "evt-1",
+				Author:       "agent",
+				InvocationID: "inv-1",
+				Actions:      tc.actions,
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromText("ok", genai.RoleModel),
+				},
+			}
+			if got := eventNeedsRawEvent(ev); got != tc.want {
+				t.Errorf("eventNeedsRawEvent() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEventActionsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		actions session.EventActions
+	}{
+		{
+			name:    "transfer to agent",
+			actions: session.EventActions{TransferToAgent: "billing_agent"},
+		},
+		{
+			name:    "escalate",
+			actions: session.EventActions{Escalate: true},
+		},
+		{
+			name:    "skip summarization",
+			actions: session.EventActions{SkipSummarization: true},
+		},
+		{
+			name: "requested tool confirmations",
+			actions: session.EventActions{
+				RequestedToolConfirmations: map[string]toolconfirmation.ToolConfirmation{
+					"call-1": {Hint: "approve transfer?", Confirmed: false, Payload: map[string]any{"amount": float64(50)}},
+					"call-2": {Hint: "already approved", Confirmed: true},
+				},
+			},
+		},
+		{
+			name: "transfer to agent with state delta",
+			actions: session.EventActions{
+				StateDelta:      map[string]any{"step": "handoff"},
+				TransferToAgent: "billing_agent",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fake := &fakeVertexAiSessionService{}
+			svc := &vertexAiService{client: newFakeVertexAiClient(t, fake)}
+			sess := &localSession{
+				appName:   "123",
+				userID:    "user1",
+				sessionID: "s1",
+				state:     map[string]any{},
+			}
+			ev := &session.Event{
+				ID:           "evt-1",
+				Author:       "agent",
+				InvocationID: "inv-1",
+				Actions:      tc.actions,
+				LLMResponse: model.LLMResponse{
+					Content: genai.NewContentFromText("done", genai.RoleModel),
+				},
+			}
+			if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
+				t.Fatalf("AppendEvent() error = %v", err)
+			}
+
+			gotResp, err := svc.Get(t.Context(), &session.GetRequest{
+				AppName:   "123",
+				UserID:    "user1",
+				SessionID: "s1",
+			})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if gotResp.Session.Events().Len() != 1 {
+				t.Fatalf("Events().Len() = %d, want 1", gotResp.Session.Events().Len())
+			}
+			gotActions := gotResp.Session.Events().At(0).Actions
+			if diff := cmp.Diff(tc.actions, gotActions); diff != "" {
+				t.Errorf("Actions mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// What a model reports about its reply has no SessionEvent column that ADK
+// writes, so it must survive the round trip through raw_event.
+func TestModelResponseMetadataRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		resp model.LLMResponse
+	}{
+		{
+			name: "usage metadata",
+			resp: model.LLMResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount: 100, CandidatesTokenCount: 5, TotalTokenCount: 105,
+			}},
+		},
+		{
+			name: "citation metadata",
+			resp: model.LLMResponse{CitationMetadata: &genai.CitationMetadata{
+				Citations: []*genai.Citation{{Title: "test", URI: "https://example.com"}},
+			}},
+		},
+		{
+			name: "logprobs result",
+			resp: model.LLMResponse{LogprobsResult: &genai.LogprobsResult{
+				ChosenCandidates: []*genai.LogprobsResultCandidate{{Token: "hi", LogProbability: -0.5}},
+			}},
+		},
+		{name: "average logprobs", resp: model.LLMResponse{AvgLogprobs: -0.5}},
+		{name: "finish reason", resp: model.LLMResponse{FinishReason: genai.FinishReasonMaxTokens}},
+		{name: "model version", resp: model.LLMResponse{ModelVersion: "gemini-2.5-flash-001"}},
+		{name: "session resumption handle", resp: model.LLMResponse{SessionResumptionHandle: "handle-1"}},
+		{
+			// The response of the shared suite's with_all_fields case, which
+			// has no matching replay.
+			name: "with column-backed fields",
+			resp: model.LLMResponse{
+				TurnComplete:      true,
+				Interrupted:       true,
+				ErrorCode:         "error_code",
+				ErrorMessage:      "error_message",
+				GroundingMetadata: &genai.GroundingMetadata{WebSearchQueries: []string{"query1"}},
+				UsageMetadata:     &genai.GenerateContentResponseUsageMetadata{PromptTokenCount: 1, CandidatesTokenCount: 1, TotalTokenCount: 2},
+				CitationMetadata:  &genai.CitationMetadata{Citations: []*genai.Citation{{Title: "test", URI: "google.com"}}},
+				CustomMetadata:    map[string]any{"custom_key": "custom_value"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := &vertexAiService{client: newFakeVertexAiClient(t, &fakeVertexAiSessionService{})}
+			sess := &localSession{appName: "123", userID: "user1", sessionID: "s1", state: map[string]any{}}
+			want := tc.resp
+			want.Content = genai.NewContentFromText("hi", genai.RoleModel)
+			ev := &session.Event{ID: "evt-1", Author: "agent", InvocationID: "inv-1", LLMResponse: want}
+			if err := svc.AppendEvent(t.Context(), sess, ev); err != nil {
+				t.Fatalf("AppendEvent() error = %v", err)
+			}
+
+			got, err := svc.Get(t.Context(), &session.GetRequest{AppName: "123", UserID: "user1", SessionID: "s1"})
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			if n := got.Session.Events().Len(); n != 1 {
+				t.Fatalf("Events().Len() = %d, want 1", n)
+			}
+			if diff := cmp.Diff(want, got.Session.Events().At(0).LLMResponse); diff != "" {
+				t.Errorf("LLMResponse mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }

@@ -1,0 +1,56 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A one-operation API with no authentication. {{BASE_URL}} is replaced with the
+# address of the local backend when the example starts.
+openapi: 3.0.3
+info:
+  title: Weather API
+  version: "1.0"
+servers:
+  - url: "{{BASE_URL}}"
+paths:
+  /current:
+    get:
+      operationId: getCurrentWeather
+      summary: Returns the current weather for a city.
+      parameters:
+        - name: city
+          in: query
+          required: true
+          description: City name, for example "Paris".
+          schema:
+            type: string
+        - name: units
+          in: query
+          description: Temperature units.
+          schema:
+            type: string
+            enum: [metric, imperial]
+      responses:
+        "200":
+          description: Current weather.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  city:
+                    type: string
+                  temperature:
+                    type: number
+                  units:
+                    type: string
+                  conditions:
+                    type: string

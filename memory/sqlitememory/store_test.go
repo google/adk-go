@@ -17,6 +17,7 @@ package sqlitememory
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -108,7 +109,7 @@ func TestMissingEventID(t *testing.T) {
 			}
 			ctx := platform.WithTimeProvider(t.Context(), func() time.Time { return stamp })
 			for range 2 {
-				if err := memory.AddEventsToMemory(ctx, s, req); err != nil {
+				if err := s.AddEventsToMemory(ctx, req); err != nil {
 					t.Fatalf("AddEventsToMemory: %v", err)
 				}
 			}
@@ -262,7 +263,7 @@ func TestConcurrentUpsertAcrossInstances(t *testing.T) {
 							return
 						}
 					}
-					if err := memory.AddEventsToMemory(t.Context(), s, req); err != nil {
+					if err := s.AddEventsToMemory(t.Context(), req); err != nil {
 						t.Errorf("AddEventsToMemory: %v", err)
 					}
 				})
@@ -297,7 +298,7 @@ func TestWriteRollback(t *testing.T) {
 		FunctionCall: &genai.FunctionCall{Args: map[string]any{"unsupported": make(chan struct{})}},
 	})
 	req := &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "green tea"), invalid}}
-	if err := memory.AddEventsToMemory(t.Context(), s, req); err == nil || !strings.Contains(err.Error(), "encode event content") {
+	if err := s.AddEventsToMemory(t.Context(), req); err == nil || !strings.Contains(err.Error(), "encode event content") {
 		t.Fatal("AddEventsToMemory did not report an encoding error")
 	}
 	checkCount(t, db, 0, `SELECT count(*) FROM memory_events`)
@@ -322,7 +323,7 @@ func TestCommitBusyRollsBack(t *testing.T) {
 	}
 
 	req := &memory.AddEventsRequest{AppName: "app", UserID: "user", Events: []*session.Event{textEvent("first", "green tea")}}
-	if err := memory.AddEventsToMemory(ctx, s, req); err == nil || !strings.Contains(err.Error(), "commit transaction") {
+	if err := s.AddEventsToMemory(ctx, req); err == nil || !strings.Contains(err.Error(), "commit transaction") {
 		t.Fatal("write did not fail at COMMIT while the read lock was held")
 	}
 	checkCount(t, db, 0, `SELECT count(*) FROM memory_events`)
@@ -359,8 +360,7 @@ func openDB(t *testing.T, path string) *sql.DB {
 
 func openDBWithBusyTimeout(t *testing.T, path string, timeout time.Duration) *sql.DB {
 	t.Helper()
-	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", timeout.Milliseconds())}
-	db, err := sql.Open("sqlite", uri.String())
+	db, err := sql.Open("sqlite", sqliteFileURI(path, timeout))
 	if err != nil {
 		t.Fatalf("open SQLite: %v", err)
 	}
@@ -370,6 +370,38 @@ func openDBWithBusyTimeout(t *testing.T, path string, timeout time.Duration) *sq
 		}
 	})
 	return db
+}
+
+// sqliteFileURI returns a SQLite file: URI for the absolute path, with the
+// busy timeout set. A Windows path such as C:/dir/x.db has no leading slash,
+// and without one the URI is file://C:/dir/x.db, where SQLite reads "C:" as
+// the authority and cannot open the file, which the driver reports as
+// "out of memory (1)". SQLite expects file:///C:/dir/x.db.
+func sqliteFileURI(path string, timeout time.Duration) string {
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	uri := url.URL{Scheme: "file", Path: p, RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", timeout.Milliseconds())}
+	return uri.String()
+}
+
+// TestSQLiteFileURI pins the URI the test helpers open, so a Windows path keeps
+// its empty authority on Linux CI too, and "#" and "%" in a file name stay
+// escaped rather than starting a fragment or an escape.
+func TestSQLiteFileURI(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, want string
+	}{
+		{"unix", "/tmp/dir/memory#%.db", "file:///tmp/dir/memory%23%25.db?_pragma=busy_timeout(0)"},
+		{"windows drive", "C:/Users/me/memory#%.db", "file:///C:/Users/me/memory%23%25.db?_pragma=busy_timeout(0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sqliteFileURI(tc.path, 0); got != tc.want {
+				t.Errorf("sqliteFileURI(%q) = %q, want %q", tc.path, got, tc.want)
+			}
+		})
+	}
 }
 
 func newTestStore(t *testing.T, cfg Config) memory.Service {
@@ -383,7 +415,7 @@ func newTestStore(t *testing.T, cfg Config) memory.Service {
 
 func addEvents(t *testing.T, s memory.Service, req *memory.AddEventsRequest) {
 	t.Helper()
-	if err := memory.AddEventsToMemory(t.Context(), s, req); err != nil {
+	if err := s.AddEventsToMemory(t.Context(), req); err != nil {
 		t.Fatalf("AddEventsToMemory: %v", err)
 	}
 }
@@ -419,4 +451,14 @@ func newSession(t *testing.T, events ...*session.Event) session.Session {
 		}
 	}
 	return resp.Session
+}
+
+func TestUnsupportedMethods(t *testing.T) {
+	svc := newTestStore(t, Config{DB: openDB(t, filepath.Join(t.TempDir(), "memory.db"))})
+	if err := svc.AddMemory(t.Context(), &memory.AddMemoryRequest{}); !errors.Is(err, memory.ErrAddMemoryUnsupported) {
+		t.Errorf("AddMemory() error = %v, want ErrAddMemoryUnsupported", err)
+	}
+	if err := svc.DeleteMemory(t.Context(), &memory.DeleteRequest{}); !errors.Is(err, memory.ErrDeleteUnsupported) {
+		t.Errorf("DeleteMemory() error = %v, want ErrDeleteUnsupported", err)
+	}
 }

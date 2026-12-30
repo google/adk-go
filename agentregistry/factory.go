@@ -39,6 +39,9 @@ import (
 type egressConfig struct {
 	httpClient *http.Client
 	headers    map[string]string
+	// toolNamePrefix is set by [WithMCPToolNamePrefix]. It is not egress, but
+	// MCPToolsetOption shares this struct with the egress options.
+	toolNamePrefix bool
 }
 
 func applyRemoteAgentOptions(opts []RemoteAgentOption) egressConfig {
@@ -104,6 +107,47 @@ func WithMCPHTTPClient(c *http.Client) MCPToolsetOption {
 // MCP server. Repeated calls accumulate; a later value wins on a key conflict.
 func WithMCPHeaders(h map[string]string) MCPToolsetOption {
 	return func(e *egressConfig) { addHeaders(e, h) }
+}
+
+// WithMCPToolNamePrefix chooses whether [Client.MCPToolset] exposes each tool
+// as "<prefix>_<tool>". The prefix is the server's display name, or its
+// resource name when the display name is empty, cleaned as follows: each
+// character outside ASCII [a-zA-Z0-9_] becomes an underscore, runs of
+// underscores collapse to one, leading and trailing underscores are trimmed,
+// and an underscore goes before a leading digit. A server with display name
+// "Data MCP" exposes its "search" tool as "Data_MCP_search". MCP calls still
+// use the server-side name. The last call wins; without the option, tools keep
+// their server-side names.
+//
+// Prefixed names are what tool callbacks, confirmation providers and
+// [tool.FilterToolset] predicates see, and what a model's function calls and
+// a saved session contain, so turning the option on for an existing agent
+// renames every tool its prompts and callbacks refer to.
+//
+// Two tools with the same exposed name make every model request fail with a
+// duplicate tool error. Different prefixes can still meet: server "a" with
+// tool "b_c" and server "a_b" with tool "c" both expose "a_b_c". Names are not
+// length-checked, and models cap function names (OpenAI, for example, at 64
+// characters). A resource name used as the prefix is long.
+//
+// adk-python always prefixes. Where this option differs from it:
+//   - It is off by default, because turning it on renames existing tools.
+//   - An empty display name falls back to the resource name. adk-python falls
+//     back only when the record has no displayName, and an empty one gives no
+//     prefix.
+//   - A name that cleans to nothing, such as one of only symbols, CJK
+//     characters or spaces, makes [Client.MCPToolset] return an error naming
+//     the resource. adk-python adds no prefix.
+//   - [tool.FilterToolset] predicates see prefixed names. adk-python's
+//     tool_filter sees the server-side ones.
+//   - adk-python skips a tool whose prefixed name is a reserved ADK tool name.
+//     Go keeps it, so a prefixed name equal to "transfer_to_agent" or
+//     "set_model_response" fails as a duplicate tool when the agent also adds
+//     that tool: transfer_to_agent when it has transfer targets,
+//     set_model_response when its output schema needs that tool to be
+//     combined with tools.
+func WithMCPToolNamePrefix(on bool) MCPToolsetOption {
+	return func(e *egressConfig) { e.toolNamePrefix = on }
 }
 
 // egressClient selects the HTTP client used to reach an MCP endpoint at rawURL.
@@ -387,6 +431,8 @@ func toA2ASkills(skills []Skill) []a2a.AgentSkill {
 // with the registry's Application Default Credentials; use [WithMCPHTTPClient]
 // and/or [WithMCPHeaders] to override or augment egress.
 //
+// Tools keep their server-side names unless [WithMCPToolNamePrefix] is on.
+//
 // Callers must close the returned toolset as described in [mcptoolset.New].
 func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolsetOption) (tool.Toolset, error) {
 	server, err := c.GetMCPServer(ctx, name)
@@ -402,12 +448,26 @@ func (c *Client) MCPToolset(ctx context.Context, name string, opts ...MCPToolset
 	ec := applyMCPToolsetOptions(opts)
 	egress := c.egressClient(uri, ec)
 
-	return mcptoolset.New(mcptoolset.Config{
+	cfg := mcptoolset.Config{
 		Transport: &mcp.StreamableClientTransport{
 			Endpoint:   uri,
 			HTTPClient: egress,
 		},
-	})
+	}
+	if ec.toolNamePrefix {
+		// adk-python uses an explicit empty displayName as is, which gives no
+		// prefix. MCPServer.DisplayName is a string, so an empty value and an
+		// absent one look the same, and both fall back.
+		prefix := cleanName(cmp.Or(server.DisplayName, name))
+		if prefix == "" {
+			// adk-python adds no prefix here (base_toolset.py:162). A caller
+			// who opted in gets an error instead of unprefixed names. The
+			// message leaves out the display name, which is registry data.
+			return nil, fmt.Errorf("agentregistry: MCP server %q has no name usable as a tool name prefix", name)
+		}
+		cfg.ToolNamePrefix = prefix
+	}
+	return mcptoolset.New(cfg)
 }
 
 // mcpEndpointURI returns the MCP server's connection URI, preferring the JSONRPC

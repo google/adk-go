@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"iter"
+	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -462,6 +463,115 @@ func TestParallelFunctionCallsWithPartialHITL(t *testing.T) {
 	finalModelEvent := turn2Events[1]
 	if finalModelEvent.Content.Parts[0].Text != "Successfully processed your request after confirmation." {
 		t.Errorf("Expected summarizing model event, got: %v", finalModelEvent.Content.Parts[0])
+	}
+}
+
+type repeatedIDModel struct {
+	model.LLM
+	calls int
+}
+
+func (*repeatedIDModel) Name() string { return "repeated-id-model" }
+
+func (*repeatedIDModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
+func (m *repeatedIDModel) GenerateContent(context.Context, *model.LLMRequest, bool) iter.Seq2[*model.LLMResponse, error] {
+	return func(yield func(*model.LLMResponse, error) bool) {
+		m.calls++
+		if m.calls > 1 {
+			yield(&model.LLMResponse{Content: genai.NewContentFromText("done", genai.RoleModel)}, nil)
+			return
+		}
+		content := &genai.Content{Role: genai.RoleModel}
+		for _, action := range []string{"deploy_prod", "delete_db"} {
+			content.Parts = append(content.Parts, &genai.Part{FunctionCall: &genai.FunctionCall{
+				ID:   "call_0",
+				Name: "secure_action",
+				Args: map[string]any{"action_name": action},
+			}})
+		}
+		yield(&model.LLMResponse{Content: content}, nil)
+	}
+}
+
+// Each of two calls the model sent with one ID must follow its own answer.
+func TestConfirmationOfCallsWithRepeatedID(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		approved map[string]bool
+	}{
+		{"both approved", map[string]bool{"deploy_prod": true, "delete_db": true}},
+		{"first approved", map[string]bool{"deploy_prod": true, "delete_db": false}},
+		{"second approved", map[string]bool{"deploy_prod": false, "delete_db": true}},
+		{"both rejected", map[string]bool{"deploy_prod": false, "delete_db": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			ran := map[string]bool{"deploy_prod": false, "delete_db": false}
+			secureTool, err := functiontool.New(functiontool.Config{
+				Name:                "secure_action",
+				Description:         "performs a sensitive/secure action",
+				RequireConfirmation: true,
+			}, func(_ agent.Context, input SecureActionArgs) (SecureActionResult, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				ran[input.ActionName] = true
+				return SecureActionResult{Executed: true}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, err := llmagent.New(llmagent.Config{
+				Name:  "hitl_tester",
+				Model: &repeatedIDModel{},
+				Tools: []tool.Tool{secureTool},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := runner.New(runner.Config{
+				Agent:             a,
+				SessionService:    session.InMemoryService(),
+				AppName:           "testApp",
+				AutoCreateSession: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			answers := &genai.Content{Role: genai.RoleUser}
+			for ev, err := range r.Run(t.Context(), "testUser", "testSession", genai.NewContentFromText("go", genai.RoleUser), agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, p := range ev.Content.Parts {
+					if p.FunctionCall == nil || p.FunctionCall.Name != toolconfirmation.FunctionCallName {
+						continue
+					}
+					original, err := toolconfirmation.OriginalCallFrom(p.FunctionCall)
+					if err != nil {
+						t.Fatal(err)
+					}
+					answers.Parts = append(answers.Parts, &genai.Part{FunctionResponse: &genai.FunctionResponse{
+						ID:       p.FunctionCall.ID,
+						Name:     toolconfirmation.FunctionCallName,
+						Response: map[string]any{"confirmed": tc.approved[original.Args["action_name"].(string)]},
+					}})
+				}
+			}
+			if len(answers.Parts) != 2 {
+				t.Fatalf("got %d confirmation requests, want 2", len(answers.Parts))
+			}
+
+			for _, err := range r.Run(t.Context(), "testUser", "testSession", answers, agent.RunConfig{}) {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if diff := cmp.Diff(tc.approved, ran); diff != "" {
+				t.Errorf("executed actions mismatch (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
 

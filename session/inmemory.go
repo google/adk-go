@@ -233,6 +233,9 @@ func (s *inMemoryService) AppendEvent(ctx context.Context, curSession Session, e
 	if event.ID == "" {
 		event.ID = platform.NewUUID(ctx)
 	}
+	if event.Timestamp.IsZero() {
+		event.Timestamp = platform.Now(ctx).UTC()
+	}
 
 	sess, ok := curSession.(*session)
 	if !ok {

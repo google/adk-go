@@ -27,6 +27,8 @@ import (
 
 	agentinternal "google.golang.org/adk/v2/internal/agent"
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
 )
@@ -46,9 +48,6 @@ var (
 	genAINodeName       = attribute.Key("gen_ai.node.name")
 	genAIWorkflowNested = attribute.Key("gen_ai.workflow.nested")
 )
-
-// workflowScopeKey marks a context as running inside an invoke_workflow span.
-type workflowScopeKey struct{}
 
 type invocationScopeKey struct{}
 
@@ -173,7 +172,7 @@ func (s *timedSpan) end(options ...trace.SpanEndOption) (time.Duration, error, b
 }
 
 // InvocationSpan tracks an active invocation, agent, or workflow span and
-// records its duration (and, for agents, call counts) when ended.
+// records its duration and any enabled rollup metrics when ended.
 type InvocationSpan struct {
 	timed timedSpan
 	onEnd func(d time.Duration, err error)
@@ -223,6 +222,7 @@ func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLi
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
 	spanCtx, scope := metrics.WithAgentScope(spanCtx)
+	spanCtx = toolscope.NewContext(spanCtx, nil)
 	emitsCallCounts := agentEmitsCallCounts(a)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
@@ -241,7 +241,8 @@ func startInvokeAgentSpan(ctx context.Context, ictx InvocationContext, a AgentLi
 // startInvokeWorkflowSpan starts an invoke_workflow span, marked nested inside another one.
 func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (context.Context, *InvocationSpan) {
 	fallbackStart := platform.Now(ctx)
-	nested := ctx.Value(workflowScopeKey{}) != nil
+	parent := workflowscope.FromContext(ctx)
+	nested := parent != nil
 	attrs := []attribute.KeyValue{
 		semconv.GenAIOperationNameKey.String(invokeWorkflowOperationName),
 		genAIWorkflowName.String(name),
@@ -251,27 +252,32 @@ func startInvokeWorkflowSpan(ctx context.Context, name, conversationID string) (
 		attrs = append(attrs, genAIWorkflowNested.Bool(true))
 	}
 	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_workflow %s", name), trace.WithAttributes(attrs...))
-	spanCtx = context.WithValue(spanCtx, workflowScopeKey{}, true)
+	scope := workflowscope.New(parent, name)
+	spanCtx = workflowscope.NewContext(spanCtx, scope)
 	spanCtx = metrics.ClearAgentScope(spanCtx)
+	spanCtx = toolscope.NewContext(spanCtx, nil)
 	return spanCtx, &InvocationSpan{
 		timed: timedSpan{span: span, ctx: spanCtx, fallbackStart: fallbackStart},
 		onEnd: func(d time.Duration, err error) {
-			metrics.RecordInvokeWorkflowDuration(spanCtx, metrics.InvokeWorkflowParams{
-				WorkflowName: name,
-				Nested:       nested && !useLegacySchema(),
-				Duration:     d,
-				Err:          err,
+			metrics.RecordInvokeWorkflow(spanCtx, metrics.InvokeWorkflowParams{
+				WorkflowName:    name,
+				Nested:          nested && !useLegacySchema(),
+				EmitCompactions: !useLegacySchema(),
+				Scope:           scope,
+				Duration:        d,
+				Err:             err,
 			})
 		},
 	}
 }
 
 func startInvokeNodeSpan(ctx context.Context, ictx InvocationContext, n WorkflowNodeLike) (context.Context, trace.Span) {
-	return tracer().Start(ctx, fmt.Sprintf("invoke_node %s", n.Name()), trace.WithAttributes(
+	spanCtx, span := tracer().Start(ctx, fmt.Sprintf("invoke_node %s", n.Name()), trace.WithAttributes(
 		semconv.GenAIOperationNameKey.String(invokeNodeOperationName),
 		genAINodeName.String(n.Name()),
 		semconv.GenAIConversationID(sessionID(ictx)),
 	))
+	return toolscope.NewContext(spanCtx, nil), span
 }
 
 // RecordPanicSpan opens a short dedicated node_panic span for a recovered

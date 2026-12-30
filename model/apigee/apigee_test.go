@@ -658,3 +658,54 @@ func TestAgentRequestDisplayNames(t *testing.T) {
 		})
 	}
 }
+
+func TestGenerateContent_NilRequest(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	m, err := NewModel(t.Context(), "apigee/gemini-2.5-flash", WithProxyURL(proxyURL))
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+	var gotErr error
+	for _, err := range m.GenerateContent(t.Context(), nil, false) {
+		gotErr = err
+	}
+	if gotErr == nil {
+		t.Fatal("GenerateContent(nil) error = nil, want non-nil")
+	}
+}
+
+func TestGenerateContent_DoesNotMutateRequestModel(t *testing.T) {
+	t.Setenv("GOOGLE_API_KEY", "test-key")
+	var gotReqPath string
+	client := newTestClient(func(req *http.Request) (*http.Response, error) {
+		gotReqPath = req.URL.Path
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}`)),
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+		}, nil
+	})
+	m, err := NewModel(t.Context(), "apigee/gemini-2.5-flash", WithProxyURL(proxyURL), WithHTTPClient(client))
+	if err != nil {
+		t.Fatalf("NewModel() error = %v", err)
+	}
+
+	const origModel = "apigee/gemini-2.5-flash"
+	req := &model.LLMRequest{
+		Model: origModel,
+		Contents: []*genai.Content{
+			genai.NewContentFromText("hello", genai.RoleUser),
+		},
+	}
+	for _, err := range m.GenerateContent(t.Context(), req, false) {
+		if err != nil {
+			t.Fatalf("GenerateContent() error = %v", err)
+		}
+	}
+	if req.Model != origModel {
+		t.Errorf("req.Model mutated to %q, want %q", req.Model, origModel)
+	}
+	if !strings.Contains(gotReqPath, "gemini-2.5-flash") || strings.Contains(gotReqPath, "apigee/") {
+		t.Errorf("delegate request path = %q, want stripped model ID without apigee/", gotReqPath)
+	}
+}

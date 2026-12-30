@@ -66,14 +66,14 @@ func (s *streamingAgentRunWithEventsHandler) Handle(ctx context.Context, rw http
 func (s *streamingAgentRunWithEventsHandler) streamJSONL(ctx context.Context, rw http.ResponseWriter, payload []byte) error {
 	var req models.StreamingAgentRunWithEventsRequest
 	if err := json.Unmarshal(payload, &req); err != nil {
-		err = fmt.Errorf("json.Unmarshal() failed for models.StreamingAgentRunWithEventsRequest: %w", err)
+		err = fmt.Errorf("%w: json.Unmarshal() failed for models.StreamingAgentRunWithEventsRequest: %w", helper.ErrInvalidRequest, err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}
 
 	runReq, requestedSessionID, err := decodeStreamingAgentRunWithEventsRequest(&req)
 	if err != nil {
-		err = fmt.Errorf("decodeStreamingAgentRunWithEventsRequest() failed: %w", err)
+		err = fmt.Errorf("%w: decodeStreamingAgentRunWithEventsRequest() failed: %w", helper.ErrInvalidRequest, err)
 		log.Print(err.Error()) //nolint:forbidigo // pre-slog call site
 		return err
 	}

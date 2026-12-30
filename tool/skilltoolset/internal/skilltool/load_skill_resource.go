@@ -19,6 +19,8 @@ import (
 	"io"
 
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/functiontool"
 	"google.golang.org/adk/v2/tool/skilltoolset/skill"
@@ -54,22 +56,25 @@ func LoadSkillResource(source skill.Source) (tool.Tool, error) {
 
 func loadSkillResource(ctx agent.Context, args LoadSkillResourceArgs, source skill.Source) (*LoadSkillResourceResult, error) {
 	if args.SkillName == "" {
-		return nil, fmt.Errorf("skill name is required to load a resource")
+		return nil, errortype.With(fmt.Errorf("skill name is required to load a resource"), errTypeInvalidArguments)
 	}
 	if args.ResourcePath == "" {
-		return nil, fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName)
+		return nil, errortype.With(fmt.Errorf("resource path is required to load a resource for skill %q", args.SkillName), errTypeInvalidArguments)
 	}
+	scope := toolscope.FromContext(ctx)
+	scope.TrackSkillResourceLoad(args.SkillName, args.ResourcePath)
 	reader, err := source.LoadResource(ctx, args.SkillName, args.ResourcePath)
 	if err != nil {
-		return nil, fmt.Errorf("load resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err)
+		return nil, wrapSkillError(fmt.Errorf("load resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err))
 	}
 	defer func() {
 		_ = reader.Close()
 	}()
 	content, err := io.ReadAll(io.LimitReader(reader, maxResourceSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("read resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err)
+		return nil, wrapSkillError(fmt.Errorf("read resource '%s' from skill '%s': %w", args.ResourcePath, args.SkillName, err))
 	}
+	scope.ConfirmSkillResourceLoad()
 	if int64(len(content)) > maxResourceSize {
 		return nil, fmt.Errorf("resource '%s' from skill '%s' is too large (limit: %d bytes)", args.ResourcePath, args.SkillName, maxResourceSize)
 	}

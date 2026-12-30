@@ -73,16 +73,6 @@ type nodeTrigger struct {
 	hasInput bool
 }
 
-// recordedTrigger returns the trigger that the scheduler of workflowName
-// stored on ev, the event at position at, or nil if there is none.
-func recordedTrigger(ev *session.Event, workflowName string, at int) *nodeTrigger {
-	from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+workflowName].(string)
-	if !ok {
-		return nil
-	}
-	return &nodeTrigger{from: from, at: at}
-}
-
 // eventsBefore is the part of events before position n.
 type eventsBefore struct {
 	events session.Events
@@ -108,7 +98,7 @@ func (e eventsBefore) All() iter.Seq[*session.Event] {
 func (w *Workflow) resolveTriggerInputs(scans map[string]*nodeScanState, events session.Events, nodesByName map[string]Node, invocationID string) {
 	for _, scan := range scans {
 		t := scan.trigger
-		if t == nil || t.from == Start.Name() {
+		if t == nil || t.hasInput || t.from == Start.Name() {
 			continue
 		}
 		outputs, _ := collectNodeOutputs(eventsBefore{events, t.at}, nodesByName, invocationID, w.name)
@@ -183,8 +173,8 @@ type nodeScanState struct {
 	// (insertion-ordered for stable reconstruction).
 	interrupts []string
 	seen       map[string]struct{}
-	// resolved maps an interrupt ID to the (last) user response.
-	resolved map[string]any
+	// Keep the last raw reply for each interrupt until schema validation.
+	resolved map[string]map[string]any
 	// resolvedCount maps an interrupt ID to how many user
 	// FunctionResponse events in history resolved it. 1 means the
 	// response arrived this turn for the first time; >1 means a
@@ -274,7 +264,7 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 
 	// Stage 1: scan history into a per-node view of the pause
 	// (interrupts raised, responses that resolved them, schemas).
-	scans := scanHistory(events, nodesByName, invocationID, w.name)
+	scans := w.scanHistory(events, nodesByName, invocationID)
 	w.resolveTriggerInputs(scans, events, nodesByName, invocationID)
 
 	// Stage 2: gather the inputs inferNodeState needs to rebuild a
@@ -322,16 +312,37 @@ func (w *Workflow) ReconstructRunState(sess session.Session, invocationID string
 // each interrupt's declared response schema, and the latest result or
 // failure. invocationID, when non-empty,
 // restricts the scan to that invocation's events.
-func scanHistory(events session.Events, nodesByName map[string]Node, invocationID, workflowName string) map[string]*nodeScanState {
+func (w *Workflow) scanHistory(events session.Events, nodesByName map[string]Node, invocationID string) map[string]*nodeScanState {
 	scans := map[string]*nodeScanState{}
 	interruptOwner := map[string]string{} // interrupt ID -> node name
 	scanFor := func(name string) *nodeScanState {
 		s := scans[name]
 		if s == nil {
-			s = &nodeScanState{resolved: map[string]any{}, resolvedCount: map[string]int{}, schemas: map[string]*jsonschema.Schema{}}
+			s = &nodeScanState{
+				resolved:      map[string]map[string]any{},
+				resolvedCount: map[string]int{},
+				schemas:       map[string]*jsonschema.Schema{},
+			}
 			scans[name] = s
 		}
 		return s
+	}
+
+	// A handoff forwards a reply without emitting an output event. Capture
+	// it before a later visit or another reply changes the predecessor.
+	recordedTrigger := func(ev *session.Event, at int) *nodeTrigger {
+		from, ok := ev.CustomMetadata[workflowNodeTriggerPrefix+w.name].(string)
+		if !ok {
+			return nil
+		}
+		t := &nodeTrigger{from: from, at: at}
+		if prior := scans[from]; prior != nil {
+			ns, err := w.inferNodeState(nodesByName[from], prior, nil, nil)
+			if err == nil && ns.Status == NodeCompleted && len(ns.ResumedInputs) > 0 {
+				t.input, t.hasInput = ns.Output, true
+			}
+		}
+		return t
 	}
 
 	for i := range events.Len() {
@@ -345,7 +356,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		if ev.Partial {
 			continue
 		}
-		ev = graphHistoryEvent(ev, workflowName)
+		ev = graphHistoryEvent(ev, w.name)
 
 		// A user FunctionResponse resolves an interrupt — not the
 		// tool's own initial "pending" response (authored by the
@@ -368,7 +379,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				if sf.resolvedCount[fr.ID] == 0 || sf.failed {
 					sf.finished = false
 				}
-				sf.resolved[fr.ID] = unwrapResponse(fr.Response)
+				sf.resolved[fr.ID] = fr.Response
 				sf.resolvedCount[fr.ID]++
 			}
 			continue
@@ -381,6 +392,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 		if _, ok := nodesByName[owner]; !ok {
 			continue
 		}
+		trigger := recordedTrigger(ev, i)
 		s := scanFor(owner)
 		for _, name := range eventOutputOwners(ev, nodesByName) {
 			sf := scanFor(name)
@@ -394,7 +406,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 				sf.finished, sf.failed = true, false
 			} else if outcome := workflowNodeOutcome(ev); outcome != "" {
 				sf.branch = ev.Branch
-				sf.trigger = recordedTrigger(ev, workflowName, i)
+				sf.trigger = trigger
 				sf.finished = false
 				// A sibling failure may cancel an asker just after its
 				// pause was persisted. Its interrupt still owns the resume;
@@ -406,7 +418,7 @@ func scanHistory(events session.Events, nodesByName map[string]Node, invocationI
 			}
 		}
 		if raisesInterrupt(ev) {
-			s.trigger = recordedTrigger(ev, workflowName, i)
+			s.trigger = trigger
 		}
 		for _, id := range ev.LongRunningToolIDs {
 			if id == "" {
@@ -586,16 +598,13 @@ func rerunsOnResume(node Node) bool {
 // consumed.
 func validateResolved(scan *nodeScanState) (map[string]any, error) {
 	resumed := map[string]any{}
-	for id, resp := range scan.resolved {
+	for id, data := range scan.resolved {
 		if _, done := scan.consumed[id]; done {
 			continue
 		}
-		if sc := scan.schemas[id]; sc != nil {
-			validated, err := validateResumeResponse(resp, sc)
-			if err != nil {
-				return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
-			}
-			resp = validated
+		resp, err := validateStoredResponse(data, scan.schemas[id])
+		if err != nil {
+			return nil, fmt.Errorf("%w: interrupt %q: %w", ErrInvalidResumeResponse, id, err)
 		}
 		resumed[id] = resp
 	}
@@ -637,6 +646,11 @@ func (w *Workflow) inferNodeState(node Node, scan *nodeScanState, nodeOutputs ma
 		// Still waiting for the remaining interrupts.
 		ns.Status = NodeWaiting
 		ns.Interrupts = unresolved
+		// A direct caller can pass the reply to Resume without ever
+		// reconstructing the state again with the reply in history.
+		if reenter {
+			ns.Input, ns.TriggeredBy = w.predecessorInput(node, scan.trigger, nodeOutputs, workflowInput)
+		}
 		if len(resumed) > 0 {
 			ns.ResumedInputs = resumed
 		}
@@ -869,6 +883,56 @@ func schemaFromEvent(ev *session.Event, id string) *jsonschema.Schema {
 		}
 	}
 	return nil
+}
+
+// validateStoredResponse distinguishes a result field from a FunctionResponse wrapper.
+func validateStoredResponse(data map[string]any, schema *jsonschema.Schema) (any, error) {
+	unwrapped := unwrapResponse(data)
+	result, ok := data["result"]
+	if schema == nil || len(data) != 1 || !ok || !declaresResponseField(schema, "result") {
+		return validateResumeResponse(unwrapped, schema)
+	}
+
+	// Validating the unwrapped object first can silently drop an optional result.
+	// Prefer a complete answer entered as JSON text as in adk-python, but
+	// keep the literal string if the decoded object fails validation.
+	first, fallback := any(data), unwrapped
+	if _, text := result.(string); text && isObjectAnswer(unwrapped, schema) {
+		first, fallback = unwrapped, data
+	}
+	if valid, err := validateResumeResponse(first, schema); err == nil {
+		return valid, nil
+	}
+	// Go clients can also wrap an entire object with its own result field.
+	return validateResumeResponse(fallback, schema)
+}
+
+func isObjectAnswer(value any, schema *jsonschema.Schema) bool {
+	object, _ := value.(map[string]any)
+	if len(object) == 0 {
+		return false
+	}
+	for key := range object {
+		if !declaresResponseField(schema, key) {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolved.Schema keeps the original root, so check direct references to
+// local definitions when looking up the fields of an answer.
+func declaresResponseField(schema *jsonschema.Schema, key string) bool {
+	if schema.Properties[key] != nil {
+		return true
+	}
+	var def *jsonschema.Schema
+	if name, ok := strings.CutPrefix(schema.Ref, "#/$defs/"); ok {
+		def = schema.Defs[name]
+	} else if name, ok := strings.CutPrefix(schema.Ref, "#/definitions/"); ok {
+		def = schema.Definitions[name]
+	}
+	return def != nil && def.Properties[key] != nil
 }
 
 // unwrapResponse extracts the original value from a FunctionResponse

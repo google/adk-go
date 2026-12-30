@@ -186,6 +186,11 @@
 // [ErrUnsupportedContent] that identifies the dropped part kind, MIME type, or
 // URI scheme.
 //
+// Claude rejects a message that holds nothing but whitespace text. A user turn
+// like that is sent as the placeholder ".", as one with only empty text is, and
+// an assistant turn is left out. A system instruction that is only whitespace
+// is left out too.
+//
 // A [genai.FunctionResponse] is sent as a `tool_result` block. `is_error` is
 // set when the response is the agent flow's report of a failed tool call,
 // `{"error": "<message>"}` and nothing else, or when its `isError` or `is_error`
@@ -314,15 +319,18 @@
 //   - Structured output via `output_config.format`: `ResponseSchema` and
 //     `ResponseJsonSchema` are sent through Claude's native
 //     `output_config.format` JSON schema parameter rather than converted into a
-//     synthetic tool declaration. Non-object root schemas are wrapped in a
-//     single-property object for `output_config.format` and unwrapped on the
-//     final response text (holding back wrapped partial text deltas during
-//     streaming). Keywords `output_config.format` does not accept, such as
-//     `minimum`, `maxLength`, `nullable` or `propertyOrdering`, are removed
-//     and appended to the schema's `description` as `{keyword: value}`, as
-//     Anthropic's SDK helpers do. Claude sees them as guidance but does not
-//     enforce them, so a `nullable` field never comes back as `null`. `oneOf`
-//     is sent as `anyOf` unless the schema already has `anyOf`.
+//     synthetic tool declaration. Non-object root schemas, and object roots
+//     that are `nullable`, are wrapped in a single-property object for
+//     `output_config.format` and unwrapped on the final response text (holding
+//     back wrapped partial text deltas during streaming). Keywords `output_config.format` does not accept, such as
+//     `minimum`, `maxLength` or `propertyOrdering`, are removed and appended
+//     to the schema's `description` as `{keyword: value}`, as Anthropic's SDK
+//     helpers do. Claude sees them as guidance but does not enforce them.
+//     `oneOf` is sent as `anyOf` unless the schema already has `anyOf`, and
+//     `nullable` as a schema that also accepts `null`, except beside both
+//     `allOf` and `properties` or `items`, where it moves to the `description`.
+//     Claude 5.5 and earlier accept at most 16 properties that allow `null` or
+//     use `anyOf` in one request, and nullable properties count toward that.
 //   - Strict `ThinkingLevel` rejection: Setting
 //     `ThinkingConfig.ThinkingLevel` returns an error wrapping
 //     [ErrInvalidConfig] naming `ThinkingLevel`, whereas `adk-python` logs a

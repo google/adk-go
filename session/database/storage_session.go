@@ -124,6 +124,11 @@ type storageEvent struct {
 	ErrorMessage *string
 	Interrupted  *bool
 
+	// LiveSessionID is the identifier of the live connection that produced
+	// the event. Rows written before the column existed hold NULL and read
+	// back with the field empty.
+	LiveSessionID *string
+
 	// Belongs-To relationship: An event belongs to a session.
 	Session storageSession `gorm:"foreignKey:AppName,UserID,SessionID;references:AppName,UserID,ID"`
 }
@@ -209,6 +214,9 @@ func createStorageEvent(session session.Session, event *session.Event) (*storage
 	}
 	if event.ErrorMessage != "" {
 		storageEv.ErrorMessage = &event.ErrorMessage
+	}
+	if event.LiveSessionID != "" {
+		storageEv.LiveSessionID = &event.LiveSessionID
 	}
 
 	// For booleans, we can assign pointers directly.
@@ -419,6 +427,7 @@ func createEventFromStorageEvent(se *storageEvent) (*session.Event, error) {
 			Partial:             partial,
 			TurnComplete:        turnComplete,
 			Interrupted:         interrupted,
+			LiveSessionID:       derefOrZero(se.LiveSessionID),
 		},
 	}
 

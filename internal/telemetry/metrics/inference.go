@@ -27,6 +27,7 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.36.0"
 	"google.golang.org/genai"
 
+	"google.golang.org/adk/v2/internal/telemetry/errortype"
 	"google.golang.org/adk/v2/internal/telemetry/tokenusage"
 	"google.golang.org/adk/v2/model"
 )
@@ -132,9 +133,11 @@ func carriesOutput(resp *model.LLMResponse) bool {
 }
 
 // Record records the duration and token usage of the whole call, given how
-// long it took. Every call records the duration and token histograms once,
-// failed calls included, with usage the call did not report as zero tokens.
-// The usage counters get only the tokens the call reported.
+// long it took, and accumulates reported tokens into any active agent or
+// workflow scopes on ctx when their experimental features are enabled. Every
+// call records the duration and token histograms once, failed calls included,
+// with usage the call did not report as zero tokens. The usage counters get
+// only the tokens the call reported.
 func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	var responseModel string
 	if len(c.responses) > 0 {
@@ -143,7 +146,7 @@ func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	attrs := c.attributes(responseModel)
 	histogramAttrs := attrs
 	if c.err != nil {
-		histogramAttrs = append(slices.Clip(attrs), ErrorType(c.err))
+		histogramAttrs = append(slices.Clip(attrs), errortype.Attribute(c.err))
 	}
 	histogram := metric.WithAttributes(histogramAttrs...)
 	inst := inst()
@@ -159,6 +162,7 @@ func (c *Inference) Record(ctx context.Context, elapsed time.Duration) {
 	// breakdown.
 	addByModality(ctx, inst.usageCacheWriteInputTokens, usage.CacheWrite, nil, attrs)
 	addByModality(ctx, inst.usageReasoningOutputTokens, usage.Reasoning, nil, attrs)
+	accumulateTokens(ctx, usage)
 }
 
 // attributes are the attributes every client inference metric shares. An

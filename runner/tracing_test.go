@@ -591,22 +591,26 @@ func TestRunLiveInvocationTrace(t *testing.T) {
 	})
 }
 
+// RunLive recovers nothing of its own: an unrecovered setup panic reaches the
+// caller, and the deferred span close at runner.go:1086 sees a nil error and
+// records ErrWorkflowPanicked. #2884 reached that branch with a panicking
+// BeforeRunCallback, which the plugin manager now turns into an error, so the
+// panic has to come from somewhere it does not recover — here the live agent
+// itself, called before ownedByIterator is set.
 func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 	forEachTraceSchema(t, func(t *testing.T) {
 		_, exp := newInvocationTraceExporter(t)
-		p := mustTraceValue(plugin.New(plugin.Config{
-			Name: "panicking",
-			BeforeRunCallback: func(agent.InvocationContext) (*genai.Content, error) {
+		root := &mockLiveAgent{
+			Agent: mustTraceValue(agent.New(agent.Config{Name: "live"})),
+			runLiveFn: func(agent.InvocationContext) (agent.LiveSession, iter.Seq2[*session.Event, error], error) {
 				panic("SECRET_SETUP_PANIC")
 			},
-		}))
-		root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"}))}
+		}
 		r := mustTraceValue(New(Config{
 			AppName:           "app",
 			Agent:             root,
 			SessionService:    session.InMemoryService(),
 			AutoCreateSession: true,
-			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
 		}))
 
 		var recovered any
@@ -634,6 +638,74 @@ func TestRunLiveInvocationTrace_SetupPanic(t *testing.T) {
 		wantType := ""
 		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
 			wantType = "*errors.errorString"
+		}
+		if errorType != wantType {
+			t.Errorf("span error.type = %q, want %q", errorType, wantType)
+		}
+	})
+}
+
+// A panicking BeforeRunCallback takes the other branch of that defer: the
+// plugin manager turns it into an error naming the plugin and the callback,
+// RunLive returns it at runner.go:1167, and the span records that error
+// instead. RunLive stays consistent with Run, which the Plugin doc promises.
+func TestRunLiveInvocationTrace_BeforeRunPluginPanic(t *testing.T) {
+	forEachTraceSchema(t, func(t *testing.T) {
+		_, exp := newInvocationTraceExporter(t)
+		p := mustTraceValue(plugin.New(plugin.Config{
+			Name: "panicking",
+			BeforeRunCallback: func(agent.InvocationContext) (*genai.Content, error) {
+				panic("SECRET_SETUP_PANIC")
+			},
+		}))
+		root := &mockLiveAgent{Agent: mustTraceValue(agent.New(agent.Config{Name: "live"}))}
+		r := mustTraceValue(New(Config{
+			AppName:           "app",
+			Agent:             root,
+			SessionService:    session.InMemoryService(),
+			AutoCreateSession: true,
+			PluginConfig:      PluginConfig{Plugins: []*plugin.Plugin{p}},
+		}))
+
+		var runErr error
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					t.Fatalf("a panicking BeforeRunCallback unwound the caller of RunLive: %v", rec)
+				}
+			}()
+			_, _, runErr = r.RunLive(t.Context(), "u", "s", agent.LiveRunConfig{})
+		}()
+		if runErr == nil {
+			t.Fatal("RunLive returned no error for a panicking BeforeRunCallback")
+		}
+		for _, want := range []string{`plugin "panicking"`, "BeforeRunCallback"} {
+			if !strings.Contains(runErr.Error(), want) {
+				t.Errorf("the error does not mention %q:\n%v", want, runErr)
+			}
+		}
+		// The panic value belongs on the span, not in an error that REST
+		// /run_sse clients and the model read back as text.
+		if strings.Contains(runErr.Error(), "SECRET_SETUP_PANIC") {
+			t.Errorf("the error carries the panic value, want it redacted:\n%v", runErr)
+		}
+
+		sp := invocationSpan(t, exp)
+		if sp.Status.Code != codes.Error {
+			t.Errorf("span status = %v, want %v", sp.Status.Code, codes.Error)
+		}
+		if sp.Status.Description != runErr.Error() {
+			t.Errorf("span description = %q, want %q", sp.Status.Description, runErr.Error())
+		}
+		var errorType string
+		for _, attr := range sp.Attributes {
+			if attr.Key == "error.type" {
+				errorType = attr.Value.AsString()
+			}
+		}
+		wantType := ""
+		if os.Getenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN") == "otel_semconv_1_44" {
+			wantType = "*toolinternal.PanicError"
 		}
 		if errorType != wantType {
 			t.Errorf("span error.type = %q, want %q", errorType, wantType)

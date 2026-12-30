@@ -397,6 +397,7 @@ func trimToOneScope(window []*session.Event) []*session.Event {
 // nil still comes back when nothing after the blockage is self-contained
 // either.
 func skipBlockedHead(window []*session.Event) []*session.Event {
+	var longest []*session.Event
 	for start := 1; start < len(window); start++ {
 		// Resume just after an event that changed the set of open obligations,
 		// so the scan is over boundaries that matter rather than every offset.
@@ -424,9 +425,16 @@ func skipBlockedHead(window []*session.Event) []*session.Event {
 		if answersAnyOf(tail, openCallIDs(window[:start])) {
 			continue
 		}
-		return tail
+		// Keep the longest run, not the first. A short balanced exchange
+		// between two blockages is a valid resume point, but choosing it
+		// summarizes a handful of events while the long balanced run after the
+		// second blockage stays raw, costing a summarizer call that barely
+		// shrinks the prompt.
+		if len(tail) > len(longest) {
+			longest = tail
+		}
 	}
-	return nil
+	return longest
 }
 
 // openCallIDs returns the call IDs opened by events and not answered by them.

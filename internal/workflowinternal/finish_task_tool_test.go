@@ -192,6 +192,12 @@ func TestFinishTaskTool_DeclarationResultMatchesValidation(t *testing.T) {
 	tests := []struct {
 		name         string
 		outputSchema *genai.Schema
+		// wantDeclared, when set, is the declared result schema. Otherwise it is
+		// outputSchema without Nullable.
+		wantDeclared *genai.Schema
+		// declaredAcceptsNull is set for a NULL-only result, which no value
+		// can satisfy at run time.
+		declaredAcceptsNull bool
 	}{
 		{
 			name:         "nullable string",
@@ -222,6 +228,49 @@ func TestFinishTaskTool_DeclarationResultMatchesValidation(t *testing.T) {
 				Nullable:    new(true),
 			},
 		},
+		{
+			name: "anyOf with null branch",
+			outputSchema: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString},
+				{Type: genai.TypeNULL},
+			}},
+			wantDeclared: &genai.Schema{AnyOf: []*genai.Schema{{Type: genai.TypeString}}},
+		},
+		{
+			name: "anyOf with nullable branch",
+			outputSchema: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString, Nullable: new(true)},
+				{Type: genai.TypeInteger},
+			}},
+			wantDeclared: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString},
+				{Type: genai.TypeInteger},
+			}},
+		},
+		{
+			name: "nested anyOf with null branch",
+			outputSchema: &genai.Schema{AnyOf: []*genai.Schema{
+				{AnyOf: []*genai.Schema{{Type: genai.TypeString}, {Type: genai.TypeNULL}}},
+				{Type: genai.TypeInteger},
+			}},
+			wantDeclared: &genai.Schema{AnyOf: []*genai.Schema{
+				{AnyOf: []*genai.Schema{{Type: genai.TypeString}}},
+				{Type: genai.TypeInteger},
+			}},
+		},
+		{
+			name: "nullable fields inside an array result are kept",
+			outputSchema: &genai.Schema{
+				Type:     genai.TypeArray,
+				Items:    &genai.Schema{Type: genai.TypeString, Nullable: new(true)},
+				Nullable: new(true),
+			},
+		},
+		{
+			name:                "null",
+			outputSchema:        &genai.Schema{Type: genai.TypeNULL},
+			declaredAcceptsNull: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -230,6 +279,9 @@ func TestFinishTaskTool_DeclarationResultMatchesValidation(t *testing.T) {
 			wantUserSchema := schemaJSON(t, tc.outputSchema)
 			wantDeclared := *tc.outputSchema
 			wantDeclared.Nullable = nil
+			if tc.wantDeclared != nil {
+				wantDeclared = *tc.wantDeclared
+			}
 			ft := newFinishTaskTool(t, tc.outputSchema)
 
 			declared := ft.Declaration().Parameters.Properties[ft.WrapperKey()]
@@ -240,7 +292,13 @@ func TestFinishTaskTool_DeclarationResultMatchesValidation(t *testing.T) {
 				t.Errorf("declared %q schema mismatch (-want +got):\n%s", ft.WrapperKey(), diff)
 			}
 
-			got, err := ft.Run(nil, map[string]any{ft.WrapperKey(): nil})
+			nullArgs := map[string]any{ft.WrapperKey(): nil}
+			declErr := utils.ValidateMapOnSchema(nullArgs, ft.Declaration().Parameters, false)
+			if (declErr == nil) != tc.declaredAcceptsNull {
+				t.Errorf("declaration accepts null %q = %v, want %v", ft.WrapperKey(), declErr == nil, tc.declaredAcceptsNull)
+			}
+
+			got, err := ft.Run(nil, nullArgs)
 			if err != nil {
 				t.Fatalf("Run() unexpected error: %v", err)
 			}
@@ -409,6 +467,15 @@ func TestFinishTaskTool_Run(t *testing.T) {
 				Items: &genai.Schema{Type: genai.TypeString},
 			},
 			args: map[string]any{"result": []any{}},
+			want: wantSuccess,
+		},
+		{
+			name: "anyOf with null branch wrapper, non-null args",
+			outputSchema: &genai.Schema{AnyOf: []*genai.Schema{
+				{Type: genai.TypeString},
+				{Type: genai.TypeNULL},
+			}},
+			args: map[string]any{"result": "hello"},
 			want: wantSuccess,
 		},
 		{

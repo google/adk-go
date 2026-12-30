@@ -575,9 +575,9 @@ func (r MultiRoute[T]) summarizeMultiRoute() []workflowroute.Value {
 		case BoolRoute:
 			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindBool, Label: strconv.FormatBool(bool(v))})
 		case int:
-			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(v)})
+			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(v)})
 		case IntRoute:
-			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(int(v))})
+			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(int(v))})
 		default:
 			vals = append(vals, workflowroute.Value{Kind: workflowroute.KindOther, Label: fmt.Sprintf("%T", a)})
 		}
@@ -596,7 +596,7 @@ func summarizeOutgoingEdges(edges []Edge) workflowroute.OutgoingSummary {
 		case BoolRoute:
 			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindBool, Label: strconv.FormatBool(bool(r))})
 		case IntRoute:
-			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindOther, Label: strconv.Itoa(int(r))})
+			out.Routes = append(out.Routes, workflowroute.Value{Kind: workflowroute.KindInt, Label: strconv.Itoa(int(r))})
 		case multiRouteSummarizer:
 			out.Routes = append(out.Routes, r.summarizeMultiRoute()...)
 		default:

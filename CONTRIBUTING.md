@@ -95,12 +95,21 @@ file's import block out of sync between the two branches.
 
 A PR leaves the queue when its change reaches `v1` — matched on the
 `(cherry picked from commit <sha>)` trailer the script writes, not on anything
-parsed out of a title — or while a backport pull request for it is open. Close
-that pull request and delete its `backport/v1/pr-<n>` branch and the PR is
-queued again, which is how you regenerate a backport that went stale. A
-`backport/v1/pr-<n>` branch with no open pull request — its pull request was
-closed, a run died before opening one, or someone finishing a conflict by hand
-has not opened it yet — is skipped with a warning rather than failing the run.
+parsed out of a title — or while a backport pull request for it is open.
+
+-   **Decline a backport:** Close the backport PR without merging and leave its
+    branch in place. The next `--pr` run removes `v1-needed` from the original
+    PR, deletes the branch if its tip still matches the closed PR, and comments
+    on the original. If branch deletion fails, check the remaining branch
+    before deleting it. Re-add `v1-needed` once the branch is gone if the
+    backport is needed again.
+-   **Regenerate a backport:** Delete its `backport/v1/pr-<n>` branch without
+    removing `v1-needed`. GitHub closes the backport PR when its branch is
+    deleted, and the next `--pr` run replays the original PR.
+
+A leftover branch whose tip does not match a closed, unmerged backport PR is
+still skipped with a warning rather than failing the run. This can happen when
+a run died before opening a PR or someone is finishing a conflict by hand.
 Open its pull request if the branch holds a finished backport, delete the
 branch to have the PR replayed, or drop `v1-needed` from the original if it
 does not need a backport after all.

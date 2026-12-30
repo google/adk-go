@@ -235,6 +235,21 @@ func marshalTranscriptEvent(ev transcriptEvent) (string, error) {
 	return strings.TrimSuffix(buf.String(), "\n"), nil
 }
 
+// AddEventsToMemory implements [memory.Service]. It is not supported.
+func (s *service) AddEventsToMemory(context.Context, *memory.AddEventsRequest) error {
+	return memory.ErrAddEventsUnsupported
+}
+
+// AddMemory implements [memory.Service]. It is not supported.
+func (s *service) AddMemory(context.Context, *memory.AddMemoryRequest) error {
+	return memory.ErrAddMemoryUnsupported
+}
+
+// DeleteMemory implements [memory.Service]. It is not supported.
+func (s *service) DeleteMemory(context.Context, *memory.DeleteRequest) error {
+	return memory.ErrDeleteUnsupported
+}
+
 // SearchMemory implements [memory.Service].
 func (s *service) SearchMemory(ctx context.Context, req *memory.SearchRequest) (*memory.SearchResponse, error) {
 	if req == nil {
@@ -289,7 +304,7 @@ func (s *service) SearchMemory(ctx context.Context, req *memory.SearchRequest) (
 	}
 
 	var sessionOrder []string
-	sessionEvents := make(map[string][][]parsedEvent)
+	sessionEvents := make(map[string][][]transcriptEvent)
 	for _, ragCtx := range resp.GetContexts().GetContexts() {
 		if ragCtx == nil {
 			continue
@@ -298,7 +313,7 @@ func (s *service) SearchMemory(ctx context.Context, req *memory.SearchRequest) (
 		if !ok || sourceApp != req.AppName || sourceUser != req.UserID {
 			continue
 		}
-		var events []parsedEvent
+		var events []transcriptEvent
 		if text := ragCtx.GetText(); text != "" {
 			for line := range strings.SplitSeq(text, "\n") {
 				line = strings.TrimSpace(line)
@@ -321,14 +336,16 @@ func (s *service) SearchMemory(ctx context.Context, req *memory.SearchRequest) (
 	var memories []memory.Entry
 	for _, sessionID := range sessionOrder {
 		for _, events := range mergeEventLists(sessionEvents[sessionID]) {
-			slices.SortStableFunc(events, func(a, b parsedEvent) int {
-				return cmp.Compare(a.timestampSeconds, b.timestampSeconds)
+			slices.SortStableFunc(events, func(a, b transcriptEvent) int {
+				return cmp.Compare(a.Timestamp, b.Timestamp)
 			})
 			for _, ev := range events {
 				memories = append(memories, memory.Entry{
-					Author:    ev.author,
-					Content:   ev.content,
-					Timestamp: floatSecondsToTime(ev.timestampSeconds),
+					Author: ev.Author,
+					Content: &genai.Content{
+						Parts: []*genai.Part{{Text: ev.Text}},
+					},
+					Timestamp: floatSecondsToTime(ev.Timestamp),
 				})
 			}
 		}
@@ -438,22 +455,16 @@ func parseSourceDisplayName(displayName string) (appName, userID, sessionID stri
 	return parts[0], parts[1], parts[2], true
 }
 
-type parsedEvent struct {
-	author           string
-	timestampSeconds float64
-	content          *genai.Content
-}
-
-func parseTranscriptLine(line string) (parsedEvent, bool) {
+func parseTranscriptLine(line string) (transcriptEvent, bool) {
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(line), &raw); err != nil || raw == nil {
-		return parsedEvent{}, false
+		return transcriptEvent{}, false
 	}
 	var author string
 	if a, ok := raw["author"]; ok && a != nil {
 		s, ok := a.(string)
 		if !ok {
-			return parsedEvent{}, false
+			return transcriptEvent{}, false
 		}
 		author = s
 	}
@@ -465,28 +476,22 @@ func parseTranscriptLine(line string) (parsedEvent, bool) {
 		case string:
 			parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
 			if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-				return parsedEvent{}, false
+				return transcriptEvent{}, false
 			}
 			ts = parsed
 		default:
-			return parsedEvent{}, false
+			return transcriptEvent{}, false
 		}
 	}
 	var text string
 	if tx, ok := raw["text"]; ok && tx != nil {
 		s, ok := tx.(string)
 		if !ok {
-			return parsedEvent{}, false
+			return transcriptEvent{}, false
 		}
 		text = s
 	}
-	return parsedEvent{
-		author:           author,
-		timestampSeconds: ts,
-		content: &genai.Content{
-			Parts: []*genai.Part{{Text: text}},
-		},
-	}, true
+	return transcriptEvent{Author: author, Timestamp: ts, Text: text}, true
 }
 
 func floatSecondsToTime(ts float64) time.Time {
@@ -494,43 +499,45 @@ func floatSecondsToTime(ts float64) time.Time {
 	return time.Unix(int64(sec), int64(math.Round(frac*1e9)))
 }
 
-func mergeEventLists(eventLists [][]parsedEvent) [][]parsedEvent {
-	var merged [][]parsedEvent
+func mergeEventLists(eventLists [][]transcriptEvent) [][]transcriptEvent {
+	var merged [][]transcriptEvent
 	queue := slices.Clone(eventLists)
 	for len(queue) > 0 {
 		current := slices.Clone(queue[0])
 		queue = queue[1:]
 
 		currentTS := make(map[float64]struct{}, len(current))
+		seenEvents := make(map[transcriptEvent]struct{}, len(current))
 		for _, ev := range current {
-			currentTS[ev.timestampSeconds] = struct{}{}
+			currentTS[ev.Timestamp] = struct{}{}
+			seenEvents[ev] = struct{}{}
 		}
 
 		mergeFound := true
 		for mergeFound {
 			mergeFound = false
-			var remaining [][]parsedEvent
+			var remaining [][]transcriptEvent
 			for _, other := range queue {
 				overlaps := false
 				for _, ev := range other {
-					if _, exists := currentTS[ev.timestampSeconds]; exists {
+					if _, exists := currentTS[ev.Timestamp]; exists {
 						overlaps = true
 						break
 					}
 				}
 				if overlaps {
-					// New events are chosen against the timestamps from before
-					// this merge, so events in other that share a new timestamp
-					// are all kept.
-					var newEvents []parsedEvent
+					// Compare against earlier chunks so repeats first introduced
+					// together in this chunk are kept.
+					var newEvents []transcriptEvent
 					for _, ev := range other {
-						if _, exists := currentTS[ev.timestampSeconds]; !exists {
+						if _, exists := seenEvents[ev]; !exists {
 							newEvents = append(newEvents, ev)
 						}
 					}
 					current = append(current, newEvents...)
 					for _, ev := range newEvents {
-						currentTS[ev.timestampSeconds] = struct{}{}
+						currentTS[ev.Timestamp] = struct{}{}
+						seenEvents[ev] = struct{}{}
 					}
 					mergeFound = true
 				} else {

@@ -25,6 +25,8 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"google.golang.org/adk/v2/internal/telemetry/metrics"
+	"google.golang.org/adk/v2/internal/telemetry/toolscope"
+	"google.golang.org/adk/v2/internal/telemetry/workflowscope"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/platform"
 	"google.golang.org/adk/v2/session"
@@ -37,16 +39,19 @@ import (
 // context and return a no-op span, so ending it cannot end the enclosing span.
 func StartInvocationSpan(ctx context.Context, root AgentLike, sessionID string) (context.Context, *InvocationSpan) {
 	// A nested runner must not update or claim its caller's invocation span,
-	// nor attribute its calls to an enclosing agent.
+	// nor attribute its calls or skill telemetry to an enclosing scope.
 	ctx = context.WithValue(ctx, invocationScopeKey{}, nil)
 	ctx = metrics.ClearAgentScope(ctx)
+	ctx = toolscope.NewContext(ctx, nil)
 	if useLegacySchema() {
 		ctx, span := StartTrace(ctx, "invocation")
 		return ctx, &InvocationSpan{timed: timedSpan{span: span}}
 	}
-	// Unlike ADK Python, nested invocations add no span, preserving the
-	// existing Go convention of omitting implementation details.
-	if ctx.Value(workflowScopeKey{}) != nil {
+	// Unlike ADK Python, a nested runner adds no wrapper invoke_workflow span
+	// or scope, preserving Go's convention of omitting nested-runner wrapper
+	// spans (a WorkflowAgent inside it still opens its own nested scope;
+	// otherwise activity rolls straight into the enclosing workflow).
+	if workflowscope.FromContext(ctx) != nil {
 		return ctx, &InvocationSpan{timed: timedSpan{span: noop.Span{}}}
 	}
 	ctx, span := startInvokeWorkflowSpan(ctx, root.Name(), sessionID)
@@ -256,6 +261,9 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 			c.reportError(err)
 		}
 		switch {
+		case c.ended || (resp == nil && err == nil):
+			// After the end, what an aggregator assembles from the chunks
+			// already recorded.
 		case legacy:
 			c.result.Response, c.result.EventID = resp, eventID
 			if err != nil {
@@ -264,9 +272,6 @@ func (c *generateContentCall[T]) relay(ctx context.Context, call func(context.Co
 				logResponse(ctx, resp, c.params.Backend)
 				c.end(ctx)
 			}
-		case c.ended || (resp == nil && err == nil):
-			// After the end, what an aggregator assembles from the chunks
-			// already recorded.
 		default:
 			if resp != nil {
 				c.result.Response, c.result.EventID = resp, eventID

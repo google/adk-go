@@ -174,6 +174,32 @@ func TestAgentTool_Run_OutputValidation(t *testing.T) {
 	}
 }
 
+func TestAgentTool_Run_IntegerArgument(t *testing.T) {
+	inputSchema := &genai.Schema{
+		Type: "OBJECT",
+		Properties: map[string]*genai.Schema{
+			"count": {Type: "INTEGER"},
+		},
+		Required: []string{"count"},
+	}
+	testLLM := &testutil.MockModel{
+		Responses: []*genai.Content{
+			genai.NewContentFromText("ok", genai.RoleModel),
+		},
+	}
+	agent := createAgentWithModel(t, inputSchema, nil, testLLM)
+	agentTool := agenttool.New(agent, nil)
+	toolCtx := createToolContext(t, agent)
+	toolImpl, ok := agentTool.(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+
+	if _, err := toolImpl.Run(toolCtx, map[string]any{"count": 5}); err != nil {
+		t.Fatalf("Run() with int argument failed unexpectedly: %v", err)
+	}
+}
+
 func TestAgentTool_Run_Successful(t *testing.T) {
 	inputSchema := &genai.Schema{
 		Type: "OBJECT",
@@ -208,6 +234,38 @@ func TestAgentTool_Run_Successful(t *testing.T) {
 		t.Fatalf("Run() failed unexpectedly: %v", err)
 	}
 	want := map[string]any{"is_valid": true, "message": "success"}
+	if diff := cmp.Diff(want, result); diff != "" {
+		t.Errorf("Run() result diff (-want +got):\n%s", diff)
+	}
+}
+
+func TestAgentTool_Run_OutputSchemaAnyOf(t *testing.T) {
+	outputSchema := &genai.Schema{
+		Type: "OBJECT",
+		Properties: map[string]*genai.Schema{
+			"id":   {AnyOf: []*genai.Schema{{Type: "STRING"}, {Type: "INTEGER"}}},
+			"note": {AnyOf: []*genai.Schema{{Type: "STRING"}, {Type: "NULL"}}},
+		},
+		Required: []string{"id", "note"},
+	}
+	testLLM := &testutil.MockModel{
+		Responses: []*genai.Content{
+			genai.NewContentFromText("{\"id\": 7, \"note\": null}", genai.RoleModel),
+		},
+	}
+	agent := createAgentWithModel(t, nil, outputSchema, testLLM)
+	agentTool := agenttool.New(agent, nil)
+	toolCtx := createToolContext(t, agent)
+	toolImpl, ok := agentTool.(toolinternal.FunctionTool)
+	if !ok {
+		t.Fatal("agentTool does not implement FunctionTool")
+	}
+
+	result, err := toolImpl.Run(toolCtx, map[string]any{"request": "test"})
+	if err != nil {
+		t.Fatalf("Run() failed unexpectedly: %v", err)
+	}
+	want := map[string]any{"id": 7.0, "note": nil}
 	if diff := cmp.Diff(want, result); diff != "" {
 		t.Errorf("Run() result diff (-want +got):\n%s", diff)
 	}
