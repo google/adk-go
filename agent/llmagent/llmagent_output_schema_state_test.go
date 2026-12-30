@@ -396,6 +396,35 @@ func TestNonObjectOutputSchema(t *testing.T) {
 	}
 }
 
+// ProcessLLMAgentOutput keeps the reply text for a literal null reply even
+// under a non-nullable object schema with no required keys: validation
+// would reject the null (#3101), but the agent's historical behavior is to
+// treat the reply as plain text output.
+func TestProcessLLMAgentOutputNullNonNullableObject(t *testing.T) {
+	t.Parallel()
+	a, err := llmagent.New(llmagent.Config{
+		Name:  "extract",
+		Model: outputSchemaReply("null"),
+		OutputSchema: &genai.Schema{
+			Type:       genai.TypeObject,
+			Properties: map[string]*genai.Schema{"name": {Type: genai.TypeString}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("llmagent.New: %v", err)
+	}
+	ev := &session.Event{LLMResponse: model.LLMResponse{Content: genai.NewContentFromText("null", genai.RoleModel)}}
+	if err := llmagent.ProcessLLMAgentOutput(a, ev); err != nil {
+		t.Fatalf("ProcessLLMAgentOutput(null) under non-nullable object schema: %v", err)
+	}
+	if ev.Output != nil {
+		t.Errorf("Output = %#v, want nil", ev.Output)
+	}
+	if ev.NodeInfo == nil || !ev.NodeInfo.MessageAsOutput {
+		t.Errorf("MessageAsOutput is not set")
+	}
+}
+
 // ProcessLLMAgentOutput flags a null reply so that the event keeps the reply
 // text as the node output.
 func TestProcessLLMAgentOutputNullForNullableArray(t *testing.T) {
