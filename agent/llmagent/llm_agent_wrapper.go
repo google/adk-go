@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -581,13 +582,16 @@ func runSingleTurn(a agent.Agent, ic agent.InvocationContext, yield func(*sessio
 //     Their dispatched sub-agents may complete or pause (HITL).
 //  2. Run Agent.Run; on every fresh task FC, dispatch via RunNode and
 //     synthesize an FR event so the LLM sees the result on the next
-//     round.
+//     round. When the same turn calls other tools too, Agent.Run answers
+//     those first.
 //  3. Re-enter Agent.Run after each dispatch round; the loop ends when
 //     the LLM finishes without delegating.
 func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error) bool) {
 	toolsDict := safeCanonicalToolsDict(a)
 
-	dispatchAndYield := func(fc *genai.FunctionCall) (ok bool) {
+	// endsTurn marks the response as final, so that an agent that transferred
+	// to this one does not go on either.
+	dispatchAndYield := func(fc *genai.FunctionCall, endsTurn bool) (ok bool) {
 		out, err := dispatchTaskFC(a, fc, ctx)
 		if err != nil {
 			if errors.Is(err, workflow.ErrNodeInterrupted) {
@@ -639,13 +643,15 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 			// reply in its conversation history.
 			return false
 		}
-		return yield(synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out), nil)
+		ev := synthesizeTaskFREvent(ctx, ctx.InvocationID(), fc, out)
+		ev.Actions.SkipSummarization = endsTurn
+		return yield(ev, nil)
 	}
 
 	// Step 1: pre-LLM scan for unresolved task FCs from prior turns.
 	unresolved := findUnresolvedTaskDelegations(ctx.Session(), a.Name(), toolsDict)
 	for _, fc := range unresolved {
-		if !dispatchAndYield(fc) {
+		if !dispatchAndYield(fc, false) {
 			return
 		}
 	}
@@ -654,6 +660,9 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 	// re-enter Agent.Run with the FR now in session.
 	for {
 		hadTaskFC := false
+		// pending holds the task FCs of a turn that also calls other tools,
+		// until Agent.Run has answered those.
+		var pending []*genai.FunctionCall
 		for ev, err := range a.Run(ctx) {
 			if err != nil {
 				yield(nil, err)
@@ -672,16 +681,45 @@ func runChat(a agent.Agent, ctx agent.Context, yield func(*session.Event, error)
 				continue
 			}
 			taskFCs := extractTaskDelegationFCs(ev, toolsDict)
+			// Every other call counts, not only those in toolsDict: it lacks
+			// the tools of toolsets, and the flow answers an unknown name too.
+			if len(taskFCs) > 0 && len(utils.FunctionCalls(ev.Content)) > len(taskFCs) {
+				pending = append(pending, taskFCs...)
+				continue
+			}
+			if responses := utils.FunctionResponses(ev.Content); len(pending) > 0 && len(responses) > 0 {
+				// A task FC may have its answer already: from a tool callback,
+				// or from this agent after a transfer there and back.
+				pending = slices.DeleteFunc(pending, func(fc *genai.FunctionCall) bool {
+					return slices.ContainsFunc(responses, func(fr *genai.FunctionResponse) bool { return fr.ID == fc.ID })
+				})
+				if len(ev.Actions.RequestedToolConfirmations) > 0 || len(ev.Actions.RequestedAuthConfigs) > 0 || ev.Author != a.Name() {
+					// Agent.Run asks the user next, or runs the agent it
+					// transferred to. It does not call this agent's LLM again,
+					// so the tasks can wait until it is done.
+					continue
+				}
+				taskFCs, pending = pending, nil
+			}
 			for _, fc := range taskFCs {
-				if !dispatchAndYield(fc) {
+				if !dispatchAndYield(fc, false) {
 					return
 				}
 			}
-			if len(taskFCs) > 0 {
+			// After a transfer, Agent.Run goes on with the other agent.
+			if len(taskFCs) > 0 && ev.Actions.TransferToAgent == "" {
 				// Close this inner iteration; outer loop re-enters
 				// Agent.Run so the LLM sees the synthesized FR(s).
 				hadTaskFC = true
 				break
+			}
+		}
+		// A tool of this turn waits for the user or for a long-running result,
+		// so the turn ends after the tasks, as it does without them. adk-python
+		// calls the LLM again.
+		for _, fc := range pending {
+			if !dispatchAndYield(fc, !hadTaskFC) {
+				return
 			}
 		}
 		if !hadTaskFC {
