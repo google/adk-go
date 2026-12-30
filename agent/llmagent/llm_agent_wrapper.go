@@ -295,7 +295,17 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 	// as the node output in both cases.
 	var parsed bool
 	if state.OutputSchema != nil && !artifactSaved {
-		if strings.TrimSpace(text) == "" {
+		trimmed := strings.TrimSpace(text)
+		// A literal null reply has no parsed value to hand on when the
+		// schema historically accepted null (nullable, or an object schema
+		// with no required keys): keep the reply text as the node output
+		// instead of running schema validation, which now rejects null
+		// for non-nullable schemas (#3101/#3186). Null under any other
+		// schema still fails validation below, as it did before.
+		schema := state.OutputSchema
+		acceptsNull := (schema.Nullable != nil && *schema.Nullable) ||
+			((schema.Type == genai.TypeObject || schema.Type == "") && len(schema.Required) == 0)
+		if trimmed == "" || (trimmed == "null" && acceptsNull) {
 			output = nil
 		} else {
 			var err error
@@ -303,7 +313,7 @@ func ProcessLLMAgentOutput(a agent.Agent, ev *session.Event) error {
 			if err != nil {
 				return fmt.Errorf("LlmAgent %q output validation failed: %w", a.Name(), err)
 			}
-			parsed = strings.TrimSpace(text) != "null"
+			parsed = true
 		}
 	} else {
 		output = text
