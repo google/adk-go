@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
 
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2aclient"
@@ -35,6 +36,7 @@ import (
 
 	"google.golang.org/adk/v2/agent"
 	v2 "google.golang.org/adk/v2/agent/remoteagent/v2"
+	iremoteagent "google.golang.org/adk/v2/internal/agent/remoteagent"
 	"google.golang.org/adk/v2/server/adka2a"
 	"google.golang.org/adk/v2/server/fileuri"
 	"google.golang.org/adk/v2/session"
@@ -166,12 +168,15 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 		FileURIPolicy: cfg.FileURIPolicy,
 		ClientProvider: func(ctx context.Context, card *a2av2.AgentCard) (v2.A2AClient, error) {
 			if cfg.ClientFactory == nil {
+				httpClient := &http.Client{Transport: iremoteagent.NewIdleTimeoutTransport(http.DefaultTransport)}
 				factory := a2aclientv2.NewFactory(
+					a2aclientv2.WithJSONRPCTransport(httpClient),
+					a2aclientv2.WithRESTTransport(httpClient),
 					a2aclientv2.WithCompatTransport(
-						a2av0.Version, a2av2.TransportProtocolJSONRPC, a2av0.NewJSONRPCTransportFactory(a2av0.JSONRPCTransportConfig{}),
+						a2av0.Version, a2av2.TransportProtocolJSONRPC, a2av0.NewJSONRPCTransportFactory(a2av0.JSONRPCTransportConfig{Client: httpClient}),
 					),
 					a2aclientv2.WithCompatTransport(
-						a2av0.Version, a2av2.TransportProtocolHTTPJSON, a2av0.NewRESTTransportFactory(a2av0.RESTTransportConfig{}),
+						a2av0.Version, a2av2.TransportProtocolHTTPJSON, a2av0.NewRESTTransportFactory(a2av0.RESTTransportConfig{Client: httpClient}),
 					),
 				)
 				return factory.CreateFromCard(ctx, card)

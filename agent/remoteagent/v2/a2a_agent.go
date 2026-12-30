@@ -464,6 +464,11 @@ type A2AConfig struct {
 // NewA2A creates a remote A2A agent. A2A (Agent-To-Agent) protocol is used for communication with an
 // agent which can run in a different process or on a different host.
 //
+// Unless ClientProvider is set, a request fails when nothing arrives from the remote agent for ten
+// minutes. A streaming request may last as long as something keeps arriving, a keep-alive included.
+// With agent.StreamingModeNone, or an agent card that does not declare streaming, the first thing
+// that arrives is the result, so there the limit covers the whole task.
+//
 // Unless ClientProvider is set, an https request to a *.googleapis.com host
 // presents the client certificate the environment provides, if any, and goes
 // to the host's .mtls.googleapis.com name. Whether there is a certificate
@@ -489,7 +494,7 @@ func NewA2A(cfg A2AConfig) (agent.Agent, error) {
 	if cfg.ClientProvider == nil {
 		// Without Auth a bound token can still be sent, from a header the
 		// caller attaches, so both clients present the client certificate.
-		rpcClient := &http.Client{Timeout: a2aRequestTimeout, Transport: googlemtls.NewTransport(nil)}
+		rpcClient := &http.Client{Transport: iremoteagent.NewIdleTimeoutTransport(googlemtls.NewTransport(nil))}
 		if cfg.Auth != nil {
 			authClient = authHTTPClient(cfg.Auth)
 			cardClient = cardFetchHTTPClient(authClient)
