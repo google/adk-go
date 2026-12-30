@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -1588,4 +1589,322 @@ func checkPanicDetailOnSpans(t *testing.T, spans tracetest.SpanStubs, secret str
 	if valueOnSpan != want || stackOnSpan != want {
 		t.Errorf("panic value on an exported span = %v, stack = %v; want both %v", valueOnSpan, stackOnSpan, want)
 	}
+}
+
+// TestScheduler_RetryPreservesResumedInputs verifies that retrying a resumed
+// re-entry node keeps the user responses delivered by Workflow.Resume across
+// retry attempts, while fresh activations retrying alongside stale node-level
+// ResumedInputs do not inherit responses from an earlier activation.
+func TestScheduler_RetryPreservesResumedInputs(t *testing.T) {
+	t.Run("single interrupt retry completes without re-interrupting", func(t *testing.T) {
+		var resumeAttempts atomic.Int32
+		var downstreamInput atomic.Value
+
+		ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+			reply, err := ResumeOrRequestInput(ctx, emit, session.RequestInput{
+				InterruptID: "approval",
+				Message:     "Please approve",
+			})
+			if err != nil {
+				return nil, err
+			}
+			if resumeAttempts.Add(1) == 1 {
+				return nil, errors.New("transient failure after approval")
+			}
+			return fmt.Sprintf("done:%v", reply), nil
+		}, NodeConfig{
+			RerunOnResume: new(true),
+			RetryConfig: &RetryConfig{
+				MaxAttempts:   3,
+				InitialDelay:  1 * time.Millisecond,
+				BackoffFactor: 1.0,
+				Jitter:        0.0,
+				ShouldRetry:   func(error) bool { return true },
+			},
+		})
+		downstream := NewFunctionNode("downstream", func(_ agent.Context, input any) (any, error) {
+			if input != nil {
+				downstreamInput.Store(input)
+			}
+			return input, nil
+		}, NodeConfig{})
+
+		w := mustNew(t, []Edge{
+			{From: Start, To: ask},
+			{From: ask, To: downstream},
+		})
+
+		// First run pauses for human approval.
+		initialEvents := drain(t, w.Run(newSeededMockCtx(t)))
+		if _, reqCount := findRequestedInputEvent(initialEvents); reqCount != 1 {
+			t.Fatalf("initial run RequestedInput count = %d, want 1", reqCount)
+		}
+		if downstreamInput.Load() != nil {
+			t.Fatal("downstream ran before approval")
+		}
+
+		// Resume with the approval; attempt 1 fails transiently and attempt 2
+		// must still see the approval and complete cleanly.
+		state := NewRunState()
+		state.Nodes["ask"] = &NodeState{
+			Status:     NodeWaiting,
+			Interrupts: []string{"approval"},
+		}
+		resumedEvents := drain(t, w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+			"approval": "approved",
+		}))
+
+		if _, reqCount := findRequestedInputEvent(resumedEvents); reqCount != 0 {
+			t.Fatalf("resumed run re-emitted %d RequestedInput event(s); retry dropped resumed input", reqCount)
+		}
+		if got := resumeAttempts.Load(); got != 2 {
+			t.Errorf("resume attempts = %d, want 2", got)
+		}
+		if got := downstreamInput.Load(); got != "done:approved" {
+			t.Errorf("downstream input matched expected value = false (type %T)", got)
+		}
+		if got := state.Nodes["ask"].Status; got != NodeCompleted {
+			t.Errorf("ask status = %v, want NodeCompleted", got)
+		}
+		if got := len(state.Nodes["ask"].ResumedInputs); got != 0 {
+			t.Errorf("ask ResumedInputs len after completion = %d, want 0", got)
+		}
+	})
+
+	t.Run("accumulated resumed inputs survive multiple retries", func(t *testing.T) {
+		var attempts atomic.Int32
+
+		node := NewFunctionNode("multi", func(ctx agent.Context, _ any) (string, error) {
+			step1, ok1 := ctx.ResumedInput("step1")
+			step2, ok2 := ctx.ResumedInput("step2")
+			if !ok1 || !ok2 {
+				return "", fmt.Errorf("missing resumed inputs on attempt %d: step1_present=%t step2_present=%t",
+					attempts.Load()+1, ok1, ok2)
+			}
+			if attempts.Add(1) < 3 {
+				return "", errors.New("transient failure")
+			}
+			return fmt.Sprintf("%v+%v", step1, step2), nil
+		}, NodeConfig{
+			RerunOnResume: new(true),
+			RetryConfig: &RetryConfig{
+				MaxAttempts:   3,
+				InitialDelay:  1 * time.Millisecond,
+				BackoffFactor: 1.0,
+				Jitter:        0.0,
+				ShouldRetry:   func(error) bool { return true },
+			},
+		})
+
+		w := mustNew(t, []Edge{{From: Start, To: node}})
+		state := NewRunState()
+		state.Nodes["multi"] = &NodeState{
+			Status:        NodeWaiting,
+			Interrupts:    []string{"step2"},
+			ResumedInputs: map[string]any{"step1": "first"},
+		}
+
+		resumedEvents := drain(t, w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+			"step2": "second",
+		}))
+
+		if got := attempts.Load(); got != 3 {
+			t.Errorf("attempts = %d, want 3", got)
+		}
+		var gotOutput any
+		for _, ev := range resumedEvents {
+			if ev != nil && ev.Output != nil {
+				gotOutput = ev.Output
+			}
+		}
+		if gotOutput != "first+second" {
+			t.Errorf("output matched expected value = false (type %T)", gotOutput)
+		}
+	})
+
+	t.Run("resumed retry queued behind max concurrency preserves resumed inputs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts atomic.Int32
+			blockerStarted := make(chan struct{})
+			releaseBlocker := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseBlocker) }) }
+			defer release()
+
+			ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+				reply, err := ResumeOrRequestInput(ctx, emit, session.RequestInput{
+					InterruptID: "approval",
+					Message:     "Please approve",
+				})
+				if err != nil {
+					return nil, err
+				}
+				if attempts.Add(1) == 1 {
+					return nil, errors.New("transient failure")
+				}
+				return fmt.Sprintf("done:%v", reply), nil
+			}, NodeConfig{
+				RerunOnResume: new(true),
+				RetryConfig: &RetryConfig{
+					MaxAttempts:   3,
+					InitialDelay:  10 * time.Millisecond,
+					BackoffFactor: 1.0,
+					Jitter:        0.0,
+					ShouldRetry:   func(error) bool { return true },
+				},
+			})
+			blocker := NewFunctionNode("blocker", func(_ agent.Context, _ any) (string, error) {
+				close(blockerStarted)
+				<-releaseBlocker
+				return "blocker-done", nil
+			}, NodeConfig{})
+
+			join := NewJoinNode("join")
+			w, err := New("", []Edge{
+				{From: Start, To: ask},
+				{From: Start, To: blocker},
+				{From: ask, To: join},
+				{From: blocker, To: join},
+			}, WithMaxConcurrency(1))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+
+			// Resume schedules ask first (taking the 1 concurrency slot) and queues
+			// failed sibling blocker behind it. When ask fails attempt 1, blocker
+			// takes the slot while ask's retry timer fires, forcing the retry through
+			// pendingQueue and tryDispatchPending.
+			state := NewRunState()
+			state.Nodes["ask"] = &NodeState{
+				Status:     NodeWaiting,
+				Interrupts: []string{"approval"},
+			}
+			state.Nodes["blocker"] = &NodeState{
+				Status: NodeFailed,
+			}
+
+			var (
+				events []*session.Event
+				runErr error
+			)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for ev, err := range w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+					"approval": "approved",
+				}) {
+					if err != nil {
+						runErr = err
+						return
+					}
+					events = append(events, ev)
+				}
+			}()
+
+			<-blockerStarted
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+			if got := attempts.Load(); got != 1 {
+				release()
+				<-done
+				t.Fatalf("ask attempts while blocker holds concurrency slot = %d, want 1", got)
+			}
+
+			release()
+			<-done
+
+			if runErr != nil {
+				t.Fatalf("Resume error = %v", runErr)
+			}
+			if _, reqCount := findRequestedInputEvent(events); reqCount != 0 {
+				t.Fatalf("resumed run re-emitted %d RequestedInput event(s); queued retry dropped resumed input", reqCount)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Errorf("ask attempts = %d, want 2", got)
+			}
+			if got := state.Nodes["ask"].Status; got != NodeCompleted {
+				t.Errorf("ask status = %v, want NodeCompleted", got)
+			}
+			if got := state.Nodes["ask"].Output; got != "done:approved" {
+				t.Errorf("ask output matched expected value = false (type %T)", got)
+			}
+		})
+	})
+
+	t.Run("fresh activation retry ignores stale node-level ResumedInputs", func(t *testing.T) {
+		var attempts atomic.Int32
+		var sawStale atomic.Bool
+
+		a := NewFunctionNode("a", func(_ agent.Context, _ any) (string, error) {
+			return "from-a", nil
+		}, NodeConfig{})
+		b := NewEmittingFunctionNode("b", func(_ agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+			if err := emit(&session.Event{Routes: []string{"go"}}); err != nil {
+				return nil, err
+			}
+			return "from-b", nil
+		}, NodeConfig{RerunOnResume: new(true)})
+		ask := NewEmittingFunctionNode("ask", func(ctx agent.Context, _ any, emit func(*session.Event) error) (any, error) {
+			if _, ok := ctx.ResumedInput("step1"); ok {
+				sawStale.Store(true)
+			}
+			if attempts.Add(1) == 1 {
+				return nil, errors.New("transient failure on fresh activation")
+			}
+			return ResumeOrRequestInput(ctx, emit, session.RequestInput{
+				InterruptID: "step1",
+				Message:     "Approve item B",
+			})
+		}, NodeConfig{
+			RerunOnResume: new(true),
+			RetryConfig: &RetryConfig{
+				MaxAttempts:   3,
+				InitialDelay:  1 * time.Millisecond,
+				BackoffFactor: 1.0,
+				Jitter:        0.0,
+				ShouldRetry:   func(error) bool { return true },
+			},
+		})
+
+		w := mustNew(t, []Edge{
+			{From: Start, To: a},
+			{From: Start, To: b},
+			{From: a, To: ask, Route: StringRoute("go")},
+			{From: b, To: ask, Route: StringRoute("go")},
+		})
+
+		// ask is parked in NodeWaiting on step2 with step1 retained on its
+		// NodeState from an earlier routed activation. Resuming b routes into
+		// ask as a fresh activation (resumeInputs == nil); retrying that fresh
+		// activation must not read ask's stale node-level ResumedInputs.
+		state := NewRunState()
+		state.Nodes["a"] = &NodeState{Status: NodeCompleted, Output: "from-a"}
+		state.Nodes["b"] = &NodeState{Status: NodeWaiting, Interrupts: []string{"go_b"}}
+		state.Nodes["ask"] = &NodeState{
+			Status:        NodeWaiting,
+			Interrupts:    []string{"step2"},
+			ResumedInputs: map[string]any{"step1": "approved-a"},
+		}
+
+		events := drain(t, w.Resume(agent.Promote(newMockCtx(t)), state, map[string]any{
+			"go_b": "proceed",
+		}))
+
+		if sawStale.Load() {
+			t.Fatal("fresh activation retry observed stale node-level ResumedInputs")
+		}
+		reqEv, reqCount := findRequestedInputEvent(events)
+		if reqCount != 1 {
+			t.Fatalf("RequestedInput count = %d, want 1", reqCount)
+		}
+		if got := reqEv.RequestedInput.InterruptID; got != "step1" {
+			t.Fatalf("RequestedInput InterruptID = %q, want %q", got, "step1")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Errorf("attempts = %d, want 2", got)
+		}
+		if got := state.Nodes["ask"].Status; got != NodeWaiting {
+			t.Errorf("ask status = %v, want NodeWaiting", got)
+		}
+	})
 }
