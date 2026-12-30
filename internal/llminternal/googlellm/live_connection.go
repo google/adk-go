@@ -31,10 +31,15 @@ type LiveConnection struct {
 	// Using the correct Session type from the GenAI SDK.
 	sdkSession *genai.Session
 
-	modelName               string
-	inputTranscriptionText  string
-	outputTranscriptionText string
-	bufferedResponses       []*model.LLMResponse
+	modelName string
+	// Even an empty transcription marks a partial event in the runner.
+	// Keep the chunks until that event can be paired with a final one.
+	inputChunks  []string
+	outputChunks []string
+
+	// CanceledToolIDs identifies the calls the server canceled in the most
+	// recent Recv. This control message does not appear in model history.
+	CanceledToolIDs []string
 }
 
 // NewLiveConnection creates a new LiveConnection.
@@ -230,14 +235,10 @@ func (c *LiveConnection) SendRealtime(ctx context.Context, input any) error {
 	}
 }
 
-// Recv receives a response from the live server connection.
+// Recv reads one server frame. The event loop assembles transcripts in
+// delivery order so the reader can process cancellations during a tool call.
 func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
-	if len(c.bufferedResponses) > 0 {
-		resp := c.bufferedResponses[0]
-		c.bufferedResponses = c.bufferedResponses[1:]
-		return resp, nil
-	}
-
+	c.CanceledToolIDs = nil
 	msg, err := c.sdkSession.Receive()
 	if err != nil {
 		return nil, fmt.Errorf("failed to receive message: %w", err)
@@ -247,6 +248,9 @@ func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 		return nil, nil
 	}
 
+	if msg.ToolCallCancellation != nil {
+		c.CanceledToolIDs = msg.ToolCallCancellation.IDs
+	}
 	resp := &model.LLMResponse{}
 	if msg.UsageMetadata != nil {
 		resp.UsageMetadata = liveUsageMetadata(msg.UsageMetadata)
@@ -267,53 +271,13 @@ func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 
 		if content.InputTranscription != nil {
 			resp.InputTranscription = content.InputTranscription
-			c.inputTranscriptionText += content.InputTranscription.Text
 			resp.Partial = true // Mark chunks as partial so they are not saved to session
 		}
 		if content.OutputTranscription != nil {
 			resp.OutputTranscription = content.OutputTranscription
-			c.outputTranscriptionText += content.OutputTranscription.Text
 			resp.Partial = true // Mark chunks as partial so they are not saved to session
 		}
-
-		// Handle transcription finalization on completion signals
-		if content.TurnComplete || content.Interrupted {
-			if c.inputTranscriptionText != "" || c.outputTranscriptionText != "" {
-				if c.inputTranscriptionText != "" {
-					inputResp := &model.LLMResponse{
-						Partial: false,
-						InputTranscription: &genai.Transcription{
-							Text:     c.inputTranscriptionText,
-							Finished: true,
-						},
-					}
-					c.inputTranscriptionText = ""
-					c.bufferedResponses = append(c.bufferedResponses, inputResp)
-				}
-				if c.outputTranscriptionText != "" {
-					outputResp := &model.LLMResponse{
-						Partial: false,
-						OutputTranscription: &genai.Transcription{
-							Text:     c.outputTranscriptionText,
-							Finished: true,
-						},
-					}
-					c.outputTranscriptionText = ""
-					c.bufferedResponses = append(c.bufferedResponses, outputResp)
-				}
-
-				// Append the current response (which has TurnComplete or Interrupted) to the buffer
-				// so it is delivered AFTER the transcriptions
-				c.bufferedResponses = append(c.bufferedResponses, resp)
-
-				// Return the first one from buffer
-				first := c.bufferedResponses[0]
-				c.bufferedResponses = c.bufferedResponses[1:]
-				return first, nil
-			}
-		}
 	}
-
 	if msg.ToolCall != nil {
 		if resp.Content == nil {
 			resp.Content = &genai.Content{Role: "model"}
@@ -328,6 +292,44 @@ func (c *LiveConnection) Recv(ctx context.Context) (*model.LLMResponse, error) {
 	}
 
 	return resp, nil
+}
+
+// TrackTranscriptions records a frame before it is delivered and returns
+// any final transcripts that must precede it. Only the event loop calls
+// this method and FlushTranscriptions.
+func (c *LiveConnection) TrackTranscriptions(resp *model.LLMResponse) []*model.LLMResponse {
+	if tr := resp.InputTranscription; tr != nil {
+		c.inputChunks = append(c.inputChunks, tr.Text)
+	}
+	if tr := resp.OutputTranscription; tr != nil {
+		c.outputChunks = append(c.outputChunks, tr.Text)
+	}
+	if !resp.TurnComplete && !resp.Interrupted {
+		return nil
+	}
+	// Repeating the last chunks on the boundary event would put the
+	// runner back into transcription mode after receiving the finals.
+	resp.InputTranscription = nil
+	resp.OutputTranscription = nil
+	return c.FlushTranscriptions()
+}
+
+// FlushTranscriptions finishes the input and output received so far, once.
+func (c *LiveConnection) FlushTranscriptions() []*model.LLMResponse {
+	var final []*model.LLMResponse
+	if len(c.inputChunks) > 0 {
+		final = append(final, &model.LLMResponse{
+			InputTranscription: &genai.Transcription{Text: strings.Join(c.inputChunks, ""), Finished: true},
+		})
+		c.inputChunks = nil
+	}
+	if len(c.outputChunks) > 0 {
+		final = append(final, &model.LLMResponse{
+			OutputTranscription: &genai.Transcription{Text: strings.Join(c.outputChunks, ""), Finished: true},
+		})
+		c.outputChunks = nil
+	}
+	return final
 }
 
 // liveUsageMetadata converts the Live API token usage to the usage type that

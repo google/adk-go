@@ -35,6 +35,39 @@ type confirmedCall struct {
 	call         genai.FunctionCall
 }
 
+// ADK Web wraps the decision in a single "response" field. Clients may
+// send that field as either a JSON string or an already decoded object.
+func parseToolConfirmation(response map[string]any, eventID string) (toolconfirmation.ToolConfirmation, error) {
+	var tc toolconfirmation.ToolConfirmation
+	var data []byte
+	var err error
+	if wrapped, ok := response["response"]; ok && len(response) == 1 {
+		switch v := wrapped.(type) {
+		case string:
+			data = []byte(v)
+		case nil:
+			return tc, fmt.Errorf("error 'response' key found but value is null for confirmation function response for event id %q", eventID)
+		default:
+			data, err = json.Marshal(v)
+			if err != nil {
+				return tc, fmt.Errorf("error 'response' key found but failed marshaling its value for confirmation function response for event id %q: %w", eventID, err)
+			}
+		}
+		if err := json.Unmarshal(data, &tc); err != nil {
+			return tc, fmt.Errorf("error 'response' key found but failed unmarshalling confirmation function response for event id %q: %w", eventID, err)
+		}
+		return tc, nil
+	}
+	data, err = json.Marshal(response)
+	if err != nil {
+		return tc, fmt.Errorf("error failed marshaling confirmation function response for event id %q: %w", eventID, err)
+	}
+	if err := json.Unmarshal(data, &tc); err != nil {
+		return tc, fmt.Errorf("error failed unmarshalling confirmation function response for event id %q: %w", eventID, err)
+	}
+	return tc, nil
+}
+
 func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model.LLMRequest, f *Flow) iter.Seq2[*session.Event, error] {
 	return func(yield func(*session.Event, error) bool) {
 		llmAgent := asLLMAgent(ctx.Agent())
@@ -67,45 +100,10 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 				if funcResp.Name != toolconfirmation.FunctionCallName {
 					continue
 				}
-				var tc toolconfirmation.ToolConfirmation
-				if funcResp.Response != nil {
-					resp, hasResponseKey := funcResp.Response["response"]
-					// ADK web client will send a request that is always encapsulated in a 'response' key.
-					// A client that has already decoded that JSON sends the decoded value
-					// instead, which adk-python accepts too (tool_confirmation.py,
-					// ToolConfirmation.from_response_dict).
-					if hasResponseKey && len(funcResp.Response) == 1 {
-						var jsonBytes []byte
-						switch v := resp.(type) {
-						case string:
-							jsonBytes = []byte(v)
-						case nil:
-							yield(nil, fmt.Errorf("error 'response' key found but value is null for confirmation function response for event id %q", event.ID))
-							return
-						default:
-							b, err := json.Marshal(v)
-							if err != nil {
-								yield(nil, fmt.Errorf("error 'response' key found but failed marshaling its value for confirmation function response for event id %q: %w", event.ID, err))
-								return
-							}
-							jsonBytes = b
-						}
-						if err := json.Unmarshal(jsonBytes, &tc); err != nil {
-							yield(nil, fmt.Errorf("error 'response' key found but failed unmarshalling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-					} else {
-						tempJSON, err := json.Marshal(funcResp.Response)
-						if err != nil {
-							yield(nil, fmt.Errorf("error failed marshaling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-						err = json.Unmarshal(tempJSON, &tc)
-						if err != nil {
-							yield(nil, fmt.Errorf("error failed unmarshalling confirmation function response for event id %q: %w", event.ID, err))
-							return
-						}
-					}
+				tc, err := parseToolConfirmation(funcResp.Response, event.ID)
+				if err != nil {
+					yield(nil, err)
+					return
 				}
 				confirmationResponses[funcResp.ID] = tc
 			}
@@ -184,6 +182,12 @@ func RequestConfirmationRequestProcessor(ctx agent.InvocationContext, req *model
 			// runs, and with what arguments, bypassing the human-in-the-loop gate
 			// entirely. Skip any event not authored by this agent.
 			if event.Author != agentName {
+				continue
+			}
+			// A live decision is already consumed when it reaches history.
+			// If the session closed during execution, the missing result
+			// does not mean the tool can safely run again.
+			if event.CustomMetadata[liveConfirmationKey] == true {
 				continue
 			}
 			calls := utils.FunctionCalls(event.Content)

@@ -54,7 +54,7 @@ func generateRequestConfirmationEvent(
 	// order Go randomizes) keeps the emitted order deterministic and aligned
 	// with execution flow.
 	for _, originalPart := range functionCallEvent.Content.Parts {
-		if originalPart.FunctionCall == nil {
+		if originalPart == nil || originalPart.FunctionCall == nil {
 			continue
 		}
 		confirmation, ok := functionResponseEvent.Actions.RequestedToolConfirmations[originalPart.FunctionCall.ID]

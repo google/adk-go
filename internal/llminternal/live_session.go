@@ -18,17 +18,31 @@ import (
 	"context"
 	"io"
 	"iter"
+	"slices"
 	"sync"
+
+	"google.golang.org/genai"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/session"
 )
 
+// The writer classifies external results with their accompanying decisions
+// before Send returns. It never waits for a tool or a socket write to do so.
+type liveInput struct {
+	agent.LiveRequest
+	answers  map[string]*liveAnswer
+	accepted chan error
+}
+
 type liveSessionImpl struct {
-	inputCh   chan agent.LiveRequest
-	outputCh  chan *session.Event
-	done      chan struct{}
-	closeOnce sync.Once
+	inputCh       chan liveInput
+	writeErr      chan error
+	outputCh      chan *session.Event
+	done          chan struct{}
+	closeOnce     sync.Once
+	cancel        context.CancelFunc
+	confirmations liveConfirmations
 	// finalErr buffers one terminal error for recvIter to deliver after
 	// done is closed: the iterator cannot rely on outputCh (unbuffered)
 	// once Close has been called, because the consumer may be parked in Send.
@@ -39,6 +53,13 @@ type liveSessionImpl struct {
 func (s *liveSessionImpl) setFinalError(err error) {
 	s.finalMu.Lock()
 	defer s.finalMu.Unlock()
+	// A caller-initiated Close cancels running tools. That cancellation
+	// must not turn a clean shutdown into a terminal error.
+	select {
+	case <-s.done:
+		return
+	default:
+	}
 	if s.finalErr == nil {
 		s.finalErr = err
 	}
@@ -54,16 +75,47 @@ func (s *liveSessionImpl) takeFinalError() error {
 
 func newLiveSessionImpl() *liveSessionImpl {
 	return &liveSessionImpl{
-		inputCh:  make(chan agent.LiveRequest),
+		inputCh:  make(chan liveInput),
+		writeErr: make(chan error),
 		outputCh: make(chan *session.Event),
 		done:     make(chan struct{}),
+		confirmations: liveConfirmations{
+			ready:     make(chan struct{}, 1),
+			requested: make(chan struct{}, 1),
+			released:  make(chan struct{}, 1),
+		},
 	}
 }
 
 func (s *liveSessionImpl) Send(req agent.LiveRequest) error {
 	select {
-	case s.inputCh <- req:
+	case <-s.done:
+		return io.EOF
+	default:
+	}
+	in := liveInput{LiveRequest: req}
+	if req.Content != nil && slices.ContainsFunc(req.Content.Parts, func(p *genai.Part) bool {
+		return p != nil && p.FunctionResponse != nil
+	}) {
+		var err error
+		in.Content, in.answers, err = splitLiveConfirmations(req.Content)
+		if err != nil {
+			return err
+		}
+		if in.Content == nil && !hasRealtimeInput(in.RealtimeInput) {
+			s.confirmations.accept(in.answers)
+			return nil
+		}
+		in.accepted = make(chan error, 1)
+	}
+	select {
+	case s.inputCh <- in:
+		if in.accepted != nil {
+			return <-in.accepted
+		}
 		return nil
+	case err := <-s.writeErr:
+		return err
 	case <-s.done:
 		return io.EOF
 	}
@@ -94,6 +146,9 @@ func (s *liveSessionImpl) recvIter() iter.Seq2[*session.Event, error] {
 func (s *liveSessionImpl) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.done)
+		if s.cancel != nil {
+			s.cancel()
+		}
 	})
 	return nil
 }

@@ -33,6 +33,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -320,7 +321,7 @@ func TestRunLiveNoGoroutineLeak(t *testing.T) {
 		{
 			// Same connection-loss shape as the case above, but the queued
 			// request carries RealtimeInput rather than Content, so the sender
-			// fails inside SendRealtime — the third errCh send site. Without
+			// fails inside SendRealtime. Without
 			// its guard the sender strands just as it does for SendContent.
 			name: "realtime sender error after connection loss does not leak",
 			serveConn: func(connNum int, conn *websocket.Conn) {
@@ -2560,6 +2561,46 @@ func TestLiveConnLoopDialAndServeJoinsPumpsBeforeReturn(t *testing.T) {
 	assertNoRunLiveLeak(t, baseline)
 }
 
+func TestRunLiveDeliversQueuedFramesBeforeReadError(t *testing.T) {
+	const frames = 16
+	closed := make(chan struct{})
+	client, _ := startFakeLiveServer(t, func(_ int, conn *websocket.Conn) {
+		defer close(closed)
+		for range frames {
+			if !writeFrames(t, conn, serverContentPong) {
+				return
+			}
+		}
+		err := conn.WriteControl(websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+		if err != nil {
+			t.Errorf("sending close frame failed: %T", err)
+			return
+		}
+		blockUntilClientCloses(conn)
+	})
+	f := &Flow{Model: &fakeLiveModel{client: client}, RequestProcessors: liveOnlyProcessors}
+	ctx, cancel := newLiveInvocationContext(t)
+	defer cancel()
+	sess, events, err := f.RunLive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// Hold the consumer until the reader has acknowledged the close.
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader did not reach the close frame")
+	}
+	got, err := drainLive(t, events)
+	var closeErr *websocket.CloseError
+	if got != frames || !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseNormalClosure {
+		t.Fatalf("got %d events and error type %T, want %d events followed by a normal close", got, err, frames)
+	}
+}
+
 func TestRunLiveRecvErrorWaitsForTeardown(t *testing.T) {
 	t.Run("recvIter_waits_for_close_before_delivering_finalErr", func(t *testing.T) {
 		sess := newLiveSessionImpl()
@@ -2811,11 +2852,20 @@ func TestLiveConnLoopSendToServerSkipsCacheWhenCanceled(t *testing.T) {
 			defer close(done)
 			loop.sendToServer(ctx, connCtx)
 		}()
+		in := liveInput{LiveRequest: req, accepted: make(chan error, 1)}
 		select {
-		case sess.inputCh <- req:
+		case sess.inputCh <- in:
+			<-done
+			select {
+			case err := <-in.accepted:
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("canceled request returned %v, want io.EOF", err)
+				}
+			default:
+				t.Fatal("canceled writer left Send blocked")
+			}
 		case <-done:
 		}
-		<-done
 	}
 
 	audioCache.mu.Lock()
@@ -2824,4 +2874,111 @@ func TestLiveConnLoopSendToServerSkipsCacheWhenCanceled(t *testing.T) {
 	if cached != 0 {
 		t.Errorf("audioCache.inputCache len = %d after canceled sendToServer, want 0", cached)
 	}
+}
+
+func startLiveSend(s *liveSessionImpl) <-chan error {
+	sent := make(chan error, 1)
+	go func() {
+		sent <- s.Send(agent.LiveRequest{Content: genai.NewContentFromText("continue", genai.RoleUser)})
+	}()
+	synctest.Wait()
+	return sent
+}
+
+func TestLiveConnLoopSendDuringWriteFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLiveSessionImpl()
+		defer func() { _ = s.Close() }()
+		c := (&liveRun{sess: s}).newConnLoop()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		close(c.dispatching)
+		want := &net.OpError{Op: "write", Err: io.ErrClosedPipe}
+		go c.reportErr(ctx, want)
+
+		// The consumer can call Send from a yielded event, both before the
+		// loop reads the failure and while it drains the remaining events.
+		checkSend := func() {
+			t.Helper()
+			select {
+			case err := <-startLiveSend(s):
+				if !errors.Is(err, want) {
+					t.Fatalf("Send returned %T, want the original write error", err)
+				}
+			default:
+				t.Fatal("Send blocked after a write failure")
+			}
+		}
+		checkSend()
+		select {
+		case got := <-c.errCh:
+			if !errors.Is(got.err, want) {
+				t.Fatalf("loop received %T, want the original write error", got.err)
+			}
+		default:
+			t.Fatal("Send consumed the loop's write failure")
+		}
+		checkSend()
+		select {
+		case <-c.errCh:
+			t.Fatal("loop received the write failure twice")
+		default:
+		}
+
+		cancel()
+		synctest.Wait()
+		sent := startLiveSend(s)
+		select {
+		case <-s.inputCh:
+			if err := <-sent; err != nil {
+				t.Fatalf("Send after reconnect returned %T", err)
+			}
+		default:
+			t.Fatal("next writer did not receive the request")
+		}
+	})
+}
+
+func TestLiveConnLoopSendBeforeFirstEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLiveSessionImpl()
+		c := (&liveRun{sess: s}).newConnLoop()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		want := &net.OpError{Op: "write", Err: io.ErrClosedPipe}
+		go c.reportErr(ctx, want)
+		sent := startLiveSend(s)
+		if got := <-c.errCh; !errors.Is(got.err, want) {
+			t.Errorf("loop received %T, want the original write error", got.err)
+		}
+		synctest.Wait()
+		if len(sent) != 0 {
+			t.Error("Send returned before reconnect or shutdown")
+		}
+		_ = s.Close()
+		if err := <-sent; !errors.Is(err, io.EOF) {
+			t.Fatalf("Send before first event returned %T, want io.EOF", err)
+		}
+	})
+}
+
+// Closing a connection can fail an in-flight write. Its local shutdown
+// error must not reach a caller already waiting in Send.
+func TestLiveConnLoopSendDuringTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newLiveSessionImpl()
+		c := (&liveRun{sess: s}).newConnLoop()
+		close(c.dispatching)
+		ctx, cancel := context.WithCancel(t.Context())
+		sent := startLiveSend(s)
+		cancel()
+		// Both the canceled context and the waiting sender are ready.
+		for range 128 {
+			c.reportErr(ctx, net.ErrClosed)
+		}
+		_ = s.Close()
+		if err := <-sent; !errors.Is(err, io.EOF) {
+			t.Fatalf("Send during teardown returned %T, want io.EOF", err)
+		}
+	})
 }
