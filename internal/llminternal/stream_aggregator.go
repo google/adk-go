@@ -18,6 +18,7 @@ import (
 	"context"
 	"iter"
 	"reflect"
+	"slices"
 	"strings"
 
 	"google.golang.org/genai"
@@ -48,6 +49,7 @@ type streamingResponseAggregator struct {
 	currentTextSignature []byte
 	finishReason         genai.FinishReason
 
+	currentFunctionIndex            int
 	currentFunctionName             string
 	currentFunctionID               string
 	currentFunctionArgs             map[string]any
@@ -181,7 +183,12 @@ func (s *streamingResponseAggregator) processFunctionCallPart(part *genai.Part) 
 
 // Process a streaming function call with partialArgs.
 func (s *streamingResponseAggregator) processStreamingFunctionCallPart(part *genai.Part) {
-	if part.FunctionCall.Name != "" {
+	if part.FunctionCall.Name != "" && s.currentFunctionName == "" {
+		// Keep the call where it started even if text arrives before its last
+		// argument. Only a name opens a call in Go, so a stray continuation
+		// must not reserve a position in the sequence.
+		s.flushTextBufferToSequence()
+		s.currentFunctionIndex = len(s.sequence)
 		s.currentFunctionName = part.FunctionCall.Name
 	}
 	if part.FunctionCall.ID != "" {
@@ -534,7 +541,7 @@ func (s *streamingResponseAggregator) flushFunctionCallToSequence() {
 			fcPart.ThoughtSignature = s.currentFunctionThoughtSignature
 		}
 
-		s.sequence = append(s.sequence, fcPart)
+		s.sequence = slices.Insert(s.sequence, s.currentFunctionIndex, fcPart)
 	}
 	// Reset the call state even when no call was open, so that an ID or
 	// signature set by a stray end chunk does not leak into the next call.

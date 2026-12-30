@@ -2079,6 +2079,105 @@ func TestStreamedFunctionCallKeepsOrderWithLaterText(t *testing.T) {
 	}
 }
 
+// The final response and the next request must put a streamed call where
+// it started, even if other parts arrive before the last argument.
+func TestStreamedFunctionCallKeepsOpeningPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tail     []*genai.Part
+		wantTail []*genai.Part
+	}{
+		{
+			name: "explicit end",
+			tail: []*genai.Part{fcPart(&genai.FunctionCall{})},
+		},
+		{
+			name: "stream ends with call open",
+		},
+		{
+			name: "same tool starts another call",
+			tail: []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "lookup", ID: "b", WillContinue: new(true)}),
+				{Text: "later"},
+				fcPart(partialArg("$.city", "Rome")),
+				fcPart(&genai.FunctionCall{}),
+			},
+			wantTail: []*genai.Part{
+				fcPart(&genai.FunctionCall{Name: "lookup", ID: "b", Args: map[string]any{"city": "Rome"}}),
+				{Text: "later"},
+			},
+		},
+		{
+			name:     "complete call closes the first",
+			tail:     []*genai.Part{fcPart(&genai.FunctionCall{Name: "clock", ID: "b", Args: map[string]any{"zone": "UTC"}})},
+			wantTail: []*genai.Part{fcPart(&genai.FunctionCall{Name: "clock", ID: "b", Args: map[string]any{"zone": "UTC"}})},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parts := []*genai.Part{
+				{Text: "before"},
+				fcPart(&genai.FunctionCall{Name: "lookup", ID: "a", WillContinue: new(true)}),
+				{Text: "af"},
+				fcPart(partialArg("$.city", "Lon")),
+				{Text: "ter"},
+				fcPart(&genai.FunctionCall{
+					Name: "lookup", ID: "a", WillContinue: new(true),
+					PartialArgs: []*genai.PartialArg{{JsonPath: "$.city", StringValue: "don"}},
+				}),
+			}
+			want := []*genai.Part{
+				{Text: "before"},
+				fcPart(&genai.FunctionCall{Name: "lookup", ID: "a", Args: map[string]any{"city": "London"}}),
+				{Text: "after"},
+			}
+			got := aggregateParts(t, append(parts, tc.tail...))
+			want = append(want, tc.wantTail...)
+			if len(got) != len(want) {
+				t.Fatalf("aggregated %d parts, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if !cmp.Equal(got[i], want[i]) {
+					t.Errorf("part %d differs from the expected stream order or contents", i)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamedFunctionCallBeforeInterleavedMedia(t *testing.T) {
+	got := aggregateParts(t, []*genai.Part{
+		fcPart(&genai.FunctionCall{Name: "lookup", ID: "a", WillContinue: new(true)}),
+		genai.NewPartFromBytes([]byte("image"), "image/png"),
+		fcPart(partialArg("$.city", "London")),
+		fcPart(&genai.FunctionCall{}),
+	})
+	if len(got) != 2 || got[0] == nil || got[0].FunctionCall == nil || got[1] == nil || got[1].InlineData == nil {
+		t.Fatal("expected the streamed call before the inline data")
+	}
+}
+
+// A nameless chunk with WillContinue set to true must not split adjacent
+// text before a call opens.
+func TestStreamedFunctionCallWaitsForName(t *testing.T) {
+	got := aggregateParts(t, []*genai.Part{
+		{Text: "be"},
+		fcPart(&genai.FunctionCall{WillContinue: new(true)}),
+		{Text: "fore"},
+		fcPart(&genai.FunctionCall{Name: "lookup", ID: "a", WillContinue: new(true)}),
+		{Text: "after"},
+		fcPart(partialArg("$.city", "London")),
+		fcPart(&genai.FunctionCall{}),
+	})
+	want := []*genai.Part{
+		{Text: "before"},
+		fcPart(&genai.FunctionCall{Name: "lookup", ID: "a", Args: map[string]any{"city": "London"}}),
+		{Text: "after"},
+	}
+	if !cmp.Equal(got, want) {
+		t.Fatal("expected only the named call to separate the two text parts")
+	}
+}
+
 // A streamed call to another tool that starts while a call is still open, with
 // no end chunk in between, closes the open call first.
 func TestNewStreamedFunctionCallClosesOpenCall(t *testing.T) {
