@@ -201,6 +201,55 @@ func TestContentsRequestProcessor_Compaction(t *testing.T) {
 	}
 }
 
+func TestCurrentTurnCompaction(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		start, end int
+		exclude    []int
+		want       string
+	}{
+		{"previous turn only", 1, 2, nil, "current work"},
+		{"spans both turns", 1, 4, []int{3}, "current work"},
+		{"current work only", 4, 4, nil, "summary"},
+		{"previous events excluded", 1, 4, []int{1, 2, 3}, "summary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []*session.Event{
+				compactionTextEvent("user", 1, "previous question"),
+				compactionTextEvent("assistant", 2, "previous answer"),
+				compactionTextEvent("user", 3, "current question"),
+				compactionTextEvent("assistant", 4, "current work"),
+				compactionSummaryEvent(5, tc.start, tc.end, "summary"),
+			}
+			// Tail retention leaves a hole for the live question even
+			// when it compacts work on either side of it.
+			rec := events[4].Actions.Compaction
+			for _, ts := range tc.exclude {
+				rec.ExcludedEvents = append(rec.ExcludedEvents, session.EventRef{Timestamp: compactionAt(ts)})
+			}
+			a := utils.Must(llmagent.New(llmagent.Config{
+				Name: "assistant", Model: &testModel{}, IncludeContents: llmagent.IncludeContentsNone,
+			}))
+			base := compactionInvocationCtx(t, "assistant", events, true)
+			ctx := icontext.NewInvocationContext(base, icontext.InvocationContextParams{
+				Agent: a, Session: base.Session(),
+			})
+			req := &model.LLMRequest{}
+			for _, err := range llminternal.ContentsRequestProcessor(ctx, req, &llminternal.Flow{}) {
+				if err != nil {
+					t.Fatalf("ContentsRequestProcessor() error = %v", err)
+				}
+			}
+			want := []*genai.Content{events[2].Content, genai.NewContentFromText(tc.want, "model")}
+			if !cmp.Equal(want, req.Contents) {
+				t.Error("want only the current question and its work or summary")
+			}
+		})
+	}
+}
+
 // TestContentsRequestProcessor_CompactionKeepsToolPairing covers the paused
 // long-running tool case: the call is summarized away but its result arrives
 // later, so the call has to be restored or prompt assembly fails.
